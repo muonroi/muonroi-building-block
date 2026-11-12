@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Muonroi.SecurityTesting.Internal;
 using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Sandbox;
@@ -135,6 +136,11 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             builder.UseContentRoot(AppContext.BaseDirectory);
         }
 
+        if (!string.IsNullOrWhiteSpace(SecurityOptions.EnvironmentName))
+        {
+            builder.UseEnvironment(SecurityOptions.EnvironmentName);
+        }
+
         EnsureDatabaseInfrastructureStarted();
 
         if (!string.IsNullOrWhiteSpace(_containerConnectionString))
@@ -190,6 +196,11 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     protected override IHost CreateHost(IHostBuilder builder)
     {
         MGuard.NotNull(builder);
+
+        if (!string.IsNullOrWhiteSpace(SecurityOptions.EnvironmentName))
+        {
+            builder.UseEnvironment(SecurityOptions.EnvironmentName);
+        }
 
         builder.ConfigureHostConfiguration(static configBuilder =>
         {
@@ -357,14 +368,16 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 }
 
                 if (st == typeof(ITraceSessionStore)
-                    && !string.Equals(implType.Name, "NoOpTraceSessionStore", StringComparison.Ordinal))
+                    && !string.Equals(implType.Name, "NoOpTraceSessionStore", StringComparison.Ordinal)
+                    && !string.Equals(implType.Name, "SensitiveLeakTraceStoreSpy", StringComparison.Ordinal))
                 {
                     hasRealTraceStore = true;
                 }
             }
             else if (st == typeof(ITraceSessionStore)
                 && d.ImplementationInstance is object inst
-                && !string.Equals(inst.GetType().Name, "NoOpTraceSessionStore", StringComparison.Ordinal))
+                && !string.Equals(inst.GetType().Name, "NoOpTraceSessionStore", StringComparison.Ordinal)
+                && !string.Equals(inst.GetType().Name, "SensitiveLeakTraceStoreSpy", StringComparison.Ordinal))
             {
                 hasRealTraceStore = true;
             }
@@ -457,10 +470,16 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     {
         RemoveExistingDbContextOptions<TDbContext>(services);
 
-        services.AddScoped<DbContextOptions<TDbContext>>(_ =>
+        services.AddScoped<DbContextOptions<TDbContext>>(sp =>
         {
             DbContextOptionsBuilder<TDbContext> builder = new();
             builder.UseSqlite(sharedConnection);
+            IInterceptor[] interceptors = sp.GetServices<IInterceptor>().ToArray();
+            if (interceptors.Length > 0)
+            {
+                builder.AddInterceptors(interceptors);
+            }
+
             return builder.Options;
         });
 
@@ -482,7 +501,7 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
         RemoveExistingDbContextOptions<TDbContext>(services);
 
-        services.AddScoped<DbContextOptions<TDbContext>>(_ =>
+        services.AddScoped<DbContextOptions<TDbContext>>(sp =>
         {
             DbContextOptionsBuilder<TDbContext> builder = new();
             ParameterInfo[] parameters = providerExtension.GetParameters();
@@ -495,6 +514,12 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             }
 
             providerExtension.Invoke(null, invokeArgs);
+            IInterceptor[] interceptors = sp.GetServices<IInterceptor>().ToArray();
+            if (interceptors.Length > 0)
+            {
+                builder.AddInterceptors(interceptors);
+            }
+
             return builder.Options;
         });
 
@@ -590,13 +615,13 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
     private static void TryAutoWireEnterpriseAssembly(IServiceCollection services)
     {
-        if (services.Any(static d => d.ServiceType == typeof(ISecuritySuiteEnterprisePlugin)))
+        const string enterpriseAssemblyName = "Muonroi.SecurityTesting.Enterprise";
+        const string autoWireTypeName = "Muonroi.SecurityTesting.Enterprise.EnterpriseSecurityAutoWire";
+
+        if (HasCustomNonEnterprisePlugin(services, enterpriseAssemblyName))
         {
             return;
         }
-
-        const string enterpriseAssemblyName = "Muonroi.SecurityTesting.Enterprise";
-        const string autoWireTypeName = "Muonroi.SecurityTesting.Enterprise.EnterpriseSecurityAutoWire";
 
         Assembly? enterpriseAssembly = AppDomain.CurrentDomain.GetAssemblies()
             .FirstOrDefault(static a =>
@@ -632,6 +657,29 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             modifiers: null);
 
         method?.Invoke(null, [services]);
+    }
+
+    private static bool HasCustomNonEnterprisePlugin(IServiceCollection services, string enterpriseAssemblyName)
+    {
+        foreach (ServiceDescriptor d in services)
+        {
+            if (d.ServiceType != typeof(ISecuritySuiteEnterprisePlugin))
+            {
+                continue;
+            }
+
+            Assembly? descriptorAssembly = d.ImplementationType?.Assembly
+                ?? d.ImplementationInstance?.GetType().Assembly
+                ?? d.ImplementationFactory?.Method.DeclaringType?.Assembly;
+
+            if (descriptorAssembly is null
+                || !string.Equals(descriptorAssembly.GetName().Name, enterpriseAssemblyName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool HasStartupMethods(Type entryPointType)

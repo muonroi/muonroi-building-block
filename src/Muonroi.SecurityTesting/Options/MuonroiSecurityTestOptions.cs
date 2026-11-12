@@ -39,6 +39,12 @@ public sealed class MuonroiSecurityTestOptions
     public SecurityDatabaseProvider DatabaseProvider { get; set; } = SecurityDatabaseProvider.SqliteInMemory;
 
     /// <summary>
+    /// Gets or sets an optional host environment name override (for example <c>Production</c> or <c>Staging</c>)
+    /// applied to the web host before startup. When <see langword="null"/>, the host's default environment is preserved.
+    /// </summary>
+    public string? EnvironmentName { get; set; }
+
+    /// <summary>
     /// Gets or sets the optional file path to <c>security-baseline.json</c> for suppressing eligible static findings.
     /// </summary>
     public string? BaselineFilePath { get; set; }

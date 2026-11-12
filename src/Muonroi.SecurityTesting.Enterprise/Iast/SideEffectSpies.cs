@@ -1,3 +1,5 @@
+using Muonroi.SecurityTesting.Sandbox;
+
 namespace Muonroi.SecurityTesting.Enterprise.Iast;
 
 /// <summary>
@@ -43,6 +45,7 @@ public sealed class InMemoryMessageRouterSpy
     private readonly SecurityProbeCaptureContext? _captureContext;
     private readonly SensitiveLeakLogSpy? _leakSpy;
     private readonly IMLog<InMemoryMessageRouterSpy>? _logger;
+    private readonly SandboxMessageRouterSpy? _ossMessageSpy;
     private readonly ConcurrentQueue<CapturedRoutedMessage> _messages = new();
 
     /// <summary>
@@ -51,14 +54,17 @@ public sealed class InMemoryMessageRouterSpy
     /// <param name="captureContext">Optional ambient probe capture coordinator.</param>
     /// <param name="leakSpy">Optional sensitive data leak inspector.</param>
     /// <param name="logger">Optional structured Muonroi logger.</param>
+    /// <param name="ossMessageSpy">Optional OSS message router sandbox spy to mirror captured messages into.</param>
     public InMemoryMessageRouterSpy(
         SecurityProbeCaptureContext? captureContext = null,
         SensitiveLeakLogSpy? leakSpy = null,
-        IMLog<InMemoryMessageRouterSpy>? logger = null)
+        IMLog<InMemoryMessageRouterSpy>? logger = null,
+        SandboxMessageRouterSpy? ossMessageSpy = null)
     {
         _captureContext = captureContext;
         _leakSpy = leakSpy;
         _logger = logger;
+        _ossMessageSpy = ossMessageSpy;
     }
 
     /// <summary>Gets all messages captured across <see cref="IMessageRouter{TMessage}"/> and outbox sinks.</summary>
@@ -102,6 +108,12 @@ public sealed class InMemoryMessageRouterSpy
             ObservedAtUtc: DateTimeOffset.UtcNow);
 
         _messages.Enqueue(record);
+        _ossMessageSpy?.Record(new SandboxRoutedMessageRecord(
+            messageType,
+            message,
+            tenantId,
+            correlationId ?? string.Empty,
+            record.ObservedAtUtc));
         scope?.RecordPublishedMessage($"{messageType} (tenant={tenantId ?? "n/a"})");
         _leakSpy?.InspectSinkPayload(payloadJson, "IMessageRouter", messageType);
     }
@@ -198,6 +210,7 @@ public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
     private readonly SecurityProbeCaptureContext? _captureContext;
     private readonly SensitiveLeakLogSpy? _leakSpy;
     private readonly IMLog<InMemoryBackgroundJobSpy>? _logger;
+    private readonly SandboxBackgroundJobSpy? _ossJobSpy;
     private readonly ConcurrentQueue<CapturedBackgroundJob> _jobs = new();
 
     /// <summary>
@@ -206,14 +219,17 @@ public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
     /// <param name="captureContext">Optional ambient probe capture coordinator.</param>
     /// <param name="leakSpy">Optional sensitive data leak inspector.</param>
     /// <param name="logger">Optional structured Muonroi logger.</param>
+    /// <param name="ossJobSpy">Optional OSS background job sandbox spy to mirror scheduled jobs into.</param>
     public InMemoryBackgroundJobSpy(
         SecurityProbeCaptureContext? captureContext = null,
         SensitiveLeakLogSpy? leakSpy = null,
-        IMLog<InMemoryBackgroundJobSpy>? logger = null)
+        IMLog<InMemoryBackgroundJobSpy>? logger = null,
+        SandboxBackgroundJobSpy? ossJobSpy = null)
     {
         _captureContext = captureContext;
         _leakSpy = leakSpy;
         _logger = logger;
+        _ossJobSpy = ossJobSpy;
     }
 
     /// <summary>Gets all background jobs captured by this spy.</summary>
@@ -233,6 +249,7 @@ public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
     public string Enqueue<T>(Expression<Func<T, Task>> methodCall)
     {
         MGuard.NotNull(methodCall);
+        _ = _ossJobSpy?.Enqueue(methodCall);
         return CaptureJob(typeof(T), methodCall, $"enqueue:{Guid.NewGuid():N}");
     }
 
@@ -240,6 +257,7 @@ public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
     public string Schedule<T>(Expression<Func<T, Task>> methodCall, DateTimeOffset enqueueAt)
     {
         MGuard.NotNull(methodCall);
+        _ = _ossJobSpy?.Schedule(methodCall, enqueueAt);
         return CaptureJob(typeof(T), methodCall, $"schedule:{enqueueAt:O}:{Guid.NewGuid():N}");
     }
 
@@ -248,6 +266,11 @@ public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
     {
         MGuard.NotEmpty(recurringJobId);
         MGuard.NotNull(methodCall);
+        if (!string.IsNullOrWhiteSpace(cronExpression))
+        {
+            _ossJobSpy?.AddOrUpdateRecurring(recurringJobId, methodCall, cronExpression);
+        }
+
         _ = CaptureJob(typeof(T), methodCall, $"recurring:{recurringJobId}:{cronExpression}");
     }
 
@@ -255,6 +278,7 @@ public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
     public void RemoveRecurring(string recurringJobId)
     {
         MGuard.NotEmpty(recurringJobId);
+        _ossJobSpy?.RemoveRecurring(recurringJobId);
     }
 
     private string CaptureJob<T>(Type jobType, Expression<Func<T, Task>> methodCall, string jobId)

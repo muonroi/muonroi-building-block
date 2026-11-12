@@ -346,6 +346,11 @@ public sealed class SensitiveLeakTraceStoreSpy(
     private readonly ITraceSessionStore? _innerStore = innerStore;
     private readonly ConcurrentDictionary<string, MTraceSessionRecord> _fallbackSessions = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Gets the inner application <see cref="ITraceSessionStore"/> wrapped by this spy, or <see langword="null"/> when none was registered by the host.
+    /// </summary>
+    public ITraceSessionStore? InnerStore => _innerStore;
+
     /// <inheritdoc />
     public Task SaveAsync(MTraceSessionRecord session, TimeSpan? ttl = null, CancellationToken ct = default)
     {
