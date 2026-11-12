@@ -1,0 +1,447 @@
+using Muonroi.SecurityTesting.Internal;
+
+namespace Muonroi.SecurityTesting.Reporting;
+
+/// <summary>
+/// Serializes an <see cref="MSecurityAuditReport"/> to OASIS Static Analysis Results Interchange Format
+/// (SARIF) v2.1.0 JSON with full OWASP API Security 2023, OWASP Top 10:2025, and CWE rule metadata.
+/// </summary>
+public sealed class SarifReportWriter
+{
+    private const string SarifSchemaUri = "https://json.schemastore.org/sarif-2.1.0.json";
+    private const string SarifVersion = "2.1.0";
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
+    private static readonly IReadOnlyList<SarifReportingDescriptor> CanonicalRules = BuildCanonicalRules();
+
+    private readonly IMLog<SarifReportWriter> _logger;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SarifReportWriter"/> class.
+    /// </summary>
+    /// <param name="logger">Optional Muonroi structured logger.</param>
+    public SarifReportWriter(IMLog<SarifReportWriter>? logger = null)
+    {
+        _logger = logger ?? FallbackNullMLog<SarifReportWriter>.Instance;
+    }
+
+    /// <summary>
+    /// Serializes <paramref name="report"/> to a SARIF v2.1.0 JSON string.
+    /// </summary>
+    /// <param name="report">The consolidated security audit report.</param>
+    /// <returns>Formatted SARIF v2.1.0 JSON text.</returns>
+    public string Serialize(MSecurityAuditReport report)
+    {
+        MGuard.NotNull(report);
+
+        string toolVersion = typeof(SarifReportWriter).Assembly.GetName().Version?.ToString() ?? "1.0.0";
+        List<SarifResult> results = report.Findings.Select(MapFindingToSarifResult).ToList();
+
+        SarifLogDocument sarif = new()
+        {
+            Schema = SarifSchemaUri,
+            Version = SarifVersion,
+            Runs =
+            [
+                new SarifRun
+                {
+                    Tool = new SarifTool
+                    {
+                        Driver = new SarifToolComponent
+                        {
+                            Name = "Muonroi.SecurityTesting",
+                            InformationUri = "https://github.com/muonroi/MuonroiBuildingBlock",
+                            Version = toolVersion,
+                            Rules = CanonicalRules
+                        }
+                    },
+                    Results = results,
+                    Properties = new Dictionary<string, object?>
+                    {
+                        ["applicationName"] = report.Graph.ApplicationName,
+                        ["generatedAtUtc"] = report.Graph.GeneratedAtUtc,
+                        ["totalEndpoints"] = report.Coverage.TotalEndpoints,
+                        ["boundaryMutationsExecuted"] = report.Coverage.BoundaryMutationsExecuted,
+                        ["personaProbesExecuted"] = report.Coverage.PersonaProbesExecuted,
+                        ["iastProbesExecuted"] = report.Coverage.IastProbesExecuted
+                    }
+                }
+            ]
+        };
+
+        return JsonSerializer.Serialize(sarif, JsonOptions);
+    }
+
+    /// <summary>
+    /// Serializes <paramref name="report"/> and writes the SARIF v2.1.0 JSON document to <paramref name="outputPath"/>.
+    /// </summary>
+    /// <param name="report">The consolidated security audit report.</param>
+    /// <param name="outputPath">Target file path.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    public async Task WriteToFileAsync(
+        MSecurityAuditReport report,
+        string outputPath,
+        CancellationToken cancellationToken = default)
+    {
+        MGuard.NotNull(report);
+        MGuard.NotEmpty(outputPath);
+
+        string fullPath = Path.GetFullPath(outputPath);
+        string? directory = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrWhiteSpace(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        string json = Serialize(report);
+        await File.WriteAllTextAsync(fullPath, json, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+
+        _logger.Info(
+            "[SarifReportWriter] Exported SARIF v2.1.0 report with {ResultCount} results to {OutputPath}.",
+            report.Findings.Count,
+            fullPath);
+    }
+
+    private static SarifResult MapFindingToSarifResult(MSecurityFinding finding)
+    {
+        List<SarifLogicalLocation> logicalLocations = [];
+
+        if (!string.IsNullOrWhiteSpace(finding.LocationType))
+        {
+            string fullyQualified = !string.IsNullOrWhiteSpace(finding.LocationMember)
+                ? $"{finding.LocationType}.{finding.LocationMember}"
+                : finding.LocationType;
+
+            logicalLocations.Add(new SarifLogicalLocation
+            {
+                Name = finding.LocationMember ?? finding.LocationType,
+                FullyQualifiedName = fullyQualified,
+                Kind = !string.IsNullOrWhiteSpace(finding.LocationMember) ? "member" : "type"
+            });
+        }
+        else if (!string.IsNullOrWhiteSpace(finding.LocationMember))
+        {
+            logicalLocations.Add(new SarifLogicalLocation
+            {
+                Name = finding.LocationMember,
+                FullyQualifiedName = finding.LocationMember,
+                Kind = "member"
+            });
+        }
+
+        if (!string.IsNullOrWhiteSpace(finding.EndpointId))
+        {
+            logicalLocations.Add(new SarifLogicalLocation
+            {
+                Name = finding.EndpointId,
+                FullyQualifiedName = finding.EndpointId,
+                Kind = "endpoint"
+            });
+        }
+
+        List<SarifSuppression>? suppressions = finding.IsSuppressedByBaseline
+            ?
+            [
+                new SarifSuppression
+                {
+                    Kind = "external",
+                    Justification = "Suppressed via security-baseline.json"
+                }
+            ]
+            : null;
+
+        return new SarifResult
+        {
+            RuleId = finding.RuleId,
+            Level = MapSeverityToSarifLevel(finding.Severity),
+            Message = new SarifMessage { Text = finding.Message },
+            Locations = logicalLocations.Count > 0
+                ? [new SarifLocation { LogicalLocations = logicalLocations }]
+                : [],
+            Suppressions = suppressions,
+            Properties = new Dictionary<string, object?>
+            {
+                ["endpointId"] = finding.EndpointId,
+                ["locationType"] = finding.LocationType,
+                ["locationMember"] = finding.LocationMember,
+                ["severity"] = finding.Severity.ToString(),
+                ["owaspApi2023"] = finding.OwaspApiCategory,
+                ["owaspTop10_2025"] = finding.OwaspTop10Category,
+                ["cwe"] = finding.CweId,
+                ["isRuntimeFinding"] = finding.IsRuntimeFinding,
+                ["evidence"] = finding.Evidence
+            }
+        };
+    }
+
+    private static string MapSeverityToSarifLevel(MSecuritySeverity severity) => severity switch
+    {
+        MSecuritySeverity.Critical or MSecuritySeverity.High => "error",
+        MSecuritySeverity.Medium or MSecuritySeverity.Low => "warning",
+        _ => "note"
+    };
+
+    private static IReadOnlyList<SarifReportingDescriptor> BuildCanonicalRules() =>
+    [
+        CreateRule(
+            MSecurityRuleIds.MSEC001,
+            "MissingEndpointAuthenticationOrPublicDeclaration",
+            "Endpoint lacks authentication/authorization gates without [MPublicEndpoint].",
+            "Every API endpoint must declare [Authorize], a Muonroi permission attribute, Mediator [MAuthorize], or an explicit [MPublicEndpoint(\"reason\")].",
+            "error",
+            "API5:2023",
+            "A01:2025",
+            "CWE-306"),
+        CreateRule(
+            MSecurityRuleIds.MSEC002,
+            "DirectDomainEntityTransportExposure",
+            "Endpoint binds or directly returns a domain MEntity on the HTTP transport boundary.",
+            "Binding MEntity directly enables Mass Assignment; returning MEntity with [MTraceSensitive] members leaks sensitive storage fields.",
+            "error",
+            "API3:2023",
+            "A01:2025",
+            "CWE-915"),
+        CreateRule(
+            MSecurityRuleIds.MSEC003,
+            "ValidationBoundaryDriftOrUnhandledServerCrash",
+            "DTO validation drifts from EF Core column constraints, lacks pagination bounds, or crashes with HTTP 5xx on boundary input.",
+            "Request DTO validation constraints and pagination bounds must align with EF Core relational column constraints and reject malformed inputs with 4xx.",
+            "warning",
+            "API4:2023",
+            "A10:2025",
+            "CWE-20"),
+        CreateRule(
+            MSecurityRuleIds.MSEC004,
+            "InsecureRuntimeSecurityPosture",
+            "Host runtime posture exposes public Swagger, allows external deep tracing in non-Development, or relaxes tenant claim enforcement.",
+            "Non-Development environments must restrict Swagger/OpenAPI, block external X-Muonroi-Trace deep headers, and enforce RequireTenantClaimForAuthenticatedUser.",
+            "warning",
+            "API8:2023",
+            "A02:2025",
+            "CWE-16"),
+        CreateRule(
+            MSecurityRuleIds.MSEC101,
+            "BrokenAuthenticationRuntimeBypass",
+            "Protected endpoint accepted an anonymous, expired, revoked, invalid-algorithm, or mismatched-tenant token.",
+            "Runtime authentication verification ensures protected endpoints strictly reject malformed, expired, revoked, or forged tokens.",
+            "error",
+            "API2:2023",
+            "A07:2025",
+            "CWE-287"),
+        CreateRule(
+            MSecurityRuleIds.MSEC102,
+            "BrokenFunctionLevelAuthorization",
+            "Endpoint permitted execution or side effects for a persona lacking required permissions or roles.",
+            "Function-level RBAC and permission bitmasks must reject unauthorized personas before mutating state or emitting side effects.",
+            "error",
+            "API5:2023",
+            "A01:2025",
+            "CWE-285"),
+        CreateRule(
+            MSecurityRuleIds.MSEC103,
+            "BrokenObjectLevelAuthorization",
+            "Cross-tenant or intra-tenant owner-scoped BOLA probe accessed or mutated another principal's resource.",
+            "Tenant isolation and [MOwnerScoped] ownership checks must prevent cross-tenant and cross-owner object access.",
+            "error",
+            "API1:2023",
+            "A01:2025",
+            "CWE-639"),
+        CreateRule(
+            MSecurityRuleIds.MSEC104,
+            "MassAssignmentProtectedColumnMutation",
+            "Over-posted JSON properties mutated protected tenant, ownership, or soft-delete entity columns.",
+            "Transport DTOs and entity mappers must ignore client-supplied TenantId, CreatorUserId, IsDeleted, and sensitive fields.",
+            "error",
+            "API3:2023",
+            "A01:2025",
+            "CWE-915"),
+        CreateRule(
+            MSecurityRuleIds.MSEC105,
+            "IastSqlOrExpressionInjectionSink",
+            "Unparameterized SQL command or dynamic rule expression sink received an unescaped canary taint token.",
+            "All SQL queries and dynamic rule evaluations must parameterize untrusted user input.",
+            "error",
+            "API8:2023",
+            "A05:2025",
+            "CWE-89"),
+        CreateRule(
+            MSecurityRuleIds.MSEC106,
+            "IastServerSideRequestForgerySink",
+            "Outbound HTTP sink received user-controlled taint or targeted loopback, link-local, or cloud metadata addresses.",
+            "Outbound HTTP connectors must validate schemes/hosts and block private, loopback, and link-local metadata IP ranges.",
+            "error",
+            "API7:2023",
+            "A01:2025",
+            "CWE-918"),
+        CreateRule(
+            MSecurityRuleIds.MSEC107,
+            "IastSensitiveDataLeakSink",
+            "Value of a [MTraceSensitive] property leaked to HTTP response, log sink, trace store, or message bus.",
+            "Fields marked [MTraceSensitive] must be redacted across HTTP responses, structured logs, diagnostic traces, and events.",
+            "error",
+            "API3:2023",
+            "A02:2025",
+            "CWE-200")
+    ];
+
+    private static SarifReportingDescriptor CreateRule(
+        string id,
+        string name,
+        string shortDescription,
+        string fullDescription,
+        string defaultLevel,
+        string owaspApi2023,
+        string owaspTop10_2025,
+        string cwe)
+    {
+        return new SarifReportingDescriptor
+        {
+            Id = id,
+            Name = name,
+            ShortDescription = new SarifMessage { Text = shortDescription },
+            FullDescription = new SarifMessage { Text = fullDescription },
+            HelpUri = $"https://docs.muonroi.com/security/rules/{id}",
+            DefaultConfiguration = new SarifReportingConfiguration { Level = defaultLevel },
+            Properties = new Dictionary<string, string>
+            {
+                ["owaspApi2023"] = owaspApi2023,
+                ["owaspTop10_2025"] = owaspTop10_2025,
+                ["cwe"] = cwe
+            }
+        };
+    }
+
+    private sealed class SarifLogDocument
+    {
+        [JsonPropertyName("$schema")]
+        public string Schema { get; init; } = string.Empty;
+
+        [JsonPropertyName("version")]
+        public string Version { get; init; } = string.Empty;
+
+        [JsonPropertyName("runs")]
+        public IReadOnlyList<SarifRun> Runs { get; init; } = [];
+    }
+
+    private sealed class SarifRun
+    {
+        [JsonPropertyName("tool")]
+        public SarifTool Tool { get; init; } = new();
+
+        [JsonPropertyName("results")]
+        public IReadOnlyList<SarifResult> Results { get; init; } = [];
+
+        [JsonPropertyName("properties")]
+        public Dictionary<string, object?>? Properties { get; init; }
+    }
+
+    private sealed class SarifTool
+    {
+        [JsonPropertyName("driver")]
+        public SarifToolComponent Driver { get; init; } = new();
+    }
+
+    private sealed class SarifToolComponent
+    {
+        [JsonPropertyName("name")]
+        public string Name { get; init; } = string.Empty;
+
+        [JsonPropertyName("informationUri")]
+        public string InformationUri { get; init; } = string.Empty;
+
+        [JsonPropertyName("version")]
+        public string Version { get; init; } = string.Empty;
+
+        [JsonPropertyName("rules")]
+        public IReadOnlyList<SarifReportingDescriptor> Rules { get; init; } = [];
+    }
+
+    private sealed class SarifReportingDescriptor
+    {
+        [JsonPropertyName("id")]
+        public string Id { get; init; } = string.Empty;
+
+        [JsonPropertyName("name")]
+        public string Name { get; init; } = string.Empty;
+
+        [JsonPropertyName("shortDescription")]
+        public SarifMessage ShortDescription { get; init; } = new();
+
+        [JsonPropertyName("fullDescription")]
+        public SarifMessage FullDescription { get; init; } = new();
+
+        [JsonPropertyName("helpUri")]
+        public string HelpUri { get; init; } = string.Empty;
+
+        [JsonPropertyName("defaultConfiguration")]
+        public SarifReportingConfiguration DefaultConfiguration { get; init; } = new();
+
+        [JsonPropertyName("properties")]
+        public Dictionary<string, string> Properties { get; init; } = [];
+    }
+
+    private sealed class SarifReportingConfiguration
+    {
+        [JsonPropertyName("level")]
+        public string Level { get; init; } = "warning";
+    }
+
+    private sealed class SarifResult
+    {
+        [JsonPropertyName("ruleId")]
+        public string RuleId { get; init; } = string.Empty;
+
+        [JsonPropertyName("level")]
+        public string Level { get; init; } = "warning";
+
+        [JsonPropertyName("message")]
+        public SarifMessage Message { get; init; } = new();
+
+        [JsonPropertyName("locations")]
+        public IReadOnlyList<SarifLocation> Locations { get; init; } = [];
+
+        [JsonPropertyName("suppressions")]
+        public IReadOnlyList<SarifSuppression>? Suppressions { get; init; }
+
+        [JsonPropertyName("properties")]
+        public Dictionary<string, object?>? Properties { get; init; }
+    }
+
+    private sealed class SarifMessage
+    {
+        [JsonPropertyName("text")]
+        public string Text { get; init; } = string.Empty;
+    }
+
+    private sealed class SarifLocation
+    {
+        [JsonPropertyName("logicalLocations")]
+        public IReadOnlyList<SarifLogicalLocation> LogicalLocations { get; init; } = [];
+    }
+
+    private sealed class SarifLogicalLocation
+    {
+        [JsonPropertyName("name")]
+        public string Name { get; init; } = string.Empty;
+
+        [JsonPropertyName("fullyQualifiedName")]
+        public string FullyQualifiedName { get; init; } = string.Empty;
+
+        [JsonPropertyName("kind")]
+        public string Kind { get; init; } = "member";
+    }
+
+    private sealed class SarifSuppression
+    {
+        [JsonPropertyName("kind")]
+        public string Kind { get; init; } = "external";
+
+        [JsonPropertyName("justification")]
+        public string? Justification { get; init; }
+    }
+}
