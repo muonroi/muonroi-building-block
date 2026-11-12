@@ -94,6 +94,56 @@ public class MGenericControllerTests
         response.Result.Should().NotBeNull();
     }
 
+    [Theory]
+    [InlineData(0, 10)]
+    [InlineData(-1, 10)]
+    [InlineData(int.MinValue, 10)]
+    [InlineData(1, 0)]
+    [InlineData(1, -5)]
+    [InlineData(1, 101)]
+    [InlineData(1, int.MaxValue)]
+    [InlineData(int.MaxValue, 100)]
+    public async Task Get_ShouldReturnBadRequest_WhenPaginationBoundsAreInvalid(int pageIndex, int pageSize)
+    {
+        TenantContext.CurrentTenantId = "tenant-1";
+        _tokenInfo.MultiTenantEnabled = true;
+
+        IActionResult result = await _controller.Get(pageIndex, pageSize, CancellationToken.None);
+
+        result.Should().BeOfType<BadRequestObjectResult>();
+        BadRequestObjectResult badRequest = (BadRequestObjectResult)result;
+        MResponse<object> response = (MResponse<object>)badRequest.Value!;
+        response.Error.Should().NotBeNull();
+        response.Error!.ErrorMessage.Should().NotBeNullOrWhiteSpace();
+    }
+
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(2, 1)]
+    [InlineData(1, 100)]
+    public async Task Get_ShouldReturnOk_WhenPaginationBoundsAreValid(int pageIndex, int pageSize)
+    {
+        List<TestEntity> entities =
+        [
+            new() { EntityId = Guid.NewGuid(), Name = "Item 1", TenantId = "tenant-1", CreationTime = DateTime.UtcNow.AddMinutes(-2) },
+            new() { EntityId = Guid.NewGuid(), Name = "Item 2", TenantId = "tenant-1", CreationTime = DateTime.UtcNow.AddMinutes(-1) },
+            new() { EntityId = Guid.NewGuid(), Name = "Item 3", TenantId = "tenant-1", CreationTime = DateTime.UtcNow }
+        ];
+        await _dbContext.TestEntities.AddRangeAsync(entities);
+        await _dbContext.SaveChangesAsync();
+
+        TenantContext.CurrentTenantId = "tenant-1";
+        _tokenInfo.MultiTenantEnabled = true;
+
+        IActionResult result = await _controller.Get(pageIndex, pageSize, CancellationToken.None);
+
+        result.Should().BeOfType<OkObjectResult>();
+        OkObjectResult okResult = (OkObjectResult)result;
+        MResponse<object> response = (MResponse<object>)okResult.Value!;
+        response.Error.Should().BeNull();
+        response.Result.Should().NotBeNull();
+    }
+
     [Fact]
     public async Task GetById_ShouldReturnOk_WhenEntityExists()
     {

@@ -4,6 +4,7 @@ namespace Muonroi.RuleEngine.DecisionTable.Web.Controllers;
 /// API endpoints for exporting decision tables.
 /// </summary>
 [ApiController]
+[Authorize]
 [Route("api/v1/decision-tables/{id}/export")]
 [Route("api/v1/rule-engine/decision-tables/{id}/export")]
 public sealed class DecisionTableExportController(

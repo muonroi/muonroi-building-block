@@ -20,6 +20,16 @@ public class MGenericController<TEntity, TDbContext>(
     private readonly bool _requireTenantClaimForAuthenticatedUser =
         configuration.GetValue("MultiTenantConfigs:RequireTenantClaimForAuthenticatedUser", true);
 
+    /// <summary>
+    /// Default maximum page size permitted for list queries.
+    /// </summary>
+    public const int MaxPageSize = 100;
+
+    /// <summary>
+    /// Gets the maximum page size permitted for <see cref="Get"/> requests.
+    /// </summary>
+    protected virtual int MaxAllowedPageSize => MaxPageSize;
+
     private RuleOrchestrator<CrudContext<TEntity>>? _ruleOrchestrator;
 
 /// <inheritdoc />
@@ -28,6 +38,29 @@ public class MGenericController<TEntity, TDbContext>(
         CancellationToken cancellationToken = default)
     {
         licenseGuard.EnsureValid("api.list", typeof(TEntity).Name);
+        if (pageIndex < 1)
+        {
+            MResponse<object> invalidPageResponse = new();
+            invalidPageResponse.SetError("PageIndex must be greater than or equal to 1.");
+            return BadRequest(invalidPageResponse);
+        }
+
+        int maxPageSize = MaxAllowedPageSize;
+        if (pageSize < 1 || pageSize > maxPageSize)
+        {
+            MResponse<object> invalidSizeResponse = new();
+            invalidSizeResponse.SetError($"PageSize must be between 1 and {maxPageSize}.");
+            return BadRequest(invalidSizeResponse);
+        }
+
+        long skipOffset = (long)(pageIndex - 1) * pageSize;
+        if (skipOffset > int.MaxValue)
+        {
+            MResponse<object> overflowResponse = new();
+            overflowResponse.SetError("Pagination offset exceeds maximum supported range.");
+            return BadRequest(overflowResponse);
+        }
+
         // Check permission
         if (!await CheckPermissionAsync("View", cancellationToken))
         {
@@ -37,7 +70,7 @@ public class MGenericController<TEntity, TDbContext>(
         IQueryable<TEntity> query = ApplyTenantFilter(dbContext.Set<TEntity>().AsNoTracking().Where(x => !x.IsDeleted));
         List<TEntity> items = await query
             .OrderByDescending(x => x.CreationTime)
-            .Skip((pageIndex - 1) * pageSize)
+            .Skip((int)skipOffset)
             .Take(pageSize)
             .ToListAsync(cancellationToken);
 

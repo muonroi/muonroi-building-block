@@ -4,6 +4,7 @@ namespace Muonroi.RuleEngine.DecisionTable.Web.Controllers;
 /// API endpoints for FEEL validation related to decision tables.
 /// </summary>
 [ApiController]
+[Authorize]
 [Route("api/v1/decision-tables/{id}/feel")]
 [Route("api/v1/rule-engine/decision-tables/{id}/feel")]
 public sealed class DecisionTableFeelController : ControllerBase
