@@ -1,3 +1,5 @@
+using Microsoft.AspNetCore.Authorization;
+
 namespace Muonroi.RuleEngine.CEP.Controllers;
 
 /// <summary>
@@ -5,6 +7,7 @@ namespace Muonroi.RuleEngine.CEP.Controllers;
 /// </summary>
 /// <param name="repository">CEP configuration repository.</param>
 [ApiController]
+[Authorize]
 [Route("api/v1/rule-engine/cep")]
 public sealed class CepController(ICepConfigRepository repository) : ControllerBase
 {

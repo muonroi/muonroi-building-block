@@ -1,3 +1,6 @@
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Hosting;
+
 namespace Muonroi.Mediator.Tests.Behaviours;
 
 public sealed class MDiagnosticsBehaviorTests
@@ -71,6 +74,143 @@ public sealed class MDiagnosticsBehaviorTests
         store.Saved.Should().ContainSingle();
     }
 
+    [Fact]
+    public async Task Handle_WhenClassMarkedMTraceSensitive_ShouldRedactRequestAndResponseBodies()
+    {
+        TestTraceContext traceContext = new();
+        TestTraceSessionStore store = new();
+        DefaultHttpContext httpContext = new();
+        httpContext.Request.Headers["X-Muonroi-Trace"] = "deep";
+
+        MDiagnosticsBehavior<ClassSensitiveRequest, ClassSensitiveResponse> sut = new(
+            new TestLog<MDiagnosticsBehavior<ClassSensitiveRequest, ClassSensitiveResponse>>(),
+            traceContext,
+            store,
+            CreateAccessor(),
+            new HttpContextAccessor { HttpContext = httpContext },
+            new FakeHostEnvironment("Development"));
+
+        ClassSensitiveResponse response = await sut.Handle(
+            new ClassSensitiveRequest("top-secret-password"),
+            () => Task.FromResult(new ClassSensitiveResponse("jwt-secret-token")),
+            CancellationToken.None);
+
+        response.Token.Should().Be("jwt-secret-token");
+        traceContext.Session.RecordedMessages.Should().Contain("Request body redacted (Sensitive)");
+        traceContext.Session.RecordedMessages.Should().Contain("Response body redacted (Sensitive)");
+        traceContext.Session.RecordedEntries.Should().AllSatisfy(e => e.Payload.Should().BeNull());
+    }
+
+    [Fact]
+    public async Task Handle_WhenPropertyMarkedMTraceSensitive_ShouldRedactSensitivePropertyAndPreserveNonSensitiveFields()
+    {
+        TestTraceContext traceContext = new();
+        TestTraceSessionStore store = new();
+        DefaultHttpContext httpContext = new();
+        httpContext.Request.Headers["X-Muonroi-Trace"] = "deep";
+
+        MDiagnosticsBehavior<PropertySensitiveRequest, PropertySensitiveResponse> sut = new(
+            new TestLog<MDiagnosticsBehavior<PropertySensitiveRequest, PropertySensitiveResponse>>(),
+            traceContext,
+            store,
+            CreateAccessor(),
+            new HttpContextAccessor { HttpContext = httpContext },
+            new FakeHostEnvironment("Development"));
+
+        PropertySensitiveRequest request = new()
+        {
+            Username = "alice",
+            Password = "super-secret-password",
+            Nested = new NestedCredentialsDto
+            {
+                Label = "primary-key",
+                ApiKey = "sk-live-9999"
+            }
+        };
+
+        PropertySensitiveResponse response = await sut.Handle(
+            request,
+            () => Task.FromResult(new PropertySensitiveResponse("alice", "refresh-token-xyz")),
+            CancellationToken.None);
+
+        response.RefreshToken.Should().Be("refresh-token-xyz");
+
+        object? capturedRequest = traceContext.Session.RecordedEntries
+            .Single(e => e.Message == "Request body captured").Payload;
+        IDictionary<string, object?> reqMap = capturedRequest.Should().BeAssignableTo<IDictionary<string, object?>>().Subject;
+        reqMap["Username"].Should().Be("alice");
+        reqMap["Password"].Should().Be("[REDACTED]");
+        IDictionary<string, object?> nestedMap = reqMap["Nested"].Should().BeAssignableTo<IDictionary<string, object?>>().Subject;
+        nestedMap["Label"].Should().Be("primary-key");
+        nestedMap["ApiKey"].Should().Be("[REDACTED]");
+
+        object? capturedResponse = traceContext.Session.RecordedEntries
+            .Single(e => e.Message == "Response body captured").Payload;
+        IDictionary<string, object?> respMap = capturedResponse.Should().BeAssignableTo<IDictionary<string, object?>>().Subject;
+        respMap["Username"].Should().Be("alice");
+        respMap["RefreshToken"].Should().Be("[REDACTED]");
+    }
+
+    [Fact]
+    public async Task Handle_ExternalTraceHeaderInProduction_ShouldIgnoreByDefault_AndHonorInDevelopmentOrExplicitOptIn()
+    {
+        DefaultHttpContext prodHttpContext = new();
+        prodHttpContext.Request.Headers["X-Muonroi-Trace"] = "deep";
+
+        // 1. Production + default options (AllowExternalTraceHeaderInNonDevelopment == false) -> ignored
+        TestTraceContext prodTraceContext = new();
+        TestTraceSessionStore prodStore = new();
+        MDiagnosticsBehavior<TestRequest, string> prodSut = new(
+            new TestLog<MDiagnosticsBehavior<TestRequest, string>>(),
+            prodTraceContext,
+            prodStore,
+            CreateAccessor(),
+            new HttpContextAccessor { HttpContext = prodHttpContext },
+            new FakeHostEnvironment("Production"),
+            new MDiagnosticsSecurityOptions { AllowExternalTraceHeaderInNonDevelopment = false });
+
+        string prodResult = await prodSut.Handle(new TestRequest("hello"), () => Task.FromResult("ok"), CancellationToken.None);
+
+        prodResult.Should().Be("ok");
+        prodTraceContext.BeginCalls.Should().Be(0);
+        prodStore.Saved.Should().BeEmpty();
+
+        // 2. Development + default options -> honored
+        TestTraceContext devTraceContext = new();
+        TestTraceSessionStore devStore = new();
+        MDiagnosticsBehavior<TestRequest, string> devSut = new(
+            new TestLog<MDiagnosticsBehavior<TestRequest, string>>(),
+            devTraceContext,
+            devStore,
+            CreateAccessor(),
+            new HttpContextAccessor { HttpContext = prodHttpContext },
+            new FakeHostEnvironment("Development"),
+            new MDiagnosticsSecurityOptions());
+
+        await devSut.Handle(new TestRequest("hello"), () => Task.FromResult("ok"), CancellationToken.None);
+
+        devTraceContext.BeginCalls.Should().Be(1);
+        devTraceContext.Session.IsLineTraceEnabled.Should().BeTrue();
+        devStore.Saved.Should().ContainSingle();
+
+        // 3. Production + explicit AllowExternalTraceHeaderInNonDevelopment = true -> honored
+        TestTraceContext optInTraceContext = new();
+        TestTraceSessionStore optInStore = new();
+        MDiagnosticsBehavior<TestRequest, string> optInSut = new(
+            new TestLog<MDiagnosticsBehavior<TestRequest, string>>(),
+            optInTraceContext,
+            optInStore,
+            CreateAccessor(),
+            new HttpContextAccessor { HttpContext = prodHttpContext },
+            new FakeHostEnvironment("Production"),
+            new MDiagnosticsSecurityOptions { AllowExternalTraceHeaderInNonDevelopment = true });
+
+        await optInSut.Handle(new TestRequest("hello"), () => Task.FromResult("ok"), CancellationToken.None);
+
+        optInTraceContext.BeginCalls.Should().Be(1);
+        optInStore.Saved.Should().ContainSingle();
+    }
+
     private static ISystemExecutionContextAccessor CreateAccessor()
     {
         SystemExecutionContextAccessor accessor = new();
@@ -79,6 +219,42 @@ public sealed class MDiagnosticsBehaviorTests
     }
 
     private sealed record TestRequest(string Value) : IRequest<string>;
+
+    [MTraceSensitive]
+    private sealed record ClassSensitiveRequest(string Secret) : IRequest<ClassSensitiveResponse>;
+
+    [MTraceSensitive]
+    private sealed record ClassSensitiveResponse(string Token);
+
+    private sealed class PropertySensitiveRequest : IRequest<PropertySensitiveResponse>
+    {
+        public string Username { get; init; } = string.Empty;
+
+        [MTraceSensitive]
+        public string Password { get; init; } = string.Empty;
+
+        public NestedCredentialsDto? Nested { get; init; }
+    }
+
+    private sealed class NestedCredentialsDto
+    {
+        public string Label { get; init; } = string.Empty;
+
+        [MTraceSensitive]
+        public string ApiKey { get; init; } = string.Empty;
+    }
+
+    private sealed record PropertySensitiveResponse(
+        string Username,
+        [MTraceSensitive] string RefreshToken);
+
+    private sealed class FakeHostEnvironment(string environmentName) : IHostEnvironment
+    {
+        public string EnvironmentName { get; set; } = environmentName;
+        public string ApplicationName { get; set; } = "Muonroi.Mediator.Tests";
+        public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
+        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+    }
 
     private sealed class TestTraceContext : IMTraceContext
     {
@@ -130,6 +306,7 @@ public sealed class MDiagnosticsBehaviorTests
         public bool LineTraceEnabledValue { get; set; }
         public string? FailedReason { get; private set; }
         public List<string> RecordedMessages { get; } = [];
+        public List<(string Message, object? Payload)> RecordedEntries { get; } = [];
 
         public IDisposable BeginNode(string name, MTraceNodeType type)
         {
@@ -139,6 +316,7 @@ public sealed class MDiagnosticsBehaviorTests
         public void Record(string message, object? payload = null)
         {
             RecordedMessages.Add(message);
+            RecordedEntries.Add((message, payload));
         }
 
         public void RecordFactSnapshot(string phase, IReadOnlyDictionary<string, object?> facts) { }

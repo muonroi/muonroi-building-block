@@ -4,6 +4,7 @@ namespace Muonroi.RuleEngine.DecisionTable.Web.Controllers;
 /// API endpoint for validating decision tables.
 /// </summary>
 [ApiController]
+[Authorize]
 [Route("api/v1/decision-tables/{id}/validate")]
 [Route("api/v1/rule-engine/decision-tables/{id}/validate")]
 public sealed class DecisionTableValidationController(
