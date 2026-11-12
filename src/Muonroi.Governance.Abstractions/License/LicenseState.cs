@@ -167,6 +167,10 @@ public static class FreeTierFeatures
         /// The Java Script Expressions.
         /// </summary>
         public const string JavaScriptExpressions = "js-expressions";
+        /// <summary>
+        /// The Security Runtime Audit.
+        /// </summary>
+        public const string SecurityRuntimeAudit = "security-runtime-audit";
     }
 
     /// <summary>

@@ -17,7 +17,8 @@ public static class FeatureTierMap
             [FreeTierFeatures.Premium.AuditTrail] = LicenseTier.Licensed,
             [FreeTierFeatures.Premium.AntiTampering] = LicenseTier.Licensed,
             [FreeTierFeatures.Premium.Connectors] = LicenseTier.Licensed,
-            [FreeTierFeatures.Premium.JavaScriptExpressions] = LicenseTier.Licensed
+            [FreeTierFeatures.Premium.JavaScriptExpressions] = LicenseTier.Licensed,
+            [FreeTierFeatures.Premium.SecurityRuntimeAudit] = LicenseTier.Licensed
         };
 
     /// <summary>
