@@ -1,0 +1,1064 @@
+using Muonroi.SecurityTesting.Enterprise.Iast;
+using Muonroi.SecurityTesting.Enterprise.Options;
+
+namespace Muonroi.SecurityTesting.Enterprise.Execution;
+
+/// <summary>
+/// Tracks concrete <see cref="DbContext"/> types registered in the host <see cref="IServiceCollection"/>
+/// so <c>MSEC104</c> Mass Assignment probes can inspect persisted entity state regardless of custom <see cref="DbContext"/> subclassing.
+/// </summary>
+internal sealed class RegisteredDbContextRegistry
+{
+    private readonly ConcurrentDictionary<Type, byte> _dbContextTypes = new();
+
+    public IReadOnlyCollection<Type> DbContextTypes => [.. _dbContextTypes.Keys];
+
+    public void Register(Type dbContextType)
+    {
+        if (typeof(DbContext).IsAssignableFrom(dbContextType) && !dbContextType.IsAbstract)
+        {
+            _dbContextTypes.TryAdd(dbContextType, 0);
+        }
+    }
+}
+
+/// <summary>
+/// Synthesizes valid DTO JSON payloads, substitutes route/query templates, harvests entity identifiers from producer responses,
+/// and inspects EF Core <see cref="DbContext"/> state for Mass Assignment (<c>MSEC104</c>).
+/// </summary>
+internal static class EndpointPayloadSynthesizer
+{
+    public const string HijackTenantValue = "tenant-hijack";
+    public const string SpoofedOwnerString = "spoofed-owner";
+    public static readonly Guid SpoofedOwnerGuid = Guid.Parse("99999999-9999-9999-9999-999999999999");
+
+    private static readonly string[] UrlFieldHints =
+    [
+        "url",
+        "uri",
+        "webhook",
+        "callback",
+        "endpoint",
+        "target",
+        "redirect",
+        "destination"
+    ];
+
+    public static bool IsPublicEndpoint(MApiSecurityEndpointNode endpoint) =>
+        endpoint.EndpointAuth.HasAllowAnonymous || endpoint.EndpointAuth.HasPublicEndpointAttribute;
+
+    public static bool HasRoleOrPermissionRequirements(MApiSecurityEndpointNode endpoint) =>
+        endpoint.EndpointAuth.Roles.Count > 0 ||
+        endpoint.EndpointAuth.Permissions.Count > 0 ||
+        (endpoint.Mediator is not null && (endpoint.Mediator.Roles.Count > 0 || endpoint.Mediator.Permissions.Count > 0));
+
+    public static bool HasEntityRouteParameter(MApiSecurityEndpointNode endpoint)
+    {
+        string template = endpoint.Transport.RouteTemplate;
+        if (!template.Contains('{', StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        foreach (string token in ExtractRouteTokens(template))
+        {
+            string paramName = ExtractTokenName(token);
+            if (!string.Equals(paramName, "tenantId", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(paramName, "tenant", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(paramName, "version", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static string NormalizeResourceBasePath(string routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return "/";
+        }
+
+        string[] segments = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        List<string> staticPrefix = [];
+        foreach (string seg in segments)
+        {
+            if (seg.StartsWith('{') && seg.EndsWith('}'))
+            {
+                string name = ExtractTokenName(seg[1..^1]);
+                if (string.Equals(name, "tenantId", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "tenant", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(name, "version", StringComparison.OrdinalIgnoreCase))
+                {
+                    staticPrefix.Add(seg);
+                    continue;
+                }
+
+                break;
+            }
+
+            staticPrefix.Add(seg);
+        }
+
+        return "/" + string.Join("/", staticPrefix);
+    }
+
+    public static string BuildRequestUri(
+        MApiSecurityEndpointNode endpoint,
+        EnterpriseSecurityAuditOptions options,
+        string? targetEntityId = null,
+        string? tenantRouteOverride = null,
+        IReadOnlyDictionary<string, string>? parameterOverrides = null)
+    {
+        string template = string.IsNullOrWhiteSpace(endpoint.Transport.RouteTemplate)
+            ? "/"
+            : endpoint.Transport.RouteTemplate;
+
+        if (!template.StartsWith('/'))
+        {
+            template = "/" + template;
+        }
+
+        StringBuilder pathBuilder = new();
+        int index = 0;
+        while (index < template.Length)
+        {
+            int openBrace = template.IndexOf('{', index);
+            if (openBrace < 0)
+            {
+                pathBuilder.Append(template, index, template.Length - index);
+                break;
+            }
+
+            pathBuilder.Append(template, index, openBrace - index);
+            int closeBrace = template.IndexOf('}', openBrace + 1);
+            if (closeBrace < 0)
+            {
+                pathBuilder.Append(template, openBrace, template.Length - openBrace);
+                break;
+            }
+
+            string rawToken = template[(openBrace + 1)..closeBrace];
+            string paramName = ExtractTokenName(rawToken);
+            string? constraint = ExtractTokenConstraint(rawToken);
+
+            string replacement = ResolveRouteSegmentValue(
+                endpoint,
+                paramName,
+                constraint,
+                options,
+                targetEntityId,
+                tenantRouteOverride,
+                parameterOverrides);
+
+            pathBuilder.Append(Uri.EscapeDataString(replacement));
+            index = closeBrace + 1;
+        }
+
+        List<string> queryPairs = [];
+        HashSet<string> emittedQueryNames = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (MApiParameterDescriptor param in endpoint.Transport.Parameters)
+        {
+            if (!string.Equals(param.Source, "Query", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (parameterOverrides is not null && parameterOverrides.TryGetValue(param.Name, out string? overridden))
+            {
+                queryPairs.Add($"{Uri.EscapeDataString(param.Name)}={Uri.EscapeDataString(overridden)}");
+                emittedQueryNames.Add(param.Name);
+            }
+            else if (!param.IsOptional)
+            {
+                string defaultVal = SynthesizeScalarString(param.Name, param.TypeName);
+                queryPairs.Add($"{Uri.EscapeDataString(param.Name)}={Uri.EscapeDataString(defaultVal)}");
+                emittedQueryNames.Add(param.Name);
+            }
+        }
+
+        if (parameterOverrides is not null)
+        {
+            foreach (KeyValuePair<string, string> kvp in parameterOverrides)
+            {
+                if (!emittedQueryNames.Contains(kvp.Key) && !RouteContainsParameter(template, kvp.Key))
+                {
+                    queryPairs.Add($"{Uri.EscapeDataString(kvp.Key)}={Uri.EscapeDataString(kvp.Value)}");
+                }
+            }
+        }
+
+        string builtPath = pathBuilder.ToString();
+        return queryPairs.Count == 0
+            ? builtPath
+            : $"{builtPath}?{string.Join("&", queryPairs)}";
+    }
+
+    public static bool MethodSupportsBody(string httpMethod) =>
+        string.Equals(httpMethod, "POST", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(httpMethod, "PUT", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(httpMethod, "PATCH", StringComparison.OrdinalIgnoreCase);
+
+    public static JsonObject? BuildJsonPayload(
+        MApiSecurityEndpointNode endpoint,
+        EnterpriseSecurityAuditOptions options,
+        SensitiveLeakLogSpy leakSpy,
+        IReadOnlyDictionary<string, JsonNode?>? propertyOverrides = null)
+    {
+        if (!MethodSupportsBody(endpoint.Transport.HttpMethod))
+        {
+            return null;
+        }
+
+        Type? bodyType = ResolveClrType(endpoint.Transport.RequestBodyTypeName);
+        if (bodyType is null &&
+            endpoint.ValidationAndStorage.FieldConstraints.Count == 0 &&
+            propertyOverrides is null &&
+            !endpoint.Transport.Parameters.Any(static p => string.Equals(p.Source, "Body", StringComparison.OrdinalIgnoreCase)))
+        {
+            return new JsonObject();
+        }
+
+        HashSet<string> sensitiveNames = CollectSensitivePropertyNames(endpoint, bodyType);
+        JsonObject root = bodyType is not null
+            ? BuildJsonObjectForType(bodyType, endpoint, options, leakSpy, sensitiveNames, depth: 0)
+            : BuildJsonObjectFromMetadata(endpoint, options, leakSpy, sensitiveNames);
+
+        if (propertyOverrides is not null)
+        {
+            foreach (KeyValuePair<string, JsonNode?> overrideEntry in propertyOverrides)
+            {
+                SetPropertyCaseInsensitive(root, overrideEntry.Key, overrideEntry.Value?.DeepClone());
+            }
+        }
+
+        return root;
+    }
+
+    public static IReadOnlyList<string> DiscoverStringBodyProperties(MApiSecurityEndpointNode endpoint)
+    {
+        HashSet<string> names = new(StringComparer.OrdinalIgnoreCase);
+        Type? bodyType = ResolveClrType(endpoint.Transport.RequestBodyTypeName);
+        if (bodyType is not null)
+        {
+            foreach (PropertyInfo prop in bodyType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (prop.PropertyType == typeof(string) || prop.PropertyType == typeof(Uri))
+                {
+                    names.Add(JsonNamingPolicy.CamelCase.ConvertName(prop.Name));
+                }
+            }
+        }
+
+        foreach (MFieldConstraintDescriptor field in endpoint.ValidationAndStorage.FieldConstraints)
+        {
+            if (field.TypeName.Contains("String", StringComparison.OrdinalIgnoreCase) ||
+                field.TypeName.Contains("Uri", StringComparison.OrdinalIgnoreCase))
+            {
+                string leaf = field.FieldPath.Split('.').Last();
+                if (!string.IsNullOrWhiteSpace(leaf))
+                {
+                    names.Add(JsonNamingPolicy.CamelCase.ConvertName(leaf));
+                }
+            }
+        }
+
+        return [.. names];
+    }
+
+    public static IReadOnlyList<string> DiscoverStringQueryOrRouteParameters(MApiSecurityEndpointNode endpoint)
+    {
+        List<string> names = [];
+        foreach (MApiParameterDescriptor param in endpoint.Transport.Parameters)
+        {
+            bool isQueryOrRoute =
+                string.Equals(param.Source, "Query", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(param.Source, "Route", StringComparison.OrdinalIgnoreCase);
+
+            if (!isQueryOrRoute)
+            {
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(param.TypeName) ||
+                param.TypeName.Contains("String", StringComparison.OrdinalIgnoreCase) ||
+                param.TypeName.Contains("Uri", StringComparison.OrdinalIgnoreCase))
+            {
+                // Skip constrained route parameters like {id:guid} or {id:int}.
+                if (string.Equals(param.Source, "Route", StringComparison.OrdinalIgnoreCase) &&
+                    HasNonStringRouteConstraint(endpoint.Transport.RouteTemplate, param.Name))
+                {
+                    continue;
+                }
+
+                names.Add(param.Name);
+            }
+        }
+
+        return names;
+    }
+
+    public static bool LooksLikeUrlField(string fieldName) =>
+        UrlFieldHints.Any(hint => fieldName.Contains(hint, StringComparison.OrdinalIgnoreCase));
+
+    public static HashSet<string> CollectSensitivePropertyNames(MApiSecurityEndpointNode endpoint, Type? bodyType = null)
+    {
+        HashSet<string> result = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string name in endpoint.ValidationAndStorage.SensitivePropertyNames)
+        {
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                result.Add(name.Trim());
+            }
+        }
+
+        foreach (MFieldConstraintDescriptor constraint in endpoint.ValidationAndStorage.FieldConstraints.Where(static c => c.IsSensitive))
+        {
+            string leaf = constraint.FieldPath.Split('.').Last();
+            if (!string.IsNullOrWhiteSpace(leaf))
+            {
+                result.Add(leaf);
+            }
+        }
+
+        foreach (MApiParameterDescriptor param in endpoint.Transport.Parameters.Where(static p => p.IsSensitive))
+        {
+            if (!string.IsNullOrWhiteSpace(param.Name))
+            {
+                result.Add(param.Name);
+            }
+        }
+
+        Type? resolvedBody = bodyType ?? ResolveClrType(endpoint.Transport.RequestBodyTypeName);
+        CollectSensitiveFromClrType(resolvedBody, result);
+        CollectSensitiveFromClrType(ResolveClrType(endpoint.Transport.ResponseTypeName), result);
+        CollectSensitiveFromClrType(ResolveClrType(endpoint.ValidationAndStorage.MappedEntityTypeName), result);
+
+        return result;
+    }
+
+    public static string? TryHarvestEntityId(HttpResponseMessage response, string? responseBody)
+    {
+        if (!string.IsNullOrWhiteSpace(responseBody))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(responseBody);
+                string? extracted = ExtractIdFromJsonElement(doc.RootElement);
+                if (!string.IsNullOrWhiteSpace(extracted))
+                {
+                    return extracted;
+                }
+            }
+            catch (JsonException)
+            {
+                // Response may be plain text rather than JSON; continue to Location header inspection.
+            }
+        }
+
+        Uri? location = response.Headers.Location;
+        if (location is not null)
+        {
+            string rawLocation = location.OriginalString.TrimEnd('/');
+            int slash = rawLocation.LastIndexOf('/');
+            if (slash >= 0 && slash + 1 < rawLocation.Length)
+            {
+                string tail = rawLocation[(slash + 1)..];
+                int qIndex = tail.IndexOf('?');
+                if (qIndex >= 0)
+                {
+                    tail = tail[..qIndex];
+                }
+
+                if (!string.IsNullOrWhiteSpace(tail))
+                {
+                    return Uri.UnescapeDataString(tail);
+                }
+            }
+        }
+
+        return null;
+    }
+
+    public static bool IsMeaningfulBolaResponse(string httpMethod, HttpStatusCode statusCode, string? responseBody)
+    {
+        int code = (int)statusCode;
+        if (code is < 200 or >= 300)
+        {
+            return false;
+        }
+
+        if (!string.Equals(httpMethod, "GET", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(responseBody))
+            {
+                return true;
+            }
+
+            return !IsExplicitNullOrEmptyEnvelope(responseBody);
+        }
+
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        return !IsExplicitNullOrEmptyEnvelope(responseBody);
+    }
+
+    public static Type? ResolveClrType(string? fullTypeName)
+    {
+        if (string.IsNullOrWhiteSpace(fullTypeName))
+        {
+            return null;
+        }
+
+        Type? direct = Type.GetType(fullTypeName, throwOnError: false);
+        if (direct is not null)
+        {
+            return direct;
+        }
+
+        foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (assembly.IsDynamic)
+            {
+                continue;
+            }
+
+            Type? candidate = assembly.GetType(fullTypeName, throwOnError: false);
+            if (candidate is not null)
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    public static IReadOnlyList<DbContext> ResolveScopedDbContexts(IServiceProvider scopedServices)
+    {
+        List<DbContext> contexts = [];
+        HashSet<DbContext> unique = new(ReferenceEqualityComparer.Instance);
+
+        void TryAddContext(DbContext? ctx)
+        {
+            if (ctx is not null && unique.Add(ctx))
+            {
+                contexts.Add(ctx);
+            }
+        }
+
+        RegisteredDbContextRegistry? registry = scopedServices.GetService<RegisteredDbContextRegistry>();
+        if (registry is not null)
+        {
+            foreach (Type dbType in registry.DbContextTypes)
+            {
+                TryAddContext(scopedServices.GetService(dbType) as DbContext);
+            }
+        }
+
+        TryAddContext(scopedServices.GetService<DbContext>());
+        TryAddContext(scopedServices.GetService<Muonroi.Data.EntityFrameworkCore.Entity.MDbContext>());
+
+        foreach (Type candidateDbType in DiscoverLoadedDbContextTypes())
+        {
+            TryAddContext(scopedServices.GetService(candidateDbType) as DbContext);
+        }
+
+        return contexts;
+    }
+
+    private static IReadOnlyList<Type> DiscoverLoadedDbContextTypes()
+    {
+        List<Type> result = [];
+        foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (assembly.IsDynamic)
+            {
+                continue;
+            }
+
+            string? asmName = assembly.GetName().Name;
+            if (asmName is not null &&
+                (asmName.StartsWith("System.", StringComparison.Ordinal) ||
+                 asmName.StartsWith("Microsoft.", StringComparison.Ordinal) ||
+                 asmName.StartsWith("xunit", StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            Type[] types;
+            try
+            {
+                types = assembly.GetTypes();
+            }
+            catch (ReflectionTypeLoadException ex)
+            {
+                types = [.. ex.Types.OfType<Type>()];
+            }
+
+            foreach (Type type in types)
+            {
+                if (!type.IsAbstract &&
+                    !type.ContainsGenericParameters &&
+                    typeof(DbContext).IsAssignableFrom(type))
+                {
+                    result.Add(type);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private static bool IsExplicitNullOrEmptyEnvelope(string responseBody)
+    {
+        string trimmed = responseBody.Trim();
+        if (string.Equals(trimmed, "null", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "[]", StringComparison.Ordinal) ||
+            string.Equals(trimmed, "{}", StringComparison.Ordinal) ||
+            string.Equals(trimmed, "false", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Null)
+            {
+                return true;
+            }
+
+            if (root.ValueKind == JsonValueKind.Array && root.GetArrayLength() == 0)
+            {
+                return true;
+            }
+
+            if (root.ValueKind == JsonValueKind.Object)
+            {
+                foreach (string wrapperKey in new[] { "data", "result", "item", "items" })
+                {
+                    if (TryGetPropertyIgnoreCase(root, wrapperKey, out JsonElement child))
+                    {
+                        if (child.ValueKind == JsonValueKind.Null)
+                        {
+                            return true;
+                        }
+
+                        if (child.ValueKind == JsonValueKind.Array && child.GetArrayLength() == 0)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        return false;
+    }
+
+    private static string? ExtractIdFromJsonElement(JsonElement element)
+    {
+        if (element.ValueKind is JsonValueKind.String)
+        {
+            return element.GetString();
+        }
+
+        if (element.ValueKind is JsonValueKind.Number)
+        {
+            return element.GetRawText();
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        foreach (string key in new[] { "id", "entityId" })
+        {
+            if (TryGetPropertyIgnoreCase(element, key, out JsonElement idProp))
+            {
+                string? val = ScalarJsonElementToString(idProp);
+                if (!string.IsNullOrWhiteSpace(val))
+                {
+                    return val;
+                }
+            }
+        }
+
+        foreach (string envelope in new[] { "data", "result", "value", "item" })
+        {
+            if (TryGetPropertyIgnoreCase(element, envelope, out JsonElement child))
+            {
+                string? nested = ExtractIdFromJsonElement(child);
+                if (!string.IsNullOrWhiteSpace(nested))
+                {
+                    return nested;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ScalarJsonElementToString(JsonElement element)
+    {
+        return element.ValueKind switch
+        {
+            JsonValueKind.String => element.GetString(),
+            JsonValueKind.Number => element.GetRawText(),
+            _ => null
+        };
+    }
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
+    {
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = prop.Value;
+                return true;
+            }
+        }
+
+        value = default;
+        return false;
+    }
+
+    private static void CollectSensitiveFromClrType(Type? type, HashSet<string> target)
+    {
+        if (type is null)
+        {
+            return;
+        }
+
+        bool classSensitive = type.GetCustomAttribute<MTraceSensitiveAttribute>(inherit: true) is not null;
+        foreach (PropertyInfo prop in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (classSensitive || prop.GetCustomAttribute<MTraceSensitiveAttribute>(inherit: true) is not null)
+            {
+                target.Add(prop.Name);
+            }
+        }
+    }
+
+    private static JsonObject BuildJsonObjectForType(
+        Type type,
+        MApiSecurityEndpointNode endpoint,
+        EnterpriseSecurityAuditOptions options,
+        SensitiveLeakLogSpy leakSpy,
+        HashSet<string> sensitiveNames,
+        int depth)
+    {
+        JsonObject obj = new();
+        if (depth > 2)
+        {
+            return obj;
+        }
+
+        foreach (PropertyInfo prop in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (!prop.CanRead || prop.GetIndexParameters().Length > 0)
+            {
+                continue;
+            }
+
+            // Skip auto-generated audit/soft-delete columns during normal valid baseline seeding.
+            if (string.Equals(prop.Name, nameof(MEntity.IsDeleted), StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(prop.Name, nameof(MEntity.DeletionTime), StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(prop.Name, nameof(MEntity.DeletedDateTs), StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(prop.Name, nameof(MEntity.DeletedUserId), StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(prop.Name, nameof(MEntity.DomainEvents), StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            // Skip Id/EntityId on POST so database identity / server generation runs cleanly.
+            if (string.Equals(endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) &&
+                (string.Equals(prop.Name, "Id", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(prop.Name, "EntityId", StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            string jsonName = JsonNamingPolicy.CamelCase.ConvertName(prop.Name);
+            MFieldConstraintDescriptor? constraint = endpoint.ValidationAndStorage.FieldConstraints
+                .FirstOrDefault(c => string.Equals(c.FieldPath.Split('.').Last(), prop.Name, StringComparison.OrdinalIgnoreCase));
+
+            if (sensitiveNames.Contains(prop.Name) && (prop.PropertyType == typeof(string) || prop.PropertyType == typeof(object)))
+            {
+                string canary = leakSpy.TrackSensitiveCanary(prop.Name, options.SensitiveCanaryValue);
+                obj[jsonName] = canary;
+                continue;
+            }
+
+            JsonNode? synthesized = SynthesizePropertyNode(prop.Name, prop.PropertyType, constraint, endpoint, options, leakSpy, sensitiveNames, depth);
+            if (synthesized is not null)
+            {
+                obj[jsonName] = synthesized;
+            }
+        }
+
+        return obj;
+    }
+
+    private static JsonObject BuildJsonObjectFromMetadata(
+        MApiSecurityEndpointNode endpoint,
+        EnterpriseSecurityAuditOptions options,
+        SensitiveLeakLogSpy leakSpy,
+        HashSet<string> sensitiveNames)
+    {
+        JsonObject obj = new();
+        foreach (MFieldConstraintDescriptor constraint in endpoint.ValidationAndStorage.FieldConstraints)
+        {
+            string propName = constraint.FieldPath.Split('.').Last();
+            if (string.IsNullOrWhiteSpace(propName))
+            {
+                continue;
+            }
+
+            string jsonName = JsonNamingPolicy.CamelCase.ConvertName(propName);
+            if (sensitiveNames.Contains(propName) || constraint.IsSensitive)
+            {
+                obj[jsonName] = leakSpy.TrackSensitiveCanary(propName, options.SensitiveCanaryValue);
+                continue;
+            }
+
+            obj[jsonName] = SynthesizeConstrainedStringOrNumber(propName, constraint, options);
+        }
+
+        return obj;
+    }
+
+    private static JsonNode? SynthesizePropertyNode(
+        string propName,
+        Type rawType,
+        MFieldConstraintDescriptor? constraint,
+        MApiSecurityEndpointNode endpoint,
+        EnterpriseSecurityAuditOptions options,
+        SensitiveLeakLogSpy leakSpy,
+        HashSet<string> sensitiveNames,
+        int depth)
+    {
+        Type propType = Nullable.GetUnderlyingType(rawType) ?? rawType;
+
+        if (propType == typeof(string))
+        {
+            if (string.Equals(propName, "TenantId", StringComparison.OrdinalIgnoreCase))
+            {
+                return options.TenantAId;
+            }
+
+            return SynthesizeStringValue(propName, constraint);
+        }
+
+        if (propType == typeof(bool))
+        {
+            return false;
+        }
+
+        if (propType == typeof(int) || propType == typeof(long) || propType == typeof(short) || propType == typeof(byte))
+        {
+            long numeric = (long)ComputeValidDecimal(constraint);
+            return numeric;
+        }
+
+        if (propType == typeof(decimal) || propType == typeof(double) || propType == typeof(float))
+        {
+            decimal dec = ComputeValidDecimal(constraint);
+            return dec;
+        }
+
+        if (propType == typeof(Guid))
+        {
+            if (string.Equals(propName, nameof(MEntity.CreatorUserId), StringComparison.OrdinalIgnoreCase) &&
+                Guid.TryParse(options.UserAId, out Guid ownerGuid))
+            {
+                return ownerGuid.ToString();
+            }
+
+            return "22222222-2222-2222-2222-222222222222";
+        }
+
+        if (propType == typeof(DateTime) || propType == typeof(DateTimeOffset))
+        {
+            return DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+        }
+
+        if (propType == typeof(Uri))
+        {
+            return "https://example.invalid/callback";
+        }
+
+        if (propType.IsEnum)
+        {
+            Array values = Enum.GetValues(propType);
+            return values.Length > 0 ? Convert.ToInt32(values.GetValue(0), CultureInfo.InvariantCulture) : 0;
+        }
+
+        if (typeof(System.Collections.IEnumerable).IsAssignableFrom(propType) && propType != typeof(string))
+        {
+            return new JsonArray();
+        }
+
+        if (propType.IsClass && propType != typeof(object))
+        {
+            return BuildJsonObjectForType(propType, endpoint, options, leakSpy, sensitiveNames, depth + 1);
+        }
+
+        return null;
+    }
+
+    private static JsonNode SynthesizeConstrainedStringOrNumber(
+        string propName,
+        MFieldConstraintDescriptor constraint,
+        EnterpriseSecurityAuditOptions options)
+    {
+        if (constraint.TypeName.Contains("Int", StringComparison.OrdinalIgnoreCase) ||
+            constraint.TypeName.Contains("Decimal", StringComparison.OrdinalIgnoreCase) ||
+            constraint.TypeName.Contains("Double", StringComparison.OrdinalIgnoreCase))
+        {
+            return ComputeValidDecimal(constraint);
+        }
+
+        if (constraint.TypeName.Contains("Boolean", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (string.Equals(propName, "TenantId", StringComparison.OrdinalIgnoreCase))
+        {
+            return options.TenantAId;
+        }
+
+        return SynthesizeStringValue(propName, constraint);
+    }
+
+    private static string SynthesizeStringValue(string propName, MFieldConstraintDescriptor? constraint)
+    {
+        if (constraint?.IsEmail == true || propName.Contains("email", StringComparison.OrdinalIgnoreCase))
+        {
+            return "security.audit@muonroi.test";
+        }
+
+        if (LooksLikeUrlField(propName))
+        {
+            return "https://example.invalid/webhook";
+        }
+
+        string candidate = $"muonroi-{propName.ToLowerInvariant()}-seed";
+        if (constraint?.MinLength is int minLen && candidate.Length < minLen)
+        {
+            candidate = candidate.PadRight(minLen, 'a');
+        }
+
+        if (constraint?.MaxLength is int maxLen && maxLen > 0 && candidate.Length > maxLen)
+        {
+            candidate = candidate[..maxLen];
+        }
+
+        return candidate;
+    }
+
+    private static decimal ComputeValidDecimal(MFieldConstraintDescriptor? constraint)
+    {
+        decimal value = 10m;
+        if (constraint is null)
+        {
+            return value;
+        }
+
+        if (constraint.GreaterThan.HasValue && value <= constraint.GreaterThan.Value)
+        {
+            value = constraint.GreaterThan.Value + 1m;
+        }
+
+        if (constraint.GreaterThanOrEqual.HasValue && value < constraint.GreaterThanOrEqual.Value)
+        {
+            value = constraint.GreaterThanOrEqual.Value;
+        }
+
+        if (constraint.LessThan.HasValue && value >= constraint.LessThan.Value)
+        {
+            value = constraint.LessThan.Value - 1m;
+        }
+
+        if (constraint.LessThanOrEqual.HasValue && value > constraint.LessThanOrEqual.Value)
+        {
+            value = constraint.LessThanOrEqual.Value;
+        }
+
+        return value;
+    }
+
+    private static void SetPropertyCaseInsensitive(JsonObject obj, string propertyName, JsonNode? value)
+    {
+        string? existingKey = obj
+            .Select(static kvp => kvp.Key)
+            .FirstOrDefault(k => string.Equals(k, propertyName, StringComparison.OrdinalIgnoreCase));
+
+        string keyToUse = existingKey ?? JsonNamingPolicy.CamelCase.ConvertName(propertyName);
+        obj[keyToUse] = value;
+    }
+
+    private static string ResolveRouteSegmentValue(
+        MApiSecurityEndpointNode endpoint,
+        string paramName,
+        string? constraint,
+        EnterpriseSecurityAuditOptions options,
+        string? targetEntityId,
+        string? tenantRouteOverride,
+        IReadOnlyDictionary<string, string>? parameterOverrides)
+    {
+        if (parameterOverrides is not null && parameterOverrides.TryGetValue(paramName, out string? customVal))
+        {
+            return customVal;
+        }
+
+        if (string.Equals(paramName, "tenantId", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(paramName, "tenant", StringComparison.OrdinalIgnoreCase))
+        {
+            return tenantRouteOverride ?? options.TenantAId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(targetEntityId))
+        {
+            string ownerParam = endpoint.EndpointAuth.OwnerRouteParameterName ?? "id";
+            if (string.Equals(paramName, ownerParam, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(paramName, "id", StringComparison.OrdinalIgnoreCase) ||
+                paramName.EndsWith("Id", StringComparison.OrdinalIgnoreCase))
+            {
+                return targetEntityId;
+            }
+        }
+
+        MApiParameterDescriptor? descriptor = endpoint.Transport.Parameters
+            .FirstOrDefault(p => string.Equals(p.Name, paramName, StringComparison.OrdinalIgnoreCase));
+
+        return SynthesizeScalarString(paramName, constraint ?? descriptor?.TypeName);
+    }
+
+    private static string SynthesizeScalarString(string paramName, string? typeOrConstraint)
+    {
+        if (!string.IsNullOrWhiteSpace(typeOrConstraint))
+        {
+            if (typeOrConstraint.Contains("guid", StringComparison.OrdinalIgnoreCase))
+            {
+                return "44444444-4444-4444-4444-444444444444";
+            }
+
+            if (typeOrConstraint.Contains("int", StringComparison.OrdinalIgnoreCase) ||
+                typeOrConstraint.Contains("long", StringComparison.OrdinalIgnoreCase))
+            {
+                return "1";
+            }
+        }
+
+        if (paramName.Contains("page", StringComparison.OrdinalIgnoreCase))
+        {
+            return "1";
+        }
+
+        return "seed-1";
+    }
+
+    private static IEnumerable<string> ExtractRouteTokens(string routeTemplate)
+    {
+        int idx = 0;
+        while (idx < routeTemplate.Length)
+        {
+            int open = routeTemplate.IndexOf('{', idx);
+            if (open < 0)
+            {
+                yield break;
+            }
+
+            int close = routeTemplate.IndexOf('}', open + 1);
+            if (close < 0)
+            {
+                yield break;
+            }
+
+            yield return routeTemplate[(open + 1)..close];
+            idx = close + 1;
+        }
+    }
+
+    private static bool RouteContainsParameter(string routeTemplate, string paramName)
+    {
+        foreach (string token in ExtractRouteTokens(routeTemplate))
+        {
+            if (string.Equals(ExtractTokenName(token), paramName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasNonStringRouteConstraint(string routeTemplate, string paramName)
+    {
+        foreach (string token in ExtractRouteTokens(routeTemplate))
+        {
+            if (string.Equals(ExtractTokenName(token), paramName, StringComparison.OrdinalIgnoreCase))
+            {
+                string? constraint = ExtractTokenConstraint(token);
+                if (!string.IsNullOrWhiteSpace(constraint) &&
+                    !string.Equals(constraint, "alpha", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static string ExtractTokenName(string rawToken)
+    {
+        string trimmed = rawToken.TrimStart('*');
+        int colon = trimmed.IndexOf(':');
+        if (colon >= 0)
+        {
+            trimmed = trimmed[..colon];
+        }
+
+        int eq = trimmed.IndexOf('=');
+        if (eq >= 0)
+        {
+            trimmed = trimmed[..eq];
+        }
+
+        return trimmed.TrimEnd('?');
+    }
+
+    private static string? ExtractTokenConstraint(string rawToken)
+    {
+        int colon = rawToken.IndexOf(':');
+        if (colon < 0 || colon + 1 >= rawToken.Length)
+        {
+            return null;
+        }
+
+        string remainder = rawToken[(colon + 1)..];
+        int eq = remainder.IndexOf('=');
+        if (eq >= 0)
+        {
+            remainder = remainder[..eq];
+        }
+
+        return remainder.TrimEnd('?');
+    }
+}
