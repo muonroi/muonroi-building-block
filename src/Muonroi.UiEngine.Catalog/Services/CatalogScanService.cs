@@ -25,12 +25,14 @@ public sealed class CatalogScanService(
         {
             cancellationToken.ThrowIfCancellationRequested();
             ControllerActionDescriptor? action = api.ActionDescriptor as ControllerActionDescriptor;
-            IEnumerable<object> metadata = action?.EndpointMetadata ?? [];
+            IReadOnlyList<object> metadata = CollectEndpointMetadata(action);
 
             List<IAuthorizeData> authorizeData = [.. metadata.OfType<IAuthorizeData>()];
             bool allowAnonymous = metadata.OfType<IAllowAnonymous>().Any();
-            bool allowAnonymousWithoutTenant = metadata.Any(x =>
+            bool allowAnonymousWithoutTenant = metadata.Any(static x =>
                 string.Equals(x.GetType().Name, "AllowAnonymousWithoutTenantAttribute", StringComparison.OrdinalIgnoreCase));
+            (bool isPublicEndpoint, string? publicEndpointReason) = ResolvePublicEndpointMetadata(metadata);
+            bool isOwnerScoped = ResolveOwnerScopedMetadata(metadata);
 
             ApiParameterDescription? bodyParameter = api.ParameterDescriptions.FirstOrDefault(x =>
                 x.Source == BindingSource.Body || string.Equals(x.Source?.Id, "Body", StringComparison.OrdinalIgnoreCase));
@@ -57,6 +59,12 @@ public sealed class CatalogScanService(
                     api.ActionDescriptor.DisplayName);
             }
 
+            List<string> permissions = ExtractPermissions(
+                metadata,
+                method,
+                controllerName,
+                action?.ControllerTypeInfo?.AsType());
+
             descriptors.Add(new MUiEngineCatalogApiDescriptor
             {
                 Route = route,
@@ -65,9 +73,14 @@ public sealed class CatalogScanService(
                 ActionName = actionName,
                 RequestType = bodyParameter?.Type?.FullName ?? bodyParameter?.ModelMetadata?.ModelType?.FullName,
                 ResponseType = successResponse?.Type?.FullName,
-                AuthSchemes = CollectCsvValues(authorizeData.Select(x => x.AuthenticationSchemes)),
-                Policies = CollectCsvValues(authorizeData.Select(x => x.Policy)),
-                RequiresTenantId = !allowAnonymous && !allowAnonymousWithoutTenant
+                AuthSchemes = CollectCsvValues(authorizeData.Select(static x => x.AuthenticationSchemes)),
+                Policies = CollectCsvValues(authorizeData.Select(static x => x.Policy)),
+                Roles = CollectCsvValues(authorizeData.Select(static x => x.Roles)),
+                Permissions = permissions,
+                IsPublicEndpoint = isPublicEndpoint,
+                PublicEndpointReason = publicEndpointReason,
+                IsOwnerScoped = isOwnerScoped,
+                RequiresTenantId = !allowAnonymous && !allowAnonymousWithoutTenant && !isPublicEndpoint
             });
         }
 
@@ -200,8 +213,13 @@ public sealed class CatalogScanService(
     /// <inheritdoc/>
     public async Task<MUiEngineCatalogGraph> BuildGraphAsync(CancellationToken cancellationToken = default)
     {
+        IReadOnlyList<MUiEngineCatalogApiDescriptor> apis = await ScanApisAsync(cancellationToken);
         IReadOnlyList<MUiEngineCatalogBinding> bindings = await BuildBindingsAsync(cancellationToken);
         IReadOnlyList<MUiEngineCatalogRuleDescriptor> rules = await ScanRulesAsync(cancellationToken);
+
+        Dictionary<string, MUiEngineCatalogApiDescriptor> apisByNodeId = apis
+            .GroupBy(static api => BuildEndpointNodeId(api.HttpMethod, api.Route), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static group => group.Key, static group => group.First(), StringComparer.OrdinalIgnoreCase);
 
         Dictionary<string, MUiEngineCatalogGraphNode> nodes = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> edgeKeys = new(StringComparer.OrdinalIgnoreCase);
@@ -211,6 +229,8 @@ public sealed class CatalogScanService(
         {
             cancellationToken.ThrowIfCancellationRequested();
             string endpointNodeId = BuildEndpointNodeId(binding.HttpMethod, binding.EndpointRoute);
+            _ = apisByNodeId.TryGetValue(endpointNodeId, out MUiEngineCatalogApiDescriptor? apiDescriptor);
+
             nodes[endpointNodeId] = new MUiEngineCatalogGraphNode
             {
                 Id = endpointNodeId,
@@ -221,7 +241,16 @@ public sealed class CatalogScanService(
                     ["route"] = binding.EndpointRoute,
                     ["httpMethod"] = binding.HttpMethod,
                     ["contextType"] = binding.ContextType,
-                    ["workflowName"] = binding.WorkflowName
+                    ["workflowName"] = binding.WorkflowName,
+                    ["permissions"] = apiDescriptor is { Permissions.Count: > 0 }
+                        ? string.Join(",", apiDescriptor.Permissions)
+                        : string.Empty,
+                    ["roles"] = apiDescriptor is { Roles.Count: > 0 }
+                        ? string.Join(",", apiDescriptor.Roles)
+                        : string.Empty,
+                    ["isPublicEndpoint"] = (apiDescriptor?.IsPublicEndpoint ?? false) ? "true" : "false",
+                    ["publicEndpointReason"] = apiDescriptor?.PublicEndpointReason,
+                    ["isOwnerScoped"] = (apiDescriptor?.IsOwnerScoped ?? false) ? "true" : "false"
                 }
             };
 
@@ -341,14 +370,22 @@ public sealed class CatalogScanService(
         {
             return ActivatorUtilities.GetServiceOrCreateInstance(serviceProvider, ruleType);
         }
-        catch
+        catch (Exception diEx)
         {
+            logger.Debug(
+                "CatalogScan could not resolve rule via DI for {RuleType}: {Error}",
+                ruleType.FullName ?? ruleType.Name,
+                diEx.Message);
             try
             {
                 return Activator.CreateInstance(ruleType, nonPublic: true);
             }
-            catch
+            catch (Exception activatorEx)
             {
+                logger.Debug(
+                    "CatalogScan could not instantiate rule via Activator for {RuleType}: {Error}",
+                    ruleType.FullName ?? ruleType.Name,
+                    activatorEx.Message);
                 return null;
             }
         }
@@ -581,7 +618,201 @@ public sealed class CatalogScanService(
         return [];
     }
 
-    private static IEnumerable<Type> GetLoadableTypes(Assembly assembly)
+    private static IReadOnlyList<object> CollectEndpointMetadata(ControllerActionDescriptor? action)
+    {
+        if (action is null)
+        {
+            return [];
+        }
+
+        List<object> items = [];
+
+        if (action.ControllerTypeInfo is not null)
+        {
+            foreach (object attr in action.ControllerTypeInfo.GetCustomAttributes(inherit: true))
+            {
+                items.Add(attr);
+            }
+        }
+
+        if (action.MethodInfo is not null)
+        {
+            foreach (object attr in action.MethodInfo.GetCustomAttributes(inherit: true))
+            {
+                items.Add(attr);
+            }
+        }
+
+        if (action.EndpointMetadata is not null)
+        {
+            foreach (object meta in action.EndpointMetadata)
+            {
+                if (meta is not null && !items.Any(existing => ReferenceEquals(existing, meta)))
+                {
+                    items.Add(meta);
+                }
+            }
+        }
+
+        return items;
+    }
+
+    private static (bool IsPublicEndpoint, string? Reason) ResolvePublicEndpointMetadata(IReadOnlyList<object> metadata)
+    {
+        bool found = false;
+        string? reason = null;
+
+        foreach (object item in metadata)
+        {
+            if (item is MPublicEndpointAttribute typedAttr)
+            {
+                found = true;
+                reason = typedAttr.Reason;
+                continue;
+            }
+
+            if (string.Equals(item.GetType().Name, nameof(MPublicEndpointAttribute), StringComparison.Ordinal))
+            {
+                found = true;
+                reason = ReadStringProperty(item, nameof(MPublicEndpointAttribute.Reason));
+            }
+        }
+
+        return (found, reason);
+    }
+
+    private static bool ResolveOwnerScopedMetadata(IReadOnlyList<object> metadata)
+    {
+        foreach (object item in metadata)
+        {
+            if (item is MOwnerScopedAttribute ||
+                string.Equals(item.GetType().Name, nameof(MOwnerScopedAttribute), StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static List<string> ExtractPermissions(
+        IReadOnlyList<object> metadata,
+        string httpMethod,
+        string controllerName,
+        Type? controllerType)
+    {
+        List<string?> collected = [];
+
+        foreach (object item in metadata)
+        {
+            Type attrType = item.GetType();
+
+            if (string.Equals(attrType.Name, "AuthorizePermissionAttribute", StringComparison.Ordinal))
+            {
+                collected.Add(ReadStringProperty(item, "PermissionKey"));
+                continue;
+            }
+
+            if (string.Equals(attrType.Name, "GenericCrudPermissionAttribute", StringComparison.Ordinal))
+            {
+                bool skip = attrType.GetProperty("SkipPermissionCheck", BindingFlags.Public | BindingFlags.Instance)
+                    ?.GetValue(item) is true;
+                if (!skip)
+                {
+                    collected.Add(ResolveGenericCrudPermission(item, attrType, httpMethod, controllerName, controllerType));
+                }
+
+                continue;
+            }
+
+            Type? closedPermAttrType = FindClosedPermissionAttributeType(attrType);
+            if (closedPermAttrType is not null)
+            {
+                object? requiredPerm = closedPermAttrType
+                    .GetProperty("RequiredPermission", BindingFlags.Public | BindingFlags.Instance)
+                    ?.GetValue(item);
+                collected.Add(requiredPerm?.ToString());
+            }
+        }
+
+        return CollectCsvValues(collected);
+    }
+
+    private static string ResolveGenericCrudPermission(
+        object crudAttribute,
+        Type attrType,
+        string httpMethod,
+        string controllerName,
+        Type? controllerType)
+    {
+        (string operation, string explicitPropName) = httpMethod switch
+        {
+            "GET" => ("View", "ReadPermission"),
+            "POST" => ("Create", "CreatePermission"),
+            "PUT" or "PATCH" => ("Update", "UpdatePermission"),
+            "DELETE" => ("Delete", "DeletePermission"),
+            _ => ("View", "ReadPermission")
+        };
+
+        string? explicitPerm = attrType
+            .GetProperty(explicitPropName, BindingFlags.Public | BindingFlags.Instance)
+            ?.GetValue(crudAttribute) as string;
+        if (!string.IsNullOrWhiteSpace(explicitPerm))
+        {
+            return explicitPerm.Trim();
+        }
+
+        string? configuredPrefix = attrType
+            .GetProperty("PermissionPrefix", BindingFlags.Public | BindingFlags.Instance)
+            ?.GetValue(crudAttribute) as string;
+        string prefix = !string.IsNullOrWhiteSpace(configuredPrefix)
+            ? configuredPrefix.Trim()
+            : FindGenericControllerEntityName(controllerType)
+                ?? (!string.IsNullOrWhiteSpace(controllerName) ? controllerName.Trim() : "Resource");
+
+        return $"{prefix}.{operation}";
+    }
+
+    private static string? FindGenericControllerEntityName(Type? controllerType)
+    {
+        Type? current = controllerType?.BaseType;
+        while (current is not null && current != typeof(object))
+        {
+            if (current.IsGenericType)
+            {
+                Type firstArg = current.GetGenericArguments()[0];
+                if (firstArg.IsClass)
+                {
+                    return firstArg.Name.EndsWith("Entity", StringComparison.Ordinal) && firstArg.Name.Length > "Entity".Length
+                        ? firstArg.Name[..^"Entity".Length]
+                        : firstArg.Name;
+                }
+            }
+
+            current = current.BaseType;
+        }
+
+        return null;
+    }
+
+    private static Type? FindClosedPermissionAttributeType(Type attrType)
+    {
+        Type? current = attrType;
+        while (current is not null && current != typeof(object))
+        {
+            if (current.IsGenericType &&
+                string.Equals(current.GetGenericTypeDefinition().Name, "PermissionAttribute`1", StringComparison.Ordinal))
+            {
+                return current;
+            }
+
+            current = current.BaseType;
+        }
+
+        return null;
+    }
+
+    private IEnumerable<Type> GetLoadableTypes(Assembly assembly)
     {
         try
         {
@@ -589,10 +820,18 @@ public sealed class CatalogScanService(
         }
         catch (ReflectionTypeLoadException ex)
         {
+            logger.Debug(
+                "CatalogScan partial type load in assembly {Assembly}: {Error}",
+                assembly.FullName ?? assembly.GetName().Name ?? "UnknownAssembly",
+                ex.Message);
             return ex.Types.OfType<Type>();
         }
-        catch
+        catch (Exception ex)
         {
+            logger.Debug(
+                "CatalogScan could not inspect assembly {Assembly}: {Error}",
+                assembly.FullName ?? assembly.GetName().Name ?? "UnknownAssembly",
+                ex.Message);
             return [];
         }
     }

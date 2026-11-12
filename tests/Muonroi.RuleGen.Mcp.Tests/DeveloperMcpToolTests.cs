@@ -394,14 +394,81 @@ public sealed class DeveloperMcpToolTests
             .Select(item => item.GetString())
             .Where(x => !string.IsNullOrWhiteSpace(x))
             .Cast<string>()];
+        string[] commercialPackages = [.. ossBoundaryPayload.GetProperty("commercial").EnumerateArray()
+            .Select(item => item.GetString())
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Cast<string>()];
         string[] ruleGenTools = [.. toolingPayload.GetProperty("ruleGen").EnumerateArray()
             .Select(item => item.GetString())
             .Where(x => !string.IsNullOrWhiteSpace(x))
             .Cast<string>()];
+        string[] securityPackages = [.. toolingPayload.GetProperty("securityPackages").EnumerateArray()
+            .Select(item => item.GetProperty("PackageId").GetString())
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Cast<string>()];
 
         Assert.Contains("Muonroi.RuleEngine.Abstractions", ossPackages);
+        Assert.Contains("Muonroi.SecurityTesting", ossPackages);
+        Assert.Contains("Muonroi.SecurityTesting.Enterprise", commercialPackages);
         Assert.Contains("watch", ruleGenTools);
+        Assert.Contains("security-audit", ruleGenTools);
         Assert.Contains("feel translate", ruleGenTools);
+        Assert.Contains("Muonroi.SecurityTesting", securityPackages);
+        Assert.Contains("Muonroi.SecurityTesting.Enterprise", securityPackages);
+    }
+
+    [Fact]
+    public async Task SecurityAuditTool_AuditsSecurityGraph_AndWritesSarifReport()
+    {
+        using TestWorkspace workspace = new();
+        _ = workspace.WriteFile(
+            "graph.json",
+            """
+            {
+              "applicationName": "McpSecuritySample",
+              "posture": {
+                "environmentName": "Production",
+                "swaggerExposedPublicly": false,
+                "deepTraceHeaderAllowedInNonDevelopment": false,
+                "requireTenantClaimForAuthenticatedUser": true
+              },
+              "endpoints": [
+                {
+                  "endpointId": "GET /api/v1/health",
+                  "transport": {
+                    "httpMethod": "GET",
+                    "routeTemplate": "/api/v1/health",
+                    "controllerTypeName": "Sample.HealthController",
+                    "actionMethodName": "Get"
+                  },
+                  "endpointAuth": {
+                    "hasPublicEndpointAttribute": true,
+                    "publicEndpointReason": "Health probe",
+                    "requiresTenantIsolation": false
+                  }
+                }
+              ]
+            }
+            """);
+
+        SecurityAuditTool auditTool = new(_jsonService, new ConsoleIsolationRunner());
+        string payload = await auditTool.ExecuteAsync(
+            graphFile: "graph.json",
+            output: "audit.sarif.json",
+            proliferate: true,
+            maxScenarios: 3,
+            brainProvider: "synthetic",
+            workingDirectory: workspace.RootPath,
+            ct: CancellationToken.None);
+
+        JsonElement result = JsonSerializer.Deserialize<JsonElement>(payload);
+        string outputPath = result.GetProperty("OutputPath").GetString() ?? string.Empty;
+        string scenariosPath = result.GetProperty("ScenariosOutputPath").GetString() ?? string.Empty;
+
+        Assert.Equal(0, result.GetProperty("ExitCode").GetInt32());
+        Assert.True(result.GetProperty("Passed").GetBoolean());
+        Assert.True(File.Exists(outputPath));
+        Assert.True(File.Exists(scenariosPath));
     }
 
     [Fact]

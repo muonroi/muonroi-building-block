@@ -38,6 +38,12 @@ internal sealed record RuleGenWatchResult(
     DateTime? LastRunAtUtc,
     IReadOnlyList<string> Files);
 
+internal sealed record RuleGenSecurityAuditResult(
+    int ExitCode,
+    bool Passed,
+    string OutputPath,
+    string? ScenariosOutputPath);
+
 internal sealed record DecisionTableImportResult(
     string TableName,
     int RowCount,
@@ -94,6 +100,13 @@ internal sealed record EcosystemRuleDescriptor(
     IReadOnlyList<string> ExemptFiles,
     string ExemptComment,
     string SuggestedFix);
+
+internal sealed record EcosystemPackageDescriptor(
+    string PackageId,
+    string Tier,
+    string License,
+    string Description,
+    IReadOnlyList<string> Capabilities);
 
 internal sealed record WrapperSuggestionResult(
     string Original,

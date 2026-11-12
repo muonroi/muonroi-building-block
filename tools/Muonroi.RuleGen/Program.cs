@@ -28,6 +28,7 @@ internal static class Program
                 "split" => await SplitCommand.RunAsync(context),
                 "watch" => await WatchCommand.RunAsync(context),
                 "proliferate" => await ProliferateCommand.RunAsync(context),
+                "security-audit" => await SecurityAuditCommand.RunAsync(context),
                 "help" or "--help" or "-h" => PrintHelp(),
                 _ => Fail($"Unknown command '{command}'.")
             };

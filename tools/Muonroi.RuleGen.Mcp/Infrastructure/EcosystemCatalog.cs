@@ -2,6 +2,22 @@ namespace Muonroi.RuleGen.Mcp.Infrastructure;
 
 internal static class EcosystemCatalog
 {
+    public static IReadOnlyList<EcosystemPackageDescriptor> SecurityPackages { get; } =
+    [
+        new(
+            "Muonroi.SecurityTesting",
+            "OSS",
+            "Apache-2.0",
+            "Runtime and static security coverage engine extracting five-layer MApiSecurityGraph, StaticPolicyAuditor (MSEC001-MSEC004), SecurityBaselineStore ratchets, ValidationCoverageRunner, and SARIF v2.1.0 reporting.",
+            ["MSEC001", "MSEC002", "MSEC003", "MSEC004", "MApiSecurityGraph", "SarifReportWriter", "SecurityBaselineStore"]),
+        new(
+            "Muonroi.SecurityTesting.Enterprise",
+            "Commercial",
+            "Muonroi Commercial License",
+            "Enterprise runtime security plugin adding 7-persona BOLA/BFLA probes, Mass Assignment verification, SQL/SSRF/sensitive-leak IAST sink spies (MSEC101-MSEC107), and compliance evidence packs.",
+            ["MSEC101", "MSEC102", "MSEC103", "MSEC104", "MSEC105", "MSEC106", "MSEC107", "SecurityComplianceEvidenceExporter"])
+    ];
+
     public static IReadOnlyList<EcosystemRuleDescriptor> Rules { get; } =
     [
         new(
