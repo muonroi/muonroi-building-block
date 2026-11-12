@@ -28,7 +28,7 @@ using Muonroi.SecurityTesting.Enterprise.Iast;
 
 namespace Muonroi.SecurityTesting.Enterprise.Tests;
 
-public sealed class EnterpriseRuntimeAuditIntegrationTests
+public sealed class EnterpriseRuntimeAuditEndToEndTests
 {
     private const string JwtSigningSecret = "EnterpriseIntegrationTestJwtSigningSecretKey_2026!";
     private const string JwtIssuer = "muonroi-enterprise-test";

@@ -168,6 +168,7 @@ jobs:
             "src/Muonroi.Rules"
             "src/Muonroi.Tenancy.SiteProfile.Grpc"
             "src/Muonroi.AspNetCore.RuleEngine"
+            "src/Muonroi.SecurityTesting"
             # Shared projects (in both OSS and Commercial)
             "src/Muonroi.BackgroundJobs.Hangfire"
             "src/Muonroi.BackgroundJobs.Quartz"
@@ -194,6 +195,7 @@ jobs:
             "src/Muonroi.UiEngine.Catalog"
             # Commercial-only projects
             "src/Muonroi.Governance.Enterprise"
+            "src/Muonroi.SecurityTesting.Enterprise"
             "src/Muonroi.AuthZ"
             "src/Muonroi.Integration.Connectors"
             "src/Muonroi.Integration.Persistence"
@@ -235,6 +237,7 @@ jobs:
           # Commercial packages that also go to the private GitHub Packages feed
           COMMERCIAL_PACKAGES=(
             "Muonroi.Governance.Enterprise"
+            "Muonroi.SecurityTesting.Enterprise"
             "Muonroi.AuthZ"
             "Muonroi.Caching.Redis"
             "Muonroi.Messaging.MassTransit"
