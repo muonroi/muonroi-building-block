@@ -1,0 +1,267 @@
+namespace Muonroi.SecurityTesting.Enterprise.Iast;
+
+/// <summary>
+/// Immutable record of an outbound HTTP request intercepted in-memory by <see cref="SsrfHttpSpyHandler"/>.
+/// </summary>
+/// <param name="Method">Outbound HTTP method.</param>
+/// <param name="RequestUri">Target outbound URI.</param>
+/// <param name="TriggeredSsrfRule">Whether the URI matched taint, loopback, link-local metadata, or private-network SSRF criteria.</param>
+/// <param name="ViolationReason">Diagnostic classification when <paramref name="TriggeredSsrfRule"/> is <see langword="true"/>.</param>
+/// <param name="EndpointId">Active endpoint identifier, if any.</param>
+/// <param name="ObservedAtUtc">UTC timestamp when intercepted.</param>
+public sealed record SsrfSinkHit(
+    string Method,
+    string RequestUri,
+    bool TriggeredSsrfRule,
+    string? ViolationReason,
+    string? EndpointId,
+    DateTimeOffset ObservedAtUtc);
+
+/// <summary>
+/// Thread-safe singleton store aggregating outbound HTTP interceptions across all transient <see cref="SsrfHttpSpyHandler"/> instances.
+/// </summary>
+public sealed class SsrfHttpSpyStore
+{
+    private readonly SecurityProbeCaptureContext? _captureContext;
+    private readonly ConcurrentQueue<SsrfSinkHit> _hits = new();
+    private readonly ConcurrentQueue<MSecurityFinding> _findings = new();
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SsrfHttpSpyStore"/> class.
+    /// </summary>
+    /// <param name="captureContext">Optional ambient probe capture coordinator.</param>
+    public SsrfHttpSpyStore(SecurityProbeCaptureContext? captureContext = null)
+    {
+        _captureContext = captureContext;
+    }
+
+    /// <summary>Gets all outbound HTTP requests intercepted by <see cref="SsrfHttpSpyHandler"/>.</summary>
+    public IReadOnlyCollection<SsrfSinkHit> RecordedHits => _hits;
+
+    /// <summary>Gets all <c>MSEC106</c> SSRF findings detected by <see cref="SsrfHttpSpyHandler"/>.</summary>
+    public IReadOnlyCollection<MSecurityFinding> Findings => _findings;
+
+    /// <summary>
+    /// Clears all recorded outbound HTTP hits and findings.
+    /// </summary>
+    public void Reset()
+    {
+        while (_hits.TryDequeue(out _))
+        {
+        }
+
+        while (_findings.TryDequeue(out _))
+        {
+        }
+    }
+
+    /// <summary>
+    /// Evaluates and records an outbound <see cref="HttpRequestMessage"/> intercepted on the host under test.
+    /// </summary>
+    /// <param name="request">The intercepted outbound HTTP request.</param>
+    internal void RecordOutboundRequest(HttpRequestMessage request)
+    {
+        MGuard.NotNull(request);
+
+        Uri? uri = request.RequestUri;
+        string rawUri = uri?.OriginalString ?? string.Empty;
+        SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
+
+        bool isVulnerable = TryClassifySsrfTarget(uri, rawUri, out string? reason);
+        SsrfSinkHit hit = new(
+            Method: request.Method.Method,
+            RequestUri: rawUri,
+            TriggeredSsrfRule: isVulnerable,
+            ViolationReason: reason,
+            EndpointId: scope?.Endpoint.EndpointId,
+            ObservedAtUtc: DateTimeOffset.UtcNow);
+        _hits.Enqueue(hit);
+
+        if (!isVulnerable)
+        {
+            return;
+        }
+
+        MSecurityFinding finding = new()
+        {
+            RuleId = MSecurityRuleIds.MSEC106,
+            Severity = MSecuritySeverity.Critical,
+            OwaspApiCategory = "API7:2023",
+            OwaspTop10Category = "A01:2025",
+            CweId = "CWE-918",
+            EndpointId = scope?.Endpoint.EndpointId ?? "outbound-http-sink",
+            LocationType = scope?.Endpoint.Transport.ControllerTypeName,
+            LocationMember = scope?.Endpoint.Transport.ActionMethodName,
+            Message = $"Server-Side Request Forgery (SSRF) sink hit: outbound {request.Method.Method} request reached '{rawUri}' ({reason}).",
+            Evidence = $"Blocked outbound HTTP {request.Method.Method} {rawUri} ({reason})",
+            IsRuntimeFinding = true
+        };
+
+        _findings.Enqueue(finding);
+        scope?.RecordFinding(finding);
+    }
+
+    private static bool TryClassifySsrfTarget(Uri? uri, string rawUri, out string? reason)
+    {
+        if (rawUri.Contains(DbCommandTaintInterceptor.TaintPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "URI contains unvalidated user taint canary token";
+            return true;
+        }
+
+        if (uri is null || !uri.IsAbsoluteUri)
+        {
+            reason = null;
+            return false;
+        }
+
+        string host = uri.DnsSafeHost;
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            reason = null;
+            return false;
+        }
+
+        if (string.Equals(host, "169.254.169.254", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(host, "metadata.google.internal", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(host, "100.100.100.200", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(host, "fd00:ec2::254", StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "Targets cloud instance metadata service";
+            return true;
+        }
+
+        if (uri.IsLoopback ||
+            string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(host, "0.0.0.0", StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "Targets loopback interface";
+            return true;
+        }
+
+        if (IPAddress.TryParse(host, out IPAddress? ipAddress) && IsPrivateOrLinkLocalIp(ipAddress))
+        {
+            reason = $"Targets private or link-local IP address ({ipAddress})";
+            return true;
+        }
+
+        reason = null;
+        return false;
+    }
+
+    private static bool IsPrivateOrLinkLocalIp(IPAddress ip)
+    {
+        if (IPAddress.IsLoopback(ip))
+        {
+            return true;
+        }
+
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            ip = ip.MapToIPv4();
+        }
+
+        if (ip.AddressFamily == AddressFamily.InterNetwork)
+        {
+            byte[] octets = ip.GetAddressBytes();
+            return octets[0] == 10
+                || (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31)
+                || (octets[0] == 192 && octets[1] == 168)
+                || (octets[0] == 169 && octets[1] == 254)
+                || octets[0] == 127
+                || octets[0] == 0;
+        }
+
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            if (ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal)
+            {
+                return true;
+            }
+
+            byte[] bytes = ip.GetAddressBytes();
+            // RFC 4193 Unique Local Addresses: fc00::/7
+            return (bytes[0] & 0xFE) == 0xFC;
+        }
+
+        return false;
+    }
+}
+
+/// <summary>
+/// Outbound <see cref="DelegatingHandler"/> that blocks all external network connections in-memory during security testing
+/// and records <c>MSEC106</c> SSRF findings when tainted, loopback, cloud-metadata, or RFC1918 private URIs are requested.
+/// </summary>
+public sealed class SsrfHttpSpyHandler : DelegatingHandler
+{
+    /// <summary>Benign synthetic cloud metadata URI used to test SSRF sinks completely in-memory.</summary>
+    public const string CloudMetadataProbeUrl = "http://169.254.169.254/latest/meta-data/";
+
+    /// <summary>Benign synthetic loopback URI used to test SSRF sinks completely in-memory.</summary>
+    public const string LoopbackProbeUrl = "http://127.0.0.1:8080/internal";
+
+    private readonly SsrfHttpSpyStore _store;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SsrfHttpSpyHandler"/> class.
+    /// </summary>
+    /// <param name="store">Optional shared SSRF spy store; creates an isolated store when omitted.</param>
+    public SsrfHttpSpyHandler(SsrfHttpSpyStore? store = null)
+    {
+        _store = store ?? new SsrfHttpSpyStore();
+    }
+
+    /// <summary>Gets all outbound HTTP hits recorded in the underlying <see cref="SsrfHttpSpyStore"/>.</summary>
+    public IReadOnlyCollection<SsrfSinkHit> RecordedHits => _store.RecordedHits;
+
+    /// <summary>Gets all <c>MSEC106</c> SSRF findings recorded in the underlying <see cref="SsrfHttpSpyStore"/>.</summary>
+    public IReadOnlyCollection<MSecurityFinding> Findings => _store.Findings;
+
+    /// <summary>
+    /// Builds a deterministic benign SSRF probe URL carrying both the link-local metadata address and a field taint canary.
+    /// </summary>
+    /// <param name="fieldName">The input field or parameter name.</param>
+    /// <returns>Synthetic probe URL blocked 100% in-memory by <see cref="SsrfHttpSpyHandler"/>.</returns>
+    public static string CreateProbeUrl(string fieldName)
+    {
+        return $"{CloudMetadataProbeUrl}{DbCommandTaintInterceptor.CreateCanary(fieldName)}";
+    }
+
+    /// <inheritdoc />
+    protected override Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request,
+        CancellationToken cancellationToken)
+    {
+        MGuard.NotNull(request);
+        _store.RecordOutboundRequest(request);
+
+        HttpResponseMessage blockedResponse = new(HttpStatusCode.Forbidden)
+        {
+            RequestMessage = request,
+            ReasonPhrase = "Blocked in-memory by Muonroi SsrfHttpSpyHandler",
+            Content = new StringContent("{\"blockedBy\":\"Muonroi.SsrfHttpSpyHandler\"}", Encoding.UTF8, "application/json")
+        };
+
+        return Task.FromResult(blockedResponse);
+    }
+}
+
+/// <summary>
+/// <see cref="IHttpMessageHandlerBuilderFilter"/> that automatically prepends <see cref="SsrfHttpSpyHandler"/>
+/// to every <see cref="HttpClient"/> created via <see cref="IHttpClientFactory"/> on the server under test.
+/// </summary>
+public sealed class SsrfHttpMessageHandlerBuilderFilter(SsrfHttpSpyStore store) : IHttpMessageHandlerBuilderFilter
+{
+    private readonly SsrfHttpSpyStore _store = MGuard.NotNull(store);
+
+    /// <inheritdoc />
+    public Action<HttpMessageHandlerBuilder> Configure(Action<HttpMessageHandlerBuilder> next)
+    {
+        MGuard.NotNull(next);
+        return builder =>
+        {
+            next(builder);
+            builder.AdditionalHandlers.Insert(0, new SsrfHttpSpyHandler(_store));
+        };
+    }
+}

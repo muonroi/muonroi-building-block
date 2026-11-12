@@ -1,0 +1,66 @@
+namespace Muonroi.SecurityTesting.Enterprise.Options;
+
+/// <summary>
+/// Configuration options governing the commercial Muonroi Enterprise Runtime Security and IAST audit engine.
+/// </summary>
+public sealed class EnterpriseSecurityAuditOptions
+{
+    /// <summary>
+    /// Gets or sets the baseline owner tenant identifier used during stateful entity seeding and baseline probes.
+    /// Defaults to <c>tenant-a</c>.
+    /// </summary>
+    public string TenantAId { get; set; } = "tenant-a";
+
+    /// <summary>
+    /// Gets or sets the cross-tenant attacker tenant identifier used during <c>MSEC103</c> BOLA and <c>MSEC101</c> mismatch probes.
+    /// Defaults to <c>tenant-b</c>.
+    /// </summary>
+    public string TenantBId { get; set; } = "tenant-b";
+
+    /// <summary>
+    /// Gets or sets the baseline owner user identifier inside <see cref="TenantAId"/>.
+    /// Defaults to <c>user-a</c>.
+    /// </summary>
+    public string UserAId { get; set; } = "user-a";
+
+    /// <summary>
+    /// Gets or sets the secondary attacker user identifier used for cross-tenant (<c>TenantB_UserB</c>)
+    /// and intra-tenant non-owner (<c>TenantA_UserB</c>) BOLA probes.
+    /// Defaults to <c>user-b</c>.
+    /// </summary>
+    public string UserBId { get; set; } = "user-b";
+
+    /// <summary>
+    /// Gets or sets the default JWT issuer used when the host does not configure a specific <c>ValidIssuer</c>.
+    /// </summary>
+    public string DefaultJwtIssuer { get; set; } = "muonroi-security-audit";
+
+    /// <summary>
+    /// Gets or sets the default JWT audience used when the host does not configure a specific <c>ValidAudience</c>.
+    /// </summary>
+    public string DefaultJwtAudience { get; set; } = "muonroi-security-audit";
+
+    /// <summary>
+    /// Gets or sets the fallback symmetric signing key (minimum 32 ASCII bytes for HS256) used only when the target host
+    /// exposes neither an <see cref="IRsaKeyStore"/> nor a configured <see cref="JwtBearerOptions"/> signing key.
+    /// </summary>
+    public string FallbackSymmetricKey { get; set; } = "MuonroiEnterpriseSecurityAuditFallbackSigningKey_2026!";
+
+    /// <summary>
+    /// Gets or sets the deterministic canary value injected into <see cref="MTraceSensitiveAttribute"/> properties
+    /// to detect <c>MSEC107</c> sensitive data leaks across HTTP responses, logs, traces, and message sinks.
+    /// </summary>
+    public string SensitiveCanaryValue { get; set; } = "__MUONROI_SENSITIVE_SECRET_991__";
+
+    /// <summary>
+    /// Gets or sets a value indicating whether a tamper-evident SHA-256 hash-chained compliance evidence pack
+    /// is automatically exported at the end of an Enterprise audit run. Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool ExportComplianceEvidencePack { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets an optional explicit directory path for writing security compliance evidence packs.
+    /// When <see langword="null"/>, defaults to the directory configured in <see cref="LicenseConfigs.Compliance"/>.
+    /// </summary>
+    public string? EvidenceOutputDirectory { get; set; }
+}
