@@ -132,7 +132,7 @@ public sealed class SecurityProbeCaptureScope : IDisposable
 /// </summary>
 public sealed class SecurityProbeCaptureContext
 {
-    private static readonly AsyncLocal<SecurityProbeCaptureScope?> AmbientScope = new();
+    private readonly AsyncLocal<SecurityProbeCaptureScope?> _ambientScope = new();
     private SecurityProbeCaptureScope? _activeFallbackScope;
 
     /// <summary>
@@ -140,7 +140,12 @@ public sealed class SecurityProbeCaptureContext
     /// and falling back to the sequential active probe window on the test host.
     /// </summary>
     public SecurityProbeCaptureScope? CurrentScope =>
-        AmbientScope.Value ?? Volatile.Read(ref _activeFallbackScope);
+        _ambientScope.Value ?? Volatile.Read(ref _activeFallbackScope);
+
+    /// <summary>
+    /// Gets a value indicating whether the current asynchronous execution flow belongs to an active probe on this host instance.
+    /// </summary>
+    internal bool HasAmbientFlowScope => _ambientScope.Value is not null;
 
     /// <summary>
     /// Opens a new <see cref="SecurityProbeCaptureScope"/> for an outbound security test probe.
@@ -152,7 +157,7 @@ public sealed class SecurityProbeCaptureContext
     {
         MGuard.NotNull(endpoint);
         string probeId = $"secprobe-{Guid.NewGuid():N}";
-        SecurityProbeCaptureScope? previousAmbient = AmbientScope.Value;
+        SecurityProbeCaptureScope? previousAmbient = _ambientScope.Value;
 
         SecurityProbeCaptureScope scope = new(
             probeId,
@@ -160,15 +165,15 @@ public sealed class SecurityProbeCaptureContext
             persona,
             disposedScope =>
             {
-                if (ReferenceEquals(AmbientScope.Value, disposedScope))
+                if (ReferenceEquals(_ambientScope.Value, disposedScope))
                 {
-                    AmbientScope.Value = previousAmbient;
+                    _ambientScope.Value = previousAmbient;
                 }
 
                 _ = Interlocked.CompareExchange(ref _activeFallbackScope, null, disposedScope);
             });
 
-        AmbientScope.Value = scope;
+        _ambientScope.Value = scope;
         Volatile.Write(ref _activeFallbackScope, scope);
         return scope;
     }

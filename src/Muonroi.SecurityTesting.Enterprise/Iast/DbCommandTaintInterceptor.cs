@@ -46,6 +46,9 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     /// <summary>Gets all <c>MSEC105</c> SQL Injection taint findings recorded by this interceptor.</summary>
     public IReadOnlyCollection<MSecurityFinding> Findings => _findings;
 
+    internal bool ShouldProcessGlobalDiagnosticEvent =>
+        _captureContext is null || _captureContext.HasAmbientFlowScope;
+
     /// <summary>
     /// Builds a deterministic benign taint canary string for the specified field name.
     /// </summary>
@@ -271,7 +274,8 @@ internal sealed class EfDiagnosticTaintBridge : IObserver<DiagnosticListener>, I
     public void OnNext(KeyValuePair<string, object?> value)
     {
         if (value.Value is CommandEventData commandEventData &&
-            value.Key.EndsWith(".CommandExecuting", StringComparison.Ordinal))
+            value.Key.EndsWith(".CommandExecuting", StringComparison.Ordinal) &&
+            _interceptor.ShouldProcessGlobalDiagnosticEvent)
         {
             _interceptor.InspectCommand(commandEventData.Command, commandEventData.CommandId);
         }

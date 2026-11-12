@@ -1,3 +1,5 @@
+using Muonroi.SecurityTesting.Sandbox;
+
 namespace Muonroi.SecurityTesting.Enterprise.Iast;
 
 /// <summary>
@@ -23,6 +25,7 @@ public sealed record SsrfSinkHit(
 public sealed class SsrfHttpSpyStore
 {
     private readonly SecurityProbeCaptureContext? _captureContext;
+    private readonly SandboxOutboundHttpSpy? _ossHttpSpy;
     private readonly ConcurrentQueue<SsrfSinkHit> _hits = new();
     private readonly ConcurrentQueue<MSecurityFinding> _findings = new();
 
@@ -30,9 +33,13 @@ public sealed class SsrfHttpSpyStore
     /// Initializes a new instance of the <see cref="SsrfHttpSpyStore"/> class.
     /// </summary>
     /// <param name="captureContext">Optional ambient probe capture coordinator.</param>
-    public SsrfHttpSpyStore(SecurityProbeCaptureContext? captureContext = null)
+    /// <param name="ossHttpSpy">Optional OSS outbound HTTP sandbox spy to mirror intercepted requests into.</param>
+    public SsrfHttpSpyStore(
+        SecurityProbeCaptureContext? captureContext = null,
+        SandboxOutboundHttpSpy? ossHttpSpy = null)
     {
         _captureContext = captureContext;
+        _ossHttpSpy = ossHttpSpy;
     }
 
     /// <summary>Gets all outbound HTTP requests intercepted by <see cref="SsrfHttpSpyHandler"/>.</summary>
@@ -64,6 +71,11 @@ public sealed class SsrfHttpSpyStore
         MGuard.NotNull(request);
 
         Uri? uri = request.RequestUri;
+        if (uri is not null)
+        {
+            _ossHttpSpy?.Record(request.Method.Method, uri);
+        }
+
         string rawUri = uri?.OriginalString ?? string.Empty;
         SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
 

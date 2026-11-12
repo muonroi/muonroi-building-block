@@ -239,7 +239,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             return true;
         }
 
-        ITraceSessionStore? traceStore = scopedProvider.GetService<ITraceSessionStore>();
+        ITraceSessionStore? traceStore = UnwrapTraceSessionStore(scopedProvider.GetService<ITraceSessionStore>());
         if (traceStore is not null
             && !string.Equals(traceStore.GetType().Name, "NoOpTraceSessionStore", StringComparison.Ordinal))
         {
@@ -251,6 +251,25 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         }
 
         return false;
+    }
+
+    private static ITraceSessionStore? UnwrapTraceSessionStore(ITraceSessionStore? store)
+    {
+        ITraceSessionStore? current = store;
+        for (int depth = 0; depth < 4 && current is not null; depth++)
+        {
+            PropertyInfo? innerProp = current.GetType().GetProperty(
+                "InnerStore",
+                BindingFlags.Public | BindingFlags.Instance);
+            if (innerProp is null || !typeof(ITraceSessionStore).IsAssignableFrom(innerProp.PropertyType))
+            {
+                break;
+            }
+
+            current = innerProp.GetValue(current) as ITraceSessionStore;
+        }
+
+        return current;
     }
 
     private static bool DetectRequireTenantClaim(
