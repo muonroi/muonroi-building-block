@@ -525,3 +525,63 @@ public sealed class LoadRulesetJsonTool(IMJsonSerializeService jsonService)
         return jsonService.Serialize(ruleSet);
     }
 }
+
+[McpServerToolType]
+public sealed class SecurityAuditTool(
+    IMJsonSerializeService jsonService,
+    ConsoleIsolationRunner consoleIsolationRunner)
+{
+    [McpServerTool(Name = "muonroi_rulegen_security_audit")]
+    public async Task<string> ExecuteAsync(
+        [Description("Path to serialized MApiSecurityGraph JSON file")] string? graphFile = null,
+        [Description("Path to compiled application DLL for offline endpoint inspection")] string? assembly = null,
+        [Description("Optional path to security-baseline.json")] string? baselineFile = null,
+        [Description("Output report path (defaults to security-audit.sarif.json)")] string output = "security-audit.sarif.json",
+        [Description("Output format: sarif or json")] string format = "sarif",
+        [Description("Return non-zero exit code when unsuppressed findings exist")] bool failOnFindings = true,
+        [Description("Generate security/abuse proliferation scenarios alongside report")] bool proliferate = false,
+        [Description("Maximum scenarios to generate when proliferate is enabled")] int maxScenarios = 20,
+        [Description("Optional proliferation brain provider override (e.g., synthetic, ollama, openai)")] string? brainProvider = null,
+        [Description("Optional working directory")] string? workingDirectory = null,
+        CancellationToken ct = default)
+    {
+        Dictionary<string, string> options = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["output"] = output,
+            ["format"] = format,
+            ["fail-on-findings"] = failOnFindings.ToString(),
+            ["proliferate"] = proliferate.ToString(),
+            ["max-scenarios"] = maxScenarios.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        };
+
+        if (!string.IsNullOrWhiteSpace(graphFile))
+        {
+            options["graph-file"] = graphFile;
+        }
+
+        if (!string.IsNullOrWhiteSpace(assembly))
+        {
+            options["assembly"] = assembly;
+        }
+
+        if (!string.IsNullOrWhiteSpace(baselineFile))
+        {
+            options["baseline-file"] = baselineFile;
+        }
+
+        if (!string.IsNullOrWhiteSpace(brainProvider))
+        {
+            options["brain-provider"] = brainProvider;
+        }
+
+        CommandContext context = RuleGenToolHelpers.CreateContext(options, workingDirectory);
+        int exitCode = await consoleIsolationRunner.RunAsync(() => SecurityAuditCommand.RunAsync(context), ct);
+        string resolvedOutput = Path.GetFullPath(output, context.WorkingDirectory);
+        string? scenariosOutput = proliferate
+            ? SecurityAuditCommand.ResolveScenariosOutputPath(resolvedOutput, null, context.WorkingDirectory)
+            : null;
+
+        RuleGenSecurityAuditResult result = new(exitCode, exitCode == 0, resolvedOutput, scenariosOutput);
+        return jsonService.Serialize(result);
+    }
+}

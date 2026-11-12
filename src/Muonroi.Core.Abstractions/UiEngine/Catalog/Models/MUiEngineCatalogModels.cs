@@ -38,6 +38,26 @@ public sealed class MUiEngineCatalogApiDescriptor
     /// </summary>
     public List<string> Policies { get; set; } = [];
     /// <summary>
+    /// The required authorization roles declared on the endpoint.
+    /// </summary>
+    public List<string> Roles { get; set; } = [];
+    /// <summary>
+    /// The required permission keys or enum names declared via Muonroi permission attributes.
+    /// </summary>
+    public List<string> Permissions { get; set; } = [];
+    /// <summary>
+    /// Whether the endpoint is explicitly declared public via <c>[MPublicEndpoint]</c>.
+    /// </summary>
+    public bool IsPublicEndpoint { get; set; }
+    /// <summary>
+    /// The security justification recorded on <c>[MPublicEndpoint]</c> when <see cref="IsPublicEndpoint"/> is <see langword="true"/>.
+    /// </summary>
+    public string? PublicEndpointReason { get; set; }
+    /// <summary>
+    /// Whether the endpoint enforces intra-tenant object ownership via <c>[MOwnerScoped]</c>.
+    /// </summary>
+    public bool IsOwnerScoped { get; set; }
+    /// <summary>
     /// Whether a tenant ID is required.
     /// </summary>
     public bool RequiresTenantId { get; set; }

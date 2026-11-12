@@ -15,6 +15,7 @@
     <PackageReference Include="Scriban" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="..\..\src\Muonroi.SecurityTesting\Muonroi.SecurityTesting.csproj" />
     <ProjectReference Include="..\..\tools\Muonroi.RuleGen\Muonroi.RuleGen.csproj" />
   </ItemGroup>
 </Project>

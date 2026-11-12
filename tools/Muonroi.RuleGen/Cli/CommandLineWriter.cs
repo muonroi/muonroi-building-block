@@ -19,6 +19,8 @@ internal static class CommandLineWriter
         table.AddRow("[yellow]merge[/]", "Merge runtime JSON, generated *.g.cs rules, or [MExtractAsRule] source folder into a target class.");
         table.AddRow("[yellow]split[/]", "Split rules from a file into individual rule files.");
         table.AddRow("[yellow]watch[/]", "Watch directory for changes and auto-regenerate rules.");
+        table.AddRow("[yellow]proliferate[/]", "Generate AI/synthetic test scenarios for a workflow ruleset.");
+        table.AddRow("[yellow]security-audit[/]", "Audit an API security graph or compiled assembly (MSEC001-MSEC004), apply baseline ratchets, export SARIF v2.1.0, and optionally proliferate abuse scenarios.");
 
         AnsiConsole.Write(table);
 
@@ -29,6 +31,8 @@ internal static class CommandLineWriter
         AnsiConsole.MarkupLine("  [dim]muonroi-rule merge --rules-dir Generated/Rules --target src/Handlers/MyHandler.cs --namespace My.App --class MyHandler[/]");
         AnsiConsole.MarkupLine("  [dim]muonroi-rule merge --source-dir src/Handlers/Create --target src/Handlers/Create/FcdCreateMerged.cs --class FcdCreateMerged[/]");
         AnsiConsole.MarkupLine("  [dim]muonroi-rule watch --source src/Handlers --output Generated/Rules[/]");
+        AnsiConsole.MarkupLine("  [dim]muonroi-rule security-audit --graph-file api-security-graph.json --baseline-file security-baseline.json --output security-audit.sarif.json[/]");
+        AnsiConsole.MarkupLine("  [dim]muonroi-rule security-audit --assembly bin/Debug/net8.0/MyApp.Api.dll --output security-audit.sarif.json --proliferate --max-scenarios 20[/]");
         AnsiConsole.MarkupLine("\n[dim]Defaults: extract output is inferred to <source>/Rules (or <sourceDir>/Rules), organize-by-namespace=false.[/]");
     }
 
