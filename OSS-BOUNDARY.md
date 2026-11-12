@@ -65,6 +65,7 @@ a license violation regardless of source visibility.
 - Muonroi.Pdf
 - Muonroi.Pdf.Governance
 - Muonroi.Billing.Abstractions          (Phase 17 creates this; record-only seam, no payment SDK)
+- Muonroi.SecurityTesting
 
 ## Commercial Packages (Muonroi Commercial License — published on nuget.org)
 
@@ -88,3 +89,4 @@ a license violation regardless of source visibility.
 - Muonroi.RuleEngine.DecisionTable.Web
 - Muonroi.UiEngine.Catalog
 - Muonroi.Pdf.Enterprise
+- Muonroi.SecurityTesting.Enterprise

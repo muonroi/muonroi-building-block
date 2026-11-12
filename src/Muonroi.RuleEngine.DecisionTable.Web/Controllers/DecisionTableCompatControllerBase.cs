@@ -5,6 +5,7 @@ namespace Muonroi.RuleEngine.DecisionTable.Web.Controllers;
 /// <summary>
 /// Base controller providing compatibility endpoints for decision tables.
 /// </summary>
+[Authorize]
 public abstract class DecisionTableCompatControllerBase(
     IDecisionTableStore store,
     DecisionTableValidator validator) : ControllerBase

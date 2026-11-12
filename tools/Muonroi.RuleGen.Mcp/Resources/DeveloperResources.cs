@@ -34,6 +34,8 @@ public sealed class DeveloperResourceHandler(IMJsonSerializeService jsonService)
                 "merge",
                 "split",
                 "watch",
+                "proliferate",
+                "security-audit",
                 "feel translate",
                 "runtime ruleset json"
             },
@@ -44,6 +46,7 @@ public sealed class DeveloperResourceHandler(IMJsonSerializeService jsonService)
                 "export-json",
                 "export-dmn"
             },
+            securityPackages = EcosystemCatalog.SecurityPackages,
             exclusions = new[]
             {
                 "Muonroi.RuleGen.VisualStudio is IDE-only and not exposed via MCP.",

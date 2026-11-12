@@ -1,4 +1,19 @@
+using System.Collections;
+using Microsoft.Extensions.Hosting;
+
 namespace Muonroi.Mediator.Behaviours;
+
+/// <summary>
+/// Security configuration options for <see cref="MDiagnosticsBehavior{TRequest, TResponse}"/>.
+/// </summary>
+public sealed class MDiagnosticsSecurityOptions
+{
+    /// <summary>
+    /// Gets or sets a value indicating whether external <c>X-Muonroi-Trace</c> HTTP headers
+    /// are honored in non-Development environments. Defaults to <c>false</c>.
+    /// </summary>
+    public bool AllowExternalTraceHeaderInNonDevelopment { get; set; }
+}
 
 /// <summary>
 /// Represents the MDiagnostics Behavior.
@@ -9,11 +24,17 @@ public sealed class MDiagnosticsBehavior<TRequest, TResponse>(
     IMTraceContext traceContext,
     ITraceSessionStore sessionStore,
     ISystemExecutionContextAccessor contextAccessor,
-    IHttpContextAccessor? httpContextAccessor = null)
+    IHttpContextAccessor? httpContextAccessor = null,
+    IHostEnvironment? hostEnvironment = null,
+    MDiagnosticsSecurityOptions? options = null)
     : IPipelineBehavior<TRequest, TResponse>
     where TRequest : IRequest<TResponse>
 {
     private const string TraceHeader = "X-Muonroi-Trace";
+    private const string RedactedValue = "[REDACTED]";
+    private const int MaxSanitizeDepth = 5;
+
+    private static readonly ConcurrentDictionary<Type, PropertySensitivityMetadata[]> PropertyMetadataCache = new();
 
     /// <summary>
     /// Executes the Handle operation.
@@ -27,13 +48,15 @@ public sealed class MDiagnosticsBehavior<TRequest, TResponse>(
         {
             // Level 0: Original logging behavior
             logger.Info("[MEDIATOR] Starting {RequestName} (Session: {CorrelationId})", typeof(TRequest).Name, context.CorrelationId);
+            Stopwatch levelZeroSw = Stopwatch.StartNew();
             try
             {
                 return await next();
             }
             finally
             {
-                logger.Info("[MEDIATOR] Finished {RequestName} in {Elapsed}ms", typeof(TRequest).Name, Stopwatch.StartNew().ElapsedMilliseconds);
+                levelZeroSw.Stop();
+                logger.Info("[MEDIATOR] Finished {RequestName} in {Elapsed}ms", typeof(TRequest).Name, levelZeroSw.ElapsedMilliseconds);
             }
         }
 
@@ -41,29 +64,30 @@ public sealed class MDiagnosticsBehavior<TRequest, TResponse>(
         using IDisposable sessionScope = traceContext.Begin(context.CorrelationId, context.TenantId, context.UserId, activationLevel == ActivationLevel.Deep);
         ITraceSession session = traceContext.Current!;
         using IDisposable nodeScope = session.BeginNode(typeof(TRequest).Name, MTraceNodeType.MediatorRequest);
-        // Capture Request Body (unless sensitive)
-        if (IsSensitive(typeof(TRequest)))
+
+        // Capture Request Body (unless class-level sensitive; redact property-level sensitive fields)
+        if (IsSensitive(typeof(TRequest)) || (request is not null && IsSensitive(request.GetType())))
         {
             session.Record("Request body redacted (Sensitive)");
         }
         else
         {
-            session.Record("Request body captured", request);
+            session.Record("Request body captured", SanitizePayload(request));
         }
 
         Stopwatch sw = Stopwatch.StartNew();
         try
         {
-            TResponse? response = await next();
+            TResponse response = await next();
 
-            // Capture Response Body (unless sensitive)
-            if (IsSensitive(typeof(TResponse)))
+            // Capture Response Body (unless class-level sensitive; redact property-level sensitive fields)
+            if (IsSensitive(typeof(TResponse)) || (response is not null && IsSensitive(response.GetType())))
             {
                 session.Record("Response body redacted (Sensitive)");
             }
             else
             {
-                session.Record("Response body captured", response);
+                session.Record("Response body captured", SanitizePayload(response));
             }
 
             return response;
@@ -86,6 +110,13 @@ public sealed class MDiagnosticsBehavior<TRequest, TResponse>(
 
     private ActivationLevel GetActivationLevel()
     {
+        if (hostEnvironment is not null &&
+            !hostEnvironment.IsDevelopment() &&
+            options?.AllowExternalTraceHeaderInNonDevelopment != true)
+        {
+            return ActivationLevel.None;
+        }
+
         if (httpContextAccessor?.HttpContext?.Request.Headers.TryGetValue(TraceHeader, out Microsoft.Extensions.Primitives.StringValues values) == true)
         {
             string value = values.ToString().ToLowerInvariant();
@@ -111,10 +142,215 @@ public sealed class MDiagnosticsBehavior<TRequest, TResponse>(
 
     private static bool IsSensitive(Type type)
     {
-        // Placeholder for [MTraceSensitive] attribute check in Phase 4
-        _ = type;
-        return false;
+        return type.IsDefined(typeof(MTraceSensitiveAttribute), inherit: true);
     }
+
+    private object? SanitizePayload(object? payload)
+    {
+        if (payload is null)
+        {
+            return null;
+        }
+
+        HashSet<object> visited = new(ReferenceEqualityComparer.Instance);
+        return TrySanitizeValue(payload, depth: 0, visited, out object? sanitized)
+            ? sanitized
+            : payload;
+    }
+
+    private bool TrySanitizeValue(
+        object value,
+        int depth,
+        HashSet<object> visited,
+        out object? sanitized)
+    {
+        if (depth > MaxSanitizeDepth)
+        {
+            sanitized = value;
+            return false;
+        }
+
+        Type type = value.GetType();
+        if (IsLeafType(type))
+        {
+            sanitized = value;
+            return false;
+        }
+
+        if (IsSensitive(type))
+        {
+            sanitized = RedactedValue;
+            return true;
+        }
+
+        if (!type.IsValueType && !visited.Add(value))
+        {
+            sanitized = value;
+            return false;
+        }
+
+        try
+        {
+            if (value is IDictionary dictionary)
+            {
+                bool dictChanged = false;
+                Dictionary<string, object?> copy = new(StringComparer.Ordinal);
+                foreach (DictionaryEntry entry in dictionary)
+                {
+                    string key = entry.Key?.ToString() ?? string.Empty;
+                    if (entry.Value is not null &&
+                        TrySanitizeValue(entry.Value, depth + 1, visited, out object? sanitizedEntry))
+                    {
+                        dictChanged = true;
+                        copy[key] = sanitizedEntry;
+                    }
+                    else
+                    {
+                        copy[key] = entry.Value;
+                    }
+                }
+
+                sanitized = dictChanged ? copy : value;
+                return dictChanged;
+            }
+
+            if (value is IEnumerable enumerable and not string)
+            {
+                bool listChanged = false;
+                List<object?> items = [];
+                foreach (object? item in enumerable)
+                {
+                    if (item is not null &&
+                        TrySanitizeValue(item, depth + 1, visited, out object? sanitizedItem))
+                    {
+                        listChanged = true;
+                        items.Add(sanitizedItem);
+                    }
+                    else
+                    {
+                        items.Add(item);
+                    }
+                }
+
+                sanitized = listChanged ? items : value;
+                return listChanged;
+            }
+
+            PropertySensitivityMetadata[] properties = PropertyMetadataCache.GetOrAdd(type, BuildPropertyMetadata);
+            if (properties.Length == 0)
+            {
+                sanitized = value;
+                return false;
+            }
+
+            bool anyRedacted = false;
+            Dictionary<string, object?> snapshot = new(properties.Length, StringComparer.Ordinal);
+            foreach (PropertySensitivityMetadata propMeta in properties)
+            {
+                if (propMeta.IsSensitive)
+                {
+                    anyRedacted = true;
+                    snapshot[propMeta.Property.Name] = RedactedValue;
+                    continue;
+                }
+
+                if (!TryReadProperty(propMeta.Property, value, out object? propValue))
+                {
+                    continue;
+                }
+
+                if (propValue is not null &&
+                    TrySanitizeValue(propValue, depth + 1, visited, out object? nestedSanitized))
+                {
+                    anyRedacted = true;
+                    snapshot[propMeta.Property.Name] = nestedSanitized;
+                }
+                else
+                {
+                    snapshot[propMeta.Property.Name] = propValue;
+                }
+            }
+
+            sanitized = anyRedacted ? snapshot : value;
+            return anyRedacted;
+        }
+        finally
+        {
+            if (!type.IsValueType)
+            {
+                visited.Remove(value);
+            }
+        }
+    }
+
+    private bool TryReadProperty(PropertyInfo property, object instance, out object? value)
+    {
+        try
+        {
+            value = property.GetValue(instance);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            logger.Debug(
+                "[MEDIATOR] [DIAGNOSTICS] Skipping unreadable property {PropertyName} on {TypeName}: {Error}",
+                property.Name,
+                instance.GetType().Name,
+                ex.Message);
+            value = null;
+            return false;
+        }
+    }
+
+    private static PropertySensitivityMetadata[] BuildPropertyMetadata(Type type)
+    {
+        HashSet<string> sensitiveCtorParams = new(StringComparer.OrdinalIgnoreCase);
+        foreach (ConstructorInfo ctor in type.GetConstructors(BindingFlags.Public | BindingFlags.Instance))
+        {
+            foreach (ParameterInfo param in ctor.GetParameters())
+            {
+                if (!string.IsNullOrEmpty(param.Name) &&
+                    param.IsDefined(typeof(MTraceSensitiveAttribute), inherit: true))
+                {
+                    sensitiveCtorParams.Add(param.Name);
+                }
+            }
+        }
+
+        PropertyInfo[] props = type.GetProperties(BindingFlags.Public | BindingFlags.Instance);
+        List<PropertySensitivityMetadata> result = new(props.Length);
+        foreach (PropertyInfo prop in props)
+        {
+            if (!prop.CanRead || prop.GetIndexParameters().Length > 0)
+            {
+                continue;
+            }
+
+            bool sensitive = prop.IsDefined(typeof(MTraceSensitiveAttribute), inherit: true)
+                             || IsSensitive(prop.PropertyType)
+                             || sensitiveCtorParams.Contains(prop.Name);
+
+            result.Add(new PropertySensitivityMetadata(prop, sensitive));
+        }
+
+        return [.. result];
+    }
+
+    private static bool IsLeafType(Type type)
+    {
+        Type effective = Nullable.GetUnderlyingType(type) ?? type;
+        return effective.IsPrimitive
+            || effective.IsEnum
+            || effective == typeof(string)
+            || effective == typeof(decimal)
+            || effective == typeof(DateTime)
+            || effective == typeof(DateTimeOffset)
+            || effective == typeof(TimeSpan)
+            || effective == typeof(Guid)
+            || effective == typeof(Uri);
+    }
+
+    private readonly record struct PropertySensitivityMetadata(PropertyInfo Property, bool IsSensitive);
 
     private enum ActivationLevel { None, Debug, Deep }
 }

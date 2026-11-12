@@ -11,6 +11,9 @@ public sealed class MMediatorOptions
     /// <summary>Assemblies to scan for handlers, processors, and exception handlers.</summary>
     public Assembly[] Assemblies { get; set; } = [];
 
+    /// <summary>Diagnostics security options controlling external trace header activation.</summary>
+    public MDiagnosticsSecurityOptions DiagnosticsSecurity { get; } = new();
+
     /// <summary>Internal list of pipeline behaviors to register.</summary>
     internal List<Type> Behaviors { get; } = [];
 
@@ -106,6 +109,9 @@ public static class ServiceCollectionExtensions
         // TryAdd = won't overwrite real implementations if already registered.
         services.TryAddSingleton<IMTraceContext>(new NoOpTraceContext());
         services.TryAddSingleton<ITraceSessionStore>(new NoOpTraceSessionStore());
+        services.TryAddSingleton(sp =>
+            sp.GetService<Microsoft.Extensions.Options.IOptions<MDiagnosticsSecurityOptions>>()?.Value
+            ?? options.DiagnosticsSecurity);
 
         return services;
     }

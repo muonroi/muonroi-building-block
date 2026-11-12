@@ -24,6 +24,8 @@ $commercialPackages = @(
     "Muonroi.RuleEngine.Runtime.Web",
     "Muonroi.RuleEngine.DecisionTable.Web",
     "Muonroi.UiEngine.Catalog",
+    "Muonroi.Pdf.Enterprise",
+    "Muonroi.SecurityTesting.Enterprise",
     "Muonroi.BuildingBlock.All"
 )
 

@@ -21,6 +21,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\Muonroi.AspNetCore\Muonroi.AspNetCore.csproj" />
     <ProjectReference Include="..\..\src\Muonroi.UiEngine.Catalog\Muonroi.UiEngine.Catalog.csproj" />
   </ItemGroup>
 

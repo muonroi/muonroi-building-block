@@ -64,6 +64,8 @@ public static class LicenseCapabilityResolver
         public const string PdfRegistry = "pdf.registry";
         /// <summary>The PDF Canary quality-regression scorer feature.</summary>
         public const string PdfCanary = "pdf.canary";
+        /// <summary>The Runtime Security and IAST Audit feature.</summary>
+        public const string SecurityRuntimeAudit = "security.runtime_audit";
     }
 
     private static readonly Dictionary<string, string> FeatureToCapability =
@@ -80,6 +82,7 @@ public static class LicenseCapabilityResolver
             ["server-validation"] = Capabilities.AuditRemote,
             [FreeTierFeatures.Premium.Connectors] = Capabilities.Connectors,
             [FreeTierFeatures.Premium.JavaScriptExpressions] = Capabilities.JavaScriptExpressions,
+            [FreeTierFeatures.Premium.SecurityRuntimeAudit] = Capabilities.SecurityRuntimeAudit,
             [Capabilities.PdfDesigner] = Capabilities.PdfDesigner,
             [Capabilities.PdfRegistry] = Capabilities.PdfRegistry,
             [Capabilities.PdfCanary] = Capabilities.PdfCanary
@@ -101,7 +104,8 @@ public static class LicenseCapabilityResolver
         Capabilities.JavaScriptExpressions,
         Capabilities.PdfDesigner,
         Capabilities.PdfRegistry,
-        Capabilities.PdfCanary
+        Capabilities.PdfCanary,
+        Capabilities.SecurityRuntimeAudit
     ];
 
     /// <summary>

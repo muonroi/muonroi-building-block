@@ -1,0 +1,180 @@
+using Muonroi.SecurityTesting.Enterprise.Auth;
+
+namespace Muonroi.SecurityTesting.Enterprise.Iast;
+
+/// <summary>
+/// Captures SQL, HTTP SSRF, sensitive leak, message bus, and background job telemetry for a single active runtime security probe.
+/// </summary>
+public sealed class SecurityProbeCaptureScope : IDisposable
+{
+    private readonly Action<SecurityProbeCaptureScope> _onDispose;
+    private readonly ConcurrentQueue<string> _executedSqlCommands = new();
+    private readonly ConcurrentQueue<string> _executedWriteSqlCommands = new();
+    private readonly ConcurrentQueue<MSecurityFinding> _iastFindings = new();
+    private readonly ConcurrentQueue<string> _publishedMessages = new();
+    private readonly ConcurrentQueue<string> _scheduledJobs = new();
+    private int _disposed;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SecurityProbeCaptureScope"/> class.
+    /// </summary>
+    /// <param name="probeId">Unique correlation identifier for this probe.</param>
+    /// <param name="endpoint">The endpoint under test.</param>
+    /// <param name="persona">The security persona executing the probe.</param>
+    /// <param name="onDispose">Callback invoked when the scope completes.</param>
+    public SecurityProbeCaptureScope(
+        string probeId,
+        MApiSecurityEndpointNode endpoint,
+        SecurityPersonaKind persona,
+        Action<SecurityProbeCaptureScope> onDispose)
+    {
+        ProbeId = MGuard.NotEmpty(probeId);
+        Endpoint = MGuard.NotNull(endpoint);
+        Persona = persona;
+        _onDispose = MGuard.NotNull(onDispose);
+    }
+
+    /// <summary>Gets the unique correlation identifier for this probe execution.</summary>
+    public string ProbeId { get; }
+
+    /// <summary>Gets the scanned endpoint node under test.</summary>
+    public MApiSecurityEndpointNode Endpoint { get; }
+
+    /// <summary>Gets the security persona executing the probe.</summary>
+    public SecurityPersonaKind Persona { get; }
+
+    /// <summary>Gets all SQL commands observed during this probe.</summary>
+    public IReadOnlyCollection<string> ExecutedSqlCommands => _executedSqlCommands;
+
+    /// <summary>Gets all mutating SQL commands (<c>INSERT</c>, <c>UPDATE</c>, <c>DELETE</c>, <c>MERGE</c>) observed during this probe.</summary>
+    public IReadOnlyCollection<string> ExecutedWriteSqlCommands => _executedWriteSqlCommands;
+
+    /// <summary>Gets all IAST sink findings (<c>MSEC105</c>–<c>MSEC107</c>) recorded during this probe.</summary>
+    public IReadOnlyCollection<MSecurityFinding> IastFindings => _iastFindings;
+
+    /// <summary>Gets descriptions of messages routed or queued to the outbox during this probe.</summary>
+    public IReadOnlyCollection<string> PublishedMessages => _publishedMessages;
+
+    /// <summary>Gets descriptions of background jobs enqueued or scheduled during this probe.</summary>
+    public IReadOnlyCollection<string> ScheduledJobs => _scheduledJobs;
+
+    /// <summary>Gets a value indicating whether any state-mutating side effect occurred during this probe.</summary>
+    public bool HasSideEffects =>
+        !_executedWriteSqlCommands.IsEmpty ||
+        !_publishedMessages.IsEmpty ||
+        !_scheduledJobs.IsEmpty;
+
+    /// <summary>
+    /// Records an executed SQL statement and classifies whether it mutates database state.
+    /// </summary>
+    /// <param name="commandText">The executed SQL command text.</param>
+    /// <param name="isWriteCommand">Whether the SQL command performs a write/mutation.</param>
+    public void RecordSqlCommand(string commandText, bool isWriteCommand)
+    {
+        if (string.IsNullOrWhiteSpace(commandText))
+        {
+            return;
+        }
+
+        _executedSqlCommands.Enqueue(commandText);
+        if (isWriteCommand)
+        {
+            _executedWriteSqlCommands.Enqueue(commandText);
+        }
+    }
+
+    /// <summary>
+    /// Records an IAST finding detected within this probe scope.
+    /// </summary>
+    /// <param name="finding">The security finding to record.</param>
+    public void RecordFinding(MSecurityFinding finding)
+    {
+        MGuard.NotNull(finding);
+        _iastFindings.Enqueue(finding);
+    }
+
+    /// <summary>
+    /// Records a published or routed message observed within this probe scope.
+    /// </summary>
+    /// <param name="messageDescription">Summary description of the published message.</param>
+    public void RecordPublishedMessage(string messageDescription)
+    {
+        if (!string.IsNullOrWhiteSpace(messageDescription))
+        {
+            _publishedMessages.Enqueue(messageDescription);
+        }
+    }
+
+    /// <summary>
+    /// Records a background job scheduled within this probe scope.
+    /// </summary>
+    /// <param name="jobDescription">Summary description of the scheduled background job.</param>
+    public void RecordScheduledJob(string jobDescription)
+    {
+        if (!string.IsNullOrWhiteSpace(jobDescription))
+        {
+            _scheduledJobs.Enqueue(jobDescription);
+        }
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _onDispose(this);
+        }
+    }
+}
+
+/// <summary>
+/// Coordinates ambient per-request probe scopes across asynchronous and thread-pool boundaries inside the in-process test host.
+/// </summary>
+public sealed class SecurityProbeCaptureContext
+{
+    private readonly AsyncLocal<SecurityProbeCaptureScope?> _ambientScope = new();
+    private SecurityProbeCaptureScope? _activeFallbackScope;
+
+    /// <summary>
+    /// Gets the currently active <see cref="SecurityProbeCaptureScope"/>, resolving first from <see cref="AsyncLocal{T}"/>
+    /// and falling back to the sequential active probe window on the test host.
+    /// </summary>
+    public SecurityProbeCaptureScope? CurrentScope =>
+        _ambientScope.Value ?? Volatile.Read(ref _activeFallbackScope);
+
+    /// <summary>
+    /// Gets a value indicating whether the current asynchronous execution flow belongs to an active probe on this host instance.
+    /// </summary>
+    internal bool HasAmbientFlowScope => _ambientScope.Value is not null;
+
+    /// <summary>
+    /// Opens a new <see cref="SecurityProbeCaptureScope"/> for an outbound security test probe.
+    /// </summary>
+    /// <param name="endpoint">The target endpoint node.</param>
+    /// <param name="persona">The security persona executing the probe.</param>
+    /// <returns>The active disposable capture scope.</returns>
+    public SecurityProbeCaptureScope BeginScope(MApiSecurityEndpointNode endpoint, SecurityPersonaKind persona)
+    {
+        MGuard.NotNull(endpoint);
+        string probeId = $"secprobe-{Guid.NewGuid():N}";
+        SecurityProbeCaptureScope? previousAmbient = _ambientScope.Value;
+
+        SecurityProbeCaptureScope scope = new(
+            probeId,
+            endpoint,
+            persona,
+            disposedScope =>
+            {
+                if (ReferenceEquals(_ambientScope.Value, disposedScope))
+                {
+                    _ambientScope.Value = previousAmbient;
+                }
+
+                _ = Interlocked.CompareExchange(ref _activeFallbackScope, null, disposedScope);
+            });
+
+        _ambientScope.Value = scope;
+        Volatile.Write(ref _activeFallbackScope, scope);
+        return scope;
+    }
+}

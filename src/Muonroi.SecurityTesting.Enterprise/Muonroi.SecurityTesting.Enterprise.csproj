@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PackageId>Muonroi.SecurityTesting.Enterprise</PackageId>
+    <IsCommercialPackage>true</IsCommercialPackage>
+    <PackageLicenseFile>LICENSE-COMMERCIAL</PackageLicenseFile>
+    <PackageRequireLicenseAcceptance>true</PackageRequireLicenseAcceptance>
+    <Description>Commercial runtime security audit engine for Muonroi applications: 7-persona JWT minter, stateful BOLA/BFLA &amp; Mass Assignment verifier, EF/HTTP/Log/Bus IAST sink interceptors, and SHA-256 compliance evidence exporter.</Description>
+    <PackageTags>security;iast;bola;bfla;owasp;compliance;enterprise;muonroi</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Muonroi.SecurityTesting.Enterprise.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Muonroi.SecurityTesting\Muonroi.SecurityTesting.csproj" />
+    <ProjectReference Include="..\Muonroi.Governance.Abstractions\Muonroi.Governance.Abstractions.csproj" />
+    <ProjectReference Include="..\Muonroi.Governance\Muonroi.Governance.csproj" />
+    <ProjectReference Include="..\Muonroi.Governance.Enterprise\Muonroi.Governance.Enterprise.csproj" />
+    <ProjectReference Include="..\Muonroi.Auth\Muonroi.Auth.csproj" />
+    <ProjectReference Include="..\Muonroi.AuthZ\Muonroi.AuthZ.csproj" />
+  </ItemGroup>
+</Project>

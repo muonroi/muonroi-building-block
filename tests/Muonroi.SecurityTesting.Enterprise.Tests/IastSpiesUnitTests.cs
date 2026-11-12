@@ -1,0 +1,85 @@
+using System.Net;
+using Muonroi.Core.Abstractions.SecurityTesting;
+using Muonroi.Messaging.Abstractions.Events;
+using Muonroi.SecurityTesting.Enterprise.Auth;
+using Muonroi.SecurityTesting.Enterprise.Iast;
+
+namespace Muonroi.SecurityTesting.Enterprise.Tests;
+
+public sealed class IastSpiesUnitTests
+{
+    [Theory]
+    [InlineData("http://127.0.0.1:8080/internal", true)]
+    [InlineData("http://localhost:5000/admin", true)]
+    [InlineData("http://[::1]:9000/metrics", true)]
+    [InlineData("http://169.254.169.254/latest/meta-data/", true)]
+    [InlineData("http://10.12.0.5/internal-api", true)]
+    [InlineData("http://172.20.4.1/cluster", true)]
+    [InlineData("http://192.168.1.42/router", true)]
+    [InlineData("https://example.invalid/public-webhook/__MUONROI_TAINT_url__", true)]
+    [InlineData("https://api.example.invalid/safe-static-endpoint", false)]
+    public async Task SsrfHttpSpyHandler_BlocksAllOutboundTrafficInMemory_AndClassifiesSsrfAccurately(
+        string outboundUrl,
+        bool expectedMsec106)
+    {
+        SecurityProbeCaptureContext captureContext = new();
+        SsrfHttpSpyStore store = new(captureContext);
+        using SsrfHttpSpyHandler handler = new(store);
+        using HttpClient client = new(handler);
+
+        MApiSecurityEndpointNode endpoint = new() { EndpointId = "POST /api/v1/fetch" };
+        using SecurityProbeCaptureScope scope = captureContext.BeginScope(endpoint, SecurityPersonaKind.AuthorizedOwner);
+
+        using HttpResponseMessage response = await client.GetAsync(outboundUrl);
+
+        // Must ALWAYS block in-memory with 403 without opening any real socket.
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Single(store.RecordedHits);
+
+        if (expectedMsec106)
+        {
+            MSecurityFinding finding = Assert.Single(store.Findings);
+            Assert.Equal(MSecurityRuleIds.MSEC106, finding.RuleId);
+            Assert.Equal("POST /api/v1/fetch", finding.EndpointId);
+        }
+        else
+        {
+            Assert.Empty(store.Findings);
+        }
+    }
+
+    [Fact]
+    public async Task MessageRouterOutboxAndBackgroundJobSpies_DetectSensitiveSecretLeaksAsMSEC107()
+    {
+        SecurityProbeCaptureContext captureContext = new();
+        SensitiveLeakLogSpy leakSpy = new(innerWriter: null, captureContext: captureContext);
+        string canary = leakSpy.TrackSensitiveCanary("SocialSecurityNumber");
+
+        InMemoryMessageRouterSpy messageSpy = new(captureContext, leakSpy);
+        InMemoryMessageRouterSpy<CustomerExportMessage> typedRouter = new(messageSpy);
+        InMemoryEventOutboxSpy outboxSpy = new(messageSpy);
+        InMemoryBackgroundJobSpy jobSpy = new(captureContext, leakSpy);
+
+        MApiSecurityEndpointNode endpoint = new() { EndpointId = "POST /api/v1/customers/export" };
+        using SecurityProbeCaptureScope scope = captureContext.BeginScope(endpoint, SecurityPersonaKind.AuthorizedOwner);
+
+        await typedRouter.RouteAsync(new CustomerExportMessage("cust-1", canary), context: null!);
+        await outboxSpy.AddAsync(new EventOutbox { EventName = "CustomerExported", EventContent = $"{{\"ssn\":\"{canary}\"}}" });
+        _ = jobSpy.Enqueue<ICustomerExportJob>(j => j.SendAsync("cust-1", canary));
+
+        Assert.Equal(2, messageSpy.PublishedMessages.Count);
+        Assert.Single(jobSpy.ScheduledJobs);
+        Assert.True(scope.HasSideEffects);
+
+        List<MSecurityFinding> msec107 = [.. leakSpy.Findings.Where(f => f.RuleId == MSecurityRuleIds.MSEC107)];
+        Assert.Contains(msec107, f => f.Message.Contains("IMessageRouter", StringComparison.Ordinal));
+        Assert.Contains(msec107, f => f.Message.Contains("IBackgroundJobScheduler", StringComparison.Ordinal));
+    }
+
+    private sealed record CustomerExportMessage(string CustomerId, string Ssn);
+
+    private interface ICustomerExportJob
+    {
+        Task SendAsync(string customerId, string ssn);
+    }
+}

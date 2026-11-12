@@ -9,6 +9,7 @@ namespace Muonroi.RuleEngine.Runtime.Web.Controllers;
 /// Initializes a new instance of <see cref="MRuleFlowContractController"/>.
 /// </remarks>
 [ApiController]
+[Authorize]
 [Route("api/v1/rule-engine")]
 public class MRuleFlowContractController(IMRuleFlowContractProvider contractProvider) : ControllerBase
 {
