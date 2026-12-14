@@ -7,8 +7,12 @@ public sealed class InterceptedLogWriter(
     IMuonroiLogQueue? queue = null,
     ObjectPool<LogEvent>? logEventPool = null,
     DiskBufferStore? diskBufferStore = null,
-    MLogScopeCaptureProvider? scopeCapture = null) : IInterceptedLogWriter
+    MLogScopeCaptureProvider? scopeCapture = null,
+    MLogMasker? masker = null,
+    MLogPayloadSerializer? serializer = null) : IInterceptedLogWriter
 {
+    private readonly MLogMasker _masker = masker ?? new MLogMasker(new MLogMaskingOptions());
+    private readonly MLogPayloadSerializer _serializer = serializer ?? new MLogPayloadSerializer(new MLogPayloadOptions(), masker ?? new MLogMasker(new MLogMaskingOptions()));
     private readonly MLogScopeCaptureProvider? _scopeCapture = scopeCapture;
     private readonly IMuonroiLogQueue? _queue = queue;
     private readonly ObjectPool<LogEvent>? _logEventPool = logEventPool;
@@ -22,13 +26,15 @@ public sealed class InterceptedLogWriter(
             return;
         }
 
+        // Mask and detach on the calling thread, in both modes.
+        object?[] detached = MLogDetach.Args(messageTemplate, properties, _masker, _serializer);
         if (_queue == null || _logEventPool == null)
         {
-            logger.Log(level, messageTemplate, properties);
+            logger.Log(level, messageTemplate, detached);
             return;
         }
 
-        Enqueue(categoryName, level, null, messageTemplate, properties);
+        Enqueue(categoryName, level, null, messageTemplate, detached);
     }
 
     /// <inheritdoc />
@@ -39,13 +45,14 @@ public sealed class InterceptedLogWriter(
             return;
         }
 
+        object?[] detached = MLogDetach.Args(messageTemplate, properties, _masker, _serializer);
         if (_queue == null || _logEventPool == null)
         {
-            logger.Log(level, exception, messageTemplate, properties);
+            logger.Log(level, exception, messageTemplate, detached);
             return;
         }
 
-        Enqueue(categoryName, level, exception, messageTemplate, properties);
+        Enqueue(categoryName, level, exception, messageTemplate, detached);
     }
 
     private void Enqueue(string categoryName, LogLevel level, Exception? exception, string messageTemplate, object?[] properties)
@@ -58,7 +65,7 @@ public sealed class InterceptedLogWriter(
         logEvent.Timestamp = DateTimeOffset.UtcNow;
         logEvent.Properties = properties;
         // Snapshot on the calling thread: the background processor cannot read AsyncLocal scopes.
-        logEvent.Scope = LogScopeSnapshot.Capture(_scopeCapture, logEvent.Timestamp);
+        logEvent.Scope = MLogDetach.Scope(LogScopeSnapshot.Capture(_scopeCapture, logEvent.Timestamp), _masker, _serializer);
         logEvent.IsPriority = level >= LogLevel.Error || IsAudit(logEvent.Scope);
 
         if (MGuard.NotNull(_queue).TryEnqueue(logEvent))
