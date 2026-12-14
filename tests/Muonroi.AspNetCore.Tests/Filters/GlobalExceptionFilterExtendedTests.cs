@@ -77,6 +77,10 @@ public class GlobalExceptionFilterExtendedTests
 
         filter.OnException(exceptionContext);
 
-        logger.Received(1).Error(exception, "Unhandled exception");
+        // Logged through ReportException: ILogger.Log at the policy level (Error for an unknown exception).
+        logger.ReceivedCalls()
+            .Where(c => c.GetMethodInfo().Name == "Log")
+            .Select(c => c.GetArguments())
+            .Should().ContainSingle(a => (LogLevel)a[0]! == LogLevel.Error && ReferenceEquals(a[3], exception));
     }
 }
