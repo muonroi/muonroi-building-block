@@ -74,9 +74,10 @@ public sealed class InterceptedLogWriter(
             {
                 _diskBufferStore.WriteBatch([logEvent], "fallback_priority");
             }
-            catch
+            catch (Exception ex)
             {
-                // Last resort: drop, but prevent crashing the caller.
+                // Last resort: the record is lost, but the caller must not crash.
+                MLogSelfDiagnostics.Report("Writer.Spill", ex);
             }
         }
 

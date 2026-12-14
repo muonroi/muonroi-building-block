@@ -75,9 +75,10 @@ public sealed class LogBackgroundProcessor(
                 logger.Log(logEvent.Level, logEvent.MessageTemplate, logEvent.Properties);
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // Sink failed (e.g. invalid format or disconnected provider). Avoid crashing the background processor.
+            // Sink failed (e.g. invalid format or disconnected provider). Keep the processor alive, but say so.
+            MLogSelfDiagnostics.Report("Processor.Write", ex);
         }
     }
 
