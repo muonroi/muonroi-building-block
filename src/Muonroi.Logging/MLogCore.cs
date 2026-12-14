@@ -103,7 +103,7 @@ internal sealed class MLogCore(
             return;
         }
 
-        ExceptionClassification classification = classifier?.Classify(ex) ?? ExceptionClassification.Unknown(ex);
+        ExceptionClassification classification = Classify(ex);
         Emit(LogLevel.Error, ex, ErrorContextTemplate,
             [message, classification.ErrorCode, classification.Retryable, memberName, filePath, lineNumber, _resolver.Resolve(request)]);
         RecordTrace("ERROR", "{Message} | ErrorCode: {ErrorCode} | Caller: {CallerMemberName}", [message, classification.ErrorCode, memberName], ex);
@@ -143,7 +143,7 @@ internal sealed class MLogCore(
         }
 
         // One owner per failure: inside a boundary, a failure already written is not written again.
-        using MExceptionReportLease? lease = MExceptionLogScope.TryBeginReport(exception);
+        using MExceptionReportLease? lease = MExceptionLogScope.TryBeginReport(exception, level);
         if (lease == null)
         {
             return;
@@ -185,11 +185,24 @@ internal sealed class MLogCore(
 
         if (exception != null)
         {
-            properties[LogPropertyConventions.ErrorCode] =
-                classifier?.Classify(exception).ErrorCode ?? ExceptionClassification.Unknown(exception).ErrorCode;
+            properties[LogPropertyConventions.ErrorCode] = Classify(exception).ErrorCode;
         }
 
         return properties.Count == 0 ? null : _logContext.PushProperties(properties);
+    }
+
+    /// <summary>Classifies an exception; a failing classifier must not turn a log call into a throw.</summary>
+    private ExceptionClassification Classify(Exception exception)
+    {
+        try
+        {
+            return classifier?.Classify(exception) ?? ExceptionClassification.Unknown(exception);
+        }
+        catch (Exception ex)
+        {
+            MLogSelfDiagnostics.Report("MLog.Classify", ex);
+            return ExceptionClassification.Unknown(exception);
+        }
     }
 
     private static Dictionary<string, object?> ToProperties(IEnumerable<KeyValuePair<string, object?>> pairs)

@@ -20,7 +20,10 @@ public sealed class DefaultExceptionClassifier : IExceptionClassifier
 
         if (exception is OperationCanceledException)
         {
-            return new ExceptionClassification("SYS-CANCELLED", false);
+            // HttpClient reports its timeout as a TaskCanceledException wrapping a TimeoutException.
+            return exception.InnerException is TimeoutException
+                ? new ExceptionClassification("INF-NET-0001", true, "A temporary network error occurred. Please try again.")
+                : new ExceptionClassification("SYS-CANCELLED", false);
         }
 
         string typeName = exception.GetType().Name;

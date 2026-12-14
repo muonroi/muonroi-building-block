@@ -56,6 +56,12 @@ public static class MExceptionLogPolicy
 
         if (unwrapped is MException mexception)
         {
+            // A 5xx MException (MInternalException from MGuard.State/Fail) is a bug, whatever its category.
+            if (mexception.HttpStatusCode >= 500 && mexception.Category is MExceptionCategory.Validation or MExceptionCategory.Domain)
+            {
+                return Incident;
+            }
+
             return mexception.Category switch
             {
                 MExceptionCategory.Validation or MExceptionCategory.Domain => Expected,

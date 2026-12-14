@@ -173,11 +173,11 @@ Known limit: state passed straight to `ILogger.BeginScope(...)` (not through `IM
 |---|---|---|---|
 | `OperationCanceledException` the caller asked for (client abort, host stopping) | `cancelled` | Information | `unknown` |
 | `OperationCanceledException` nobody asked for (an HTTP client timeout) | `incident` | Error | `failure` |
-| `MException` with category Validation or Domain, FluentValidation/DataAnnotations `ValidationException` | `expected` | Warning | `failure` |
+| `MException` with category Validation or Domain and a status below 500, FluentValidation/DataAnnotations `ValidationException` | `expected` | Warning | `failure` |
 | `MException` with category Security | `classified` | Error | `failure` |
-| `MException` with category Infrastructure, anything else | `incident` | Error | `failure` |
+| `MException` with category Infrastructure, any `MException` with status 500+ (`MInternalException` from `MGuard.State`/`Fail`), anything else | `incident` | Error | `failure` |
 
-A boundary (HTTP request, consumed message, job run) opens a scope. Inside it, a failure is written **once**: the first `IMLog` write that carries the exception owns it, and later writes of the same exception (or a single-inner wrapper of it) are skipped. This covers `IMLog.Error`, `ErrorContext`, `ReportException` and `ILogger` extension calls made on an `IMLog`. Outside any boundary nothing is deduplicated. Plain `ILogger<T>` instances from the host's factory, and framework logs, are not covered.
+A boundary (HTTP request, consumed message, job run) opens a scope. Inside it, a failure is written **once**: the first `IMLog` write that carries the exception owns it, and later writes of the same exception (or a single-inner wrapper of it) at the same or a lower level are skipped. A later write at a higher level still gets through, so a Warning logged by an inner layer never hides the boundary's Error. This covers `IMLog.Error`, `ErrorContext`, `ReportException` and `ILogger` extension calls made on an `IMLog`. Outside any boundary nothing is deduplicated. Plain `ILogger<T>` instances from the host's factory, and framework logs, are not covered.
 
 ```csharp
 using (MExceptionLogScope.BeginBoundary(() => httpContext.RequestAborted.IsCancellationRequested))
@@ -191,7 +191,7 @@ using (MExceptionLogScope.BeginBoundary(() => httpContext.RequestAborted.IsCance
 }
 ```
 
-Every record that carries an exception gets `error.code`: `MException.ErrorCode`, `SYS-CANCELLED` for cancellation, otherwise the `IExceptionClassifier` code. `ReportException` also adds `event.outcome` and `failure.kind`. In ECS output these are `error.code`, `event.outcome` and `extra.failure_kind`.
+Every record that carries an exception gets `error.code`: `MException.ErrorCode`, `INF-NET-0001` for an HttpClient timeout, `SYS-CANCELLED` for other cancellation, otherwise the `IExceptionClassifier` code. A classifier that throws is reported to stderr and the record falls back to `SYS-UNK-9999`; the log call itself never throws for it. `ReportException` also adds `event.outcome` and `failure.kind`. In ECS output these are `error.code`, `event.outcome` and `extra.failure_kind`.
 
 ## ECS output (Kibana and Grafana)
 

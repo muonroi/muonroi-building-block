@@ -38,6 +38,10 @@ public static class MExceptionLogScope
     }
 
     /// <summary>Starts a new boundary: a fresh set of reported failures.</summary>
+    /// <remarks>
+    /// Begin it in the method that awaits the work: like any <see cref="AsyncLocal{T}"/> value, a boundary begun
+    /// inside an awaited helper and returned to the caller is not visible to the caller.
+    /// </remarks>
     /// <param name="cancellationExpected">Says whether a cancellation is one the caller asked for (client abort, host stopping).</param>
     /// <returns>A handle that ends the boundary.</returns>
     public static IDisposable BeginBoundary(Func<bool>? cancellationExpected = null)
@@ -62,11 +66,14 @@ public static class MExceptionLogScope
     }
 
     /// <summary>
-    /// Reserves the failure for writing. Returns <see langword="null"/> when it is already reserved or written inside
-    /// the current boundary; outside any boundary it always returns a lease.
+    /// Reserves the failure for writing. Returns <see langword="null"/> when it is being written, or was already
+    /// written inside the current boundary at <paramref name="level"/> or higher. A write at a higher level than the
+    /// one already written gets through (a Warning written by an inner layer never hides the boundary's Error).
+    /// Outside any boundary it always returns a lease.
     /// </summary>
     /// <param name="exception">The exception about to be written.</param>
-    public static MExceptionReportLease? TryBeginReport(Exception exception)
+    /// <param name="level">The level of the write; the default never escalates.</param>
+    public static MExceptionReportLease? TryBeginReport(Exception exception, LogLevel level = LogLevel.Trace)
     {
         Root? root = Live()?.Root;
         if (root == null)
@@ -75,7 +82,7 @@ public static class MExceptionLogScope
         }
 
         Exception key = MExceptionLogPolicy.Unwrap(MGuard.NotNull(exception));
-        return root.TryReserve(key) ? new MExceptionReportLease(root, key) : null;
+        return root.TryReserve(key, level) ? new MExceptionReportLease(root, key, level) : null;
     }
 
     private static IDisposable Push(Node node)
@@ -129,7 +136,10 @@ public static class MExceptionLogScope
     internal sealed class Root(Func<bool>? cancellationExpected)
     {
         private readonly object _gate = new();
-        private readonly ConditionalWeakTable<Exception, State> _failures = new();
+
+        // Created on the first report only: a boundary in which nothing fails allocates no table
+        // (ConditionalWeakTable has a finalizer, and a boundary is opened per request).
+        private ConditionalWeakTable<Exception, State>? _failures;
 
         public Func<bool>? CancellationExpected { get; } = cancellationExpected;
 
@@ -137,31 +147,41 @@ public static class MExceptionLogScope
         {
             lock (_gate)
             {
-                return _failures.TryGetValue(key, out State? state) && state.Reported;
+                return _failures != null && _failures.TryGetValue(key, out State? state) && state.Reported;
             }
         }
 
-        public bool TryReserve(Exception key)
+        public bool TryReserve(Exception key, LogLevel level)
         {
             lock (_gate)
             {
-                if (_failures.TryGetValue(key, out _))
+                _failures ??= new ConditionalWeakTable<Exception, State>();
+                if (!_failures.TryGetValue(key, out State? state))
+                {
+                    _failures.Add(key, new State { InFlight = true });
+                    return true;
+                }
+
+                // Busy, or already written at this level or higher.
+                if (state.InFlight || !state.Reported || level <= state.Level)
                 {
                     return false;
                 }
 
-                _failures.Add(key, new State());
+                state.InFlight = true;
                 return true;
             }
         }
 
-        public void Complete(Exception key)
+        public void Complete(Exception key, LogLevel level)
         {
             lock (_gate)
             {
-                if (_failures.TryGetValue(key, out State? state))
+                if (_failures != null && _failures.TryGetValue(key, out State? state))
                 {
                     state.Reported = true;
+                    state.InFlight = false;
+                    state.Level = state.Level > level ? state.Level : level;
                 }
             }
         }
@@ -170,7 +190,16 @@ public static class MExceptionLogScope
         {
             lock (_gate)
             {
-                if (_failures.TryGetValue(key, out State? state) && !state.Reported)
+                if (_failures == null || !_failures.TryGetValue(key, out State? state))
+                {
+                    return;
+                }
+
+                if (state.Reported)
+                {
+                    state.InFlight = false;
+                }
+                else
                 {
                     _failures.Remove(key);
                 }
@@ -180,6 +209,10 @@ public static class MExceptionLogScope
         private sealed class State
         {
             public bool Reported { get; set; }
+
+            public bool InFlight { get; set; }
+
+            public LogLevel Level { get; set; } = LogLevel.Trace;
         }
     }
 }
