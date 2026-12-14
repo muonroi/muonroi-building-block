@@ -12,6 +12,15 @@ public class GlobalExceptionFilter(IMLog<GlobalExceptionFilter> logger, IHostEnv
     public void OnException(ExceptionContext context)
     {
         Exception exception = context.Exception;
+        if (MExceptionResponseMapper.IsClientAbort(context.HttpContext, exception))
+        {
+            // The client is gone: no body, 499, logged as a cancellation (Information).
+            logger?.ReportException(exception, "Request aborted by the client");
+            context.Result = new StatusCodeResult(MExceptionResponseMapper.ClientClosedRequest);
+            context.ExceptionHandled = true;
+            return;
+        }
+
         logger?.ReportException(exception, "Unhandled exception");
 
         bool isDevelopment = environment.IsDevelopment();

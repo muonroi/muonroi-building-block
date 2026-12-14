@@ -171,7 +171,7 @@ Known limit: state passed straight to `ILogger.BeginScope(...)` (not through `IM
 
 | Exception | Kind | Level | `event.outcome` |
 |---|---|---|---|
-| `OperationCanceledException` the caller asked for (client abort, host stopping) | `cancelled` | Information | `unknown` |
+| `OperationCanceledException` the caller asked for (client abort, host stopping), or an `IOException` while the caller is cancelling (client reset the connection) | `cancelled` | Information | `unknown` |
 | `OperationCanceledException` nobody asked for (an HTTP client timeout) | `incident` | Error | `failure` |
 | `MException` with category Validation or Domain and a status below 500, FluentValidation/DataAnnotations `ValidationException` | `expected` | Warning | `failure` |
 | `MException` with category Security | `classified` | Error | `failure` |
@@ -195,7 +195,7 @@ Every record that carries an exception gets `error.code`: `MException.ErrorCode`
 
 ### Boundary options
 
-`MLogBoundaryOptions.SlowCallThreshold` (default `null`, off) enables `MSlowCallMonitor`. `AddMuonroiLogging` registers it, and Muonroi.Mediator uses it for every mediator call. A tracked call past the threshold writes one Warning, `"{Operation} still running after {ElapsedMs}ms"`, under the caller's execution context.
+`MLogBoundaryOptions.SlowCallThreshold` (default `null`, off) enables `MSlowCallMonitor`. `AddMuonroiLogging` registers it, and Muonroi.Mediator uses it for every mediator call. A tracked call past the threshold writes one Warning, `"{OperationName} still running after {ElapsedMs}ms"`, under the caller's execution context.
 
 ## ECS output (Kibana and Grafana)
 

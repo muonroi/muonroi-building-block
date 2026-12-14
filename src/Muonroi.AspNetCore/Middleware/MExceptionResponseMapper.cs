@@ -7,6 +7,17 @@ namespace Muonroi.AspNetCore.Middleware;
 /// </summary>
 internal static class MExceptionResponseMapper
 {
+    /// <summary>The de-facto status for a request the client closed (nginx convention, used by ASP.NET Core too).</summary>
+    public const int ClientClosedRequest = 499;
+
+    /// <summary>
+    /// Whether <paramref name="exception"/> is the client going away: the request was aborted and the failure is a
+    /// cancellation or an I/O error on the connection.
+    /// </summary>
+    public static bool IsClientAbort(HttpContext context, Exception exception) =>
+        context.RequestAborted.IsCancellationRequested
+        && MExceptionLogPolicy.Unwrap(exception) is OperationCanceledException or IOException;
+
     /// <summary>Builds the error response for <paramref name="exception"/>.</summary>
     /// <param name="exception">The exception.</param>
     /// <param name="isDevelopment">Whether details may be shown.</param>

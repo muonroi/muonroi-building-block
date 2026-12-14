@@ -121,7 +121,8 @@ public sealed class MediatorBoundaryTests
 
         await behavior.Handle(new TestRequest("x"), async () =>
         {
-            await Task.Delay(1400);
+            // Default sweep is 1 s: 2.5 s leaves a wide margin under full-solution load.
+            await Task.Delay(2500);
             return "ok";
         }, CancellationToken.None);
 

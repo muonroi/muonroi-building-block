@@ -69,6 +69,31 @@ public class GlobalExceptionFilterPolicyTests
         context.ExceptionHandled.Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Filter_ClientAbort_Is499_Information(bool asIOException)
+    {
+        (ServiceProvider provider, LevelCapture capture) = BuildLogging();
+        IHostEnvironment env = Substitute.For<IHostEnvironment>();
+        env.EnvironmentName.Returns("Production");
+        var filter = new GlobalExceptionFilter(provider.GetRequiredService<IMLog<GlobalExceptionFilter>>(), env);
+        var cts = new CancellationTokenSource();
+        cts.Cancel();
+        var http = new DefaultHttpContext { RequestAborted = cts.Token };
+        Exception abort = asIOException ? new IOException("The client reset the request stream.") : new OperationCanceledException(cts.Token);
+        var context = new ExceptionContext(new ActionContext(http, new RouteData(), new ActionDescriptor()), []) { Exception = abort };
+
+        using (Muonroi.Logging.Exceptions.MExceptionLogScope.BeginBoundary(() => http.RequestAborted.IsCancellationRequested))
+        {
+            filter.OnException(context);
+        }
+
+        context.ExceptionHandled.Should().BeTrue();
+        context.Result.Should().BeOfType<StatusCodeResult>().Which.StatusCode.Should().Be(499);
+        capture.Records.Should().ContainSingle(r => r.Exception != null).Which.Level.Should().Be(LogLevel.Information);
+    }
+
     [Fact]
     public void Filter_MConflict_Returns409()
     {

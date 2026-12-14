@@ -47,6 +47,21 @@ public class MExceptionMiddlewarePolicyTests
     }
 
     [Fact]
+    public async Task Middleware_ClientResetAsIOException_Is499_Information()
+    {
+        var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        var (context, capture, thrown) = await Run(
+            (_, _) => throw new IOException("The client reset the request stream."),
+            ctx => ctx.RequestAborted = cts.Token);
+
+        thrown.Should().BeNull();
+        context.Response.StatusCode.Should().Be(499);
+        capture.Records.Should().ContainSingle(r => r.Exception != null).Which.Level.Should().Be(LogLevel.Information);
+    }
+
+    [Fact]
     public async Task Middleware_ResponseStarted_ReportsAndRethrows()
     {
         var boom = new InvalidOperationException("mid-stream");

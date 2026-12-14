@@ -199,7 +199,7 @@ To warn about slow calls, set a threshold (off by default):
 builder.Services.Configure<MLogBoundaryOptions>(o => o.SlowCallThreshold = TimeSpan.FromSeconds(5));
 ```
 
-A mediator call still running after the threshold writes one Warning: `"{RequestName} still running after {ElapsedMs}ms"`. It carries the caller's tenant, correlation and scopes. The check runs about once per second.
+A mediator call still running after the threshold writes one Warning: `"{OperationName} still running after {ElapsedMs}ms"` (`OperationName` is the request type name). It carries the caller's tenant, correlation and scopes. The check runs about once per second.
 
 ## API Reference
 

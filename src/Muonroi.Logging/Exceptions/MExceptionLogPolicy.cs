@@ -47,6 +47,13 @@ public static class MExceptionLogPolicy
     public static MExceptionLogDecision Decide(Exception exception, bool cancellationExpected)
     {
         Exception unwrapped = Unwrap(exception);
+
+        // A client that disconnects mid-request often surfaces as an IOException ("client reset the stream").
+        if (cancellationExpected && unwrapped is System.IO.IOException)
+        {
+            return new MExceptionLogDecision(LogLevel.Information, Unknown, MExceptionLogKind.Cancelled);
+        }
+
         if (unwrapped is OperationCanceledException)
         {
             return cancellationExpected

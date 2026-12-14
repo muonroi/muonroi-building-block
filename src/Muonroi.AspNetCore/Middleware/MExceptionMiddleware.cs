@@ -34,12 +34,12 @@ public class MExceptionMiddleware(RequestDelegate next)
         {
             await _next(context);
         }
-        catch (Exception ex) when (IsClientAbort(context, ex))
+        catch (Exception ex) when (MExceptionResponseMapper.IsClientAbort(context, ex))
         {
             logger.ReportException(ex, "Request aborted by the client");
             if (!context.Response.HasStarted)
             {
-                context.Response.StatusCode = ClientClosedRequest;
+                context.Response.StatusCode = MExceptionResponseMapper.ClientClosedRequest;
             }
         }
         catch (Exception ex) when (context.Response.HasStarted)
@@ -54,11 +54,6 @@ public class MExceptionMiddleware(RequestDelegate next)
         }
     }
 
-    /// <summary>The de-facto status for a request the client closed (nginx convention, used by ASP.NET Core too).</summary>
-    private const int ClientClosedRequest = 499;
-
-    private static bool IsClientAbort(HttpContext context, Exception exception) =>
-        context.RequestAborted.IsCancellationRequested && MExceptionLogPolicy.Unwrap(exception) is OperationCanceledException;
 
     private Task HandleExceptionAsync(
         HttpContext context,

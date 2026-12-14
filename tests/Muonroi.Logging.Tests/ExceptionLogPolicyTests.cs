@@ -60,6 +60,13 @@ public class ExceptionLogPolicyTests
     }
 
     [Fact]
+    public void Policy_IOExceptionOnExpectedCancellation_IsCancelled_OtherwiseIncident()
+    {
+        Assert.Equal(MExceptionLogKind.Cancelled, MExceptionLogPolicy.Decide(new System.IO.IOException("client reset"), cancellationExpected: true).Kind);
+        Assert.Equal(MExceptionLogKind.Incident, MExceptionLogPolicy.Decide(new System.IO.IOException("disk full"), cancellationExpected: false).Kind);
+    }
+
+    [Fact]
     public void Policy_UnknownException_IsIncident()
     {
         MExceptionLogDecision decision = MExceptionLogPolicy.Decide(new InvalidOperationException("boom"), cancellationExpected: true);

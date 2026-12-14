@@ -42,8 +42,10 @@ dotnet add package Muonroi.AspNetCore
 - **Controllers:** the filter answers with `ProblemDetails`. `Status` comes from the table above, and `errorCode`, `traceId` and `errors` are in `Extensions`.
 - **Middleware:** it answers with `MErrorResponse`.
 - **Each request is one logging boundary.** A failure is logged once, at the level of the exception policy (see the `Muonroi.Logging` README): validation and domain failures at Warning, everything else at Error. If an inner layer (handler, mediator behavior) already logged it, the middleware does not log it again.
-- **Client abort:** when the client closes the request (`RequestAborted`), the response is **499** with no body, and the log record is Information.
+- **Client abort:** when the client closes the request (`RequestAborted`) and the failure is a cancellation or an `IOException` on the connection, the response is **499** with no body and the log record is Information. This holds for controllers (filter) and for the middleware.
 - **Response already started** (streaming): the middleware logs the failure and rethrows, because it can no longer write a body.
+
+**Minimal APIs:** `ConfigureEndpoints` registers ASP.NET Core's `UseExceptionHandler` after `UseDefaultMiddleware`, so it sits between `MExceptionMiddleware` and the endpoints. Exceptions from minimal-API endpoints are therefore caught by `ExceptionHandlerMiddleware`, which logs them through its own `ILogger` at Error before Muonroi's handler writes the response (an `MException` keeps its status and `MErrorResponse` body). The one-record and policy-level guarantees above apply to MVC controllers and to code running inside `MExceptionMiddleware`'s boundary.
 
 `RequestLoggingFilter`'s completion entry keeps `LogType` and `ErrorCode` but no longer repeats the stack trace (`LogTrace` is null); the stack is in the exception record.
 
