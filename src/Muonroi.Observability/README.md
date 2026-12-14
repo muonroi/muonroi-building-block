@@ -70,6 +70,21 @@ public class OrderService
 }
 ```
 
+## ECS log format (Kibana / Grafana)
+
+The Serilog file and console sinks can write [Elastic Common Schema](https://www.elastic.co/docs/reference/ecs) JSON lines through `MEcsSerilogFormatter`. The default file format stays Serilog's `JsonFormatter`, so nothing changes until you opt in:
+
+```json
+{
+  "Serilog": {
+    "File": { "Path": "logs/app.log", "Format": "ecs" },
+    "Console": { "Format": "ecs" }
+  }
+}
+```
+
+`service.name` and `service.environment` come from `IHostEnvironment`, and `service.version` from `AppVersion` (default `1.0.0`). The enricher properties `TenantId`, `UserId`, `CorrelationId`, `TraceId`, `SpanId` and `SourceContext` become `organization.id`, `user.id`, `extra.correlation_id`, `trace.id`, `span.id` and `log.logger`. Structured values (`{@Order}`) go to `extra.data.<name>`. The full field mapping and Kibana/Loki query examples are in the `Muonroi.Logging` README, section "ECS output".
+
 ## Ecosystem Combinations
 
 ### + Muonroi.Tenancy.Core â†’ Tenant-Aware Tracing

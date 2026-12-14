@@ -165,6 +165,69 @@ builder.Services.Configure<MLogPayloadOptions>(o => o.MaxBytes = 32_768);
 
 Known limit: state passed straight to `ILogger.BeginScope(...)` (not through `IMLog`/`IMLogContext`) reaches providers unmasked in sync mode. In async mode it is masked when the record is queued.
 
+## ECS output (Kibana and Grafana)
+
+Muonroi can write every log record as one [Elastic Common Schema](https://www.elastic.co/docs/reference/ecs) 9.6.0 JSON line. The writer is Muonroi's own (`MEcsDocumentWriter`, built on `Utf8JsonWriter` with no reflection serializer), so it stays trim/AOT safe and does not depend on `Elastic.CommonSchema`. Every field ECS defines is written under its ECS name. Everything Muonroi-specific, including rule-engine keys, goes under one custom object, `extra`.
+
+```csharp
+// MEL console → Filebeat / Elastic Agent / Promtail / Alloy
+builder.Logging.AddMuonroiLogging();
+builder.Logging.AddMuonroiEcsConsole(o => o.ServiceName = "orders-api");
+```
+
+With Serilog (`Muonroi.Observability`), set `"Serilog": { "File": { "Path": "logs/app.log", "Format": "ecs" } }` and/or `"Serilog": { "Console": { "Format": "ecs" } }`.
+
+| Muonroi | ECS output |
+|---|---|
+| call time (`event.created`) | `@timestamp` |
+| level | `log.level`: `trace` / `debug` / `info` / `warn` / `error` / `fatal` |
+| category | `log.logger` |
+| rendered message (masked) | `message` |
+| exception | `error.type`, `error.message` (masked), `error.stack_trace` (masked, includes inner exceptions) |
+| `ErrorCode` (`ErrorContext`) | `error.code` |
+| caller member / file / line | `log.origin.function`, `log.origin.file.name`, `log.origin.file.line` |
+| `tenant.id` | `organization.id` |
+| `user.id` | `user.id` |
+| `trace.id` / `span.id` | `trace.id` / `span.id` |
+| `Audit(...)` | `event.kind: event` (`audit` is not an allowed ECS value), `event.action`, `event.outcome: success` / `failure`, plus `extra.audit.{object_type, object_id, previous_status, new_status}` |
+| service identity | `service.name`, `service.version`, `service.environment`, `host.name`, `process.pid`, `ecs.version` |
+| message template | `extra.message_template` (groups records of the same kind) |
+| `trace.correlation_id` | `extra.correlation_id` |
+| audit `event.category` (`business` is not an allowed ECS value) | `extra.event_category` |
+| any other scalar scope value or arg (`rule.code`) | `extra.<key>` with `.` turned into `_` (`extra.rule_code`) |
+| objects and arrays (`{@Order}`, `request`/`result` payloads) | `extra.data.<key>` as a JSON object |
+
+The rules keep the index mapping stable:
+- A scalar and an object never share a path (`extra.<key>` vs `extra.data.<key>`).
+- A key that collides with an ECS field (`message`, `log.level`) never overwrites it; it is written under `extra`.
+- A key that collides with a reserved `extra` name (`data`, `audit`, `message_template`, `correlation_id`) is written as `extra.<key>_value`.
+
+### Kibana
+
+Create a data view on the index (for example `logs-*`, timestamp field `@timestamp`), then query with KQL:
+
+```text
+organization.id : "T1" and log.level : "error"
+extra.rule_code : "R1" and event.outcome : "failure"
+event.action : "Approve" and extra.audit.object_type : "Order"
+```
+
+For "top error kinds", use a bar chart of the top values of `extra.message_template`, filtered on `log.level : "error"`.
+
+### Grafana + Loki
+
+Loki's `json` parser flattens nested keys and dotted names with `_` (`log.level` → `log_level`, `extra.rule_code` → `extra_rule_code`) and skips arrays:
+
+```logql
+{app="orders-api"} | json | organization_id="T1" | log_level="error"
+{app="orders-api"} | json | extra_rule_code="R1"
+sum by (extra_message_template) (count_over_time({app="orders-api"} | json | log_level="error" [5m]))
+```
+
+### Grafana + Elasticsearch data source
+
+Use the same field names as in Kibana, in Lucene syntax: `organization.id:"T1" AND log.level:"error"`.
+
 ## Architecture Details
 
 - **Serilog Replacement**: Previous versions relied on Serilog internals. The package now utilizes a pure `Microsoft.Extensions.Logging` architecture combined with a custom high-performance async logging engine.
