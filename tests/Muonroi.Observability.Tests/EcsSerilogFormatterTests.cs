@@ -57,7 +57,7 @@ public class EcsSerilogFormatterTests
         var doc = LogOnce(log => log.ForContext("tenant.id", "T1").ForContext("SourceContext", "Orders.Service").Information("x {V}", 1));
 
         Assert.Equal("T1", doc["organization.id"].GetString());
-        Assert.Equal(1, doc["extra.V"].GetInt32());
+        Assert.Equal("1", doc["extra.V"].GetString());
         Assert.Equal("x {V}", doc["extra.message_template"].GetString());
         Assert.Equal("x 1", doc["message"].GetString());
         Assert.Equal("info", doc["log.level"].GetString());
@@ -92,6 +92,25 @@ public class EcsSerilogFormatterTests
 
         Assert.Equal(42, doc["extra.data.Order.Id"].GetInt32());
         Assert.False(doc.ContainsKey("extra.Order"));
+    }
+
+    [Fact]
+    public void Format_DestructuredSecret_IsMaskedInExtraData()
+    {
+        var doc = LogOnce(log => log.Information("login {@Login}", new { User = "bob", Password = "hunter2", Token = "abc" }));
+
+        Assert.Equal("bob", doc["extra.data.Login.User"].GetString());
+        Assert.Equal("***", doc["extra.data.Login.Password"].GetString());
+        Assert.Equal("***", doc["extra.data.Login.Token"].GetString());
+    }
+
+    [Fact]
+    public void Format_HugeStructure_IsOmitted()
+    {
+        var doc = LogOnce(log => log.Information("bulk {@Rows}", Enumerable.Range(0, 20_000).Select(i => new { I = i, Name = "row-" + i }).ToArray()));
+
+        Assert.False(doc.ContainsKey("extra.data.Rows"));
+        Assert.StartsWith("[OMITTED: payload of ", doc["extra.Rows"].GetString());
     }
 
     [Fact]

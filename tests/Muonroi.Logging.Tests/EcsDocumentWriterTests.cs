@@ -65,7 +65,7 @@ public class EcsDocumentWriterTests
         Assert.Equal("abc", Str(doc, "trace.id"));
         Assert.Equal("def", Str(doc, "span.id"));
         Assert.Equal("x {V}", Str(doc, "extra.message_template"));
-        Assert.Equal(1, doc["extra.V"].GetInt32());
+        Assert.Equal("1", Str(doc, "extra.V"));
         Assert.Equal("info", Str(doc, "log.level"));
         Assert.Equal("Orders.Service", Str(doc, "log.logger"));
         Assert.Equal("x 1", Str(doc, "message"));
@@ -171,7 +171,7 @@ public class EcsDocumentWriterTests
         Assert.Equal("/src/OrderService.cs", Str(doc, "log.origin.file.name"));
         Assert.Equal(42, doc["log.origin.file.line"].GetInt32());
         Assert.Equal("ORD-001", Str(doc, "error.code"));
-        Assert.False(doc["extra.Retryable"].GetBoolean());
+        Assert.Equal("false", Str(doc, "extra.Retryable"));
     }
 
     [Fact]
@@ -201,7 +201,7 @@ public class EcsDocumentWriterTests
         var doc = Flatten(Writer.Format(Record("m", null, null, LogLevel.Information, ("rule.code", "R1"), ("ruleset.version", 3))));
 
         Assert.Equal("R1", Str(doc, "extra.rule_code"));
-        Assert.Equal(3, doc["extra.ruleset_version"].GetInt32());
+        Assert.Equal("3", Str(doc, "extra.ruleset_version"));
         Assert.DoesNotContain(doc.Keys, k => k.StartsWith("rule.", StringComparison.Ordinal));
     }
 
@@ -252,6 +252,54 @@ public class EcsDocumentWriterTests
 
         Assert.Equal(1, doc["extra.data.Request.a"].GetInt32());
         Assert.Equal("{\"b\":2}", Str(doc, "extra.Plain"));
+    }
+
+    [Fact]
+    public void DestructuredKeyFromMel_IsStrippedAndGoesToExtraData()
+    {
+        // MEL's FormattedLogValues keeps the operator in the key: "{@Request}" arrives as "@Request".
+        var doc = Flatten(Writer.Format(Record("m", "x {@Request} {$Kind}", null, LogLevel.Information,
+            ("@Request", "{\"a\":1}"), ("$Kind", "k"))));
+
+        Assert.Equal(1, doc["extra.data.Request.a"].GetInt32());
+        Assert.Equal("k", Str(doc, "extra.Kind"));
+        Assert.DoesNotContain(doc.Keys, k => k.Contains('@', StringComparison.Ordinal) && k != "@timestamp");
+    }
+
+    [Fact]
+    public void ExtraScalars_AreAlwaysStrings()
+    {
+        var doc = Flatten(Writer.Format(Record("m", null, null, LogLevel.Information,
+            ("Count", 5), ("Ok", true), ("Ratio", 1.5), ("At", new DateTimeOffset(2026, 12, 14, 1, 2, 3, TimeSpan.Zero)), ("Id", Guid.Empty))));
+
+        Assert.All(new[] { "extra.Count", "extra.Ok", "extra.Ratio", "extra.At", "extra.Id" },
+            path => Assert.Equal(JsonValueKind.String, doc[path].ValueKind));
+        Assert.Equal("5", Str(doc, "extra.Count"));
+        Assert.Equal("true", Str(doc, "extra.Ok"));
+        Assert.Equal("1.5", Str(doc, "extra.Ratio"));
+        Assert.StartsWith("2026-12-14T01:02:03", Str(doc, "extra.At"));
+    }
+
+    [Fact]
+    public void ScalarArray_GoesToExtraAsStrings_ObjectArrayToData()
+    {
+        var doc = Flatten(Writer.Format(Record("m", null, null, LogLevel.Information,
+            ("Items", new MLogJson("[1,2]")), ("Lines", new MLogJson("[{\"a\":1}]")), ("Mixed", new MLogJson("[1,{\"a\":1}]")))));
+
+        Assert.Equal(JsonValueKind.Array, doc["extra.Items"].ValueKind);
+        Assert.Equal(new[] { "1", "2" }, doc["extra.Items"].EnumerateArray().Select(e => e.GetString()).ToArray());
+        Assert.False(doc.ContainsKey("extra.data.Items"));
+        Assert.Equal(JsonValueKind.Array, doc["extra.data.Lines"].ValueKind);
+        Assert.Equal(JsonValueKind.String, doc["extra.Mixed"].ValueKind);
+    }
+
+    [Fact]
+    public void JsonValue_IsMaskedAgainInWriter()
+    {
+        var doc = Flatten(Writer.Format(Record("m", null, null, LogLevel.Information,
+            ("Login", new MLogJson("{\"User\":\"bob\",\"Password\":\"hunter2\"}")))));
+
+        Assert.Equal("***", Str(doc, "extra.data.Login.Password"));
     }
 
     [Fact]

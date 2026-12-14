@@ -194,11 +194,14 @@ With Serilog (`Muonroi.Observability`), set `"Serilog": { "File": { "Path": "log
 | message template | `extra.message_template` (groups records of the same kind) |
 | `trace.correlation_id` | `extra.correlation_id` |
 | audit `event.category` (`business` is not an allowed ECS value) | `extra.event_category` |
-| any other scalar scope value or arg (`rule.code`) | `extra.<key>` with `.` turned into `_` (`extra.rule_code`) |
-| objects and arrays (`{@Order}`, `request`/`result` payloads) | `extra.data.<key>` as a JSON object |
+| any other scalar scope value or arg (`rule.code`) | `extra.<key>` as a string, with `.` turned into `_` (`extra.rule_code`) |
+| arrays of scalars | `extra.<key>` as an array of strings |
+| objects and arrays of objects (`{@Order}`, `request`/`result` payloads) | `extra.data.<key>` as JSON (masked) |
 
-The rules keep the index mapping stable:
+The rules keep the index mapping stable, because Elasticsearch rejects a whole document when a field changes type:
 - A scalar and an object never share a path (`extra.<key>` vs `extra.data.<key>`).
+- `extra.<key>` is always a string (numbers, booleans and dates as invariant text; `5` becomes `"5"`), so a key such as `Id` can be an int in one record and a Guid in another. For a numeric range query on an `extra` field in Kibana, define a runtime field.
+- `extra.data.*` keeps the payload's own JSON types. If the same payload property carries different types in different records, map `extra.data` as `flattened` in your index template.
 - A key that collides with an ECS field (`message`, `log.level`) never overwrites it; it is written under `extra`.
 - A key that collides with a reserved `extra` name (`data`, `audit`, `message_template`, `correlation_id`) is written as `extra.<key>_value`.
 

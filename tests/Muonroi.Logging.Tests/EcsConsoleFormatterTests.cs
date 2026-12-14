@@ -39,7 +39,7 @@ public class EcsConsoleFormatterTests
         string[] lines = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
         var doc = EcsDocumentWriterTests.Flatten(Assert.Single(lines));
         Assert.Equal("T1", doc["organization.id"].GetString());
-        Assert.Equal(1, doc["extra.V"].GetInt32());
+        Assert.Equal("1", doc["extra.V"].GetString());
         Assert.Equal("x {V}", doc["extra.message_template"].GetString());
         Assert.Equal("x 1", doc["message"].GetString());
         Assert.Equal("orders-api", doc["service.name"].GetString());
@@ -58,6 +58,62 @@ public class EcsConsoleFormatterTests
 
         var doc = EcsDocumentWriterTests.Flatten(output.ToString().Trim());
         Assert.Equal("request A => step 2", doc["extra.scope"].GetString());
+    }
+
+    [Fact]
+    public void Write_ScopeTemplate_DoesNotBecomeRecordTemplate()
+    {
+        MEcsConsoleFormatter formatter = CreateFormatter();
+        var scopes = new LoggerExternalScopeProvider();
+        using IDisposable scope = scopes.Push(new LogValuesState("Processing {OrderId}", 5));
+        var output = new StringWriter();
+
+        formatter.Write(new LogEntry<string>(LogLevel.Information, "Orders", default, "plain-state", null, (s, _) => s), scopes, output);
+
+        var doc = EcsDocumentWriterTests.Flatten(output.ToString().Trim());
+        Assert.Equal("5", doc["extra.OrderId"].GetString());
+        Assert.False(doc.ContainsKey("extra.message_template"));
+    }
+
+    [Fact]
+    public void Write_StringDictionaryScope_IsMapped()
+    {
+        MEcsConsoleFormatter formatter = CreateFormatter();
+        var scopes = new LoggerExternalScopeProvider();
+        using IDisposable scope = scopes.Push(new Dictionary<string, string> { ["tenant.id"] = "T9" });
+        var output = new StringWriter();
+
+        formatter.Write(new LogEntry<LogValuesState>(LogLevel.Information, "Orders", default, new LogValuesState("m"), null, LogValuesState.Format), scopes, output);
+
+        Assert.Equal("T9", EcsDocumentWriterTests.Flatten(output.ToString().Trim())["organization.id"].GetString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EndToEnd_InfoContextAndMelDestructuring_PayloadsGoToExtraData(bool async)
+    {
+        var sink = new FormatterSinkProvider(CreateFormatter());
+        var (sp, cap) = TestLogging.Build(async, after: s => s.AddSingleton<ILoggerProvider>(sink));
+
+        await TestLogging.RunAsync<EcsConsoleFormatterTests>(sp, cap, log =>
+        {
+            log.InfoContext("ctx", new { Id = 7, Password = "pw" }, new { Ok = true });
+            ((ILogger)log).LogInformation("plain {@Order}", "{\"a\":1}");
+        });
+
+        string category = typeof(EcsConsoleFormatterTests).FullName!;
+        List<Dictionary<string, System.Text.Json.JsonElement>> docs = sink.Lines
+            .Where(l => l.Contains(category, StringComparison.Ordinal))
+            .Select(EcsDocumentWriterTests.Flatten)
+            .ToList();
+        var context = Assert.Single(docs, d => d["message"].GetString()!.StartsWith("ctx", StringComparison.Ordinal));
+        Assert.Equal(7, context["extra.data.Request.Id"].GetInt32());
+        Assert.Equal("***", context["extra.data.Request.Password"].GetString());
+        Assert.True(context["extra.data.Result.Ok"].GetBoolean());
+        var plain = Assert.Single(docs, d => d["message"].GetString()!.StartsWith("plain", StringComparison.Ordinal));
+        Assert.Equal(1, plain["extra.data.Order.a"].GetInt32());
+        Assert.All(docs, d => Assert.DoesNotContain(d.Keys, k => k.StartsWith("extra.@", StringComparison.Ordinal)));
     }
 
     [Fact]

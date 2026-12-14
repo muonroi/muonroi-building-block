@@ -23,6 +23,7 @@ public sealed class MEcsConsoleFormatter : ConsoleFormatter, IDisposable
     public const string FormatterName = "muonroi-ecs";
 
     private const string TextScopeKey = "scope";
+    private const string OriginalFormat = "{OriginalFormat}";
 
     private readonly MLogMasker _masker;
     private readonly IDisposable? _reload;
@@ -50,7 +51,21 @@ public sealed class MEcsConsoleFormatter : ConsoleFormatter, IDisposable
         {
             if (scope is IEnumerable<KeyValuePair<string, object?>> pairs)
             {
-                properties.AddRange(pairs);
+                foreach (KeyValuePair<string, object?> pair in pairs)
+                {
+                    // A scope's template is not the record's template.
+                    if (pair.Key != OriginalFormat)
+                    {
+                        properties.Add(pair);
+                    }
+                }
+            }
+            else if (scope is IEnumerable<KeyValuePair<string, string?>> texts)
+            {
+                foreach (KeyValuePair<string, string?> pair in texts)
+                {
+                    properties.Add(new(pair.Key, pair.Value));
+                }
             }
             else if (scope != null)
             {

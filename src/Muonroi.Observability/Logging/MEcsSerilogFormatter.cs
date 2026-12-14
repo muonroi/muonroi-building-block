@@ -17,6 +17,9 @@ public sealed class MEcsSerilogFormatter(MEcsDocumentWriter writer) : ITextForma
 {
     private const string SourceContext = "SourceContext";
 
+    // Same bound as MLogPayloadOptions.MaxBytes: a larger structure is replaced by an omission marker.
+    private const int MaxPayloadChars = 16_384;
+
     private static readonly Dictionary<string, string> Aliases = new(StringComparer.Ordinal)
     {
         ["TenantId"] = "tenant.id",
@@ -92,7 +95,9 @@ public sealed class MEcsSerilogFormatter(MEcsDocumentWriter writer) : ITextForma
         // Structures, sequences and dictionaries become JSON, written under extra.data.
         using var json = new StringWriter(System.Globalization.CultureInfo.InvariantCulture);
         _valueFormatter.Format(value, json);
-        return new MLogJson(json.ToString());
+        string text = json.ToString();
+        // The writer masks MLogJson values again, so Serilog-destructured secrets are masked too.
+        return text.Length > MaxPayloadChars ? $"[OMITTED: payload of {text.Length} chars]" : new MLogJson(text);
     }
 
     private static LogLevel ToLevel(LogEventLevel level) => level switch

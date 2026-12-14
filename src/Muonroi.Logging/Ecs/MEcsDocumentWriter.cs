@@ -4,9 +4,11 @@ namespace Muonroi.Logging.Ecs;
 
 /// <summary>
 /// Writes one log record as one Elastic Common Schema document (a single JSON line). Fields ECS defines are
-/// written under their ECS names; everything else goes under <c>extra</c>: scalars as <c>extra.&lt;key&gt;</c>
-/// (<c>.</c> → <c>_</c>) and JSON objects/arrays as <c>extra.data.&lt;key&gt;</c>, so one path never holds both a
-/// scalar and an object. Uses <see cref="Utf8JsonWriter"/> only (no reflection serializer): trim/AOT safe.
+/// written under their ECS names; everything else goes under <c>extra</c>: scalars and arrays of scalars as
+/// strings in <c>extra.&lt;key&gt;</c> (<c>.</c> → <c>_</c>), JSON objects and arrays of objects in
+/// <c>extra.data.&lt;key&gt;</c>. A path therefore keeps one JSON type across records, so Elasticsearch never
+/// rejects a document for a type change. Uses <see cref="Utf8JsonWriter"/> only (no reflection serializer):
+/// trim/AOT safe.
 /// </summary>
 public sealed class MEcsDocumentWriter
 {
@@ -112,14 +114,28 @@ public sealed class MEcsDocumentWriter
     private Document Collect(in MEcsLogRecord record)
     {
         var values = new Dictionary<string, object?>(StringComparer.Ordinal);
+        var destructuredKeys = new HashSet<string>(StringComparer.Ordinal);
         foreach (KeyValuePair<string, object?> pair in record.Properties ?? [])
         {
-            values[pair.Key] = pair.Value;
+            // MEL keeps the capture operator in the key ("{@Request}" arrives as "@Request").
+            string key = pair.Key;
+            if (key.Length > 1 && key[0] is '@' or '$')
+            {
+                if (key[0] == '@')
+                {
+                    destructuredKeys.Add(key[1..]);
+                }
+
+                key = key[1..];
+            }
+
+            values[key] = pair.Value;
         }
 
         var document = new Document { Timestamp = record.Timestamp };
         string? template = record.MessageTemplate ?? (values.TryGetValue(OriginalFormat, out object? format) ? format as string : null);
         HashSet<string> destructured = DestructuredNames(template);
+        destructured.UnionWith(destructuredKeys);
         document.IsAudit = values.TryGetValue(LogPropertyConventions.EventKind, out object? kind) && kind is "audit";
         if (template != null)
         {
@@ -246,39 +262,59 @@ public sealed class MEcsDocumentWriter
 
         switch (value)
         {
+            case null:
+                document.Extra[name] = null;
+                return;
             case MLogJson json:
-                AddJson(document, name, json.Json, report: true);
+                // Masked again: an adapter (Serilog) can hand over JSON that never went through MLogDetach.
+                AddJson(document, name, _masker.MaskText(json.Json), report: true);
                 return;
             case string text when destructured && text.Length > 1 && text[0] is '{' or '[':
                 AddJson(document, name, _masker.MaskText(text), report: false);
                 return;
-            case string text:
-                document.Extra[name] = _masker.MaskText(text);
-                return;
-            case null or bool or char or Guid or DateTime or DateTimeOffset or TimeSpan or Enum:
-                document.Extra[name] = value;
-                return;
             default:
-                document.Extra[name] = value.GetType().IsPrimitive || value is decimal
-                    ? value
-                    : _masker.MaskText(Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty);
+                document.Extra[name] = _masker.MaskText(ScalarText(value));
                 return;
         }
     }
+
+    /// <summary>The invariant text of a scalar: extra scalars are always strings, so a path never changes type.</summary>
+    private static string ScalarText(object value) => value switch
+    {
+        string text => text,
+        bool flag => flag ? "true" : "false",
+        DateTimeOffset offset => offset.ToString("O", CultureInfo.InvariantCulture),
+        DateTime dateTime => dateTime.ToString("O", CultureInfo.InvariantCulture),
+        TimeSpan span => span.ToString("c", CultureInfo.InvariantCulture),
+        IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
+        _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty
+    };
 
     private static void AddJson(Document document, string name, string json, bool report)
     {
         try
         {
             using JsonDocument parsed = JsonDocument.Parse(json);
-            JsonElement root = parsed.RootElement.Clone();
-            if (root.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+            JsonElement root = parsed.RootElement;
+            switch (root.ValueKind)
             {
-                document.Data[name] = root;
-            }
-            else
-            {
-                document.Extra[name] = root;
+                case JsonValueKind.Object:
+                    document.Data[name] = root.Clone();
+                    break;
+                case JsonValueKind.Array when root.EnumerateArray().All(static e => e.ValueKind == JsonValueKind.Object):
+                    document.Data[name] = root.Clone();
+                    break;
+                case JsonValueKind.Array when root.EnumerateArray().All(static e => e.ValueKind is not (JsonValueKind.Object or JsonValueKind.Array)):
+                    // An array of scalars is a multi-valued scalar: strings under extra, like any other scalar.
+                    document.Extra[name] = root.EnumerateArray().Select(JsonText).ToArray();
+                    break;
+                case JsonValueKind.Array:
+                    // Mixed arrays have no stable mapping: keep them as text.
+                    document.Extra[name] = json;
+                    break;
+                default:
+                    document.Extra[name] = JsonText(root);
+                    break;
             }
         }
         catch (JsonException ex)
@@ -402,9 +438,14 @@ public sealed class MEcsDocumentWriter
             case bool flag:
                 writer.WriteBoolean(name, flag);
                 break;
-            case JsonElement element:
-                writer.WritePropertyName(name);
-                element.WriteTo(writer);
+            case string?[] items:
+                writer.WriteStartArray(name);
+                foreach (string? item in items)
+                {
+                    writer.WriteStringValue(item);
+                }
+
+                writer.WriteEndArray();
                 break;
             case DateTimeOffset offset:
                 writer.WriteString(name, offset);
@@ -441,6 +482,13 @@ public sealed class MEcsDocumentWriter
                 break;
         }
     }
+
+    private static string? JsonText(JsonElement element) => element.ValueKind switch
+    {
+        JsonValueKind.String => element.GetString(),
+        JsonValueKind.Null => null,
+        _ => element.GetRawText()
+    };
 
     private static void WriteSingle(Utf8JsonWriter writer, string objectName, string property, string? value)
     {
