@@ -126,7 +126,7 @@ public sealed class MRuleEngineBehavior<TRequest, TResponse>(
                 using IMLogContextScope? failedScope = BeginLogScope(resolvedRule.Code, phase, passed: false, elapsedMs);
                 RecordTelemetry(resolvedRule.Code, phase, false, elapsedMs);
                 Exception loggedException = UnwrapInvocationException(ex);
-                logger?.Error(loggedException, "[Rule] {Code} ERROR ({ElapsedMs}ms)", resolvedRule.Code, elapsedMs);
+                logger?.ReportException(loggedException, "[Rule] {Code} ERROR ({ElapsedMs}ms)", resolvedRule.Code, elapsedMs);
                 throw;
             }
         }

@@ -23,17 +23,25 @@ public sealed class MDiagnosticsBehavior<TRequest, TResponse>(
         ISystemExecutionContext context = contextAccessor.Get();
         ActivationLevel activationLevel = GetActivationLevel();
 
+        string requestName = typeof(TRequest).Name;
         if (activationLevel == ActivationLevel.None)
         {
-            // Level 0: Original logging behavior
-            logger.Info("[MEDIATOR] Starting {RequestName} (Session: {CorrelationId})", typeof(TRequest).Name, context.CorrelationId);
+            // Level 0: one start record, one completion record with the real duration, the failure reported once.
+            using IDisposable operation = MExceptionLogScope.BeginOperation();
+            Stopwatch elapsed = Stopwatch.StartNew();
+            logger.Info("[MEDIATOR] Starting {RequestName} (Session: {CorrelationId})", requestName, context.CorrelationId);
             try
             {
                 return await next();
             }
+            catch (Exception ex)
+            {
+                logger.ReportException(ex, "[MEDIATOR] Failed {RequestName} in {Elapsed}ms", requestName, elapsed.ElapsedMilliseconds);
+                throw;
+            }
             finally
             {
-                logger.Info("[MEDIATOR] Finished {RequestName} in {Elapsed}ms", typeof(TRequest).Name, Stopwatch.StartNew().ElapsedMilliseconds);
+                logger.Info("[MEDIATOR] Finished {RequestName} in {Elapsed}ms", requestName, elapsed.ElapsedMilliseconds);
             }
         }
 
@@ -71,6 +79,7 @@ public sealed class MDiagnosticsBehavior<TRequest, TResponse>(
         catch (Exception ex)
         {
             session.MarkFailed(ex.Message, ex);
+            logger.ReportException(ex, "[MEDIATOR] Failed {RequestName} in {Elapsed}ms", requestName, sw.ElapsedMilliseconds);
             throw;
         }
         finally
