@@ -117,6 +117,7 @@ jobs:
             "src/Muonroi.BuildingBlock.Shared"
             "src/Muonroi.Logging"
             "src/Muonroi.Logging.Abstractions"
+            "src/Muonroi.Logging.Console"
             "src/Muonroi.Integration.Abstractions"
             "src/Muonroi.Diagnostics.Generator"
             "src/Muonroi.Diagnostics"
