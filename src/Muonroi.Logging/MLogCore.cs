@@ -39,7 +39,8 @@ internal sealed class MLogCore(
 
     public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
     {
-        Emit(logLevel, exception, formatter(state, exception), []);
+        (string template, object?[] args) = MLogStateExtractor.Extract(state, exception, formatter);
+        Emit(logLevel, exception, template, args);
     }
 
     public IMLogContextScope BeginProperty(string key, object? value) => _logContext.PushProperty(key, value);

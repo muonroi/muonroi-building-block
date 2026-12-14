@@ -23,3 +23,4 @@ global using System.Diagnostics;
 global using System.Globalization;
 global using Microsoft.Extensions.DependencyInjection.Extensions;
 global using Muonroi.Logging.Diagnostics;
+global using Muonroi.Logging.Internal;

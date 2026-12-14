@@ -20,7 +20,7 @@ public sealed class MLogArgumentResolver : IMLogArgumentResolver
             ReferenceHandler = ReferenceHandler.IgnoreCycles,
             DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
             WriteIndented = false,
-            MaxDepth = 8,
+            MaxDepth = 64,
             Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
         };
     }
