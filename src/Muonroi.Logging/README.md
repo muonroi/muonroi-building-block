@@ -170,7 +170,7 @@ Known limit: state passed straight to `ILogger.BeginScope(...)` (not through `IM
 Muonroi can write every log record as one [Elastic Common Schema](https://www.elastic.co/docs/reference/ecs) 9.6.0 JSON line. The writer is Muonroi's own (`MEcsDocumentWriter`, built on `Utf8JsonWriter` with no reflection serializer), so it stays trim/AOT safe and does not depend on `Elastic.CommonSchema`. Every field ECS defines is written under its ECS name. Everything Muonroi-specific, including rule-engine keys, goes under one custom object, `extra`.
 
 ```csharp
-// MEL console → Filebeat / Elastic Agent / Promtail / Alloy
+// MEL console → Filebeat / Elastic Agent / Promtail / Alloy (package Muonroi.Logging.Console)
 builder.Logging.AddMuonroiLogging();
 builder.Logging.AddMuonroiEcsConsole(o => o.ServiceName = "orders-api");
 ```
