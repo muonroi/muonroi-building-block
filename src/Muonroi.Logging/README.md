@@ -119,6 +119,51 @@ No `appsettings.json` section is required for the engine itself. Log level filte
 builder.Services.AddSingleton<ISystemExecutionContextAccessor, SystemExecutionContextAccessor>();
 ```
 
+## Masking & payload limits
+
+Every `IMLog` call is masked and detached on the calling thread, in sync and async mode, before any provider sees it:
+
+- **Message args**: the placeholder name is the key (`log.Info("login {Password}", pwd)` writes `login ***`). Strings are scanned for secrets. Any non-scalar arg (`{@User}`, a DTO) becomes masked, size-bounded JSON (`MLogJson`), so changing the object after the call does not change a queued record.
+- **Scope values** from `BeginProperty`, `IMLogContext.PushProperties` and `ILogScopeFactory` are masked when pushed.
+- **Request logging** (`RequestLoggingFilter`) logs a masked copy of the action arguments; the arguments the action receives are never modified.
+
+Key-based masking, where keys are compared lower-case with `_ - . ` and spaces removed. Exact match, or a suffix match for configured keys of 5+ characters (`newPassword`):
+
+| Mode | Default keys | Output |
+|---|---|---|
+| Full | `password, passwd, pwd, secret, token, accesstoken, refreshtoken, idtoken, apikey, authorization, clientsecret, connectionstring, privatekey, otp, pin, cvv` | `***` |
+| Partial | `cardnumber, pan, accountnumber, phone, phonenumber, mobile, email` | `***` + last 4 characters (`***` when shorter than 8) |
+
+Content masking (`MaskContent = true`):
+
+| Found in text | Output |
+|---|---|
+| JWT, `Bearer <token>`, e-mail | `***JWT***`, `Bearer ***`, `***@***` |
+| Sensitive `key=value` | `key=***` |
+| Sensitive JSON key, including JSON nested in a string at any escape depth (`\"`, `\\\"`, `"`) | the value becomes `***` |
+| A 13–19 digit run that passes the Luhn check | `****` + last 4 |
+
+Each pattern runs only when its required literal is present and has a 1 s regex timeout with one retry. If masking cannot finish, the text becomes `[MASKING_FAILED]`: it fails closed, never open.
+
+Payload limits (`MLogPayloadOptions`):
+
+| Option | Default | Effect |
+|---|---|---|
+| `SerializationLimit` | 65 536 | Bytes written before full serialization stops; the payload is written again as a sample |
+| `SampleArrayItems` | 3 | Items kept per collection in a sample, followed by `"[+N more]"` |
+| `MaxBytes` | 16 384 | Larger results become `{"_omitted":"payload exceeds limit","_type":"..."}` |
+| `MaxStringLength` | 8 192 | Longer strings become `"[OMITTED: string of N chars]"` |
+| `MaxDepth` | 64 | Maximum nesting depth |
+
+Values that are never serialized: `Type`/`MemberInfo` → `"[TYPE: X]"`, delegates → `"[DELEGATE]"`, `Stream` → `"[STREAM]"`, `Task` → `"[TASK]"`, `CancellationToken` → `"[CANCELLATION_TOKEN]"`, `IAsyncEnumerable<T>` → `"[ASYNC_ENUMERABLE: not enumerated]"`. When serialization fails (for example a getter throws), the result is `{"_error":"Serialization failed","_type":"...","_exception_type":"..."}` and never includes the exception message.
+
+```csharp
+builder.Services.Configure<MLogMaskingOptions>(o => o.FullMaskKeys.Add("nationalid"));
+builder.Services.Configure<MLogPayloadOptions>(o => o.MaxBytes = 32_768);
+```
+
+Known limit: state passed straight to `ILogger.BeginScope(...)` (not through `IMLog`/`IMLogContext`) reaches providers unmasked in sync mode. In async mode it is masked when the record is queued.
+
 ## Architecture Details
 
 - **Serilog Replacement**: Previous versions relied on Serilog internals. The package now utilizes a pure `Microsoft.Extensions.Logging` architecture combined with a custom high-performance async logging engine.
