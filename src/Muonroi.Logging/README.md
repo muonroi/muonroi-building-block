@@ -83,14 +83,15 @@ public sealed class PaymentProcessor(IMLogFactory logFactory)
 
 - **Asynchronous Processing (`MuonroiLogQueue`)**: Offloads log formatting and emission from caller threads using `System.Threading.Channels` for maximum application throughput.
 - **Zero-Allocation Logging**: Uses `ObjectPool<LogEvent>` to reuse log event objects and eliminate GC pressure during heavy logging.
-- **Disk Buffering (`DiskBufferStore`)**: Ensures logs are safely written to a disk buffer during unexpected outages or when the application is gracefully shutting down, preventing data loss.
+- **Disk Buffering (`DiskBufferStore`)**: priority records (error, critical, audit) that do not fit in the queue are spilled to disk and replayed — with their scope and exception type — when the processor next starts.
 - `IMLog<T>` — category-typed structured logger with `Info`, `Warn`, `Error`, `Debug`, and `InfoTrace` helper methods, all delegating to the inner `ILogger<T>`
-- Automatic ambient enrichment — every log call acquires a scope carrying `TenantId`, `UserId`, and `CorrelationId` from `ISystemExecutionContextAccessor`
+- Automatic ambient enrichment — every helper (`Info`, `Warn`, `Error`, `Debug`, `InfoTrace`, `InfoContext`, `ErrorContext`, `Audit`) and every `ILogger.Log` call carries `tenant.id`, `user.id` and `trace.correlation_id` from `ISystemExecutionContextAccessor`
 - `IMLogContext.PushProperty` / `PushProperties` — push arbitrary key-value pairs as structured log scopes that are removed on `Dispose`
 - `IMLog.BeginProperty` — shorthand on `IMLog` for `IMLogContext.PushProperty`
 - `IMLogFactory` — creates `IMLog<T>` or `IMLog` by category name; useful for dynamic or per-provider loggers
 - `ILogScopeFactory` — creates scopes from `IReadOnlyDictionary<string, object?>` for bulk property injection
-- `LogPropertyConventions` — well-known property key constants (`TenantId`, `UserId`, `CorrelationId`, `TraceSessionId`, `RuleCode`, `RequestName`)
+- `LogPropertyConventions` — well-known property key constants (`TenantId`, `UserId`, `CorrelationId`, `TraceSessionId`, `RuleCode`, `RequestName`, `EventKind`, `EventCategory`, `TraceId`, `SpanId`, `EventCreated`)
+- Structured `ILogger` calls — `LogInformation("User {UserId}", id)` through `IMLog` keeps the template and arguments; payloads passed to `InfoContext`/`ErrorContext`/`Audit` serialize up to 64 levels deep
 - Trace session integration — when `IMTraceContext` is present, `Info`/`Warn`/`Error`/`Debug`/`InfoTrace` also record messages to the active trace session
 
 ## Configuration
@@ -118,11 +119,125 @@ No `appsettings.json` section is required for the engine itself. Log level filte
 builder.Services.AddSingleton<ISystemExecutionContextAccessor, SystemExecutionContextAccessor>();
 ```
 
+## Masking & payload limits
+
+Every `IMLog` call is masked and detached on the calling thread, in sync and async mode, before any provider sees it:
+
+- **Template text**: the literal text between placeholders is scanned too (`log.Info("Login failed password=hunter2")` writes `password=***`).
+- **Message args**: the placeholder name is the key (`log.Info("login {Password}", pwd)` writes `login ***`). Strings are scanned for secrets; a string longer than `MaxStringLength` becomes `[OMITTED: string of N chars]`; a 13+ digit integer is scanned like text (card numbers). Any non-scalar arg (`{@User}`, a DTO) becomes masked, size-bounded JSON (`MLogJson`), so changing the object after the call does not change a queued record.
+- **Scope values** from `BeginProperty`, `IMLogContext.PushProperties` and `ILogScopeFactory` are masked when pushed; object values become masked JSON, so any logger inside the scope (also plain `ILogger`) sees the masked value.
+- **Request logging** (`RequestLoggingFilter`) logs a masked copy of the action arguments; the arguments the action receives are never modified.
+
+Key-based masking, where keys are compared lower-case with `_ - . :` and spaces removed. A key is sensitive when it equals a configured key, contains a configured key of 5+ characters (`passwordConfirmation`, `Jwt:SecretKey`), or starts/ends with a shorter one (`dbPwd`, `otpCode`; `pin` only as a suffix, `pan` only exactly):
+
+| Mode | Default keys | Output |
+|---|---|---|
+| Full | `password, passwd, pwd, secret, token, accesstoken, refreshtoken, idtoken, apikey, authorization, clientsecret, connectionstring, privatekey, otp, pin, cvv, cvc` | `***` |
+| Partial | `cardnumber, pan, accountnumber, phone, phonenumber, mobile, email` | `***` + last 4 characters (`***` when shorter than 8) |
+
+Content masking (`MaskContent = true`):
+
+| Found in text | Output |
+|---|---|
+| JWT (`eyJ...`), `Bearer <token>`, `Basic <credentials>`, e-mail | `***JWT***`, `Bearer ***`, `Basic ***`, `***@***` |
+| Sensitive `key=value` / `key: value` (quoted, or up to the next `;` `&` `,` or line end) | `key=***` |
+| Sensitive JSON key, including JSON nested in a string at any escape depth (`\"`, `\\\"`, `\u0022`); string, number, boolean, array or object value | the value becomes `"***"` |
+| A 13-19 digit run starting with 3-6, not inside an alphanumeric id, that passes the Luhn check | `****` + last 4 |
+
+Each pattern runs only when its required literal is present and has a 1 s regex timeout with one retry; one `MaskText` call has a 2 s budget in total. If masking cannot finish, the text becomes `[MASKING_FAILED]`: it fails closed, never open.
+
+Payload limits (`MLogPayloadOptions`):
+
+| Option | Default | Effect |
+|---|---|---|
+| `SerializationLimit` | 65 536 | Bytes written before full serialization stops; the payload is written again as a sample |
+| `SampleArrayItems` | 3 | Items kept per collection in a sample, followed by `"[+N more]"` |
+| `MaxBytes` | 16 384 | Larger results become `{"_omitted":"payload exceeds limit","_type":"..."}` |
+| `MaxStringLength` | 8 192 | Longer strings become `"[OMITTED: string of N chars]"` |
+| `MaxDepth` | 64 | Maximum nesting depth |
+
+Values that are never serialized: `byte[]`/`Memory<byte>` → `"[BINARY: N bytes]"`, `Type`/`MemberInfo` → `"[TYPE: X]"`, delegates → `"[DELEGATE]"`, `Stream` → `"[STREAM]"`, `Task` → `"[TASK]"`, `CancellationToken` → `"[CANCELLATION_TOKEN]"`, `IAsyncEnumerable<T>` → `"[ASYNC_ENUMERABLE: not enumerated]"`. When serialization fails (for example a getter throws), the result is `{"_error":"Serialization failed","_type":"...","_exception_type":"..."}` and never includes the exception message.
+
+```csharp
+builder.Services.Configure<MLogMaskingOptions>(o => o.FullMaskKeys.Add("nationalid"));
+builder.Services.Configure<MLogPayloadOptions>(o => o.MaxBytes = 32_768);
+```
+
+Known limit: state passed straight to `ILogger.BeginScope(...)` (not through `IMLog`/`IMLogContext`) reaches providers unmasked in sync mode. In async mode it is masked when the record is queued.
+
+## ECS output (Kibana and Grafana)
+
+Muonroi can write every log record as one [Elastic Common Schema](https://www.elastic.co/docs/reference/ecs) 9.6.0 JSON line. The writer is Muonroi's own (`MEcsDocumentWriter`, built on `Utf8JsonWriter` with no reflection serializer), so it stays trim/AOT safe and does not depend on `Elastic.CommonSchema`. Every field ECS defines is written under its ECS name. Everything Muonroi-specific, including rule-engine keys, goes under one custom object, `extra`.
+
+```csharp
+// MEL console → Filebeat / Elastic Agent / Promtail / Alloy (package Muonroi.Logging.Console)
+builder.Logging.AddMuonroiLogging();
+builder.Logging.AddMuonroiEcsConsole(o => o.ServiceName = "orders-api");
+```
+
+With Serilog (`Muonroi.Observability`), set `"Serilog": { "File": { "Path": "logs/app.log", "Format": "ecs" } }` and/or `"Serilog": { "Console": { "Format": "ecs" } }`.
+
+| Muonroi | ECS output |
+|---|---|
+| call time (`event.created`) | `@timestamp` |
+| level | `log.level`: `trace` / `debug` / `info` / `warn` / `error` / `fatal` |
+| category | `log.logger` |
+| rendered message (masked) | `message` |
+| exception | `error.type`, `error.message` (masked), `error.stack_trace` (masked, includes inner exceptions) |
+| `ErrorCode` (`ErrorContext`) | `error.code` |
+| caller member / file / line | `log.origin.function`, `log.origin.file.name`, `log.origin.file.line` |
+| `tenant.id` | `organization.id` |
+| `user.id` | `user.id` |
+| `trace.id` / `span.id` | `trace.id` / `span.id` |
+| `Audit(...)` | `event.kind: event` (`audit` is not an allowed ECS value), `event.action`, `event.outcome: success` / `failure`, plus `extra.audit.{object_type, object_id, previous_status, new_status}` |
+| service identity | `service.name`, `service.version`, `service.environment`, `host.name`, `process.pid`, `ecs.version` |
+| message template | `extra.message_template` (groups records of the same kind) |
+| `trace.correlation_id` | `extra.correlation_id` |
+| audit `event.category` (`business` is not an allowed ECS value) | `extra.event_category` |
+| any other scalar scope value or arg (`rule.code`) | `extra.<key>` as a string, with `.` turned into `_` (`extra.rule_code`) |
+| arrays of scalars | `extra.<key>` as an array of strings |
+| objects and arrays of objects (`{@Order}`, `request`/`result` payloads) | `extra.data.<key>` as JSON (masked) |
+
+The rules keep the index mapping stable, because Elasticsearch rejects a whole document when a field changes type:
+- A scalar and an object never share a path (`extra.<key>` vs `extra.data.<key>`).
+- `extra.<key>` is always a string (numbers, booleans and dates as invariant text; `5` becomes `"5"`), so a key such as `Id` can be an int in one record and a Guid in another. For a numeric range query on an `extra` field in Kibana, define a runtime field.
+- `extra.data.*` keeps the payload's own JSON types. If the same payload property carries different types in different records, map `extra.data` as `flattened` in your index template.
+- A key that collides with an ECS field (`message`, `log.level`) never overwrites it; it is written under `extra`.
+- A key that collides with a reserved `extra` name (`data`, `audit`, `message_template`, `correlation_id`) is written as `extra.<key>_value`.
+
+### Kibana
+
+Create a data view on the index (for example `logs-*`, timestamp field `@timestamp`), then query with KQL:
+
+```text
+organization.id : "T1" and log.level : "error"
+extra.rule_code : "R1" and event.outcome : "failure"
+event.action : "Approve" and extra.audit.object_type : "Order"
+```
+
+For "top error kinds", use a bar chart of the top values of `extra.message_template`, filtered on `log.level : "error"`.
+
+### Grafana + Loki
+
+Loki's `json` parser flattens nested keys and dotted names with `_` (`log.level` → `log_level`, `extra.rule_code` → `extra_rule_code`) and skips arrays:
+
+```logql
+{app="orders-api"} | json | organization_id="T1" | log_level="error"
+{app="orders-api"} | json | extra_rule_code="R1"
+sum by (extra_message_template) (count_over_time({app="orders-api"} | json | log_level="error" [5m]))
+```
+
+### Grafana + Elasticsearch data source
+
+Use the same field names as in Kibana, in Lucene syntax: `organization.id:"T1" AND log.level:"error"`.
+
 ## Architecture Details
 
 - **Serilog Replacement**: Previous versions relied on Serilog internals. The package now utilizes a pure `Microsoft.Extensions.Logging` architecture combined with a custom high-performance async logging engine.
-- **MuonroiLogQueue**: A background service that listens to `System.Threading.Channels` to batch and process log events off the main application threads.
-- **DiskBufferStore**: In high-load scenarios or during shutdown, `DiskBufferStore` catches un-drained log events and flushes them to local storage, ensuring that no logs are lost.
+- **Context snapshot on the calling thread**: before a record is queued, its scope is captured — MEL scopes (via `MLogScopeCaptureProvider`), `IMLogContext`/`BeginProperty` properties, execution context, `Activity` `trace.id`/`span.id` and `event.created` (the original call time). `LogBackgroundProcessor` replays it with `BeginScope`. Properties pushed through `IMLogContext` survive even when the host replaces `ILoggerFactory` (for example Serilog), because Muonroi keeps its own AsyncLocal store.
+- **MuonroiLogQueue**: one FIFO channel read by a single background reader, so records reach providers in call order. Capacity is tracked separately: 50,000 normal and 10,000 priority records by default. A full queue drops normal records (counted by `IMuonroiLogQueue.DroppedCount`) and spills priority records to disk. Register your own `IMuonroiLogQueue` or `DiskBufferStore` before `AddMuonroiLogging()` to change capacity or the buffer directory (default `AppContext.BaseDirectory/.logbuffer`).
+- **Graceful shutdown**: records still queued when the host stops are flushed to the providers.
+- **Self-diagnostics**: failures the engine must swallow (provider throws, disk buffer write/read, corrupt buffer line) are written to stderr as `[Muonroi.Logging] <Area.Operation>: <exception type>: <message>`; they never go back through the pipeline.
 
 ## API Reference
 

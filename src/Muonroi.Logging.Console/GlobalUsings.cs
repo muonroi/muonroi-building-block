@@ -1,0 +1,10 @@
+global using System;
+global using System.Collections.Generic;
+global using System.Globalization;
+global using System.IO;
+global using Microsoft.Extensions.Logging;
+global using Microsoft.Extensions.Logging.Abstractions;
+global using Microsoft.Extensions.Logging.Console;
+global using Microsoft.Extensions.Options;
+global using Muonroi.Core.Abstractions.Guards;
+global using Muonroi.Logging.Masking;

@@ -17,6 +17,8 @@ public sealed class DiskBufferStore
         public string MessageTemplate { get; set; } = string.Empty;
         public string[] Properties { get; set; } = [];
         public string? ExceptionString { get; set; }
+        public string? ExceptionType { get; set; }
+        public Dictionary<string, string?>? Scope { get; set; }
     }
     /// <summary>
     /// Initializes a new instance of the <see cref="DiskBufferStore"/> class.
@@ -64,7 +66,9 @@ public sealed class DiskBufferStore
                         CategoryName = logEvent.CategoryName,
                         MessageTemplate = logEvent.MessageTemplate,
                         Properties = logEvent.Properties.Select(p => p?.ToString() ?? string.Empty).ToArray(),
-                        ExceptionString = logEvent.Exception?.ToString()
+                        ExceptionString = logEvent.Exception?.ToString(),
+                        ExceptionType = logEvent.Exception?.GetType().FullName,
+                        Scope = logEvent.Scope?.ToDictionary(p => p.Key, p => p.Value?.ToString(), StringComparer.Ordinal)
                     };
                     
                     string json = JsonSerializer.Serialize(dto, _jsonOptions);
@@ -74,8 +78,8 @@ public sealed class DiskBufferStore
         }
         catch (Exception ex)
         {
-            // Failsafe: Output to console if disk write fails to avoid crashing caller
-            Console.Error.WriteLine($"[Muonroi.Logging] FATAL: Failed to write to disk buffer '{filePath}'. Error: {ex.Message}");
+            // Failsafe: report instead of crashing the caller.
+            MLogSelfDiagnostics.Report("DiskBuffer.Write", new IOException($"Failed to write disk buffer '{filePath}'.", ex));
         }
     }
 
@@ -101,9 +105,9 @@ public sealed class DiskBufferStore
             {
                 File.Delete(file);
             }
-            catch
+            catch (Exception ex)
             {
-                // Ignored
+                MLogSelfDiagnostics.Report("DiskBuffer.Delete", ex);
             }
         }
     }
@@ -122,9 +126,10 @@ public sealed class DiskBufferStore
                 {
                     dto = JsonSerializer.Deserialize<BufferedLogEventDto>(line, _jsonOptions);
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Ignore corrupted lines
+                    // Corrupted line: skip it, keep the rest of the file.
+                    MLogSelfDiagnostics.Report("DiskBuffer.ReadLine", ex);
                 }
 
                 if (dto != null)
@@ -136,7 +141,9 @@ public sealed class DiskBufferStore
                         CategoryName = dto.CategoryName,
                         MessageTemplate = dto.MessageTemplate,
                         Properties = dto.Properties.Cast<object?>().ToArray(),
-                        Exception = dto.ExceptionString != null ? new Exception("Recovered Exception: " + dto.ExceptionString) : null
+                        Exception = dto.ExceptionString != null ? new Exception($"Recovered {dto.ExceptionType}: {dto.ExceptionString}") : null,
+                        Scope = dto.Scope?.ToDictionary(p => p.Key, p => (object?)p.Value, StringComparer.Ordinal),
+                        IsPriority = dto.Level >= LogLevel.Error
                     });
                 }
             }
@@ -144,7 +151,7 @@ public sealed class DiskBufferStore
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"[Muonroi.Logging] ERROR: Failed to read disk buffer '{file}'. Error: {ex.Message}");
+            MLogSelfDiagnostics.Report("DiskBuffer.Read", new IOException($"Failed to read disk buffer '{file}'.", ex));
             return null;
         }
     }

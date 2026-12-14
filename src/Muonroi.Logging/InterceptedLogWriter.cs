@@ -6,8 +6,14 @@ namespace Muonroi.Logging;
 public sealed class InterceptedLogWriter(
     IMuonroiLogQueue? queue = null,
     ObjectPool<LogEvent>? logEventPool = null,
-    DiskBufferStore? diskBufferStore = null) : IInterceptedLogWriter
+    DiskBufferStore? diskBufferStore = null,
+    MLogScopeCaptureProvider? scopeCapture = null,
+    MLogMasker? masker = null,
+    MLogPayloadSerializer? serializer = null) : IInterceptedLogWriter
 {
+    private readonly MLogMasker _masker = masker ?? new MLogMasker(new MLogMaskingOptions());
+    private readonly MLogPayloadSerializer _serializer = serializer ?? new MLogPayloadSerializer(new MLogPayloadOptions(), masker ?? new MLogMasker(new MLogMaskingOptions()));
+    private readonly MLogScopeCaptureProvider? _scopeCapture = scopeCapture;
     private readonly IMuonroiLogQueue? _queue = queue;
     private readonly ObjectPool<LogEvent>? _logEventPool = logEventPool;
     private readonly DiskBufferStore? _diskBufferStore = diskBufferStore;
@@ -20,13 +26,16 @@ public sealed class InterceptedLogWriter(
             return;
         }
 
+        // Mask and detach on the calling thread, in both modes.
+        object?[] detached = MLogDetach.Args(messageTemplate, properties, _masker, _serializer);
+        string template = _masker.MaskTemplate(messageTemplate);
         if (_queue == null || _logEventPool == null)
         {
-            logger.Log(level, messageTemplate, properties);
+            logger.Log(level, template, detached);
             return;
         }
 
-        Enqueue(categoryName, level, null, messageTemplate, properties);
+        Enqueue(categoryName, level, null, template, detached);
     }
 
     /// <inheritdoc />
@@ -37,13 +46,15 @@ public sealed class InterceptedLogWriter(
             return;
         }
 
+        object?[] detached = MLogDetach.Args(messageTemplate, properties, _masker, _serializer);
+        string template = _masker.MaskTemplate(messageTemplate);
         if (_queue == null || _logEventPool == null)
         {
-            logger.Log(level, exception, messageTemplate, properties);
+            logger.Log(level, exception, template, detached);
             return;
         }
 
-        Enqueue(categoryName, level, exception, messageTemplate, properties);
+        Enqueue(categoryName, level, exception, template, detached);
     }
 
     private void Enqueue(string categoryName, LogLevel level, Exception? exception, string messageTemplate, object?[] properties)
@@ -55,46 +66,35 @@ public sealed class InterceptedLogWriter(
         logEvent.MessageTemplate = messageTemplate;
         logEvent.Timestamp = DateTimeOffset.UtcNow;
         logEvent.Properties = properties;
+        // Snapshot on the calling thread: the background processor cannot read AsyncLocal scopes.
+        logEvent.Scope = MLogDetach.Scope(LogScopeSnapshot.Capture(_scopeCapture, logEvent.Timestamp), _masker, _serializer);
+        logEvent.IsPriority = level >= LogLevel.Error || IsAudit(logEvent.Scope);
 
-        // Route to appropriate queue
-        if (level >= LogLevel.Error || messageTemplate.StartsWith("Audit:", StringComparison.OrdinalIgnoreCase))
+        if (MGuard.NotNull(_queue).TryEnqueue(logEvent))
         {
-            if (!MGuard.NotNull(_queue).TryEnqueueHighPriority(logEvent))
+            return;
+        }
+
+        // Normal records rejected by a full queue are dropped and counted by the queue (no disk spam).
+        // Priority records must not be lost: spill them to disk synchronously.
+        if (logEvent.IsPriority && _diskBufferStore != null)
+        {
+            try
             {
-                // Queue is full or closed. Fallback to disk synchronously to avoid dropping high priority events.
-                if (_diskBufferStore != null)
-                {
-                    try
-                    {
-                        _diskBufferStore.WriteBatch([logEvent], "fallback_high");
-                    }
-                    catch
-                    {
-                        // Last resort: drop, but prevent crashing the caller.
-                    }
-                }
-                MGuard.NotNull(_logEventPool).Return(logEvent);
+                _diskBufferStore.WriteBatch([logEvent], "fallback_priority");
+            }
+            catch (Exception ex)
+            {
+                // Last resort: the record is lost, but the caller must not crash.
+                MLogSelfDiagnostics.Report("Writer.Spill", ex);
             }
         }
-        else
-        {
-            if (!MGuard.NotNull(_queue).TryEnqueueNormal(logEvent))
-            {
-                // Queue is full (Wait mode) or closed. For normal logs, we drop them to avoid OOM or disk spam.
-                // Or if it's shutdown, we can fallback to disk. Let's do a fast disk fallback.
-                if (_diskBufferStore != null)
-                {
-                    try
-                    {
-                        _diskBufferStore.WriteBatch([logEvent], "fallback_normal");
-                    }
-                    catch
-                    {
-                        // Ignore
-                    }
-                }
-                MGuard.NotNull(_logEventPool).Return(logEvent);
-            }
-        }
+
+        MGuard.NotNull(_logEventPool).Return(logEvent);
+    }
+
+    private static bool IsAudit(IReadOnlyDictionary<string, object?> scope)
+    {
+        return scope.TryGetValue(LogPropertyConventions.EventKind, out object? kind) && kind is "audit";
     }
 }

@@ -69,8 +69,11 @@ public class RequestLoggingFilterTests
 
         public void Warn(string messageTemplate, params object?[] args)
         {
+            Warnings.Add(messageTemplate + " | " + string.Join(", ", args));
             States.Add(messageTemplate);
         }
+
+        public readonly List<string> Warnings = [];
 
         public void Error(Exception? ex, string messageTemplate, params object?[] args)
         {
@@ -98,6 +101,138 @@ public class RequestLoggingFilterTests
             {
             }
         }
+    }
+
+    private sealed class Exploding
+    {
+        public string Value => throw new InvalidOperationException("getter failed");
+    }
+
+    private sealed class PinDto
+    {
+        public string UserName { get; set; } = "bob";
+
+        public int Pin { get; set; }
+
+        public int Otp { get; set; }
+    }
+
+    [Fact]
+    public async Task NumericSensitiveArgument_IsMaskedInLog()
+    {
+        var capture = new MessageCapture();
+        var services = new ServiceCollection();
+        services.AddLogging(b =>
+        {
+            b.ClearProviders();
+            b.AddProvider(capture);
+            b.SetMinimumLevel(LogLevel.Trace);
+            Muonroi.Logging.MLogServiceCollectionExtensions.AddMuonroiLogging(b, useAsyncQueue: false);
+        });
+        services.AddSingleton(Substitute.For<ISystemExecutionContextAccessor>());
+        using ServiceProvider provider = services.BuildServiceProvider();
+        var (filter, context, action) = CreateFilter(
+            provider.GetRequiredService<IMLog<RequestLoggingFilter>>(),
+            new Dictionary<string, object?> { ["dto"] = new PinDto { Pin = 987654, Otp = 135792 } });
+
+        await filter.OnActionExecutionAsync(context, () => Task.FromResult(new ActionExecutedContext(action, [], new object())));
+
+        Assert.Contains(capture.Messages, m => m.Contains("bob", StringComparison.Ordinal));
+        Assert.False(capture.Messages.Any(m => m.Contains("987654", StringComparison.Ordinal) || m.Contains("135792", StringComparison.Ordinal)),
+            string.Join(Environment.NewLine, capture.Messages));
+    }
+
+    private sealed class LoginDto
+    {
+        public string UserName { get; set; } = "bob";
+
+        public string Password { get; set; } = string.Empty;
+    }
+
+    private sealed class MessageCapture : ILoggerProvider
+    {
+        public readonly System.Collections.Concurrent.ConcurrentQueue<string> Messages = new();
+
+        public ILogger CreateLogger(string categoryName) => new Logger(this);
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class Logger(MessageCapture owner) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+                => owner.Messages.Enqueue(formatter(state, exception));
+        }
+    }
+
+    private static (RequestLoggingFilter Filter, ActionExecutingContext Context, ActionContext Action) CreateFilter(
+        IMLog<RequestLoggingFilter>? logger, IDictionary<string, object?> arguments, ILogSanitizer? sanitizer = null)
+    {
+        RequestLoggingFilter filter = new(
+            logger,
+            new MJsonSerializeService(),
+            new MAuthenticateInfoContext(false),
+            new ConfigurationBuilder().Build(),
+            new FakeEnvironment(),
+            sanitizer);
+        ActionContext actionContext = new(new DefaultHttpContext(), new RouteData(), new ActionDescriptor());
+        return (filter, new ActionExecutingContext(actionContext, [], arguments, new object()), actionContext);
+    }
+
+    [Fact]
+    public async Task Sanitizer_DoesNotMutateActionArguments()
+    {
+        var arguments = new Dictionary<string, object?> { ["secret"] = "value" };
+        var (filter, context, action) = CreateFilter(new ListLogger<RequestLoggingFilter>(), arguments, new DummySanitizer());
+
+        await filter.OnActionExecutionAsync(context, () => Task.FromResult(new ActionExecutedContext(action, [], new object())));
+
+        Assert.Equal("value", context.ActionArguments["secret"]);
+    }
+
+    [Fact]
+    public async Task ArgumentSerializationFailure_IsLogged()
+    {
+        ListLogger<RequestLoggingFilter> logger = new();
+        var (filter, context, action) = CreateFilter(logger, new Dictionary<string, object?> { ["input"] = new Exploding() });
+
+        await filter.OnActionExecutionAsync(context, () => Task.FromResult(new ActionExecutedContext(action, [], new object())));
+
+        string warning = Assert.Single(logger.Warnings);
+        Assert.Contains("Exploding", warning, StringComparison.Ordinal);
+        Assert.Contains("InvalidOperationException", warning, StringComparison.Ordinal);
+        MLogEntry entry = Assert.IsType<MLogEntry>(logger.States.First(s => s is MLogEntry));
+        Assert.Contains("Exploding", entry.Data, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SensitiveArgument_IsMaskedInLog()
+    {
+        var capture = new MessageCapture();
+        var services = new ServiceCollection();
+        services.AddLogging(b =>
+        {
+            b.ClearProviders();
+            b.AddProvider(capture);
+            b.SetMinimumLevel(LogLevel.Trace);
+            Muonroi.Logging.MLogServiceCollectionExtensions.AddMuonroiLogging(b, useAsyncQueue: false);
+        });
+        services.AddSingleton(Substitute.For<ISystemExecutionContextAccessor>());
+        using ServiceProvider provider = services.BuildServiceProvider();
+        var (filter, context, action) = CreateFilter(
+            provider.GetRequiredService<IMLog<RequestLoggingFilter>>(),
+            new Dictionary<string, object?> { ["dto"] = new LoginDto { Password = "p@ss" } });
+
+        await filter.OnActionExecutionAsync(context, () => Task.FromResult(new ActionExecutedContext(action, [], new object())));
+
+        Assert.NotEmpty(capture.Messages);
+        Assert.Contains(capture.Messages, m => m.Contains("bob", StringComparison.Ordinal));
+        Assert.False(capture.Messages.Any(m => m.Contains("p@ss", StringComparison.Ordinal)), string.Join(Environment.NewLine, capture.Messages));
     }
 
     private sealed class ThrowLogger<T> : IMLog<T>

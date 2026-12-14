@@ -500,6 +500,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Muonroi.Templating.Abstract
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Muonroi.Templating.Scriban", "src\Muonroi.Templating.Scriban\Muonroi.Templating.Scriban.csproj", "{DD9F0217-3138-4DB9-8EF9-4A093B0114C5}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Muonroi.Logging.Console", "src\Muonroi.Logging.Console\Muonroi.Logging.Console.csproj", "{48BC959A-E485-41FB-AE91-38172859F9A8}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -3222,6 +3224,18 @@ Global
 		{DD9F0217-3138-4DB9-8EF9-4A093B0114C5}.Release|x64.Build.0 = Release|Any CPU
 		{DD9F0217-3138-4DB9-8EF9-4A093B0114C5}.Release|x86.ActiveCfg = Release|Any CPU
 		{DD9F0217-3138-4DB9-8EF9-4A093B0114C5}.Release|x86.Build.0 = Release|Any CPU
+		{48BC959A-E485-41FB-AE91-38172859F9A8}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{48BC959A-E485-41FB-AE91-38172859F9A8}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{48BC959A-E485-41FB-AE91-38172859F9A8}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{48BC959A-E485-41FB-AE91-38172859F9A8}.Debug|x64.Build.0 = Debug|Any CPU
+		{48BC959A-E485-41FB-AE91-38172859F9A8}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{48BC959A-E485-41FB-AE91-38172859F9A8}.Debug|x86.Build.0 = Debug|Any CPU
+		{48BC959A-E485-41FB-AE91-38172859F9A8}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{48BC959A-E485-41FB-AE91-38172859F9A8}.Release|Any CPU.Build.0 = Release|Any CPU
+		{48BC959A-E485-41FB-AE91-38172859F9A8}.Release|x64.ActiveCfg = Release|Any CPU
+		{48BC959A-E485-41FB-AE91-38172859F9A8}.Release|x64.Build.0 = Release|Any CPU
+		{48BC959A-E485-41FB-AE91-38172859F9A8}.Release|x86.ActiveCfg = Release|Any CPU
+		{48BC959A-E485-41FB-AE91-38172859F9A8}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -3468,6 +3482,7 @@ Global
 		{4237F41C-7B74-4CA2-89E3-6483821E53FC} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{61782C3D-16BF-4270-897A-C60082FD30DF} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 		{DD9F0217-3138-4DB9-8EF9-4A093B0114C5} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
+		{48BC959A-E485-41FB-AE91-38172859F9A8} = {02EA681E-C7D8-13C7-8484-4AC65E1B71E8}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {70FB77B9-3FAF-4A3C-A497-CEE99524EEC5}

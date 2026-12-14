@@ -1,81 +1,52 @@
 namespace Muonroi.Logging;
 
 /// <summary>
-/// Default implementation of <see cref="IMLogArgumentResolver"/> that provides
-/// safe JSON serialization, cycle reference ignoring, and basic PII masking.
+/// Default implementation of <see cref="IMLogArgumentResolver"/>: strings are masked, scalars pass through,
+/// and any other value becomes masked, size-bounded JSON (see <see cref="MLogPayloadSerializer"/>).
 /// </summary>
 public sealed class MLogArgumentResolver : IMLogArgumentResolver
 {
-    private static readonly JsonSerializerOptions _jsonOptions;
-    
-    // Regex for basic masking of common sensitive patterns (JWT, Bearer, etc.)
-    private static readonly Regex _jwtRegex = new(@"\b[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b", RegexOptions.Compiled, TimeSpan.FromSeconds(1));
-    private static readonly Regex _bearerRegex = new(@"\bBearer\s+[A-Za-z0-9\-_\.=]{10,}", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromSeconds(1));
-    private static readonly Regex _emailRegex = new(@"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", RegexOptions.Compiled, TimeSpan.FromSeconds(1));
+    private readonly MLogMasker _masker;
+    private readonly MLogPayloadSerializer _serializer;
 
-    static MLogArgumentResolver()
+    /// <summary>Creates a resolver with the default masking and payload options.</summary>
+    public MLogArgumentResolver()
+        : this(new MLogMaskingOptions(), new MLogPayloadOptions())
     {
-        _jsonOptions = new JsonSerializerOptions
-        {
-            ReferenceHandler = ReferenceHandler.IgnoreCycles,
-            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-            WriteIndented = false,
-            MaxDepth = 8,
-            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-        };
+    }
+
+    /// <summary>Creates a resolver from configured options.</summary>
+    /// <param name="maskingOptions">The masking options.</param>
+    /// <param name="payloadOptions">The payload limits.</param>
+    public MLogArgumentResolver(IOptions<MLogMaskingOptions> maskingOptions, IOptions<MLogPayloadOptions> payloadOptions)
+        : this(MGuard.NotNull(maskingOptions).Value, MGuard.NotNull(payloadOptions).Value)
+    {
+    }
+
+    private MLogArgumentResolver(MLogMaskingOptions maskingOptions, MLogPayloadOptions payloadOptions)
+    {
+        _masker = new MLogMasker(maskingOptions);
+        _serializer = new MLogPayloadSerializer(payloadOptions, _masker);
     }
 
     /// <inheritdoc />
     public object? Resolve(object? argument)
     {
         if (argument == null)
-            return null;
-
-        // Primitives and strings are masked directly
-        if (argument is string strArg)
         {
-            return MaskString(strArg);
+            return null;
         }
+
+        if (argument is string text)
+        {
+            return _masker.MaskText(text);
+        }
+
         if (argument.GetType().IsPrimitive || argument is decimal || argument is DateTime || argument is Guid)
         {
             return argument;
         }
 
-        try
-        {
-            // Serialize to JSON securely
-            string json = JsonSerializer.Serialize(argument, _jsonOptions);
-            
-            // Mask common sensitive data in the JSON string
-            json = MaskString(json);
-            
-            // Truncate if too large to prevent log bloat (e.g. > 16KB)
-            if (json.Length > 16384)
-            {
-                json = json.Substring(0, 16384) + "... [TRUNCATED DUE TO SIZE]";
-            }
-
-            return json;
-        }
-        catch (Exception ex)
-        {
-            return $"[Serialization Error: {ex.Message}]";
-        }
-    }
-
-    private static string MaskString(string input)
-    {
-        if (string.IsNullOrWhiteSpace(input))
-            return input;
-
-        input = _jwtRegex.Replace(input, "***JWT***");
-        input = _bearerRegex.Replace(input, "Bearer ***MASKED***");
-        input = _emailRegex.Replace(input, "***@***.***");
-
-        // Basic property masking for passwords/tokens in JSON
-        input = Regex.Replace(input, @"(?i)(""password""\s*:\s*"")[^""]+("")", "$1***$2", RegexOptions.Compiled, TimeSpan.FromSeconds(1));
-        input = Regex.Replace(input, @"(?i)(""token""\s*:\s*"")[^""]+("")", "$1***$2", RegexOptions.Compiled, TimeSpan.FromSeconds(1));
-
-        return input;
+        return _serializer.Serialize(argument).Json;
     }
 }
