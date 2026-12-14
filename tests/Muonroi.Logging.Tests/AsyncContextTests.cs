@@ -116,6 +116,26 @@ public class AsyncContextTests
         Assert.Equal("TENANT-1", record.Scope["tenant.id"]);
     }
 
+    [Fact]
+    public async Task Async_BeginScopeDictionary_WithoutExternalScopeProvider_IsReplayed()
+    {
+        var (sp, cap) = TestLogging.Build(async: true, after: s => s.AddSingleton<IInterceptedLogWriter>(p => new InterceptedLogWriter(
+            p.GetRequiredService<IMuonroiLogQueue>(),
+            p.GetRequiredService<ObjectPool<LogEvent>>(),
+            p.GetRequiredService<DiskBufferStore>(),
+            new MLogScopeCaptureProvider())));
+
+        var records = await TestLogging.RunAsync<AsyncContextTests>(sp, cap, log =>
+        {
+            using (log.BeginScope(new Dictionary<string, object?> { ["order.id"] = "O-42" }))
+            {
+                log.Info("x");
+            }
+        });
+
+        Assert.Equal("O-42", Assert.Single(records).Scope["order.id"]);
+    }
+
     private static readonly AsyncLocal<string?> CurrentTenant = new();
 
     [Fact]

@@ -31,14 +31,23 @@ internal sealed class MLogCore(
     public IDisposable? BeginScope<TState>(TState state) where TState : notnull
     {
         IDisposable? contextScope = BeginExecutionScope();
+        // Key/value scopes also go to the ambient store so they survive a replaced ILoggerFactory.
+        IDisposable? ambientScope = state is IEnumerable<KeyValuePair<string, object?>> pairs
+            ? MLogAmbientContext.Push(ToProperties(pairs))
+            : null;
         IDisposable? innerScope = _inner.BeginScope(state);
-        return new CombinedScope(contextScope, innerScope);
+        return new CombinedScope(contextScope, new CombinedScope(ambientScope, innerScope));
     }
 
     public bool IsEnabled(LogLevel logLevel) => _inner.IsEnabled(logLevel);
 
     public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
     {
+        if (!_inner.IsEnabled(logLevel))
+        {
+            return;
+        }
+
         (string template, object?[] args) = MLogStateExtractor.Extract(state, exception, formatter);
         Emit(logLevel, exception, template, args);
     }
@@ -77,6 +86,11 @@ internal sealed class MLogCore(
 
     public void InfoContext(string message, object? request = null, object? result = null, string memberName = "", string filePath = "", int lineNumber = 0)
     {
+        if (!_inner.IsEnabled(LogLevel.Information))
+        {
+            return;
+        }
+
         Emit(LogLevel.Information, null, InfoContextTemplate,
             [message, memberName, filePath, lineNumber, _resolver.Resolve(request), _resolver.Resolve(result)]);
         RecordTrace("INFO", "{Message} | Caller: {CallerMemberName}", [message, memberName]);
@@ -84,6 +98,11 @@ internal sealed class MLogCore(
 
     public void ErrorContext(Exception ex, string message, object? request = null, string memberName = "", string filePath = "", int lineNumber = 0)
     {
+        if (!_inner.IsEnabled(LogLevel.Error))
+        {
+            return;
+        }
+
         ExceptionClassification classification = classifier?.Classify(ex) ?? ExceptionClassification.Unknown(ex);
         Emit(LogLevel.Error, ex, ErrorContextTemplate,
             [message, classification.ErrorCode, classification.Retryable, memberName, filePath, lineNumber, _resolver.Resolve(request)]);
@@ -92,6 +111,11 @@ internal sealed class MLogCore(
 
     public void Audit(string action, string objectType, string objectId, bool isSuccess = true, string? previousStatus = null, string? newStatus = null, object? extraData = null, string memberName = "", string filePath = "", int lineNumber = 0)
     {
+        if (!_inner.IsEnabled(LogLevel.Information))
+        {
+            return;
+        }
+
         using IMLogContextScope? auditScope = _logContext.PushProperties(new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             [LogPropertyConventions.EventKind] = "audit",
@@ -105,6 +129,12 @@ internal sealed class MLogCore(
 
     private void Emit(LogLevel level, Exception? exception, string messageTemplate, object?[] args)
     {
+        // Disabled level: skip context capture entirely (no accessor call, no scope allocation).
+        if (!_inner.IsEnabled(level))
+        {
+            return;
+        }
+
         using IDisposable? scope = BeginExecutionScope();
         if (exception != null)
         {
@@ -145,6 +175,20 @@ internal sealed class MLogCore(
             [LogPropertyConventions.UserId] = context.UserId,
             [LogPropertyConventions.CorrelationId] = context.CorrelationId
         });
+    }
+
+    private static Dictionary<string, object?> ToProperties(IEnumerable<KeyValuePair<string, object?>> pairs)
+    {
+        var properties = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (KeyValuePair<string, object?> pair in pairs)
+        {
+            if (pair.Key != "{OriginalFormat}")
+            {
+                properties[pair.Key] = pair.Value;
+            }
+        }
+
+        return properties;
     }
 
     private sealed class CombinedScope(IDisposable? left, IDisposable? right) : IDisposable

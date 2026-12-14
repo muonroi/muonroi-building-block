@@ -48,6 +48,16 @@ public class QueueOrderingTests
     }
 
     [Fact]
+    public void TryEnqueue_AfterComplete_NormalIsCountedAsDropped()
+    {
+        var queue = new MuonroiLogQueue();
+        queue.Complete();
+
+        Assert.False(queue.TryEnqueue(Normal()));
+        Assert.Equal(1, queue.DroppedCount);
+    }
+
+    [Fact]
     public void TryEnqueue_NormalFull_PriorityStillAccepted()
     {
         var queue = new MuonroiLogQueue(normalCapacity: 1, priorityCapacity: 1);

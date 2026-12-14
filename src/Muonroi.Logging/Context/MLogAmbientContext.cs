@@ -22,40 +22,62 @@ internal static class MLogAmbientContext
     public static void CopyTo(IDictionary<string, object?> target)
     {
         MGuard.NotNull(target);
-        CopyFrom(CurrentNode.Value, target);
-    }
+        List<Node>? active = null;
+        for (Node? node = CurrentNode.Value; node is not null; node = node.Parent)
+        {
+            if (!node.IsDisposed)
+            {
+                (active ??= []).Add(node);
+            }
+        }
 
-    private static void CopyFrom(Node? node, IDictionary<string, object?> target)
-    {
-        if (node is null)
+        if (active is null)
         {
             return;
         }
 
-        CopyFrom(node.Parent, target);
-        foreach (KeyValuePair<string, object?> pair in node.Properties)
+        for (int i = active.Count - 1; i >= 0; i--)
         {
-            target[pair.Key] = pair.Value;
+            foreach (KeyValuePair<string, object?> pair in active[i].Properties)
+            {
+                target[pair.Key] = pair.Value;
+            }
         }
     }
 
-    private sealed record Node(Node? Parent, IReadOnlyDictionary<string, object?> Properties);
-
-    private sealed class PopScope(Node node) : IDisposable
+    private sealed class Node(Node? parent, IReadOnlyDictionary<string, object?> properties)
     {
         private int _disposed;
 
+        public Node? Parent { get; } = parent;
+
+        public IReadOnlyDictionary<string, object?> Properties { get; } = properties;
+
+        public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+        public bool MarkDisposed() => Interlocked.Exchange(ref _disposed, 1) == 0;
+    }
+
+    private sealed class PopScope(Node node) : IDisposable
+    {
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            if (!node.MarkDisposed())
             {
                 return;
             }
 
-            // Out-of-order dispose: an inner scope is still active, so leave the stack unchanged.
+            // A disposed node never contributes again. When it is the current node, pop it together with any
+            // ancestors that were disposed out of order, so the chain cannot grow in a long-running flow.
             if (ReferenceEquals(CurrentNode.Value, node))
             {
-                CurrentNode.Value = node.Parent;
+                Node? current = node.Parent;
+                while (current is { IsDisposed: true })
+                {
+                    current = current.Parent;
+                }
+
+                CurrentNode.Value = current;
             }
         }
     }

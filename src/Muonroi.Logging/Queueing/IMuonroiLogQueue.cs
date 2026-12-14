@@ -32,7 +32,8 @@ public interface IMuonroiLogQueue
     void Complete();
 
     /// <summary>
-    /// Gets the number of normal (non-priority) events rejected because the normal capacity was exhausted.
+    /// Gets the number of normal (non-priority) events rejected because the normal capacity was exhausted
+    /// or the queue was already completed.
     /// </summary>
     long DroppedCount { get; }
 }

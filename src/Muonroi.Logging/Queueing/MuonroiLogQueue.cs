@@ -52,7 +52,13 @@ public sealed class MuonroiLogQueue : IMuonroiLogQueue
             return true;
         }
 
+        // Queue completed (host stopping): a rejected normal record is dropped, so count it.
         Release(priority);
+        if (!priority)
+        {
+            Interlocked.Increment(ref _droppedCount);
+        }
+
         return false;
     }
 
