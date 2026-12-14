@@ -219,40 +219,49 @@ public static class InfrastructureExtensions
                 string.Join(", ", serverAddresses), swagger);
         });
 
-        _ = app.UseExceptionHandler(exceptionHandlerApp =>
-        {
-            exceptionHandlerApp.Run(async context =>
-            {
-                context.Response.ContentType = "application/json";
-                Microsoft.AspNetCore.Diagnostics.IExceptionHandlerPathFeature? exceptionHandlerPathFeature =
-                    context.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerPathFeature>();
-                Exception? exception = exceptionHandlerPathFeature?.Error;
-                int statusCode = exception switch
-                {
-                    UnauthorizedAccessException => StatusCodes.Status401Unauthorized,
-                    KeyNotFoundException => StatusCodes.Status404NotFound,
-                    ArgumentException => StatusCodes.Status400BadRequest,
-                    InvalidOperationException => StatusCodes.Status400BadRequest,
-                    _ => StatusCodes.Status500InternalServerError
-                };
-                context.Response.StatusCode = statusCode;
-                bool isDev = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT") == "Development";
-                var response = new
-                {
-                    StatusCode = statusCode,
-                    Error = new
-                    {
-                        Code = exception?.GetType().Name ?? "UnhandledException",
-                        Message = isDev
-                            ? exception?.Message ?? "An unexpected error occurred"
-                            : "An error occurred while processing your request.",
-                        Details = isDev ? exception?.InnerException?.Message : null
-                    }
-                };
-                await context.Response.WriteAsJsonAsync(response);
-            });
-        });
+        _ = app.UseExceptionHandler(exceptionHandlerApp => exceptionHandlerApp.Run(WriteExceptionHandlerResponseAsync));
         return app;
+    }
+
+    /// <summary>
+    /// The <c>UseExceptionHandler</c> response: an <see cref="MException"/> keeps its own status and error body (the
+    /// mapping the exception middleware and MVC filter use); other exceptions keep the type-based mapping.
+    /// </summary>
+    internal static async Task WriteExceptionHandlerResponseAsync(HttpContext context)
+    {
+        context.Response.ContentType = "application/json";
+        Exception? exception = context.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerPathFeature>()?.Error;
+        bool isDevelopment = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT") == "Development";
+        if (exception is MException)
+        {
+            MErrorResponse mapped = MExceptionResponseMapper.Map(exception, isDevelopment, Activity.Current?.Id ?? context.TraceIdentifier);
+            context.Response.StatusCode = mapped.StatusCode;
+            await context.Response.WriteAsJsonAsync(mapped);
+            return;
+        }
+
+        int statusCode = exception switch
+        {
+            UnauthorizedAccessException => StatusCodes.Status401Unauthorized,
+            KeyNotFoundException => StatusCodes.Status404NotFound,
+            ArgumentException => StatusCodes.Status400BadRequest,
+            InvalidOperationException => StatusCodes.Status400BadRequest,
+            _ => StatusCodes.Status500InternalServerError
+        };
+        context.Response.StatusCode = statusCode;
+        var response = new
+        {
+            StatusCode = statusCode,
+            Error = new
+            {
+                Code = exception?.GetType().Name ?? "UnhandledException",
+                Message = isDevelopment
+                    ? exception?.Message ?? "An unexpected error occurred"
+                    : "An error occurred while processing your request.",
+                Details = isDevelopment ? exception?.InnerException?.Message : null
+            }
+        };
+        await context.Response.WriteAsJsonAsync(response);
     }
 
 /// <summary>

@@ -29,6 +29,17 @@ public class MExceptionMiddlewareTests
         }
     }
 
+    /// <summary>The middleware logs through ReportException, which calls ILogger.Log at the policy level.</summary>
+    private static void AssertLogged(IMLog<MExceptionMiddleware> logger, LogLevel level, string rendered, Exception? exception = null)
+    {
+        logger.ReceivedCalls()
+            .Where(c => c.GetMethodInfo().Name == "Log")
+            .Select(c => c.GetArguments())
+            .Should().Contain(a => (LogLevel)a[0]! == level
+                && a[2]!.ToString() == rendered
+                && (exception == null || ReferenceEquals(a[3], exception)));
+    }
+
     private static Task InvokeHandle(
         MExceptionMiddleware middleware,
         HttpContext context,
@@ -161,14 +172,8 @@ public class MExceptionMiddlewareTests
 
         await InvokeHandle(middleware, context, ex, logger: logger);
 
-        // Verify Warn was called with the new format template
-        logger.Received().Warn(
-            "{ErrorCode} | {Layer} | {SourcePackage}.{CallerMethod} | {Message}",
-            "TEST_ERROR",
-            MExceptionLayer.Domain,
-            "Muonroi.Core.Validators",
-            "TestMethod",
-            "validation failed");
+        // Same layer-enriched format, logged through ReportException at the policy level (Warning for validation).
+        AssertLogged(logger, LogLevel.Warning, "TEST_ERROR | Domain | Muonroi.Core.Validators.TestMethod | validation failed", ex);
     }
 
     [Fact]
@@ -184,15 +189,7 @@ public class MExceptionMiddlewareTests
 
         await InvokeHandle(middleware, context, ex, logger: logger);
 
-        // Verify Error was called with the new format template
-        logger.Received().Error(
-            ex,
-            "{ErrorCode} | {Layer} | {SourcePackage}.{CallerMethod} | {Message}",
-            "TEST_ERROR",
-            MExceptionLayer.Infrastructure,
-            "Muonroi.Data.EFCore",
-            "TestMethod",
-            "connection lost");
+        AssertLogged(logger, LogLevel.Error, "TEST_ERROR | Infrastructure | Muonroi.Data.EFCore.TestMethod | connection lost", ex);
     }
 
     [Fact]
@@ -206,9 +203,7 @@ public class MExceptionMiddlewareTests
 
         await InvokeHandle(middleware, context, new InvalidOperationException("generic error"), logger: logger);
 
-        logger.Received().Error(
-            Arg.Any<Exception>(),
-            "An unhandled exception occurred.");
+        AssertLogged(logger, LogLevel.Error, "An unhandled exception occurred.");
     }
 
     [Fact]

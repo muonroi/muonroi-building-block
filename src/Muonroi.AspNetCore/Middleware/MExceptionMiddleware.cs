@@ -28,15 +28,37 @@ public class MExceptionMiddleware(RequestDelegate next)
         ITenantContext? tenantContext = null,
         IOptions<MCausalChainOptions>? causalChainOptions = null)
     {
+        // The request is the boundary: one owner per failure, and a client abort is an expected cancellation.
+        using IDisposable boundary = MExceptionLogScope.BeginBoundary(() => context.RequestAborted.IsCancellationRequested);
         try
         {
             await _next(context);
+        }
+        catch (Exception ex) when (IsClientAbort(context, ex))
+        {
+            logger.ReportException(ex, "Request aborted by the client");
+            if (!context.Response.HasStarted)
+            {
+                context.Response.StatusCode = ClientClosedRequest;
+            }
+        }
+        catch (Exception ex) when (context.Response.HasStarted)
+        {
+            // Headers and part of the body are gone: no error body can be written.
+            logger.ReportException(ex, "Unhandled exception after the response started");
+            throw;
         }
         catch (Exception ex)
         {
             await HandleExceptionAsync(context, ex, logger, serializeService, authContext, environment, tenantContext, causalChainOptions?.Value);
         }
     }
+
+    /// <summary>The de-facto status for a request the client closed (nginx convention, used by ASP.NET Core too).</summary>
+    private const int ClientClosedRequest = 499;
+
+    private static bool IsClientAbort(HttpContext context, Exception exception) =>
+        context.RequestAborted.IsCancellationRequested && MExceptionLogPolicy.Unwrap(exception) is OperationCanceledException;
 
     private Task HandleExceptionAsync(
         HttpContext context,
@@ -91,40 +113,13 @@ public class MExceptionMiddleware(RequestDelegate next)
 
         using (logger.BeginScope(logScope))
         {
+            MErrorResponse response = MExceptionResponseMapper.Map(ex, environment.IsDevelopment(), traceId);
+            context.Response.StatusCode = response.StatusCode;
+
             if (ex is MException mex)
             {
-                // D-06: Log with layer-enriched format
-                if (mex.Category is MExceptionCategory.Validation or MExceptionCategory.Domain)
-                {
-                    logger.Warn("{ErrorCode} | {Layer} | {SourcePackage}.{CallerMethod} | {Message}", mex.ErrorCode, mex.Layer, mex.SourcePackage, mex.CallerMethod, mex.Message);
-                }
-                else
-                {
-                    logger.Error(mex, "{ErrorCode} | {Layer} | {SourcePackage}.{CallerMethod} | {Message}", mex.ErrorCode, mex.Layer, mex.SourcePackage, mex.CallerMethod, mex.Message);
-                }
-
-                context.Response.StatusCode = mex.HttpStatusCode;
-
-                var response = new MErrorResponse
-                {
-                    StatusCode = mex.HttpStatusCode,
-                    ErrorCode = mex.ErrorCode,
-                    TraceId = traceId,
-                    Message = mex.Message,
-                    Details = environment.IsDevelopment() ? mex.Details : null
-                };
-
-                // Special handling for MValidationException
-                if (mex is MValidationException validationEx)
-                {
-                    response.ErrorCode = "VALIDATION_FAILED";
-                    response.Errors = [.. validationEx.Errors.Select(e => new MErrorDetail
-                    {
-                        Field = e.Field,
-                        Message = e.Message,
-                        AttemptedValue = environment.IsDevelopment() ? e.AttemptedValue : null
-                    })];
-                }
+                // D-06: layer-enriched format; the level comes from the exception policy.
+                logger.ReportException(mex, "{ErrorCode} | {Layer} | {SourcePackage}.{CallerMethod} | {Message}", mex.ErrorCode, mex.Layer, mex.SourcePackage, mex.CallerMethod, mex.Message);
 
                 // Per D-06: Serialize causal chain to response header for upstream consumers.
                 // CRITICAL: Must be set BEFORE WriteAsync — headers cannot be modified after body starts.
@@ -148,37 +143,13 @@ public class MExceptionMiddleware(RequestDelegate next)
             // Branch 2 — FluentValidation.ValidationException
             if (ex is ValidationException fluentEx)
             {
-                logger.Warn("Validation exception from FluentValidation. Message: {Message}", fluentEx.Message);
-                context.Response.StatusCode = 400;
-
-                var response = new MErrorResponse
-                {
-                    StatusCode = 400,
-                    ErrorCode = "VALIDATION_FAILED",
-                    TraceId = traceId,
-                    Message = "One or more validation failures have occurred.",
-                    Errors = [.. fluentEx.Errors.Select(e => new MErrorDetail
-                    {
-                        Field = e.PropertyName,
-                        Message = e.ErrorMessage,
-                        AttemptedValue = environment.IsDevelopment() ? e.AttemptedValue : null
-                    })]
-                };
+                logger.ReportException(fluentEx, "Validation exception from FluentValidation. Message: {Message}", fluentEx.Message);
                 return context.Response.WriteAsync(serializeService.Serialize(response));
             }
 
             // Branch 3 — Fallback (untyped Exception):
-            logger.Error(ex, "An unhandled exception occurred.");
-            context.Response.StatusCode = StatusCodes.Status500InternalServerError;
-
-            var fallback = new MErrorResponse
-            {
-                StatusCode = 500,
-                ErrorCode = "UNHANDLED_EXCEPTION",
-                TraceId = traceId,
-                Message = environment.IsDevelopment() ? ex.Message : "An unexpected error occurred."
-            };
-            return context.Response.WriteAsync(serializeService.Serialize(fallback));
+            logger.ReportException(ex, "An unhandled exception occurred.");
+            return context.Response.WriteAsync(serializeService.Serialize(response));
         }
     }
 
