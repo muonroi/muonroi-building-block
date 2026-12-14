@@ -94,6 +94,42 @@ public sealed class MediatorBoundaryTests
     }
 
     [Fact]
+    public async Task Diagnostics_SlowCall_WarnsOnce_FromRegisteredMonitor()
+    {
+        var capture = new Capture();
+        var accessor = new SystemExecutionContextAccessor();
+        accessor.Set(new SystemExecutionContext("tenant-a", "user-a", "alice", "corr-1", null, null, true, [], "tests"));
+        var services = new ServiceCollection();
+        services.AddLogging(b =>
+        {
+            b.ClearProviders();
+            b.AddProvider(capture);
+            b.SetMinimumLevel(LogLevel.Trace);
+            Muonroi.Logging.MLogServiceCollectionExtensions.AddMuonroiLogging(b, useAsyncQueue: false);
+        });
+        services.Configure<MLogBoundaryOptions>(o => o.SlowCallThreshold = TimeSpan.FromMilliseconds(100));
+        services.AddSingleton<ISystemExecutionContextAccessor>(accessor);
+        using ServiceProvider provider = services.BuildServiceProvider();
+        MSlowCallMonitor monitor = provider.GetRequiredService<MSlowCallMonitor>();
+        var behavior = new MDiagnosticsBehavior<TestRequest, string>(
+            provider.GetRequiredService<IMLog<MDiagnosticsBehavior<TestRequest, string>>>(),
+            null!,
+            null!,
+            accessor,
+            new HttpContextAccessor { HttpContext = new DefaultHttpContext() },
+            monitor);
+
+        await behavior.Handle(new TestRequest("x"), async () =>
+        {
+            await Task.Delay(1400);
+            return "ok";
+        }, CancellationToken.None);
+
+        capture.Records.Count(r => r.Message.StartsWith("TestRequest still running after", StringComparison.Ordinal)).Should().Be(1);
+        capture.Records.Should().Contain(r => r.Message.StartsWith("[MEDIATOR] Finished TestRequest", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Diagnostics_Validation_IsWarning()
     {
         var (provider, capture) = Build();

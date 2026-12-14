@@ -18,6 +18,8 @@ public static class MLogServiceCollectionExtensions
         builder.Services.GetOrCreateRegistry().Register(MCapability.Logging);
 
         builder.Services.AddOptions<MLogMaskingOptions>();
+        builder.Services.AddOptions<MLogBoundaryOptions>();
+        builder.Services.TryAddSingleton<MSlowCallMonitor>();
         builder.Services.AddOptions<MLogPayloadOptions>();
         builder.Services.TryAddSingleton(sp => new MLogMasker(sp.GetRequiredService<IOptions<MLogMaskingOptions>>().Value));
         builder.Services.TryAddSingleton(sp => new MLogPayloadSerializer(

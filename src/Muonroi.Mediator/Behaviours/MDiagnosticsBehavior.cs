@@ -9,7 +9,8 @@ public sealed class MDiagnosticsBehavior<TRequest, TResponse>(
     IMTraceContext traceContext,
     ITraceSessionStore sessionStore,
     ISystemExecutionContextAccessor contextAccessor,
-    IHttpContextAccessor? httpContextAccessor = null)
+    IHttpContextAccessor? httpContextAccessor = null,
+    MSlowCallMonitor? slowCalls = null)
     : IPipelineBehavior<TRequest, TResponse>
     where TRequest : IRequest<TResponse>
 {
@@ -24,6 +25,9 @@ public sealed class MDiagnosticsBehavior<TRequest, TResponse>(
         ActivationLevel activationLevel = GetActivationLevel();
 
         string requestName = typeof(TRequest).Name;
+
+        // One "still running" warning when the call passes MLogBoundaryOptions.SlowCallThreshold (off by default).
+        using IDisposable? slowCall = slowCalls?.Track(requestName, logger);
         if (activationLevel == ActivationLevel.None)
         {
             // Level 0: one start record, one completion record with the real duration, the failure reported once.
