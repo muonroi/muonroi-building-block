@@ -21,3 +21,4 @@ global using System.Threading.Channels;
 global using Muonroi.Logging.Context;
 global using System.Diagnostics;
 global using System.Globalization;
+global using Microsoft.Extensions.DependencyInjection.Extensions;

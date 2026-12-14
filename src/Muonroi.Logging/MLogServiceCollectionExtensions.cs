@@ -32,8 +32,9 @@ public static class MLogServiceCollectionExtensions
         if (useAsyncQueue)
         {
             // Register Queueing
-            builder.Services.AddSingleton<Muonroi.Logging.Queueing.IMuonroiLogQueue, Muonroi.Logging.Queueing.MuonroiLogQueue>();
-            builder.Services.AddSingleton<Muonroi.Logging.Queueing.DiskBufferStore>();
+            // TryAdd: an earlier registration (custom capacity or buffer directory) wins.
+            builder.Services.TryAddSingleton<Muonroi.Logging.Queueing.IMuonroiLogQueue, Muonroi.Logging.Queueing.MuonroiLogQueue>();
+            builder.Services.TryAddSingleton<Muonroi.Logging.Queueing.DiskBufferStore>();
             // Note: Hosted service will be shut down last if it is registered first, but ILoggingBuilder is usually called after standard host setup.
             // We register it here and recommend users call AddMuonroiLogging() early.
             builder.Services.AddHostedService<Muonroi.Logging.Queueing.LogBackgroundProcessor>();

@@ -22,13 +22,10 @@ public sealed class LogBackgroundProcessor(
         // 1. Startup Recovery: Drain orphaned disk buffers from previous crashes
         RecoverOrphanedDiskBuffers();
 
-        // 2. Start concurrent readers for High and Normal priority channels
-        Task highPriorityTask = ConsumeHighPriorityAsync(stoppingToken);
-        Task normalPriorityTask = ConsumeNormalPriorityAsync(stoppingToken);
-
+        // 2. Single ordered reader: records are emitted in call order.
         try
         {
-            await Task.WhenAll(highPriorityTask, normalPriorityTask).ConfigureAwait(false);
+            await ConsumeAsync(stoppingToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -36,8 +33,9 @@ public sealed class LogBackgroundProcessor(
         }
         finally
         {
-            // 3. Graceful Shutdown: Stop accepting new logs and drain memory to disk
-            DrainMemoryToDisk();
+            // 3. Graceful shutdown: stop accepting new logs and flush what is left to the sinks,
+            //    which are still alive while hosted services stop.
+            FlushRemainingToSinks();
         }
     }
 
@@ -50,18 +48,9 @@ public sealed class LogBackgroundProcessor(
         }
     }
 
-    private async Task ConsumeHighPriorityAsync(CancellationToken stoppingToken)
+    private async Task ConsumeAsync(CancellationToken stoppingToken)
     {
-        await foreach (LogEvent logEvent in _queue.ReadHighPriorityAsync(stoppingToken).ConfigureAwait(false))
-        {
-            ProcessLogEvent(logEvent);
-            _logEventPool.Return(logEvent);
-        }
-    }
-
-    private async Task ConsumeNormalPriorityAsync(CancellationToken stoppingToken)
-    {
-        await foreach (LogEvent logEvent in _queue.ReadNormalAsync(stoppingToken).ConfigureAwait(false))
+        await foreach (LogEvent logEvent in _queue.ReadAllAsync(stoppingToken).ConfigureAwait(false))
         {
             ProcessLogEvent(logEvent);
             _logEventPool.Return(logEvent);
@@ -92,31 +81,16 @@ public sealed class LogBackgroundProcessor(
         }
     }
 
-    private void DrainMemoryToDisk()
+    private void FlushRemainingToSinks()
     {
         // Tell the queue to stop accepting new items
         _queue.Complete();
 
-        // Drain whatever is left in memory
-        List<LogEvent> leftoverHigh = _queue.DrainHighPriority().ToList();
-        List<LogEvent> leftoverNormal = _queue.DrainNormal().ToList();
-
-        if (leftoverHigh.Count > 0)
+        // A stop can arrive before the reader loop starts; deliver leftovers in order instead of deferring them to disk.
+        foreach (LogEvent logEvent in _queue.Drain())
         {
-            _diskBuffer.WriteBatch(leftoverHigh, "shutdown_high");
-            foreach (var logEvent in leftoverHigh)
-            {
-                _logEventPool.Return(logEvent);
-            }
-        }
-
-        if (leftoverNormal.Count > 0)
-        {
-            _diskBuffer.WriteBatch(leftoverNormal, "shutdown_normal");
-            foreach (var logEvent in leftoverNormal)
-            {
-                _logEventPool.Return(logEvent);
-            }
+            ProcessLogEvent(logEvent);
+            _logEventPool.Return(logEvent);
         }
     }
 }

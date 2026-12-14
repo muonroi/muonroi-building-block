@@ -61,46 +61,26 @@ public sealed class InterceptedLogWriter(
         logEvent.Scope = LogScopeSnapshot.Capture(_scopeCapture, logEvent.Timestamp);
         logEvent.IsPriority = level >= LogLevel.Error || IsAudit(logEvent.Scope);
 
-        // Route to appropriate queue
-        if (logEvent.IsPriority)
+        if (MGuard.NotNull(_queue).TryEnqueue(logEvent))
         {
-            if (!MGuard.NotNull(_queue).TryEnqueueHighPriority(logEvent))
+            return;
+        }
+
+        // Normal records rejected by a full queue are dropped and counted by the queue (no disk spam).
+        // Priority records must not be lost: spill them to disk synchronously.
+        if (logEvent.IsPriority && _diskBufferStore != null)
+        {
+            try
             {
-                // Queue is full or closed. Fallback to disk synchronously to avoid dropping high priority events.
-                if (_diskBufferStore != null)
-                {
-                    try
-                    {
-                        _diskBufferStore.WriteBatch([logEvent], "fallback_high");
-                    }
-                    catch
-                    {
-                        // Last resort: drop, but prevent crashing the caller.
-                    }
-                }
-                MGuard.NotNull(_logEventPool).Return(logEvent);
+                _diskBufferStore.WriteBatch([logEvent], "fallback_priority");
+            }
+            catch
+            {
+                // Last resort: drop, but prevent crashing the caller.
             }
         }
-        else
-        {
-            if (!MGuard.NotNull(_queue).TryEnqueueNormal(logEvent))
-            {
-                // Queue is full (Wait mode) or closed. For normal logs, we drop them to avoid OOM or disk spam.
-                // Or if it's shutdown, we can fallback to disk. Let's do a fast disk fallback.
-                if (_diskBufferStore != null)
-                {
-                    try
-                    {
-                        _diskBufferStore.WriteBatch([logEvent], "fallback_normal");
-                    }
-                    catch
-                    {
-                        // Ignore
-                    }
-                }
-                MGuard.NotNull(_logEventPool).Return(logEvent);
-            }
-        }
+
+        MGuard.NotNull(_logEventPool).Return(logEvent);
     }
 
     private static bool IsAudit(IReadOnlyDictionary<string, object?> scope)
