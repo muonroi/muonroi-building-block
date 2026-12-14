@@ -303,6 +303,27 @@ public class EcsDocumentWriterTests
     }
 
     [Fact]
+    public void ErrorCodeAndOutcome_MapToEcs()
+    {
+        var doc = Flatten(Writer.Format(Record("m", null, new InvalidOperationException("x"), LogLevel.Error,
+            ("error.code", "E1"), ("event.outcome", "failure"), ("failure.kind", "incident"))));
+
+        Assert.Equal("E1", Str(doc, "error.code"));
+        Assert.Equal("failure", Str(doc, "event.outcome"));
+        Assert.Equal("incident", Str(doc, "extra.failure_kind"));
+        Assert.False(doc.ContainsKey("extra.error_code"));
+    }
+
+    [Fact]
+    public void InvalidOutcome_GoesToExtra()
+    {
+        var doc = Flatten(Writer.Format(Record("m", null, null, LogLevel.Information, ("event.outcome", "partial"))));
+
+        Assert.False(doc.ContainsKey("event.outcome"));
+        Assert.Equal("partial", Str(doc, "extra.event_outcome"));
+    }
+
+    [Fact]
     public void InvalidJsonValue_IsWrittenAsString()
     {
         var doc = Flatten(Writer.Format(Record("m", null, null, LogLevel.Information, ("Order", new MLogJson("{not json")))));
