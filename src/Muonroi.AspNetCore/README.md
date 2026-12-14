@@ -29,6 +29,24 @@ builder.Services.AddMuonroiAspNetCore();
 dotnet add package Muonroi.AspNetCore
 ```
 
+## Exception responses and logging
+
+`MExceptionMiddleware`, the MVC `GlobalExceptionFilter` and the `UseExceptionHandler` handler share one mapping:
+
+| Exception | Status | `errorCode` |
+|---|---|---|
+| `MException` | its own `HttpStatusCode` (`MConflictException` 409, ...) | its `ErrorCode` |
+| `MValidationException`, FluentValidation `ValidationException` | 400, with field errors | `VALIDATION_FAILED` |
+| anything else | 500 | `UNHANDLED_EXCEPTION` |
+
+- **Controllers:** the filter answers with `ProblemDetails`. `Status` comes from the table above, and `errorCode`, `traceId` and `errors` are in `Extensions`.
+- **Middleware:** it answers with `MErrorResponse`.
+- **Each request is one logging boundary.** A failure is logged once, at the level of the exception policy (see the `Muonroi.Logging` README): validation and domain failures at Warning, everything else at Error. If an inner layer (handler, mediator behavior) already logged it, the middleware does not log it again.
+- **Client abort:** when the client closes the request (`RequestAborted`), the response is **499** with no body, and the log record is Information.
+- **Response already started** (streaming): the middleware logs the failure and rethrows, because it can no longer write a body.
+
+`RequestLoggingFilter`'s completion entry keeps `LogType` and `ErrorCode` but no longer repeats the stack trace (`LogTrace` is null); the stack is in the exception record.
+
 ## Ecosystem Combinations
 
 Combine with `Muonroi.Auth` to enable complete token validation and claims transformation natively within the ASP.NET Core pipeline, allowing controllers inheriting from `MControllerBase` to automatically enforce multi-tenant quotas.

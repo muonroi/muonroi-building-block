@@ -184,6 +184,23 @@ public class LoggingBehavior<TRequest, TResponse> : IPipelineBehavior<TRequest, 
 builder.Services.AddTransient(typeof(IPipelineBehavior<,>), typeof(LoggingBehavior<,>));
 ```
 
+## Boundary record and slow calls
+
+`MDiagnosticsBehavior` (registered by `options.AddMuonroiEcosystem()`) writes:
+- `"[MEDIATOR] Starting {RequestName}"` when the request starts;
+- `"[MEDIATOR] Finished {RequestName} in {Elapsed}ms"` when it ends, with the real duration;
+- on failure, `"[MEDIATOR] Failed {RequestName} in {Elapsed}ms"` once, at the exception policy level.
+
+`LoggingBehavior` and `MRuleEngineBehavior` report failures the same way. Inside a request or message boundary, a handler exception is therefore logged once across the whole pipeline.
+
+To warn about slow calls, set a threshold (off by default):
+
+```csharp
+builder.Services.Configure<MLogBoundaryOptions>(o => o.SlowCallThreshold = TimeSpan.FromSeconds(5));
+```
+
+A mediator call still running after the threshold writes one Warning: `"{RequestName} still running after {ElapsedMs}ms"`. It carries the caller's tenant, correlation and scopes. The check runs about once per second.
+
 ## API Reference
 
 ### Core Interfaces

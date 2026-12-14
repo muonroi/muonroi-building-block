@@ -193,6 +193,10 @@ using (MExceptionLogScope.BeginBoundary(() => httpContext.RequestAborted.IsCance
 
 Every record that carries an exception gets `error.code`: `MException.ErrorCode`, `INF-NET-0001` for an HttpClient timeout, `SYS-CANCELLED` for other cancellation, otherwise the `IExceptionClassifier` code. A classifier that throws is reported to stderr and the record falls back to `SYS-UNK-9999`; the log call itself never throws for it. `ReportException` also adds `event.outcome` and `failure.kind`. In ECS output these are `error.code`, `event.outcome` and `extra.failure_kind`.
 
+### Boundary options
+
+`MLogBoundaryOptions.SlowCallThreshold` (default `null`, off) enables `MSlowCallMonitor`. `AddMuonroiLogging` registers it, and Muonroi.Mediator uses it for every mediator call. A tracked call past the threshold writes one Warning, `"{Operation} still running after {ElapsedMs}ms"`, under the caller's execution context.
+
 ## ECS output (Kibana and Grafana)
 
 Muonroi can write every log record as one [Elastic Common Schema](https://www.elastic.co/docs/reference/ecs) 9.6.0 JSON line. The writer is Muonroi's own (`MEcsDocumentWriter`, built on `Utf8JsonWriter` with no reflection serializer), so it stays trim/AOT safe and does not depend on `Elastic.CommonSchema`. Every field ECS defines is written under its ECS name. Everything Muonroi-specific, including rule-engine keys, goes under one custom object, `extra`.
