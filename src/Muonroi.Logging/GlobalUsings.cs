@@ -32,3 +32,4 @@ global using System.Reflection;
 global using System.Text;
 global using System.Text.Json.Serialization.Metadata;
 global using Microsoft.Extensions.Options;
+global using Muonroi.Logging.Ecs;

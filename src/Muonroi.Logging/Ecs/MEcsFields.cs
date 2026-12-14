@@ -33,6 +33,18 @@ public static class MEcsFields
     /// <summary><c>error.stack_trace</c>: the masked exception text including inner exceptions (ecs-error).</summary>
     public const string ErrorStackTrace = "error.stack_trace";
 
+    /// <summary><c>error.code</c>: the classified error code (ecs-error).</summary>
+    public const string ErrorCode = "error.code";
+
+    /// <summary><c>log.origin.function</c>: the calling member (ecs-log).</summary>
+    public const string LogOriginFunction = "log.origin.function";
+
+    /// <summary><c>log.origin.file.name</c>: the calling source file (ecs-log).</summary>
+    public const string LogOriginFileName = "log.origin.file.name";
+
+    /// <summary><c>log.origin.file.line</c>: the calling source line (ecs-log).</summary>
+    public const string LogOriginFileLine = "log.origin.file.line";
+
     /// <summary><c>trace.id</c> (ecs-tracing).</summary>
     public const string TraceId = "trace.id";
 
@@ -108,7 +120,8 @@ public static class MEcsFields
     /// <summary>Every ECS leaf path the writer may emit; anything else must be under <see cref="Extra"/>.</summary>
     public static IReadOnlySet<string> AllPaths { get; } = new HashSet<string>(StringComparer.Ordinal)
     {
-        Timestamp, Message, LogLevel, LogLogger, ErrorType, ErrorMessage, ErrorStackTrace, TraceId, SpanId,
+        Timestamp, Message, LogLevel, LogLogger, LogOriginFunction, LogOriginFileName, LogOriginFileLine,
+        ErrorType, ErrorMessage, ErrorStackTrace, ErrorCode, TraceId, SpanId,
         UserId, OrganizationId, EventKind, EventAction, EventOutcome, ServiceName, ServiceVersion,
         ServiceEnvironment, HostName, ProcessPid, EcsVersionField
     };
