@@ -135,15 +135,26 @@ internal sealed class MLogCore(
             return;
         }
 
-        using IDisposable? scope = BeginExecutionScope();
-        if (exception != null)
+        if (exception == null)
+        {
+            using IDisposable? scope = BeginExecutionScope();
+            _writer.Write(_categoryName, level, _inner, messageTemplate, args);
+            return;
+        }
+
+        // One owner per failure: inside a boundary, a failure already written is not written again.
+        using MExceptionReportLease? lease = MExceptionLogScope.TryBeginReport(exception);
+        if (lease == null)
+        {
+            return;
+        }
+
+        using (BeginExecutionScope(exception))
         {
             _writer.Write(_categoryName, level, _inner, exception, messageTemplate, args);
         }
-        else
-        {
-            _writer.Write(_categoryName, level, _inner, messageTemplate, args);
-        }
+
+        lease.Complete();
     }
 
     private void RecordTrace(string level, string template, object?[] args, Exception? ex = null)
@@ -161,20 +172,24 @@ internal sealed class MLogCore(
         }
     }
 
-    private IDisposable? BeginExecutionScope()
+    private IDisposable? BeginExecutionScope(Exception? exception = null)
     {
+        var properties = new Dictionary<string, object?>(StringComparer.Ordinal);
         ISystemExecutionContext context = _accessor.Get();
-        if (context == null || context == SystemExecutionContext.Empty)
+        if (context != null && context != SystemExecutionContext.Empty)
         {
-            return null;
+            properties[LogPropertyConventions.TenantId] = context.TenantId;
+            properties[LogPropertyConventions.UserId] = context.UserId;
+            properties[LogPropertyConventions.CorrelationId] = context.CorrelationId;
         }
 
-        return _logContext.PushProperties(new Dictionary<string, object?>(StringComparer.Ordinal)
+        if (exception != null)
         {
-            [LogPropertyConventions.TenantId] = context.TenantId,
-            [LogPropertyConventions.UserId] = context.UserId,
-            [LogPropertyConventions.CorrelationId] = context.CorrelationId
-        });
+            properties[LogPropertyConventions.ErrorCode] =
+                classifier?.Classify(exception).ErrorCode ?? ExceptionClassification.Unknown(exception).ErrorCode;
+        }
+
+        return properties.Count == 0 ? null : _logContext.PushProperties(properties);
     }
 
     private static Dictionary<string, object?> ToProperties(IEnumerable<KeyValuePair<string, object?>> pairs)

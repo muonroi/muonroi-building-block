@@ -32,4 +32,13 @@ public static class LogPropertyConventions
 
     /// <summary>Time the record was created on the calling thread (ISO 8601 round-trip format).</summary>
     public const string EventCreated = "event.created";
+
+    /// <summary>The classified error code of an exception record (ECS <c>error.code</c>).</summary>
+    public const string ErrorCode = "error.code";
+
+    /// <summary>The ECS <c>event.outcome</c> of a reported failure: <c>failure</c> or <c>unknown</c>.</summary>
+    public const string EventOutcome = "event.outcome";
+
+    /// <summary>The failure kind decided by the exception policy: expected, classified, incident or cancelled.</summary>
+    public const string FailureKind = "failure.kind";
 }

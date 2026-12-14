@@ -12,6 +12,17 @@ public sealed class DefaultExceptionClassifier : IExceptionClassifier
         if (exception == null)
             return ExceptionClassification.Unknown(new Exception("Unknown"));
 
+        exception = MExceptionLogPolicy.Unwrap(exception);
+        if (exception is Muonroi.Core.Abstractions.Exceptions.MException mexception)
+        {
+            return new ExceptionClassification(mexception.ErrorCode, mexception is Muonroi.Core.Abstractions.Exceptions.MTransientException);
+        }
+
+        if (exception is OperationCanceledException)
+        {
+            return new ExceptionClassification("SYS-CANCELLED", false);
+        }
+
         string typeName = exception.GetType().Name;
         string fullName = exception.GetType().FullName ?? string.Empty;
 
