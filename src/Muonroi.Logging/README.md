@@ -83,14 +83,15 @@ public sealed class PaymentProcessor(IMLogFactory logFactory)
 
 - **Asynchronous Processing (`MuonroiLogQueue`)**: Offloads log formatting and emission from caller threads using `System.Threading.Channels` for maximum application throughput.
 - **Zero-Allocation Logging**: Uses `ObjectPool<LogEvent>` to reuse log event objects and eliminate GC pressure during heavy logging.
-- **Disk Buffering (`DiskBufferStore`)**: Ensures logs are safely written to a disk buffer during unexpected outages or when the application is gracefully shutting down, preventing data loss.
+- **Disk Buffering (`DiskBufferStore`)**: priority records (error, critical, audit) that do not fit in the queue are spilled to disk and replayed — with their scope and exception type — when the processor next starts.
 - `IMLog<T>` — category-typed structured logger with `Info`, `Warn`, `Error`, `Debug`, and `InfoTrace` helper methods, all delegating to the inner `ILogger<T>`
-- Automatic ambient enrichment — every log call acquires a scope carrying `TenantId`, `UserId`, and `CorrelationId` from `ISystemExecutionContextAccessor`
+- Automatic ambient enrichment — every helper (`Info`, `Warn`, `Error`, `Debug`, `InfoTrace`, `InfoContext`, `ErrorContext`, `Audit`) and every `ILogger.Log` call carries `tenant.id`, `user.id` and `trace.correlation_id` from `ISystemExecutionContextAccessor`
 - `IMLogContext.PushProperty` / `PushProperties` — push arbitrary key-value pairs as structured log scopes that are removed on `Dispose`
 - `IMLog.BeginProperty` — shorthand on `IMLog` for `IMLogContext.PushProperty`
 - `IMLogFactory` — creates `IMLog<T>` or `IMLog` by category name; useful for dynamic or per-provider loggers
 - `ILogScopeFactory` — creates scopes from `IReadOnlyDictionary<string, object?>` for bulk property injection
-- `LogPropertyConventions` — well-known property key constants (`TenantId`, `UserId`, `CorrelationId`, `TraceSessionId`, `RuleCode`, `RequestName`)
+- `LogPropertyConventions` — well-known property key constants (`TenantId`, `UserId`, `CorrelationId`, `TraceSessionId`, `RuleCode`, `RequestName`, `EventKind`, `EventCategory`, `TraceId`, `SpanId`, `EventCreated`)
+- Structured `ILogger` calls — `LogInformation("User {UserId}", id)` through `IMLog` keeps the template and arguments; payloads passed to `InfoContext`/`ErrorContext`/`Audit` serialize up to 64 levels deep
 - Trace session integration — when `IMTraceContext` is present, `Info`/`Warn`/`Error`/`Debug`/`InfoTrace` also record messages to the active trace session
 
 ## Configuration
@@ -121,8 +122,10 @@ builder.Services.AddSingleton<ISystemExecutionContextAccessor, SystemExecutionCo
 ## Architecture Details
 
 - **Serilog Replacement**: Previous versions relied on Serilog internals. The package now utilizes a pure `Microsoft.Extensions.Logging` architecture combined with a custom high-performance async logging engine.
-- **MuonroiLogQueue**: A background service that listens to `System.Threading.Channels` to batch and process log events off the main application threads.
-- **DiskBufferStore**: In high-load scenarios or during shutdown, `DiskBufferStore` catches un-drained log events and flushes them to local storage, ensuring that no logs are lost.
+- **Context snapshot on the calling thread**: before a record is queued, its scope is captured — MEL scopes (via `MLogScopeCaptureProvider`), `IMLogContext`/`BeginProperty` properties, execution context, `Activity` `trace.id`/`span.id` and `event.created` (the original call time). `LogBackgroundProcessor` replays it with `BeginScope`. Properties pushed through `IMLogContext` survive even when the host replaces `ILoggerFactory` (for example Serilog), because Muonroi keeps its own AsyncLocal store.
+- **MuonroiLogQueue**: one FIFO channel read by a single background reader, so records reach providers in call order. Capacity is tracked separately: 50,000 normal and 10,000 priority records by default. A full queue drops normal records (counted by `IMuonroiLogQueue.DroppedCount`) and spills priority records to disk. Register your own `IMuonroiLogQueue` or `DiskBufferStore` before `AddMuonroiLogging()` to change capacity or the buffer directory (default `AppContext.BaseDirectory/.logbuffer`).
+- **Graceful shutdown**: records still queued when the host stops are flushed to the providers.
+- **Self-diagnostics**: failures the engine must swallow (provider throws, disk buffer write/read, corrupt buffer line) are written to stderr as `[Muonroi.Logging] <Area.Operation>: <exception type>: <message>`; they never go back through the pipeline.
 
 ## API Reference
 
