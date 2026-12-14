@@ -1,16 +1,16 @@
 namespace Muonroi.Logging;
 
 /// <summary>
-/// Implementation of <see cref="IMLogContextScope"/> that wraps an <see cref="IDisposable"/> scope.
+/// Implementation of <see cref="IMLogContextScope"/> that ends both the ambient and the provider scope.
 /// </summary>
-/// <param name="inner">The underlying disposable scope.</param>
-internal sealed class MLogContextScope(IDisposable? inner) : IMLogContextScope
+/// <param name="ambient">The Muonroi ambient scope.</param>
+/// <param name="loggerScope">The provider scope returned by <see cref="ILogger.BeginScope{TState}"/>.</param>
+internal sealed class MLogContextScope(IDisposable? ambient, IDisposable? loggerScope) : IMLogContextScope
 {
-    private readonly IDisposable? _inner = inner;
-
     /// <inheritdoc />
     public void Dispose()
     {
-        _inner?.Dispose();
+        loggerScope?.Dispose();
+        ambient?.Dispose();
     }
 }

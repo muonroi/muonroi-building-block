@@ -23,4 +23,13 @@ public static class LogPropertyConventions
     
     /// <summary>Event category property key (e.g., authentication, database, driver, file, network, process, web).</summary>
     public const string EventCategory = "event.category";
+
+    /// <summary>W3C trace identifier of the <c>Activity</c> active when the record was written.</summary>
+    public const string TraceId = "trace.id";
+
+    /// <summary>W3C span identifier of the <c>Activity</c> active when the record was written.</summary>
+    public const string SpanId = "span.id";
+
+    /// <summary>Time the record was created on the calling thread (ISO 8601 round-trip format).</summary>
+    public const string EventCreated = "event.created";
 }

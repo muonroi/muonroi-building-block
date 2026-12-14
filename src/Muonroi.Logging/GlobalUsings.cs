@@ -18,3 +18,4 @@ global using System.Text.RegularExpressions;
 global using Muonroi.Core.Abstractions.Ecosystem;
 global using Microsoft.Extensions.Hosting;
 global using System.Threading.Channels;
+global using Muonroi.Logging.Context;
