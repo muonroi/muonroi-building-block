@@ -123,6 +123,35 @@ public class PayloadSerializerTests
     }
 
     [Fact]
+    public void Serialize_SensitiveKeyWithStructuredValue_IsMasked()
+    {
+        string json = Create().Serialize(new
+        {
+            Bag = new Dictionary<string, object> { ["password"] = new[] { "p@ss-arr" }, ["pin"] = 4321 },
+            Secret = new { Value = "s3" }
+        }).Json;
+
+        Assert.DoesNotContain("p@ss-arr", json);
+        Assert.DoesNotContain("4321", json);
+        Assert.DoesNotContain("s3\"", json);
+    }
+
+    [Fact]
+    public void Serialize_LargeByteArray_IsMarkerAndBounded()
+    {
+        MLogPayloadSerializer serializer = Create();
+        var payload = new { Blob = new byte[20_000_000] };
+        serializer.Serialize(new { Blob = new byte[1] });
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        MLogJson json = serializer.Serialize(payload);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Contains("\"[BINARY: 20000000 bytes]\"", json.Json);
+        Assert.True(allocated < 4 * 1024 * 1024, $"allocated {allocated} bytes");
+    }
+
+    [Fact]
     public void Resolver_DiConstructor_UsesConfiguredLimits()
     {
         var resolver = new MLogArgumentResolver(

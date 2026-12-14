@@ -28,13 +28,14 @@ public sealed class InterceptedLogWriter(
 
         // Mask and detach on the calling thread, in both modes.
         object?[] detached = MLogDetach.Args(messageTemplate, properties, _masker, _serializer);
+        string template = _masker.MaskTemplate(messageTemplate);
         if (_queue == null || _logEventPool == null)
         {
-            logger.Log(level, messageTemplate, detached);
+            logger.Log(level, template, detached);
             return;
         }
 
-        Enqueue(categoryName, level, null, messageTemplate, detached);
+        Enqueue(categoryName, level, null, template, detached);
     }
 
     /// <inheritdoc />
@@ -46,13 +47,14 @@ public sealed class InterceptedLogWriter(
         }
 
         object?[] detached = MLogDetach.Args(messageTemplate, properties, _masker, _serializer);
+        string template = _masker.MaskTemplate(messageTemplate);
         if (_queue == null || _logEventPool == null)
         {
-            logger.Log(level, exception, messageTemplate, detached);
+            logger.Log(level, exception, template, detached);
             return;
         }
 
-        Enqueue(categoryName, level, exception, messageTemplate, detached);
+        Enqueue(categoryName, level, exception, template, detached);
     }
 
     private void Enqueue(string categoryName, LogLevel level, Exception? exception, string messageTemplate, object?[] properties)

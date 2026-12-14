@@ -6,9 +6,11 @@ namespace Muonroi.Logging;
 /// </summary>
 /// <param name="factory">The <see cref="ILoggerFactory"/> used to create the internal logger.</param>
 /// <param name="masker">Masks sensitive values before they are pushed; defaults to the default masking options.</param>
-public sealed class MLogContext(ILoggerFactory factory, MLogMasker? masker = null) : IMLogContext
+/// <param name="serializer">Turns object values into masked JSON; defaults to the default payload options.</param>
+public sealed class MLogContext(ILoggerFactory factory, MLogMasker? masker = null, MLogPayloadSerializer? serializer = null) : IMLogContext
 {
     private readonly MLogMasker _masker = masker ?? new MLogMasker(new MLogMaskingOptions());
+    private readonly MLogPayloadSerializer _serializer = serializer ?? new MLogPayloadSerializer(new MLogPayloadOptions(), masker ?? new MLogMasker(new MLogMaskingOptions()));
     private readonly ILogger _logger = MGuard.NotNull(factory).CreateLogger("Muonroi.LogContext");
 
     /// <inheritdoc />
@@ -23,20 +25,9 @@ public sealed class MLogContext(ILoggerFactory factory, MLogMasker? masker = nul
     /// <inheritdoc />
     public IMLogContextScope PushProperties(IReadOnlyDictionary<string, object?> properties)
     {
-        IReadOnlyDictionary<string, object?> masked = MaskProperties(_masker, properties);
+        IReadOnlyDictionary<string, object?> masked = MLogDetach.Scope(MGuard.NotNull(properties), _masker, _serializer);
         IDisposable ambient = MLogAmbientContext.Push(masked);
         IDisposable? loggerScope = _logger.BeginScope(masked);
         return new MLogContextScope(ambient, loggerScope);
-    }
-
-    internal static IReadOnlyDictionary<string, object?> MaskProperties(MLogMasker masker, IReadOnlyDictionary<string, object?> properties)
-    {
-        var masked = new Dictionary<string, object?>(properties.Count, StringComparer.Ordinal);
-        foreach (KeyValuePair<string, object?> pair in MGuard.NotNull(properties))
-        {
-            masked[pair.Key] = masker.MaskValue(pair.Key, pair.Value);
-        }
-
-        return masked;
     }
 }

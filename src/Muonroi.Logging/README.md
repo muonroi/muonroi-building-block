@@ -123,27 +123,28 @@ builder.Services.AddSingleton<ISystemExecutionContextAccessor, SystemExecutionCo
 
 Every `IMLog` call is masked and detached on the calling thread, in sync and async mode, before any provider sees it:
 
-- **Message args**: the placeholder name is the key (`log.Info("login {Password}", pwd)` writes `login ***`). Strings are scanned for secrets. Any non-scalar arg (`{@User}`, a DTO) becomes masked, size-bounded JSON (`MLogJson`), so changing the object after the call does not change a queued record.
-- **Scope values** from `BeginProperty`, `IMLogContext.PushProperties` and `ILogScopeFactory` are masked when pushed.
+- **Template text**: the literal text between placeholders is scanned too (`log.Info("Login failed password=hunter2")` writes `password=***`).
+- **Message args**: the placeholder name is the key (`log.Info("login {Password}", pwd)` writes `login ***`). Strings are scanned for secrets; a string longer than `MaxStringLength` becomes `[OMITTED: string of N chars]`; a 13+ digit integer is scanned like text (card numbers). Any non-scalar arg (`{@User}`, a DTO) becomes masked, size-bounded JSON (`MLogJson`), so changing the object after the call does not change a queued record.
+- **Scope values** from `BeginProperty`, `IMLogContext.PushProperties` and `ILogScopeFactory` are masked when pushed; object values become masked JSON, so any logger inside the scope (also plain `ILogger`) sees the masked value.
 - **Request logging** (`RequestLoggingFilter`) logs a masked copy of the action arguments; the arguments the action receives are never modified.
 
-Key-based masking, where keys are compared lower-case with `_ - . ` and spaces removed. Exact match, or a suffix match for configured keys of 5+ characters (`newPassword`):
+Key-based masking, where keys are compared lower-case with `_ - . :` and spaces removed. A key is sensitive when it equals a configured key, contains a configured key of 5+ characters (`passwordConfirmation`, `Jwt:SecretKey`), or starts/ends with a shorter one (`dbPwd`, `otpCode`; `pin` only as a suffix, `pan` only exactly):
 
 | Mode | Default keys | Output |
 |---|---|---|
-| Full | `password, passwd, pwd, secret, token, accesstoken, refreshtoken, idtoken, apikey, authorization, clientsecret, connectionstring, privatekey, otp, pin, cvv` | `***` |
+| Full | `password, passwd, pwd, secret, token, accesstoken, refreshtoken, idtoken, apikey, authorization, clientsecret, connectionstring, privatekey, otp, pin, cvv, cvc` | `***` |
 | Partial | `cardnumber, pan, accountnumber, phone, phonenumber, mobile, email` | `***` + last 4 characters (`***` when shorter than 8) |
 
 Content masking (`MaskContent = true`):
 
 | Found in text | Output |
 |---|---|
-| JWT, `Bearer <token>`, e-mail | `***JWT***`, `Bearer ***`, `***@***` |
-| Sensitive `key=value` | `key=***` |
-| Sensitive JSON key, including JSON nested in a string at any escape depth (`\"`, `\\\"`, `"`) | the value becomes `***` |
-| A 13–19 digit run that passes the Luhn check | `****` + last 4 |
+| JWT (`eyJ...`), `Bearer <token>`, `Basic <credentials>`, e-mail | `***JWT***`, `Bearer ***`, `Basic ***`, `***@***` |
+| Sensitive `key=value` / `key: value` (quoted, or up to the next `;` `&` `,` or line end) | `key=***` |
+| Sensitive JSON key, including JSON nested in a string at any escape depth (`\"`, `\\\"`, `\u0022`); string, number, boolean, array or object value | the value becomes `"***"` |
+| A 13-19 digit run starting with 3-6, not inside an alphanumeric id, that passes the Luhn check | `****` + last 4 |
 
-Each pattern runs only when its required literal is present and has a 1 s regex timeout with one retry. If masking cannot finish, the text becomes `[MASKING_FAILED]`: it fails closed, never open.
+Each pattern runs only when its required literal is present and has a 1 s regex timeout with one retry; one `MaskText` call has a 2 s budget in total. If masking cannot finish, the text becomes `[MASKING_FAILED]`: it fails closed, never open.
 
 Payload limits (`MLogPayloadOptions`):
 
@@ -155,7 +156,7 @@ Payload limits (`MLogPayloadOptions`):
 | `MaxStringLength` | 8 192 | Longer strings become `"[OMITTED: string of N chars]"` |
 | `MaxDepth` | 64 | Maximum nesting depth |
 
-Values that are never serialized: `Type`/`MemberInfo` → `"[TYPE: X]"`, delegates → `"[DELEGATE]"`, `Stream` → `"[STREAM]"`, `Task` → `"[TASK]"`, `CancellationToken` → `"[CANCELLATION_TOKEN]"`, `IAsyncEnumerable<T>` → `"[ASYNC_ENUMERABLE: not enumerated]"`. When serialization fails (for example a getter throws), the result is `{"_error":"Serialization failed","_type":"...","_exception_type":"..."}` and never includes the exception message.
+Values that are never serialized: `byte[]`/`Memory<byte>` → `"[BINARY: N bytes]"`, `Type`/`MemberInfo` → `"[TYPE: X]"`, delegates → `"[DELEGATE]"`, `Stream` → `"[STREAM]"`, `Task` → `"[TASK]"`, `CancellationToken` → `"[CANCELLATION_TOKEN]"`, `IAsyncEnumerable<T>` → `"[ASYNC_ENUMERABLE: not enumerated]"`. When serialization fails (for example a getter throws), the result is `{"_error":"Serialization failed","_type":"...","_exception_type":"..."}` and never includes the exception message.
 
 ```csharp
 builder.Services.Configure<MLogMaskingOptions>(o => o.FullMaskKeys.Add("nationalid"));

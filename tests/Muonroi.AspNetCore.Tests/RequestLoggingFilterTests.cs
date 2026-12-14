@@ -108,6 +108,40 @@ public class RequestLoggingFilterTests
         public string Value => throw new InvalidOperationException("getter failed");
     }
 
+    private sealed class PinDto
+    {
+        public string UserName { get; set; } = "bob";
+
+        public int Pin { get; set; }
+
+        public int Otp { get; set; }
+    }
+
+    [Fact]
+    public async Task NumericSensitiveArgument_IsMaskedInLog()
+    {
+        var capture = new MessageCapture();
+        var services = new ServiceCollection();
+        services.AddLogging(b =>
+        {
+            b.ClearProviders();
+            b.AddProvider(capture);
+            b.SetMinimumLevel(LogLevel.Trace);
+            Muonroi.Logging.MLogServiceCollectionExtensions.AddMuonroiLogging(b, useAsyncQueue: false);
+        });
+        services.AddSingleton(Substitute.For<ISystemExecutionContextAccessor>());
+        using ServiceProvider provider = services.BuildServiceProvider();
+        var (filter, context, action) = CreateFilter(
+            provider.GetRequiredService<IMLog<RequestLoggingFilter>>(),
+            new Dictionary<string, object?> { ["dto"] = new PinDto { Pin = 987654, Otp = 135792 } });
+
+        await filter.OnActionExecutionAsync(context, () => Task.FromResult(new ActionExecutedContext(action, [], new object())));
+
+        Assert.Contains(capture.Messages, m => m.Contains("bob", StringComparison.Ordinal));
+        Assert.False(capture.Messages.Any(m => m.Contains("987654", StringComparison.Ordinal) || m.Contains("135792", StringComparison.Ordinal)),
+            string.Join(Environment.NewLine, capture.Messages));
+    }
+
     private sealed class LoginDto
     {
         public string UserName { get; set; } = "bob";

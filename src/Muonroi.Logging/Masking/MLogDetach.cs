@@ -18,9 +18,10 @@ internal static class MLogDetach
     /// </summary>
     public static object?[] Args(string template, object?[] args, MLogMasker masker, MLogPayloadSerializer serializer)
     {
-        if (args.Length == 0)
+        if (args is null || args.Length == 0)
         {
-            return args;
+            // A literal null binds to the params array itself: log the template, never throw into the caller.
+            return args ?? [];
         }
 
         string[] names = PlaceholderNames(template);
@@ -59,7 +60,17 @@ internal static class MLogDetach
 
         if (value is string text)
         {
-            return masker.MaskText(text);
+            return text.Length > serializer.MaxStringLength
+                ? $"[OMITTED: string of {text.Length} chars]"
+                : masker.MaskText(text);
+        }
+
+        if (value is long or ulong or decimal or Int128 or UInt128)
+        {
+            // A card number can arrive as an integer: scan its digits like text.
+            string digits = Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty;
+            string masked = digits.Length >= 13 ? masker.MaskText(digits) : digits;
+            return string.Equals(masked, digits, StringComparison.Ordinal) ? value : masked;
         }
 
         return IsScalar(value) ? value : serializer.Serialize(value);
@@ -68,6 +79,36 @@ internal static class MLogDetach
     private static bool IsScalar(object value) =>
         value.GetType().IsPrimitive
         || value is decimal or DateTime or DateTimeOffset or TimeSpan or Guid or Enum;
+
+    /// <summary>Rebuilds a template, passing each literal run (text between holes) through <paramref name="literal"/>.</summary>
+    internal static string MapLiterals(string template, Func<string, string> literal)
+    {
+        var result = new StringBuilder(template.Length);
+        int start = 0;
+        int i = 0;
+        while (i < template.Length)
+        {
+            char c = template[i];
+            if ((c == '{' || c == '}') && i + 1 < template.Length && template[i + 1] == c)
+            {
+                i += 2;
+                continue;
+            }
+
+            int close = c == '{' ? template.IndexOf('}', i + 1) : -1;
+            if (close < 0)
+            {
+                i++;
+                continue;
+            }
+
+            result.Append(literal(template[start..i])).Append(template, i, close - i + 1);
+            i = close + 1;
+            start = i;
+        }
+
+        return result.Append(literal(template[start..])).ToString();
+    }
 
     private static string[] PlaceholderNames(string template)
     {

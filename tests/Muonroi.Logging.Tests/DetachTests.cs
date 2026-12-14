@@ -102,6 +102,90 @@ public class DetachTests
         Assert.DoesNotContain("after", message);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BeginProperty_ObjectValue_IsMaskedForAnyLogger(bool async)
+    {
+        var (sp, cap) = TestLogging.Build(async);
+        Microsoft.Extensions.Logging.ILogger plain = sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<DetachTests>>();
+
+        var records = await TestLogging.RunAsync<DetachTests>(sp, cap, log =>
+        {
+            using (log.BeginProperty("request", new LoginDto("bob", "p@ss-obj")))
+            {
+                log.Info("call");
+                Microsoft.Extensions.Logging.LoggerExtensions.LogInformation(plain, "plain call");
+            }
+        });
+
+        Assert.Equal(2, records.Count);
+        Assert.All(records, r =>
+        {
+            Assert.Contains("bob", r.Scope["request"]);
+            Assert.DoesNotContain("p@ss-obj", r.Scope["request"]);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Info_TemplateLiteralSecret_IsMasked(bool async)
+    {
+        var (sp, cap) = TestLogging.Build(async);
+
+        var records = await TestLogging.RunAsync<DetachTests>(sp, cap, log =>
+        {
+            log.Info("Login failed password=hunter2 Bearer abcdefghijklmnop");
+            log.Info("pwd=hunter3 for {User}", "bob");
+        });
+
+        Assert.Equal(2, records.Count);
+        Assert.All(records, r =>
+        {
+            Assert.DoesNotContain("hunter", r.Message);
+            Assert.DoesNotContain("abcdefghijklmnop", r.Message);
+        });
+        Assert.Contains(records, r => r.Message.Contains("bob"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Info_NullParamsArray_StillLogs(bool async)
+    {
+        var (sp, cap) = TestLogging.Build(async);
+
+        var records = await TestLogging.RunAsync<DetachTests>(sp, cap, log => log.Info("value {V}", null!));
+
+        Assert.Single(records);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Info_IntegerCardNumber_IsMasked(bool async)
+    {
+        var (sp, cap) = TestLogging.Build(async);
+
+        var records = await TestLogging.RunAsync<DetachTests>(sp, cap, log => log.Info("Paid {Amount} with {Card}", 10, 4111111111111111L));
+
+        string message = Assert.Single(records).Message;
+        Assert.DoesNotContain("4111111111111111", message);
+        Assert.Contains("Paid 10", message);
+    }
+
+    [Fact]
+    public void Args_HugeString_IsOmitted()
+    {
+        var masker = new MLogMasker(new MLogMaskingOptions());
+        var serializer = new MLogPayloadSerializer(new MLogPayloadOptions(), masker);
+
+        object?[] result = MLogDetach.Args("{Text}", [new string('x', 100_000)], masker, serializer);
+
+        Assert.Equal("[OMITTED: string of 100000 chars]", result[0]);
+    }
+
     [Fact]
     public void Args_UsesPlaceholderNameAsKey()
     {
@@ -130,6 +214,8 @@ public class DetachTests
         Assert.Equal("***", result["secret"]);
         Assert.Equal(5, result["n"]);
     }
+
+    private sealed record LoginDto(string User, string Password);
 
     private sealed class Box
     {

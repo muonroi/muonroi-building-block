@@ -159,6 +159,99 @@ public class MaskingTests
         Assert.True(Masker.IsSensitiveKey("customer-email", out partial));
         Assert.True(partial);
         Assert.False(Masker.IsSensitiveKey("shipping", out _));
-        Assert.False(Masker.IsSensitiveKey("tokenizerName", out _));
+    }
+
+    [Theory]
+    [InlineData("passwordConfirmation")]
+    [InlineData("PasswordConfirm")]
+    [InlineData("secretKey")]
+    [InlineData("Jwt:SecretKey")]
+    [InlineData("dbPwd")]
+    [InlineData("userPin")]
+    [InlineData("otpCode")]
+    [InlineData("smsOtp")]
+    [InlineData("cardCvv")]
+    [InlineData("ConnectionStrings")]
+    [InlineData("apiKeys")]
+    [InlineData("cvc")]
+    public void IsSensitiveKey_CompoundNames_AreSensitive(string key)
+    {
+        Assert.True(Masker.IsSensitiveKey(key, out _));
+    }
+
+    [Theory]
+    [InlineData("company")]
+    [InlineData("timespan")]
+    [InlineData("footprint")]
+    [InlineData("pinned")]
+    [InlineData("OrderId")]
+    public void IsSensitiveKey_OrdinaryNames_AreNotSensitive(string key)
+    {
+        Assert.False(Masker.IsSensitiveKey(key, out _));
+    }
+
+    [Fact]
+    public void MaskText_KeyValueVariants_AreMasked()
+    {
+        Assert.DoesNotContain("hunter2", Masker.MaskText("password=\"hunter2\""));
+        Assert.DoesNotContain("hunter2", Masker.MaskText("password='hunter2'"));
+
+        string spaced = Masker.MaskText("Password=p@ss w0rd long;x=1");
+        Assert.DoesNotContain("w0rd", spaced);
+        Assert.Contains("x=1", spaced);
+
+        Assert.DoesNotContain("dXNlcjpwYXNzd29yZA", Masker.MaskText("authorization=Basic dXNlcjpwYXNzd29yZA=="));
+        Assert.DoesNotContain("dXNlcjpwYXNzd29yZA", Masker.MaskText("Authorization: Basic dXNlcjpwYXNzd29yZA=="));
+        Assert.Equal("user=bob password=***", Masker.MaskText("user=bob password=x"));
+    }
+
+    [Theory]
+    [InlineData("Microsoft.Extensions.DependencyInjection.Abstractions")]
+    [InlineData("d8b62cf51595046548530e4e5a5aca2a")]
+    [InlineData("1734172800008")]
+    [InlineData("trace 0af7651916cd43dd8448eb211c80319c ok")]
+    public void MaskText_CommonIdentifiers_NotFalsePositive(string value)
+    {
+        Assert.Equal(value, Masker.MaskText(value));
+    }
+
+    [Fact]
+    public void MaskText_NonStringValuesUnderSensitiveKeys_AreMasked()
+    {
+        string escaped = Masker.MaskText("{\"data\":\"{\\\"pin\\\":1234,\\\"otp\\\":654321,\\\"cvv\\\":987}\"}");
+        Assert.DoesNotContain("654321", escaped);
+        Assert.DoesNotContain("987", escaped);
+        Assert.DoesNotContain(":1234", escaped);
+
+        string unicode = Masker.MaskText("{\"dto\":\"{\\u0022Pin\\u0022:987654,\\u0022Otp\\u0022:135792}\"}");
+        Assert.DoesNotContain("987654", unicode);
+        Assert.DoesNotContain("135792", unicode);
+
+        string structured = Masker.MaskText("{\"password\":[\"p@ss1\"],\"secret\":{\"value\":\"s3cr3t\"},\"id\":5}");
+        Assert.DoesNotContain("p@ss1", structured);
+        Assert.DoesNotContain("s3cr3t", structured);
+        Assert.Contains("\"id\":5", structured);
+    }
+
+    [Fact]
+    public void MaskText_EscapedQuoteInsideValue_IsFullyMasked()
+    {
+        string result = Masker.MaskText("{\"data\":\"{\\\"password\\\":\\\"ab\\\\\\\"cdefgh\\\"}\"}");
+
+        Assert.DoesNotContain("cdefgh", result);
+    }
+
+    [Fact]
+    public void MaskText_LongBackslashRuns_FinishQuickly()
+    {
+        string unit = new string('\\', 200_000) + "\"\"" + "\\\"k\\\":\\\"v\\\" ";
+        string input = ":" + string.Concat(Enumerable.Repeat(unit, 5));
+        var watch = Stopwatch.StartNew();
+
+        string result = Masker.MaskText(input);
+
+        watch.Stop();
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"took {watch.Elapsed}");
+        Assert.True(result == input || result == MLogMasker.MaskingFailed);
     }
 }

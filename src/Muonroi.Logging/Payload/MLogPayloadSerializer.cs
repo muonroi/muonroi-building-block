@@ -26,6 +26,9 @@ public sealed class MLogPayloadSerializer
         _sample = CreateOptions(sample: true);
     }
 
+    /// <summary>Longest string kept as-is; longer strings become an omission marker.</summary>
+    internal int MaxStringLength => _options.MaxStringLength;
+
     /// <summary>Serializes <paramref name="value"/> into masked, bounded JSON.</summary>
     /// <param name="value">The payload.</param>
     public MLogJson Serialize(object value)
@@ -173,6 +176,12 @@ public sealed class MLogPayloadSerializer
         private void Ensure(int sizeHint)
         {
             int required = WrittenCount + Math.Max(sizeHint, 1);
+            if (required > limit)
+            {
+                // Abort before allocating: a large value (base64 of a big byte[]) would grow the buffer first.
+                throw new PayloadLimitExceededException();
+            }
+
             if (required > _buffer.Length)
             {
                 Array.Resize(ref _buffer, Math.Max(required, _buffer.Length * 2));
@@ -224,7 +233,8 @@ public sealed class MLogPayloadSerializer
     private sealed class MarkerConverterFactory : JsonConverterFactory
     {
         public override bool CanConvert(Type typeToConvert) =>
-            typeof(MemberInfo).IsAssignableFrom(typeToConvert)
+            IsBinary(typeToConvert)
+            || typeof(MemberInfo).IsAssignableFrom(typeToConvert)
             || typeof(Delegate).IsAssignableFrom(typeToConvert)
             || typeof(Stream).IsAssignableFrom(typeToConvert)
             || typeof(Task).IsAssignableFrom(typeToConvert)
@@ -235,6 +245,9 @@ public sealed class MLogPayloadSerializer
 
         public override JsonConverter CreateConverter(Type typeToConvert, JsonSerializerOptions options)
             => (JsonConverter)MGuard.NotNull(Activator.CreateInstance(typeof(MarkerConverter<>).MakeGenericType(typeToConvert)));
+
+        private static bool IsBinary(Type type) =>
+            type == typeof(byte[]) || type == typeof(Memory<byte>) || type == typeof(ReadOnlyMemory<byte>) || type == typeof(ArraySegment<byte>);
 
         private static bool IsAsyncEnumerable(Type type) =>
             (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(IAsyncEnumerable<>))
@@ -249,6 +262,18 @@ public sealed class MLogPayloadSerializer
         {
             switch (value)
             {
+                case byte[] bytes:
+                    writer.WriteStringValue($"[BINARY: {bytes.Length} bytes]");
+                    break;
+                case Memory<byte> memory:
+                    writer.WriteStringValue($"[BINARY: {memory.Length} bytes]");
+                    break;
+                case ReadOnlyMemory<byte> readOnlyMemory:
+                    writer.WriteStringValue($"[BINARY: {readOnlyMemory.Length} bytes]");
+                    break;
+                case ArraySegment<byte> segment:
+                    writer.WriteStringValue($"[BINARY: {segment.Count} bytes]");
+                    break;
                 case IntPtr pointer:
                     writer.WriteNumberValue(pointer.ToInt64());
                     break;
