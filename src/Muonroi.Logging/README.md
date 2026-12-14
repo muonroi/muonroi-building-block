@@ -165,6 +165,34 @@ builder.Services.Configure<MLogPayloadOptions>(o => o.MaxBytes = 32_768);
 
 Known limit: state passed straight to `ILogger.BeginScope(...)` (not through `IMLog`/`IMLogContext`) reaches providers unmasked in sync mode. In async mode it is masked when the record is queued.
 
+## Exception policy & one owner per failure
+
+`MExceptionLogPolicy.Decide(exception, cancellationExpected)` gives every exception one level, ECS outcome and kind. Single-inner `AggregateException` and `TargetInvocationException` wrappers are unwrapped first.
+
+| Exception | Kind | Level | `event.outcome` |
+|---|---|---|---|
+| `OperationCanceledException` the caller asked for (client abort, host stopping) | `cancelled` | Information | `unknown` |
+| `OperationCanceledException` nobody asked for (an HTTP client timeout) | `incident` | Error | `failure` |
+| `MException` with category Validation or Domain, FluentValidation/DataAnnotations `ValidationException` | `expected` | Warning | `failure` |
+| `MException` with category Security | `classified` | Error | `failure` |
+| `MException` with category Infrastructure, anything else | `incident` | Error | `failure` |
+
+A boundary (HTTP request, consumed message, job run) opens a scope. Inside it, a failure is written **once**: the first `IMLog` write that carries the exception owns it, and later writes of the same exception (or a single-inner wrapper of it) are skipped. This covers `IMLog.Error`, `ErrorContext`, `ReportException` and `ILogger` extension calls made on an `IMLog`. Outside any boundary nothing is deduplicated. Plain `ILogger<T>` instances from the host's factory, and framework logs, are not covered.
+
+```csharp
+using (MExceptionLogScope.BeginBoundary(() => httpContext.RequestAborted.IsCancellationRequested))
+{
+    try { await next(); }
+    catch (Exception ex)
+    {
+        log.ReportException(ex, "Request failed");   // policy level; skipped if an inner layer already wrote ex
+        throw;
+    }
+}
+```
+
+Every record that carries an exception gets `error.code`: `MException.ErrorCode`, `SYS-CANCELLED` for cancellation, otherwise the `IExceptionClassifier` code. `ReportException` also adds `event.outcome` and `failure.kind`. In ECS output these are `error.code`, `event.outcome` and `extra.failure_kind`.
+
 ## ECS output (Kibana and Grafana)
 
 Muonroi can write every log record as one [Elastic Common Schema](https://www.elastic.co/docs/reference/ecs) 9.6.0 JSON line. The writer is Muonroi's own (`MEcsDocumentWriter`, built on `Utf8JsonWriter` with no reflection serializer), so it stays trim/AOT safe and does not depend on `Elastic.CommonSchema`. Every field ECS defines is written under its ECS name. Everything Muonroi-specific, including rule-engine keys, goes under one custom object, `extra`.
