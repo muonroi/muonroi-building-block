@@ -74,6 +74,9 @@ public sealed class LogBackgroundProcessor(
         {
             ILogger logger = _loggerFactory.CreateLogger(string.IsNullOrWhiteSpace(logEvent.CategoryName) ? "Muonroi.Logging" : logEvent.CategoryName);
 
+            // Replay the snapshot taken on the calling thread; ambient scopes do not flow to this thread.
+            using IDisposable? scope = logEvent.Scope is { Count: > 0 } ? logger.BeginScope(logEvent.Scope) : null;
+
             if (logEvent.Exception != null)
             {
                 logger.Log(logEvent.Level, logEvent.Exception, logEvent.MessageTemplate, logEvent.Properties);

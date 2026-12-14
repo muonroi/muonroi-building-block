@@ -17,7 +17,8 @@ public static class TestLogging
     public static (IServiceProvider Services, CapturingLoggerProvider Capture) Build(
         bool async,
         string tenant = "TENANT-1",
-        Action<IServiceCollection>? configure = null)
+        Action<IServiceCollection>? configure = null,
+        Action<IServiceCollection>? after = null)
     {
         var capture = new CapturingLoggerProvider();
         var services = new ServiceCollection();
@@ -30,6 +31,7 @@ public static class TestLogging
             b.AddMuonroiLogging(useAsyncQueue: async);
         });
         services.AddSingleton(Accessor(tenant, "USER-1", "CORR-1"));
+        after?.Invoke(services);
         return (services.BuildServiceProvider(), capture);
     }
 

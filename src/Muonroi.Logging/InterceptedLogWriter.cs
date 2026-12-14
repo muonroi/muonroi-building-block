@@ -6,8 +6,10 @@ namespace Muonroi.Logging;
 public sealed class InterceptedLogWriter(
     IMuonroiLogQueue? queue = null,
     ObjectPool<LogEvent>? logEventPool = null,
-    DiskBufferStore? diskBufferStore = null) : IInterceptedLogWriter
+    DiskBufferStore? diskBufferStore = null,
+    MLogScopeCaptureProvider? scopeCapture = null) : IInterceptedLogWriter
 {
+    private readonly MLogScopeCaptureProvider? _scopeCapture = scopeCapture;
     private readonly IMuonroiLogQueue? _queue = queue;
     private readonly ObjectPool<LogEvent>? _logEventPool = logEventPool;
     private readonly DiskBufferStore? _diskBufferStore = diskBufferStore;
@@ -55,9 +57,12 @@ public sealed class InterceptedLogWriter(
         logEvent.MessageTemplate = messageTemplate;
         logEvent.Timestamp = DateTimeOffset.UtcNow;
         logEvent.Properties = properties;
+        // Snapshot on the calling thread: the background processor cannot read AsyncLocal scopes.
+        logEvent.Scope = LogScopeSnapshot.Capture(_scopeCapture, logEvent.Timestamp);
+        logEvent.IsPriority = level >= LogLevel.Error || IsAudit(logEvent.Scope);
 
         // Route to appropriate queue
-        if (level >= LogLevel.Error || messageTemplate.StartsWith("Audit:", StringComparison.OrdinalIgnoreCase))
+        if (logEvent.IsPriority)
         {
             if (!MGuard.NotNull(_queue).TryEnqueueHighPriority(logEvent))
             {
@@ -96,5 +101,10 @@ public sealed class InterceptedLogWriter(
                 MGuard.NotNull(_logEventPool).Return(logEvent);
             }
         }
+    }
+
+    private static bool IsAudit(IReadOnlyDictionary<string, object?> scope)
+    {
+        return scope.TryGetValue(LogPropertyConventions.EventKind, out object? kind) && kind is "audit";
     }
 }
