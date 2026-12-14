@@ -16,7 +16,23 @@ internal static class MLogSelfDiagnostics
     /// <param name="ex">The swallowed exception.</param>
     public static void Report(string operation, Exception ex)
     {
-        string line = $"[Muonroi.Logging] {operation}: {ex.GetType().FullName}: {ex.Message}";
+        Write($"[Muonroi.Logging] {operation}: {ex.GetType().FullName}: {ex.Message}");
+    }
+
+    /// <summary>
+    /// Writes <c>[Muonroi.Logging] {operation}: {exception type}: {masked message}</c>. Use it when the
+    /// exception message may carry user data: the caller passes an already masked (or omitted) message.
+    /// </summary>
+    /// <param name="operation">Where the failure happened, as <c>Area.Operation</c>.</param>
+    /// <param name="exceptionType">The full name of the swallowed exception type.</param>
+    /// <param name="maskedMessage">A message that is safe to write.</param>
+    public static void Report(string operation, string exceptionType, string maskedMessage)
+    {
+        Write($"[Muonroi.Logging] {operation}: {exceptionType}: {maskedMessage}");
+    }
+
+    private static void Write(string line)
+    {
         lock (Gate)
         {
             (Output ?? Console.Error).WriteLine(line);
