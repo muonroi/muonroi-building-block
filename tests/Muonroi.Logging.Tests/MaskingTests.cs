@@ -71,6 +71,24 @@ public class MaskingTests
     }
 
     [Fact]
+    public void MaskText_DoubleEscapedJson_IsMasked()
+    {
+        // A JSON string holding a JSON string holding JSON: the shape request logging produces.
+        string result = Masker.MaskText("{\"Data\":\"{\\\"dto\\\":\\\"{\\\\\\\"Password\\\\\\\":\\\\\\\"p@ss\\\\\\\"}\\\"}\"}");
+
+        Assert.DoesNotContain("p@ss", result);
+    }
+
+    [Fact]
+    public void MaskText_UnicodeEscapedQuotes_IsMasked()
+    {
+        // System.Text.Json's default encoder writes a nested quote as ".
+        Assert.DoesNotContain("p@ss", Masker.MaskText("{\"dto\":\"{\\u0022Password\\u0022:\\u0022p@ss\\u0022}\"}"));
+        Assert.DoesNotContain("p@ss", Masker.MaskText("{\"Data\":\"{\\\"dto\\\":\\\"{\\\\u0022Password\\\\u0022:\\\\u0022p@ss\\\\u0022}\\\"}\"}"));
+        Assert.DoesNotContain("p@ss", Masker.MaskText("\\u0022Password\\u0022:\\u0022p@ss\\u0022"));
+    }
+
+    [Fact]
     public void MaskText_LuhnCard_IsMasked()
     {
         string result = Masker.MaskText("card 4111111111111111 ok");

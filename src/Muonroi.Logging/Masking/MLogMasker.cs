@@ -18,7 +18,7 @@ public sealed class MLogMasker
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(1);
 
     private static readonly Regex EscapedJsonPair = new(
-        @"\\""(?<k>[^""\\]{1,64})\\""\s*:\s*\\""(?<v>(?:(?!\\"").)*)\\""",
+        @"(?<q>\\+(?:""|u0022))(?<k>[^""\\]{1,64})\k<q>\s*:\s*\k<q>(?<v>(?:(?!\k<q>).)*)\k<q>",
         RegexOptions.Compiled | RegexOptions.CultureInvariant, Timeout);
 
     private static readonly Regex JsonStringPair = new(
@@ -121,9 +121,9 @@ public sealed class MLogMasker
             string result = text;
             // Each pattern runs only when its required literal is present (cheap prefilter).
             bool masked =
-                (!(result.Contains(':') && result.Contains('"'))
-                    || (TryApply(EscapedJsonPair, ref result, _pairEvaluator, "EscapedJson")
-                        && TryApply(JsonStringPair, ref result, _pairEvaluator, "JsonString")
+                (!(result.Contains(':') && (result.Contains('"') || result.Contains("u0022", StringComparison.Ordinal)))
+                    || (TryApplyPairs(EscapedJsonPair, ref result, _pairEvaluator, "EscapedJson")
+                        && TryApplyPairs(JsonStringPair, ref result, _pairEvaluator, "JsonString")
                         && TryApply(JsonNumberPair, ref result, _numberPairEvaluator, "JsonNumber")))
                 && (!result.Contains('=') || TryApply(KeyValuePair, ref result, _pairEvaluator, "KeyValue"))
                 && (CountOf(result, '.') < 2 || TryApply(Jwt, ref result, static _ => "***JWT***", "Jwt"))
@@ -160,6 +160,59 @@ public sealed class MLogMasker
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Like <see cref="TryApply"/>, but a pair whose key is not sensitive does not consume its value: the
+    /// scan resumes at the value, so pairs nested in an escaped JSON string value are still found.
+    /// </summary>
+    private static bool TryApplyPairs(Regex regex, ref string input, MatchEvaluator evaluator, string pattern)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                input = ReplacePairs(regex, input, evaluator);
+                return true;
+            }
+            catch (RegexMatchTimeoutException ex)
+            {
+                if (attempt == 1)
+                {
+                    MLogSelfDiagnostics.Report("Masker.Timeout", TypeName(ex), $"pattern {pattern}, input length {input.Length}");
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static string ReplacePairs(Regex regex, string input, MatchEvaluator evaluator)
+    {
+        StringBuilder? output = null;
+        int copied = 0;
+        Match match = regex.Match(input);
+        while (match.Success)
+        {
+            string original = match.Value;
+            string replacement = evaluator(match);
+            int next;
+            if (string.Equals(replacement, original, StringComparison.Ordinal))
+            {
+                next = match.Groups["v"].Index;
+            }
+            else
+            {
+                output ??= new StringBuilder(input.Length);
+                output.Append(input, copied, match.Index - copied).Append(replacement);
+                copied = match.Index + match.Length;
+                next = copied;
+            }
+
+            match = regex.Match(input, Math.Max(next, match.Index + 1));
+        }
+
+        return output == null ? input : output.Append(input, copied, input.Length - copied).ToString();
     }
 
     private static string TypeName(Exception ex) => ex.GetType().FullName ?? ex.GetType().Name;

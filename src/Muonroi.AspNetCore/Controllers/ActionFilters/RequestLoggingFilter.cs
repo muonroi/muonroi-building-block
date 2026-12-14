@@ -14,7 +14,9 @@ public class RequestLoggingFilter(
     {
         HttpRequest request = context.HttpContext.Request;
         Stopwatch watch = Stopwatch.StartNew();
-        IDictionary<string, object?> sanitizedArguments = logSanitizer?.Sanitize(context.ActionArguments) ?? context.ActionArguments;
+        // Sanitize a copy: a sanitizer that edits its input must never change the arguments the action receives.
+        IDictionary<string, object?> argumentsCopy = new Dictionary<string, object?>(context.ActionArguments);
+        IDictionary<string, object?> sanitizedArguments = logSanitizer?.Sanitize(argumentsCopy) ?? argumentsCopy;
 
         MLogEntry entry = new()
         {
@@ -105,8 +107,10 @@ public class RequestLoggingFilter(
         {
             return jsonSerialize.Serialize(value);
         }
-        catch
+        catch (Exception ex)
         {
+            // The exception message may contain argument data, so only the types are logged.
+            logger?.Warn("Argument serialization failed for {ArgumentType}: {ExceptionType}", type.FullName, ex.GetType().FullName);
             return $"[{type.FullName}]";
         }
     }
