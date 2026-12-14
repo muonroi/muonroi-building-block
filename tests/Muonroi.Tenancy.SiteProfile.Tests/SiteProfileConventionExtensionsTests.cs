@@ -7,6 +7,7 @@ namespace Muonroi.Tenancy.SiteProfile.Tests;
 /// one TServiceInterface implementation. Tests simulate this via nested namespaces and
 /// single-profile assemblies (the test assembly itself contains many, so we test single-impl scenarios).
 /// </summary>
+[Collection(SiteProfileTrackerCollection.Name)]
 public class SiteProfileConventionExtensionsTests
 {
     // ─── Test service interfaces ────────────────────────────────────────────────

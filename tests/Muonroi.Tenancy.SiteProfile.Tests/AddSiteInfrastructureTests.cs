@@ -1,5 +1,6 @@
 namespace Muonroi.Tenancy.SiteProfile.Tests;
 
+[Collection(SiteProfileTrackerCollection.Name)]
 public class AddSiteInfrastructureTests
 {
     private readonly IConfiguration _emptyConfig = new ConfigurationBuilder().Build();
