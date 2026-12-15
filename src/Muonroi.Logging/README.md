@@ -83,14 +83,15 @@ public sealed class PaymentProcessor(IMLogFactory logFactory)
 
 - **Asynchronous Processing (`MuonroiLogQueue`)**: Offloads log formatting and emission from caller threads using `System.Threading.Channels` for maximum application throughput.
 - **Zero-Allocation Logging**: Uses `ObjectPool<LogEvent>` to reuse log event objects and eliminate GC pressure during heavy logging.
-- **Disk Buffering (`DiskBufferStore`)**: Ensures logs are safely written to a disk buffer during unexpected outages or when the application is gracefully shutting down, preventing data loss.
+- **Disk Buffering (`DiskBufferStore`)**: priority records (error, critical, audit) that do not fit in the queue are spilled to disk and replayed while the app runs, as soon as the queue is idle. See [Disk spool](#disk-spool).
 - `IMLog<T>` — category-typed structured logger with `Info`, `Warn`, `Error`, `Debug`, and `InfoTrace` helper methods, all delegating to the inner `ILogger<T>`
-- Automatic ambient enrichment — every log call acquires a scope carrying `TenantId`, `UserId`, and `CorrelationId` from `ISystemExecutionContextAccessor`
+- Automatic ambient enrichment — every helper (`Info`, `Warn`, `Error`, `Debug`, `InfoTrace`, `InfoContext`, `ErrorContext`, `Audit`) and every `ILogger.Log` call carries `tenant.id`, `user.id` and `trace.correlation_id` from `ISystemExecutionContextAccessor`
 - `IMLogContext.PushProperty` / `PushProperties` — push arbitrary key-value pairs as structured log scopes that are removed on `Dispose`
 - `IMLog.BeginProperty` — shorthand on `IMLog` for `IMLogContext.PushProperty`
 - `IMLogFactory` — creates `IMLog<T>` or `IMLog` by category name; useful for dynamic or per-provider loggers
 - `ILogScopeFactory` — creates scopes from `IReadOnlyDictionary<string, object?>` for bulk property injection
-- `LogPropertyConventions` — well-known property key constants (`TenantId`, `UserId`, `CorrelationId`, `TraceSessionId`, `RuleCode`, `RequestName`)
+- `LogPropertyConventions` — well-known property key constants (`TenantId`, `UserId`, `CorrelationId`, `TraceSessionId`, `RuleCode`, `RequestName`, `EventKind`, `EventCategory`, `TraceId`, `SpanId`, `EventCreated`)
+- Structured `ILogger` calls — `LogInformation("User {UserId}", id)` through `IMLog` keeps the template and arguments; payloads passed to `InfoContext`/`ErrorContext`/`Audit` serialize up to 64 levels deep
 - Trace session integration — when `IMTraceContext` is present, `Info`/`Warn`/`Error`/`Debug`/`InfoTrace` also record messages to the active trace session
 
 ## Configuration
@@ -118,11 +119,253 @@ No `appsettings.json` section is required for the engine itself. Log level filte
 builder.Services.AddSingleton<ISystemExecutionContextAccessor, SystemExecutionContextAccessor>();
 ```
 
+## Masking & payload limits
+
+Every `IMLog` call is masked and detached on the calling thread, in sync and async mode, before any provider sees it:
+
+- **Template text**: the literal text between placeholders is scanned too (`log.Info("Login failed password=hunter2")` writes `password=***`).
+- **Message args**: the placeholder name is the key (`log.Info("login {Password}", pwd)` writes `login ***`). Strings are scanned for secrets; a string longer than `MaxStringLength` becomes `[OMITTED: string of N chars]`; a 13+ digit integer is scanned like text (card numbers). Any non-scalar arg (`{@User}`, a DTO) becomes masked, size-bounded JSON (`MLogJson`), so changing the object after the call does not change a queued record.
+- **Scope values** from `BeginProperty`, `IMLogContext.PushProperties` and `ILogScopeFactory` are masked when pushed; object values become masked JSON, so any logger inside the scope (also plain `ILogger`) sees the masked value.
+- **Request logging** (`RequestLoggingFilter`) logs a masked copy of the action arguments; the arguments the action receives are never modified.
+
+Key-based masking, where keys are compared lower-case with `_ - . :` and spaces removed. A key is sensitive when it equals a configured key, contains a configured key of 5+ characters (`passwordConfirmation`, `Jwt:SecretKey`), or starts/ends with a shorter one (`dbPwd`, `otpCode`; `pin` only as a suffix, `pan` only exactly):
+
+| Mode | Default keys | Output |
+|---|---|---|
+| Full | `password, passwd, pwd, secret, token, accesstoken, refreshtoken, idtoken, apikey, authorization, clientsecret, connectionstring, privatekey, otp, pin, cvv, cvc` | `***` |
+| Partial | `cardnumber, pan, accountnumber, phone, phonenumber, mobile, email` | `***` + last 4 characters (`***` when shorter than 8) |
+
+Content masking (`MaskContent = true`):
+
+| Found in text | Output |
+|---|---|
+| JWT (`eyJ...`), `Bearer <token>`, `Basic <credentials>`, e-mail | `***JWT***`, `Bearer ***`, `Basic ***`, `***@***` |
+| Sensitive `key=value` / `key: value` (quoted, or up to the next `;` `&` `,` or line end) | `key=***` |
+| Sensitive JSON key, including JSON nested in a string at any escape depth (`\"`, `\\\"`, `\u0022`); string, number, boolean, array or object value | the value becomes `"***"` |
+| A 13-19 digit run starting with 3-6, not inside an alphanumeric id, that passes the Luhn check | `****` + last 4 |
+
+Each pattern runs only when its required literal is present and has a 1 s regex timeout with one retry; one `MaskText` call has a 2 s budget in total. If masking cannot finish, the text becomes `[MASKING_FAILED]`: it fails closed, never open.
+
+Payload limits (`MLogPayloadOptions`):
+
+| Option | Default | Effect |
+|---|---|---|
+| `SerializationLimit` | 65 536 | Bytes written before full serialization stops; the payload is written again as a sample |
+| `SampleArrayItems` | 3 | Items kept per collection in a sample, followed by `"[+N more]"` |
+| `MaxBytes` | 16 384 | Larger results become `{"_omitted":"payload exceeds limit","_type":"..."}` |
+| `MaxStringLength` | 8 192 | Longer strings become `"[OMITTED: string of N chars]"` |
+| `MaxDepth` | 64 | Maximum nesting depth |
+
+Values that are never serialized: `byte[]`/`Memory<byte>` → `"[BINARY: N bytes]"`, `Type`/`MemberInfo` → `"[TYPE: X]"`, delegates → `"[DELEGATE]"`, `Stream` → `"[STREAM]"`, `Task` → `"[TASK]"`, `CancellationToken` → `"[CANCELLATION_TOKEN]"`, `IAsyncEnumerable<T>` → `"[ASYNC_ENUMERABLE: not enumerated]"`. When serialization fails (for example a getter throws), the result is `{"_error":"Serialization failed","_type":"...","_exception_type":"..."}` and never includes the exception message.
+
+```csharp
+builder.Services.Configure<MLogMaskingOptions>(o => o.FullMaskKeys.Add("nationalid"));
+builder.Services.Configure<MLogPayloadOptions>(o => o.MaxBytes = 32_768);
+```
+
+Known limit: state passed straight to `ILogger.BeginScope(...)` (not through `IMLog`/`IMLogContext`) reaches providers unmasked in sync mode. In async mode it is masked when the record is queued.
+
+## Admission & metrics
+
+In async mode the writer first decides whether a record is priority (level Error or higher, or an `Audit` record) and reserves queue capacity. Only after a reservation succeeds does it mask, serialize and capture scopes. When the queue is full:
+- **Normal records** are dropped and counted, without paying for capture.
+- **Priority records** are captured and spilled to the disk buffer.
+
+A scope whose `ToString()` throws is kept as a placeholder (`[scope ToString failed: <type>]`) and reported to stderr, so the record is still written. Any other capture failure is reported, counted (`capture_failed`) and gives its reservation back. The log call never throws.
+
+The meter **`Muonroi.Logging`** is added to the OpenTelemetry metrics pipeline by `Muonroi.Observability`. Its tags come from fixed sets only.
+
+| Instrument | Kind | Tags | Meaning |
+|---|---|---|---|
+| `muonroi.log.dropped` | counter | `level` (trace…fatal), `reason` (`queue_full`, `completed`, `spool_full` = disk buffer at its size cap, `spool_unavailable` = no disk buffer registered, `spool_failed` = disk write threw, `capture_failed`, `replay_failed` = a spool file failed every replay attempt) | Records lost by the pipeline |
+| `muonroi.log.spilled` | counter | | Priority records written to the disk buffer because the queue was full |
+| `muonroi.log.replayed` | counter | | Spilled records delivered to the providers on replay |
+| `muonroi.log.delivery_failures` | counter | | Records a provider threw on |
+| `muonroi.log.queue.pending` | gauge | | Records waiting in the queue |
+| `muonroi.log.spool.bytes` | gauge | | Bytes held by the disk spool (pending and claimed files; `.failed` files excluded) |
+
+## Disk spool
+
+Priority records that do not fit in the queue are written to the disk buffer directory (default `AppContext.BaseDirectory/.logbuffer`), one NDJSON file per spill.
+
+- **Replay while running.** When the queue is idle, the background processor replays one spool file, oldest first, then checks the queue again, so live records always go first. When the spool is empty it looks for new spill files every 2 seconds. Files left by an earlier run are replayed the same way after start. The spool is not replayed while the host stops; the files stay for the next start.
+- **Claim, then delete after delivery.** A file is claimed by renaming it to `<name>.<pid>-<process start>.claimed`, so two processes sharing the directory never replay the same file. It is deleted only when every record in it was delivered. If a provider throws, the file goes back to the spool and is retried after 2 seconds, after the files behind it. After 3 failed replays the file is set aside as `<name>.logbuffer.failed` for inspection, no longer counts against the cap, and its records are counted as `muonroi.log.dropped{reason=replay_failed}`. At start, claims left by an earlier run go back to the spool, also when the new run has the same PID (a container restart).
+- **At-least-once.** A replay that fails partway is retried from the start of the file, so the records before the failure can reach the providers twice.
+- **"Delivered" means handed to the `ILogger` providers without an exception.** What a provider does next is outside this engine: an asynchronous sink (for example Serilog `WriteTo.Async`) can still drop a record after accepting it.
+- **Size cap.** The spool holds at most 64 MiB by default (`new DiskBufferStore(directory, maxBytes)`), the new file included. A spill that would pass the cap is dropped, counted as `muonroi.log.dropped{reason=spool_full}`, and reported to stderr once until replay brings the spool back under the cap. A spill file is written whole (temporary name, then rename), so a failed write leaves no partial file.
+- **What a spilled record keeps.** Its level, priority flag (audit records stay priority), scope, exception type and text, and property types: strings, booleans, integers and finite doubles stay native, and `MLogJson` payloads stay raw JSON. `float`, `decimal`, `ulong`, NaN/Infinity and other values are stored as invariant text, so no value is rounded; a value whose `ToString()` throws becomes a placeholder.
+
+## ECS file sink (receipts)
+
+By default "delivered" means handed to the MEL providers without an exception, and a provider that buffers (Serilog `WriteTo.Async`) can still drop a record afterwards. To get a real receipt, let Muonroi write the ECS file itself and have a shipper read it:
+
+```csharp
+builder.Logging
+    .AddMuonroiLogging()                       // async queue (required)
+    .AddMuonroiEcsFile(o =>
+    {
+        o.Directory = "/var/log/orders";       // default "logs"
+        o.FilePrefix = "orders";               // default "muonroi"
+        o.MaxFileBytes = 100 * 1024 * 1024;    // rotate at 100 MiB (default)
+        o.RetainedFiles = 10;                  // keep the 10 newest files (default)
+        o.ServiceName = "orders-api";          // service.name (default: entry assembly)
+    });
+```
+
+- **Required sink and observers.** The ECS file is the required sink: a record counts as delivered once the file holds it. MEL providers (console, Serilog) keep receiving every record, but only as observers. When one throws, the failure is counted as `muonroi.log.delivery_failures{sink=observer}` and does not block delivery. A failure of the file is counted as `sink=required`.
+- **Durability.** Records are written through a buffer and flushed once per batch: when the queue has nothing ready, or every 512 records. A batch that holds a priority record (Error or higher, or audit) is flushed to disk with fsync. A file closed by rotation is fsynced too. A disk-spool file is deleted only after its records were written to the ECS file and fsynced; if that fails, the spool file is kept and retried. An outage of the ECS file (disk full, directory removed) does not count against the spool file's 3 replay attempts, so it is never set aside as `.failed` for it. Stopping the host ends with an fsync.
+- **Files.** Each file is named `<prefix>-<yyyyMMdd-HHmmss>-<seq>.ndjson` and holds one ECS document per line, the same document as the `muonroi-ecs` console formatter. Rotation starts a new file and never renames one. Files are opened so a shipper can read them while they are written; delete only rotated files. If the file being written is deleted anyway, the next fsync fails (`MTransientException`), the records written to it since the last fsync are reported lost, spool files stay for a retry, and the next record starts a new file. Retention only deletes this sink's own files (`<prefix>-<yyyyMMdd-HHmmss>-<seq>.ndjson`, never the current one); when a file cannot be deleted, this is reported to stderr and tried again at the next rotation. Use one writing process per `Directory` + `FilePrefix`: give each instance its own prefix or directory.
+- **Priority records the file could not take.** When writing a live Error/Critical/audit record to the ECS file fails, the record is spilled to the disk spool (`redeliver_*.logbuffer`) and written once the file recovers. The MEL observers then see it a second time (at-least-once).
+- **Options are checked at construction.** An empty `Directory` or `FilePrefix`, `MaxFileBytes < 1` or `RetainedFiles < 1` throws `MArgumentException` when the sink is created.
+- **Async only.** `AddMuonroiEcsFile` throws `MConfigurationException` when `AddMuonroiLogging(useAsyncQueue: false)` is used, or when it is called before `AddMuonroiLogging`, instead of silently writing nothing.
+
+### Kibana: Filebeat
+
+```yaml
+filebeat.inputs:
+  - type: filestream
+    id: orders-api
+    paths: ["/var/log/orders/orders-*.ndjson"]
+    parsers:
+      - ndjson:
+          target: ""            # ECS fields at the document root
+          overwrite_keys: true
+          expand_keys: true     # "log.level" -> log.level (input from an ECS logger)
+          add_error_key: true
+```
+
+### Grafana Loki: Alloy
+
+```alloy
+local.file_match "orders" {
+  path_targets = [{"__path__" = "/var/log/orders/orders-*.ndjson", "service_name" = "orders-api"}]
+}
+
+loki.source.file "orders" {
+  targets    = local.file_match.orders.targets
+  forward_to = [loki.process.orders.receiver]
+}
+
+loki.process "orders" {
+  stage.json {
+    expressions = {level = "\"log.level\""}
+  }
+
+  stage.labels {
+    values = {level = ""}
+  }
+
+  forward_to = [loki.write.default.receiver]
+}
+```
+
+Keep `level` as the only extracted label: everything else stays in the JSON line and is queried with `| json` in LogQL, which keeps Loki's label cardinality low.
+
+## Exception policy & one owner per failure
+
+`MExceptionLogPolicy.Decide(exception, cancellationExpected)` gives every exception one level, ECS outcome and kind. Single-inner `AggregateException` and `TargetInvocationException` wrappers are unwrapped first.
+
+| Exception | Kind | Level | `event.outcome` |
+|---|---|---|---|
+| `OperationCanceledException` the caller asked for (client abort, host stopping), or an `IOException` while the caller is cancelling (client reset the connection) | `cancelled` | Information | `unknown` |
+| `OperationCanceledException` nobody asked for (an HTTP client timeout) | `incident` | Error | `failure` |
+| `MException` with category Validation or Domain and a status below 500, FluentValidation/DataAnnotations `ValidationException` | `expected` | Warning | `failure` |
+| `MException` with category Security | `classified` | Error | `failure` |
+| `MException` with category Infrastructure, any `MException` with status 500+ (`MInternalException` from `MGuard.State`/`Fail`), anything else | `incident` | Error | `failure` |
+
+A boundary (HTTP request, consumed message, job run) opens a scope. Inside it, a failure is written **once**: the first `IMLog` write that carries the exception owns it, and later writes of the same exception (or a single-inner wrapper of it) at the same or a lower level are skipped. A later write at a higher level still gets through, so a Warning logged by an inner layer never hides the boundary's Error. This covers `IMLog.Error`, `ErrorContext`, `ReportException` and `ILogger` extension calls made on an `IMLog`. Outside any boundary nothing is deduplicated. Plain `ILogger<T>` instances from the host's factory, and framework logs, are not covered.
+
+```csharp
+using (MExceptionLogScope.BeginBoundary(() => httpContext.RequestAborted.IsCancellationRequested))
+{
+    try { await next(); }
+    catch (Exception ex)
+    {
+        log.ReportException(ex, "Request failed");   // policy level; skipped if an inner layer already wrote ex
+        throw;
+    }
+}
+```
+
+Every record that carries an exception gets `error.code`: `MException.ErrorCode`, `INF-NET-0001` for an HttpClient timeout, `SYS-CANCELLED` for other cancellation, otherwise the `IExceptionClassifier` code. A classifier that throws is reported to stderr and the record falls back to `SYS-UNK-9999`; the log call itself never throws for it. `ReportException` also adds `event.outcome` and `failure.kind`. In ECS output these are `error.code`, `event.outcome` and `extra.failure_kind`.
+
+### Boundary options
+
+`MLogBoundaryOptions.SlowCallThreshold` (default `null`, off) enables `MSlowCallMonitor`. `AddMuonroiLogging` registers it, and Muonroi.Mediator uses it for every mediator call. A tracked call past the threshold writes one Warning, `"{OperationName} still running after {ElapsedMs}ms"`, under the caller's execution context.
+
+## ECS output (Kibana and Grafana)
+
+Muonroi can write every log record as one [Elastic Common Schema](https://www.elastic.co/docs/reference/ecs) 9.6.0 JSON line. The writer is Muonroi's own (`MEcsDocumentWriter`, built on `Utf8JsonWriter` with no reflection serializer), so it stays trim/AOT safe and does not depend on `Elastic.CommonSchema`. Every field ECS defines is written under its ECS name. Everything Muonroi-specific, including rule-engine keys, goes under one custom object, `extra`.
+
+```csharp
+// MEL console → Filebeat / Elastic Agent / Promtail / Alloy (package Muonroi.Logging.Console)
+builder.Logging.AddMuonroiLogging();
+builder.Logging.AddMuonroiEcsConsole(o => o.ServiceName = "orders-api");
+```
+
+With Serilog (`Muonroi.Observability`), set `"Serilog": { "File": { "Path": "logs/app.log", "Format": "ecs" } }` and/or `"Serilog": { "Console": { "Format": "ecs" } }`.
+
+| Muonroi | ECS output |
+|---|---|
+| call time (`event.created`) | `@timestamp` |
+| level | `log.level`: `trace` / `debug` / `info` / `warn` / `error` / `fatal` |
+| category | `log.logger` |
+| rendered message (masked) | `message` |
+| exception | `error.type`, `error.message` (masked), `error.stack_trace` (masked, includes inner exceptions) |
+| `ErrorCode` (`ErrorContext`) | `error.code` |
+| caller member / file / line | `log.origin.function`, `log.origin.file.name`, `log.origin.file.line` |
+| `tenant.id` | `organization.id` |
+| `user.id` | `user.id` |
+| `trace.id` / `span.id` | `trace.id` / `span.id` |
+| `Audit(...)` | `event.kind: event` (`audit` is not an allowed ECS value), `event.action`, `event.outcome: success` / `failure`, plus `extra.audit.{object_type, object_id, previous_status, new_status}` |
+| service identity | `service.name`, `service.version`, `service.environment`, `host.name`, `process.pid`, `ecs.version` |
+| message template | `extra.message_template` (groups records of the same kind) |
+| `trace.correlation_id` | `extra.correlation_id` |
+| audit `event.category` (`business` is not an allowed ECS value) | `extra.event_category` |
+| any other scalar scope value or arg (`rule.code`) | `extra.<key>` as a string, with `.` turned into `_` (`extra.rule_code`) |
+| arrays of scalars | `extra.<key>` as an array of strings |
+| objects and arrays of objects (`{@Order}`, `request`/`result` payloads) | `extra.data.<key>` as JSON (masked) |
+
+The rules keep the index mapping stable, because Elasticsearch rejects a whole document when a field changes type:
+- A scalar and an object never share a path (`extra.<key>` vs `extra.data.<key>`).
+- `extra.<key>` is always a string (numbers, booleans and dates as invariant text; `5` becomes `"5"`), so a key such as `Id` can be an int in one record and a Guid in another. For a numeric range query on an `extra` field in Kibana, define a runtime field.
+- `extra.data.*` keeps the payload's own JSON types. If the same payload property carries different types in different records, map `extra.data` as `flattened` in your index template.
+- A key that collides with an ECS field (`message`, `log.level`) never overwrites it; it is written under `extra`.
+- A key that collides with a reserved `extra` name (`data`, `audit`, `message_template`, `correlation_id`) is written as `extra.<key>_value`.
+
+### Kibana
+
+Create a data view on the index (for example `logs-*`, timestamp field `@timestamp`), then query with KQL:
+
+```text
+organization.id : "T1" and log.level : "error"
+extra.rule_code : "R1" and event.outcome : "failure"
+event.action : "Approve" and extra.audit.object_type : "Order"
+```
+
+For "top error kinds", use a bar chart of the top values of `extra.message_template`, filtered on `log.level : "error"`.
+
+### Grafana + Loki
+
+Loki's `json` parser flattens nested keys and dotted names with `_` (`log.level` → `log_level`, `extra.rule_code` → `extra_rule_code`) and skips arrays:
+
+```logql
+{app="orders-api"} | json | organization_id="T1" | log_level="error"
+{app="orders-api"} | json | extra_rule_code="R1"
+sum by (extra_message_template) (count_over_time({app="orders-api"} | json | log_level="error" [5m]))
+```
+
+### Grafana + Elasticsearch data source
+
+Use the same field names as in Kibana, in Lucene syntax: `organization.id:"T1" AND log.level:"error"`.
+
 ## Architecture Details
 
 - **Serilog Replacement**: Previous versions relied on Serilog internals. The package now utilizes a pure `Microsoft.Extensions.Logging` architecture combined with a custom high-performance async logging engine.
-- **MuonroiLogQueue**: A background service that listens to `System.Threading.Channels` to batch and process log events off the main application threads.
-- **DiskBufferStore**: In high-load scenarios or during shutdown, `DiskBufferStore` catches un-drained log events and flushes them to local storage, ensuring that no logs are lost.
+- **Context snapshot on the calling thread**: before a record is queued, its scope is captured — MEL scopes (via `MLogScopeCaptureProvider`), `IMLogContext`/`BeginProperty` properties, execution context, `Activity` `trace.id`/`span.id` and `event.created` (the original call time). `LogBackgroundProcessor` replays it with `BeginScope`. Properties pushed through `IMLogContext` survive even when the host replaces `ILoggerFactory` (for example Serilog), because Muonroi keeps its own AsyncLocal store.
+- **MuonroiLogQueue**: one FIFO channel read by a single background reader, so records reach providers in call order. Capacity is tracked separately: 50,000 normal and 10,000 priority records by default. A full queue drops normal records (counted by `IMuonroiLogQueue.DroppedCount`) and spills priority records to disk. Register your own `IMuonroiLogQueue` or `DiskBufferStore` before `AddMuonroiLogging()` to change capacity or the buffer directory (default `AppContext.BaseDirectory/.logbuffer`).
+- **Graceful shutdown**: records still queued when the host stops are flushed to the providers.
+- **Self-diagnostics**: failures the engine must swallow (provider throws, disk buffer write/read, corrupt buffer line) are written to stderr as `[Muonroi.Logging] <Area.Operation>: <exception type>: <message>`; they never go back through the pipeline.
 
 ## API Reference
 

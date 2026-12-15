@@ -1,45 +1,63 @@
 namespace Muonroi.Logging.Queueing;
 
 /// <summary>
-/// A high-performance, asynchronous log queue that decouples log production from I/O processing.
+/// An ordered, asynchronous log queue that decouples log production from I/O processing.
+/// Records leave the queue in the order they were enqueued; capacity is tracked separately for
+/// priority records (<c>LogEvent.IsPriority</c>) and normal records.
 /// </summary>
 public interface IMuonroiLogQueue
 {
     /// <summary>
-    /// Enqueues a high-priority log event (e.g., Error, Critical, Audit).
-    /// Returns false if the queue is full or closed.
+    /// Enqueues a log event, counting it against the priority or normal capacity.
+    /// Returns false if that capacity is exhausted or the queue is closed.
     /// </summary>
-    bool TryEnqueueHighPriority(LogEvent logEvent);
+    /// <param name="logEvent">The event to enqueue.</param>
+    bool TryEnqueue(LogEvent logEvent);
 
     /// <summary>
-    /// Enqueues a normal-priority log event (e.g., Info, Trace, Debug).
-    /// Returns false if the queue is full or closed.
+    /// Reads events in enqueue order until the queue is completed or <paramref name="cancellationToken"/> fires.
+    /// Each yielded event releases its capacity.
     /// </summary>
-    bool TryEnqueueNormal(LogEvent logEvent);
+    /// <param name="cancellationToken">Stops the enumeration.</param>
+    IAsyncEnumerable<LogEvent> ReadAllAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Reads high-priority log events asynchronously.
+    /// Synchronously removes every event currently in the queue, in enqueue order (used on shutdown).
     /// </summary>
-    IAsyncEnumerable<LogEvent> ReadHighPriorityAsync(CancellationToken cancellationToken = default);
+    IEnumerable<LogEvent> Drain();
 
     /// <summary>
-    /// Reads normal-priority log events asynchronously.
-    /// </summary>
-    IAsyncEnumerable<LogEvent> ReadNormalAsync(CancellationToken cancellationToken = default);
-
-    /// <summary>
-    /// Marks the queue as complete, signaling that no more items will be enqueued.
-    /// Used during graceful shutdown.
+    /// Marks the queue as complete; further enqueue attempts return false.
     /// </summary>
     void Complete();
 
     /// <summary>
-    /// Attempts to synchronously read all remaining high-priority logs (used during shutdown drain).
+    /// Gets the number of normal (non-priority) events rejected because the normal capacity was exhausted
+    /// or the queue was already completed.
     /// </summary>
-    IEnumerable<LogEvent> DrainHighPriority();
+    long DroppedCount { get; }
 
     /// <summary>
-    /// Attempts to synchronously read all remaining normal-priority logs (used during shutdown drain).
+    /// Reserves capacity for one record before any capture work is done. Returns <see langword="false"/> when the
+    /// queue is full or completed; a rejected normal record is counted in <see cref="DroppedCount"/>.
     /// </summary>
-    IEnumerable<LogEvent> DrainNormal();
+    /// <param name="isPriority">Whether the record is a priority record (error, critical, audit).</param>
+    /// <param name="level">The record's level, used to tag the drop metric.</param>
+    /// <remarks>Default: always reserves, so a queue written before reservations existed keeps working.</remarks>
+    bool TryReserve(bool isPriority, LogLevel level = LogLevel.None) => true;
+
+    /// <summary>
+    /// Writes a record whose capacity was reserved with <see cref="TryReserve"/>. Returns <see langword="false"/> when
+    /// the queue was completed in the meantime; the reservation is then released and the record counted as dropped.
+    /// </summary>
+    /// <param name="logEvent">The record.</param>
+    /// <remarks>Default: <see cref="TryEnqueue"/>.</remarks>
+    bool Publish(LogEvent logEvent) => TryEnqueue(logEvent);
+
+    /// <summary>Returns a reservation that will not be published.</summary>
+    /// <param name="isPriority">Whether the reservation was a priority one.</param>
+    /// <remarks>Default: nothing to give back.</remarks>
+    void CancelReservation(bool isPriority)
+    {
+    }
 }

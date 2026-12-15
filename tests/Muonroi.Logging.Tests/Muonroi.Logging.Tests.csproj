@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Muonroi.Logging\Muonroi.Logging.csproj" />
+    <ProjectReference Include="..\..\src\Muonroi.Logging.Console\Muonroi.Logging.Console.csproj" />
     <ProjectReference Include="..\..\src\Muonroi.Core.Abstractions\Muonroi.Core.Abstractions.csproj" />
   </ItemGroup>
 

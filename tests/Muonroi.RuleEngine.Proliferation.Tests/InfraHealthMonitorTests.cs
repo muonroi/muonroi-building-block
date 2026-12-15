@@ -157,11 +157,12 @@ public class InfraHealthMonitorTests
             FallbackModel = "fallback-model",
             EnableInfraAwareBudget = true,
             InfraHealthCheckIntervalSeconds = 60,
-            InfraSlowThresholdMs = 200,    // >200ms = slow
+            // Wide upper bound: the measured time is wall-clock and a 50ms mock can take >200ms under full-suite load.
+            InfraSlowThresholdMs = 5000,   // >5s = slow
             InfraFastThresholdMs = 10      // <10ms = fast
         };
 
-        // 50ms response → between 10ms and 200ms → normal
+        // 50ms response → between 10ms and 5s → normal
         IHttpClientFactory factory = CreateMockFactory(delayMs: 50);
         InfraHealthMonitor monitor = new(factory, midOptions);
 

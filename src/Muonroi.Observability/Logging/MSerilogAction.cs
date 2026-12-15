@@ -1,3 +1,7 @@
+using Microsoft.Extensions.Options;
+using Muonroi.Logging.Ecs;
+using Muonroi.Logging.Masking;
+
 namespace Muonroi.Observability.Logging;
 
 /// <summary>
@@ -6,7 +10,9 @@ namespace Muonroi.Observability.Logging;
 public static class MSerilogAction
 {
     /// <summary>
-    /// Applies Serilog configuration and optional console logging.
+    /// Applies Serilog configuration and optional console logging. Set <c>Serilog:File:Format</c> or
+    /// <c>Serilog:Console:Format</c> to <c>ecs</c> to write Elastic Common Schema JSON lines (see
+    /// <see cref="MEcsSerilogFormatter"/>); the default file format stays Serilog's <c>JsonFormatter</c>.
     /// </summary>
     /// <param name="context">Host builder context.</param>
     /// <param name="services">Service provider for enrichers.</param>
@@ -25,16 +31,35 @@ public static class MSerilogAction
             .Enrich.With(services.GetRequiredService<TenantIdEnricher>())
             .Enrich.With(services.GetRequiredService<ServiceContextEnricher>());
 
+        MEcsSerilogFormatter? ecsFormatter = null;
+        MEcsSerilogFormatter Ecs() => ecsFormatter ??= CreateEcsFormatter(context, services);
+
         loggerConfiguration.WriteTo.Async(a =>
         {
             AddOpenTelemetrySink(context.Configuration, a);
-            AddFileSink(context.Configuration, a);
+            AddFileSink(context.Configuration, a, Ecs);
 
             if (useConsole)
             {
-                _ = a.Console();
+                _ = IsEcs(context.Configuration["Serilog:Console:Format"]) ? a.Console(Ecs()) : a.Console();
             }
         });
+    }
+
+    private static bool IsEcs(string? format) => string.Equals(format, "ecs", StringComparison.OrdinalIgnoreCase);
+
+    private static MEcsSerilogFormatter CreateEcsFormatter(HostBuilderContext context, IServiceProvider services)
+    {
+        // Same identity values as ServiceContextEnricher, written as ECS service.* fields.
+        MLogMasker masker = services.GetService<MLogMasker>()
+            ?? new MLogMasker(services.GetService<IOptions<MLogMaskingOptions>>()?.Value ?? new MLogMaskingOptions());
+        var options = new MEcsOptions
+        {
+            ServiceName = context.HostingEnvironment?.ApplicationName,
+            ServiceEnvironment = context.HostingEnvironment?.EnvironmentName,
+            ServiceVersion = context.Configuration["AppVersion"] ?? "1.0.0"
+        };
+        return new MEcsSerilogFormatter(new MEcsDocumentWriter(options, masker));
     }
 
     private static void AddOpenTelemetrySink(IConfiguration configuration, Serilog.Configuration.LoggerSinkConfiguration sinkConfig)
@@ -77,7 +102,7 @@ public static class MSerilogAction
         });
     }
 
-    private static void AddFileSink(IConfiguration configuration, Serilog.Configuration.LoggerSinkConfiguration sinkConfig)
+    private static void AddFileSink(IConfiguration configuration, Serilog.Configuration.LoggerSinkConfiguration sinkConfig, Func<MEcsSerilogFormatter> ecsFormatter)
     {
         IConfigurationSection fileSection = configuration.GetSection("Serilog:File");
         string? path = fileSection["Path"];
@@ -99,8 +124,11 @@ public static class MSerilogAction
             MGuard.Configured(false, "Invalid log file path.", "Serilog:LogFilePath");
         }
 
+        Serilog.Formatting.ITextFormatter formatter = IsEcs(fileSection["Format"])
+            ? ecsFormatter()
+            : new Serilog.Formatting.Json.JsonFormatter();
         sinkConfig.File(
-            new Serilog.Formatting.Json.JsonFormatter(),
+            formatter,
             path,
             rollingInterval: RollingInterval.Infinite);
     }

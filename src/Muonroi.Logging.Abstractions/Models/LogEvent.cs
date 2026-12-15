@@ -36,6 +36,17 @@ public sealed class LogEvent
     public Exception? Exception { get; set; }
 
     /// <summary>
+    /// Gets or sets the properties captured on the calling thread (scopes, execution context, trace ids)
+    /// that the background processor replays as a provider scope.
+    /// </summary>
+    public IReadOnlyDictionary<string, object?>? Scope { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the record must not be dropped (error, critical or audit).
+    /// </summary>
+    public bool IsPriority { get; set; }
+
+    /// <summary>
     /// Resets the log event for object pooling to reduce GC pressure.
     /// </summary>
     public void Reset()
@@ -46,5 +57,7 @@ public sealed class LogEvent
         MessageTemplate = string.Empty;
         Properties = [];
         Exception = null;
+        Scope = null;
+        IsPriority = false;
     }
 }
