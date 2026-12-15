@@ -25,7 +25,7 @@ public sealed class LogMetricsCollection
 public sealed class LogMetricsTests : IDisposable
 {
     private static readonly HashSet<string> Levels = ["trace", "debug", "info", "warn", "error", "fatal", "none"];
-    private static readonly HashSet<string> Reasons = ["queue_full", "completed", "spool_full", "spool_unavailable", "spool_failed", "capture_failed"];
+    private static readonly HashSet<string> Reasons = ["queue_full", "completed", "spool_full", "spool_unavailable", "spool_failed", "capture_failed", "replay_failed"];
 
     private readonly MeterListener _listener = new();
     private readonly ConcurrentQueue<(string Instrument, long Value, Dictionary<string, string?> Tags)> _measurements = new();

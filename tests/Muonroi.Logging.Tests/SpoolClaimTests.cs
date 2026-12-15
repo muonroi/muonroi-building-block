@@ -71,7 +71,7 @@ public sealed class SpoolClaimTests : IDisposable
         var store = new DiskBufferStore(_dir);
         store.WriteBatch([Event("dead")]);
         SpoolClaim dead = Assert.IsType<SpoolClaim>(store.TryClaimNext());
-        string deadClaimPath = dead.Path.Replace($".{Environment.ProcessId}.claimed", $".{int.MaxValue}.claimed", StringComparison.Ordinal);
+        string deadClaimPath = dead.Path.Replace($".{Environment.ProcessId}-", $".{int.MaxValue}-", StringComparison.Ordinal);
         File.Move(dead.Path, deadClaimPath);
         store.WriteBatch([Event("live")]);
         SpoolClaim live = Assert.IsType<SpoolClaim>(store.TryClaimNext());

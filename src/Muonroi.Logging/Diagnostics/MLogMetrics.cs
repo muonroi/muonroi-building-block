@@ -5,7 +5,7 @@ namespace Muonroi.Logging.Diagnostics;
 /// <summary>
 /// The <c>Muonroi.Logging</c> meter: what the logging pipeline dropped, spilled to disk, replayed and failed to deliver.
 /// Tags are bounded: <c>level</c> (trace, debug, info, warn, error, fatal, none) and <c>reason</c>
-/// (queue_full, completed, spool_full, spool_unavailable, spool_failed, capture_failed). Muonroi.Observability adds
+/// (queue_full, completed, spool_full, spool_unavailable, spool_failed, capture_failed, replay_failed). Muonroi.Observability adds
 /// this meter to its OpenTelemetry setup.
 /// </summary>
 public static class MLogMetrics
@@ -19,6 +19,7 @@ public static class MLogMetrics
     internal const string SpoolUnavailable = "spool_unavailable";
     internal const string SpoolFailed = "spool_failed";
     internal const string CaptureFailed = "capture_failed";
+    internal const string ReplayFailed = "replay_failed";
 
     private static readonly Meter Meter = new(MeterName, "1.0.0");
     private static readonly ConcurrentQueue<WeakReference<MuonroiLogQueue>> Queues = new();

@@ -69,14 +69,16 @@ public sealed class SpoolReplayTests : IDisposable
     public async Task Replay_DeliveryFailure_KeepsFile()
     {
         new DiskBufferStore(_dir).WriteBatch([Event("keep-me")]);
+        var failing = new FailingProvider();
         var (sp, _) = TestLogging.Build(async: true,
             configure: s => s.AddSingleton(new DiskBufferStore(_dir)),
-            after: s => s.AddSingleton<ILoggerProvider>(new FailingProvider()));
+            after: s => s.AddSingleton<ILoggerProvider>(failing));
 
         await Start(sp);
-        await Task.Delay(300);
+        bool attempted = SpinWait.SpinUntil(() => failing.Calls > 0, TimeSpan.FromSeconds(6));
         await Stop(sp);
 
+        Assert.True(attempted, "replay never reached the provider");
         Assert.Single(Directory.GetFiles(_dir, "*.logbuffer"));
     }
 
@@ -87,12 +89,24 @@ public sealed class SpoolReplayTests : IDisposable
         store.WriteBatch([Event("spool-1")], "a");
         store.WriteBatch([Event("spool-2")], "b");
         var queue = new MuonroiLogQueue(10, 10);
-        var (sp, cap) = TestLogging.Build(async: true, configure: s =>
+        var hook = new HookProvider();
+        var (sp, cap) = TestLogging.Build(async: true,
+            configure: s =>
+            {
+                s.AddSingleton<IMuonroiLogQueue>(queue);
+                s.AddSingleton(new DiskBufferStore(_dir));
+            },
+            after: s => s.AddSingleton<ILoggerProvider>(hook));
+        IMLog<SpoolReplayTests> log = sp.GetRequiredService<IMLog<SpoolReplayTests>>();
+
+        // A live record arrives while the first spool file is being replayed: it must go before the second file.
+        hook.OnMessage = message =>
         {
-            s.AddSingleton<IMuonroiLogQueue>(queue);
-            s.AddSingleton(new DiskBufferStore(_dir));
-        });
-        sp.GetRequiredService<IMLog<SpoolReplayTests>>().Error(new InvalidOperationException("x"), "live");
+            if (message == "spool-1")
+            {
+                log.Error(new InvalidOperationException("x"), "live");
+            }
+        };
 
         await Start(sp);
         SpinWait.SpinUntil(() => cap.Records.Count(r => r.Message is "live" or "spool-1" or "spool-2") == 3, TimeSpan.FromSeconds(6));
@@ -105,20 +119,48 @@ public sealed class SpoolReplayTests : IDisposable
 
     private sealed class FailingProvider : ILoggerProvider
     {
-        public ILogger CreateLogger(string categoryName) => new FailingLogger();
+        private int _calls;
+
+        public int Calls => Volatile.Read(ref _calls);
+
+        public ILogger CreateLogger(string categoryName) => new FailingLogger(this);
 
         public void Dispose()
         {
         }
 
-        private sealed class FailingLogger : ILogger
+        private sealed class FailingLogger(FailingProvider owner) : ILogger
         {
             public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
             public bool IsEnabled(LogLevel logLevel) => true;
 
             public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-                => throw new IOException("sink down");
+            {
+                Interlocked.Increment(ref owner._calls);
+                throw new IOException("sink down");
+            }
+        }
+    }
+
+    private sealed class HookProvider : ILoggerProvider
+    {
+        public Action<string>? OnMessage { get; set; }
+
+        public ILogger CreateLogger(string categoryName) => new HookLogger(this);
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class HookLogger(HookProvider owner) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+                => owner.OnMessage?.Invoke(formatter(state, exception));
         }
     }
 }
