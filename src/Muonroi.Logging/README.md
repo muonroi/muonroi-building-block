@@ -195,6 +195,70 @@ Priority records that do not fit in the queue are written to the disk buffer dir
 - **Size cap.** The spool holds at most 64 MiB by default (`new DiskBufferStore(directory, maxBytes)`), the new file included. A spill that would pass the cap is dropped, counted as `muonroi.log.dropped{reason=spool_full}`, and reported to stderr once until replay brings the spool back under the cap. A spill file is written whole (temporary name, then rename), so a failed write leaves no partial file.
 - **What a spilled record keeps.** Its level, priority flag (audit records stay priority), scope, exception type and text, and property types: strings, booleans, integers and finite doubles stay native, and `MLogJson` payloads stay raw JSON. `float`, `decimal`, `ulong`, NaN/Infinity and other values are stored as invariant text, so no value is rounded; a value whose `ToString()` throws becomes a placeholder.
 
+## ECS file sink (receipts)
+
+By default "delivered" means handed to the MEL providers without an exception, and a provider that buffers (Serilog `WriteTo.Async`) can still drop a record afterwards. To get a real receipt, let Muonroi write the ECS file itself and have a shipper read it:
+
+```csharp
+builder.Logging
+    .AddMuonroiLogging()                       // async queue (required)
+    .AddMuonroiEcsFile(o =>
+    {
+        o.Directory = "/var/log/orders";       // default "logs"
+        o.FilePrefix = "orders";               // default "muonroi"
+        o.MaxFileBytes = 100 * 1024 * 1024;    // rotate at 100 MiB (default)
+        o.RetainedFiles = 10;                  // keep the 10 newest files (default)
+        o.ServiceName = "orders-api";          // service.name (default: entry assembly)
+    });
+```
+
+- **Required sink and observers.** The ECS file is the required sink: a record counts as delivered once the file holds it. MEL providers (console, Serilog) keep receiving every record, but only as observers. When one throws, the failure is counted as `muonroi.log.delivery_failures{sink=observer}` and does not block delivery. A failure of the file is counted as `sink=required`.
+- **Durability.** Records are written through a buffer and flushed once per batch: when the queue has nothing ready, or every 512 records. A batch that holds a priority record (Error or higher, or audit) is flushed to disk with fsync. A disk-spool file is deleted only after its records were written to the ECS file and fsynced; if that fails, the spool file is kept and retried. Stopping the host ends with an fsync.
+- **Files.** Each file is named `<prefix>-<yyyyMMdd-HHmmss>-<seq>.ndjson` and holds one ECS document per line, the same document as the `muonroi-ecs` console formatter. Rotation starts a new file and never renames one. Files are opened so a shipper can read and delete them while they are written. When a file cannot be deleted by retention, this is reported to stderr and tried again at the next rotation.
+- **Async only.** `AddMuonroiEcsFile` throws `MConfigurationException` when `AddMuonroiLogging(useAsyncQueue: false)` is used, or when it is called before `AddMuonroiLogging`, instead of silently writing nothing.
+
+### Kibana: Filebeat
+
+```yaml
+filebeat.inputs:
+  - type: filestream
+    id: orders-api
+    paths: ["/var/log/orders/orders-*.ndjson"]
+    parsers:
+      - ndjson:
+          target: ""            # ECS fields at the document root
+          overwrite_keys: true
+          expand_keys: true     # "log.level" -> log.level (input from an ECS logger)
+          add_error_key: true
+```
+
+### Grafana Loki: Alloy
+
+```alloy
+local.file_match "orders" {
+  path_targets = [{"__path__" = "/var/log/orders/orders-*.ndjson", "service_name" = "orders-api"}]
+}
+
+loki.source.file "orders" {
+  targets    = local.file_match.orders.targets
+  forward_to = [loki.process.orders.receiver]
+}
+
+loki.process "orders" {
+  stage.json {
+    expressions = {level = "\"log.level\""}
+  }
+
+  stage.labels {
+    values = {level = ""}
+  }
+
+  forward_to = [loki.write.default.receiver]
+}
+```
+
+Keep `level` as the only extracted label: everything else stays in the JSON line and is queried with `| json` in LogQL, which keeps Loki's label cardinality low.
+
 ## Exception policy & one owner per failure
 
 `MExceptionLogPolicy.Decide(exception, cancellationExpected)` gives every exception one level, ECS outcome and kind. Single-inner `AggregateException` and `TargetInvocationException` wrappers are unwrapped first.

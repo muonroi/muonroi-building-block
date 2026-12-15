@@ -59,4 +59,35 @@ public static class MLogServiceCollectionExtensions
 
         return builder;
     }
+
+    /// <summary>
+    /// Adds the Muonroi-owned ECS NDJSON file sink as the required sink: a record counts as delivered (and a disk-spool
+    /// file is acked) only once the file holds it; MEL providers (console, Serilog) become observers. Needs the async
+    /// queue: call <see cref="AddMuonroiLogging"/> with <c>useAsyncQueue: true</c> first.
+    /// </summary>
+    /// <param name="builder">The <see cref="ILoggingBuilder"/> to configure.</param>
+    /// <param name="configure">Optional file options (directory, prefix, rotation size, retention, service identity).</param>
+    /// <returns>The same builder.</returns>
+    /// <exception cref="Muonroi.Core.Abstractions.Exceptions.MConfigurationException">The async queue is not registered.</exception>
+    public static ILoggingBuilder AddMuonroiEcsFile(this ILoggingBuilder builder, Action<Muonroi.Logging.Ecs.MEcsFileOptions>? configure = null)
+    {
+        MGuard.NotNull(builder);
+        bool asyncQueue = builder.Services.Any(d =>
+            d.ServiceType == typeof(Microsoft.Extensions.Hosting.IHostedService) &&
+            d.ImplementationType == typeof(Muonroi.Logging.Queueing.LogBackgroundProcessor));
+        // Fail loud: in sync mode nothing would ever reach the file.
+        MGuard.Configured(asyncQueue, "AddMuonroiEcsFile needs AddMuonroiLogging(useAsyncQueue: true) to be called first.", "Logging:EcsFile");
+
+        OptionsBuilder<Muonroi.Logging.Ecs.MEcsFileOptions> options = builder.Services.AddOptions<Muonroi.Logging.Ecs.MEcsFileOptions>();
+        if (configure != null)
+        {
+            options.Configure(configure);
+        }
+
+        builder.Services.TryAddSingleton(sp => new Muonroi.Logging.Ecs.MEcsFileSink(
+            sp.GetRequiredService<IOptions<Muonroi.Logging.Ecs.MEcsFileOptions>>().Value,
+            sp.GetRequiredService<Muonroi.Logging.Masking.MLogMasker>()));
+        builder.Services.TryAddSingleton<Muonroi.Logging.Queueing.IMLogRequiredSink>(sp => sp.GetRequiredService<Muonroi.Logging.Ecs.MEcsFileSink>());
+        return builder;
+    }
 }
