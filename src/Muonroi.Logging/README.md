@@ -83,7 +83,7 @@ public sealed class PaymentProcessor(IMLogFactory logFactory)
 
 - **Asynchronous Processing (`MuonroiLogQueue`)**: Offloads log formatting and emission from caller threads using `System.Threading.Channels` for maximum application throughput.
 - **Zero-Allocation Logging**: Uses `ObjectPool<LogEvent>` to reuse log event objects and eliminate GC pressure during heavy logging.
-- **Disk Buffering (`DiskBufferStore`)**: priority records (error, critical, audit) that do not fit in the queue are spilled to disk and replayed — with their scope and exception type — when the processor next starts.
+- **Disk Buffering (`DiskBufferStore`)**: priority records (error, critical, audit) that do not fit in the queue are spilled to disk and replayed while the app runs, as soon as the queue is idle. See [Disk spool](#disk-spool).
 - `IMLog<T>` — category-typed structured logger with `Info`, `Warn`, `Error`, `Debug`, and `InfoTrace` helper methods, all delegating to the inner `ILogger<T>`
 - Automatic ambient enrichment — every helper (`Info`, `Warn`, `Error`, `Debug`, `InfoTrace`, `InfoContext`, `ErrorContext`, `Audit`) and every `ILogger.Log` call carries `tenant.id`, `user.id` and `trace.correlation_id` from `ISystemExecutionContextAccessor`
 - `IMLogContext.PushProperty` / `PushProperties` — push arbitrary key-value pairs as structured log scopes that are removed on `Dispose`
@@ -177,11 +177,22 @@ The meter **`Muonroi.Logging`** is added to the OpenTelemetry metrics pipeline b
 
 | Instrument | Kind | Tags | Meaning |
 |---|---|---|---|
-| `muonroi.log.dropped` | counter | `level` (trace…fatal), `reason` (`queue_full`, `completed`, `spool_full`, `spool_unavailable` = no disk buffer registered, `spool_failed` = disk write threw, `capture_failed`) | Records lost by the pipeline |
+| `muonroi.log.dropped` | counter | `level` (trace…fatal), `reason` (`queue_full`, `completed`, `spool_full` = disk buffer at its size cap, `spool_unavailable` = no disk buffer registered, `spool_failed` = disk write threw, `capture_failed`) | Records lost by the pipeline |
 | `muonroi.log.spilled` | counter | | Priority records written to the disk buffer because the queue was full |
-| `muonroi.log.replayed` | counter | | Records read back from the disk buffer |
+| `muonroi.log.replayed` | counter | | Spilled records delivered to the providers on replay |
 | `muonroi.log.delivery_failures` | counter | | Records a provider threw on |
 | `muonroi.log.queue.pending` | gauge | | Records waiting in the queue |
+
+## Disk spool
+
+Priority records that do not fit in the queue are written to the disk buffer directory (default `AppContext.BaseDirectory/.logbuffer`), one NDJSON file per spill.
+
+- **Replay while running.** When the queue is idle, the background processor replays one spool file, then checks the queue again, so live records always go first. It looks for new spill files every 2 seconds. Files left by an earlier run are replayed the same way after start. The spool is not replayed while the host stops; the files stay for the next start.
+- **Claim, then delete after delivery.** A file is claimed by renaming it to `<name>.<pid>.claimed`, so two processes sharing the directory never replay the same file. It is deleted only when every record in it was delivered. If a provider throws, the file goes back to the spool and is retried after 2 seconds. At start, claims left by a process that is no longer running go back to the spool.
+- **At-least-once.** A replay that fails partway is retried from the start of the file, so the records before the failure can reach the providers twice.
+- **"Delivered" means handed to the `ILogger` providers without an exception.** What a provider does next is outside this engine: an asynchronous sink (for example Serilog `WriteTo.Async`) can still drop a record after accepting it.
+- **Size cap.** The spool holds at most 64 MiB by default (`new DiskBufferStore(directory, maxBytes)`). Past the cap, new spills are dropped, counted as `muonroi.log.dropped{reason=spool_full}`, and reported to stderr once until replay brings the spool back under the cap.
+- **What a spilled record keeps.** Its level, priority flag (audit records stay priority), scope, exception type and text, and property types: strings, numbers and booleans stay native and `MLogJson` payloads stay raw JSON. Other property values are stored as text.
 
 ## Exception policy & one owner per failure
 
