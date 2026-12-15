@@ -104,6 +104,14 @@ public sealed class SpoolReplayTests : IDisposable
         {
             if (message == "spool-1")
             {
+                // A busy thread pool (as under full-suite load) delays the reader's continuation: the queue must still
+                // count as not idle once a record is published, whether or not the continuation has run.
+                int workers = Environment.ProcessorCount * 2;
+                for (int i = 0; i < workers; i++)
+                {
+                    ThreadPool.UnsafeQueueUserWorkItem(_ => Thread.Sleep(300), null);
+                }
+
                 log.Error(new InvalidOperationException("x"), "live");
             }
         };

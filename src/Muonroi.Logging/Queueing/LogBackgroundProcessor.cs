@@ -64,8 +64,9 @@ public sealed class LogBackgroundProcessor(
         {
             if (!next.IsCompleted)
             {
-                // The queue is idle: replay one spool file, then look at the queue again.
-                if (TryReplayOne())
+                // The queue is idle: replay one spool file, then look at the queue again. The enumerator's completion
+                // lags a publish by a thread-pool hop, so also ask the queue itself whether live records are waiting.
+                if (!LiveRecordsWaiting() && TryReplayOne())
                 {
                     continue;
                 }
@@ -104,6 +105,10 @@ public sealed class LogBackgroundProcessor(
             }
         }
     }
+
+    /// <summary>Whether live records were published (or reserved) but not yet read. Only the built-in queue can tell;
+    /// for a custom <see cref="IMuonroiLogQueue"/> the enumerator's completion is the only signal.</summary>
+    private bool LiveRecordsWaiting() => _queue is MuonroiLogQueue queue && queue.Pending > 0;
 
     /// <summary>Replays one spool file. Returns <see langword="true"/> when a file was delivered in full.</summary>
     private bool TryReplayOne()
