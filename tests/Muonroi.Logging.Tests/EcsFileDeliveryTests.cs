@@ -26,18 +26,25 @@ public sealed class EcsFileDeliveryTests : IDisposable
     private readonly string _root = Path.Combine(Path.GetTempPath(), "mlog-delivery-" + Guid.NewGuid().ToString("N"));
     private readonly MeterListener _listener = new();
     private readonly ConcurrentQueue<string?> _failureSinks = new();
+    private long _replayed;
 
     public EcsFileDeliveryTests()
     {
         _listener.InstrumentPublished = (instrument, l) =>
         {
-            if (instrument.Meter.Name == MLogMetrics.MeterName && instrument.Name == "muonroi.log.delivery_failures")
+            if (instrument.Meter.Name == MLogMetrics.MeterName && instrument.Name is "muonroi.log.delivery_failures" or "muonroi.log.replayed")
             {
                 l.EnableMeasurementEvents(instrument);
             }
         };
-        _listener.SetMeasurementEventCallback<long>((_, _, tags, _) =>
+        _listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
         {
+            if (instrument.Name == "muonroi.log.replayed")
+            {
+                Interlocked.Add(ref _replayed, value);
+                return;
+            }
+
             string? sink = null;
             foreach (KeyValuePair<string, object?> tag in tags)
             {
@@ -147,6 +154,46 @@ public sealed class EcsFileDeliveryTests : IDisposable
         Assert.True(attempted, "the replay never flushed the required sink");
         Assert.Single(Directory.GetFiles(SpoolDir, "*.logbuffer"));
         Assert.Contains("required", _failureSinks);
+        Assert.Equal(0, Interlocked.Read(ref _replayed));
+    }
+
+    [Fact]
+    public async Task RequiredSinkOutage_DoesNotQuarantineSpoolFiles()
+    {
+        new DiskBufferStore(SpoolDir).WriteBatch([Spilled("outage")]);
+        var failing = new FlushFailingSink();
+        var (sp, _) = TestLogging.Build(async: true, configure: s =>
+        {
+            s.AddSingleton(new DiskBufferStore(SpoolDir));
+            s.AddSingleton<IMLogRequiredSink>(failing);
+        });
+        sp.GetServices<IHostedService>().OfType<LogBackgroundProcessor>().Single().ReplayIdleInterval = TimeSpan.FromMilliseconds(20);
+
+        await Start(sp);
+        bool retried = SpinWait.SpinUntil(() => failing.FlushCalls > DiskBufferStore.MaxReplayAttempts + 1, TimeSpan.FromSeconds(6));
+        await Stop(sp);
+
+        Assert.True(retried, $"flush calls: {failing.FlushCalls}");
+        Assert.Empty(Directory.GetFiles(SpoolDir, "*.failed"));
+        Assert.Single(Directory.GetFiles(SpoolDir, "*.logbuffer"));
+    }
+
+    [Fact]
+    public async Task FailedFlush_KeepsThePriorityFsyncForTheNextFlush()
+    {
+        var sink = new RecordingSink(failFirstFlush: true);
+        var (sp, _) = TestLogging.Build(async: true, configure: s => s.AddSingleton<IMLogRequiredSink>(sink));
+        IMLog<EcsFileDeliveryTests> log = sp.GetRequiredService<IMLog<EcsFileDeliveryTests>>();
+        log.Error(new InvalidOperationException("x"), "priority");
+
+        await Start(sp);
+        Assert.True(SpinWait.SpinUntil(() => sink.Flushes.Count >= 1, TimeSpan.FromSeconds(6)));
+        log.Info("plain");
+        Assert.True(SpinWait.SpinUntil(() => sink.Flushes.Count >= 2, TimeSpan.FromSeconds(6)));
+        await Stop(sp);
+
+        // The first (durable) flush failed: the priority bytes are still buffered, so the next flush must fsync.
+        Assert.True(sink.Flushes.ToArray()[1], string.Join(",", sink.Flushes));
     }
 
     [Fact]
@@ -202,6 +249,26 @@ public sealed class EcsFileDeliveryTests : IDisposable
         {
             Interlocked.Increment(ref _flushCalls);
             throw new IOException("disk full");
+        }
+    }
+
+    private sealed class RecordingSink(bool failFirstFlush) : IMLogRequiredSink
+    {
+        private int _calls;
+
+        public ConcurrentQueue<bool> Flushes { get; } = new();
+
+        public void Write(LogEvent logEvent)
+        {
+        }
+
+        public void Flush(bool durable)
+        {
+            Flushes.Enqueue(durable);
+            if (Interlocked.Increment(ref _calls) == 1 && failFirstFlush)
+            {
+                throw new IOException("transient");
+            }
         }
     }
 

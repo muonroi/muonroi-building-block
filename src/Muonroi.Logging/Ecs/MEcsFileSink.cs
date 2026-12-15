@@ -1,4 +1,5 @@
 using System.Runtime.ExceptionServices;
+using System.Text.RegularExpressions;
 
 namespace Muonroi.Logging.Ecs;
 
@@ -17,8 +18,10 @@ public sealed class MEcsFileSink : IMLogRequiredSink, IDisposable
     private readonly ILoggerFactory _factory;
     private readonly ArrayBufferWriter<byte> _line = new(1024);
     private readonly object _lock = new();
+    private readonly Regex _ownFileName;
     private Utf8JsonWriter? _json;
     private FileStream? _stream;
+    private string? _currentPath;
     private long _currentBytes;
     private int _sequence;
     private long _durableFlushes;
@@ -32,6 +35,8 @@ public sealed class MEcsFileSink : IMLogRequiredSink, IDisposable
     {
         _options = MGuard.NotNull(options);
         _writer = new MEcsDocumentWriter(options, MGuard.NotNull(masker));
+        // Retention touches only files this sink names: <prefix>-<yyyyMMdd>-<HHmmss>-<seq>.ndjson, nothing like "<prefix>-audit-…".
+        _ownFileName = new Regex("^" + Regex.Escape(options.FilePrefix) + @"-\d{8}-\d{6}-\d{3,}\.ndjson$", RegexOptions.CultureInvariant);
         _factory = LoggerFactory.Create(builder => builder
             .SetMinimumLevel(LogLevel.Trace)
             .AddProvider(new MEcsFileLoggerProvider(this)));
@@ -85,6 +90,17 @@ public sealed class MEcsFileSink : IMLogRequiredSink, IDisposable
             if (_stream == null)
             {
                 return;
+            }
+
+            if (durable && !File.Exists(_currentPath))
+            {
+                // Someone deleted the file we write to: an fsync would "succeed" on an unlinked file. Fail the receipt
+                // and start a new file on the next write.
+                string deleted = _currentPath ?? string.Empty;
+                DropCurrent();
+                throw new Muonroi.Core.Abstractions.Exceptions.MTransientException(
+                    $"ECS log file '{deleted}' was deleted while open; records written to it since the last durable flush are lost.",
+                    new FileNotFoundException("The current ECS log file no longer exists.", deleted));
             }
 
             _stream.Flush(flushToDisk: durable);
@@ -151,7 +167,8 @@ public sealed class MEcsFileSink : IMLogRequiredSink, IDisposable
 
     private void Rotate()
     {
-        CloseCurrent(durable: false);
+        // Durable: records already written to the old file are part of the next receipt too.
+        CloseCurrent(durable: true);
         Directory.CreateDirectory(_options.Directory);
 
         string stamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
@@ -161,6 +178,7 @@ public sealed class MEcsFileSink : IMLogRequiredSink, IDisposable
             try
             {
                 _stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, StreamBufferBytes);
+                _currentPath = path;
                 _currentBytes = 0;
                 break;
             }
@@ -176,28 +194,61 @@ public sealed class MEcsFileSink : IMLogRequiredSink, IDisposable
 
     private void CloseCurrent(bool durable)
     {
-        if (_stream == null)
+        FileStream? stream = _stream;
+        if (stream == null)
         {
             return;
         }
 
+        // Detach first: a failed flush must not leave a disposed stream behind for the next write.
+        _stream = null;
+        _currentPath = null;
         try
         {
-            _stream.Flush(flushToDisk: durable);
+            stream.Flush(flushToDisk: durable);
+            if (durable)
+            {
+                Interlocked.Increment(ref _durableFlushes);
+            }
         }
         finally
         {
-            _stream.Dispose();
-            _stream = null;
+            DisposeQuietly(stream);
+        }
+    }
+
+    private void DropCurrent()
+    {
+        FileStream? stream = _stream;
+        _stream = null;
+        _currentPath = null;
+        if (stream != null)
+        {
+            DisposeQuietly(stream);
+        }
+    }
+
+    private static void DisposeQuietly(FileStream stream)
+    {
+        try
+        {
+            stream.Dispose();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Dispose flushes the buffer again; the flush failure was already surfaced to the caller.
+            MLogSelfDiagnostics.Report("EcsFile.Close", ex);
         }
     }
 
     private void ApplyRetention()
     {
         string[] files = Directory.GetFiles(_options.Directory, _options.FilePrefix + "-*.ndjson")
+            .Where(f => _ownFileName.IsMatch(Path.GetFileName(f)) && !string.Equals(f, _currentPath, StringComparison.Ordinal))
             .OrderBy(f => f, StringComparer.Ordinal)
             .ToArray();
-        for (int i = 0; i < files.Length - Math.Max(1, _options.RetainedFiles); i++)
+        // The current file is one of the retained ones.
+        for (int i = 0; i < files.Length - (Math.Max(1, _options.RetainedFiles) - 1); i++)
         {
             try
             {

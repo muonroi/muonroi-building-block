@@ -125,23 +125,25 @@ public sealed class LogBackgroundProcessor(
             if (!ProcessLogEvent(logEvent))
             {
                 // Keep the file for a later attempt (records before this one may be delivered again: at-least-once).
-                _diskBuffer.Release(claim);
+                // A required-sink failure is an outage of the destination, not a bad file: it does not use up the
+                // file's replay attempts.
+                _diskBuffer.Release(claim, countAttempt: _requiredSink == null);
                 Volatile.Write(ref _nextReplayAt, Environment.TickCount64 + (long)ReplayIdleInterval.TotalMilliseconds);
                 return false;
             }
 
-            MLogMetrics.RecordReplayed();
         }
 
         // A spool file is acked only after its records are durably in the required sink (the receipt).
         if (_requiredSink != null && !FlushRequired(durable: true))
         {
-            _diskBuffer.Release(claim);
+            _diskBuffer.Release(claim, countAttempt: false);
             Volatile.Write(ref _nextReplayAt, Environment.TickCount64 + (long)ReplayIdleInterval.TotalMilliseconds);
             return false;
         }
 
         _diskBuffer.Ack(claim);
+        MLogMetrics.RecordReplayed(claim.Events.Count);
         return true;
     }
 
@@ -157,18 +159,17 @@ public sealed class LogBackgroundProcessor(
         try
         {
             _requiredSink.Flush(durable);
+            _unflushed = 0;
+            _unflushedPriority = false;
             return true;
         }
         catch (Exception ex)
         {
+            // Keep the batch state: the bytes may still be buffered, and a priority batch must still be fsynced.
             MLogSelfDiagnostics.Report("Processor.Flush", ex);
             MLogMetrics.RecordDeliveryFailure(MLogMetrics.SinkRequired);
+            _unflushedPriority |= durable;
             return false;
-        }
-        finally
-        {
-            _unflushed = 0;
-            _unflushedPriority = false;
         }
     }
 

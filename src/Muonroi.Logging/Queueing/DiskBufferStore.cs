@@ -7,7 +7,7 @@ namespace Muonroi.Logging.Queueing;
 /// <summary>
 /// The disk spool for priority log records that do not fit in the in-memory queue. Each spill is one NDJSON file;
 /// files are claimed for replay, deleted only after delivery (<see cref="Ack"/>), returned on failure
-/// (<see cref="Release"/>) and set aside as <c>.failed</c> after <see cref="MaxReplayAttempts"/> failed replays.
+/// (<see cref="Release(SpoolClaim)"/>) and set aside as <c>.failed</c> after <see cref="MaxReplayAttempts"/> failed replays.
 /// </summary>
 public sealed class DiskBufferStore
 {
@@ -216,9 +216,23 @@ public sealed class DiskBufferStore
     /// for inspection: it no longer counts against the cap, and its records are counted as
     /// <c>muonroi.log.dropped{reason=replay_failed}</c>.
     /// </summary>
-    public void Release(SpoolClaim claim)
+    public void Release(SpoolClaim claim) => Release(claim, countAttempt: true);
+
+    /// <summary>
+    /// Returns a claimed file to the spool. With <paramref name="countAttempt"/> <see langword="false"/> the failure is
+    /// not held against the file (the destination was down, not the file bad), so it never moves it to <c>.failed</c>.
+    /// </summary>
+    /// <param name="claim">The claim.</param>
+    /// <param name="countAttempt">Whether this failure counts toward <see cref="MaxReplayAttempts"/>.</param>
+    public void Release(SpoolClaim claim, bool countAttempt)
     {
         MGuard.NotNull(claim);
+        if (!countAttempt)
+        {
+            MoveBack(claim.Path);
+            return;
+        }
+
         string original = OriginalPath(claim.Path);
         int failures = _failures.AddOrUpdate(original, 1, (_, count) => count + 1);
         if (failures < MaxReplayAttempts)
@@ -510,7 +524,7 @@ public sealed class DiskBufferStore
 }
 
 /// <summary>A spool file claimed for replay: delete it with <see cref="DiskBufferStore.Ack"/> once every record was
-/// delivered, or return it with <see cref="DiskBufferStore.Release"/>.</summary>
+/// delivered, or return it with <see cref="DiskBufferStore.Release(SpoolClaim)"/>.</summary>
 /// <param name="path">The claimed file.</param>
 /// <param name="events">The records it holds.</param>
 public sealed class SpoolClaim(string path, IReadOnlyList<LogEvent> events)

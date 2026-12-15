@@ -130,6 +130,94 @@ public sealed class EcsFileSinkTests : IDisposable
     }
 
     [Fact]
+    public void Retention_IgnoresOtherPrefixes_AndNeverDeletesTheCurrentFile()
+    {
+        Directory.CreateDirectory(_dir);
+        for (int i = 0; i < 3; i++)
+        {
+            File.WriteAllText(Path.Combine(_dir, $"muonroi-audit-2026121{i}-000000-000.ndjson"), "{}\n");
+        }
+
+        MEcsFileSink sink = Sink(retained: 3);
+        sink.Write(Event());
+        sink.Write(Event());
+        sink.Flush(durable: true);
+
+        Assert.Equal(3, Directory.GetFiles(_dir, "muonroi-audit-*.ndjson").Length);
+        string current = Assert.Single(Files(), f => !Path.GetFileName(f).StartsWith("muonroi-audit-", StringComparison.Ordinal));
+        Assert.Equal(2, Lines(current).Length);
+    }
+
+    [Fact]
+    public void Rotation_FsyncsTheClosedFile()
+    {
+        MEcsFileSink sink = Sink(maxFileBytes: 1);
+        sink.Write(Event());
+        sink.Write(Event());
+        sink.Write(Event());
+        sink.Flush(durable: true);
+
+        // Two rotations close two files durably, then the final durable flush: the receipt covers every file.
+        Assert.Equal(3, sink.DurableFlushCount);
+    }
+
+    [Fact]
+    public void DeletedCurrentFile_DurableFlushThrows_ThenNextWriteStartsANewFile()
+    {
+        MEcsFileSink sink = Sink();
+        sink.Write(Event());
+        sink.Flush(durable: true);
+        string first = Assert.Single(Files());
+        File.Delete(first);
+        sink.Write(Event());
+
+        var ex = Assert.Throws<Muonroi.Core.Abstractions.Exceptions.MTransientException>(() => sink.Flush(durable: true));
+        Assert.IsType<FileNotFoundException>(ex.InnerException);
+
+        sink.Write(Event());
+        sink.Flush(durable: true);
+        Assert.Single(Lines(Assert.Single(Files())));
+    }
+
+    [Fact]
+    public void FailedFlushOnRotation_DoesNotWedgeTheSink()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return; // Needs a mandatory byte-range lock to make the flush fail; Linux locks are advisory.
+        }
+
+        MEcsFileSink sink = Sink(maxFileBytes: 4096);
+        sink.Write(Event());
+        sink.Flush(durable: false);
+        string first = Assert.Single(Files());
+        long flushed = new FileInfo(first).Length;
+        sink.Write(Event());
+
+        using (var locker = new FileStream(first, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+        {
+            locker.Lock(0, long.MaxValue);
+            Assert.ThrowsAny<IOException>(() =>
+            {
+                for (int i = 0; i < 20; i++)
+                {
+                    sink.Write(Event()); // fills the file until rotation must flush the locked one
+                }
+            });
+            locker.Unlock(0, long.MaxValue);
+        }
+
+        Exception? next = Record.Exception(() =>
+        {
+            sink.Write(Event());
+            sink.Flush(durable: true);
+        });
+
+        Assert.Null(next);
+        Assert.True(flushed > 0);
+    }
+
+    [Fact]
     public void Write_UnwritableDirectory_Throws()
     {
         Directory.CreateDirectory(_dir);

@@ -50,7 +50,7 @@ public static class MLogMetrics
 
     internal static void RecordSpilled() => Spilled.Add(1);
 
-    internal static void RecordReplayed() => Replayed.Add(1);
+    internal static void RecordReplayed(int count = 1) => Replayed.Add(count);
 
     internal static void RecordDeliveryFailure(string sink) => DeliveryFailures.Add(1, new KeyValuePair<string, object?>("sink", sink));
 
