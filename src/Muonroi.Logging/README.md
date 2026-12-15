@@ -182,6 +182,7 @@ The meter **`Muonroi.Logging`** is added to the OpenTelemetry metrics pipeline b
 | `muonroi.log.replayed` | counter | | Spilled records delivered to the providers on replay |
 | `muonroi.log.delivery_failures` | counter | | Records a provider threw on |
 | `muonroi.log.queue.pending` | gauge | | Records waiting in the queue |
+| `muonroi.log.spool.bytes` | gauge | | Bytes held by the disk spool (pending and claimed files; `.failed` files excluded) |
 
 ## Disk spool
 

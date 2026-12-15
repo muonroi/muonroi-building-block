@@ -68,7 +68,11 @@ public sealed class DiskBufferStore
         };
 
         _bytes = SizeOf("*" + BufferExtension) + SizeOf("*" + ClaimExtension);
+        MLogMetrics.Track(this);
     }
+
+    /// <summary>Bytes held by the spool (pending and claimed files), as tracked by this store.</summary>
+    internal long SpoolBytes => Interlocked.Read(ref _bytes);
 
     /// <summary>
     /// Synchronously writes a batch of log events to a new buffer file. The batch is serialized first and the file is

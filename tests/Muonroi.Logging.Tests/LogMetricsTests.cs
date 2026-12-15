@@ -142,6 +142,33 @@ public sealed class LogMetricsTests : IDisposable
     }
 
     [Fact]
+    public void SpoolBytes_IsObservable()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "mlog-gauge-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new DiskBufferStore(dir);
+            _listener.RecordObservableInstruments();
+            long before = Sum("muonroi.log.spool.bytes");
+            _measurements.Clear();
+
+            store.WriteBatch([new Muonroi.Logging.Abstractions.Models.LogEvent
+            {
+                MessageTemplate = "spilled", Level = LogLevel.Error, CategoryName = "c", Properties = [], IsPriority = true
+            }]);
+            _listener.RecordObservableInstruments();
+
+            long written = Directory.GetFiles(dir).Sum(f => new FileInfo(f).Length);
+            Assert.True(written > 0);
+            Assert.Equal(written, Sum("muonroi.log.spool.bytes") - before);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
     public void Metrics_TagsAreFromFixedSets()
     {
         var (sp, _) = TestLogging.Build(async: true, configure: s => s.AddSingleton<IMuonroiLogQueue>(new MuonroiLogQueue(0, 0)));

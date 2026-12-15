@@ -23,6 +23,7 @@ public static class MLogMetrics
 
     private static readonly Meter Meter = new(MeterName, "1.0.0");
     private static readonly ConcurrentQueue<WeakReference<MuonroiLogQueue>> Queues = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DiskBufferStore, object?> Spools = new();
 
     private static readonly Counter<long> Dropped = Meter.CreateCounter<long>(
         "muonroi.log.dropped", "{record}", "Log records dropped by the pipeline.");
@@ -39,6 +40,7 @@ public static class MLogMetrics
     static MLogMetrics()
     {
         Meter.CreateObservableGauge("muonroi.log.queue.pending", ObservePending, "{record}", "Records waiting in the log queue.");
+        Meter.CreateObservableGauge("muonroi.log.spool.bytes", ObserveSpoolBytes, "By", "Bytes held by the disk spool.");
     }
 
     internal static void RecordDropped(LogLevel level, string reason) =>
@@ -51,6 +53,19 @@ public static class MLogMetrics
     internal static void RecordDeliveryFailure() => DeliveryFailures.Add(1);
 
     internal static void Track(MuonroiLogQueue queue) => Queues.Enqueue(new WeakReference<MuonroiLogQueue>(queue));
+
+    internal static void Track(DiskBufferStore spool) => Spools.AddOrUpdate(spool, null);
+
+    private static long ObserveSpoolBytes()
+    {
+        long bytes = 0;
+        foreach (KeyValuePair<DiskBufferStore, object?> entry in Spools)
+        {
+            bytes += entry.Key.SpoolBytes;
+        }
+
+        return bytes;
+    }
 
     private static long ObservePending()
     {
