@@ -12,6 +12,20 @@ public sealed class DefaultExceptionClassifier : IExceptionClassifier
         if (exception == null)
             return ExceptionClassification.Unknown(new Exception("Unknown"));
 
+        exception = MExceptionLogPolicy.Unwrap(exception);
+        if (exception is Muonroi.Core.Abstractions.Exceptions.MException mexception)
+        {
+            return new ExceptionClassification(mexception.ErrorCode, mexception is Muonroi.Core.Abstractions.Exceptions.MTransientException);
+        }
+
+        if (exception is OperationCanceledException)
+        {
+            // HttpClient reports its timeout as a TaskCanceledException wrapping a TimeoutException.
+            return exception.InnerException is TimeoutException
+                ? new ExceptionClassification("INF-NET-0001", true, "A temporary network error occurred. Please try again.")
+                : new ExceptionClassification("SYS-CANCELLED", false);
+        }
+
         string typeName = exception.GetType().Name;
         string fullName = exception.GetType().FullName ?? string.Empty;
 

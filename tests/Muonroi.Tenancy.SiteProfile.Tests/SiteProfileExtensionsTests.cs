@@ -1,5 +1,6 @@
 namespace Muonroi.Tenancy.SiteProfile.Tests;
 
+[Collection(SiteProfileTrackerCollection.Name)]
 public class SiteProfileExtensionsTests
 {
     private class FakeProfile(string siteId, Action<IServiceCollection, IConfiguration>? registerAction = null) : ISiteProfile

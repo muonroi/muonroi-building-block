@@ -185,6 +185,23 @@ public class RequestLoggingFilterTests
     }
 
     [Fact]
+    public async Task RequestLoggingFilter_FailedAction_EntryHasNoStackTrace()
+    {
+        ListLogger<RequestLoggingFilter> logger = new();
+        var (filter, context, action) = CreateFilter(logger, new Dictionary<string, object?>());
+
+        await filter.OnActionExecutionAsync(context, () => Task.FromResult(new ActionExecutedContext(action, [], new object())
+        {
+            Exception = new Muonroi.Core.Abstractions.Exceptions.MConflictException("dup")
+        }));
+
+        MLogEntry completed = Assert.IsType<MLogEntry>(logger.States.Last());
+        Assert.Equal("Error", completed.LogType);
+        Assert.Equal("CONFLICT", completed.ErrorCode);
+        Assert.Null(completed.LogTrace);
+    }
+
+    [Fact]
     public async Task Sanitizer_DoesNotMutateActionArguments()
     {
         var arguments = new Dictionary<string, object?> { ["secret"] = "value" };

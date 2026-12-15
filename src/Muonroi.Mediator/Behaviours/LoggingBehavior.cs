@@ -28,7 +28,8 @@ public class LoggingBehavior<TRequest, TResponse>(IMLog<LoggingBehavior<TRequest
         catch (Exception ex)
         {
             sw.Stop();
-            logger.LogWarning(ex, "[MEDIATOR] Failed {RequestName} in {Elapsed}ms", requestName,
+            // Policy level; skipped when an inner layer already wrote this failure in the current boundary.
+            logger.ReportException(ex, "[MEDIATOR] Failed {RequestName} in {Elapsed}ms", requestName,
                 sw.ElapsedMilliseconds);
             throw;
         }

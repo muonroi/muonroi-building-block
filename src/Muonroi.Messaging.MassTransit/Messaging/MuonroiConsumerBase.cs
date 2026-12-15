@@ -34,18 +34,17 @@ public abstract class MuonroiConsumerBase<TMessage>(
 
         ISystemExecutionContext executionContext = ContextAccessor.Get();
 
+        // The message is the boundary: one owner per failure; cancelling the consume token is an expected cancellation.
+        using IDisposable boundary = Muonroi.Logging.Exceptions.MExceptionLogScope.BeginBoundary(() => context.CancellationToken.IsCancellationRequested);
         try
         {
             await HandleAsync(context, executionContext, context.CancellationToken);
         }
-        catch (OperationCanceledException)
-        {
-            // Re-throw cancellations cleanly without treating them as hard faults
-            throw;
-        }
         catch (Exception ex)
         {
-            Log.Error(ex,
+            // Policy level (requested cancellation is Information, validation/domain Warning, the rest Error);
+            // skipped when the handler already wrote this failure.
+            Muonroi.Logging.Exceptions.MExceptionLogExtensions.ReportException(Log, ex,
                 "Error processing message of type {MessageType}. Tenant: {TenantId}, MessageId: {MessageId}",
                 typeof(TMessage).Name,
                 executionContext.TenantId,

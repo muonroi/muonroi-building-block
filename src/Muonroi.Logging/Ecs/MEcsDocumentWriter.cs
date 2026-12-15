@@ -23,7 +23,7 @@ public sealed class MEcsDocumentWriter
     private static readonly HashSet<string> ReservedExtraNames = new(StringComparer.Ordinal)
     {
         MEcsFields.ExtraData, MEcsFields.ExtraAudit, MEcsFields.ExtraMessageTemplate, MEcsFields.ExtraCorrelationId,
-        "event_category", "event_kind"
+        "event_category", "event_kind", "event_outcome"
     };
 
     private static readonly string HostName = Environment.MachineName;
@@ -211,8 +211,20 @@ public sealed class MEcsDocumentWriter
             case "CallerLineNumber" when value is int line:
                 document.OriginLine = line;
                 return true;
-            case "ErrorCode":
+            case "ErrorCode" or LogPropertyConventions.ErrorCode:
                 document.ErrorCode = Text(value);
+                return true;
+            case LogPropertyConventions.EventOutcome:
+                string? outcome = Text(value);
+                if (outcome != null && MEcsFields.EventOutcomeValues.Contains(outcome))
+                {
+                    document.EventOutcome = outcome;
+                }
+                else
+                {
+                    document.Extra["event_outcome"] = outcome;
+                }
+
                 return true;
         }
 

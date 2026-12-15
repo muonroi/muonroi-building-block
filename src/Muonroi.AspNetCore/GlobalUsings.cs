@@ -97,3 +97,4 @@ global using System.Net.Http;
 global using Muonroi.Governance.Abstractions.License;
 global using Muonroi.Observability.OpenTelemetry;
 global using Muonroi.Core.Timing;
+global using Muonroi.Logging.Exceptions;

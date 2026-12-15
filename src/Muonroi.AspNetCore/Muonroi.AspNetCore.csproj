@@ -38,4 +38,7 @@
     <PackageReference Include="Swashbuckle.AspNetCore" />
     <PackageReference Include="Autofac.Extensions.DependencyInjection" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Muonroi.AspNetCore.Tests" />
+  </ItemGroup>
 </Project>

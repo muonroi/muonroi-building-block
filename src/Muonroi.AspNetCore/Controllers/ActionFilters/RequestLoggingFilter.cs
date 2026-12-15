@@ -41,8 +41,9 @@ public class RequestLoggingFilter(
         entry.Elapsed = watch.ElapsedMilliseconds;
         entry.Message = $"Completed {request.Method} {request.Path}";
         entry.LogType = executed.Exception is null ? "Info" : "Error";
-        entry.ErrorCode = executed.Exception?.GetType().Name;
-        entry.LogTrace = executed.Exception?.ToString();
+        // The stack trace belongs to the exception record (one owner per failure), not to the request entry.
+        entry.ErrorCode = executed.Exception is MException mex ? mex.ErrorCode : executed.Exception?.GetType().Name;
+        entry.LogTrace = null;
 
         logger?.Info("{@Entry}", entry);
     }

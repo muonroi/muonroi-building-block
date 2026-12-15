@@ -33,3 +33,4 @@ global using Microsoft.Extensions.DependencyInjection.Extensions;
 global using Muonroi.Mediator.Behaviours;
 global using Muonroi.Mediator.Diagnostics;
 global using System.Runtime.CompilerServices;
+global using Muonroi.Logging.Exceptions;
