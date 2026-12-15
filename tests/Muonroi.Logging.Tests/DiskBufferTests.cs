@@ -57,7 +57,9 @@ public sealed class DiskBufferTests : IDisposable
         new DiskBufferStore(_dir).WriteBatch([Event()]);
         var (sp, cap) = TestLogging.Build(async: true, configure: s => s.AddSingleton(new DiskBufferStore(_dir)));
 
-        var records = await TestLogging.RunAsync<DiskBufferTests>(sp, cap, _ => { });
+        // Previous-run files are replayed while the host runs (queue idle), not at stop: wait for delivery.
+        var records = await TestLogging.RunAsync<DiskBufferTests>(sp, cap, _ =>
+            System.Threading.SpinWait.SpinUntil(() => cap.Records.Any(r => r.Category == typeof(DiskBufferTests).FullName), TimeSpan.FromSeconds(6)));
 
         Assert.Equal("O-42", Assert.Single(records).Scope["order.id"]);
         Assert.Empty(Directory.GetFiles(_dir, "*.logbuffer"));
