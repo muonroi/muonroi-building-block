@@ -12,6 +12,7 @@ public sealed class MuonroiLogQueue : IMuonroiLogQueue
     private int _normalCount;
     private int _priorityCount;
     private long _droppedCount;
+    private volatile bool _completed;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="MuonroiLogQueue"/> class.
@@ -36,30 +37,40 @@ public sealed class MuonroiLogQueue : IMuonroiLogQueue
     public bool TryEnqueue(LogEvent logEvent)
     {
         MGuard.NotNull(logEvent);
-        bool priority = logEvent.IsPriority;
-        if (!Reserve(priority))
-        {
-            if (!priority)
-            {
-                Interlocked.Increment(ref _droppedCount);
-            }
+        return TryReserve(logEvent.IsPriority) && Publish(logEvent);
+    }
 
-            return false;
+    /// <inheritdoc />
+    public bool TryReserve(bool isPriority)
+    {
+        if (!_completed && Reserve(isPriority))
+        {
+            return true;
         }
 
+        CountRejected(isPriority);
+        return false;
+    }
+
+    /// <inheritdoc />
+    public bool Publish(LogEvent logEvent)
+    {
+        MGuard.NotNull(logEvent);
         if (_channel.Writer.TryWrite(logEvent))
         {
             return true;
         }
 
-        // Queue completed (host stopping): a rejected normal record is dropped, so count it.
-        Release(priority);
-        if (!priority)
-        {
-            Interlocked.Increment(ref _droppedCount);
-        }
-
+        // Queue completed (host stopping) after the reservation: give the capacity back and count the drop.
+        Release(logEvent.IsPriority);
+        CountRejected(logEvent.IsPriority);
         return false;
+    }
+
+    /// <inheritdoc />
+    public void CancelReservation(bool isPriority)
+    {
+        Release(isPriority);
     }
 
     /// <inheritdoc />
@@ -85,7 +96,17 @@ public sealed class MuonroiLogQueue : IMuonroiLogQueue
     /// <inheritdoc />
     public void Complete()
     {
+        _completed = true;
         _channel.Writer.TryComplete();
+    }
+
+    private void CountRejected(bool priority)
+    {
+        // Normal records are dropped here; a rejected priority record is spilled by the writer.
+        if (!priority)
+        {
+            Interlocked.Increment(ref _droppedCount);
+        }
     }
 
     private bool Reserve(bool priority)

@@ -36,4 +36,22 @@ public interface IMuonroiLogQueue
     /// or the queue was already completed.
     /// </summary>
     long DroppedCount { get; }
+
+    /// <summary>
+    /// Reserves capacity for one record before any capture work is done. Returns <see langword="false"/> when the
+    /// queue is full or completed; a rejected normal record is counted in <see cref="DroppedCount"/>.
+    /// </summary>
+    /// <param name="isPriority">Whether the record is a priority record (error, critical, audit).</param>
+    bool TryReserve(bool isPriority);
+
+    /// <summary>
+    /// Writes a record whose capacity was reserved with <see cref="TryReserve"/>. Returns <see langword="false"/> when
+    /// the queue was completed in the meantime; the reservation is then released and the record counted as dropped.
+    /// </summary>
+    /// <param name="logEvent">The record.</param>
+    bool Publish(LogEvent logEvent);
+
+    /// <summary>Returns a reservation that will not be published.</summary>
+    /// <param name="isPriority">Whether the reservation was a priority one.</param>
+    void CancelReservation(bool isPriority);
 }
