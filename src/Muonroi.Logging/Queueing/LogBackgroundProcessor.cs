@@ -4,18 +4,27 @@ namespace Muonroi.Logging.Queueing;
 /// A background service that consumes log events from the in-memory queue and flushes them to the underlying logger
 /// providers. When the queue is idle it replays records spilled to the disk buffer, one file at a time, so live records
 /// always go first; a spool file is deleted only after every record in it was delivered.
+/// When an <see cref="IMLogRequiredSink"/> is registered, "delivered" means written to it (and, for a spool file,
+/// durably flushed); the MEL providers then only observe: their failures are counted, never block delivery.
 /// </summary>
 public sealed class LogBackgroundProcessor(
     IMuonroiLogQueue queue,
     DiskBufferStore diskBuffer,
     ILoggerFactory loggerFactory,
-    ObjectPool<LogEvent> logEventPool) : BackgroundService
+    ObjectPool<LogEvent> logEventPool,
+    IMLogRequiredSink? requiredSink = null) : BackgroundService
 {
+    // Live records are flushed when the queue goes idle or after this many records, whichever comes first.
+    private const int FlushEvery = 512;
+
     private readonly IMuonroiLogQueue _queue = queue;
     private readonly DiskBufferStore _diskBuffer = diskBuffer;
     private readonly ILoggerFactory _loggerFactory = loggerFactory;
     private readonly ObjectPool<LogEvent> _logEventPool = logEventPool;
+    private readonly IMLogRequiredSink? _requiredSink = requiredSink;
     private long _nextReplayAt;
+    private int _unflushed;
+    private bool _unflushedPriority;
 
     /// <summary>How long the queue waits for a live record before it looks at the spool again; also the back-off after
     /// a failed replay.</summary>
@@ -78,9 +87,21 @@ public sealed class LogBackgroundProcessor(
             }
 
             LogEvent logEvent = reader.Current;
-            _ = ProcessLogEvent(logEvent);
+            bool priority = logEvent.IsPriority || logEvent.Level >= LogLevel.Error;
+            if (ProcessLogEvent(logEvent) && _requiredSink != null)
+            {
+                _unflushed++;
+                _unflushedPriority |= priority;
+            }
+
             _logEventPool.Return(logEvent);
             next = reader.MoveNextAsync();
+
+            // One flush per batch: when the queue has nothing ready, or every FlushEvery records.
+            if (!next.IsCompleted || _unflushed >= FlushEvery)
+            {
+                _ = FlushRequired(_unflushedPriority);
+            }
         }
     }
 
@@ -112,13 +133,66 @@ public sealed class LogBackgroundProcessor(
             MLogMetrics.RecordReplayed();
         }
 
+        // A spool file is acked only after its records are durably in the required sink (the receipt).
+        if (_requiredSink != null && !FlushRequired(durable: true))
+        {
+            _diskBuffer.Release(claim);
+            Volatile.Write(ref _nextReplayAt, Environment.TickCount64 + (long)ReplayIdleInterval.TotalMilliseconds);
+            return false;
+        }
+
         _diskBuffer.Ack(claim);
         return true;
     }
 
-    /// <summary>Hands one record to the providers. Returns <see langword="false"/> when a provider threw.</summary>
+    /// <summary>Flushes the required sink (fsync when <paramref name="durable"/>). Returns <see langword="false"/> when
+    /// the flush failed; the failure is reported and counted as <c>sink=required</c>.</summary>
+    private bool FlushRequired(bool durable)
+    {
+        if (_requiredSink == null)
+        {
+            return true;
+        }
+
+        try
+        {
+            _requiredSink.Flush(durable);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MLogSelfDiagnostics.Report("Processor.Flush", ex);
+            MLogMetrics.RecordDeliveryFailure(MLogMetrics.SinkRequired);
+            return false;
+        }
+        finally
+        {
+            _unflushed = 0;
+            _unflushedPriority = false;
+        }
+    }
+
+    /// <summary>
+    /// Hands one record to the required sink (when registered) and to the MEL providers. Returns whether it was
+    /// delivered: written to the required sink, or, without one, handed to every provider without an exception.
+    /// </summary>
     private bool ProcessLogEvent(LogEvent logEvent)
     {
+        bool delivered = true;
+        if (_requiredSink != null)
+        {
+            try
+            {
+                _requiredSink.Write(logEvent);
+            }
+            catch (Exception ex)
+            {
+                MLogSelfDiagnostics.Report("Processor.RequiredSink", ex);
+                MLogMetrics.RecordDeliveryFailure(MLogMetrics.SinkRequired);
+                delivered = false;
+            }
+        }
+
         try
         {
             ILogger logger = _loggerFactory.CreateLogger(string.IsNullOrWhiteSpace(logEvent.CategoryName) ? "Muonroi.Logging" : logEvent.CategoryName);
@@ -135,14 +209,15 @@ public sealed class LogBackgroundProcessor(
                 logger.Log(logEvent.Level, logEvent.MessageTemplate, logEvent.Properties);
             }
 
-            return true;
+            return delivered;
         }
         catch (Exception ex)
         {
-            // Sink failed (e.g. invalid format or disconnected provider). Keep the processor alive, but say so.
+            // Provider failed (e.g. invalid format or disconnected provider). Keep the processor alive, but say so.
+            // With a required sink the providers only observe: their failure does not undo the delivery.
             MLogSelfDiagnostics.Report("Processor.Write", ex);
-            MLogMetrics.RecordDeliveryFailure();
-            return false;
+            MLogMetrics.RecordDeliveryFailure(_requiredSink == null ? MLogMetrics.SinkRequired : MLogMetrics.SinkObserver);
+            return _requiredSink != null && delivered;
         }
     }
 
@@ -157,5 +232,8 @@ public sealed class LogBackgroundProcessor(
             _ = ProcessLogEvent(logEvent);
             _logEventPool.Return(logEvent);
         }
+
+        // Everything accepted before stop is on disk when StopAsync returns.
+        _ = FlushRequired(durable: true);
     }
 }

@@ -20,6 +20,8 @@ public static class MLogMetrics
     internal const string SpoolFailed = "spool_failed";
     internal const string CaptureFailed = "capture_failed";
     internal const string ReplayFailed = "replay_failed";
+    internal const string SinkRequired = "required";
+    internal const string SinkObserver = "observer";
 
     private static readonly Meter Meter = new(MeterName, "1.0.0");
     private static readonly ConcurrentQueue<WeakReference<MuonroiLogQueue>> Queues = new();
@@ -50,7 +52,7 @@ public static class MLogMetrics
 
     internal static void RecordReplayed() => Replayed.Add(1);
 
-    internal static void RecordDeliveryFailure() => DeliveryFailures.Add(1);
+    internal static void RecordDeliveryFailure(string sink) => DeliveryFailures.Add(1, new KeyValuePair<string, object?>("sink", sink));
 
     internal static void Track(MuonroiLogQueue queue) => Queues.Enqueue(new WeakReference<MuonroiLogQueue>(queue));
 

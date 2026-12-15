@@ -127,6 +127,9 @@ public sealed class LogMetricsTests : IDisposable
         await TestLogging.RunAsync<LogMetricsTests>(sp, cap, log => log.Info("to a broken provider"));
 
         Assert.Equal(1, Sum("muonroi.log.delivery_failures"));
+        // Without a required sink the MEL providers are the delivery: their failure is a required-sink failure.
+        Assert.All(_measurements.Where(m => m.Instrument == "muonroi.log.delivery_failures"),
+            m => Assert.Equal("required", m.Tags["sink"]));
     }
 
     [Fact]
