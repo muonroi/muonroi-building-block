@@ -7,7 +7,8 @@ namespace Muonroi.Logging.Queueing;
 /// </summary>
 public interface IMLogRequiredSink
 {
-    /// <summary>Writes one record. Throws when it could not be written.</summary>
+    /// <summary>Writes one record. Throws when it could not be written. The event is pooled and reused after this
+    /// call returns: copy what is needed, never keep a reference to it.</summary>
     /// <param name="logEvent">The record.</param>
     void Write(LogEvent logEvent);
 

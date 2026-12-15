@@ -43,16 +43,21 @@ public interface IMuonroiLogQueue
     /// </summary>
     /// <param name="isPriority">Whether the record is a priority record (error, critical, audit).</param>
     /// <param name="level">The record's level, used to tag the drop metric.</param>
-    bool TryReserve(bool isPriority, LogLevel level = LogLevel.None);
+    /// <remarks>Default: always reserves, so a queue written before reservations existed keeps working.</remarks>
+    bool TryReserve(bool isPriority, LogLevel level = LogLevel.None) => true;
 
     /// <summary>
     /// Writes a record whose capacity was reserved with <see cref="TryReserve"/>. Returns <see langword="false"/> when
     /// the queue was completed in the meantime; the reservation is then released and the record counted as dropped.
     /// </summary>
     /// <param name="logEvent">The record.</param>
-    bool Publish(LogEvent logEvent);
+    /// <remarks>Default: <see cref="TryEnqueue"/>.</remarks>
+    bool Publish(LogEvent logEvent) => TryEnqueue(logEvent);
 
     /// <summary>Returns a reservation that will not be published.</summary>
     /// <param name="isPriority">Whether the reservation was a priority one.</param>
-    void CancelReservation(bool isPriority);
+    /// <remarks>Default: nothing to give back.</remarks>
+    void CancelReservation(bool isPriority)
+    {
+    }
 }

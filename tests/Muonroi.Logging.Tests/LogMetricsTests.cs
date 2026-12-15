@@ -141,6 +141,7 @@ public sealed class LogMetricsTests : IDisposable
 
         _listener.RecordObservableInstruments();
 
+        Assert.Equal(1, queue.Pending);
         Assert.True(Sum("muonroi.log.queue.pending") >= 1);
     }
 

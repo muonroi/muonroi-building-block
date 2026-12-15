@@ -62,7 +62,8 @@ public sealed class LogBackgroundProcessor(
         ValueTask<bool> next = reader.MoveNextAsync();
         while (true)
         {
-            if (!next.IsCompleted)
+            // While stopping, only read what is left; the spool stays for the next start.
+            if (!next.IsCompleted && !stoppingToken.IsCancellationRequested)
             {
                 // The queue is idle: replay one spool file, then look at the queue again. The enumerator's completion
                 // lags a publish by a thread-pool hop, so also ask the queue itself whether live records are waiting.
@@ -89,10 +90,14 @@ public sealed class LogBackgroundProcessor(
 
             LogEvent logEvent = reader.Current;
             bool priority = logEvent.IsPriority || logEvent.Level >= LogLevel.Error;
-            if (ProcessLogEvent(logEvent) && _requiredSink != null)
+            if (ProcessLogEvent(logEvent, out bool requiredFailed) && _requiredSink != null)
             {
                 _unflushed++;
                 _unflushedPriority |= priority;
+            }
+            else if (requiredFailed && priority)
+            {
+                SpillForRedelivery(logEvent);
             }
 
             _logEventPool.Return(logEvent);
@@ -103,6 +108,19 @@ public sealed class LogBackgroundProcessor(
             {
                 _ = FlushRequired(_unflushedPriority);
             }
+        }
+    }
+
+    /// <summary>
+    /// A live priority record (Error+, audit) the required sink could not take goes to the disk spool, so it is
+    /// written once the sink recovers instead of being lost. The MEL observers already saw it and see it again on
+    /// replay (at-least-once).
+    /// </summary>
+    private void SpillForRedelivery(LogEvent logEvent)
+    {
+        if (_diskBuffer.WriteBatch([logEvent], "redeliver"))
+        {
+            MLogMetrics.RecordSpilled();
         }
     }
 
@@ -121,6 +139,8 @@ public sealed class LogBackgroundProcessor(
         SpoolClaim? claim = _diskBuffer.TryClaimNext();
         if (claim == null)
         {
+            // Nothing on disk: look again after the idle interval, not on every idle moment.
+            Volatile.Write(ref _nextReplayAt, Environment.TickCount64 + (long)ReplayIdleInterval.TotalMilliseconds);
             return false;
         }
 
@@ -182,9 +202,12 @@ public sealed class LogBackgroundProcessor(
     /// Hands one record to the required sink (when registered) and to the MEL providers. Returns whether it was
     /// delivered: written to the required sink, or, without one, handed to every provider without an exception.
     /// </summary>
-    private bool ProcessLogEvent(LogEvent logEvent)
+    private bool ProcessLogEvent(LogEvent logEvent) => ProcessLogEvent(logEvent, out _);
+
+    private bool ProcessLogEvent(LogEvent logEvent, out bool requiredFailed)
     {
         bool delivered = true;
+        requiredFailed = false;
         if (_requiredSink != null)
         {
             try
@@ -196,6 +219,7 @@ public sealed class LogBackgroundProcessor(
                 MLogSelfDiagnostics.Report("Processor.RequiredSink", ex);
                 MLogMetrics.RecordDeliveryFailure(MLogMetrics.SinkRequired);
                 delivered = false;
+                requiredFailed = true;
             }
         }
 
@@ -235,7 +259,12 @@ public sealed class LogBackgroundProcessor(
         // A stop can arrive before the reader loop starts; deliver leftovers in order instead of deferring them to disk.
         foreach (LogEvent logEvent in _queue.Drain())
         {
-            _ = ProcessLogEvent(logEvent);
+            if (!ProcessLogEvent(logEvent, out bool requiredFailed) && requiredFailed &&
+                (logEvent.IsPriority || logEvent.Level >= LogLevel.Error))
+            {
+                SpillForRedelivery(logEvent);
+            }
+
             _logEventPool.Return(logEvent);
         }
 

@@ -119,13 +119,20 @@ public sealed class MuonroiLogQueue : IMuonroiLogQueue
     {
         ref int count = ref priority ? ref _priorityCount : ref _normalCount;
         int capacity = priority ? _priorityCapacity : _normalCapacity;
-        if (Interlocked.Increment(ref count) <= capacity)
+        while (true)
         {
-            return true;
-        }
+            // Compare-and-swap: a rejected reservation never raises the count, even for a moment.
+            int current = Volatile.Read(ref count);
+            if (current >= capacity)
+            {
+                return false;
+            }
 
-        Interlocked.Decrement(ref count);
-        return false;
+            if (Interlocked.CompareExchange(ref count, current + 1, current) == current)
+            {
+                return true;
+            }
+        }
     }
 
     private void Release(bool priority)

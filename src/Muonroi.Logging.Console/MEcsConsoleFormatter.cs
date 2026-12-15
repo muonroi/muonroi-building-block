@@ -22,7 +22,6 @@ public sealed class MEcsConsoleFormatter : ConsoleFormatter, IDisposable
     /// <summary>The formatter name to set in <see cref="ConsoleLoggerOptions.FormatterName"/>.</summary>
     public const string FormatterName = "muonroi-ecs";
 
-
     private readonly MLogMasker _masker;
     private readonly IDisposable? _reload;
     private MEcsDocumentWriter _writer;

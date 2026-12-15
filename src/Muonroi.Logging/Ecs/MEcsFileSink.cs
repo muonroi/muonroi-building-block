@@ -34,6 +34,10 @@ public sealed class MEcsFileSink : IMLogRequiredSink, IDisposable
     public MEcsFileSink(MEcsFileOptions options, MLogMasker masker)
     {
         _options = MGuard.NotNull(options);
+        _ = MGuard.NotEmpty(options.Directory);
+        _ = MGuard.NotEmpty(options.FilePrefix);
+        _ = MGuard.InRange(options.MaxFileBytes, 1L, long.MaxValue);
+        _ = MGuard.InRange(options.RetainedFiles, 1, int.MaxValue);
         _writer = new MEcsDocumentWriter(options, MGuard.NotNull(masker));
         // Retention touches only files this sink names: <prefix>-<yyyyMMdd>-<HHmmss>-<seq>.ndjson, nothing like "<prefix>-audit-…".
         _ownFileName = new Regex("^" + Regex.Escape(options.FilePrefix) + @"-\d{8}-\d{6}-\d{3,}\.ndjson$", RegexOptions.CultureInvariant);

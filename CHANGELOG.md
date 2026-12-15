@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+### Added
+- **Muonroi.Logging — admission and metrics**: the async writer reserves queue capacity before masking and scope capture; meter `Muonroi.Logging` with `muonroi.log.dropped{level,reason}`, `spilled`, `replayed`, `delivery_failures{sink}` and gauges `muonroi.log.queue.pending`, `muonroi.log.spool.bytes` (added to the OpenTelemetry setup by Muonroi.Observability).
+- **Muonroi.Logging — durable disk spool**: spilled priority records are replayed while the app runs (live records first, oldest file first), claimed by atomic rename, deleted only after delivery, retried after a failure and set aside as `.failed` after 3 failed replays; 64 MiB cap; audit priority and property types survive the spool.
+- **Muonroi.Logging — ECS file sink with receipts**: `AddMuonroiEcsFile(...)` writes rotating ECS NDJSON files for Filebeat/Alloy; the file is the required sink and MEL providers become observers; fsync per batch with priority records; spool files are acked only after the fsync.
+
+### Changed (breaking)
+- `DiskBufferStore.ReadAndCleanupOrphanedBuffers` was removed (it deleted files before delivery); use `TryClaimNext` / `Ack` / `Release`.
+- `DiskBufferStore.WriteBatch` returns `bool` instead of `void` (binary break).
+- `LogBackgroundProcessor` has a new optional constructor parameter `IMLogRequiredSink? requiredSink`.
+- `IMuonroiLogQueue` gained `TryReserve`, `Publish` and `CancelReservation`, with default implementations, so existing custom queues keep working after a rebuild.
+
 ## [1.9.1] - 2026-02-07
 ### Added
 - **Tier 2 Security Enhancement**: Signed Policy System for Enterprise compliance.

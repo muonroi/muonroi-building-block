@@ -30,6 +30,7 @@ public sealed class DiskBufferStore
     private readonly Queue<string> _pending = new();
     private readonly ConcurrentDictionary<string, int> _failures = new(StringComparer.Ordinal);
     private long _bytes;
+    private long _listings;
     private int _capReported;
 
     private sealed class BufferedLogEventDto
@@ -73,6 +74,9 @@ public sealed class DiskBufferStore
 
     /// <summary>Bytes held by the spool (pending and claimed files), as tracked by this store.</summary>
     internal long SpoolBytes => Interlocked.Read(ref _bytes);
+
+    /// <summary>How many times the spool directory was listed for claims (test probe).</summary>
+    internal long ListingCount => Interlocked.Read(ref _listings);
 
     /// <summary>
     /// Synchronously writes a batch of log events to a new buffer file. The batch is serialized first and the file is
@@ -159,7 +163,13 @@ public sealed class DiskBufferStore
                     return null;
                 }
 
-                foreach (string file in Directory.GetFiles(_bufferDirectory, "*" + BufferExtension).OrderBy(f => f, StringComparer.Ordinal))
+                Interlocked.Increment(ref _listings);
+                ResyncSize();
+
+                // Oldest first, whatever the file name prefix (drain_, fallback_priority_, redeliver_...).
+                foreach (string file in Directory.GetFiles(_bufferDirectory, "*" + BufferExtension)
+                    .OrderBy(File.GetLastWriteTimeUtc)
+                    .ThenBy(f => f, StringComparer.Ordinal))
                 {
                     _pending.Enqueue(file);
                 }
@@ -199,10 +209,15 @@ public sealed class DiskBufferStore
         MGuard.NotNull(claim);
         try
         {
-            long length = new FileInfo(claim.Path).Length;
-            File.Delete(claim.Path);
+            // Under the write lock: a resync must not see the file gone before its bytes are forgotten.
+            lock (_writeLock)
+            {
+                long length = new FileInfo(claim.Path).Length;
+                File.Delete(claim.Path);
+                Forget(length);
+            }
+
             _ = _failures.TryRemove(OriginalPath(claim.Path), out _);
-            Forget(length);
         }
         catch (Exception ex)
         {
@@ -244,9 +259,13 @@ public sealed class DiskBufferStore
         _ = _failures.TryRemove(original, out _);
         try
         {
-            long length = new FileInfo(claim.Path).Length;
-            File.Move(claim.Path, original + FailedExtension);
-            Forget(length);
+            lock (_writeLock)
+            {
+                long length = new FileInfo(claim.Path).Length;
+                File.Move(claim.Path, original + FailedExtension);
+                Forget(length);
+            }
+
             CountDropped(claim.Events, MLogMetrics.ReplayFailed);
             MLogSelfDiagnostics.Report("DiskBuffer.Quarantine", new IOException(
                 $"Disk buffer '{original}' failed {failures} replays; kept as '{original + FailedExtension}'."));
@@ -351,6 +370,20 @@ public sealed class DiskBufferStore
             // Cannot inspect the process (exited meanwhile, or access denied): keep the claim to stay safe.
             MLogSelfDiagnostics.Report("DiskBuffer.ClaimOwner", ex);
             return true;
+        }
+    }
+
+    // Files removed from outside the process (an operator, another store) are seen again here.
+    private void ResyncSize()
+    {
+        lock (_writeLock)
+        {
+            long actual = SizeOf("*" + BufferExtension) + SizeOf("*" + ClaimExtension);
+            Interlocked.Exchange(ref _bytes, actual);
+            if (actual < _maxBytes)
+            {
+                Volatile.Write(ref _capReported, 0);
+            }
         }
     }
 

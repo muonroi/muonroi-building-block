@@ -24,7 +24,7 @@ public static class MLogMetrics
     internal const string SinkObserver = "observer";
 
     private static readonly Meter Meter = new(MeterName, "1.0.0");
-    private static readonly ConcurrentQueue<WeakReference<MuonroiLogQueue>> Queues = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MuonroiLogQueue, object?> Queues = new();
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DiskBufferStore, object?> Spools = new();
 
     private static readonly Counter<long> Dropped = Meter.CreateCounter<long>(
@@ -37,7 +37,7 @@ public static class MLogMetrics
         "muonroi.log.replayed", "{record}", "Records read back from the disk spool and delivered again.");
 
     private static readonly Counter<long> DeliveryFailures = Meter.CreateCounter<long>(
-        "muonroi.log.delivery_failures", "{record}", "Records the providers threw on.");
+        "muonroi.log.delivery_failures", "{failure}", "Records a sink failed to take, or batches it failed to flush; tag sink=required|observer.");
 
     static MLogMetrics()
     {
@@ -54,7 +54,10 @@ public static class MLogMetrics
 
     internal static void RecordDeliveryFailure(string sink) => DeliveryFailures.Add(1, new KeyValuePair<string, object?>("sink", sink));
 
-    internal static void Track(MuonroiLogQueue queue) => Queues.Enqueue(new WeakReference<MuonroiLogQueue>(queue));
+    internal static void Track(MuonroiLogQueue queue) => Queues.AddOrUpdate(queue, null);
+
+    /// <summary>Queues the pending gauge still tracks (test probe).</summary>
+    internal static int TrackedQueueCount => Queues.Count();
 
     internal static void Track(DiskBufferStore spool) => Spools.AddOrUpdate(spool, null);
 
@@ -72,12 +75,9 @@ public static class MLogMetrics
     private static long ObservePending()
     {
         long pending = 0;
-        foreach (WeakReference<MuonroiLogQueue> reference in Queues)
+        foreach (KeyValuePair<MuonroiLogQueue, object?> entry in Queues)
         {
-            if (reference.TryGetTarget(out MuonroiLogQueue? queue))
-            {
-                pending += queue.Pending;
-            }
+            pending += entry.Key.Pending;
         }
 
         return pending;
