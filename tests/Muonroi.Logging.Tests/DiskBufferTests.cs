@@ -44,7 +44,7 @@ public sealed class DiskBufferTests : IDisposable
         var store = new DiskBufferStore(_dir);
         store.WriteBatch([Event()]);
 
-        LogEvent recovered = Assert.Single(store.ReadAndCleanupOrphanedBuffers());
+        LogEvent recovered = Assert.Single(Assert.IsType<SpoolClaim>(store.TryClaimNext()).Events);
 
         Assert.Equal("O-42", recovered.Scope!["order.id"]);
         Assert.Contains("System.InvalidOperationException", recovered.Exception!.Message);
@@ -71,7 +71,7 @@ public sealed class DiskBufferTests : IDisposable
         string file = Directory.GetFiles(_dir, "*.logbuffer").Single();
         File.AppendAllText(file, "{not json" + Environment.NewLine);
 
-        Assert.Single(store.ReadAndCleanupOrphanedBuffers());
+        Assert.Single(Assert.IsType<SpoolClaim>(store.TryClaimNext()).Events);
         Assert.Contains("[Muonroi.Logging] DiskBuffer.ReadLine:", _diagnostics.ToString());
     }
 

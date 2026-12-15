@@ -219,35 +219,6 @@ public sealed class DiskBufferStore
         }
     }
 
-    /// <summary>
-    /// Reads and deletes orphaned buffer files from previous runs.
-    /// </summary>
-    public IEnumerable<LogEvent> ReadAndCleanupOrphanedBuffers()
-    {
-        if (!Directory.Exists(_bufferDirectory)) yield break;
-
-        string[] files = Directory.GetFiles(_bufferDirectory, "*.logbuffer");
-        foreach (string file in files)
-        {
-            List<LogEvent>? events = ReadFile(file);
-            if (events == null) continue;
-
-            foreach (LogEvent e in events)
-            {
-                yield return e;
-            }
-
-            try
-            {
-                File.Delete(file);
-            }
-            catch (Exception ex)
-            {
-                MLogSelfDiagnostics.Report("DiskBuffer.Delete", ex);
-            }
-        }
-    }
-
     private List<LogEvent>? ReadFile(string file)
     {
         var list = new List<LogEvent>();
