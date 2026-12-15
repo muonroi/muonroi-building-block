@@ -42,7 +42,8 @@ public interface IMuonroiLogQueue
     /// queue is full or completed; a rejected normal record is counted in <see cref="DroppedCount"/>.
     /// </summary>
     /// <param name="isPriority">Whether the record is a priority record (error, critical, audit).</param>
-    bool TryReserve(bool isPriority);
+    /// <param name="level">The record's level, used to tag the drop metric.</param>
+    bool TryReserve(bool isPriority, LogLevel level = LogLevel.None);
 
     /// <summary>
     /// Writes a record whose capacity was reserved with <see cref="TryReserve"/>. Returns <see langword="false"/> when

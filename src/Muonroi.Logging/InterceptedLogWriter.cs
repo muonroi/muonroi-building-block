@@ -57,7 +57,7 @@ public sealed class InterceptedLogWriter(
         // Admission before cost: decide priority and reserve capacity before any masking, serialization or scope
         // capture. Audit is read from the Muonroi ambient store (MLogCore.Audit pushes event.kind there).
         bool isPriority = level >= LogLevel.Error || IsAmbientAudit();
-        if (!_queue.TryReserve(isPriority))
+        if (!_queue.TryReserve(isPriority, level))
         {
             // A normal record is dropped (counted by the queue) without paying for capture.
             // A priority record must not be lost: capture it and spill it to disk.
@@ -126,17 +126,20 @@ public sealed class InterceptedLogWriter(
     {
         if (_diskBufferStore == null)
         {
+            MLogMetrics.RecordDropped(logEvent.Level, MLogMetrics.SpoolFull);
             return;
         }
 
         try
         {
             _diskBufferStore.WriteBatch([logEvent], "fallback_priority");
+            MLogMetrics.RecordSpilled();
         }
         catch (Exception ex)
         {
             // Last resort: the record is lost, but the caller must not crash.
             MLogSelfDiagnostics.Report("Writer.Spill", ex);
+            MLogMetrics.RecordDropped(logEvent.Level, MLogMetrics.SpoolFull);
         }
     }
 

@@ -76,7 +76,8 @@ public static class OtelSetup
                     .AddMeter(GrpcMeterName)
                     .AddMeter(MessageBusMeterName)
                     .AddMeter(DistributedCacheMeterName)
-                    .AddMeter(MuonroiMetrics.Meter.Name); // D-03 central meter
+                    .AddMeter(MuonroiMetrics.Meter.Name) // D-03 central meter
+                    .AddMeter(Muonroi.Logging.Diagnostics.MLogMetrics.MeterName); // logging pipeline drops/spills/replays
 
                 // Add discovered meters
                 foreach (var meter in meters)

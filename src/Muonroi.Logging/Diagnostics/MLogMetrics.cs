@@ -1,0 +1,74 @@
+using System.Diagnostics.Metrics;
+
+namespace Muonroi.Logging.Diagnostics;
+
+/// <summary>
+/// The <c>Muonroi.Logging</c> meter: what the logging pipeline dropped, spilled to disk, replayed and failed to deliver.
+/// Tags are bounded: <c>level</c> (trace, debug, info, warn, error, fatal, none) and <c>reason</c>
+/// (queue_full, completed, spool_full). Muonroi.Observability adds this meter to its OpenTelemetry setup.
+/// </summary>
+public static class MLogMetrics
+{
+    /// <summary>The meter name to add to an OpenTelemetry metrics pipeline.</summary>
+    public const string MeterName = "Muonroi.Logging";
+
+    internal const string QueueFull = "queue_full";
+    internal const string Completed = "completed";
+    internal const string SpoolFull = "spool_full";
+
+    private static readonly Meter Meter = new(MeterName, "1.0.0");
+    private static readonly ConcurrentQueue<WeakReference<MuonroiLogQueue>> Queues = new();
+
+    private static readonly Counter<long> Dropped = Meter.CreateCounter<long>(
+        "muonroi.log.dropped", "{record}", "Log records dropped by the pipeline.");
+
+    private static readonly Counter<long> Spilled = Meter.CreateCounter<long>(
+        "muonroi.log.spilled", "{record}", "Priority records written to the disk spool because the queue was full.");
+
+    private static readonly Counter<long> Replayed = Meter.CreateCounter<long>(
+        "muonroi.log.replayed", "{record}", "Records read back from the disk spool and delivered again.");
+
+    private static readonly Counter<long> DeliveryFailures = Meter.CreateCounter<long>(
+        "muonroi.log.delivery_failures", "{record}", "Records the providers threw on.");
+
+    static MLogMetrics()
+    {
+        Meter.CreateObservableGauge("muonroi.log.queue.pending", ObservePending, "{record}", "Records waiting in the log queue.");
+    }
+
+    internal static void RecordDropped(LogLevel level, string reason) =>
+        Dropped.Add(1, new KeyValuePair<string, object?>("level", LevelName(level)), new KeyValuePair<string, object?>("reason", reason));
+
+    internal static void RecordSpilled() => Spilled.Add(1);
+
+    internal static void RecordReplayed() => Replayed.Add(1);
+
+    internal static void RecordDeliveryFailure() => DeliveryFailures.Add(1);
+
+    internal static void Track(MuonroiLogQueue queue) => Queues.Enqueue(new WeakReference<MuonroiLogQueue>(queue));
+
+    private static long ObservePending()
+    {
+        long pending = 0;
+        foreach (WeakReference<MuonroiLogQueue> reference in Queues)
+        {
+            if (reference.TryGetTarget(out MuonroiLogQueue? queue))
+            {
+                pending += queue.Pending;
+            }
+        }
+
+        return pending;
+    }
+
+    private static string LevelName(LogLevel level) => level switch
+    {
+        LogLevel.Trace => "trace",
+        LogLevel.Debug => "debug",
+        LogLevel.Information => "info",
+        LogLevel.Warning => "warn",
+        LogLevel.Error => "error",
+        LogLevel.Critical => "fatal",
+        _ => "none"
+    };
+}

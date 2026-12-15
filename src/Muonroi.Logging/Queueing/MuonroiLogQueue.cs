@@ -28,7 +28,11 @@ public sealed class MuonroiLogQueue : IMuonroiLogQueue
             SingleReader = true, // LogBackgroundProcessor is the only reader
             SingleWriter = false
         });
+        MLogMetrics.Track(this);
     }
+
+    /// <summary>Records currently reserved or waiting in the queue.</summary>
+    internal long Pending => Volatile.Read(ref _normalCount) + (long)Volatile.Read(ref _priorityCount);
 
     /// <inheritdoc />
     public long DroppedCount => Interlocked.Read(ref _droppedCount);
@@ -37,18 +41,19 @@ public sealed class MuonroiLogQueue : IMuonroiLogQueue
     public bool TryEnqueue(LogEvent logEvent)
     {
         MGuard.NotNull(logEvent);
-        return TryReserve(logEvent.IsPriority) && Publish(logEvent);
+        return TryReserve(logEvent.IsPriority, logEvent.Level) && Publish(logEvent);
     }
 
     /// <inheritdoc />
-    public bool TryReserve(bool isPriority)
+    public bool TryReserve(bool isPriority, LogLevel level = LogLevel.None)
     {
-        if (!_completed && Reserve(isPriority))
+        bool completed = _completed;
+        if (!completed && Reserve(isPriority))
         {
             return true;
         }
 
-        CountRejected(isPriority);
+        CountRejected(isPriority, level, completed ? MLogMetrics.Completed : MLogMetrics.QueueFull);
         return false;
     }
 
@@ -63,7 +68,7 @@ public sealed class MuonroiLogQueue : IMuonroiLogQueue
 
         // Queue completed (host stopping) after the reservation: give the capacity back and count the drop.
         Release(logEvent.IsPriority);
-        CountRejected(logEvent.IsPriority);
+        CountRejected(logEvent.IsPriority, logEvent.Level, MLogMetrics.Completed);
         return false;
     }
 
@@ -100,12 +105,13 @@ public sealed class MuonroiLogQueue : IMuonroiLogQueue
         _channel.Writer.TryComplete();
     }
 
-    private void CountRejected(bool priority)
+    private void CountRejected(bool priority, LogLevel level, string reason)
     {
-        // Normal records are dropped here; a rejected priority record is spilled by the writer.
+        // Normal records are dropped here; a rejected priority record is spilled (and counted) by the writer.
         if (!priority)
         {
             Interlocked.Increment(ref _droppedCount);
+            MLogMetrics.RecordDropped(level, reason);
         }
     }
 

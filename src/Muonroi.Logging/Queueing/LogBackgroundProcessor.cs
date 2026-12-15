@@ -44,6 +44,7 @@ public sealed class LogBackgroundProcessor(
         foreach (LogEvent logEvent in _diskBuffer.ReadAndCleanupOrphanedBuffers())
         {
             ProcessLogEvent(logEvent);
+            MLogMetrics.RecordReplayed();
             // We do not return these to the pool as they were instantiated by JSON deserializer, not rented.
         }
     }
@@ -79,6 +80,7 @@ public sealed class LogBackgroundProcessor(
         {
             // Sink failed (e.g. invalid format or disconnected provider). Keep the processor alive, but say so.
             MLogSelfDiagnostics.Report("Processor.Write", ex);
+            MLogMetrics.RecordDeliveryFailure();
         }
     }
 
