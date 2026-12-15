@@ -138,19 +138,14 @@ public sealed class InterceptedLogWriter(
             return false;
         }
 
-        try
+        // WriteBatch never throws: past the cap or on an IO failure it reports and counts the drop itself.
+        if (!_diskBufferStore.WriteBatch([logEvent], "fallback_priority"))
         {
-            _diskBufferStore.WriteBatch([logEvent], "fallback_priority");
-            MLogMetrics.RecordSpilled();
-            return true;
-        }
-        catch (Exception ex)
-        {
-            // Last resort: the record is lost, but the caller must not crash.
-            MLogSelfDiagnostics.Report("Writer.Spill", ex);
-            MLogMetrics.RecordDropped(logEvent.Level, MLogMetrics.SpoolFailed);
             return false;
         }
+
+        MLogMetrics.RecordSpilled();
+        return true;
     }
 
     private static bool IsAmbientAudit()

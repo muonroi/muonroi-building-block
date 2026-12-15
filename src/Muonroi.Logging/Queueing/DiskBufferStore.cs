@@ -1,3 +1,7 @@
+using System.Text.Json.Nodes;
+using Muonroi.Logging.Diagnostics;
+using Muonroi.Logging.Payload;
+
 namespace Muonroi.Logging.Queueing;
 
 /// <summary>
@@ -10,7 +14,12 @@ public sealed class DiskBufferStore
 
     private readonly string _bufferDirectory;
     private readonly JsonSerializerOptions _jsonOptions;
+    private const string JsonMarker = "$mlog.json";
+
     private readonly object _writeLock = new();
+    private readonly long _maxBytes;
+    private long _bytes;
+    private int _capReported;
 
     private sealed class BufferedLogEventDto
     {
@@ -18,7 +27,8 @@ public sealed class DiskBufferStore
         public LogLevel Level { get; set; }
         public string CategoryName { get; set; } = string.Empty;
         public string MessageTemplate { get; set; } = string.Empty;
-        public string[] Properties { get; set; } = [];
+        public JsonNode?[] Properties { get; set; } = [];
+        public bool? IsPriority { get; set; }
         public string? ExceptionString { get; set; }
         public string? ExceptionType { get; set; }
         public Dictionary<string, string?>? Scope { get; set; }
@@ -27,10 +37,13 @@ public sealed class DiskBufferStore
     /// Initializes a new instance of the <see cref="DiskBufferStore"/> class.
     /// </summary>
     /// <param name="bufferDirectory">The directory to store log buffers. Defaults to `.logbuffer`.</param>
-    public DiskBufferStore(string? bufferDirectory = null)
+    /// <param name="maxBytes">The spool size cap. Past it, records are dropped and counted as
+    /// <c>muonroi.log.dropped{reason=spool_full}</c>. Defaults to 64 MiB.</param>
+    public DiskBufferStore(string? bufferDirectory = null, long maxBytes = 64 * 1024 * 1024)
     {
         _bufferDirectory = bufferDirectory ?? Path.Combine(AppContext.BaseDirectory, ".logbuffer");
-        
+        _maxBytes = maxBytes;
+
         if (!Directory.Exists(_bufferDirectory))
         {
             Directory.CreateDirectory(_bufferDirectory);
@@ -41,48 +54,133 @@ public sealed class DiskBufferStore
             DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
             WriteIndented = false
         };
+
+        _bytes = Directory.GetFiles(_bufferDirectory, "*" + BufferExtension + "*").Sum(f => new FileInfo(f).Length);
     }
 
     /// <summary>
-    /// Synchronously writes a batch of log events to a new buffer file.
-    /// Typically used during shutdown drain when async is not reliable.
+    /// Synchronously writes a batch of log events to a new buffer file. Returns <see langword="false"/> when nothing was
+    /// written: the spool is at its size cap (<c>spool_full</c>) or the write failed (<c>spool_failed</c>); both are
+    /// counted on <c>muonroi.log.dropped</c> per event and reported to stderr.
     /// </summary>
-    public void WriteBatch(IReadOnlyCollection<LogEvent> events, string prefix = "drain")
+    public bool WriteBatch(IReadOnlyCollection<LogEvent> events, string prefix = "drain")
     {
-        if (events.Count == 0) return;
+        if (events.Count == 0) return true;
 
-        string filePath = Path.Combine(_bufferDirectory, $"{prefix}_{DateTimeOffset.UtcNow:yyyyMMdd_HHmmss_ffff}_{Guid.NewGuid():N}.logbuffer");
-        
+        if (Interlocked.Read(ref _bytes) >= _maxBytes)
+        {
+            if (Interlocked.Exchange(ref _capReported, 1) == 0)
+            {
+                MLogSelfDiagnostics.Report("DiskBuffer.Cap", new IOException(
+                    $"Disk buffer '{_bufferDirectory}' reached its {_maxBytes}-byte cap; records are dropped until it drains."));
+            }
+
+            CountDropped(events, MLogMetrics.SpoolFull);
+            return false;
+        }
+
+        string filePath = Path.Combine(_bufferDirectory, $"{prefix}_{DateTimeOffset.UtcNow:yyyyMMdd_HHmmss_ffff}_{Guid.NewGuid():N}{BufferExtension}");
+
         try
         {
             lock (_writeLock)
             {
-                using var stream = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                using var writer = new StreamWriter(stream);
-                
-                foreach (LogEvent logEvent in events)
+                using (var stream = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(stream))
                 {
-                    var dto = new BufferedLogEventDto
+                    foreach (LogEvent logEvent in events)
                     {
-                        Timestamp = logEvent.Timestamp,
-                        Level = logEvent.Level,
-                        CategoryName = logEvent.CategoryName,
-                        MessageTemplate = logEvent.MessageTemplate,
-                        Properties = logEvent.Properties.Select(p => p?.ToString() ?? string.Empty).ToArray(),
-                        ExceptionString = logEvent.Exception?.ToString(),
-                        ExceptionType = logEvent.Exception?.GetType().FullName,
-                        Scope = logEvent.Scope?.ToDictionary(p => p.Key, p => p.Value?.ToString(), StringComparer.Ordinal)
-                    };
-                    
-                    string json = JsonSerializer.Serialize(dto, _jsonOptions);
-                    writer.WriteLine(json);
+                        var dto = new BufferedLogEventDto
+                        {
+                            Timestamp = logEvent.Timestamp,
+                            Level = logEvent.Level,
+                            CategoryName = logEvent.CategoryName,
+                            MessageTemplate = logEvent.MessageTemplate,
+                            Properties = logEvent.Properties.Select(ToNode).ToArray(),
+                            IsPriority = logEvent.IsPriority,
+                            ExceptionString = logEvent.Exception?.ToString(),
+                            ExceptionType = logEvent.Exception?.GetType().FullName,
+                            Scope = logEvent.Scope?.ToDictionary(p => p.Key, p => p.Value?.ToString(), StringComparer.Ordinal)
+                        };
+
+                        string json = JsonSerializer.Serialize(dto, _jsonOptions);
+                        writer.WriteLine(json);
+                    }
                 }
+
+                Interlocked.Add(ref _bytes, new FileInfo(filePath).Length);
             }
+
+            return true;
         }
         catch (Exception ex)
         {
-            // Failsafe: report instead of crashing the caller.
+            // Failsafe: report and count instead of crashing the caller.
             MLogSelfDiagnostics.Report("DiskBuffer.Write", new IOException($"Failed to write disk buffer '{filePath}'.", ex));
+            CountDropped(events, MLogMetrics.SpoolFailed);
+            return false;
+        }
+    }
+
+    private static void CountDropped(IReadOnlyCollection<LogEvent> events, string reason)
+    {
+        foreach (LogEvent logEvent in events)
+        {
+            MLogMetrics.RecordDropped(logEvent.Level, reason);
+        }
+    }
+
+    // string, number and bool stay native; MLogJson is kept raw under a marker; anything else becomes text.
+    private static JsonNode? ToNode(object? value)
+    {
+        switch (value)
+        {
+            case null:
+                return null;
+            case string s:
+                return JsonValue.Create(s);
+            case bool b:
+                return JsonValue.Create(b);
+            case int or long or short or byte or sbyte or ushort or uint:
+                return JsonValue.Create(Convert.ToInt64(value, CultureInfo.InvariantCulture));
+            case ulong or float or double or decimal:
+                return JsonValue.Create(Convert.ToDouble(value, CultureInfo.InvariantCulture));
+            case MLogJson json:
+                try
+                {
+                    return new JsonObject { [JsonMarker] = JsonNode.Parse(json.Json) };
+                }
+                catch (JsonException ex)
+                {
+                    MLogSelfDiagnostics.Report("DiskBuffer.JsonProperty", ex);
+                    return JsonValue.Create(json.Json);
+                }
+
+            default:
+                return JsonValue.Create(value.ToString() ?? string.Empty);
+        }
+    }
+
+    private static object? FromNode(JsonNode? node)
+    {
+        switch (node)
+        {
+            case null:
+                return null;
+            case JsonObject obj when obj.Count == 1 && obj.TryGetPropertyValue(JsonMarker, out JsonNode? raw):
+                return new MLogJson(raw?.ToJsonString() ?? "null");
+            case JsonValue value:
+                return value.GetValueKind() switch
+                {
+                    JsonValueKind.String => value.GetValue<string>(),
+                    JsonValueKind.True => true,
+                    JsonValueKind.False => false,
+                    // Cast each branch: a bare conditional would widen the long to double.
+                    JsonValueKind.Number => value.TryGetValue(out long l) ? (object)l : value.GetValue<double>(),
+                    _ => value.ToJsonString()
+                };
+            default:
+                return node.ToJsonString();
         }
     }
 
@@ -131,7 +229,12 @@ public sealed class DiskBufferStore
         MGuard.NotNull(claim);
         try
         {
+            long length = new FileInfo(claim.Path).Length;
             File.Delete(claim.Path);
+            if (Interlocked.Add(ref _bytes, -length) < _maxBytes)
+            {
+                Volatile.Write(ref _capReported, 0);
+            }
         }
         catch (Exception ex)
         {
@@ -247,10 +350,10 @@ public sealed class DiskBufferStore
                         Level = dto.Level,
                         CategoryName = dto.CategoryName,
                         MessageTemplate = dto.MessageTemplate,
-                        Properties = dto.Properties.Cast<object?>().ToArray(),
+                        Properties = dto.Properties.Select(FromNode).ToArray(),
                         Exception = dto.ExceptionString != null ? new Exception($"Recovered {dto.ExceptionType}: {dto.ExceptionString}") : null,
                         Scope = dto.Scope?.ToDictionary(p => p.Key, p => (object?)p.Value, StringComparer.Ordinal),
-                        IsPriority = dto.Level >= LogLevel.Error
+                        IsPriority = dto.IsPriority ?? dto.Level >= LogLevel.Error
                     });
                 }
             }
