@@ -22,8 +22,6 @@ public sealed class MEcsConsoleFormatter : ConsoleFormatter, IDisposable
     /// <summary>The formatter name to set in <see cref="ConsoleLoggerOptions.FormatterName"/>.</summary>
     public const string FormatterName = "muonroi-ecs";
 
-    private const string TextScopeKey = "scope";
-    private const string OriginalFormat = "{OriginalFormat}";
 
     private readonly MLogMasker _masker;
     private readonly IDisposable? _reload;
@@ -45,47 +43,8 @@ public sealed class MEcsConsoleFormatter : ConsoleFormatter, IDisposable
     public override void Write<TState>(in LogEntry<TState> logEntry, IExternalScopeProvider? scopeProvider, TextWriter textWriter)
     {
         MGuard.NotNull(textWriter);
-        var properties = new List<KeyValuePair<string, object?>>();
-        List<string>? textScopes = null;
-        scopeProvider?.ForEachScope((scope, _) =>
-        {
-            if (scope is IEnumerable<KeyValuePair<string, object?>> pairs)
-            {
-                foreach (KeyValuePair<string, object?> pair in pairs)
-                {
-                    // A scope's template is not the record's template.
-                    if (pair.Key != OriginalFormat)
-                    {
-                        properties.Add(pair);
-                    }
-                }
-            }
-            else if (scope is IEnumerable<KeyValuePair<string, string?>> texts)
-            {
-                foreach (KeyValuePair<string, string?> pair in texts)
-                {
-                    properties.Add(new(pair.Key, pair.Value));
-                }
-            }
-            else if (scope != null)
-            {
-                (textScopes ??= []).Add(Convert.ToString(scope, CultureInfo.InvariantCulture) ?? string.Empty);
-            }
-        }, properties);
-
-        if (textScopes != null)
-        {
-            properties.Add(new(TextScopeKey, string.Join(" => ", textScopes)));
-        }
-
-        // State last: message args win over scope values with the same key.
-        if (logEntry.State is IEnumerable<KeyValuePair<string, object?>> state)
-        {
-            properties.AddRange(state);
-        }
-
-        string message = logEntry.Formatter?.Invoke(logEntry.State, logEntry.Exception) ?? string.Empty;
-        var record = new MEcsLogRecord(DateTimeOffset.UtcNow, logEntry.LogLevel, logEntry.Category, message, null, logEntry.Exception, properties);
+        MEcsLogRecord record = MEcsMelRecord.Create(
+            DateTimeOffset.UtcNow, logEntry.LogLevel, logEntry.Category, logEntry.State, logEntry.Exception, logEntry.Formatter, scopeProvider);
         textWriter.Write(_writer.Format(record));
         textWriter.WriteLine();
     }
