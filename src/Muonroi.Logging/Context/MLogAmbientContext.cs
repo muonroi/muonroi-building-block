@@ -18,6 +18,21 @@ internal static class MLogAmbientContext
         return new PopScope(node);
     }
 
+    /// <summary>Reads one key from the live ambient scopes, newest first, without copying them.</summary>
+    public static bool TryGetValue(string key, out object? value)
+    {
+        for (Node? node = CurrentNode.Value; node is not null; node = node.Parent)
+        {
+            if (!node.IsDisposed && node.Properties.TryGetValue(key, out value))
+            {
+                return true;
+            }
+        }
+
+        value = null;
+        return false;
+    }
+
     /// <summary>Copies every active property into <paramref name="target"/>, outer scopes first so inner values win.</summary>
     public static void CopyTo(IDictionary<string, object?> target)
     {

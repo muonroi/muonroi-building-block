@@ -21,80 +21,127 @@ public sealed class InterceptedLogWriter(
     /// <inheritdoc />
     public void Write(string categoryName, LogLevel level, ILogger logger, string messageTemplate, params object?[] properties)
     {
-        if (!logger.IsEnabled(level))
-        {
-            return;
-        }
-
-        // Mask and detach on the calling thread, in both modes.
-        object?[] detached = MLogDetach.Args(messageTemplate, properties, _masker, _serializer);
-        string template = _masker.MaskTemplate(messageTemplate);
-        if (_queue == null || _logEventPool == null)
-        {
-            logger.Log(level, template, detached);
-            return;
-        }
-
-        Enqueue(categoryName, level, null, template, detached);
+        WriteCore(categoryName, level, logger, null, messageTemplate, properties);
     }
 
     /// <inheritdoc />
     public void Write(string categoryName, LogLevel level, ILogger logger, Exception exception, string messageTemplate, params object?[] properties)
     {
+        WriteCore(categoryName, level, logger, exception, messageTemplate, properties);
+    }
+
+    private void WriteCore(string categoryName, LogLevel level, ILogger logger, Exception? exception, string messageTemplate, object?[] properties)
+    {
         if (!logger.IsEnabled(level))
         {
             return;
         }
 
-        object?[] detached = MLogDetach.Args(messageTemplate, properties, _masker, _serializer);
-        string template = _masker.MaskTemplate(messageTemplate);
         if (_queue == null || _logEventPool == null)
         {
-            logger.Log(level, exception, template, detached);
+            // Sync mode: mask and detach on the calling thread, then hand the record to the providers.
+            object?[] detached = MLogDetach.Args(messageTemplate, properties, _masker, _serializer);
+            string template = _masker.MaskTemplate(messageTemplate);
+            if (exception != null)
+            {
+                logger.Log(level, exception, template, detached);
+            }
+            else
+            {
+                logger.Log(level, template, detached);
+            }
+
             return;
         }
 
-        Enqueue(categoryName, level, exception, template, detached);
+        // Admission before cost: decide priority and reserve capacity before any masking, serialization or scope
+        // capture. Audit is read from the Muonroi ambient store (MLogCore.Audit pushes event.kind there).
+        bool isPriority = level >= LogLevel.Error || IsAmbientAudit();
+        if (!_queue.TryReserve(isPriority))
+        {
+            // A normal record is dropped (counted by the queue) without paying for capture.
+            // A priority record must not be lost: capture it and spill it to disk.
+            if (isPriority)
+            {
+                LogEvent? spilled = TryCapture(categoryName, level, exception, messageTemplate, properties, isPriority);
+                if (spilled != null)
+                {
+                    Spill(spilled);
+                    _logEventPool.Return(spilled);
+                }
+            }
+
+            return;
+        }
+
+        LogEvent? logEvent = TryCapture(categoryName, level, exception, messageTemplate, properties, isPriority);
+        if (logEvent == null)
+        {
+            _queue.CancelReservation(isPriority);
+            return;
+        }
+
+        if (!_queue.Publish(logEvent))
+        {
+            // The queue completed between reservation and publish (host stopping).
+            if (isPriority)
+            {
+                Spill(logEvent);
+            }
+
+            _logEventPool.Return(logEvent);
+        }
     }
 
-    private void Enqueue(string categoryName, LogLevel level, Exception? exception, string messageTemplate, object?[] properties)
+    /// <summary>
+    /// Masks, detaches and snapshots the record on the calling thread. Returns <see langword="null"/> (after reporting)
+    /// when capture fails, so a broken scope or argument never turns a log call into a throw.
+    /// </summary>
+    private LogEvent? TryCapture(string categoryName, LogLevel level, Exception? exception, string messageTemplate, object?[] properties, bool isPriority)
     {
-        LogEvent logEvent = MGuard.NotNull(_logEventPool).Get();
-        logEvent.CategoryName = categoryName;
-        logEvent.Level = level;
-        logEvent.Exception = exception;
-        logEvent.MessageTemplate = messageTemplate;
-        logEvent.Timestamp = DateTimeOffset.UtcNow;
-        logEvent.Properties = properties;
-        // Snapshot on the calling thread: the background processor cannot read AsyncLocal scopes.
-        logEvent.Scope = MLogDetach.Scope(LogScopeSnapshot.Capture(_scopeCapture, logEvent.Timestamp), _masker, _serializer);
-        logEvent.IsPriority = level >= LogLevel.Error || IsAudit(logEvent.Scope);
+        ObjectPool<LogEvent> pool = MGuard.NotNull(_logEventPool);
+        LogEvent logEvent = pool.Get();
+        try
+        {
+            logEvent.CategoryName = categoryName;
+            logEvent.Level = level;
+            logEvent.Exception = exception;
+            logEvent.MessageTemplate = _masker.MaskTemplate(messageTemplate);
+            logEvent.Timestamp = DateTimeOffset.UtcNow;
+            logEvent.Properties = MLogDetach.Args(messageTemplate, properties, _masker, _serializer);
+            // Snapshot on the calling thread: the background processor cannot read AsyncLocal scopes.
+            logEvent.Scope = MLogDetach.Scope(LogScopeSnapshot.Capture(_scopeCapture, logEvent.Timestamp), _masker, _serializer);
+            logEvent.IsPriority = isPriority;
+            return logEvent;
+        }
+        catch (Exception ex)
+        {
+            MLogSelfDiagnostics.Report("Writer.Capture", ex);
+            pool.Return(logEvent);
+            return null;
+        }
+    }
 
-        if (MGuard.NotNull(_queue).TryEnqueue(logEvent))
+    private void Spill(LogEvent logEvent)
+    {
+        if (_diskBufferStore == null)
         {
             return;
         }
 
-        // Normal records rejected by a full queue are dropped and counted by the queue (no disk spam).
-        // Priority records must not be lost: spill them to disk synchronously.
-        if (logEvent.IsPriority && _diskBufferStore != null)
+        try
         {
-            try
-            {
-                _diskBufferStore.WriteBatch([logEvent], "fallback_priority");
-            }
-            catch (Exception ex)
-            {
-                // Last resort: the record is lost, but the caller must not crash.
-                MLogSelfDiagnostics.Report("Writer.Spill", ex);
-            }
+            _diskBufferStore.WriteBatch([logEvent], "fallback_priority");
         }
-
-        MGuard.NotNull(_logEventPool).Return(logEvent);
+        catch (Exception ex)
+        {
+            // Last resort: the record is lost, but the caller must not crash.
+            MLogSelfDiagnostics.Report("Writer.Spill", ex);
+        }
     }
 
-    private static bool IsAudit(IReadOnlyDictionary<string, object?> scope)
+    private static bool IsAmbientAudit()
     {
-        return scope.TryGetValue(LogPropertyConventions.EventKind, out object? kind) && kind is "audit";
+        return MLogAmbientContext.TryGetValue(LogPropertyConventions.EventKind, out object? kind) && kind is "audit";
     }
 }
