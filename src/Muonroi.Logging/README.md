@@ -165,6 +165,24 @@ builder.Services.Configure<MLogPayloadOptions>(o => o.MaxBytes = 32_768);
 
 Known limit: state passed straight to `ILogger.BeginScope(...)` (not through `IMLog`/`IMLogContext`) reaches providers unmasked in sync mode. In async mode it is masked when the record is queued.
 
+## Admission & metrics
+
+In async mode the writer first decides whether a record is priority (level Error or higher, or an `Audit` record) and reserves queue capacity. Only after a reservation succeeds does it mask, serialize and capture scopes. When the queue is full:
+- **Normal records** are dropped and counted, without paying for capture.
+- **Priority records** are captured and spilled to the disk buffer.
+
+A capture failure, such as a scope whose `ToString()` throws, is reported to stderr and gives its reservation back. The log call never throws.
+
+The meter **`Muonroi.Logging`** is added to the OpenTelemetry metrics pipeline by `Muonroi.Observability`. Its tags come from fixed sets only.
+
+| Instrument | Kind | Tags | Meaning |
+|---|---|---|---|
+| `muonroi.log.dropped` | counter | `level` (trace…fatal), `reason` (`queue_full`, `completed`, `spool_full`) | Records lost by the pipeline |
+| `muonroi.log.spilled` | counter | | Priority records written to the disk buffer because the queue was full |
+| `muonroi.log.replayed` | counter | | Records read back from the disk buffer |
+| `muonroi.log.delivery_failures` | counter | | Records a provider threw on |
+| `muonroi.log.queue.pending` | gauge | | Records waiting in the queue |
+
 ## Exception policy & one owner per failure
 
 `MExceptionLogPolicy.Decide(exception, cancellationExpected)` gives every exception one level, ECS outcome and kind. Single-inner `AggregateException` and `TargetInvocationException` wrappers are unwrapped first.
