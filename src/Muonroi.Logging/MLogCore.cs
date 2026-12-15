@@ -149,12 +149,25 @@ internal sealed class MLogCore(
             return;
         }
 
+        bool written;
         using (BeginExecutionScope(exception))
         {
-            _writer.Write(_categoryName, level, _inner, exception, messageTemplate, args);
+            if (_writer is InterceptedLogWriter interceptedWriter)
+            {
+                written = interceptedWriter.TryWrite(_categoryName, level, _inner, exception, messageTemplate, args);
+            }
+            else
+            {
+                _writer.Write(_categoryName, level, _inner, exception, messageTemplate, args);
+                written = true;
+            }
         }
 
-        lease.Complete();
+        // Only a failure that was actually written (or spilled) is owned; a dropped one stays reportable.
+        if (written)
+        {
+            lease.Complete();
+        }
     }
 
     private void RecordTrace(string level, string template, object?[] args, Exception? ex = null)

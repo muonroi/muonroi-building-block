@@ -43,19 +43,28 @@ public sealed class MLogScopeCaptureProvider : ILoggerProvider, ISupportExternal
         List<string>? unstructured = null;
         provider.ForEachScope((state, dictionary) =>
         {
-            if (state is IEnumerable<KeyValuePair<string, object?>> pairs)
+            try
             {
-                foreach (KeyValuePair<string, object?> pair in pairs)
+                if (state is IEnumerable<KeyValuePair<string, object?>> pairs)
                 {
-                    if (pair.Key != OriginalFormatKey)
+                    foreach (KeyValuePair<string, object?> pair in pairs)
                     {
-                        dictionary[pair.Key] = pair.Value;
+                        if (pair.Key != OriginalFormatKey)
+                        {
+                            dictionary[pair.Key] = pair.Value;
+                        }
                     }
                 }
+                else if (state is not null)
+                {
+                    (unstructured ??= []).Add(state.ToString() ?? string.Empty);
+                }
             }
-            else if (state is not null)
+            catch (Exception ex)
             {
-                (unstructured ??= []).Add(state.ToString() ?? string.Empty);
+                // A broken scope (throwing ToString or enumerator) must not cost the record: keep a placeholder.
+                MLogSelfDiagnostics.Report("ScopeCapture.Scope", ex);
+                (unstructured ??= []).Add($"[scope ToString failed: {state?.GetType().FullName}]");
             }
         }, target);
 

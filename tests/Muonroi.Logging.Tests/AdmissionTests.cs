@@ -68,9 +68,10 @@ public class AdmissionTests
     }
 
     [Fact]
-    public void Reservation_ReleasedWhenCaptureThrows()
+    public void ThrowingScope_DoesNotThrow_AndRecordIsKept()
     {
-        var (sp, queue) = Build(normal: 1, priority: 1);
+        // A scope whose ToString() throws is degraded to a placeholder, so capture no longer fails on it.
+        var (sp, queue) = Build(normal: 2, priority: 1);
         IMLog<AdmissionTests> log = sp.GetRequiredService<IMLog<AdmissionTests>>();
         ILogger plain = sp.GetRequiredService<ILogger<AdmissionTests>>();
 
@@ -83,6 +84,6 @@ public class AdmissionTests
         log.Info("next");
 
         Assert.Null(thrown);
-        Assert.Equal("next", Assert.Single(queue.Drain()).MessageTemplate);
+        Assert.Equal(new[] { "capture fails", "next" }, queue.Drain().Select(e => e.MessageTemplate).ToArray());
     }
 }

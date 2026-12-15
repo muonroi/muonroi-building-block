@@ -171,13 +171,13 @@ In async mode the writer first decides whether a record is priority (level Error
 - **Normal records** are dropped and counted, without paying for capture.
 - **Priority records** are captured and spilled to the disk buffer.
 
-A capture failure, such as a scope whose `ToString()` throws, is reported to stderr and gives its reservation back. The log call never throws.
+A scope whose `ToString()` throws is kept as a placeholder (`[scope ToString failed: <type>]`) and reported to stderr, so the record is still written. Any other capture failure is reported, counted (`capture_failed`) and gives its reservation back. The log call never throws.
 
 The meter **`Muonroi.Logging`** is added to the OpenTelemetry metrics pipeline by `Muonroi.Observability`. Its tags come from fixed sets only.
 
 | Instrument | Kind | Tags | Meaning |
 |---|---|---|---|
-| `muonroi.log.dropped` | counter | `level` (trace…fatal), `reason` (`queue_full`, `completed`, `spool_full`) | Records lost by the pipeline |
+| `muonroi.log.dropped` | counter | `level` (trace…fatal), `reason` (`queue_full`, `completed`, `spool_full`, `spool_unavailable` = no disk buffer registered, `spool_failed` = disk write threw, `capture_failed`) | Records lost by the pipeline |
 | `muonroi.log.spilled` | counter | | Priority records written to the disk buffer because the queue was full |
 | `muonroi.log.replayed` | counter | | Records read back from the disk buffer |
 | `muonroi.log.delivery_failures` | counter | | Records a provider threw on |

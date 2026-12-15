@@ -21,20 +21,25 @@ public sealed class InterceptedLogWriter(
     /// <inheritdoc />
     public void Write(string categoryName, LogLevel level, ILogger logger, string messageTemplate, params object?[] properties)
     {
-        WriteCore(categoryName, level, logger, null, messageTemplate, properties);
+        _ = TryWrite(categoryName, level, logger, null, messageTemplate, properties);
     }
 
     /// <inheritdoc />
     public void Write(string categoryName, LogLevel level, ILogger logger, Exception exception, string messageTemplate, params object?[] properties)
     {
-        WriteCore(categoryName, level, logger, exception, messageTemplate, properties);
+        _ = TryWrite(categoryName, level, logger, exception, messageTemplate, properties);
     }
 
-    private void WriteCore(string categoryName, LogLevel level, ILogger logger, Exception? exception, string messageTemplate, object?[] properties)
+    /// <summary>
+    /// Writes the record and says whether it was kept: written (sync), queued, or spilled to disk. Returns
+    /// <see langword="false"/> when the record was filtered out or dropped, so a caller can avoid marking a failure as
+    /// written (one owner per failure) when nothing was written.
+    /// </summary>
+    internal bool TryWrite(string categoryName, LogLevel level, ILogger logger, Exception? exception, string messageTemplate, object?[] properties)
     {
         if (!logger.IsEnabled(level))
         {
-            return;
+            return false;
         }
 
         if (_queue == null || _logEventPool == null)
@@ -51,7 +56,7 @@ public sealed class InterceptedLogWriter(
                 logger.Log(level, template, detached);
             }
 
-            return;
+            return true;
         }
 
         // Admission before cost: decide priority and reserve capacity before any masking, serialization or scope
@@ -61,36 +66,38 @@ public sealed class InterceptedLogWriter(
         {
             // A normal record is dropped (counted by the queue) without paying for capture.
             // A priority record must not be lost: capture it and spill it to disk.
-            if (isPriority)
+            if (!isPriority)
             {
-                LogEvent? spilled = TryCapture(categoryName, level, exception, messageTemplate, properties, isPriority);
-                if (spilled != null)
-                {
-                    Spill(spilled);
-                    _logEventPool.Return(spilled);
-                }
+                return false;
             }
 
-            return;
+            LogEvent? spilled = TryCapture(categoryName, level, exception, messageTemplate, properties, isPriority);
+            if (spilled == null)
+            {
+                return false;
+            }
+
+            bool kept = Spill(spilled);
+            _logEventPool.Return(spilled);
+            return kept;
         }
 
         LogEvent? logEvent = TryCapture(categoryName, level, exception, messageTemplate, properties, isPriority);
         if (logEvent == null)
         {
             _queue.CancelReservation(isPriority);
-            return;
+            return false;
         }
 
-        if (!_queue.Publish(logEvent))
+        if (_queue.Publish(logEvent))
         {
-            // The queue completed between reservation and publish (host stopping).
-            if (isPriority)
-            {
-                Spill(logEvent);
-            }
-
-            _logEventPool.Return(logEvent);
+            return true;
         }
+
+        // The queue completed between reservation and publish (host stopping).
+        bool spilledOnStop = isPriority && Spill(logEvent);
+        _logEventPool.Return(logEvent);
+        return spilledOnStop;
     }
 
     /// <summary>
@@ -117,29 +124,32 @@ public sealed class InterceptedLogWriter(
         catch (Exception ex)
         {
             MLogSelfDiagnostics.Report("Writer.Capture", ex);
+            MLogMetrics.RecordDropped(level, MLogMetrics.CaptureFailed);
             pool.Return(logEvent);
             return null;
         }
     }
 
-    private void Spill(LogEvent logEvent)
+    private bool Spill(LogEvent logEvent)
     {
         if (_diskBufferStore == null)
         {
-            MLogMetrics.RecordDropped(logEvent.Level, MLogMetrics.SpoolFull);
-            return;
+            MLogMetrics.RecordDropped(logEvent.Level, MLogMetrics.SpoolUnavailable);
+            return false;
         }
 
         try
         {
             _diskBufferStore.WriteBatch([logEvent], "fallback_priority");
             MLogMetrics.RecordSpilled();
+            return true;
         }
         catch (Exception ex)
         {
             // Last resort: the record is lost, but the caller must not crash.
             MLogSelfDiagnostics.Report("Writer.Spill", ex);
-            MLogMetrics.RecordDropped(logEvent.Level, MLogMetrics.SpoolFull);
+            MLogMetrics.RecordDropped(logEvent.Level, MLogMetrics.SpoolFailed);
+            return false;
         }
     }
 

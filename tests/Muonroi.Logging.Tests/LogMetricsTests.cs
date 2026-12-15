@@ -25,7 +25,7 @@ public sealed class LogMetricsCollection
 public sealed class LogMetricsTests : IDisposable
 {
     private static readonly HashSet<string> Levels = ["trace", "debug", "info", "warn", "error", "fatal", "none"];
-    private static readonly HashSet<string> Reasons = ["queue_full", "completed", "spool_full"];
+    private static readonly HashSet<string> Reasons = ["queue_full", "completed", "spool_full", "spool_unavailable", "spool_failed", "capture_failed"];
 
     private readonly MeterListener _listener = new();
     private readonly ConcurrentQueue<(string Instrument, long Value, Dictionary<string, string?> Tags)> _measurements = new();
@@ -103,6 +103,20 @@ public sealed class LogMetricsTests : IDisposable
         {
             Directory.Delete(dir, recursive: true);
         }
+    }
+
+    [Fact]
+    public void PriorityRejected_WithoutSpool_CountedAsSpoolUnavailable()
+    {
+        var queue = new MuonroiLogQueue(10, 0);
+        var pool = new Microsoft.Extensions.ObjectPool.DefaultObjectPool<Muonroi.Logging.Abstractions.Models.LogEvent>(
+            new LogEventPooledObjectPolicy());
+        var writer = new InterceptedLogWriter(queue, pool, diskBufferStore: null);
+        ILogger logger = LoggerFactory.Create(b => b.SetMinimumLevel(LogLevel.Trace).AddProvider(new CapturingLoggerProvider())).CreateLogger("t");
+
+        writer.Write("t", LogLevel.Error, logger, new InvalidOperationException("x"), "no spool");
+
+        Assert.Equal(1, Sum("muonroi.log.dropped", "error", "spool_unavailable"));
     }
 
     [Fact]
