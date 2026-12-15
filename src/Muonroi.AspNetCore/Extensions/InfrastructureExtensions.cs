@@ -153,6 +153,9 @@ public static class InfrastructureExtensions
     public static IApplicationBuilder UseDefaultMiddleware(this IApplicationBuilder app)
     {
         MGuard.NotNull(app);
+
+        // Outermost: catches failures of the middleware below that are not inside MExceptionMiddleware's boundary.
+        _ = app.UseMuonroiExceptionHandler();
         IOptions<MultiTenantConfigs>? tenantOptions = app.ApplicationServices.GetService<IOptions<MultiTenantConfigs>>();
         if (tenantOptions?.Value.Enabled == true)
         {
@@ -219,9 +222,36 @@ public static class InfrastructureExtensions
                 string.Join(", ", serverAddresses), swagger);
         });
 
-        _ = app.UseExceptionHandler(exceptionHandlerApp => exceptionHandlerApp.Run(WriteExceptionHandlerResponseAsync));
+        _ = app.UseMuonroiExceptionHandler();
         return app;
     }
+
+    /// <summary>
+    /// Adds ASP.NET Core's exception handler with the Muonroi response mapping, once per pipeline.
+    /// <see cref="UseDefaultMiddleware"/> adds it first, outside <see cref="MExceptionMiddleware"/>, so endpoint
+    /// exceptions (MVC and minimal APIs) reach the Muonroi middleware: one record at the exception policy level.
+    /// The handler then only answers failures of the middleware registered before the Muonroi exception middleware.
+    /// </summary>
+    /// <param name="app">The application builder.</param>
+    /// <returns>The same builder.</returns>
+    public static IApplicationBuilder UseMuonroiExceptionHandler(this IApplicationBuilder app)
+    {
+        MGuard.NotNull(app);
+        if (app.Properties.ContainsKey(ExceptionHandlerMarker))
+        {
+            return app;
+        }
+
+        app.Properties[ExceptionHandlerMarker] = true;
+        return app.UseExceptionHandler(new ExceptionHandlerOptions
+        {
+            ExceptionHandler = WriteExceptionHandlerResponseAsync,
+            // A mapped 404 (KeyNotFoundException) is a real answer; by default ASP.NET Core rethrows it.
+            AllowStatusCode404Response = true
+        });
+    }
+
+    private const string ExceptionHandlerMarker = "Muonroi.ExceptionHandler";
 
     /// <summary>
     /// The <c>UseExceptionHandler</c> response: an <see cref="MException"/> keeps its own status and error body (the
@@ -232,36 +262,12 @@ public static class InfrastructureExtensions
         context.Response.ContentType = "application/json";
         Exception? exception = context.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerPathFeature>()?.Error;
         bool isDevelopment = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT") == "Development";
-        if (exception is MException)
-        {
-            MErrorResponse mapped = MExceptionResponseMapper.Map(exception, isDevelopment, Activity.Current?.Id ?? context.TraceIdentifier);
-            context.Response.StatusCode = mapped.StatusCode;
-            await context.Response.WriteAsJsonAsync(mapped);
-            return;
-        }
-
-        int statusCode = exception switch
-        {
-            UnauthorizedAccessException => StatusCodes.Status401Unauthorized,
-            KeyNotFoundException => StatusCodes.Status404NotFound,
-            ArgumentException => StatusCodes.Status400BadRequest,
-            InvalidOperationException => StatusCodes.Status400BadRequest,
-            _ => StatusCodes.Status500InternalServerError
-        };
-        context.Response.StatusCode = statusCode;
-        var response = new
-        {
-            StatusCode = statusCode,
-            Error = new
-            {
-                Code = exception?.GetType().Name ?? "UnhandledException",
-                Message = isDevelopment
-                    ? exception?.Message ?? "An unexpected error occurred"
-                    : "An error occurred while processing your request.",
-                Details = isDevelopment ? exception?.InnerException?.Message : null
-            }
-        };
-        await context.Response.WriteAsJsonAsync(response);
+        MErrorResponse mapped = MExceptionResponseMapper.Map(
+            exception ?? new InvalidOperationException("Unknown error"),
+            isDevelopment,
+            Activity.Current?.Id ?? context.TraceIdentifier);
+        context.Response.StatusCode = mapped.StatusCode;
+        await context.Response.WriteAsJsonAsync(mapped);
     }
 
 /// <summary>

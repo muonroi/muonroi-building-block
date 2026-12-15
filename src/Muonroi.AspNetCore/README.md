@@ -37,7 +37,8 @@ dotnet add package Muonroi.AspNetCore
 |---|---|---|
 | `MException` | its own `HttpStatusCode` (`MConflictException` 409, ...) | its `ErrorCode` |
 | `MValidationException`, FluentValidation `ValidationException` | 400, with field errors | `VALIDATION_FAILED` |
-| anything else | 500 | `UNHANDLED_EXCEPTION` |
+| `UnauthorizedAccessException` / `KeyNotFoundException` / `ArgumentException` | 401 / 404 / 400 | `UNAUTHORIZED` / `NOT_FOUND` / `INVALID_ARGUMENT` |
+| anything else (including `InvalidOperationException`) | 500 | `UNHANDLED_EXCEPTION` |
 
 - **Controllers:** the filter answers with `ProblemDetails`. `Status` comes from the table above, and `errorCode`, `traceId` and `errors` are in `Extensions`.
 - **Middleware:** it answers with `MErrorResponse`.
@@ -45,7 +46,7 @@ dotnet add package Muonroi.AspNetCore
 - **Client abort:** when the client closes the request (`RequestAborted`) and the failure is a cancellation or an `IOException` on the connection, the response is **499** with no body and the log record is Information. This holds for controllers (filter) and for the middleware.
 - **Response already started** (streaming): the middleware logs the failure and rethrows, because it can no longer write a body.
 
-**Minimal APIs:** `ConfigureEndpoints` registers ASP.NET Core's `UseExceptionHandler` after `UseDefaultMiddleware`, so it sits between `MExceptionMiddleware` and the endpoints. Exceptions from minimal-API endpoints are therefore caught by `ExceptionHandlerMiddleware`, which logs them through its own `ILogger` at Error before Muonroi's handler writes the response (an `MException` keeps its status and `MErrorResponse` body). The one-record and policy-level guarantees above apply to MVC controllers and to code running inside `MExceptionMiddleware`'s boundary.
+**Pipeline order:** `UseDefaultMiddleware` adds ASP.NET Core's exception handler first (`UseMuonroiExceptionHandler`, added once; `ConfigureEndpoints` does not add it again), so it sits **outside** `MExceptionMiddleware`. Exceptions from MVC controllers and minimal-API endpoints alike reach the Muonroi middleware: one record at the policy level and the mapping above. The outer handler only answers failures of the middleware registered before `MExceptionMiddleware` (tenant, quota, license), with the same mapping. An app that calls `ConfigureEndpoints` without `UseDefaultMiddleware` still gets the handler there.
 
 `RequestLoggingFilter`'s completion entry keeps `LogType` and `ErrorCode` but no longer repeats the stack trace (`LogTrace` is null); the stack is in the exception record.
 

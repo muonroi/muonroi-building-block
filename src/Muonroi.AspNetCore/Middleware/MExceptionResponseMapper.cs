@@ -67,10 +67,20 @@ internal static class MExceptionResponseMapper
             };
         }
 
+        // Well-known framework exceptions keep the statuses UseExceptionHandler has always answered with.
+        // InvalidOperationException is not one of them: it usually means a bug, so it stays a 500.
+        (int status, string code) = exception switch
+        {
+            UnauthorizedAccessException => (StatusCodes.Status401Unauthorized, "UNAUTHORIZED"),
+            KeyNotFoundException => (StatusCodes.Status404NotFound, "NOT_FOUND"),
+            ArgumentException => (StatusCodes.Status400BadRequest, "INVALID_ARGUMENT"),
+            _ => (StatusCodes.Status500InternalServerError, "UNHANDLED_EXCEPTION")
+        };
+
         return new MErrorResponse
         {
-            StatusCode = StatusCodes.Status500InternalServerError,
-            ErrorCode = "UNHANDLED_EXCEPTION",
+            StatusCode = status,
+            ErrorCode = code,
             TraceId = traceId,
             Message = isDevelopment ? exception.Message : "An unexpected error occurred."
         };
