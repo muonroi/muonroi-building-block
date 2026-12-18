@@ -379,13 +379,146 @@ public class RedisExtensionsTests
         action.Should().Throw<MArgumentException>();
     }
 
+    [Fact]
+    public void AddRedis_OverridesPasswordFromConfiguration_WhenNonEmpty()
+    {
+        ServiceCollection services = [];
+        services.AddSingleton(DistributedCacheLicensed);
+        IConfiguration configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                [$"{RedisConfigs.DefaultSectionName}:Password"] = "secret-from-config"
+            })
+            .Build();
+        RedisConfigs configs = new()
+        {
+            Host = "localhost",
+            Port = "6379",
+            Password = "old",
+            Enable = true
+        };
+
+        services.AddRedis(configuration, configs);
+
+        configs.Password.Should().Be("secret-from-config");
+    }
+
+    [Fact]
+    public void AddRedisRoutingTable_RegistersStore_WithAndWithoutConfigure()
+    {
+        Action nullAct = () => ((IServiceCollection)null!).AddRedisRoutingTable();
+        nullAct.Should().Throw<MArgumentException>();
+
+        ServiceCollection servicesDefault = [];
+        servicesDefault.AddRedisRoutingTable();
+        servicesDefault.Any(d => d.ServiceType == typeof(IDynamicRoutingTableStore)
+            && d.ImplementationType == typeof(RedisRoutingTableStore)).Should().BeTrue();
+
+        ServiceCollection servicesConfigured = [];
+        servicesConfigured.AddRedisRoutingTable(opts =>
+        {
+            opts.KeyPrefix = "custom-mrt";
+            opts.ChannelName = "custom-channel";
+            opts.LocalCacheTtl = TimeSpan.FromSeconds(15);
+        });
+        using ServiceProvider provider = servicesConfigured.BuildServiceProvider();
+        RedisRoutingTableOptions resolved = provider.GetRequiredService<IOptions<RedisRoutingTableOptions>>().Value;
+        resolved.KeyPrefix.Should().Be("custom-mrt");
+        resolved.ChannelName.Should().Be("custom-channel");
+        resolved.LocalCacheTtl.Should().Be(TimeSpan.FromSeconds(15));
+    }
+
+    [Fact]
+    public async Task GetCacheAsync_NonGeneric_MissingKey_ReturnsNull()
+    {
+        InMemoryDistributedCache cache = new();
+
+        string? result = await cache.GetCacheAsync("missing-plain");
+
+        result.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task GetCacheAsync_NonGeneric_PropagatesBackendException()
+    {
+        OperationThrowingDistributedCache cache = new(throwOnGet: true);
+
+        Func<Task> action = async () => _ = await cache.GetCacheAsync("k", licenseState: DistributedCacheLicensed);
+
+        await action.Should().ThrowAsync<InvalidOperationException>().WithMessage("get failed");
+    }
+
+    [Fact]
+    public async Task GetCacheAsync_Generic_PropagatesBackendException_WhenLicensed()
+    {
+        OperationThrowingDistributedCache cache = new(throwOnGet: true);
+
+        Func<Task> action = async () => _ = await cache.GetCacheAsync<string>("k", licenseState: DistributedCacheLicensed);
+
+        await action.Should().ThrowAsync<InvalidOperationException>().WithMessage("get failed");
+    }
+
+    [Fact]
+    public async Task SetCacheAsync_PropagatesBackendException_WhenLicensed()
+    {
+        OperationThrowingDistributedCache cache = new(throwOnSet: true);
+
+        Func<Task> action = async () => await cache.SetCacheAsync("k", "v", 1, licenseState: DistributedCacheLicensed);
+
+        await action.Should().ThrowAsync<InvalidOperationException>().WithMessage("set failed");
+    }
+
+    [Fact]
+    public async Task GetOrSetAsync_WhenCachedJsonDeserializesToNull_UsesFactory()
+    {
+        InMemoryDistributedCache cache = new();
+        await cache.SetAsync(
+            DistributedCacheKeyBuilder.Build("json-null-key"),
+            Encoding.UTF8.GetBytes("null"),
+            new DistributedCacheEntryOptions(),
+            CancellationToken.None);
+
+        string? result = await cache.GetOrSetAsync("json-null-key", () => Task.FromResult<string?>("from-factory"), absoluteExpirationInMinutes: null);
+
+        result.Should().Be("from-factory");
+    }
+
+    [Fact]
+    public async Task GetOrSetAsync_PropagatesBackendException_WhenLicensed()
+    {
+        OperationThrowingDistributedCache cache = new(throwOnGet: true);
+
+        Func<Task> action = async () => _ = await cache.GetOrSetAsync(
+            "k",
+            () => Task.FromResult<string?>("v"),
+            licenseState: DistributedCacheLicensed);
+
+        await action.Should().ThrowAsync<InvalidOperationException>().WithMessage("get failed");
+    }
+
+    [Fact]
+    public async Task External_Distributed_Cache_Allows_PassingLicenseGuard()
+    {
+        ExternalDistributedCache cache = new();
+        ILicenseGuard allowGuard = Substitute.For<ILicenseGuard>();
+
+        await cache.SetCacheAsync("k-guard", "ok", 1, licenseGuard: allowGuard);
+        string? value = await cache.GetCacheAsync<string>("k-guard", licenseGuard: allowGuard);
+
+        value.Should().Be("ok");
+        allowGuard.Received(2).EnsureFeature(FreeTierFeatures.Premium.DistributedCache);
+    }
+
     private sealed class OperationThrowingDistributedCache(
+        bool throwOnGet = false,
+        bool throwOnSet = false,
         bool throwOnRemove = false,
         bool throwOnRefresh = false)
         : IDistributedCache
     {
         public byte[]? Get(string key) => null;
-        public Task<byte[]?> GetAsync(string key, CancellationToken token = default) => Task.FromResult<byte[]?>(null);
+        public Task<byte[]?> GetAsync(string key, CancellationToken token = default)
+            => throwOnGet ? throw new InvalidOperationException("get failed") : Task.FromResult<byte[]?>(null);
         public void Refresh(string key) { }
         public Task RefreshAsync(string key, CancellationToken token = default)
             => throwOnRefresh ? throw new InvalidOperationException("refresh failed") : Task.CompletedTask;
@@ -394,6 +527,6 @@ public class RedisExtensionsTests
             => throwOnRemove ? throw new InvalidOperationException("remove failed") : Task.CompletedTask;
         public void Set(string key, byte[] value, DistributedCacheEntryOptions options) { }
         public Task SetAsync(string key, byte[] value, DistributedCacheEntryOptions options, CancellationToken token = default)
-            => Task.CompletedTask;
+            => throwOnSet ? throw new InvalidOperationException("set failed") : Task.CompletedTask;
     }
 }

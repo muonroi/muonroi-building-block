@@ -101,8 +101,7 @@ public sealed class ColumnMapDriftAnalyzerTests
             {
                 Sources = { ISiteColumnMapSource, DefaultSiteColumnMapSource, entitySource, columnMapSource },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         test.ExpectedDiagnostics.Add(expected);
         await test.RunAsync();
     }
@@ -150,8 +149,7 @@ public sealed class ColumnMapDriftAnalyzerTests
             {
                 Sources = { ISiteColumnMapSource, DefaultSiteColumnMapSource, entitySource, columnMapSource },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         // No expected diagnostics
         await test.RunAsync();
     }
@@ -183,8 +181,7 @@ public sealed class ColumnMapDriftAnalyzerTests
             {
                 Sources = { ISiteColumnMapSource, DefaultSiteColumnMapSource, entitySource },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         // No expected diagnostics — DefaultSiteColumnMap uses convention, not validated
         await test.RunAsync();
     }
@@ -238,8 +235,7 @@ public sealed class ColumnMapDriftAnalyzerTests
             {
                 Sources = { ISiteColumnMapSource, DefaultSiteColumnMapSource, entitySource, columnMapSource },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         test.ExpectedDiagnostics.Add(expected);
         await test.RunAsync();
     }
@@ -281,8 +277,7 @@ public sealed class ColumnMapDriftAnalyzerTests
             {
                 Sources = { ISiteColumnMapSource, DefaultSiteColumnMapSource, entitySource, columnMapSource },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         // No expected diagnostics — abstract class is skipped
         await test.RunAsync();
     }
@@ -323,9 +318,109 @@ public sealed class ColumnMapDriftAnalyzerTests
             {
                 Sources = { ISiteColumnMapSource, DefaultSiteColumnMapSource, entitySource, columnMapSource },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         // No expected diagnostics — no switch means no association heuristic triggers
         await test.RunAsync();
+    }
+
+    // ---------------------------------------------------------------------------
+    // Test 7 — EDGE: switch statement, binary/parenthesized patterns, inherited [Column],
+    // partial entity, and unassociated entity
+    // ---------------------------------------------------------------------------
+
+    [Fact]
+    public async Task SwitchStatement_BinaryParenthesizedPatterns_InheritedAndPartialEntity_HandledCorrectly()
+    {
+        const string entitySource = """
+            using System.ComponentModel.DataAnnotations.Schema;
+            namespace MyApp.Entities
+            {
+                public class BaseOrderEntity
+                {
+                    [Column("BASE_ID")] public string BaseId { get; set; } = "";
+                }
+
+                public partial class FullOrderEntity : BaseOrderEntity
+                {
+                    [Column("ORDER_NO")] public string OrderNo { get; set; } = "";
+                }
+
+                public partial class FullOrderEntity
+                {
+                    [Column("BOOKING_NO")] public string BookingNo { get; set; } = "";
+                    [Column("EXTRA_NO")] public string ExtraNo { get; set; } = "";
+                }
+
+                public class UnrelatedEntity
+                {
+                    [Column("UNRELATED")] public string UnrelatedProp { get; set; } = "";
+                }
+            }
+            """;
+
+        const string columnMapSource = """
+            using Muonroi.Tenancy.SiteProfile.Web.Dapper;
+            namespace MyApp.Sites
+            {
+                public class {|#0:SwitchStmtColumnMap|} : ISiteColumnMap
+                {
+                    public string Column(string propertyName)
+                    {
+                        switch (propertyName)
+                        {
+                            case "OrderNo":
+                                return "ORDER_NO";
+                            default:
+                                return propertyName.ToUpperInvariant();
+                        }
+                    }
+
+                    public string Column(string propertyName, string tableName)
+                        => propertyName switch
+                        {
+                            ("BookingNo" or "BaseId") => "MAPPED",
+                            _ => Column(propertyName)
+                        };
+                }
+            }
+            """;
+
+        var test = new CSharpAnalyzerTest<ColumnMapDriftAnalyzer, DefaultVerifier>
+        {
+            TestState =
+            {
+                Sources = { ISiteColumnMapSource, DefaultSiteColumnMapSource, entitySource, columnMapSource },
+            },
+        }.ConfigureOffline();
+
+        test.ExpectedDiagnostics.Add(
+            CSharpAnalyzerVerifier<ColumnMapDriftAnalyzer>
+                .Diagnostic(ColumnMapDriftAnalyzer.DiagnosticId)
+                .WithLocation(0)
+                .WithArguments("SwitchStmtColumnMap", "ExtraNo", "FullOrderEntity"));
+
+        await test.RunAsync();
+    }
+
+    // ---------------------------------------------------------------------------
+    // Test 8 — EDGE: no ISiteColumnMap or no [Column] entities -> early return no-op
+    // ---------------------------------------------------------------------------
+
+    [Fact]
+    public async Task NoInterfaceOrNoColumnEntities_NoOp()
+    {
+        const string plain = "namespace MyApp { public class Plain { } }";
+
+        var test1 = new CSharpAnalyzerTest<ColumnMapDriftAnalyzer, DefaultVerifier>
+        {
+            TestState = { Sources = { plain } },
+        }.ConfigureOffline();
+        await test1.RunAsync();
+
+        var test2 = new CSharpAnalyzerTest<ColumnMapDriftAnalyzer, DefaultVerifier>
+        {
+            TestState = { Sources = { ISiteColumnMapSource, plain } },
+        }.ConfigureOffline();
+        await test2.RunAsync();
     }
 }

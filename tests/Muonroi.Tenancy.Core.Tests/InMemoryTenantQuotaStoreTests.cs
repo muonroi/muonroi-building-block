@@ -93,4 +93,21 @@ public class InMemoryTenantQuotaStoreTests
 
         result!.TenantId.Should().Be("correct-id");
     }
+
+    [Fact]
+    public async Task SaveQuotaAsync_Falls_Back_To_New_TenantQuota_When_Deserialize_Returns_Null()
+    {
+        IMDateTimeService dateTimeService = Substitute.For<IMDateTimeService>();
+        dateTimeService.UtcNow().Returns(new DateTime(2026, 3, 21, 12, 0, 0, DateTimeKind.Utc));
+
+        IMJsonSerializeService jsonService = Substitute.For<IMJsonSerializeService>();
+        jsonService.Serialize(Arg.Any<TenantQuota>()).Returns("null");
+        jsonService.Deserialize<TenantQuota>(Arg.Any<string>()).Returns((TenantQuota?)null);
+
+        Shared.InMemoryTenantQuotaStore store = new(dateTimeService, jsonService);
+        await store.SaveQuotaAsync("tenant-null", new TenantQuota { MaxRuleExecutionsPerDay = 99 });
+
+        TenantQuota? result = await store.GetQuotaAsync("tenant-null");
+        result.Should().NotBeNull();
+    }
 }

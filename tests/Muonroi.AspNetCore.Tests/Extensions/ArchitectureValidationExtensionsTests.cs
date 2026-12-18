@@ -1,5 +1,6 @@
 namespace Muonroi.AspNetCore.Tests.Extensions;
 
+[Collection("ArchitectureValidationStaticState")]
 public class ArchitectureValidationExtensionsTests
 {
     [Fact]

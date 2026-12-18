@@ -8,7 +8,7 @@ public class MLockExtensionTests
         object source = new();
         bool executed = false;
 
-        source.Locking(() => executed = true);
+        source.Locking(() => { executed = true; });
 
         executed.Should().BeTrue();
     }
@@ -23,6 +23,26 @@ public class MLockExtensionTests
         await Task.WhenAll(tasks);
 
         count.Should().Be(100);
+    }
+
+    [Fact]
+    public void Locking_Generic_Action_Executes_With_Source()
+    {
+        List<int> list = [];
+
+        list.Locking(items => items.Add(42));
+
+        list.Should().ContainSingle().Which.Should().Be(42);
+    }
+
+    [Fact]
+    public void Locking_Func_Returns_Value()
+    {
+        object source = new();
+
+        int result = source.Locking(() => 99);
+
+        result.Should().Be(99);
     }
 
     [Fact]

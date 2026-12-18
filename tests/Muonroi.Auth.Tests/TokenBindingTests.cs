@@ -72,4 +72,79 @@ public class TokenBindingTests
         first.Should().BeTrue();
         second.Should().BeFalse();
     }
+
+    [Fact]
+    public void ValidateProof_Fails_WhenJwkHeaderMissing()
+    {
+        (JsonWebKey jwk, RsaSecurityKey key) = CreateJwk();
+        string expectedJkt = DPoPBindingService.ComputeJkt(jwk);
+        JwtHeader header = new(new SigningCredentials(key, SecurityAlgorithms.RsaSha256))
+        {
+            ["typ"] = "dpop+jwt"
+        };
+        JwtPayload payload = new()
+        {
+            { "htu", "https://api.example.com" },
+            { "htm", "GET" },
+            { "jti", Guid.NewGuid().ToString() }
+        };
+        string proof = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(header, payload));
+
+        bool result = DPoPBindingService.ValidateProof(proof, "GET", "https://api.example.com", expectedJkt);
+
+        result.Should().BeFalse();
+    }
+
+    [Fact]
+    public void ValidateProof_Fails_WhenHtmIsNullOrMismatched()
+    {
+        (JsonWebKey jwk, RsaSecurityKey key) = CreateJwk();
+        string expectedJkt = DPoPBindingService.ComputeJkt(jwk);
+        string proofNullHtm = CreateProofJwtWithRawClaims(key, jwk, null, "https://api.example.com", Guid.NewGuid().ToString());
+        string proofWrongHtm = CreateProofJwt(key, jwk, "POST", "https://api.example.com", Guid.NewGuid().ToString());
+
+        DPoPBindingService.ValidateProof(proofNullHtm, "GET", "https://api.example.com", expectedJkt).Should().BeFalse();
+        DPoPBindingService.ValidateProof(proofWrongHtm, "GET", "https://api.example.com", expectedJkt).Should().BeFalse();
+    }
+
+    [Fact]
+    public void ValidateProof_Fails_WhenHtuIsNullOrMismatched()
+    {
+        (JsonWebKey jwk, RsaSecurityKey key) = CreateJwk();
+        string expectedJkt = DPoPBindingService.ComputeJkt(jwk);
+        string proofNullHtu = CreateProofJwtWithRawClaims(key, jwk, "GET", null, Guid.NewGuid().ToString());
+        string proofWrongHtu = CreateProofJwt(key, jwk, "GET", "https://other.example.com", Guid.NewGuid().ToString());
+
+        DPoPBindingService.ValidateProof(proofNullHtu, "GET", "https://api.example.com", expectedJkt).Should().BeFalse();
+        DPoPBindingService.ValidateProof(proofWrongHtu, "GET", "https://api.example.com", expectedJkt).Should().BeFalse();
+    }
+
+    [Fact]
+    public void ValidateProof_Fails_WhenJtiIsNullOrEmpty()
+    {
+        (JsonWebKey jwk, RsaSecurityKey key) = CreateJwk();
+        string expectedJkt = DPoPBindingService.ComputeJkt(jwk);
+        string proofNullJti = CreateProofJwtWithRawClaims(key, jwk, "GET", "https://api.example.com", null);
+        string proofEmptyJti = CreateProofJwt(key, jwk, "GET", "https://api.example.com", string.Empty);
+
+        DPoPBindingService.ValidateProof(proofNullJti, "GET", "https://api.example.com", expectedJkt).Should().BeFalse();
+        DPoPBindingService.ValidateProof(proofEmptyJti, "GET", "https://api.example.com", expectedJkt).Should().BeFalse();
+    }
+
+    private static string CreateProofJwtWithRawClaims(RsaSecurityKey key, JsonWebKey jwk, object? htm, object? htu, object? jti)
+    {
+        JwtHeader header = new(new SigningCredentials(key, SecurityAlgorithms.RsaSha256))
+        {
+            ["typ"] = "dpop+jwt"
+        };
+        string jwkJson = JsonSerializer.Serialize(new { jwk.Kty, jwk.E, jwk.N, jwk.Crv, jwk.X, jwk.Y });
+        header["jwk"] = JsonSerializer.Deserialize<JsonElement>(jwkJson);
+        JwtPayload payload = new()
+        {
+            ["htu"] = htu,
+            ["htm"] = htm,
+            ["jti"] = jti
+        };
+        return new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(header, payload));
+    }
 }

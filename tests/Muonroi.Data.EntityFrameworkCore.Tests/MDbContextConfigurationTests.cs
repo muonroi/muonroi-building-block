@@ -278,5 +278,134 @@ public class MDbContextConfigurationTests
 
         ConfigTestDbContext context = scope.ServiceProvider.GetRequiredService<ConfigTestDbContext>();
         Assert.NotNull(context);
+        MDbContext baseCtx = scope.ServiceProvider.GetRequiredService<MDbContext>();
+        Assert.Same(context, baseCtx);
+
+        // Fallback IPasswordHasher throws clear NOT_CONFIGURED error
+        IPasswordHasher fallbackHasher = scope.ServiceProvider.GetRequiredService<IPasswordHasher>();
+        Assert.Throws<MInternalException>(() => fallbackHasher.HashPassword("pw", out _));
+        Assert.Throws<MInternalException>(() => fallbackHasher.VerifyPassword("pw", "hash"));
+    }
+
+    [Fact]
+    public void AddDbContextConfigure_MongoDb_Registers_Mongo_Services()
+    {
+        Dictionary<string, string?> data = new()
+        {
+            ["DatabaseConfigs:DbType"] = nameof(DbTypes.MongoDb),
+            ["DatabaseConfigs:DatabaseName"] = "test_mongo_db",
+            ["ConnectionStrings:MongoDbConnectionString"] = "mongodb://localhost:27017"
+        };
+
+        IConfiguration configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(data)
+            .Build();
+
+        ServiceCollection services = [];
+        services.AddDbContextConfigure<ConfigTestDbContext, TestPermission>(configuration);
+
+        services.Should().Contain(sd => sd.ServiceType == typeof(IPermissionSyncService));
+        services.Should().Contain(sd => sd.ServiceType == typeof(IAuthenticateRepository));
+    }
+
+    [Fact]
+    public void AddDbContextConfigure_Encrypted_Resolves_With_Guard_And_Fails_Without_Guard()
+    {
+        const string secret = "enc-secret-key";
+        const string plain = "DataSource=:memory:";
+        string cipher = MCryptographyExtension.Encrypt(secret, plain);
+
+        Dictionary<string, string?> data = new()
+        {
+            ["DatabaseConfigs:DbType"] = nameof(DbTypes.Sqlite),
+            ["DatabaseConfigs:ConnectionStrings:SqliteConnectionString"] = cipher,
+            ["EnableEncryption"] = "true",
+            ["SecretKey"] = secret
+        };
+
+        IConfiguration configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(data)
+            .Build();
+
+        // With ILicenseGuard -> succeeds
+        ILicenseGuard guard = Substitute.For<ILicenseGuard>();
+        guard.DecryptSecurely(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<Func<string, string, string>>())
+            .Returns(ci => ci.ArgAt<Func<string, string, string>>(2)("", ci.ArgAt<string>(1)));
+
+        ServiceCollection servicesWithGuard = [];
+        servicesWithGuard.AddSingleton(configuration);
+        servicesWithGuard.AddSingleton(guard);
+        servicesWithGuard.AddSingleton(new LicenseConfigs());
+        servicesWithGuard.AddScoped<IMediator>(_ => new NoMediator());
+        servicesWithGuard.AddLogging();
+        servicesWithGuard.AddDbContextConfigure<ConfigTestDbContext, TestPermission>(configuration);
+
+        using (ServiceProvider sp = servicesWithGuard.BuildServiceProvider())
+        using (IServiceScope scope = sp.CreateScope())
+        {
+            scope.ServiceProvider.GetRequiredService<ConfigTestDbContext>().Should().NotBeNull();
+        }
+
+        // Without ILicenseGuard -> throws MConfigurationException when resolving DbContext
+        ServiceCollection servicesNoGuard = [];
+        servicesNoGuard.AddSingleton(configuration);
+        servicesNoGuard.AddScoped<IMediator>(_ => new NoMediator());
+        servicesNoGuard.AddLogging();
+        servicesNoGuard.AddDbContextConfigure<ConfigTestDbContext, TestPermission>(configuration);
+
+        using (ServiceProvider sp = servicesNoGuard.BuildServiceProvider())
+        using (IServiceScope scope = sp.CreateScope())
+        {
+            Action act = () => scope.ServiceProvider.GetRequiredService<ConfigTestDbContext>();
+            act.Should().Throw<MConfigurationException>();
+        }
+    }
+
+    [Theory]
+    [InlineData(nameof(DbTypes.SqlServer), "Server=localhost;Database=Test;")]
+    [InlineData(nameof(DbTypes.MySql), "Server=localhost;Database=Test;")]
+    [InlineData(nameof(DbTypes.PostgreSql), "Host=localhost;Database=Test;")]
+    [InlineData(nameof(DbTypes.Sqlite), "DataSource=:memory:")]
+    public void DecryptConnectionString_And_ConfigureDbContext_Support_All_Relational_Providers(string dbType, string connStr)
+    {
+        const string secret = "my-secret";
+        string cipher = MCryptographyExtension.Encrypt(secret, connStr);
+
+        IConfiguration plainConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["EnableEncryption"] = "false" })
+            .Build();
+        IConfiguration encConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["EnableEncryption"] = "true", ["SecretKey"] = secret })
+            .Build();
+
+        DatabaseConfigs plainDbConfigs = new()
+        {
+            DbType = dbType,
+            ConnectionStrings = new ConnectionStrings
+            {
+                SqlServerConnectionString = connStr,
+                MySqlConnectionString = connStr,
+                PostgreSqlConnectionString = connStr,
+                SqliteConnectionString = connStr
+            }
+        };
+        DatabaseConfigs encDbConfigs = new()
+        {
+            DbType = dbType,
+            ConnectionStrings = new ConnectionStrings
+            {
+                SqlServerConnectionString = cipher,
+                MySqlConnectionString = cipher,
+                PostgreSqlConnectionString = cipher,
+                SqliteConnectionString = cipher
+            }
+        };
+
+        InvokeDecrypt(plainDbConfigs, plainConfig).Should().Be(connStr);
+        InvokeDecrypt(encDbConfigs, encConfig).Should().Be(connStr);
+
+        ServiceCollection services = [];
+        InvokeConfigure(services, dbType);
+        services.Should().Contain(sd => sd.ServiceType == typeof(IDbContextConfigurator<ConfigTestDbContext>));
     }
 }

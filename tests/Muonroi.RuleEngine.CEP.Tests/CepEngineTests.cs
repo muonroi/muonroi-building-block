@@ -127,4 +127,52 @@ public class CepEngineTests
         Assert.Equal(2, processed);
         Assert.Equal(2, lastWindowCount);
     }
+
+    [Fact]
+    public void Constructor_RejectsNonPositiveWindowSizeOrTtl()
+    {
+        Assert.Throws<MArgumentException>(() => new CepEngine<int>(TimeSpan.Zero, WindowType.Sliding));
+        Assert.Throws<MArgumentException>(() => new CepEngine<int>(TimeSpan.FromSeconds(5), WindowType.Sliding, ttl: TimeSpan.Zero));
+    }
+
+    [Fact]
+    public void AddEvent_NormalizesBlankKeyAndLocalTimestamp_AndTagsActivityWithConfigAndTenant()
+    {
+        CepEngine<int> engine = new(TimeSpan.FromSeconds(10), WindowType.Sliding);
+        Activity? started = null;
+
+        using ActivityListener listener = new()
+        {
+            ShouldListenTo = source => source.Name == CepMetrics.ActivitySourceName,
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStarted = activity => started = activity
+        };
+
+        ActivitySource.AddActivityListener(listener);
+
+        DateTime local = new(2026, 3, 9, 10, 0, 0, DateTimeKind.Local);
+        IReadOnlyList<CepEvent<int>> result = engine.AddEvent("   ", 42, local, configId: "cfg-1", tenantId: "tenant-1");
+
+        Assert.Single(result);
+        Assert.Equal("default", result[0].Key);
+        Assert.Equal(DateTimeKind.Utc, result[0].Timestamp.Kind);
+        Assert.NotNull(started);
+        Assert.Equal("cfg-1", started!.GetTagItem("cep.config.id"));
+        Assert.Equal("tenant-1", started.GetTagItem("tenant.id"));
+    }
+
+    [Fact]
+    public void TumblingWindow_ExcludesFutureBucketEvents_WhenOutOfOrderEventArrives()
+    {
+        CepEngine<int> engine = new(TimeSpan.FromSeconds(10), WindowType.Tumbling, ttl: TimeSpan.FromSeconds(60));
+        DateTime t0 = new(2026, 3, 9, 10, 0, 0, DateTimeKind.Utc);
+
+        // Add event in later bucket [10:00:20, 10:00:30)
+        engine.AddEvent("a", 2, t0.AddSeconds(25));
+        // Add out-of-order event in earlier bucket [10:00:00, 10:00:10)
+        IReadOnlyList<CepEvent<int>> earlierBucket = engine.AddEvent("a", 1, t0.AddSeconds(5));
+
+        Assert.Single(earlierBucket);
+        Assert.Equal(1, earlierBucket[0].Value);
+    }
 }

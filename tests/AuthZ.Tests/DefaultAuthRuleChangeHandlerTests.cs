@@ -1,3 +1,6 @@
+using Muonroi.Logging.Abstractions;
+using NSubstitute;
+
 namespace Muonroi.AuthZ.Tests;
 
 public class DefaultAuthRuleChangeHandlerTests
@@ -44,6 +47,21 @@ public class DefaultAuthRuleChangeHandlerTests
 
         // Assert — both invocations trigger invalidation
         Assert.Equal(2, cache.InvalidationCalls.Count);
+    }
+
+    [Fact]
+    public async Task OnAuthRuleChangedAsync_WithLogger_LogsRuleSetId()
+    {
+        RecordingRuntimeCache cache = new();
+        IMLog<DefaultAuthRuleChangeHandler> logger = Substitute.For<IMLog<DefaultAuthRuleChangeHandler>>();
+        DefaultAuthRuleChangeHandler handler = new(cache, logger);
+        Guid ruleSetId = Guid.NewGuid();
+
+        await handler.OnAuthRuleChangedAsync(ruleSetId);
+
+        logger.Received(1).Info(
+            "[AuthZ] Auth rule changed: {RuleSetId}. Invalidating authorization caches.",
+            Arg.Is<object?[]>(args => args.Length == 1 && Equals(args[0], ruleSetId)));
     }
 
     private sealed class RecordingRuntimeCache : IRuleSetRuntimeCache

@@ -126,4 +126,101 @@ public class TenantQuotaTrackerTests
 
         await fixture.QuotaStore.Received(1).ResetDailyCountersAsync(Arg.Any<CancellationToken>());
     }
+
+    [Theory]
+    [InlineData(QuotaType.RuleExecutionsPerDay)]
+    [InlineData(QuotaType.ConcurrentExecutions)]
+    [InlineData(QuotaType.ApiRequestsPerMinute)]
+    [InlineData(QuotaType.RuleEvaluationsPerSecond)]
+    [InlineData(QuotaType.WorkflowExecutionsPerHour)]
+    [InlineData(QuotaType.StorageUsageMB)]
+    [InlineData(QuotaType.TotalRules)]
+    [InlineData(QuotaType.TotalDecisionTables)]
+    [InlineData(QuotaType.TotalWorkflows)]
+    [InlineData(QuotaType.TotalConnectors)]
+    [InlineData(QuotaType.ConnectorExecutionsPerDay)]
+    public async Task CheckQuotaAsync_Evaluates_All_QuotaTypes(QuotaType quotaType)
+    {
+        TrackerFixture fixture = new();
+        fixture.SetupQuota("tenant-all", new TenantQuota
+        {
+            MaxRuleExecutionsPerDay = 10,
+            MaxConcurrentExecutions = 10,
+            MaxApiRequestsPerMinute = 10,
+            MaxRuleEvaluationsPerSecond = 10,
+            MaxWorkflowExecutionsPerHour = 10,
+            MaxStorageMB = 10,
+            MaxRulesPerTenant = 10,
+            MaxDecisionTables = 10,
+            MaxJsonWorkflows = 10,
+            MaxTotalConnectors = 10,
+            MaxConnectorExecutionsPerDay = 10
+        });
+        fixture.SetupCacheValue("tenant-all", quotaType, "9");
+
+        (await fixture.Tracker.CheckQuotaAsync("tenant-all", quotaType, 1)).Should().BeTrue();
+        (await fixture.Tracker.CheckQuotaAsync("tenant-all", quotaType, 2)).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task CheckQuotaAsync_Returns_True_For_Unknown_QuotaType_And_Handles_Invalid_Cache_Value()
+    {
+        TrackerFixture fixture = new();
+        fixture.SetupQuota("tenant-x", new TenantQuota { MaxRuleExecutionsPerDay = 5 });
+        fixture.SetupCacheValue("tenant-x", QuotaType.RuleExecutionsPerDay, "not-a-number");
+
+        (await fixture.Tracker.CheckQuotaAsync("tenant-x", (QuotaType)999, 100)).Should().BeTrue();
+        (await fixture.Tracker.CheckQuotaAsync("tenant-x", QuotaType.RuleExecutionsPerDay, 5)).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(QuotaType.RuleEvaluationsPerSecond, 2)]
+    [InlineData(QuotaType.ApiRequestsPerMinute, 120)]
+    [InlineData(QuotaType.WorkflowExecutionsPerHour, 7200)]
+    [InlineData(QuotaType.RuleExecutionsPerDay, 172800)]
+    public async Task IncrementUsageAsync_Sets_Expected_Expiration_And_Updates_Existing_Value(
+        QuotaType quotaType,
+        int expectedExpirationSeconds)
+    {
+        TrackerFixture fixture = new();
+        fixture.SetupCacheValue("tenant-inc", quotaType, "7");
+
+        string? capturedValue = null;
+        TimeSpan? capturedExpiry = null;
+        fixture.Cache.When(c => c.SetAsync(
+                Arg.Any<string>(),
+                Arg.Any<byte[]>(),
+                Arg.Any<DistributedCacheEntryOptions>(),
+                Arg.Any<CancellationToken>()))
+            .Do(ci =>
+            {
+                capturedValue = System.Text.Encoding.UTF8.GetString(ci.ArgAt<byte[]>(1));
+                capturedExpiry = ci.ArgAt<DistributedCacheEntryOptions>(2).AbsoluteExpirationRelativeToNow;
+            });
+
+        await fixture.Tracker.IncrementUsageAsync("tenant-inc", quotaType, 3);
+
+        capturedValue.Should().Be("10");
+        capturedExpiry.Should().Be(TimeSpan.FromSeconds(expectedExpirationSeconds));
+        await fixture.QuotaStore.Received(1).RecordUsageAsync("tenant-inc", quotaType, 3, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task IncrementUsageAsync_Clamps_Negative_Result_To_Zero()
+    {
+        TrackerFixture fixture = new();
+        fixture.SetupCacheValue("tenant-neg", QuotaType.RuleExecutionsPerDay, "2");
+
+        string? capturedValue = null;
+        fixture.Cache.When(c => c.SetAsync(
+                Arg.Any<string>(),
+                Arg.Any<byte[]>(),
+                Arg.Any<DistributedCacheEntryOptions>(),
+                Arg.Any<CancellationToken>()))
+            .Do(ci => capturedValue = System.Text.Encoding.UTF8.GetString(ci.ArgAt<byte[]>(1)));
+
+        await fixture.Tracker.IncrementUsageAsync("tenant-neg", QuotaType.RuleExecutionsPerDay, -10);
+
+        capturedValue.Should().Be("0");
+    }
 }

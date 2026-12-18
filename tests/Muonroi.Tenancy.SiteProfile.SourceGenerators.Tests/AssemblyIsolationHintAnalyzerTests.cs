@@ -85,8 +85,7 @@ public sealed class AssemblyIsolationHintAnalyzerTests
                 },
                 AdditionalProjectReferences = { "SiteAssembly" },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         test.ExpectedDiagnostics.Add(expected);
         await test.RunAsync();
     }
@@ -117,8 +116,7 @@ public sealed class AssemblyIsolationHintAnalyzerTests
             {
                 Sources = { sameAssemblySource, ISiteProfileSource },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         // No expected diagnostics — implementation in same assembly
         await test.RunAsync();
     }
@@ -164,8 +162,7 @@ public sealed class AssemblyIsolationHintAnalyzerTests
                 },
                 AdditionalProjectReferences = { "SiteAssembly" },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         // No expected diagnostics — abstract class is skipped
         await test.RunAsync();
     }
@@ -207,8 +204,7 @@ public sealed class AssemblyIsolationHintAnalyzerTests
                 },
                 AdditionalProjectReferences = { "SiteAssembly" },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         // No expected diagnostics
         await test.RunAsync();
     }

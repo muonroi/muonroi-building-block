@@ -16,6 +16,18 @@ public class UnspecifiedClockProviderTests
     }
 
     [Fact]
+    public void UtcNow_Returns_Current_Utc_Time()
+    {
+        UnspecifiedClockProvider provider = ClockProviders.Unspecified;
+        DateTime before = DateTime.UtcNow.AddSeconds(-1);
+        DateTime value = provider.UtcNow;
+        DateTime after = DateTime.UtcNow.AddSeconds(1);
+
+        Assert.InRange(value, before, after);
+        Assert.Equal(DateTimeKind.Utc, value.Kind);
+    }
+
+    [Fact]
     public void Kind_Returns_Unspecified()
     {
         Assert.Equal(DateTimeKind.Unspecified, ClockProviders.Unspecified.Kind);

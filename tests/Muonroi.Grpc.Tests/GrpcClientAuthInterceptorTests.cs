@@ -179,6 +179,150 @@ public class GrpcClientAuthInterceptorTests
         capturedHeaders!.GetValue("authorization").Should().Be("Bearer token-123");
     }
 
+    [Fact]
+    public void Constructor_Throws_When_Dependencies_Are_Null()
+    {
+        SystemExecutionContextAccessor accessor = CreateAccessor("tok", "t1", "c1");
+        GrpcClientAuthForwardingOptions options = new();
+
+        Action nullAccessor = () => _ = new GrpcClientAuthInterceptor(null!, options);
+        Action nullOptions = () => _ = new GrpcClientAuthInterceptor(accessor, null!);
+
+        nullAccessor.Should().Throw<Muonroi.Core.Abstractions.Exceptions.MArgumentException>();
+        nullOptions.Should().Throw<Muonroi.Core.Abstractions.Exceptions.MArgumentException>();
+    }
+
+    [Fact]
+    public void StreamingCalls_Forward_Auth_Tenant_And_Correlation_Headers()
+    {
+        SystemExecutionContextAccessor accessor = CreateAccessor(accessToken: "  raw-token  ", tenantId: "tenant-s", correlationId: "corr-s");
+        GrpcClientAuthInterceptor interceptor = new(accessor, new GrpcClientAuthForwardingOptions
+        {
+            ForwardAuthToken = true,
+            ForwardTenantId = true
+        });
+
+        Metadata? clientStreamHeaders = null;
+        AsyncClientStreamingCall<string, string> csCall = interceptor.AsyncClientStreamingCall(
+            CreateContext(),
+            context =>
+            {
+                clientStreamHeaders = context.Options.Headers;
+                return new AsyncClientStreamingCall<string, string>(
+                    NSubstitute.Substitute.For<IClientStreamWriter<string>>(),
+                    Task.FromResult("ok"),
+                    Task.FromResult(new Metadata()),
+                    static () => new Status(StatusCode.OK, string.Empty),
+                    static () => new Metadata(),
+                    static () => { });
+            });
+        csCall.Should().NotBeNull();
+        clientStreamHeaders!.GetValue("authorization").Should().Be("Bearer raw-token");
+        clientStreamHeaders.GetValue(CustomHeader.TenantId).Should().Be("tenant-s");
+        clientStreamHeaders.GetValue(CustomHeader.CorrelationId).Should().Be("corr-s");
+
+        Metadata? serverStreamHeaders = null;
+        AsyncServerStreamingCall<string> ssCall = interceptor.AsyncServerStreamingCall(
+            "req",
+            CreateContext(),
+            (_, context) =>
+            {
+                serverStreamHeaders = context.Options.Headers;
+                return new AsyncServerStreamingCall<string>(
+                    NSubstitute.Substitute.For<IAsyncStreamReader<string>>(),
+                    Task.FromResult(new Metadata()),
+                    static () => new Status(StatusCode.OK, string.Empty),
+                    static () => new Metadata(),
+                    static () => { });
+            });
+        ssCall.Should().NotBeNull();
+        serverStreamHeaders!.GetValue("authorization").Should().Be("Bearer raw-token");
+
+        Metadata? duplexHeaders = null;
+        AsyncDuplexStreamingCall<string, string> dsCall = interceptor.AsyncDuplexStreamingCall(
+            CreateContext(),
+            context =>
+            {
+                duplexHeaders = context.Options.Headers;
+                return new AsyncDuplexStreamingCall<string, string>(
+                    NSubstitute.Substitute.For<IClientStreamWriter<string>>(),
+                    NSubstitute.Substitute.For<IAsyncStreamReader<string>>(),
+                    Task.FromResult(new Metadata()),
+                    static () => new Status(StatusCode.OK, string.Empty),
+                    static () => new Metadata(),
+                    static () => { });
+            });
+        dsCall.Should().NotBeNull();
+        duplexHeaders!.GetValue(CustomHeader.TenantId).Should().Be("tenant-s");
+    }
+
+    [Fact]
+    public void BlockingUnaryCall_Clones_Existing_String_And_Binary_Headers_Without_Overwriting()
+    {
+        SystemExecutionContextAccessor accessor = CreateAccessor(accessToken: "ctx-token", tenantId: "ctx-tenant", correlationId: "ctx-corr");
+        GrpcClientAuthInterceptor interceptor = new(accessor, new GrpcClientAuthForwardingOptions
+        {
+            ForwardAuthToken = true,
+            ForwardTenantId = true
+        });
+
+        Metadata existing =
+        [
+            new Metadata.Entry("x-extra", "value"),
+            new Metadata.Entry("x-bytes-bin", new byte[] { 9, 8, 7 }),
+            new Metadata.Entry(CustomHeader.CorrelationId, "existing-corr"),
+            new Metadata.Entry(CustomHeader.TenantId, "existing-tenant"),
+            new Metadata.Entry("authorization", "Bearer existing-token")
+        ];
+
+        Metadata? capturedHeaders = null;
+        _ = interceptor.BlockingUnaryCall(
+            "req",
+            CreateContext(existing),
+            (_, context) =>
+            {
+                capturedHeaders = context.Options.Headers;
+                return "ok";
+            });
+
+        capturedHeaders.Should().NotBeNull();
+        capturedHeaders!.GetValue("x-extra").Should().Be("value");
+        capturedHeaders.First(e => e.Key == "x-bytes-bin").ValueBytes.Should().Equal(9, 8, 7);
+        capturedHeaders.GetValue(CustomHeader.CorrelationId).Should().Be("existing-corr");
+        capturedHeaders.GetValue(CustomHeader.TenantId).Should().Be("existing-tenant");
+        capturedHeaders.GetValue("authorization").Should().Be("Bearer existing-token");
+    }
+
+    [Fact]
+    public void BlockingUnaryCall_Skips_Blank_CorrelationId_And_TenantId()
+    {
+        ISystemExecutionContextAccessor accessor = NSubstitute.Substitute.For<ISystemExecutionContextAccessor>();
+        ISystemExecutionContext ctx = NSubstitute.Substitute.For<ISystemExecutionContext>();
+        NSubstitute.SubstituteExtensions.Returns(ctx.CorrelationId, "   ");
+        NSubstitute.SubstituteExtensions.Returns(ctx.TenantId, "   ");
+        NSubstitute.SubstituteExtensions.Returns(ctx.AccessToken, "   ");
+        NSubstitute.SubstituteExtensions.Returns(accessor.Get(), ctx);
+
+        GrpcClientAuthInterceptor interceptor = new(accessor, new GrpcClientAuthForwardingOptions
+        {
+            ForwardAuthToken = true,
+            ForwardTenantId = true
+        });
+
+        Metadata? capturedHeaders = null;
+        _ = interceptor.BlockingUnaryCall(
+            "req",
+            CreateContext(),
+            (_, context) =>
+            {
+                capturedHeaders = context.Options.Headers;
+                return "ok";
+            });
+
+        capturedHeaders.Should().NotBeNull();
+        capturedHeaders!.Count.Should().Be(0);
+    }
+
     private static SystemExecutionContextAccessor CreateAccessor(string? accessToken, string? tenantId, string correlationId)
     {
         SystemExecutionContextAccessor accessor = new();

@@ -54,5 +54,11 @@ public class LocalClockProviderTests
 
         Assert.Equal(DateTimeKind.Local, unspecifiedResult.Kind);
         Assert.Equal(DateTime.SpecifyKind(unspecified, DateTimeKind.Local), unspecifiedResult);
+
+        DateTime local = new(2024, 5, 1, 10, 0, 0, DateTimeKind.Local);
+        DateTime localResult = provider.Normalize(local);
+
+        Assert.Equal(DateTimeKind.Local, localResult.Kind);
+        Assert.Equal(local, localResult);
     }
 }

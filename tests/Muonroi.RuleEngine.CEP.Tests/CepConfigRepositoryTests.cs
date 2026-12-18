@@ -67,4 +67,69 @@ public class CepConfigRepositoryTests
         Assert.Null(tenantBConfig);
         Assert.NotNull(tenantAConfig);
     }
+
+    [Fact]
+    public async Task SaveAsync_UpdatesExistingConfigAndNormalizesOptionalFieldsAndNonUtcTimestamps()
+    {
+        SystemExecutionContextAccessor accessor = new();
+        accessor.Set(new SystemExecutionContext(null, null, null, "corr-global", null, null, false, [], "test"));
+        DateTime localTime = new(2026, 3, 9, 12, 0, 0, DateTimeKind.Local);
+        MutableDateTimeService clock = new(localTime);
+        InMemoryCepConfigRepository repository = new(clock, accessor);
+
+        CepConfig created = await repository.SaveAsync(new CepConfig
+        {
+            Id = "cfg-1",
+            Name = "Initial",
+            Description = "  Initial description  ",
+            WindowSize = TimeSpan.FromSeconds(10),
+            TimeToLive = TimeSpan.FromSeconds(30),
+            CorrelationKey = "   "
+        });
+
+        Assert.Equal("_global", created.TenantId);
+        Assert.Equal("Initial description", created.Description);
+        Assert.Equal("default", created.CorrelationKey);
+        Assert.Equal(DateTimeKind.Utc, created.CreatedAtUtc.Kind);
+
+        clock.CurrentUtc = new DateTime(2026, 3, 9, 13, 0, 0, DateTimeKind.Utc);
+        CepConfig updated = await repository.SaveAsync(new CepConfig
+        {
+            Id = "cfg-1",
+            Name = "Updated",
+            Description = "   ",
+            WindowSize = TimeSpan.FromSeconds(20),
+            TimeToLive = TimeSpan.FromSeconds(60),
+            CorrelationKey = "userId"
+        });
+
+        Assert.Equal(created.CreatedAtUtc, updated.CreatedAtUtc);
+        Assert.Equal(clock.CurrentUtc, updated.UpdatedAtUtc);
+        Assert.Null(updated.Description);
+        Assert.Equal("userId", updated.CorrelationKey);
+
+        CepConfig explicitTenant = await repository.SaveAsync(new CepConfig
+        {
+            Id = "cfg-2",
+            TenantId = "explicit-tenant",
+            Name = "Explicit",
+            WindowSize = TimeSpan.FromSeconds(10),
+            TimeToLive = TimeSpan.FromSeconds(30)
+        });
+        Assert.Equal("explicit-tenant", explicitTenant.TenantId);
+
+        Assert.False(await repository.DeleteAsync("non-existent"));
+        await Assert.ThrowsAsync<MArgumentException>(() => repository.SaveAsync(null!));
+    }
+
+    private sealed class MutableDateTimeService(DateTime current) : IMDateTimeService
+    {
+        public DateTime CurrentUtc { get; set; } = current;
+        public DateTime Now() => CurrentUtc;
+        public DateTime UtcNow() => CurrentUtc;
+        public DateTime Today() => CurrentUtc.Date;
+        public DateTime UtcToday() => CurrentUtc.Date;
+        public double NowTs() => new DateTimeOffset(CurrentUtc).ToUnixTimeSeconds();
+        public double UtcNowTs() => new DateTimeOffset(CurrentUtc).ToUnixTimeSeconds();
+    }
 }

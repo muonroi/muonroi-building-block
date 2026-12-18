@@ -11,6 +11,7 @@
 <PackageReference Include="MimeKit" />
 <PackageReference Include="Moq" />
     <PackageReference Include="Scriban" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" />
 <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
   </ItemGroup>
   <ItemGroup>

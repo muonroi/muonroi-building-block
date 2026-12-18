@@ -6,6 +6,7 @@ public class BadRepository { }
 public class BadController : ControllerBase { }
 public class BadHandler { }
 
+[Collection("ArchitectureValidationStaticState")]
 public class ArchitectureValidationTests
 {
     [Fact]

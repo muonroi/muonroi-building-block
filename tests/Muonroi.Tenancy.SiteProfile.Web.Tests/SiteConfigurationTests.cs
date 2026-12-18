@@ -125,4 +125,30 @@ public class SiteConfigurationTests
         Assert.NotNull(siteConfig);
         Assert.Equal("val", siteConfig.GetValue<string>("Key"));
     }
+
+    [Fact]
+    public void GetValueWithDefault_GetSection_AndGetChildren_ReturnExpectedSiteValues()
+    {
+        var config = BuildConfig(new Dictionary<string, string?>
+        {
+            ["Sites:TCI:FeatureKey"] = "present-val",
+            ["Sites:TCI:Nested:ChildA"] = "alpha",
+            ["Sites:TCI:Nested:ChildB"] = "beta"
+        });
+
+        ISiteConfiguration sut = new SiteConfiguration(MockResolver("TCI"), config);
+
+        // Key present -> returns actual value instead of defaultValue
+        Assert.Equal("present-val", sut.GetValue("FeatureKey", "fallback"));
+
+        // GetSection
+        var nested = sut.GetSection("Nested");
+        Assert.Equal("alpha", nested["ChildA"]);
+        Assert.Equal("beta", nested["ChildB"]);
+
+        // GetChildren
+        var children = sut.GetChildren().ToList();
+        Assert.Contains(children, c => c.Key == "FeatureKey");
+        Assert.Contains(children, c => c.Key == "Nested");
+    }
 }

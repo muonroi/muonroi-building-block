@@ -68,4 +68,23 @@ public sealed class RuleDebuggerModeServiceTests
             "rule-debugger:enabled:tenant-a",
             CommandFlags.None);
     }
+
+    [Fact]
+    public async Task Ctor_WithNullOptionsOrNullValue_UsesDefaults_AndPositiveDurationWorks()
+    {
+        IConnectionMultiplexer connection = Substitute.For<IConnectionMultiplexer>();
+        IDatabase database = Substitute.For<IDatabase>();
+        connection.GetDatabase(default, default!).ReturnsForAnyArgs(database);
+
+        IOptions<RuleTracingOptions> nullValOptions = Substitute.For<IOptions<RuleTracingOptions>>();
+        nullValOptions.Value.Returns((RuleTracingOptions)null!);
+
+        RuleDebuggerModeService sutNull = new(connection, null!);
+        RuleDebuggerModeService sutNullVal = new(connection, nullValOptions);
+
+        await sutNull.EnableAsync("tenant-b", TimeSpan.FromMinutes(10));
+        await sutNullVal.EnableAsync("tenant-c", TimeSpan.FromMinutes(15));
+
+        connection.Received(2).GetDatabase(0, Arg.Any<object?>());
+    }
 }

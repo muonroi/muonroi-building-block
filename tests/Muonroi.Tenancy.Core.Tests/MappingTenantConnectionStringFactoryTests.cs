@@ -37,4 +37,34 @@ public class MappingTenantConnectionStringFactoryTests
 
         Assert.Equal("default", result);
     }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void GetConnectionString_ReturnsDefault_WhenTenantIdIsNullOrWhitespace(string? tenantId)
+    {
+        TenantConnectionStringsOptions options = new()
+        {
+            ConnectionStrings = new Dictionary<string, string>
+            {
+                ["t1"] = "cs1"
+            }
+        };
+        MappingTenantConnectionStringFactory factory = new(Options.Create(options), "default");
+
+        factory.GetConnectionString(tenantId).Should().Be("default");
+    }
+
+    [Fact]
+    public void GetConnectionString_ReturnsDefault_WhenConnectionStringsDictionaryIsNull()
+    {
+        TenantConnectionStringsOptions options = new()
+        {
+            ConnectionStrings = null!
+        };
+        MappingTenantConnectionStringFactory factory = new(Options.Create(options), "default");
+
+        factory.GetConnectionString("t1").Should().Be("default");
+    }
 }

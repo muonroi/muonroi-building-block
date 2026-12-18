@@ -150,6 +150,245 @@ public class RuleEngineRoutingFilterTests
         await fixture.Next.Received(1).Send(fixture.Context);
     }
 
+    [Fact]
+    public async Task Send_WhenRuleEngineRoutingDisabled_CallsNextImmediately()
+    {
+        RoutingFilterFixture fixture = new(enableRuleEngineRouting: false);
+        DelegateRouter router = new("should-not-run", 0, static _ => RoutingDecision.DeadLetter("blocked"));
+        fixture.Routers = [router];
+        RuleEngineRoutingFilter<TestMessage> filter = fixture.CreateFilter();
+
+        await filter.Send(fixture.Context, fixture.Next);
+
+        router.CallCount.Should().Be(0);
+        await fixture.Next.Received(1).Send(fixture.Context);
+    }
+
+    [Fact]
+    public async Task Send_WhenRouterReturnsNullDecision_TreatsAsPassThrough_AndProbeDoesNotThrow()
+    {
+        RoutingFilterFixture fixture = new();
+        fixture.Routers = [new DelegateRouter("null-decision", 0, static _ => null!)];
+        RuleEngineRoutingFilter<TestMessage> filter = fixture.CreateFilter();
+
+        await filter.Send(fixture.Context, fixture.Next);
+
+        await fixture.Next.Received(1).Send(fixture.Context);
+        Record.Exception(() => filter.Probe(Substitute.For<ProbeContext>())).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Send_WhenRouterRejectsWithNullReason_UsesDefaultMessage()
+    {
+        RoutingFilterFixture fixture = new();
+        IRoutingDecision nullReasonReject = Substitute.For<IRoutingDecision>();
+        nullReasonReject.Reject.Returns(true);
+        nullReasonReject.Reason.Returns((string?)null);
+        fixture.Routers = [new DelegateRouter("reject-null", 0, _ => nullReasonReject)];
+        RuleEngineRoutingFilter<TestMessage> filter = fixture.CreateFilter();
+
+        Func<Task> act = () => filter.Send(fixture.Context, fixture.Next);
+
+        await act.Should().ThrowAsync<RoutingRejectedException>()
+            .WithMessage("Message rejected by routing rule.");
+    }
+
+    [Fact]
+    public async Task Send_WhenRedirectingWithEnumerableAndFallbackHeaders_CopiesHeadersToSendEndpoint()
+    {
+        RoutingFilterFixture fixture = new();
+        Dictionary<string, object?> writtenHeaders = new(StringComparer.OrdinalIgnoreCase);
+        SendHeaders targetHeaders = Substitute.For<SendHeaders>();
+        targetHeaders.When(x => x.Set(Arg.Any<string>(), Arg.Any<object>()))
+            .Do(callInfo => writtenHeaders[(string)callInfo[0]!] = callInfo[1]);
+        targetHeaders.When(x => x.Set(Arg.Any<string>(), Arg.Any<object>(), Arg.Any<bool>()))
+            .Do(callInfo => writtenHeaders[(string)callInfo[0]!] = callInfo[1]);
+
+        IPipe<SendContext<TestMessage>>? capturedPipe = null;
+        fixture.SendEndpoint
+            .Send(Arg.Any<TestMessage>(), Arg.Any<IPipe<SendContext<TestMessage>>>(), Arg.Any<CancellationToken>())
+            .Returns(callInfo =>
+            {
+                capturedPipe = callInfo.ArgAt<IPipe<SendContext<TestMessage>>>(1);
+                return Task.CompletedTask;
+            });
+
+        // Custom enumerable headers including valid pairs, duplicate keys, whitespace keys, null value, null item, and non-pair item
+        List<object?> rawItems =
+        [
+            null,
+            "not-a-kvp",
+            new KeyValuePair<string, object?>("   ", "ignored-blank-key"),
+            new KeyValuePair<string, object?>("X-Null-Val", null),
+            new KeyValuePair<string, object?>(CustomHeader.TenantId, "tenant-first"),
+            new KeyValuePair<string, object?>(CustomHeader.TenantId, "tenant-last"),
+            new KeyValuePair<string, object?>(CustomHeader.CorrelationId, "corr-from-header"),
+            new KeyValuePair<string, object?>("X-Custom", "custom-val")
+        ];
+        fixture.Context.Headers.Returns(new EnumerableHeaders(rawItems));
+
+        IRoutingContext? capturedRoutingContext = null;
+        fixture.Routers =
+        [
+            new InspectingRouter("b-router", 1, (_, ctx) =>
+            {
+                capturedRoutingContext = ctx;
+                return RoutingDecision.RedirectTo("rabbitmq://host/copied");
+            }),
+            new InspectingRouter("a-router", 1, (_, _) => RoutingDecision.PassThrough)
+        ];
+
+        RuleEngineRoutingFilter<TestMessage> filter = fixture.CreateFilter();
+        await filter.Send(fixture.Context, fixture.Next);
+
+        capturedRoutingContext.Should().NotBeNull();
+        capturedRoutingContext!.TenantId.Should().Be("tenant-last");
+        capturedRoutingContext.CorrelationId.Should().Be("corr-from-header");
+
+        capturedPipe.Should().NotBeNull();
+        SendContext<TestMessage> sendContext = Substitute.For<SendContext<TestMessage>>();
+        sendContext.Headers.Returns(targetHeaders);
+        await capturedPipe!.Send(sendContext);
+
+        writtenHeaders[CustomHeader.TenantId].Should().Be("tenant-last");
+        writtenHeaders["X-Custom"].Should().Be("custom-val");
+        writtenHeaders.Should().NotContainKey("X-Null-Val");
+    }
+
+    [Fact]
+    public async Task Send_WhenHeadersNullOrFallbackOnly_ExtractsFallbackHeaders()
+    {
+        // Null headers path
+        RoutingFilterFixture nullFixture = new(includeExecutionContext: false);
+        nullFixture.Context.Headers.Returns((Headers)null!);
+        RuleEngineRoutingFilter<TestMessage> nullFilter = nullFixture.CreateFilter();
+        await nullFilter.Send(nullFixture.Context, nullFixture.Next);
+        await nullFixture.Next.Received(1).Send(nullFixture.Context);
+
+        // Fallback keys path (non-enumerable Headers substitute)
+        RoutingFilterFixture fallbackFixture = new(includeExecutionContext: false);
+        Headers fallbackHeaders = Substitute.For<Headers>();
+        fallbackHeaders.TryGetHeader(Arg.Any<string>(), out Arg.Any<object?>())
+            .Returns(callInfo =>
+            {
+                string key = (string)callInfo[0]!;
+                if (key == CustomHeader.TenantId)
+                {
+                    callInfo[1] = "fallback-tenant";
+                    return true;
+                }
+                if (key == CustomHeader.CorrelationId)
+                {
+                    callInfo[1] = "   ";
+                    return true;
+                }
+
+                callInfo[1] = null;
+                return false;
+            });
+        fallbackFixture.Context.Headers.Returns(fallbackHeaders);
+
+        IRoutingContext? captured = null;
+        fallbackFixture.Routers = [new InspectingRouter("check", 0, (_, ctx) =>
+        {
+            captured = ctx;
+            return RoutingDecision.PassThrough;
+        })];
+
+        RuleEngineRoutingFilter<TestMessage> fallbackFilter = fallbackFixture.CreateFilter();
+        await fallbackFilter.Send(fallbackFixture.Context, fallbackFixture.Next);
+
+        captured.Should().NotBeNull();
+        captured!.TenantId.Should().Be("fallback-tenant");
+        Guid.TryParseExact(captured.CorrelationId, "N", out _).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Send_WhenLegacyRuleSucceeds_PassesThroughToNext()
+    {
+        RoutingFilterFixture fixture = new();
+        PassingLegacyRule legacy = new();
+        fixture.LegacyRules = [legacy];
+        RuleEngineRoutingFilter<TestMessage> filter = fixture.CreateFilter();
+
+        await filter.Send(fixture.Context, fixture.Next);
+
+        legacy.Executed.Should().BeTrue();
+        await fixture.Next.Received(1).Send(fixture.Context);
+    }
+
+    [Fact]
+    public async Task Send_RedisRoutingTable_HandlesInactive_PredicateFalse_PredicateTrue_AndDictionaryMessage()
+    {
+        IRoutingExpressionEvaluator evaluator = Substitute.For<IRoutingExpressionEvaluator>();
+        evaluator.Compile("match == true").Returns(_ => true);
+        evaluator.Compile("match == false").Returns(_ => false);
+
+        RoutingFilterFixture fixture = new(enableRedisRoutingTable: true, evaluator: evaluator);
+        fixture.DynamicStore.GetRoutesAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns([
+                new RoutingTableEntry(typeof(TestMessage).FullName!, "tenant-a", "inactive-route", 0, "rabbitmq://host/inactive", "match == true", IsActive: false),
+                new RoutingTableEntry(typeof(TestMessage).FullName!, "tenant-a", "no-match-route", 1, "rabbitmq://host/nomatch", "match == false", IsActive: true),
+                new RoutingTableEntry(typeof(TestMessage).FullName!, "tenant-a", "match-route", 2, "rabbitmq://host/matched", "match == true", IsActive: true)
+            ]);
+
+        RuleEngineRoutingFilter<TestMessage> filter = fixture.CreateFilter();
+        await filter.Send(fixture.Context, fixture.Next);
+
+        await fixture.SendEndpointProvider.Received(1).GetSendEndpoint(new Uri("rabbitmq://host/matched"));
+        await fixture.Next.DidNotReceive().Send(fixture.Context);
+
+        // Also exercise IDictionary<string, object> message branch in BuildFeelVariables
+        ConsumeContext<DictionaryMessage> dictContext = Substitute.For<ConsumeContext<DictionaryMessage>>();
+        DictionaryMessage dictMsg = new() { ["tier"] = "gold", CustomProperty = null };
+        dictContext.Message.Returns(dictMsg);
+        dictContext.Headers.Returns((Headers)null!);
+        dictContext.CancellationToken.Returns(CancellationToken.None);
+
+        IDynamicRoutingTableStore dictStore = Substitute.For<IDynamicRoutingTableStore>();
+        dictStore.GetRoutesAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns([new RoutingTableEntry(typeof(DictionaryMessage).FullName!, "tenant-dict", "dict-route", 0, "rabbitmq://host/dict", string.Empty, IsActive: true)]);
+
+        ISendEndpoint dictEndpoint = Substitute.For<ISendEndpoint>();
+        ISendEndpointProvider dictProvider = Substitute.For<ISendEndpointProvider>();
+        dictProvider.GetSendEndpoint(Arg.Any<Uri>()).Returns(dictEndpoint);
+
+        SystemExecutionContextAccessor dictAccessor = new();
+        dictAccessor.Set(new SystemExecutionContext("tenant-dict", null, null, "c-dict", null, null, false, [], "test"));
+
+        RuleEngineRoutingFilter<DictionaryMessage> dictFilter = new(
+            [],
+            [],
+            dictProvider,
+            Microsoft.Extensions.Options.Options.Create(new MessageBusConfigs
+            {
+                EnableRuleEngineRouting = true,
+                EnableRedisRoutingTable = true
+            }),
+            evaluator,
+            dictAccessor,
+            dictStore);
+
+        IPipe<ConsumeContext<DictionaryMessage>> dictNext = Substitute.For<IPipe<ConsumeContext<DictionaryMessage>>>();
+        await dictFilter.Send(dictContext, dictNext);
+
+        await dictProvider.Received(1).GetSendEndpoint(new Uri("rabbitmq://host/dict"));
+    }
+
+    [Fact]
+    public async Task Send_RedisRoutingTable_SkippedWhenStoreNullOrTenantMissing()
+    {
+        RoutingFilterFixture fixtureNoTenant = new(enableRedisRoutingTable: true, includeExecutionContext: false);
+        RuleEngineRoutingFilter<TestMessage> filterNoTenant = fixtureNoTenant.CreateFilter();
+        await filterNoTenant.Send(fixtureNoTenant.Context, fixtureNoTenant.Next);
+        await fixtureNoTenant.DynamicStore.DidNotReceive().GetRoutesAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+
+        RoutingFilterFixture fixtureNoStore = new(enableRedisRoutingTable: true, includeDynamicStore: false);
+        RuleEngineRoutingFilter<TestMessage> filterNoStore = fixtureNoStore.CreateFilter();
+        await filterNoStore.Send(fixtureNoStore.Context, fixtureNoStore.Next);
+        await fixtureNoStore.Next.Received(1).Send(fixtureNoStore.Context);
+    }
+
     /// <summary>
     /// Provides the collaborators used by the routing filter tests.
     /// </summary>
@@ -160,7 +399,12 @@ public class RuleEngineRoutingFilterTests
         /// </summary>
         /// <param name="enableRedisRoutingTable">Controls whether Redis dynamic routing is enabled.</param>
         /// <param name="includeExecutionContext">Controls whether execution context is included.</param>
-        public RoutingFilterFixture(bool enableRedisRoutingTable = false, bool includeExecutionContext = true)
+        public RoutingFilterFixture(
+            bool enableRedisRoutingTable = false,
+            bool includeExecutionContext = true,
+            bool enableRuleEngineRouting = true,
+            IRoutingExpressionEvaluator? evaluator = null,
+            bool includeDynamicStore = true)
         {
             Headers headers = CreateHeaders(new Dictionary<string, object?>());
             Context = Substitute.For<ConsumeContext<TestMessage>>();
@@ -197,11 +441,13 @@ public class RuleEngineRoutingFilterTests
                 ExecutionContextAccessor = null;
             }
             DynamicStore = Substitute.For<IDynamicRoutingTableStore>();
+            IncludeDynamicStore = includeDynamicStore;
+            Evaluator = evaluator;
             Routers = [];
             LegacyRules = [];
             Options = Microsoft.Extensions.Options.Options.Create(new MessageBusConfigs
             {
-                EnableRuleEngineRouting = true,
+                EnableRuleEngineRouting = enableRuleEngineRouting,
                 EnableRedisRoutingTable = enableRedisRoutingTable
             });
         }
@@ -236,6 +482,10 @@ public class RuleEngineRoutingFilterTests
         /// </summary>
         public IDynamicRoutingTableStore DynamicStore { get; }
 
+        public bool IncludeDynamicStore { get; }
+
+        public IRoutingExpressionEvaluator? Evaluator { get; }
+
         /// <summary>
         /// Gets or sets the explicit routers.
         /// </summary>
@@ -262,9 +512,9 @@ public class RuleEngineRoutingFilterTests
                 LegacyRules,
                 SendEndpointProvider,
                 Options,
-                null,
+                Evaluator,
                 ExecutionContextAccessor,
-                DynamicStore);
+                IncludeDynamicStore ? DynamicStore : null);
         }
 
         private static Headers CreateHeaders(IReadOnlyDictionary<string, object?> values)
@@ -352,5 +602,75 @@ public class RuleEngineRoutingFilterTests
         {
             throw new MInternalException("legacy failed");
         }
+    }
+
+    private sealed class PassingLegacyRule : IMessageRoutingRule<TestMessage>
+    {
+        public string Code => "legacy-pass";
+        public int Order => 0;
+        public bool Executed { get; private set; }
+
+        public Task<RuleResult> EvaluateAsync(TestMessage ctx, FactBag facts, CancellationToken ct)
+            => Task.FromResult(RuleResult.Passed());
+
+        public Task ExecuteAsync(TestMessage context, CancellationToken cancellationToken = default)
+        {
+            Executed = true;
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class InspectingRouter(string code, int order, Func<TestMessage, IRoutingContext, IRoutingDecision> fn)
+        : IMessageRouter<TestMessage>
+    {
+        public int Order { get; } = order;
+        public string Code { get; } = code;
+        public Task<IRoutingDecision> RouteAsync(TestMessage message, IRoutingContext context, CancellationToken ct = default)
+            => Task.FromResult(fn(message, context));
+    }
+
+    public sealed class DictionaryMessage : Dictionary<string, object>
+    {
+        public string? CustomProperty { get; set; }
+    }
+
+    private sealed class EnumerableHeaders(IEnumerable<object?> items) : Headers, System.Collections.IEnumerable
+    {
+        private readonly List<object?> _items = [.. items];
+
+        public IEnumerable<KeyValuePair<string, object>> GetAll()
+            => _items.OfType<KeyValuePair<string, object?>>()
+                .Where(p => p.Value != null)
+                .Select(p => new KeyValuePair<string, object>(p.Key, p.Value!));
+
+        public bool TryGetHeader(string key, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out object? value)
+        {
+            foreach (KeyValuePair<string, object?> kvp in _items.OfType<KeyValuePair<string, object?>>())
+            {
+                if (string.Equals(kvp.Key, key, StringComparison.OrdinalIgnoreCase) && kvp.Value != null)
+                {
+                    value = kvp.Value;
+                    return true;
+                }
+            }
+
+            value = null;
+            return false;
+        }
+
+        public T? Get<T>(string key, T? defaultValue = default) where T : class
+            => TryGetHeader(key, out object? val) && val is T typed ? typed : defaultValue;
+
+        public T? Get<T>(string key, T? defaultValue = default) where T : struct
+            => TryGetHeader(key, out object? val) && val is T typed ? typed : defaultValue;
+
+        public IEnumerator<HeaderValue> GetEnumerator()
+            => _items.OfType<KeyValuePair<string, object?>>()
+                .Where(p => p.Value != null)
+                .Select(p => new HeaderValue(p.Key, p.Value!))
+                .GetEnumerator();
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator()
+            => _items.GetEnumerator();
     }
 }

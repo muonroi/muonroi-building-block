@@ -20,12 +20,67 @@ public sealed class BaseCommandHandlerTests
 
         sendResult.Should().Be("handled:payload");
         mediator.Published.Should().ContainSingle().Which.Message.Should().Be("notice");
+        sut.PaginationConfigValue.Should().NotBeNull();
+        sut.TokenInfoValue.Should().BeSameAs(auth);
+        sut.LoggerValue.Should().NotBeNull();
         sut.DefaultPageIndexValue.Should().Be(2);
         sut.DefaultPageSizeValue.Should().Be(25);
         sut.MaxPageSizeValue.Should().Be(100);
         sut.CurrentUserIdValue.Should().Be("user-1");
         sut.CurrentUsernameValue.Should().Be("tester");
         sut.MapValue("abc").Should().Be("mapped:abc");
+        sut.MapInto("abc", "target").Should().Be("mapped-into:abc");
+        sut.NowTsOnlyDayValue.Should().BeGreaterThan(0);
+        sut.NowTsValue.Should().BeGreaterThan(0);
+        sut.NowValue.Should().BeCloseTo(DateTime.UtcNow, TimeSpan.FromMinutes(1));
+    }
+
+    [Fact]
+    public void BaseCommandHandler_WhenPaginationConfigNull_AndLoggingAndGuardsCalled_ShouldHandleAllPaths()
+    {
+        TestLog<BaseCommandHandler> log = new();
+        TestBaseCommandHandler sut = new(
+            new TestMapper(),
+            new TestAuthContext(),
+            log,
+            new TestMediator(),
+            paginationConfig: null);
+
+        sut.PaginationConfigValue.Should().BeNull();
+        sut.DefaultPageIndexValue.Should().Be(0);
+        sut.DefaultPageSizeValue.Should().Be(0);
+        sut.MaxPageSizeValue.Should().Be(0);
+
+        sut.InvokeLogInfo(null);
+        sut.InvokeLogInfo(string.Empty);
+        sut.InvokeLogInfo("info message");
+
+        sut.InvokeLogError((string?)null);
+        sut.InvokeLogError(string.Empty);
+        sut.InvokeLogError("error message");
+        sut.InvokeLogError(new InvalidOperationException("boom"));
+        sut.InvokeLogError("context error", new InvalidOperationException("boom2"));
+        sut.InvokeLogWarning("warn message");
+
+        Action warnNull = () => sut.InvokeLogWarning(null!);
+        warnNull.Should().Throw<MArgumentException>();
+
+        Action mapNullDestination = () => sut.MapInto("abc", null!);
+        mapNullDestination.Should().Throw<MArgumentException>();
+
+        log.InfoMessages.Should().ContainSingle().Which.Should().Be("info message");
+        log.LoggedLevels.Should().Contain(LogLevel.Error);
+        log.LoggedLevels.Should().Contain(LogLevel.Warning);
+
+        // Also cover null logger branch in LogInfo
+        TestBaseCommandHandler sutWithNullLogger = new(
+            new TestMapper(),
+            new TestAuthContext(),
+            null!,
+            new TestMediator(),
+            paginationConfig: null);
+        Action logInfoWithNullLogger = () => sutWithNullLogger.InvokeLogInfo("ignored");
+        logInfoWithNullLogger.Should().NotThrow();
     }
 
     [Fact]
@@ -75,10 +130,90 @@ public sealed class BaseCommandHandlerTests
         await sut.PublishValueAsync(new TestNotification("world"));
 
         sendResult.Should().Be("handled:hello");
+        sut.PaginationConfigValue.Should().NotBeNull();
+        sut.DefaultPageIndexValue.Should().Be(1);
+        sut.DefaultPageSizeValue.Should().Be(10);
+        sut.MaxPageSizeValue.Should().Be(50);
+        sut.TokenInfoValue.Should().NotBeNull();
+        sut.CurrentUserIdValue.Should().Be("user-1");
+        sut.CurrentUsernameValue.Should().Be("tester");
+        sut.ContextAccessorValue.Should().BeSameAs(accessor);
         sut.CurrentTenantIdValue.Should().Be("tenant-a");
         sut.CorrelationIdValue.Should().Be("corr-1");
         sut.CurrentPermissionsValue.Should().Equal("perm.read", "perm.write");
         sut.NowFromService.Should().Be(new DateTime(2030, 1, 2, 3, 4, 5, DateTimeKind.Utc));
+        sut.MapperValue.Should().BeSameAs(mapper);
+        sut.LoggerValue.Should().NotBeNull();
+        sut.NowTsOnlyDayValue.Should().BeGreaterThan(0);
+        sut.NowTsValue.Should().BeGreaterThan(0);
+        sut.NowValue.Should().BeCloseTo(DateTime.UtcNow, TimeSpan.FromMinutes(1));
+        sut.MapValue("abc").Should().Be("mapped:abc");
+        sut.MapInto("abc", "dest").Should().Be("mapped-into:abc");
+    }
+
+    [Fact]
+    public void MBaseCommandHandler_WhenPaginationNull_LoggingAndMappingPaths_ShouldWork()
+    {
+        TestLog<MBaseCommandHandler> log = new();
+        SystemExecutionContextAccessor accessor = new();
+        TestMBaseCommandHandler sut = new(
+            new TestMapper(),
+            new TestAuthContext(),
+            log,
+            new TestMediator(),
+            accessor,
+            new FixedDateTimeService(),
+            paginationConfig: null);
+
+        sut.PaginationConfigValue.Should().BeNull();
+        sut.DefaultPageIndexValue.Should().Be(0);
+        sut.DefaultPageSizeValue.Should().Be(0);
+        sut.MaxPageSizeValue.Should().Be(0);
+
+        sut.InvokeLogInfo(null);
+        sut.InvokeLogInfo(string.Empty);
+        sut.InvokeLogInfo("m-info");
+
+        sut.InvokeLogError((string?)null);
+        sut.InvokeLogError(string.Empty);
+        sut.InvokeLogError("m-error");
+        sut.InvokeLogError(new InvalidOperationException("m-ex"));
+        sut.InvokeLogError("m-ctx", new InvalidOperationException("m-ex2"));
+        sut.InvokeLogWarning("m-warn");
+
+        Action warnNull = () => sut.InvokeLogWarning(null!);
+        warnNull.Should().Throw<MArgumentException>();
+
+        Action mapNullDest = () => sut.MapInto("abc", null!);
+        mapNullDest.Should().Throw<MArgumentException>();
+
+        log.InfoMessages.Should().ContainSingle().Which.Should().Be("m-info");
+        log.LoggedLevels.Should().Contain(LogLevel.Error);
+        log.LoggedLevels.Should().Contain(LogLevel.Warning);
+
+        // Null mapper return throws MInternalException
+        TestMBaseCommandHandler nullMapSut = new(
+            new NullDestinationMapper(),
+            new TestAuthContext(),
+            log,
+            new TestMediator(),
+            accessor,
+            new FixedDateTimeService(),
+            paginationConfig: null);
+        Action mapReturnsNull = () => nullMapSut.MapInto("abc", "dest");
+        mapReturnsNull.Should().Throw<MInternalException>().WithMessage("*Mapping resulted in null*");
+
+        // Null logger branch in LogInfo
+        TestMBaseCommandHandler nullLoggerSut = new(
+            new TestMapper(),
+            new TestAuthContext(),
+            null!,
+            new TestMediator(),
+            accessor,
+            new FixedDateTimeService(),
+            paginationConfig: null);
+        Action logInfoNullLogger = () => nullLoggerSut.InvokeLogInfo("ignored");
+        logInfoNullLogger.Should().NotThrow();
     }
 
     private sealed record TestRequest(string Value) : IRequest<string>;
@@ -93,14 +228,25 @@ public sealed class BaseCommandHandlerTests
         MPaginationConfig? paginationConfig)
         : BaseCommandHandler(mapper, tokenInfo, logger, mediator, paginationConfig)
     {
+        public MPaginationConfig? PaginationConfigValue => PaginationConfig;
+        public IAuthenticateInfoContext TokenInfoValue => TokenInfo;
+        public IMLog<BaseCommandHandler> LoggerValue => Logger;
         public int DefaultPageIndexValue => DefaultPageIndex;
         public int DefaultPageSizeValue => DefaultPageSize;
         public int MaxPageSizeValue => MaxPageSize;
         public string CurrentUserIdValue => CurrentUserId;
         public string CurrentUsernameValue => CurrentUsername;
+        public double NowTsOnlyDayValue => NowTsOnlyDay;
+        public double NowTsValue => NowTs;
+        public DateTime NowValue => Now;
 
         public Task<string> SendValueAsync(IRequest<string> request) => SendAsync(request, CancellationToken.None);
         public Task PublishValueAsync(INotification notification) => PublishAsync(notification, CancellationToken.None);
+        public void InvokeLogInfo(string? message) => LogInfo(message);
+        public void InvokeLogError(string? message) => LogError(message);
+        public void InvokeLogError(Exception ex) => LogError(ex);
+        public void InvokeLogError(string message, Exception ex) => LogError(message, ex);
+        public void InvokeLogWarning(string message) => LogWarning(message);
         public string MapValue(object value) => Map<string>(value);
         public string MapInto(object source, string destination) => Map(source, destination);
     }
@@ -115,13 +261,33 @@ public sealed class BaseCommandHandlerTests
         MPaginationConfig? paginationConfig)
         : MBaseCommandHandler(mapper, tokenInfo, logger, mediator, contextAccessor, dateTimeService, paginationConfig)
     {
+        public MPaginationConfig? PaginationConfigValue => PaginationConfig;
+        public int DefaultPageIndexValue => DefaultPageIndex;
+        public int DefaultPageSizeValue => DefaultPageSize;
+        public int MaxPageSizeValue => MaxPageSize;
+        public IAuthenticateInfoContext TokenInfoValue => TokenInfo;
+        public string CurrentUserIdValue => CurrentUserId;
+        public string CurrentUsernameValue => CurrentUsername;
+        public ISystemExecutionContextAccessor ContextAccessorValue => ContextAccessor;
         public string? CurrentTenantIdValue => CurrentTenantId;
         public string? CorrelationIdValue => CorrelationId;
         public IReadOnlyList<string> CurrentPermissionsValue => CurrentPermissions;
         public DateTime NowFromService => DateTimeService.UtcNow();
+        public IMapper MapperValue => Mapper;
+        public IMLog<MBaseCommandHandler> LoggerValue => Logger;
+        public double NowTsOnlyDayValue => NowTsOnlyDay;
+        public double NowTsValue => NowTs;
+        public DateTime NowValue => Now;
 
         public Task<string> SendValueAsync(IRequest<string> request) => SendAsync(request, CancellationToken.None);
         public Task PublishValueAsync(INotification notification) => PublishAsync(notification, CancellationToken.None);
+        public void InvokeLogInfo(string? message) => LogInfo(message);
+        public void InvokeLogError(string? message) => LogError(message);
+        public void InvokeLogError(Exception ex) => LogError(ex);
+        public void InvokeLogError(string message, Exception ex) => LogError(message, ex);
+        public void InvokeLogWarning(string message) => LogWarning(message);
+        public string MapValue(object value) => Map<string>(value);
+        public string MapInto(object source, string destination) => Map(source, destination);
     }
 
     private sealed class TestMediator : IMediator
@@ -231,11 +397,18 @@ public sealed class BaseCommandHandlerTests
 
     private sealed class TestLog<T> : IMLog<T>
     {
+        public List<string> InfoMessages { get; } = [];
+        public List<LogLevel> LoggedLevels { get; } = [];
+
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(LogLevel logLevel) => true;
-        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) { }
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            LoggedLevels.Add(logLevel);
+        }
+
         public IMLogContextScope BeginProperty(string key, object? value) => new NullScope();
-        public void Info(string messageTemplate, params object?[] args) { }
+        public void Info(string messageTemplate, params object?[] args) => InfoMessages.Add(messageTemplate);
         public void Warn(string messageTemplate, params object?[] args) { }
         public void Error(Exception? ex, string messageTemplate, params object?[] args) { }
         public void Debug(string messageTemplate, params object?[] args) { }

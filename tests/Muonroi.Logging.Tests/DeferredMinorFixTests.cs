@@ -62,9 +62,11 @@ public sealed class DeferredMinorFixTests : IDisposable
         Assert.True(queue.TryReserve(isPriority: true));
         long max = 0;
         bool stop = false;
+        TaskCompletionSource samplerStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         Task sampler = Task.Run(() =>
         {
-            while (!Volatile.Read(ref stop))
+            samplerStarted.TrySetResult();
+            do
             {
                 long pending = queue.Pending;
                 if (pending > max)
@@ -72,8 +74,10 @@ public sealed class DeferredMinorFixTests : IDisposable
                     max = pending;
                 }
             }
+            while (!Volatile.Read(ref stop));
         });
 
+        await samplerStarted.Task;
         Parallel.For(0, 8, worker =>
         {
             for (int i = 0; i < 200_000; i++)

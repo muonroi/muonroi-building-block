@@ -217,6 +217,56 @@ public class AmqpContextConsumeFilterTests
         Assert.Equal(2, clearCalls);
     }
 
+    [Fact]
+    public async Task Send_WithIdentitySignatureAndLogScopeFactory_MarksAuthenticated()
+    {
+        Dictionary<string, string?> amqpHeaders = new(StringComparer.OrdinalIgnoreCase);
+        IAmqpContext amqpContext = Substitute.For<IAmqpContext>();
+        amqpContext.GetHeaderByKey(Arg.Any<string>())
+            .Returns(callInfo => amqpHeaders.TryGetValue(callInfo.Arg<string>(), out string? value) ? value : null);
+        amqpContext.When(x => x.AddHeaders(Arg.Any<IDictionary<string, object>>()))
+            .Do(callInfo =>
+            {
+                foreach (KeyValuePair<string, object> pair in callInfo.Arg<IDictionary<string, object>>())
+                {
+                    amqpHeaders[pair.Key] = pair.Value?.ToString();
+                }
+            });
+        amqpContext.When(x => x.ClearHeaders()).Do(_ => amqpHeaders.Clear());
+
+        Headers sourceHeaders = CreateHeaders(new Dictionary<string, object?>
+        {
+            ["X-Muonroi-Identity-Sig"] = "sig-abc",
+            [CustomHeader.TenantId] = "tenant-sig"
+        });
+
+        ConsumeContext<string> context = Substitute.For<ConsumeContext<string>>();
+        context.Headers.Returns(sourceHeaders);
+
+        ISystemExecutionContext? captured = null;
+        ITenantContextPolicy policy = Substitute.For<ITenantContextPolicy>();
+        policy.ResolveAndValidate(Arg.Any<ISystemExecutionContext>())
+            .Returns(callInfo =>
+            {
+                captured = callInfo.Arg<ISystemExecutionContext>();
+                return captured;
+            });
+
+        ILogScopeFactory scopeFactory = Substitute.For<ILogScopeFactory>();
+        scopeFactory.BeginScope(Arg.Any<IReadOnlyDictionary<string, object?>>()).Returns(Substitute.For<IDisposable>());
+
+        IPipe<ConsumeContext<string>> next = Substitute.For<IPipe<ConsumeContext<string>>>();
+        next.Send(context).Returns(Task.CompletedTask);
+
+        AmqpContextConsumeFilter<string> filter = new(amqpContext, new SystemExecutionContextAccessor(), policy, scopeFactory);
+
+        await filter.Send(context, next);
+
+        captured.Should().NotBeNull();
+        captured!.IsAuthenticated.Should().BeTrue();
+        scopeFactory.Received(1).BeginScope(Arg.Any<IReadOnlyDictionary<string, object?>>());
+    }
+
     private static Headers CreateHeaders(IReadOnlyDictionary<string, object?> values)
     {
         Headers headers = Substitute.For<Headers>();

@@ -51,6 +51,30 @@ public sealed class FilePolicyStoreTests
         store.Load().Should().BeNull();
     }
 
+    [Fact]
+    public void Load_And_Save_Handle_NullPath_RootedPath_And_NullEnvironment()
+    {
+        using TempDir temp = new();
+
+        // Null PolicyFilePath -> Load returns null, Save no-ops
+        FilePolicyStore nullStore = new(new LicenseConfigs { PolicyFilePath = null }, null, new MJsonSerializeService());
+        nullStore.Load().Should().BeNull();
+        nullStore.Save(new LicensePolicy { PolicyId = "NOOP" });
+
+        // Rooted PolicyFilePath -> round trips directly
+        string rootedPath = Path.Combine(temp.Path, "rooted-policy.json");
+        FilePolicyStore rootedStore = new(new LicenseConfigs { PolicyFilePath = rootedPath }, null, new MJsonSerializeService());
+        rootedStore.Save(new LicensePolicy { PolicyId = "POL-ROOT" });
+        rootedStore.Load()!.PolicyId.Should().Be("POL-ROOT");
+
+        // Relative path with null environment -> resolves against AppContext.BaseDirectory
+        FilePolicyStore nullEnvRelStore = new(
+            new LicenseConfigs { PolicyFilePath = $"missing_policy_{Guid.NewGuid():N}.json" },
+            null,
+            new MJsonSerializeService());
+        nullEnvRelStore.Load().Should().BeNull();
+    }
+
     private static FilePolicyStore CreateStore(string contentRootPath)
     {
         return new FilePolicyStore(

@@ -85,4 +85,21 @@ public class MExceptionHandlerBehaviorTests
         Assert.Equal("recovered", result);
         Assert.True(RecoverHandler.WasCalled);
     }
+
+    [Fact]
+    public async Task ExceptionHandled_WithLogger_LogsInfoAndReturnsRecoveredResponse()
+    {
+        LoggerSpy<MExceptionHandlerBehavior<FaultyRequest, string>> logger = new();
+        MExceptionHandlerBehavior<FaultyRequest, string> sut = new([new RecoverHandler()], logger);
+
+        string result = await sut.Handle(
+            new FaultyRequest(true),
+            () => throw new InvalidOperationException("boom"),
+            CancellationToken.None);
+
+        result.Should().Be("recovered");
+        logger.Entries.Should().ContainSingle(e =>
+            e.Level == LogLevel.Information &&
+            e.MessageTemplate.Contains("[ExceptionHandler]", StringComparison.Ordinal));
+    }
 }

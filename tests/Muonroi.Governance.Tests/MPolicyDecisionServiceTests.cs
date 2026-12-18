@@ -155,6 +155,100 @@ public sealed class MPolicyDecisionServiceTests
         result.Error.Should().Contain("Unsupported PDP response shape");
     }
 
+    [Fact]
+    public async Task EvaluateAsync_Covers_IsEnabled_NullRequest_NonSuccessStatus_CustomPath_And_LoggingToggle()
+    {
+        MPolicyDecisionService disabled = new(
+            new MPolicyDecisionConfigs { Enabled = false, EnableDecisionLogging = false },
+            Substitute.For<IHttpClientFactory>(),
+            logger: null);
+        disabled.IsEnabled.Should().BeFalse();
+        (await disabled.EvaluateAsync(new MPolicyDecisionRequest())).DecisionSource.Should().Be("local.disabled");
+
+        await Assert.ThrowsAsync<MArgumentException>(() => disabled.EvaluateAsync(null!));
+
+        // Non-success HTTP status + custom decision path + null logger + null request fields
+        RecordingHandler errHandler = new(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)
+        {
+            Content = new StringContent("server boom")
+        }));
+        MPolicyDecisionService errService = new(
+            new MPolicyDecisionConfigs
+            {
+                Enabled = true,
+                Endpoint = "https://pdp.example",
+                DecisionPath = " /v1/custom/allow ",
+                FailureMode = MPolicyDecisionFailureMode.Deny,
+                EnableDecisionLogging = true
+            },
+            CreateFactory(errHandler),
+            logger: null);
+        errService.IsEnabled.Should().BeTrue();
+
+        MPolicyDecisionResult errResult = await errService.EvaluateAsync(new MPolicyDecisionRequest());
+        errResult.IsAllowed.Should().BeFalse();
+        errResult.IsAuthoritative.Should().BeTrue();
+        errResult.Error.Should().Contain("500").And.Contain("server boom");
+        errHandler.RequestUri!.AbsolutePath.Should().Be("/v1/custom/allow");
+
+        // OpenFGA with null request fields + logger present
+        RecordingHandler openFgaAllow = new(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"allowed":true}""")
+        }));
+        MPolicyDecisionService openFgaService = new(
+            new MPolicyDecisionConfigs
+            {
+                Enabled = true,
+                Endpoint = "https://pdp.example",
+                Provider = MPolicyDecisionProvider.OpenFga,
+                EnableDecisionLogging = true
+            },
+            CreateFactory(openFgaAllow),
+            Substitute.For<IMLog<MPolicyDecisionService>>());
+        MPolicyDecisionResult allowResult = await openFgaService.EvaluateAsync(new MPolicyDecisionRequest());
+        allowResult.IsAllowed.Should().BeTrue();
+        allowResult.DecisionSource.Should().Be("pdp.openfga");
+    }
+
+    [Theory]
+    [InlineData("""{"result":true}""", true, true)]
+    [InlineData("""{"result":false}""", false, true)]
+    [InlineData("""{"result":{"allow":false}}""", false, true)]
+    [InlineData("", false, false)]
+    [InlineData("{not-json", false, false)]
+    [InlineData("""{"allowed":"not-a-bool"}""", false, false)]
+    [InlineData("""{"result":"not-a-bool"}""", false, false)]
+    [InlineData("""{"result":{"allow":"not-a-bool"}}""", false, false)]
+    [InlineData("""{"result":{}}""", false, false)]
+    public async Task EvaluateAsync_Parses_All_Response_Shapes_And_Errors(
+        string responseJson,
+        bool expectedAllowed,
+        bool expectedAuthoritative)
+    {
+        RecordingHandler handler = new(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(responseJson)
+        }));
+
+        MPolicyDecisionService service = new(
+            new MPolicyDecisionConfigs
+            {
+                Enabled = true,
+                Endpoint = "https://pdp.example",
+                Provider = MPolicyDecisionProvider.Opa,
+                FailureMode = MPolicyDecisionFailureMode.FallbackToLocal,
+                EnableDecisionLogging = true
+            },
+            CreateFactory(handler),
+            Substitute.For<IMLog<MPolicyDecisionService>>());
+
+        MPolicyDecisionResult result = await service.EvaluateAsync(CreateRequest());
+
+        result.IsAllowed.Should().Be(expectedAllowed);
+        result.IsAuthoritative.Should().Be(expectedAuthoritative);
+    }
+
     private static IHttpClientFactory CreateFactory(HttpMessageHandler handler)
     {
         IHttpClientFactory httpClientFactory = Substitute.For<IHttpClientFactory>();

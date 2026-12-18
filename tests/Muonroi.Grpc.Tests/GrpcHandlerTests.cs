@@ -204,6 +204,155 @@ public class GrpcHandlerTests
 
         action.Should().Throw<TargetInvocationException>();
     }
+
+    [Fact]
+    public void AddGrpcClient_ByType_ValidUri_Registers_Client()
+    {
+        ServiceCollection services = CreateLicensedServices();
+
+        MethodInfo method = typeof(GrpcHandler).GetMethod("AddGrpcClient", BindingFlags.NonPublic | BindingFlags.Static)!;
+        object? builder = method.Invoke(null, [services, typeof(DummyGrpcClient), "http://localhost:5050"]);
+
+        builder.Should().BeAssignableTo<IHttpClientBuilder>();
+        ServiceProvider provider = services.BuildServiceProvider();
+        provider.GetRequiredService<DummyGrpcClient>().Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task AddGrpcServer_Configures_JsonTranscoding_Compression_And_HealthCheck()
+    {
+        ServiceCollection services = CreateLicensedServices();
+        IConfiguration config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["GrpcServicesConfig:Server:EnableJsonTranscoding"] = "true",
+                ["GrpcServicesConfig:Server:ResponseCompressionLevel"] = "InvalidLevelValue",
+                ["GrpcServicesConfig:Server:ResponseCompressionAlgorithm"] = "gzip"
+            })
+            .Build();
+
+        services.AddGrpcServer(config);
+
+        ServiceProvider provider = services.BuildServiceProvider();
+        ServerGrpcServiceOptions options = provider.GetRequiredService<IOptions<ServerGrpcServiceOptions>>().Value;
+        options.ResponseCompressionLevel.Should().Be(System.IO.Compression.CompressionLevel.Optimal);
+
+        Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckService hc =
+            provider.GetRequiredService<Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckService>();
+        Microsoft.Extensions.Diagnostics.HealthChecks.HealthReport report = await hc.CheckHealthAsync();
+        report.Status.Should().Be(Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy);
+        report.Entries.Should().ContainKey("grpc-runtime");
+    }
+
+    [Fact]
+    public void AddGrpcServer_And_AddGrpcClients_Validate_Null_Arguments_And_Missing_ServiceUri()
+    {
+        IServiceCollection? nullServices = null;
+        Action nullServer = () => nullServices!.AddGrpcServer();
+        nullServer.Should().Throw<Muonroi.Core.Abstractions.Exceptions.MArgumentException>();
+
+        Action nullClient = () => GrpcHandler.AddGrpcClient<DummyGrpcClient>(nullServices!, "http://localhost");
+        nullClient.Should().Throw<Muonroi.Core.Abstractions.Exceptions.MArgumentException>();
+
+        ServiceCollection services = CreateLicensedServices();
+        IConfiguration emptyConfig = new ConfigurationBuilder().Build();
+
+        Action nullClientsServices = () => nullServices!.AddGrpcClients(emptyConfig, []);
+        Action nullClientsConfig = () => services.AddGrpcClients(null!, []);
+        Action nullClientsMap = () => services.AddGrpcClients(emptyConfig, null!);
+
+        nullClientsServices.Should().Throw<Muonroi.Core.Abstractions.Exceptions.MArgumentException>();
+        nullClientsConfig.Should().Throw<Muonroi.Core.Abstractions.Exceptions.MArgumentException>();
+        nullClientsMap.Should().Throw<Muonroi.Core.Abstractions.Exceptions.MArgumentException>();
+
+        // Missing service entry -> MGuard.Fail
+        Action missingKey = () => services.AddGrpcClients(emptyConfig, new Dictionary<string, Type>
+        {
+            ["MissingClient"] = typeof(DummyGrpcClient)
+        });
+        missingKey.Should().Throw<Exception>();
+
+        // Blank URI -> MGuard.Fail
+        IConfiguration blankUriConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["GrpcServicesConfig:Services:ClientA:Uri"] = "   "
+            })
+            .Build();
+        Action blankUri = () => services.AddGrpcClients(blankUriConfig, new Dictionary<string, Type>
+        {
+            ["ClientA"] = typeof(DummyGrpcClient)
+        });
+        blankUri.Should().Throw<Exception>();
+    }
+
+    [Fact]
+    public void AddGrpcClients_Applies_ChannelOptions_For_RoundRobin_And_ZeroRetry_And_PerServiceOverrides()
+    {
+        ServiceCollection services = CreateLicensedServices();
+        IConfiguration configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["GrpcServicesConfig:ClientDefaults:LoadBalancingPolicy"] = "pick_first",
+                ["GrpcServicesConfig:ClientDefaults:RetryCount"] = "2",
+                ["GrpcServicesConfig:Services:ClientA:Uri"] = "http://localhost:5001",
+                ["GrpcServicesConfig:Services:ClientA:LoadBalancingPolicy"] = "round_robin",
+                ["GrpcServicesConfig:Services:ClientA:MaxReceiveMessageSizeBytes"] = "1024",
+                ["GrpcServicesConfig:Services:ClientA:MaxSendMessageSizeBytes"] = "2048",
+                ["GrpcServicesConfig:Services:ClientA:TimeoutSeconds"] = "15",
+                ["GrpcServicesConfig:Services:ClientA:RetryCount"] = "0",
+                ["GrpcServicesConfig:Services:ClientA:InitialBackoffSeconds"] = "2",
+                ["GrpcServicesConfig:Services:ClientA:MaxBackoffSeconds"] = "10",
+                ["GrpcServicesConfig:Services:ClientA:ForwardAuthToken"] = "true",
+                ["GrpcServicesConfig:Services:ClientA:ForwardTenantId"] = "false",
+                ["GrpcServicesConfig:Services:ClientB:Uri"] = "http://localhost:5002"
+            })
+            .Build();
+
+        services.AddGrpcClients(configuration, new Dictionary<string, Type>
+        {
+            ["ClientA"] = typeof(DummyGrpcClient),
+            ["ClientB"] = typeof(AnotherGrpcClient)
+        });
+
+        ServiceProvider provider = services.BuildServiceProvider();
+        // Resolving typed clients triggers ConfigureChannel -> ApplyClientChannelOptions, BuildServiceConfig, BuildMethodConfig, ResolveLoadBalancingConfig, and GrpcClientAuthInterceptor<TClient>
+        provider.GetRequiredService<DummyGrpcClient>().Should().NotBeNull();
+        provider.GetRequiredService<AnotherGrpcClient>().Should().NotBeNull();
+    }
+
+    [Fact]
+    public void UseGrpcTransport_Handles_Null_Disabled_And_Enabled_GrpcWeb()
+    {
+        Microsoft.AspNetCore.Builder.IApplicationBuilder? nullApp = null;
+        Action nullAct = () => nullApp!.UseGrpcTransport();
+        nullAct.Should().Throw<Muonroi.Core.Abstractions.Exceptions.MArgumentException>();
+
+        ServiceProvider provider = new ServiceCollection().AddLogging().BuildServiceProvider();
+        Microsoft.AspNetCore.Builder.ApplicationBuilder app = new(provider);
+
+        // Null configuration -> returns app immediately
+        app.UseGrpcTransport(null).Should().BeSameAs(app);
+
+        // Disabled gRPC-Web
+        IConfiguration disabledConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["GrpcServicesConfig:Server:EnableGrpcWeb"] = "false"
+            })
+            .Build();
+        app.UseGrpcTransport(disabledConfig).Should().BeSameAs(app);
+
+        // Enabled gRPC-Web
+        IConfiguration enabledConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["GrpcServicesConfig:Server:EnableGrpcWeb"] = "true",
+                ["GrpcServicesConfig:Server:EnableGrpcWebForAllServices"] = "true"
+            })
+            .Build();
+        app.UseGrpcTransport(enabledConfig).Should().BeSameAs(app);
+    }
 }
 
 internal static class MetadataAssertions

@@ -39,6 +39,25 @@ public class ClockTests
     }
 
     [Fact]
+    public void UtcNow_Returns_Current_Utc_Time()
+    {
+        IClockProvider original = Clock.Provider;
+
+        try
+        {
+            Clock.Provider = ClockProviders.Utc;
+            DateTime utcNow = Clock.UtcNow;
+
+            Assert.Equal(DateTimeKind.Utc, utcNow.Kind);
+            Assert.InRange(utcNow, DateTime.UtcNow.AddSeconds(-1), DateTime.UtcNow.AddSeconds(1));
+        }
+        finally
+        {
+            Clock.Provider = original;
+        }
+    }
+
+    [Fact]
     public void Kind_Reflects_Current_Provider()
     {
         Assert.True(Clock.Kind == DateTimeKind.Utc || Clock.Kind == DateTimeKind.Unspecified);
