@@ -53,4 +53,25 @@ public class TenantContextTests
         childValue.Should().Be("child-tenant");
         TenantContext.CurrentTenantId.Should().Be("parent-tenant");
     }
+
+    [Fact]
+    public async Task AllowCrossTenantAccess_Reads_Writes_And_Is_Isolated_Across_Tasks()
+    {
+        TenantContext.AllowCrossTenantAccess = false;
+        TenantContext.AllowCrossTenantAccess.Should().BeFalse();
+
+        TenantContext.AllowCrossTenantAccess = true;
+        TenantContext.AllowCrossTenantAccess.Should().BeTrue();
+
+        bool childValue = await Task.Run(() =>
+        {
+            TenantContext.AllowCrossTenantAccess = false;
+            return TenantContext.AllowCrossTenantAccess;
+        });
+
+        childValue.Should().BeFalse();
+        TenantContext.AllowCrossTenantAccess.Should().BeTrue();
+
+        TenantContext.AllowCrossTenantAccess = false;
+    }
 }

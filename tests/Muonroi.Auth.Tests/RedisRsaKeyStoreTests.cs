@@ -115,4 +115,176 @@ public class RedisRsaKeyStoreTests
         // Assert
         credentials.Should().NotBeNull();
     }
+
+    [Fact]
+    public void Ctor_ShouldThrow_WhenMasterKeyMissing()
+    {
+        IConfiguration emptyConfig = new ConfigurationBuilder().Build();
+        Action act = () => _ = new RedisRsaKeyStore(_cache, emptyConfig, new ManualJsonService());
+
+        act.Should().Throw<MConfigurationException>();
+    }
+
+    [Fact]
+    public void Ctor_ShouldThrow_WhenMasterKeyWrongLength()
+    {
+        IConfiguration shortKeyConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Auth:RsaMasterKey"] = Convert.ToBase64String(new byte[16])
+            })
+            .Build();
+
+        Action act = () => _ = new RedisRsaKeyStore(_cache, shortKeyConfig, new ManualJsonService());
+
+        act.Should().Throw<MConfigurationException>();
+    }
+
+    [Fact]
+    public void Ctor_ShouldNotRotate_WhenCurrentKidAlreadyExists()
+    {
+        IDistributedCache cache = CreateMemoryCache();
+        cache.SetString("rsakey:current", "existing-kid");
+
+        _ = new RedisRsaKeyStore(cache, _configuration, new ManualJsonService());
+
+        cache.GetString("rsakey:current").Should().Be("existing-kid");
+    }
+
+    [Fact]
+    public void GetKey_RealStore_ShouldHandleEmptyMissingShortAndMalformedEncryptedPayloads()
+    {
+        IDistributedCache cache = CreateMemoryCache();
+        RedisRsaKeyStore realStore = new(cache, _configuration, new ManualJsonService());
+
+        realStore.GetKey(string.Empty).Should().BeNull();
+        realStore.GetKey("   ").Should().BeNull();
+        realStore.GetKey("missing-kid").Should().BeNull();
+
+        cache.SetString("rsakey:private:short-kid", Convert.ToBase64String(new byte[10]));
+        Action actShort = () => realStore.GetKey("short-kid");
+        actShort.Should().Throw<SecurityTokenException>()
+            .WithMessage("Invalid encrypted RSA payload.");
+
+        string currentKid = cache.GetString("rsakey:current")!;
+        Action actDecrypt = () => realStore.GetKey(currentKid);
+        actDecrypt.Should().Throw<SecurityTokenException>()
+            .WithMessage("Failed to restore RSA private key.");
+    }
+
+    [Fact]
+    public void GetKey_RealImplementation_ShouldImportParametersAndReturnRsaSecurityKey()
+    {
+        IDistributedCache cache = CreateMemoryCache();
+        DecryptOnlyRsaKeyStore store = new(cache, _configuration, new ManualJsonService());
+        string currentKid = cache.GetString("rsakey:current")!;
+
+        SecurityKey? key = store.GetKey(currentKid);
+
+        key.Should().BeOfType<RsaSecurityKey>();
+        key!.KeyId.Should().Be(currentKid);
+    }
+
+    [Fact]
+    public void GetCurrentSigningCredentials_ShouldRotate_WhenCurrentKidMissing()
+    {
+        IDistributedCache cache = CreateMemoryCache();
+        DecryptOnlyRsaKeyStore store = new(cache, _configuration, new ManualJsonService());
+        cache.Remove("rsakey:current");
+
+        SigningCredentials credentials = store.GetCurrentSigningCredentials();
+
+        credentials.Should().NotBeNull();
+        credentials.Algorithm.Should().Be(SecurityAlgorithms.RsaSha256);
+        cache.GetString("rsakey:current").Should().NotBeNullOrWhiteSpace();
+    }
+
+    [Fact]
+    public void GetCurrentSigningCredentials_ShouldRotateAndRecover_WhenPrivateKeyMissing()
+    {
+        IDistributedCache cache = CreateMemoryCache();
+        DecryptOnlyRsaKeyStore store = new(cache, _configuration, new ManualJsonService());
+        string oldKid = cache.GetString("rsakey:current")!;
+        cache.Remove($"rsakey:private:{oldKid}");
+
+        SigningCredentials credentials = store.GetCurrentSigningCredentials();
+
+        credentials.Should().NotBeNull();
+        cache.GetString("rsakey:current").Should().NotBe(oldKid);
+    }
+
+    [Fact]
+    public void GetCurrentSigningCredentials_ShouldFail_WhenCurrentKidStillMissingAfterRotation()
+    {
+        IDistributedCache nullCache = Substitute.For<IDistributedCache>();
+        nullCache.Get(Arg.Any<string>()).Returns((byte[]?)null);
+        RedisRsaKeyStore store = new(nullCache, _configuration, new ManualJsonService());
+
+        Action act = () => store.GetCurrentSigningCredentials();
+
+        act.Should().Throw<MInternalException>()
+            .WithMessage("*Unable to resolve current RSA key id*");
+    }
+
+    [Fact]
+    public void GetCurrentSigningCredentials_ShouldFail_WhenFallbackKeyNotRsaSecurityKey()
+    {
+        IDistributedCache cache = CreateMemoryCache();
+        TestRsaKeyStore store = new(cache, _configuration, new ManualJsonService())
+        {
+            DummyKey = new SymmetricSecurityKey(new byte[32])
+        };
+
+        Action act = () => store.GetCurrentSigningCredentials();
+
+        act.Should().Throw<MInternalException>()
+            .WithMessage("*Unable to resolve current RSA signing key*");
+    }
+
+    [Fact]
+    public void GetJsonWebKeySet_ShouldSkipMissingPublicKey_AndHandleNullKeyOrder()
+    {
+        IDistributedCache cache = CreateMemoryCache();
+        RedisRsaKeyStore store = new(cache, _configuration, new ManualJsonService());
+        string currentKid = cache.GetString("rsakey:current")!;
+        cache.Remove($"rsakey:public:{currentKid}");
+
+        JsonWebKeySet skippedJwks = store.GetJsonWebKeySet();
+        skippedJwks.Keys.Should().BeEmpty();
+
+        cache.SetString("rsakey:index", "null");
+        JsonWebKeySet nullOrderJwks = store.GetJsonWebKeySet();
+        nullOrderJwks.Keys.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void RotateKeys_ShouldPruneKeysBeyondTwo()
+    {
+        IDistributedCache cache = CreateMemoryCache();
+        RedisRsaKeyStore store = new(cache, _configuration, new ManualJsonService());
+        string firstKid = cache.GetString("rsakey:current")!;
+
+        store.RotateKeys();
+        store.RotateKeys();
+
+        cache.GetString($"rsakey:private:{firstKid}").Should().BeNull();
+        cache.GetString($"rsakey:public:{firstKid}").Should().BeNull();
+    }
+
+    private static IDistributedCache CreateMemoryCache()
+    {
+        ServiceCollection services = new();
+        services.AddDistributedMemoryCache();
+        return services.BuildServiceProvider().GetRequiredService<IDistributedCache>();
+    }
+
+    private sealed class DecryptOnlyRsaKeyStore(IDistributedCache cache, IConfiguration configuration, IMJsonSerializeService jsonService)
+        : RedisRsaKeyStore(cache, configuration, jsonService)
+    {
+        protected override RSAParameters DecryptPrivateParameters(string encodedPayload)
+        {
+            using RSA rsa = RSA.Create(2048);
+            return rsa.ExportParameters(true);
+        }
+    }
 }

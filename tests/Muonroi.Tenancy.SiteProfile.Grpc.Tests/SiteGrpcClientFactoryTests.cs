@@ -1,3 +1,5 @@
+using Grpc.Net.ClientFactory;
+
 namespace Muonroi.Tenancy.SiteProfile.Grpc.Tests;
 
 public sealed class SiteGrpcClientFactoryTests
@@ -15,6 +17,19 @@ public sealed class SiteGrpcClientFactoryTests
     {
         public ConcreteFakeClient() : base() { }
         public ConcreteFakeClient(CallInvoker callInvoker) : base(callInvoker) { }
+    }
+
+    private class UnrelatedFakeClient : ClientBase
+    {
+        public UnrelatedFakeClient() : base() { }
+        public UnrelatedFakeClient(CallInvoker callInvoker) : base(callInvoker) { }
+    }
+
+    private sealed class StubGrpcClientFactory(Func<Type, string, object> factory) : GrpcClientFactory
+    {
+        public override TClient CreateClient<TClient>(string name)
+            where TClient : class
+            => (TClient)factory(typeof(TClient), name);
     }
 
     private readonly ISiteProfileResolver _resolver;
@@ -121,5 +136,81 @@ public sealed class SiteGrpcClientFactoryTests
 
         act.Should().Throw<MInternalException>()
             .WithMessage("*No gRPC facade registered for site 'TCI'*");
+    }
+
+    [Fact]
+    public void CreateFacadeForCurrentSite_EmptyServiceName_ThrowsMArgumentException()
+    {
+        BuildFactory();
+
+        var act = () => _factory.CreateFacadeForCurrentSite<IFakeFacade>("");
+
+        act.Should().Throw<MArgumentException>();
+    }
+
+    [Fact]
+    public void CreateForCurrentSite_WhenClientCached_ReturnsTypedClient()
+    {
+        _resolver.Current.SiteId.Returns("TCI");
+        _registry.Add(new SiteGrpcClientDescriptor("TCI", "test-svc", typeof(ConcreteFakeClient)));
+
+        var invoker = Substitute.For<CallInvoker>();
+        _accessor.Initialize(
+            new StubGrpcClientFactory((_, _) => new ConcreteFakeClient(invoker)),
+            _registry);
+        BuildFactory();
+
+        var result = _factory.CreateForCurrentSite<FakeClient>("test-svc");
+
+        result.Should().BeOfType<ConcreteFakeClient>();
+    }
+
+    [Fact]
+    public void CreateForCurrentSite_FallsBackToDefault_WhenCached_ReturnsTypedClient()
+    {
+        _resolver.Current.SiteId.Returns("UNKNOWN");
+        _registry.Add(new SiteGrpcClientDescriptor("default", "other-svc", typeof(ConcreteFakeClient)));
+        _registry.Add(new SiteGrpcClientDescriptor("default", "test-svc", typeof(ConcreteFakeClient)));
+
+        var invoker = Substitute.For<CallInvoker>();
+        _accessor.Initialize(
+            new StubGrpcClientFactory((_, _) => new ConcreteFakeClient(invoker)),
+            _registry);
+        BuildFactory();
+
+        var result = _factory.CreateForCurrentSite<ConcreteFakeClient>("test-svc");
+
+        result.Should().BeOfType<ConcreteFakeClient>();
+    }
+
+    [Fact]
+    public void CreateForCurrentSite_DefaultRegisteredForDifferentServiceName_ThrowsMInternalException()
+    {
+        _resolver.Current.SiteId.Returns("UNKNOWN");
+        _registry.Add(new SiteGrpcClientDescriptor("default", "other-svc", typeof(ConcreteFakeClient)));
+        BuildFactory();
+
+        var act = () => _factory.CreateForCurrentSite<ConcreteFakeClient>("test-svc");
+
+        act.Should().Throw<MInternalException>()
+            .WithMessage("*No gRPC client registered for site 'UNKNOWN'*");
+    }
+
+    [Fact]
+    public void CreateForCurrentSite_WhenCachedClientDoesNotDeriveFromTBase_ThrowsInvalidCastException()
+    {
+        _resolver.Current.SiteId.Returns("TCI");
+        _registry.Add(new SiteGrpcClientDescriptor("TCI", "test-svc", typeof(UnrelatedFakeClient)));
+
+        var invoker = Substitute.For<CallInvoker>();
+        _accessor.Initialize(
+            new StubGrpcClientFactory((_, _) => new UnrelatedFakeClient(invoker)),
+            _registry);
+        BuildFactory();
+
+        var act = () => _factory.CreateForCurrentSite<ConcreteFakeClient>("test-svc");
+
+        act.Should().Throw<InvalidCastException>()
+            .WithMessage("*cannot be cast to 'ConcreteFakeClient'*");
     }
 }

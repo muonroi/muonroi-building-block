@@ -200,6 +200,45 @@ public sealed class RowLevelSecurityInterceptorTests : IDisposable
     }
 
     // -------------------------------------------------------------------------
+    // Test 5: Constructor guard and DbConnectionInterceptor overrides
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void Constructor_NullOptions_ThrowsMArgumentException()
+    {
+        FluentActions.Invoking(() => new TenantRlsConnectionInterceptor(null!))
+            .Should().Throw<Muonroi.Core.Abstractions.Exceptions.MArgumentException>();
+    }
+
+    [Fact]
+    public void ConnectionOpened_InvokesSetTenantIdOnConnection()
+    {
+        IOptions<MultiTenantOptions> options = Options.Create(new MultiTenantOptions { EnableRowLevelSecurity = true });
+        TenantRlsConnectionInterceptor sut = new(options);
+        FakeDbConnection fakeConnection = new();
+        TenantContext.CurrentTenantId = "tenant-sync";
+
+        sut.ConnectionOpened(fakeConnection, eventData: null!);
+
+        fakeConnection.ExecutedCommands.Should().ContainSingle();
+        fakeConnection.ExecutedCommands[0].ParameterValue.Should().Be("tenant-sync");
+    }
+
+    [Fact]
+    public async Task ConnectionOpenedAsync_InvokesSetTenantIdOnConnectionAsync()
+    {
+        IOptions<MultiTenantOptions> options = Options.Create(new MultiTenantOptions { EnableRowLevelSecurity = true });
+        TenantRlsConnectionInterceptor sut = new(options);
+        FakeDbConnection fakeConnection = new();
+        TenantContext.CurrentTenantId = "tenant-async";
+
+        await sut.ConnectionOpenedAsync(fakeConnection, eventData: null!, CancellationToken.None);
+
+        fakeConnection.ExecutedCommands.Should().ContainSingle();
+        fakeConnection.ExecutedCommands[0].ParameterValue.Should().Be("tenant-async");
+    }
+
+    // -------------------------------------------------------------------------
     // Fake DbConnection / DbCommand for test isolation
     // -------------------------------------------------------------------------
 

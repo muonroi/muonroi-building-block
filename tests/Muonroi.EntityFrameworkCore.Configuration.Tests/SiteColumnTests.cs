@@ -163,6 +163,61 @@ public class SiteColumnTests
     }
 
     [Fact]
+    public void ApplySiteColumnOverrides_IsRequired_SetsPropertyNotNullable()
+    {
+        var options = new DbContextOptionsBuilder<TestDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options;
+
+        using var ctx = new TestDbContext(options);
+        var entityType = ctx.Model.FindEntityType(typeof(EntityWithSiteColumns))!;
+        var prop = entityType.FindProperty(nameof(EntityWithSiteColumns.RequiredField))!;
+        prop.GetColumnName().Should().Be("REQUIRED_FIELD");
+        prop.IsNullable.Should().BeFalse();
+    }
+
+    [Fact]
+    public void ApplySiteColumnOverrides_Ignore_ExcludesPropertyFromModel()
+    {
+        var options = new DbContextOptionsBuilder<TestDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options;
+
+        using var ctx = new TestDbContext(options);
+        var entityType = ctx.Model.FindEntityType(typeof(EntityWithSiteColumns))!;
+        entityType.FindProperty(nameof(EntityWithSiteColumns.IgnoredProp)).Should().BeNull();
+    }
+
+    [Fact]
+    public void ApplySiteColumnOverrides_HasColumnType_SetsColumnType()
+    {
+        var options = new DbContextOptionsBuilder<TestDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options;
+
+        using var ctx = new TestDbContext(options);
+        var entityType = ctx.Model.FindEntityType(typeof(EntityWithSiteColumns))!;
+        var prop = entityType.FindProperty(nameof(EntityWithSiteColumns.Weight))!;
+        prop.GetColumnName().Should().Be("WEIGHT");
+        prop.FindAnnotation(Microsoft.EntityFrameworkCore.Metadata.RelationalAnnotationNames.ColumnType)?.Value
+            .Should().Be("decimal(18,4)");
+    }
+
+    [Fact]
+    public void ApplySiteColumnOverrides_DefaultValue_SetsDefaultValue()
+    {
+        var options = new DbContextOptionsBuilder<TestDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .Options;
+
+        using var ctx = new TestDbContext(options);
+        var entityType = ctx.Model.FindEntityType(typeof(EntityWithSiteColumns))!;
+        var prop = entityType.FindProperty(nameof(EntityWithSiteColumns.Status))!;
+        prop.GetColumnName().Should().Be("STATUS");
+        prop.GetDefaultValue().Should().Be("N");
+    }
+
+    [Fact]
     public void ApplySiteColumnOverrides_AttributeUsage_IsPropertyOnly()
     {
         var usage = typeof(SiteColumnAttribute).GetCustomAttribute<AttributeUsageAttribute>();

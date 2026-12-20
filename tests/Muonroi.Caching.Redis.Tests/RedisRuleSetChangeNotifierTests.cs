@@ -92,9 +92,54 @@ public sealed class RedisRuleSetChangeNotifierTests
         invoked.Should().BeFalse();
 
         notifier.Dispose();
+        notifier.Dispose();
         subscriber.Received(1).Unsubscribe(
             Arg.Is<RedisChannel>(x => x.ToString() == "muonroi:ruleset:changed"),
             Arg.Any<Action<RedisChannel, RedisValue>>(),
             Arg.Any<CommandFlags>());
+    }
+
+    [Fact]
+    public async Task Subscribe_EmptyNullPayload_AndThrowingHandler_KeepsSubscriberAlive()
+    {
+        IConnectionMultiplexer connection = Substitute.For<IConnectionMultiplexer>();
+        ISubscriber subscriber = Substitute.For<ISubscriber>();
+        IMJsonSerializeService json = Substitute.For<IMJsonSerializeService>();
+        connection.GetSubscriber().Returns(subscriber);
+
+        Action<RedisChannel, RedisValue>? callback = null;
+        subscriber
+            .When(x => x.Subscribe(Arg.Any<RedisChannel>(), Arg.Any<Action<RedisChannel, RedisValue>>(), Arg.Any<CommandFlags>()))
+            .Do(callInfo => callback = callInfo.Arg<Action<RedisChannel, RedisValue>>());
+
+        RuleSetChangeEvent validEvent = new("tenant-01", "wf", "saved", 3, DateTimeOffset.UtcNow);
+        json.Deserialize<RuleSetChangeEvent>("null-event").Returns((RuleSetChangeEvent?)null);
+        json.Deserialize<RuleSetChangeEvent>("valid-event").Returns(validEvent);
+
+        using RedisRuleSetChangeNotifier notifier = new(connection, "rules:changed", json);
+        int secondHandlerCalls = 0;
+
+        IDisposable sub1 = notifier.Subscribe(_ => throw new InvalidOperationException("handler boom"));
+        IDisposable sub2 = notifier.Subscribe(_ =>
+        {
+            Interlocked.Increment(ref secondHandlerCalls);
+            return Task.CompletedTask;
+        });
+
+        callback.Should().NotBeNull();
+        // Empty message branch
+        callback!(RedisChannel.Literal("rules:changed"), RedisValue.Null);
+        // Deserializes to null branch
+        callback!(RedisChannel.Literal("rules:changed"), "null-event");
+        // Valid event where first handler throws and second handler still executes
+        callback!(RedisChannel.Literal("rules:changed"), "valid-event");
+        await Task.Delay(50);
+
+        secondHandlerCalls.Should().Be(1);
+
+        // Double dispose of subscription is safe
+        sub1.Dispose();
+        sub1.Dispose();
+        sub2.Dispose();
     }
 }

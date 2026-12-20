@@ -96,6 +96,105 @@ public class RedisRoutingTableStoreTests
         result.Should().BeEmpty();
     }
 
+    [Fact]
+    public async Task GetRoutesAsync_SkipsEmptyNullAndInactiveEntries_AndReloadsAfterTtlExpires()
+    {
+        RedisRoutingStoreFixture fixture = new();
+        fixture.Values.Add(RedisValue.Null);
+        fixture.Values.Add(RedisValue.EmptyString);
+        fixture.Values.Add("payload-null");
+        fixture.Json.Deserialize<RoutingTableEntry>("payload-null").Returns((RoutingTableEntry?)null);
+
+        RoutingTableEntry inactive = new("OrderCreated", "tenant-a", "inactive", 1, "rabbitmq://host/inactive", null, IsActive: false);
+        fixture.Json.Deserialize<RoutingTableEntry>("payload-inactive").Returns(inactive);
+        fixture.Values.Add("payload-inactive");
+
+        RoutingTableEntry active = fixture.AddEntry("payload-active", "active", 2);
+
+        IReadOnlyList<RoutingTableEntry> first = await fixture.Store.GetRoutesAsync("OrderCreated", "tenant-a");
+        first.Should().ContainSingle().Which.Should().BeEquivalentTo(active);
+
+        // Advance time past default 60s TTL to trigger Redis reload
+        fixture.DateTimeService.UtcNow().Returns(new DateTime(2026, 3, 12, 0, 2, 0, DateTimeKind.Utc));
+        IReadOnlyList<RoutingTableEntry> second = await fixture.Store.GetRoutesAsync("OrderCreated", "tenant-a");
+        second.Should().ContainSingle();
+        await fixture.Database.Received(2).HashValuesAsync("mrt:tenant-a:OrderCreated", Arg.Any<CommandFlags>());
+    }
+
+    [Fact]
+    public async Task UpsertRouteAsync_NormalizesWhitespaceFeelExpressionToNull()
+    {
+        RedisRoutingStoreFixture fixture = new();
+        RoutingTableEntry entry = new(" OrderCreated ", " tenant-a ", " rule-1 ", 1, " rabbitmq://host/q ", "   ");
+        RoutingTableEntry? serialized = null;
+        fixture.Json.Serialize(Arg.Do<RoutingTableEntry>(x => serialized = x)).Returns("payload-1");
+
+        await fixture.Store.UpsertRouteAsync(entry);
+
+        serialized.Should().NotBeNull();
+        serialized!.MessageType.Should().Be("OrderCreated");
+        serialized.TenantId.Should().Be("tenant-a");
+        serialized.RuleCode.Should().Be("rule-1");
+        serialized.TargetAddress.Should().Be("rabbitmq://host/q");
+        serialized.FeelExpression.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task RemoveRouteAsync_DeletesHashField_EvictsCache_AndPublishesInvalidation()
+    {
+        RedisRoutingStoreFixture fixture = new();
+        fixture.AddEntry("payload-primary", "primary", 10);
+        _ = await fixture.Store.GetRoutesAsync("OrderCreated", "tenant-a");
+
+        await fixture.Store.RemoveRouteAsync("OrderCreated", "tenant-a", "primary");
+
+        await fixture.Database.Received(1).HashDeleteAsync("mrt:tenant-a:OrderCreated", "primary", Arg.Any<CommandFlags>());
+        await fixture.Subscriber.Received(1).PublishAsync(
+            Arg.Is<RedisChannel>(x => x.ToString() == "routing-table-changed:tenant-a:OrderCreated"),
+            "tenant-a|OrderCreated",
+            Arg.Any<CommandFlags>());
+    }
+
+    [Fact]
+    public void PubSub_Invalidation_WithWhitespacePayload_IsIgnored_AndDisposeUnsubscribesOnce()
+    {
+        RedisRoutingStoreFixture fixture = new();
+
+        fixture.PublishInvalidation("   ");
+        fixture.Store.Dispose();
+        fixture.Store.Dispose();
+
+        fixture.Subscriber.Received(1).Unsubscribe(
+            Arg.Is<RedisChannel>(x => x.ToString() == "routing-table-changed:*"),
+            Arg.Any<Action<RedisChannel, RedisValue>>(),
+            Arg.Any<CommandFlags>());
+    }
+
+    [Fact]
+    public async Task Ctor_WithNullOptionsOrNullOptionValue_UsesDefaults()
+    {
+        IConnectionMultiplexer mux = Substitute.For<IConnectionMultiplexer>();
+        IDatabase db = Substitute.For<IDatabase>();
+        ISubscriber sub = Substitute.For<ISubscriber>();
+        IMJsonSerializeService json = Substitute.For<IMJsonSerializeService>();
+        IMDateTimeService dt = Substitute.For<IMDateTimeService>();
+        dt.UtcNow().Returns(new DateTime(2026, 3, 12, 0, 0, 0, DateTimeKind.Utc));
+        db.HashValuesAsync(Arg.Any<RedisKey>(), Arg.Any<CommandFlags>()).Returns(Array.Empty<RedisValue>());
+        mux.GetDatabase(Arg.Any<int>(), Arg.Any<object?>()).Returns(db);
+        mux.GetSubscriber(Arg.Any<object?>()).Returns(sub);
+
+        using RedisRoutingTableStore storeNullOptions = new(mux, json, dt, options: null);
+        IOptions<RedisRoutingTableOptions> nullValueOptions = Substitute.For<IOptions<RedisRoutingTableOptions>>();
+        nullValueOptions.Value.Returns((RedisRoutingTableOptions)null!);
+        using RedisRoutingTableStore storeNullValue = new(mux, json, dt, options: nullValueOptions);
+
+        IReadOnlyList<RoutingTableEntry> r1 = await storeNullOptions.GetRoutesAsync("M1", "t1");
+        IReadOnlyList<RoutingTableEntry> r2 = await storeNullValue.GetRoutesAsync("M2", "t2");
+
+        r1.Should().BeEmpty();
+        r2.Should().BeEmpty();
+    }
+
     /// <summary>
     /// Captures the Redis collaborators used by the routing table store.
     /// </summary>

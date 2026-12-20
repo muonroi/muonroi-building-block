@@ -19,8 +19,21 @@ public class Mstd0003_LoggingViaMLogAnalyzerTests
     private const string Prelude = @"
 namespace Microsoft.Extensions.Logging
 {
-    public interface ILogger { void Log(string message); }
+    public interface ILogger
+    {
+        void Log(string message);
+        void BeginScope(string state);
+    }
     public interface ILogger<out T> : ILogger { }
+    public interface ICustomMsLogger : ILogger
+    {
+        void LogCustom(string message);
+    }
+    public sealed class NonLoggerDisposable : System.IDisposable
+    {
+        public void Dispose() { }
+        public void LogFake(string message) { }
+    }
     public static class LoggerExtensions
     {
         public static void LogInformation(this ILogger logger, string message) { }
@@ -33,6 +46,11 @@ namespace Muonroi.Logging.Abstractions
 {
     public interface IMLog : Microsoft.Extensions.Logging.ILogger { void Info(string message); }
     public interface IMLog<out T> : IMLog, Microsoft.Extensions.Logging.ILogger<T> { }
+}
+namespace CustomLogging
+{
+    public interface ILogger { void LogCustom(string message); }
+    public interface IMLog : Microsoft.Extensions.Logging.ILogger { }
 }
 namespace Serilog
 {
@@ -194,7 +212,209 @@ namespace Muonroi.MyService
 {
     public class Worker
     {
-        public string Run() { return System.Console.ReadLine(); }
+        public string? Run() { return System.Console.ReadLine(); }
+    }
+}";
+        Assert.DoesNotContain(GetDiagnostics(source), d => d.Id == "MSTD0003");
+    }
+
+    [Fact]
+    public void Mstd0003_ConsoleWrite_ShouldError()
+    {
+        string source = Prelude + @"
+namespace Muonroi.MyService
+{
+    public class Worker
+    {
+        public void Run() { System.Console.Write(""hello""); }
+    }
+}";
+        Assert.Contains(GetDiagnostics(source), d => d.Id == "MSTD0003");
+    }
+
+    [Fact]
+    public void Mstd0003_ConsoleOutWriteAndWriteLine_ShouldError()
+    {
+        string source = Prelude + @"
+namespace Muonroi.MyService
+{
+    public class Worker
+    {
+        public void Run()
+        {
+            System.Console.Out.Write(""a"");
+            System.Console.Out.WriteLine(""b"");
+        }
+    }
+}";
+        ImmutableArray<Diagnostic> diagnostics = GetDiagnostics(source);
+        Assert.Equal(2, diagnostics.Count(d => d.Id == "MSTD0003"));
+    }
+
+    [Fact]
+    public void Mstd0003_TraceWriteLine_ShouldError()
+    {
+        string source = Prelude + @"
+namespace Muonroi.MyService
+{
+    public class Worker
+    {
+        public void Run() { System.Diagnostics.Trace.WriteLine(""trace""); }
+    }
+}";
+        Assert.Contains(GetDiagnostics(source), d => d.Id == "MSTD0003");
+    }
+
+    [Fact]
+    public void Mstd0003_NonConsoleTextWriterPropertyAndLocal_ShouldNotError()
+    {
+        string source = Prelude + @"
+namespace Muonroi.MyService
+{
+    public static class StreamHolder
+    {
+        public static System.IO.TextWriter Out => System.IO.TextWriter.Null;
+        public static System.IO.TextWriter Stream => System.IO.TextWriter.Null;
+    }
+
+    public class Worker
+    {
+        public void Run()
+        {
+            System.IO.TextWriter local = System.IO.TextWriter.Null;
+            local.WriteLine(""local"");
+            StreamHolder.Out.WriteLine(""custom out"");
+            StreamHolder.Stream.Write(""custom stream"");
+        }
+    }
+}";
+        Assert.DoesNotContain(GetDiagnostics(source), d => d.Id == "MSTD0003");
+    }
+
+    [Fact]
+    public void Mstd0003_DirectILoggerLogAndCustomMsLogger_ShouldError()
+    {
+        string source = Prelude + @"
+namespace Muonroi.MyService
+{
+    using Microsoft.Extensions.Logging;
+
+    public class Worker
+    {
+        public void Run(ILogger logger, ICustomMsLogger customLogger)
+        {
+            logger.Log(""direct"");
+            customLogger.LogCustom(""custom"");
+        }
+    }
+}";
+        ImmutableArray<Diagnostic> diagnostics = GetDiagnostics(source);
+        Assert.Equal(2, diagnostics.Count(d => d.Id == "MSTD0003"));
+    }
+
+    [Fact]
+    public void Mstd0003_ILoggerBeginScopeAndNonLoggerInMsNamespace_ShouldNotError()
+    {
+        string source = Prelude + @"
+namespace Muonroi.MyService
+{
+    using Microsoft.Extensions.Logging;
+
+    public class Worker
+    {
+        public void Run(ILogger logger, NonLoggerDisposable helper)
+        {
+            logger.BeginScope(""scope"");
+            helper.LogFake(""not a logger"");
+        }
+    }
+}";
+        Assert.DoesNotContain(GetDiagnostics(source), d => d.Id == "MSTD0003");
+    }
+
+    [Fact]
+    public void Mstd0003_StaticLoggerExtensionsAndUsingStaticInvocation_ShouldNotError()
+    {
+        string source = Prelude + @"
+namespace Muonroi.MyService
+{
+    using Microsoft.Extensions.Logging;
+    using static Microsoft.Extensions.Logging.LoggerExtensions;
+
+    public class Worker
+    {
+        public void Run(ILogger logger)
+        {
+            LoggerExtensions.LogInformation(logger, ""static member access"");
+            LogInformation(logger, ""using static identifier"");
+        }
+    }
+}";
+        Assert.DoesNotContain(GetDiagnostics(source), d => d.Id == "MSTD0003");
+    }
+
+    [Fact]
+    public void Mstd0003_DerivedIMLogInterface_ShouldNotError()
+    {
+        string source = Prelude + @"
+namespace Muonroi.MyService
+{
+    using Microsoft.Extensions.Logging;
+    using Muonroi.Logging.Abstractions;
+
+    public interface IAppCompositeLog : System.IDisposable, IMLog { }
+
+    public class Worker
+    {
+        public void Run(IAppCompositeLog log)
+        {
+            log.LogInformation(""via derived IMLog"");
+        }
+    }
+}";
+        Assert.DoesNotContain(GetDiagnostics(source), d => d.Id == "MSTD0003");
+    }
+
+    [Fact]
+    public void Mstd0003_FakeIMLogInWrongNamespace_ShouldError()
+    {
+        string source = Prelude + @"
+namespace Muonroi.MyService
+{
+    using Microsoft.Extensions.Logging;
+
+    public class Worker
+    {
+        public void Run(CustomLogging.IMLog fakeLog)
+        {
+            fakeLog.LogInformation(""fake IMLog"");
+        }
+    }
+}";
+        Assert.Contains(GetDiagnostics(source), d => d.Id == "MSTD0003");
+    }
+
+    [Fact]
+    public void Mstd0003_FakeILoggerInWrongNamespaceAndUnresolvedCall_ShouldNotError()
+    {
+        string source = Prelude + @"
+namespace Microsoft.Extensions.Logging
+{
+    public sealed class FakeNamespaceLoggerImpl : CustomLogging.ILogger
+    {
+        public void LogCustom(string message) { }
+    }
+}
+
+namespace Muonroi.MyService
+{
+    public class Worker
+    {
+        public void Run(Microsoft.Extensions.Logging.FakeNamespaceLoggerImpl fake)
+        {
+            fake.LogCustom(""wrong ILogger namespace"");
+            NonExistentMethodCall();
+        }
     }
 }";
         Assert.DoesNotContain(GetDiagnostics(source), d => d.Id == "MSTD0003");

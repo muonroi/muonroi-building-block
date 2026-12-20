@@ -37,4 +37,63 @@ public class TenantSecurityValidatorTests
         isValid.Should().BeFalse();
         errorCode.Should().Be(Security.TenantSecurityValidator.HeaderClaimMismatch);
     }
+
+    [Theory]
+    [InlineData("   ", "tenant-a", "tenant-a", true, false, TenantSecurityValidator.MissingTenantContext)]
+    [InlineData("tenant-a", "   ", null, true, false, TenantSecurityValidator.MissingTenantClaim)]
+    [InlineData("tenant-a", null, null, false, true, "")]
+    [InlineData("tenant-a", null, "tenant-b", false, true, "")]
+    [InlineData("tenant-a", "tenant-b", "tenant-b", true, false, TenantSecurityValidator.TenantMismatch)]
+    [InlineData("tenant-a", "tenant-a", "tenant-b", true, false, TenantSecurityValidator.HeaderClaimMismatch)]
+    [InlineData("tenant-a", "tenant-a", null, true, true, "")]
+    [InlineData("tenant-a", "tenant-a", "   ", true, true, "")]
+    public void TryValidate_Covers_All_Branches(
+        string? contextTenantId,
+        string? claimTenantId,
+        string? headerTenantId,
+        bool requireTenantClaim,
+        bool expectedValid,
+        string expectedError)
+    {
+        bool isValid = TenantSecurityValidator.TryValidate(
+            contextTenantId,
+            claimTenantId,
+            headerTenantId,
+            requireTenantClaim,
+            out string errorCode);
+
+        isValid.Should().Be(expectedValid);
+        errorCode.Should().Be(expectedError);
+    }
+
+    [Theory]
+    [InlineData(null, "tenant-a", "tenant-a", true, false, Security.TenantSecurityValidator.MissingTenantContext)]
+    [InlineData("   ", "tenant-a", "tenant-a", true, false, Security.TenantSecurityValidator.MissingTenantContext)]
+    [InlineData("tenant-a", null, null, true, false, Security.TenantSecurityValidator.MissingTenantClaim)]
+    [InlineData("tenant-a", "   ", null, true, false, Security.TenantSecurityValidator.MissingTenantClaim)]
+    [InlineData("tenant-a", null, null, false, true, null)]
+    [InlineData("tenant-a", null, "tenant-b", false, true, null)]
+    [InlineData("tenant-a", "tenant-b", "tenant-b", true, false, Security.TenantSecurityValidator.TenantMismatch)]
+    [InlineData("tenant-a", "tenant-a", "tenant-b", true, false, Security.TenantSecurityValidator.HeaderClaimMismatch)]
+    [InlineData("tenant-a", "tenant-a", null, true, true, null)]
+    [InlineData("tenant-a", "tenant-a", "   ", true, true, null)]
+    [InlineData(" tenant-a ", " tenant-a ", " tenant-a ", true, true, null)]
+    public void SecurityNamespace_TryValidate_Covers_All_Branches(
+        string? contextTenantId,
+        string? claimTenantId,
+        string? headerTenantId,
+        bool requireTenantClaim,
+        bool expectedValid,
+        string? expectedError)
+    {
+        bool isValid = Security.TenantSecurityValidator.TryValidate(
+            contextTenantId,
+            claimTenantId,
+            headerTenantId,
+            requireTenantClaim,
+            out string? errorCode);
+
+        isValid.Should().Be(expectedValid);
+        errorCode.Should().Be(expectedError);
+    }
 }

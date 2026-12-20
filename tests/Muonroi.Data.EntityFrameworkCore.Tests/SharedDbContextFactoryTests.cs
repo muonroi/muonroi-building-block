@@ -10,6 +10,37 @@ public class SharedDbContextFactoryTests
     {
     }
 
+    private sealed class FullCtorDbContext(
+        DbContextOptions<FullCtorDbContext> options,
+        IMediator mediator,
+        ILicenseGuard? licenseGuard,
+        IMLog<FullCtorDbContext>? logger)
+        : MDbContext(options, mediator, licenseGuard, null, new MDateTimeService())
+    {
+        public IMLog<FullCtorDbContext>? CaptLogger { get; } = logger;
+    }
+
+    private sealed class BaseCtorDbContext(
+        DbContextOptions options,
+        IMediator mediator,
+        ILicenseGuard? licenseGuard,
+        IMLog<BaseCtorDbContext>? logger)
+        : MDbContext(options, mediator, licenseGuard, null, new MDateTimeService())
+    {
+        public IMLog<BaseCtorDbContext>? CaptLogger { get; } = logger;
+    }
+
+    private sealed class FallbackNonDefaultCtorDbContext(
+        DbContextOptions<FallbackNonDefaultCtorDbContext> options,
+        IMediator mediator,
+        object? extraNonDefault,
+        string? extraDefault = "abc")
+        : MDbContext(options, mediator, new TestLicenseGuard(), null, new MDateTimeService())
+    {
+        public object? ExtraNonDefault { get; } = extraNonDefault;
+        public string? ExtraDefault { get; } = extraDefault;
+    }
+
     private sealed class NoCtorDbContext()
         : MDbContext(
             new DbContextOptionsBuilder<NoCtorDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString("N")).Options,
@@ -194,6 +225,111 @@ public class SharedDbContextFactoryTests
             [],
             ["one", "two"]
         ];
+    }
+
+    [Theory]
+    [InlineData("SqlServer", "SqlServerConnectionString", "Server=localhost;Database=TestDb;Trusted_Connection=True;")]
+    [InlineData("PostgreSql", "PostgreSqlConnectionString", "Host=localhost;Database=TestDb;Username=postgres;Password=pwd")]
+    public void CreateDbContext_Supports_SqlServer_And_PostgreSql(string dbType, string key, string connStr)
+    {
+        string json = $$"""
+                        {
+                          "EnableEncryption": false,
+                          "DatabaseConfigs": {
+                            "DbType": "{{dbType}}",
+                            "ConnectionStrings": { "{{key}}": "{{connStr}}" }
+                          }
+                        }
+                        """;
+
+        RunInTempConfigDirectory(
+            json,
+            () =>
+            {
+                SharedDbContextFactory<FactoryTestDbContext> factory = new();
+                using FactoryTestDbContext context = factory.CreateDbContext([]);
+                context.Should().NotBeNull();
+            });
+    }
+
+    [Fact]
+    public void CreateDbContext_Supports_MySql_Via_AutoDetect()
+    {
+        using FakeMySqlHandshakeServer server = new("8.0.35");
+        string json = $$"""
+                        {
+                          "EnableEncryption": false,
+                          "DatabaseConfigs": {
+                            "DbType": "MySql",
+                            "ConnectionStrings": { "MySqlConnectionString": "{{server.ConnectionString}}" }
+                          }
+                        }
+                        """;
+
+        RunInTempConfigDirectory(
+            json,
+            () =>
+            {
+                SharedDbContextFactory<FactoryTestDbContext> factory = new();
+                using FactoryTestDbContext context = factory.CreateDbContext([]);
+                context.Should().NotBeNull();
+            });
+    }
+
+    [Fact]
+    public void CreateDbContext_Missing_ConnectionString_Throws()
+    {
+        const string json = """
+                            {
+                              "EnableEncryption": false,
+                              "DatabaseConfigs": {
+                                "DbType": "Sqlite",
+                                "ConnectionStrings": { }
+                              }
+                            }
+                            """;
+
+        RunInTempConfigDirectory(
+            json,
+            () =>
+            {
+                SharedDbContextFactory<FactoryTestDbContext> factory = new();
+                Action act = () => factory.CreateDbContext([]);
+                act.Should().Throw<MInternalException>()
+                    .WithMessage("*Connection string is not provided*");
+            });
+    }
+
+    [Fact]
+    public void CreateDbContext_Resolves_FullCtor_BaseCtor_And_FallbackCtor()
+    {
+        const string json = """
+                            {
+                              "EnableEncryption": false,
+                              "DatabaseConfigs": {
+                                "DbType": "Sqlite",
+                                "ConnectionStrings": { "SqliteConnectionString": "Data Source=test.db" }
+                              }
+                            }
+                            """;
+
+        RunInTempConfigDirectory(
+            json,
+            () =>
+            {
+                using FullCtorDbContext full = new SharedDbContextFactory<FullCtorDbContext>().CreateDbContext([]);
+                full.Should().NotBeNull();
+                full.CaptLogger.Should().BeNull();
+
+                using BaseCtorDbContext baseCtx = new SharedDbContextFactory<BaseCtorDbContext>().CreateDbContext([]);
+                baseCtx.Should().NotBeNull();
+                baseCtx.CaptLogger.Should().BeNull();
+
+                using FallbackNonDefaultCtorDbContext fallback = new SharedDbContextFactory<FallbackNonDefaultCtorDbContext>().CreateDbContext([]);
+                fallback.Should().NotBeNull();
+                fallback.ExtraNonDefault.Should().BeNull();
+                fallback.ExtraDefault.Should().Be("abc");
+            });
     }
 
     private static void RunInTempConfigDirectory(

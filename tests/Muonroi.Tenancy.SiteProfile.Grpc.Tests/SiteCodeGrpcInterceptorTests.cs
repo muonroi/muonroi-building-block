@@ -198,4 +198,59 @@ public sealed class SiteCodeGrpcInterceptorTests
             actual.Should().Be(expected);
         }
     }
+
+    [Fact]
+    public async Task Required_True_WithHttpHeaderFallback_MissingSiteCode_IncludesHeaderInErrorMessage()
+    {
+        var options = new SiteGrpcOptions
+        {
+            MetadataKey = "SiteCode",
+            HttpHeaderFallbackKey = "x-site-code",
+            Required = true
+        };
+        var interceptor = new SiteCodeGrpcInterceptor(Options.Create(options));
+        var (ctx, _, _) = CreateMockContext(new Metadata());
+
+        var act = () => interceptor.UnaryServerHandler("test", ctx, (req, c) => Task.FromResult("ok"));
+
+        await act.Should().ThrowAsync<RpcException>()
+            .Where(e => e.StatusCode == StatusCode.InvalidArgument
+                        && e.Status.Detail.Contains("x-site-code", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task UnaryServerHandler_WhenContinuationThrows_RethrowsException()
+    {
+        var options = new SiteGrpcOptions { MetadataKey = "SiteCode" };
+        var interceptor = new SiteCodeGrpcInterceptor(Options.Create(options));
+        var (ctx, holder, _) = CreateMockContext(new Metadata { new Metadata.Entry("SiteCode", "TCI") });
+
+        var act = () => interceptor.UnaryServerHandler<string, string>(
+            "test",
+            ctx,
+            (_, _) => Task.FromException<string>(new InvalidOperationException("boom")));
+
+        await act.Should().ThrowAsync<InvalidOperationException>()
+            .WithMessage("boom");
+        holder.SiteCode.Should().Be("TCI");
+    }
+
+    [Fact]
+    public async Task MetadataExtraction_WithoutSiteCodeHolderRegistered_StillSetsHttpContextItems()
+    {
+        var httpContext = new DefaultHttpContext
+        {
+            RequestServices = new ServiceCollection().BuildServiceProvider()
+        };
+        var serverCallContext = Substitute.For<ServerCallContext>();
+        serverCallContext.RequestHeaders.Returns(new Metadata { new Metadata.Entry("SiteCode", "TCI") });
+        serverCallContext.UserState.Returns(new Dictionary<object, object> { ["__HttpContext"] = httpContext });
+
+        var interceptor = new SiteCodeGrpcInterceptor(Options.Create(new SiteGrpcOptions()));
+
+        var result = await interceptor.UnaryServerHandler("test", serverCallContext, (_, _) => Task.FromResult("ok"));
+
+        result.Should().Be("ok");
+        httpContext.Items[SiteCodeGrpcInterceptor.HttpContextItemKey].Should().Be("TCI");
+    }
 }

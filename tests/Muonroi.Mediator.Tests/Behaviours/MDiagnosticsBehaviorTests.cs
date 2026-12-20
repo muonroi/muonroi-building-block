@@ -1,5 +1,7 @@
+using System.Collections;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
+using Muonroi.Logging.Exceptions;
 
 namespace Muonroi.Mediator.Tests.Behaviours;
 
@@ -211,6 +213,241 @@ public sealed class MDiagnosticsBehaviorTests
         optInStore.Saved.Should().ContainSingle();
     }
 
+    [Fact]
+    public async Task Handle_WhenTracingOffOrUnknownOrMissingHttpContextOrProductionWithNullOptions_ShouldRunLevel0()
+    {
+        using MSlowCallMonitor slowCallMonitor = new(
+            Microsoft.Extensions.Options.Options.Create(new MLogBoundaryOptions { SlowCallThreshold = null }));
+
+        // 1. Header = "off"
+        DefaultHttpContext offHttp = new();
+        offHttp.Request.Headers["X-Muonroi-Trace"] = "off";
+        TestTraceContext tc1 = new();
+        TestTraceSessionStore store1 = new();
+        MDiagnosticsBehavior<TestRequest, string> offSut = new(
+            new TestLog<MDiagnosticsBehavior<TestRequest, string>>(),
+            tc1,
+            store1,
+            CreateAccessor(),
+            new HttpContextAccessor { HttpContext = offHttp },
+            slowCalls: slowCallMonitor);
+
+        (await offSut.Handle(new TestRequest("a"), () => Task.FromResult("ok"), CancellationToken.None)).Should().Be("ok");
+        tc1.BeginCalls.Should().Be(0);
+
+        // 2. Header = "unknown"
+        DefaultHttpContext unknownHttp = new();
+        unknownHttp.Request.Headers["X-Muonroi-Trace"] = "unknown";
+        MDiagnosticsBehavior<TestRequest, string> unknownSut = new(
+            new TestLog<MDiagnosticsBehavior<TestRequest, string>>(),
+            tc1,
+            store1,
+            CreateAccessor(),
+            new HttpContextAccessor { HttpContext = unknownHttp });
+
+        (await unknownSut.Handle(new TestRequest("b"), () => Task.FromResult("ok"), CancellationToken.None)).Should().Be("ok");
+        tc1.BeginCalls.Should().Be(0);
+
+        // 3. Null HttpContextAccessor AND HttpContext == null
+        MDiagnosticsBehavior<TestRequest, string> nullAccessorSut = new(
+            new TestLog<MDiagnosticsBehavior<TestRequest, string>>(),
+            tc1,
+            store1,
+            CreateAccessor(),
+            httpContextAccessor: null);
+        (await nullAccessorSut.Handle(new TestRequest("c"), () => Task.FromResult("ok"), CancellationToken.None)).Should().Be("ok");
+
+        MDiagnosticsBehavior<TestRequest, string> nullHttpCtxSut = new(
+            new TestLog<MDiagnosticsBehavior<TestRequest, string>>(),
+            tc1,
+            store1,
+            CreateAccessor(),
+            new HttpContextAccessor { HttpContext = null });
+        (await nullHttpCtxSut.Handle(new TestRequest("d"), () => Task.FromResult("ok"), CancellationToken.None)).Should().Be("ok");
+
+        // 4. Production + null options
+        DefaultHttpContext deepHttp = new();
+        deepHttp.Request.Headers["X-Muonroi-Trace"] = "deep";
+        MDiagnosticsBehavior<TestRequest, string> prodNullOptsSut = new(
+            new TestLog<MDiagnosticsBehavior<TestRequest, string>>(),
+            tc1,
+            store1,
+            CreateAccessor(),
+            new HttpContextAccessor { HttpContext = deepHttp },
+            new FakeHostEnvironment("Production"),
+            options: null);
+        (await prodNullOptsSut.Handle(new TestRequest("e"), () => Task.FromResult("ok"), CancellationToken.None)).Should().Be("ok");
+        tc1.BeginCalls.Should().Be(0);
+
+        // 5. Level 0 when next throws
+        Func<Task> throwing = () => offSut.Handle(
+            new TestRequest("err"),
+            () => throw new InvalidOperationException("level0-boom"),
+            CancellationToken.None);
+        await throwing.Should().ThrowAsync<InvalidOperationException>().WithMessage("level0-boom");
+    }
+
+    [Fact]
+    public async Task Handle_WhenPolymorphicRequestOrResponseIsSensitiveOrNull_ShouldRedactOrSanitizeNull()
+    {
+        DefaultHttpContext httpContext = new();
+        httpContext.Request.Headers["X-Muonroi-Trace"] = "deep";
+
+        // 1. Polymorphic sensitive request & response (base type IRequest<object?> / object? not sensitive, runtime type IS sensitive)
+        TestTraceContext tc1 = new();
+        TestTraceSessionStore store1 = new();
+        MDiagnosticsBehavior<IRequest<object?>, object?> polySut = new(
+            new TestLog<MDiagnosticsBehavior<IRequest<object?>, object?>>(),
+            tc1,
+            store1,
+            CreateAccessor(),
+            new HttpContextAccessor { HttpContext = httpContext },
+            new FakeHostEnvironment("Development"));
+
+        object? polyResult = await polySut.Handle(
+            new PolymorphicSensitiveRequest("s"),
+            () => Task.FromResult<object?>(new ClassSensitiveResponse("t")),
+            CancellationToken.None);
+
+        polyResult.Should().BeOfType<ClassSensitiveResponse>();
+        tc1.Session.RecordedMessages.Should().Contain("Request body redacted (Sensitive)");
+        tc1.Session.RecordedMessages.Should().Contain("Response body redacted (Sensitive)");
+
+        // 2. Null request and null response -> SanitizePayload(null) returns null
+        TestTraceContext tc2 = new();
+        TestTraceSessionStore store2 = new();
+        MDiagnosticsBehavior<IRequest<object?>, object?> nullSut = new(
+            new TestLog<MDiagnosticsBehavior<IRequest<object?>, object?>>(),
+            tc2,
+            store2,
+            CreateAccessor(),
+            new HttpContextAccessor { HttpContext = httpContext },
+            new FakeHostEnvironment("Development"));
+
+        object? nullResult = await nullSut.Handle(
+            null!,
+            () => Task.FromResult<object?>(null),
+            CancellationToken.None);
+
+        nullResult.Should().BeNull();
+        tc2.Session.RecordedEntries.Single(e => e.Message == "Request body captured").Payload.Should().BeNull();
+        tc2.Session.RecordedEntries.Single(e => e.Message == "Response body captured").Payload.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Handle_SanitizePayload_CoversDictionariesEnumerablesCyclesDepthStructEmptyAndUnreadableProperties()
+    {
+        DefaultHttpContext httpContext = new();
+        httpContext.Request.Headers["X-Muonroi-Trace"] = "deep";
+
+        TestTraceContext traceContext = new();
+        TestTraceSessionStore store = new();
+        MDiagnosticsBehavior<ComplexPayloadRequest, object?> sut = new(
+            new TestLog<MDiagnosticsBehavior<ComplexPayloadRequest, object?>>(),
+            traceContext,
+            store,
+            CreateAccessor(),
+            new HttpContextAccessor { HttpContext = httpContext },
+            new FakeHostEnvironment("Development"));
+
+        // Circular reference
+        CycleNode cycle = new() { Name = "root" };
+        cycle.Next = cycle;
+
+        // Depth > MaxSanitizeDepth (7 levels deep with sensitive leaf at bottom)
+        DepthNode deep = new()
+        {
+            Child = new DepthNode
+            {
+                Child = new DepthNode
+                {
+                    Child = new DepthNode
+                    {
+                        Child = new DepthNode
+                        {
+                            Child = new DepthNode
+                            {
+                                Child = new DepthNode { Secret = "too-deep" }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        // Dictionary with sensitive entry, non-sensitive entry, null value, and a key whose ToString() returns null
+        Hashtable sensitiveDict = new()
+        {
+            ["secret"] = new ClassSensitiveResponse("hidden"),
+            ["plain"] = "visible",
+            ["empty"] = null,
+            [new NullToStringKey()] = "null-key-val"
+        };
+
+        Dictionary<string, object?> cleanDict = new()
+        {
+            ["a"] = "1",
+            ["b"] = null
+        };
+
+        List<object?> sensitiveList = [new ClassSensitiveResponse("list-secret"), "plain-item", null];
+        List<object?> cleanList = ["x", "y", null];
+
+        ComplexPayloadRequest request = new()
+        {
+            DynamicSensitive = new ClassSensitiveResponse("dyn-secret"),
+            SensitiveStruct = new SensitiveStructDto("alice", "struct-secret"),
+            CleanStruct = new CleanStructDto("bob"),
+            Cycle = cycle,
+            Deep = deep,
+            SensitiveDict = sensitiveDict,
+            CleanDict = cleanDict,
+            SensitiveList = sensitiveList,
+            CleanList = cleanList,
+            EmptyObject = new EmptyDto(),
+            NullProp = null,
+            WriteOnlyProp = "ignored"
+        };
+
+        await sut.Handle(
+            request,
+            () => Task.FromResult<object?>(new CleanListResponse { Items = ["a", "b"] }),
+            CancellationToken.None);
+
+        object? capturedRequest = traceContext.Session.RecordedEntries
+            .Single(e => e.Message == "Request body captured").Payload;
+        IDictionary<string, object?> map = capturedRequest.Should().BeAssignableTo<IDictionary<string, object?>>().Subject;
+
+        map["DynamicSensitive"].Should().Be("[REDACTED]");
+        map["SensitiveStruct"].Should().BeAssignableTo<IDictionary<string, object?>>()
+            .Which["Secret"].Should().Be("[REDACTED]");
+        map["CleanStruct"].Should().BeOfType<CleanStructDto>();
+        map["Cycle"].Should().BeSameAs(cycle);
+        // Depths 1..5 sanitize each DepthNode into a dictionary; depth 6 stops recursion and preserves the node
+        IDictionary<string, object?> level1 = map["Deep"].Should().BeAssignableTo<IDictionary<string, object?>>().Subject;
+        level1["Secret"].Should().Be("[REDACTED]");
+        IDictionary<string, object?> level5 = (IDictionary<string, object?>)((IDictionary<string, object?>)((IDictionary<string, object?>)((IDictionary<string, object?>)level1["Child"]!)["Child"]!)["Child"]!)["Child"]!;
+        level5["Child"].Should().BeOfType<DepthNode>();
+        map["CleanDict"].Should().BeSameAs(cleanDict);
+        map["CleanList"].Should().BeSameAs(cleanList);
+        map["EmptyObject"].Should().BeOfType<EmptyDto>();
+        map["NullProp"].Should().BeNull();
+        map.Should().NotContainKey("ThrowingProp");
+        map.Should().NotContainKey("WriteOnlyProp");
+        map.Should().NotContainKey("Item");
+
+        IDictionary<string, object?> redactedDict = map["SensitiveDict"].Should().BeAssignableTo<IDictionary<string, object?>>().Subject;
+        redactedDict["secret"].Should().Be("[REDACTED]");
+        redactedDict["plain"].Should().Be("visible");
+        redactedDict["empty"].Should().BeNull();
+        redactedDict[string.Empty].Should().Be("null-key-val");
+
+        IList<object?> redactedList = map["SensitiveList"].Should().BeAssignableTo<IList<object?>>().Subject;
+        redactedList[0].Should().Be("[REDACTED]");
+        redactedList[1].Should().Be("plain-item");
+        redactedList[2].Should().BeNull();
+    }
+
     private static ISystemExecutionContextAccessor CreateAccessor()
     {
         SystemExecutionContextAccessor accessor = new();
@@ -247,6 +484,55 @@ public sealed class MDiagnosticsBehaviorTests
     private sealed record PropertySensitiveResponse(
         string Username,
         [MTraceSensitive] string RefreshToken);
+
+    [MTraceSensitive]
+    private sealed record PolymorphicSensitiveRequest(string Secret) : IRequest<object?>;
+
+    private sealed class ComplexPayloadRequest : IRequest<object?>
+    {
+        public object? DynamicSensitive { get; init; }
+        public SensitiveStructDto SensitiveStruct { get; init; }
+        public CleanStructDto CleanStruct { get; init; }
+        public CycleNode? Cycle { get; init; }
+        public DepthNode? Deep { get; init; }
+        public IDictionary? SensitiveDict { get; init; }
+        public IDictionary? CleanDict { get; init; }
+        public IList<object?>? SensitiveList { get; init; }
+        public IList<object?>? CleanList { get; init; }
+        public EmptyDto? EmptyObject { get; init; }
+        public string? NullProp { get; init; }
+        public string ThrowingProp => throw new InvalidOperationException("unreadable");
+        public string WriteOnlyProp { set { _ = value; } }
+        public string this[int index] => index.ToString();
+    }
+
+    private readonly record struct SensitiveStructDto(string Name, [MTraceSensitive] string Secret);
+    private readonly record struct CleanStructDto(string Name);
+
+    private sealed class CycleNode
+    {
+        public string Name { get; set; } = string.Empty;
+        public CycleNode? Next { get; set; }
+    }
+
+    private sealed class DepthNode
+    {
+        public DepthNode? Child { get; set; }
+        [MTraceSensitive]
+        public string? Secret { get; set; }
+    }
+
+    private sealed class EmptyDto;
+
+    private sealed class CleanListResponse
+    {
+        public List<string> Items { get; init; } = [];
+    }
+
+    private sealed class NullToStringKey
+    {
+        public override string? ToString() => null;
+    }
 
     private sealed class FakeHostEnvironment(string environmentName) : IHostEnvironment
     {

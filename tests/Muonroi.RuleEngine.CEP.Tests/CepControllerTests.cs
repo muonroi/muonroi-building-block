@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using NSubstitute;
 
 namespace Muonroi.RuleEngine.CEP.Tests;
 
@@ -116,6 +117,189 @@ public class CepControllerTests
 
         Assert.IsType<NoContentResult>(delete);
         Assert.IsType<NotFoundResult>(get.Result);
+    }
+
+    [Fact]
+    public async Task Get_ReturnsOk_WhenConfigExists()
+    {
+        CepController controller = CreateController("tenant-a");
+        await controller.Save(
+            "fraud",
+            new CepConfigDto
+            {
+                TenantId = "tenant-a",
+                Name = "  Fraud Detection  ",
+                Description = "  Detects rapid card use  ",
+                WindowType = "Tumbling",
+                WindowSizeSeconds = 30,
+                TimeToLiveSeconds = 60,
+                CorrelationKey = "   "
+            },
+            CancellationToken.None);
+
+        ActionResult<CepConfigDto> get = await controller.Get("fraud", CancellationToken.None);
+
+        CepConfigDto dto = Assert.IsType<CepConfigDto>(Assert.IsType<OkObjectResult>(get.Result).Value);
+        Assert.Equal("fraud", dto.Id);
+        Assert.Equal("Fraud Detection", dto.Name);
+        Assert.Equal("Detects rapid card use", dto.Description);
+        Assert.Equal("default", dto.CorrelationKey);
+    }
+
+    [Theory]
+    [InlineData("", "Sliding", 30, 60)]
+    [InlineData("   ", "Sliding", 30, 60)]
+    [InlineData("Valid", "Sliding", 0, 60)]
+    [InlineData("Valid", "Sliding", -5, 60)]
+    [InlineData("Valid", "Sliding", 30, 0)]
+    [InlineData("Valid", "Sliding", 30, -1)]
+    [InlineData("Valid", "Sliding", 60, 30)]
+    public async Task Save_ReturnsBadRequest_ForInvalidInputs(
+        string name,
+        string windowType,
+        int windowSizeSeconds,
+        int timeToLiveSeconds)
+    {
+        CepController controller = CreateController("tenant-a");
+
+        ActionResult<CepConfigDto> result = await controller.Save(
+            "fraud",
+            new CepConfigDto
+            {
+                Name = name,
+                WindowType = windowType,
+                WindowSizeSeconds = windowSizeSeconds,
+                TimeToLiveSeconds = timeToLiveSeconds
+            },
+            CancellationToken.None);
+
+        Assert.IsType<BadRequestObjectResult>(result.Result);
+    }
+
+    [Fact]
+    public async Task Delete_ReturnsNotFound_WhenMissing()
+    {
+        CepController controller = CreateController("tenant-a");
+
+        IActionResult result = await controller.Delete("does-not-exist", CancellationToken.None);
+
+        Assert.IsType<NotFoundResult>(result);
+    }
+
+    [Fact]
+    public async Task Simulate_ReturnsNotFound_WhenConfigMissing()
+    {
+        CepController controller = CreateController("tenant-a");
+
+        ActionResult<CepSimulationResponse> result = await controller.Simulate(
+            "missing",
+            new CepSimulationRequest(),
+            CancellationToken.None);
+
+        Assert.IsType<NotFoundResult>(result.Result);
+    }
+
+    [Fact]
+    public async Task Simulate_HandlesExplicitKeyNonUtcTimestampsAndFallbackKeys()
+    {
+        CepController controller = CreateController("tenant-a");
+        await controller.Save(
+            "fraud",
+            new CepConfigDto
+            {
+                Name = "Fraud",
+                WindowType = "Sliding",
+                WindowSizeSeconds = 30,
+                TimeToLiveSeconds = 60,
+                CorrelationKey = "cardId"
+            },
+            CancellationToken.None);
+
+        DateTime localTime = new(2026, 3, 9, 10, 0, 0, DateTimeKind.Local);
+        ActionResult<CepSimulationResponse> result = await controller.Simulate(
+            "fraud",
+            new CepSimulationRequest
+            {
+                Events =
+                [
+                    new CepSimulationEvent
+                    {
+                        Key = "  explicit-key  ",
+                        TimestampUtc = localTime,
+                        Payload = new Dictionary<string, object?>()
+                    },
+                    new CepSimulationEvent
+                    {
+                        Key = null,
+                        TimestampUtc = new DateTime(2026, 3, 9, 10, 0, 1, DateTimeKind.Utc),
+                        Payload = new Dictionary<string, object?>()
+                    },
+                    new CepSimulationEvent
+                    {
+                        Key = "   ",
+                        TimestampUtc = new DateTime(2026, 3, 9, 10, 0, 2, DateTimeKind.Utc),
+                        Payload = new Dictionary<string, object?> { ["cardId"] = null }
+                    },
+                    new CepSimulationEvent
+                    {
+                        TimestampUtc = new DateTime(2026, 3, 9, 10, 0, 3, DateTimeKind.Utc),
+                        Payload = new Dictionary<string, object?> { ["cardId"] = "   " }
+                    },
+                    new CepSimulationEvent
+                    {
+                        TimestampUtc = new DateTime(2026, 3, 9, 10, 0, 4, DateTimeKind.Utc),
+                        Payload = new Dictionary<string, object?> { ["cardId"] = new NullToStringObject() }
+                    }
+                ]
+            },
+            CancellationToken.None);
+
+        CepSimulationResponse response = Assert.IsType<CepSimulationResponse>(Assert.IsType<OkObjectResult>(result.Result).Value);
+        Assert.Equal(5, response.ProcessedEvents);
+        Assert.Contains(response.Windows, w => w.Key == "explicit-key");
+        Assert.Equal(4, response.Windows.Count(w => w.Key == "default"));
+    }
+
+    [Fact]
+    public async Task Simulate_FallsBackToDefaultKey_WhenConfigCorrelationKeyIsWhitespace()
+    {
+        ICepConfigRepository repo = NSubstitute.Substitute.For<ICepConfigRepository>();
+        repo.GetAsync("blank-corr", Arg.Any<CancellationToken>())
+            .Returns(new CepConfig
+            {
+                Id = "blank-corr",
+                TenantId = "tenant-a",
+                Name = "Blank Corr",
+                WindowType = WindowType.Sliding,
+                WindowSize = TimeSpan.FromSeconds(30),
+                TimeToLive = TimeSpan.FromSeconds(60),
+                CorrelationKey = "   "
+            });
+
+        CepController controller = new(repo);
+        ActionResult<CepSimulationResponse> result = await controller.Simulate(
+            "blank-corr",
+            new CepSimulationRequest
+            {
+                Events =
+                [
+                    new CepSimulationEvent
+                    {
+                        TimestampUtc = new DateTime(2026, 3, 9, 10, 0, 0, DateTimeKind.Utc),
+                        Payload = new Dictionary<string, object?> { ["cardId"] = "card-01" }
+                    }
+                ]
+            },
+            CancellationToken.None);
+
+        CepSimulationResponse response = Assert.IsType<CepSimulationResponse>(Assert.IsType<OkObjectResult>(result.Result).Value);
+        Assert.Single(response.Windows);
+        Assert.Equal("default", response.Windows[0].Key);
+    }
+
+    private sealed class NullToStringObject
+    {
+        public override string? ToString() => null;
     }
 
     private static CepController CreateController(string tenantId)

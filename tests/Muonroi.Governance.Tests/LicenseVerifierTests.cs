@@ -151,4 +151,337 @@ public class LicenseVerifierTests
         result.IsValid.Should().BeTrue();
         result.Tier.Should().Be(LicenseTier.Free);
     }
+
+    [Fact]
+    public void Verify_Logs_SkipSignatureVerification_Warning_And_Handles_Null_LicenseId()
+    {
+        IMLog<LicenseVerifier> logger = Substitute.For<IMLog<LicenseVerifier>>();
+        LicenseConfigs configs = new() { SkipSignatureVerification = true, PublicKeyPath = null };
+        LicenseVerifier verifier = new(configs, null, new MJsonSerializeService(), logger);
+        LicensePayload payload = new() { LicenseId = null, Signature = "sig" };
+
+        LicenseState result = verifier.Verify(payload, null, "fp");
+
+        result.IsValid.Should().BeFalse();
+        result.Error.Should().Be("Signature invalid.");
+        logger.Received().Warn(
+            "[License] SkipSignatureVerification is ignored for non-free licenses. Signature validation is mandatory.");
+        logger.Received().Warn(
+            "[License] Signature verification failed for license {LicenseId}. Falling back to restricted mode.",
+            "UNKNOWN");
+    }
+
+    [Fact]
+    public void Verify_Returns_Invalid_When_PublicKey_File_Missing_Or_Signature_Tampered()
+    {
+        using TempDir temp = new();
+        IHostEnvironment env = CreateEnvironment(temp.Path);
+        MJsonSerializeService json = new();
+
+        // Missing key file (relative path)
+        LicenseVerifier missingKeyVerifier = new(
+            new LicenseConfigs { PublicKeyPath = "keys/missing.pem" },
+            env,
+            json);
+        LicenseState missingKeyResult = missingKeyVerifier.Verify(
+            new LicensePayload { LicenseId = "LIC-1", Signature = Convert.ToBase64String([1, 2, 3]) },
+            null,
+            "fp");
+        missingKeyResult.IsValid.Should().BeFalse();
+
+        // Missing key file with null environment (AppContext.BaseDirectory fallback)
+        LicenseVerifier nullEnvVerifier = new(
+            new LicenseConfigs { PublicKeyPath = $"missing_{Guid.NewGuid():N}.pem" },
+            null,
+            json);
+        nullEnvVerifier.Verify(
+            new LicensePayload { LicenseId = "LIC-1", Signature = Convert.ToBase64String([1, 2, 3]) },
+            null,
+            "fp").IsValid.Should().BeFalse();
+
+        // Valid key file (rooted path), wrong signature bytes
+        using RSA rsa = RSA.Create(2048);
+        string pubKeyPath = Path.Combine(temp.Path, "pub.pem");
+        File.WriteAllText(pubKeyPath, rsa.ExportRSAPublicKeyPem());
+
+        LicenseVerifier badSigVerifier = new(new LicenseConfigs { PublicKeyPath = pubKeyPath }, null, json);
+        LicenseState badSigResult = badSigVerifier.Verify(
+            new LicensePayload { LicenseId = "LIC-1", Signature = Convert.ToBase64String(new byte[256]) },
+            null,
+            "fp");
+        badSigResult.IsValid.Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(null, LicenseTier.Licensed)]
+    [InlineData(new string[0], LicenseTier.Licensed)]
+    [InlineData(new[] { "feature.a" }, LicenseTier.Licensed)]
+    [InlineData(new[] { "*" }, LicenseTier.Enterprise)]
+    public void Verify_Succeeds_For_Valid_Signed_Payload_And_Determines_Tier(string[]? features, LicenseTier expectedTier)
+    {
+        using TempDir temp = new();
+        using RSA rsa = RSA.Create(2048);
+        string pubKeyPath = Path.Combine(temp.Path, "pub.pem");
+        File.WriteAllText(pubKeyPath, rsa.ExportRSAPublicKeyPem());
+        MJsonSerializeService json = new();
+        IMLog<LicenseVerifier> logger = Substitute.For<IMLog<LicenseVerifier>>();
+
+        LicensePayload payload = CreateSignedPayload(
+            rsa,
+            json,
+            licenseId: "LIC-VALID",
+            allowedFeatures: features,
+            fingerprint: "FP-MATCH",
+            hardwareId: "FP-MATCH",
+            notBefore: DateTimeOffset.UtcNow.AddDays(-1),
+            expiresAt: DateTimeOffset.UtcNow.AddDays(30));
+
+        LicenseVerifier verifier = new(new LicenseConfigs { PublicKeyPath = pubKeyPath }, null, json, logger);
+        LicenseState state = verifier.Verify(payload, null, "fp-match");
+
+        state.IsValid.Should().BeTrue();
+        state.Tier.Should().Be(expectedTier);
+        state.LicenseId.Should().Be("LIC-VALID");
+        state.ActivationProof.Should().BeNull();
+        state.Features.Should().BeEquivalentTo(features ?? []);
+        logger.Received().Info("[License] Verified tier: {Tier}. Enforcement Mode: {Mode}", expectedTier, Arg.Any<LicenseEnforcementMode>());
+    }
+
+    [Fact]
+    public void Verify_With_ActivationProof_Succeeds_For_Current_And_Legacy_Signatures()
+    {
+        using TempDir temp = new();
+        using RSA rsa = RSA.Create(2048);
+        string pubKeyPath = Path.Combine(temp.Path, "pub.pem");
+        File.WriteAllText(pubKeyPath, rsa.ExportRSAPublicKeyPem());
+        MJsonSerializeService json = new();
+        DateTimeOffset expiresAt = DateTimeOffset.UtcNow.AddDays(60);
+
+        // 1. Current signing data format with custom features
+        LicensePayload payload = CreateSignedPayload(rsa, json, "LIC-PROOF-1", ["f1"], expiresAt: expiresAt);
+        ActivationProof currentProof = CreateSignedProof(
+            rsa,
+            payload,
+            LicenseTier.Enterprise,
+            features: ["*"],
+            useLegacy: false);
+
+        LicenseVerifier verifier = new(new LicenseConfigs { PublicKeyPath = pubKeyPath }, null, json);
+        LicenseState currentState = verifier.Verify(null, currentProof, "fp");
+
+        currentState.IsValid.Should().BeTrue();
+        currentState.Tier.Should().Be(LicenseTier.Enterprise);
+        currentState.OrganizationName.Should().Be("Acme Corp");
+        currentState.ActivationProof.Should().BeSameAs(currentProof);
+        currentState.Features.Should().Contain("*");
+
+        // 2. Legacy signing data format with null proof.Features (falls back to payload features)
+        ActivationProof legacyProof = CreateSignedProof(
+            rsa,
+            payload,
+            LicenseTier.Licensed,
+            features: null,
+            useLegacy: true);
+        LicenseState legacyState = verifier.Verify(null, legacyProof, "fp");
+
+        legacyState.IsValid.Should().BeTrue();
+        legacyState.Tier.Should().Be(LicenseTier.Licensed);
+        legacyState.Features.Should().Contain("f1");
+    }
+
+    [Fact]
+    public void Verify_With_ActivationProof_Rejects_Invalid_Proof_Conditions()
+    {
+        using TempDir temp = new();
+        using RSA rsa = RSA.Create(2048);
+        string pubKeyPath = Path.Combine(temp.Path, "pub.pem");
+        File.WriteAllText(pubKeyPath, rsa.ExportRSAPublicKeyPem());
+        MJsonSerializeService json = new();
+        IMLog<LicenseVerifier> logger = Substitute.For<IMLog<LicenseVerifier>>();
+        DateTimeOffset expiresAt = DateTimeOffset.UtcNow.AddDays(60);
+
+        LicenseVerifier verifier = new(new LicenseConfigs { PublicKeyPath = pubKeyPath }, null, json, logger);
+        LicensePayload validPayload = CreateSignedPayload(rsa, json, "LIC-PROOF-ERR", ["f1"], expiresAt: expiresAt);
+
+        // 1. Missing proof signature
+        ActivationProof noSigProof = new()
+        {
+            ProofId = "P1",
+            LicenseId = "LIC-PROOF-ERR",
+            ExpiresAt = expiresAt,
+            SignedLicensePayload = validPayload,
+            Signature = ""
+        };
+        LicenseState noSig = verifier.Verify(null, noSigProof, "fp");
+        noSig.IsValid.Should().BeFalse();
+        noSig.Error.Should().Contain("signature missing");
+
+        // 2. Invalid proof signature (neither current nor legacy)
+        ActivationProof badSigProof = new()
+        {
+            ProofId = "P2",
+            LicenseId = "LIC-PROOF-ERR",
+            ExpiresAt = expiresAt,
+            SignedLicensePayload = validPayload,
+            Signature = Convert.ToBase64String(new byte[256])
+        };
+        LicenseState badSig = verifier.Verify(null, badSigProof, "fp");
+        badSig.IsValid.Should().BeFalse();
+        badSig.Error.Should().Contain("signature invalid");
+
+        // 3. Proof SignedLicensePayload is null (caller passes valid payload + signed proof with null SignedLicensePayload)
+        ActivationProof nullInnerPayloadProof = CreateSignedProof(rsa, validPayload, LicenseTier.Enterprise, ["*"], useLegacy: false);
+        nullInnerPayloadProof.SignedLicensePayload = null;
+        LicenseState nullInner = verifier.Verify(validPayload, nullInnerPayloadProof, "fp");
+        nullInner.IsValid.Should().BeFalse();
+        nullInner.Error.Should().Contain("payload missing");
+
+        // 4. LicenseId mismatch
+        ActivationProof mismatchIdProof = CreateSignedProof(rsa, validPayload, LicenseTier.Enterprise, ["*"], useLegacy: false, proofLicenseId: "LIC-OTHER");
+        LicenseState mismatchId = verifier.Verify(null, mismatchIdProof, "fp");
+        mismatchId.IsValid.Should().BeFalse();
+        mismatchId.Error.Should().Contain("license mismatch");
+
+        // 5. Expiry mismatch (non-null payload expiry vs different proof expiry)
+        ActivationProof mismatchExpProof = CreateSignedProof(rsa, validPayload, LicenseTier.Enterprise, ["*"], useLegacy: false, proofExpiresAt: expiresAt.AddHours(2));
+        LicenseState mismatchExp = verifier.Verify(null, mismatchExpProof, "fp");
+        mismatchExp.IsValid.Should().BeFalse();
+        mismatchExp.Error.Should().Contain("expiry mismatch");
+
+        // 6. Expiry mismatch when payload.ExpiresAt is null
+        LicensePayload noExpPayload = CreateSignedPayload(rsa, json, "LIC-NOEXP", ["f1"], expiresAt: null);
+        ActivationProof expOnNullPayloadProof = CreateSignedProof(rsa, noExpPayload, LicenseTier.Enterprise, ["*"], useLegacy: false, proofExpiresAt: expiresAt);
+        LicenseState mismatchNullExp = verifier.Verify(null, expOnNullPayloadProof, "fp");
+        mismatchNullExp.IsValid.Should().BeFalse();
+        mismatchNullExp.Error.Should().Contain("expiry mismatch");
+
+        // 7. PublicKeyPath becomes null or key unreadable between VerifySignature and VerifyActivationProof
+        LicenseConfigs mutatingConfigs = new() { PublicKeyPath = pubKeyPath };
+        IMJsonSerializeService mutatingJson = Substitute.For<IMJsonSerializeService>();
+        mutatingJson.Serialize(Arg.Any<object>()).Returns(call =>
+        {
+            string res = json.Serialize(call.Arg<object>());
+            mutatingConfigs.PublicKeyPath = null;
+            return res;
+        });
+        ActivationProof validProof = CreateSignedProof(rsa, validPayload, LicenseTier.Enterprise, ["*"], useLegacy: false);
+        LicenseVerifier mutatingVerifier1 = new(mutatingConfigs, null, mutatingJson);
+        LicenseState keyNullState = mutatingVerifier1.Verify(null, validProof, "fp");
+        keyNullState.IsValid.Should().BeFalse();
+        keyNullState.Error.Should().Contain("public key not found");
+
+        // Key file deleted between VerifySignature and VerifyActivationProof
+        string tempKeyPath = Path.Combine(temp.Path, "temp-pub.pem");
+        File.WriteAllText(tempKeyPath, rsa.ExportRSAPublicKeyPem());
+        LicenseConfigs deletingConfigs = new() { PublicKeyPath = tempKeyPath };
+        IMJsonSerializeService deletingJson = Substitute.For<IMJsonSerializeService>();
+        deletingJson.Serialize(Arg.Any<object>()).Returns(call =>
+        {
+            string res = json.Serialize(call.Arg<object>());
+            if (File.Exists(tempKeyPath))
+            {
+                File.Delete(tempKeyPath);
+            }
+            return res;
+        });
+        LicenseVerifier mutatingVerifier2 = new(deletingConfigs, null, deletingJson);
+        LicenseState keyDeletedState = mutatingVerifier2.Verify(null, validProof, "fp");
+        keyDeletedState.IsValid.Should().BeFalse();
+        keyDeletedState.Error.Should().Contain("public key not found");
+    }
+
+    private static LicensePayload CreateSignedPayload(
+        RSA rsa,
+        IMJsonSerializeService json,
+        string licenseId,
+        string[]? allowedFeatures = null,
+        string? fingerprint = null,
+        string? hardwareId = null,
+        DateTimeOffset? notBefore = null,
+        DateTimeOffset? expiresAt = null)
+    {
+        LicensePayload payload = new()
+        {
+            LicenseId = licenseId,
+            ProjectId = "proj-1",
+            TenantId = "tenant-1",
+            AllowedFeatures = allowedFeatures,
+            Fingerprint = fingerprint,
+            HardwareId = hardwareId,
+            ServerNonce = "nonce-1",
+            NotBefore = notBefore,
+            ExpiresAt = expiresAt
+        };
+
+        string signingJson = json.Serialize(new
+        {
+            payload.LicenseId,
+            payload.ProjectId,
+            payload.TenantId,
+            payload.AllowedFeatures,
+            payload.Fingerprint,
+            payload.HardwareId,
+            payload.ServerNonce,
+            payload.NotBefore,
+            payload.ExpiresAt
+        });
+        byte[] sig = rsa.SignData(Encoding.UTF8.GetBytes(signingJson), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        payload.Signature = Convert.ToBase64String(sig);
+        return payload;
+    }
+
+    private static ActivationProof CreateSignedProof(
+        RSA rsa,
+        LicensePayload payload,
+        LicenseTier tier,
+        string[]? features,
+        bool useLegacy,
+        string? proofLicenseId = null,
+        DateTimeOffset? proofExpiresAt = null)
+    {
+        ActivationProof proof = new()
+        {
+            ProofId = "PROOF-1",
+            LicenseId = proofLicenseId ?? payload.LicenseId ?? string.Empty,
+            OrganizationName = "Acme Corp",
+            Tier = tier,
+            ActivatedAt = DateTimeOffset.UtcNow.AddMinutes(-5),
+            ExpiresAt = proofExpiresAt ?? payload.ExpiresAt ?? DateTimeOffset.UtcNow.AddDays(30),
+            ActivatedEnvironment = "Production",
+            MaxSeats = 10,
+            Features = features!,
+            SignedLicensePayload = payload
+        };
+
+        string signingData = useLegacy ? proof.GetLegacySigningData() : proof.GetSigningData();
+        byte[] sig = rsa.SignData(Encoding.UTF8.GetBytes(signingData), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        proof.Signature = Convert.ToBase64String(sig);
+        return proof;
+    }
+
+    private static IHostEnvironment CreateEnvironment(string contentRootPath)
+    {
+        IHostEnvironment env = Substitute.For<IHostEnvironment>();
+        env.ContentRootPath.Returns(contentRootPath);
+        return env;
+    }
+
+    private sealed class TempDir : IDisposable
+    {
+        public TempDir()
+        {
+            Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "muonroi-governance-tests", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path);
+        }
+
+        public string Path { get; }
+
+        public void Dispose()
+        {
+            if (Directory.Exists(Path))
+            {
+                Directory.Delete(Path, recursive: true);
+            }
+        }
+    }
 }

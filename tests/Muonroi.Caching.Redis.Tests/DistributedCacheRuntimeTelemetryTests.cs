@@ -99,4 +99,59 @@ public class DistributedCacheRuntimeTelemetryTests
         Assert.NotNull(activity);
         Assert.Equal("get_or_set", activity!.GetTagItem("cache.operation"));
     }
+
+    [Fact]
+    public async Task RedisExtensions_NonGenericGet_AndErrorPaths_EmitActivityWithStatusAndTenant()
+    {
+        string? originalTenant = TenantContext.CurrentTenantId;
+        TenantContext.CurrentTenantId = "tenant-telemetry";
+        LicenseState licensed = new()
+        {
+            IsValid = true,
+            Tier = LicenseTier.Licensed,
+            Features = [FreeTierFeatures.Premium.DistributedCache]
+        };
+
+        try
+        {
+            List<Activity> stopped = [];
+            using ActivityListener listener = new();
+            listener.ShouldListenTo = source => source.Name == DistributedCacheRuntimeTelemetry.ActivitySourceName;
+            listener.Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded;
+            listener.ActivityStopped = activity => stopped.Add(activity);
+            ActivitySource.AddActivityListener(listener);
+
+            InMemoryDistributedCache okCache = new();
+            await okCache.SetCacheAsync("plain-act", "v");
+            string? plain = await okCache.GetCacheAsync("plain-act");
+            Assert.Equal("\"v\"", plain);
+
+            IDistributedCache failing = Substitute.For<IDistributedCache>();
+            failing.GetAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+                .Returns<Task<byte[]?>>(_ => throw new InvalidOperationException("get-boom"));
+            failing.SetAsync(Arg.Any<string>(), Arg.Any<byte[]>(), Arg.Any<DistributedCacheEntryOptions>(), Arg.Any<CancellationToken>())
+                .Returns<Task>(_ => throw new InvalidOperationException("set-boom"));
+            failing.RemoveAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+                .Returns<Task>(_ => throw new InvalidOperationException("remove-boom"));
+            failing.RefreshAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+                .Returns<Task>(_ => throw new InvalidOperationException("refresh-boom"));
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => failing.GetCacheAsync("k", licenseState: licensed));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => failing.GetCacheAsync<string>("k", licenseState: licensed));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => failing.SetCacheAsync("k", "v", 1, licenseState: licensed));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => RedisExtensions.RemoveAsync(failing, "k", licenseState: licensed));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => RedisExtensions.RefreshAsync(failing, "k", licenseState: licensed));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => failing.GetOrSetAsync("k", () => Task.FromResult<string?>("v"), licenseState: licensed));
+
+            Assert.Contains(stopped, a => a.OperationName == "distributed-cache.get" && a.Status == ActivityStatusCode.Error);
+            Assert.Contains(stopped, a => a.OperationName == "distributed-cache.set" && a.Status == ActivityStatusCode.Error);
+            Assert.Contains(stopped, a => a.OperationName == "distributed-cache.remove" && a.Status == ActivityStatusCode.Error);
+            Assert.Contains(stopped, a => a.OperationName == "distributed-cache.refresh" && a.Status == ActivityStatusCode.Error);
+            Assert.Contains(stopped, a => a.OperationName == "distributed-cache.get_or_set" && a.Status == ActivityStatusCode.Error);
+        }
+        finally
+        {
+            TenantContext.CurrentTenantId = originalTenant;
+        }
+    }
 }

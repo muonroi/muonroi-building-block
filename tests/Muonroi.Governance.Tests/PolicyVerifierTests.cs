@@ -66,6 +66,49 @@ public sealed class PolicyVerifierTests
         verifier.Verify(policy).Should().BeFalse();
     }
 
+    [Fact]
+    public void Verify_Covers_NullPublicKeyPath_RootedPath_NullEnv_LoggerCalls_InvalidSig_And_NullExpiry()
+    {
+        using TempDir temp = new();
+        IMLog<PolicyVerifier> logger = Substitute.For<IMLog<PolicyVerifier>>();
+        MJsonSerializeService json = new();
+
+        // 1. Null PublicKeyPath with and without logger
+        PolicyVerifier nullKeyWithLogger = new(new LicenseConfigs { PublicKeyPath = null }, null, json, logger);
+        nullKeyWithLogger.Verify(new LicensePolicy { PolicyId = "P1", Signature = Convert.ToBase64String([1, 2, 3]) }).Should().BeFalse();
+        logger.Received().Warn("[Policy] Public key not found for policy verification.");
+
+        PolicyVerifier nullKeyNoLogger = new(new LicenseConfigs { PublicKeyPath = "" }, null, json, null);
+        nullKeyNoLogger.Verify(new LicensePolicy { PolicyId = "P1", Signature = Convert.ToBase64String([1, 2, 3]) }).Should().BeFalse();
+
+        // 2. Relative PublicKeyPath with null environment (AppContext.BaseDirectory) + logger
+        PolicyVerifier missingRelWithLogger = new(new LicenseConfigs { PublicKeyPath = $"missing_{Guid.NewGuid():N}.pem" }, null, json, logger);
+        missingRelWithLogger.Verify(new LicensePolicy { PolicyId = "P1", Signature = Convert.ToBase64String([1, 2, 3]) }).Should().BeFalse();
+
+        // 3. Rooted PublicKeyPath, valid signature with null ExpiresAt -> true
+        using RSA rsa = RSA.Create(2048);
+        string rootedKeyPath = Path.Combine(temp.Path, "rooted.pem");
+        File.WriteAllText(rootedKeyPath, rsa.ExportRSAPublicKeyPem());
+        PolicyVerifier rootedVerifier = new(new LicenseConfigs { PublicKeyPath = rootedKeyPath }, null, json, logger);
+
+        LicensePolicy noExpiryPolicy = CreateSignedPolicy(rsa, json, expiresAt: null);
+        rootedVerifier.Verify(noExpiryPolicy).Should().BeTrue();
+
+        // 4. Valid signature bytes format but wrong signature -> returns false without expiry warn
+        LicensePolicy wrongSigPolicy = new() { PolicyId = "P-WRONG", Signature = Convert.ToBase64String(new byte[256]) };
+        rootedVerifier.Verify(wrongSigPolicy).Should().BeFalse();
+
+        // 5. Expired policy with logger -> logs warn
+        LicensePolicy expiredPolicy = CreateSignedPolicy(rsa, json, expiresAt: DateTimeOffset.UtcNow.AddMinutes(-5));
+        rootedVerifier.Verify(expiredPolicy).Should().BeFalse();
+        logger.Received().Warn("[Policy] Policy '{PolicyId}' has expired.", expiredPolicy.PolicyId);
+
+        // 6. Exception with logger -> logs error
+        LicensePolicy badBase64 = new() { PolicyId = "P-ERR", Signature = "not-valid-base64!" };
+        rootedVerifier.Verify(badBase64).Should().BeFalse();
+        logger.ReceivedCalls().Should().NotBeEmpty();
+    }
+
     private static PolicyVerifier CreateVerifier(LicenseConfigs? configs = null, string? contentRootPath = null, IMJsonSerializeService? json = null)
     {
         IHostEnvironment? environment = null;

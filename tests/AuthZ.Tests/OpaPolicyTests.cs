@@ -52,16 +52,48 @@ public class OpaPolicyTests
         Assert.False(await svc.AuthorizeAsync(new { }));
     }
 
+    [Fact]
+    public async Task Denies_when_http_client_throws_exception()
+    {
+        ThrowingHttpMessageHandler handler = new();
+        HttpClient client = new(handler) { BaseAddress = new Uri("http://localhost:8181") };
+        OpaAuthorizationService svc = new(client);
+
+        Assert.False(await svc.AuthorizeAsync(new { user = "alice" }));
+    }
+
+    [Fact]
+    public async Task Denies_when_opa_returns_null_json_payload()
+    {
+        MockHttpMessageHandler handler = new("null");
+        HttpClient client = new(handler) { BaseAddress = new Uri("http://localhost:8181") };
+        OpaAuthorizationService svc = new(client, "/v1/data/custom/allow");
+
+        Assert.False(await svc.AuthorizeAsync(new { user = "alice" }));
+        Assert.Equal("/v1/data/custom/allow", handler.LastRequestUri?.AbsolutePath);
+    }
+
     private class MockHttpMessageHandler(string response, HttpStatusCode statusCode = HttpStatusCode.OK) : HttpMessageHandler
     {
+        public Uri? LastRequestUri { get; private set; }
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            LastRequestUri = request.RequestUri;
             HttpResponseMessage result = new()
             {
                 StatusCode = statusCode,
                 Content = new StringContent(response)
             };
             return Task.FromResult(result);
+        }
+    }
+
+    private sealed class ThrowingHttpMessageHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            throw new HttpRequestException("OPA unavailable");
         }
     }
 }

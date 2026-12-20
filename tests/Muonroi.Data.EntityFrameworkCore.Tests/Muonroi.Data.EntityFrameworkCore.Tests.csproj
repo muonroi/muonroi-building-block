@@ -8,6 +8,8 @@
 <ItemGroup>
     <ProjectReference Include="..\..\src\Muonroi.Data.EntityFrameworkCore\Muonroi.Data.EntityFrameworkCore.csproj" />
     <ProjectReference Include="..\..\src\Muonroi.Data.EntityFrameworkCore.Events\Muonroi.Data.EntityFrameworkCore.Events.csproj" />
+    <ProjectReference Include="..\..\src\Muonroi.Data.EntityFrameworkCore.MongoDb\Muonroi.Data.EntityFrameworkCore.MongoDb.csproj" />
+    <ProjectReference Include="..\..\src\Muonroi.Data.EntityFrameworkCore.MySql\Muonroi.Data.EntityFrameworkCore.MySql.csproj" />
     <ProjectReference Include="..\..\src\Muonroi.Data.EntityFrameworkCore.SqlServer\Muonroi.Data.EntityFrameworkCore.SqlServer.csproj" />
     <ProjectReference Include="..\..\src\Muonroi.Data.EntityFrameworkCore.Sqlite\Muonroi.Data.EntityFrameworkCore.Sqlite.csproj" />
   </ItemGroup>

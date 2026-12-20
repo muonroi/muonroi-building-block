@@ -300,4 +300,69 @@ public class MQueryTests
 
         act.Should().Throw<MArgumentException>();
     }
+
+    private sealed class UserSummaryDto
+    {
+        public string UserName { get; set; } = string.Empty;
+    }
+
+    private sealed class ExposedMQuery(MDbContext db, IAuthenticateInfoContext auth, ILicenseGuard guard)
+        : MQuery<MUser>(db, auth, guard)
+    {
+        public static string? GetStaticTenantId() => TenantId;
+    }
+
+    [Fact]
+    public async Task GetPagedAsync_Covers_Filter_Keyword_OrderBy_And_Defaults()
+    {
+        (TestDbContext db, MQuery<MUser> query) = CreateSut();
+        db.Users.Add(CreateUser("alpha"));
+        db.Users.Add(CreateUser("beta"));
+        db.Users.Add(CreateUser("gamma"));
+        await db.SaveChangesAsync();
+
+        // With filter + orderBy (without keyword)
+        MPagedResult<UserSummaryDto> filtered = await query.GetPagedAsync(
+            query.Queryable,
+            pageIndex: 1,
+            pageSize: 2,
+            selector: u => new UserSummaryDto { UserName = u.UserName },
+            keyword: null,
+            filter: u => u.UserName != "user-gamma",
+            orderBy: q => q.OrderByDescending(u => u.UserName));
+
+        filtered.RowCount.Should().Be(2);
+        filtered.Items.Select(x => x.UserName).Should().ContainInOrder("user-beta", "user-alpha");
+
+        // With keyword on InMemory provider exercises keyword branch before EF translation rejects x.ToString()
+        Func<Task> withKeyword = () => query.GetPagedAsync(
+            query.Queryable,
+            pageIndex: 1,
+            pageSize: 2,
+            selector: u => new UserSummaryDto { UserName = u.UserName },
+            keyword: "alpha");
+        await withKeyword.Should().ThrowAsync<InvalidOperationException>();
+
+        // Without filter / keyword / orderBy
+        MPagedResult<UserSummaryDto> all = await query.GetPagedAsync(
+            query.Queryable,
+            pageIndex: 1,
+            pageSize: 10,
+            selector: u => new UserSummaryDto { UserName = u.UserName });
+
+        all.RowCount.Should().Be(3);
+        all.Items.Should().HaveCount(3);
+
+        // TenantId static helper
+        string? prev = TenantContext.CurrentTenantId;
+        try
+        {
+            TenantContext.CurrentTenantId = "tenant-q";
+            ExposedMQuery.GetStaticTenantId().Should().Be("tenant-q");
+        }
+        finally
+        {
+            TenantContext.CurrentTenantId = prev;
+        }
+    }
 }

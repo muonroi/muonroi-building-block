@@ -34,8 +34,12 @@ public class MuonroiConsumerBaseTests
         }
     }
 
-    private sealed class TestConsumer(ISystemExecutionContextAccessor accessor, IMLog<OrderPlaced> log, Func<IMLog<OrderPlaced>, Task> handle)
-        : MuonroiConsumerBase<OrderPlaced>(accessor, log)
+    private sealed class TestConsumer(
+        ISystemExecutionContextAccessor accessor,
+        IMLog<OrderPlaced> log,
+        Func<IMLog<OrderPlaced>, Task> handle,
+        Muonroi.Governance.License.ILicenseGuard? licenseGuard = null)
+        : MuonroiConsumerBase<OrderPlaced>(accessor, log, licenseGuard)
     {
         protected override Task HandleAsync(ConsumeContext<OrderPlaced> context, ISystemExecutionContext executionContext, CancellationToken cancellationToken)
             => handle(Log);
@@ -94,5 +98,30 @@ public class MuonroiConsumerBaseTests
         });
 
         capture.Records.Where(r => r.Exception != null).Select(r => r.Message).Should().Equal("inner");
+    }
+
+    [Fact]
+    public async Task Consumer_Success_WithLicenseGuard_EnforcesFeatureAndHandlesMessage()
+    {
+        ISystemExecutionContextAccessor accessor = Substitute.For<ISystemExecutionContextAccessor>();
+        accessor.Get().Returns(SystemExecutionContext.Empty);
+        IMLog<OrderPlaced> log = Substitute.For<IMLog<OrderPlaced>>();
+        Muonroi.Governance.License.ILicenseGuard guard = Substitute.For<Muonroi.Governance.License.ILicenseGuard>();
+
+        bool handled = false;
+        TestConsumer consumer = new(accessor, log, _ =>
+        {
+            handled = true;
+            return Task.CompletedTask;
+        }, guard);
+
+        ConsumeContext<OrderPlaced> context = Substitute.For<ConsumeContext<OrderPlaced>>();
+        context.CancellationToken.Returns(CancellationToken.None);
+        context.MessageId.Returns(Guid.NewGuid());
+
+        await consumer.Consume(context);
+
+        handled.Should().BeTrue();
+        guard.Received(1).EnsureFeature(Muonroi.Governance.License.FreeTierFeatures.Premium.MessageBus);
     }
 }

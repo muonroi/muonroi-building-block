@@ -58,9 +58,133 @@ public sealed class TenantHubFilterTests
         guard.DidNotReceive().EnsureFeature(Arg.Any<string>());
     }
 
-    private static HubInvocationContext CreateInvocationContext(HttpContext? httpContext)
+    [Fact]
+    public async Task InvokeMethodAsync_WhenHttpContextIsNull_AndMultiTenantDisabled_ShouldSkipResolverAndInvokeNext()
     {
-        TestHubCallerContext callerContext = new(httpContext);
+        ITenantIdResolver resolver = Substitute.For<ITenantIdResolver>();
+        ILicenseGuard guard = Substitute.For<ILicenseGuard>();
+        TenantHubFilter filter = new(resolver, new MTokenInfo { MultiTenantEnabled = false }, guard);
+        HubInvocationContext invocation = CreateInvocationContext(httpContext: null);
+        string? tenantSeenInside = "sentinel";
+
+        object? result = await filter.InvokeMethodAsync(invocation, _ =>
+        {
+            tenantSeenInside = TenantContext.CurrentTenantId;
+            return new ValueTask<object?>("no-http");
+        });
+
+        result.Should().Be("no-http");
+        tenantSeenInside.Should().BeNull();
+        TenantContext.CurrentTenantId.Should().BeNull();
+        await resolver.DidNotReceive().ResolveTenantIdAsync(Arg.Any<HttpContext>());
+        guard.DidNotReceive().EnsureFeature(Arg.Any<string>());
+    }
+
+    [Fact]
+    public async Task InvokeMethodAsync_WhenHttpContextIsNull_AndMultiTenantEnabled_ShouldThrowTenantRequired()
+    {
+        ITenantIdResolver resolver = Substitute.For<ITenantIdResolver>();
+        ILicenseGuard guard = Substitute.For<ILicenseGuard>();
+        TenantHubFilter filter = new(resolver, new MTokenInfo { MultiTenantEnabled = true }, guard);
+        HubInvocationContext invocation = CreateInvocationContext(httpContext: null);
+
+        Func<Task> act = async () => await filter.InvokeMethodAsync(invocation, _ => new ValueTask<object?>("ok"));
+
+        await act.Should().ThrowAsync<HubException>().WithMessage("Tenant ID is required.");
+        guard.Received(1).EnsureFeature(FreeTierFeatures.Premium.MultiTenant);
+        await resolver.DidNotReceive().ResolveTenantIdAsync(Arg.Any<HttpContext>());
+    }
+
+    [Fact]
+    public async Task InvokeMethodAsync_WhenMultiTenantEnabled_AndUserIsNull_ShouldAllowAndSetTenantContext()
+    {
+        ITenantIdResolver resolver = Substitute.For<ITenantIdResolver>();
+        resolver.ResolveTenantIdAsync(Arg.Any<HttpContext>()).Returns("tenant-a");
+        ILicenseGuard guard = Substitute.For<ILicenseGuard>();
+        TenantHubFilter filter = new(resolver, new MTokenInfo { MultiTenantEnabled = true }, guard);
+        HubInvocationContext invocation = CreateInvocationContext(new DefaultHttpContext(), overrideUserNull: true);
+        string? tenantSeenInside = null;
+
+        object? result = await filter.InvokeMethodAsync(invocation, _ =>
+        {
+            tenantSeenInside = TenantContext.CurrentTenantId;
+            return new ValueTask<object?>("ok-null-user");
+        });
+
+        result.Should().Be("ok-null-user");
+        tenantSeenInside.Should().Be("tenant-a");
+        TenantContext.CurrentTenantId.Should().BeNull();
+        guard.Received(1).EnsureFeature(FreeTierFeatures.Premium.MultiTenant);
+    }
+
+    [Fact]
+    public async Task InvokeMethodAsync_WhenMultiTenantEnabled_AndTenantClaimMissing_ShouldAllowAndSetTenantContext()
+    {
+        ITenantIdResolver resolver = Substitute.For<ITenantIdResolver>();
+        resolver.ResolveTenantIdAsync(Arg.Any<HttpContext>()).Returns("tenant-a");
+        ILicenseGuard guard = Substitute.For<ILicenseGuard>();
+        DefaultHttpContext httpContext = new()
+        {
+            User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "alice")], "test"))
+        };
+        TenantHubFilter filter = new(resolver, new MTokenInfo { MultiTenantEnabled = true }, guard);
+        HubInvocationContext invocation = CreateInvocationContext(httpContext);
+        string? tenantSeenInside = null;
+
+        object? result = await filter.InvokeMethodAsync(invocation, _ =>
+        {
+            tenantSeenInside = TenantContext.CurrentTenantId;
+            return new ValueTask<object?>("ok-no-claim");
+        });
+
+        result.Should().Be("ok-no-claim");
+        tenantSeenInside.Should().Be("tenant-a");
+        TenantContext.CurrentTenantId.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task InvokeMethodAsync_WhenMultiTenantEnabled_AndTenantClaimMatches_ShouldAllowAndSetTenantContext()
+    {
+        ITenantIdResolver resolver = Substitute.For<ITenantIdResolver>();
+        resolver.ResolveTenantIdAsync(Arg.Any<HttpContext>()).Returns("tenant-a");
+        ILicenseGuard guard = Substitute.For<ILicenseGuard>();
+        DefaultHttpContext httpContext = new()
+        {
+            User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimConstants.TenantId, "tenant-a")], "test"))
+        };
+        TenantHubFilter filter = new(resolver, new MTokenInfo { MultiTenantEnabled = true }, guard);
+        HubInvocationContext invocation = CreateInvocationContext(httpContext);
+        string? tenantSeenInside = null;
+
+        object? result = await filter.InvokeMethodAsync(invocation, _ =>
+        {
+            tenantSeenInside = TenantContext.CurrentTenantId;
+            return new ValueTask<object?>("ok-match");
+        });
+
+        result.Should().Be("ok-match");
+        tenantSeenInside.Should().Be("tenant-a");
+        TenantContext.CurrentTenantId.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task InvokeMethodAsync_WhenNextThrows_ShouldStillClearTenantContext()
+    {
+        ITenantIdResolver resolver = Substitute.For<ITenantIdResolver>();
+        resolver.ResolveTenantIdAsync(Arg.Any<HttpContext>()).Returns("tenant-err");
+        ILicenseGuard guard = Substitute.For<ILicenseGuard>();
+        TenantHubFilter filter = new(resolver, new MTokenInfo { MultiTenantEnabled = false }, guard);
+        HubInvocationContext invocation = CreateInvocationContext(new DefaultHttpContext());
+
+        Func<Task> act = async () => await filter.InvokeMethodAsync(invocation, _ => throw new InvalidOperationException("boom"));
+
+        await act.Should().ThrowAsync<InvalidOperationException>().WithMessage("boom");
+        TenantContext.CurrentTenantId.Should().BeNull();
+    }
+
+    private static HubInvocationContext CreateInvocationContext(HttpContext? httpContext, bool overrideUserNull = false)
+    {
+        TestHubCallerContext callerContext = new(httpContext, overrideUserNull);
         return new HubInvocationContext(
             callerContext,
             new ServiceCollection().BuildServiceProvider(),
@@ -84,12 +208,12 @@ public sealed class TenantHubFilterTests
     {
         private readonly IFeatureCollection _features = new FeatureCollection();
 
-        public TestHubCallerContext(HttpContext? httpContext)
+        public TestHubCallerContext(HttpContext? httpContext, bool overrideUserNull = false)
         {
             if (httpContext is not null)
             {
                 _features.Set<IHttpContextFeature>(new TestHttpContextFeature { HttpContext = httpContext });
-                User = httpContext.User;
+                User = overrideUserNull ? null : httpContext.User;
             }
         }
 

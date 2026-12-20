@@ -48,4 +48,26 @@ public class MDateTimeServiceTests
         TimeSpan serviceOffset = service.Now() - result;
         Assert.Equal(systemOffset.TotalMinutes, serviceOffset.TotalMinutes, 1);
     }
+
+    [Fact]
+    public void NowTs_Returns_Current_Local_Timestamp()
+    {
+        MDateTimeService service = new();
+        double before = DateTime.Now.AddSeconds(-2).GetTimeStamp(true);
+        double ts = service.NowTs();
+        double after = DateTime.Now.AddSeconds(2).GetTimeStamp(true);
+
+        Assert.InRange(ts, before, after);
+    }
+
+    [Fact]
+    public void UtcNowTs_Returns_Current_Utc_Timestamp()
+    {
+        MDateTimeService service = new();
+        double before = DateTime.UtcNow.AddSeconds(-2).GetTimeStamp(true);
+        double ts = service.UtcNowTs();
+        double after = DateTime.UtcNow.AddSeconds(2).GetTimeStamp(true);
+
+        Assert.InRange(ts, before, after);
+    }
 }

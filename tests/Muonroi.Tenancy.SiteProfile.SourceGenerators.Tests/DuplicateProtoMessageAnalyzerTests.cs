@@ -51,8 +51,7 @@ public sealed class DuplicateProtoMessageAnalyzerTests
                 },
                 AdditionalProjectReferences = { "SharedAssembly" },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         test.ExpectedDiagnostics.Add(expected);
         await test.RunAsync();
     }
@@ -93,8 +92,7 @@ public sealed class DuplicateProtoMessageAnalyzerTests
                 },
                 AdditionalProjectReferences = { "SharedAssembly" },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         // No expected diagnostics — expects zero MSP020
         await test.RunAsync();
     }
@@ -136,8 +134,7 @@ public sealed class DuplicateProtoMessageAnalyzerTests
                 },
                 AdditionalProjectReferences = { "SharedAssembly" },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         await test.RunAsync();
     }
 
@@ -177,8 +174,7 @@ public sealed class DuplicateProtoMessageAnalyzerTests
                 },
                 AdditionalProjectReferences = { "SharedAssembly" },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         await test.RunAsync();
     }
 }

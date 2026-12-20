@@ -82,4 +82,61 @@ public class LicenseSaveChangesInterceptorTests
 
         guard.Received().EnsureValid("db.savechanges", Arg.Any<string>());
     }
+
+    [Fact]
+    public async Task Interceptor_Bypasses_When_Already_In_LicenseCheck_Or_Guard_Null()
+    {
+        ILicenseGuard guard = Substitute.For<ILicenseGuard>();
+        LicenseConfigs configs = new() { EnforceOnDatabase = true };
+
+        DbContextOptions<InterceptorTestDbContext> options = new DbContextOptionsBuilder<InterceptorTestDbContext>()
+            .UseInMemoryDatabase("TestDb_" + Guid.NewGuid())
+            .AddInterceptors(new LicenseSaveChangesInterceptor(guard, configs))
+            .Options;
+
+        using InterceptorTestDbContext ctx = new(options);
+        ctx.Users.Add(new MUser
+        {
+            UserName = "reentrant-sync",
+            EmailAddress = "rs@test.com",
+            Name = "R",
+            Surname = "S",
+            Password = "p"
+        });
+
+        using (LicenseExecutionContext.BeginScope())
+        {
+            ctx.SaveChanges();
+        }
+
+        ctx.Users.Add(new MUser
+        {
+            UserName = "reentrant-async",
+            EmailAddress = "ra@test.com",
+            Name = "R",
+            Surname = "A",
+            Password = "p"
+        });
+
+        using (LicenseExecutionContext.BeginScope())
+        {
+            await ctx.SaveChangesAsync();
+        }
+
+        guard.DidNotReceive().EnsureValid(Arg.Any<string>(), Arg.Any<string?>());
+
+        // Null guard & null configs -> does not enforce
+        DbContextOptions<InterceptorTestDbContext> nullGuardOptions = new DbContextOptionsBuilder<InterceptorTestDbContext>()
+            .UseInMemoryDatabase("TestDb_" + Guid.NewGuid())
+            .AddInterceptors(new LicenseSaveChangesInterceptor(null, null))
+            .Options;
+        using InterceptorTestDbContext ctxNull = new(nullGuardOptions);
+        ctxNull.Users.Add(new MUser { UserName = "ng", EmailAddress = "ng@test.com", Name = "N", Surname = "G", Password = "p" });
+        ctxNull.SaveChanges();
+
+        // Private ComputeChangeHash with null context
+        MethodInfo computeHash = typeof(LicenseSaveChangesInterceptor).GetMethod(
+            "ComputeChangeHash", BindingFlags.NonPublic | BindingFlags.Static)!;
+        ((string)computeHash.Invoke(null, [null])!).Should().BeEmpty();
+    }
 }

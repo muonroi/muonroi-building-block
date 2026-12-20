@@ -107,7 +107,89 @@ namespace Muonroi.MyService
         Assert.DoesNotContain(diagnostics, d => d.Id == "MSTD0001");
     }
 
-    private static ImmutableArray<Diagnostic> GetDiagnostics(string source, string assemblyName = "TestCompilation")
+    [Fact]
+    public void Mstd0001_RethrowAndThrowVariable_ShouldNotError()
+    {
+        string source = @"
+namespace Muonroi.MyService
+{
+    public class MyService
+    {
+        public void Rethrow()
+        {
+            try { }
+            catch
+            {
+                throw;
+            }
+        }
+
+        public void ThrowVar(System.Exception ex)
+        {
+            throw ex;
+        }
+    }
+}
+";
+        ImmutableArray<Diagnostic> diagnostics = GetDiagnostics(source);
+        Assert.DoesNotContain(diagnostics, d => d.Id == "MSTD0001");
+    }
+
+    [Fact]
+    public void Mstd0001_ThrowMExceptionFromNonMuonroiNamespace_ShouldError()
+    {
+        string source = @"
+namespace Fake.Exceptions
+{
+    public abstract class MException : System.Exception { }
+    public sealed class FakeChildException : MException { }
+}
+
+namespace Muonroi.MyService
+{
+    public class MyService
+    {
+        public void DoWork()
+        {
+            throw new Fake.Exceptions.FakeChildException();
+        }
+    }
+}
+";
+        ImmutableArray<Diagnostic> diagnostics = GetDiagnostics(source);
+        Assert.Contains(diagnostics, d => d.Id == "MSTD0001");
+    }
+
+    [Fact]
+    public void Mstd0001_ThrowInGlobalNamespace_ShouldNotError()
+    {
+        string source = @"
+public class GlobalService
+{
+    public void Run() { throw new System.InvalidOperationException(); }
+}
+";
+        ImmutableArray<Diagnostic> diagnostics = GetDiagnostics(source);
+        Assert.DoesNotContain(diagnostics, d => d.Id == "MSTD0001");
+    }
+
+    [Fact]
+    public void Mstd0001_ThrowInExactMuonroiNamespace_WithNullAssemblyName_ShouldError()
+    {
+        string source = @"
+namespace Muonroi
+{
+    public class RootService
+    {
+        public void Run() { throw new System.InvalidOperationException(); }
+    }
+}
+";
+        ImmutableArray<Diagnostic> diagnostics = GetDiagnostics(source, assemblyName: null);
+        Assert.Contains(diagnostics, d => d.Id == "MSTD0001");
+    }
+
+    private static ImmutableArray<Diagnostic> GetDiagnostics(string source, string? assemblyName = "TestCompilation")
     {
         CSharpCompilation compilation = CreateCompilation(source, assemblyName);
         ImmutableArray<DiagnosticAnalyzer> analyzers =
@@ -116,7 +198,7 @@ namespace Muonroi.MyService
             .GetAnalyzerDiagnosticsAsync().GetAwaiter().GetResult();
     }
 
-    private static CSharpCompilation CreateCompilation(string source, string assemblyName)
+    private static CSharpCompilation CreateCompilation(string source, string? assemblyName)
     {
         List<MetadataReference> references =
         [

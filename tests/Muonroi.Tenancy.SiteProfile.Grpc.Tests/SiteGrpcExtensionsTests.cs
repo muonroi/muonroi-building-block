@@ -1,3 +1,6 @@
+using Grpc.Net.ClientFactory;
+using Microsoft.AspNetCore.Builder;
+
 namespace Muonroi.Tenancy.SiteProfile.Grpc.Tests;
 
 public sealed class SiteGrpcExtensionsTests
@@ -128,6 +131,23 @@ public sealed class SiteGrpcExtensionsTests
         public FakeFacadeImpl(ConcreteFakeClient client) => Client = client;
     }
 
+    public sealed class NonClientDependency(string value)
+    {
+        public string Value { get; } = value;
+    }
+
+    public sealed class FakeFacadeWithNonClientCtor(NonClientDependency dep) : IFakeFacade
+    {
+        public NonClientDependency Dependency { get; } = dep;
+    }
+
+    private sealed class StubGrpcClientFactory(Func<Type, string, object> factory) : GrpcClientFactory
+    {
+        public override TClient CreateClient<TClient>(string name)
+            where TClient : class
+            => (TClient)factory(typeof(TClient), name);
+    }
+
     [Fact]
     public void AddSiteGrpcFacadeClient_RegistersKeyedService_AndResolvesWithDependencies()
     {
@@ -144,5 +164,129 @@ public sealed class SiteGrpcExtensionsTests
         
         facade.Should().NotBeNull();
         facade!.Client.Should().BeSameAs(client);
+    }
+
+    [Fact]
+    public void AddSiteGrpcFacadeClient_ResolvesClientFromInitializedAccessor()
+    {
+        var invoker = Substitute.For<CallInvoker>();
+        var registry = new SiteGrpcClientRegistry();
+        registry.Add(new SiteGrpcClientDescriptor("TCI", "test-svc", typeof(ConcreteFakeClient)));
+
+        var accessor = new GrpcClientFactoryAccessor();
+        accessor.Initialize(new StubGrpcClientFactory((_, _) => new ConcreteFakeClient(invoker)), registry);
+
+        var services = new ServiceCollection();
+        services.AddSingleton(accessor);
+        services.AddSiteGrpcFacadeClient<IFakeFacade, FakeFacadeImpl>("TCI", "test-svc");
+        var sp = services.BuildServiceProvider();
+
+        var facade = sp.GetKeyedService<IFakeFacade>("facade:test-svc:TCI") as FakeFacadeImpl;
+
+        facade.Should().NotBeNull();
+        facade!.Client.Should().NotBeNull();
+    }
+
+    [Fact]
+    public void AddSiteGrpcFacadeClient_FallsBackToFirstConstructor_WhenNoClientBaseOnlyCtor()
+    {
+        var dep = new NonClientDependency("cfg");
+        var services = new ServiceCollection();
+        services.AddSingleton<GrpcClientFactoryAccessor>();
+        services.AddSingleton(dep);
+        services.AddSiteGrpcFacadeClient<IFakeFacade, FakeFacadeWithNonClientCtor>("TCI", "test-svc");
+        var sp = services.BuildServiceProvider();
+
+        var facade = sp.GetKeyedService<IFakeFacade>("facade:test-svc:TCI") as FakeFacadeWithNonClientCtor;
+
+        facade.Should().NotBeNull();
+        facade!.Dependency.Should().BeSameAs(dep);
+    }
+
+    [Fact]
+    public void AddSiteGrpcFacadeClient_UnresolvableDependency_ThrowsMInternalException()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<GrpcClientFactoryAccessor>();
+        services.AddSiteGrpcFacadeClient<IFakeFacade, FakeFacadeImpl>("TCI", "test-svc");
+        var sp = services.BuildServiceProvider();
+
+        var act = () => sp.GetKeyedService<IFakeFacade>("facade:test-svc:TCI");
+
+        act.Should().Throw<MInternalException>()
+            .WithMessage("*Cannot resolve gRPC client 'ConcreteFakeClient'*");
+    }
+
+    [Fact]
+    public void AddSiteGrpcClientFactory_PopulatesRegistryWithRegisteredDescriptors()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton(Substitute.For<ISiteProfileResolver>());
+        services.AddSiteGrpcClient<ConcreteFakeClient>("TCI", "fcd");
+        services.AddSiteGrpcClient<ConcreteFakeClient>("default", "fcd");
+        services.AddSiteGrpcClientFactory();
+        var sp = services.BuildServiceProvider();
+
+        var registry = sp.GetRequiredService<SiteGrpcClientRegistry>();
+
+        registry.Descriptors.Should().HaveCount(2);
+        registry.Descriptors.Select(d => d.SiteId).Should().Equal("TCI", "default");
+    }
+
+    [Fact]
+    public async Task InitializeSiteGrpcClients_WithoutAccessorRegistered_IsNoOp()
+    {
+        var builder = WebApplication.CreateBuilder();
+        await using var app = builder.Build();
+
+        var returned = app.InitializeSiteGrpcClients();
+
+        returned.Should().BeSameAs(app);
+    }
+
+    [Fact]
+    public async Task InitializeSiteGrpcClients_WithoutGrpcClientFactory_LeavesAccessorUninitialized()
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.Services.AddSingleton(Substitute.For<ISiteProfileResolver>());
+        builder.Services.AddSiteGrpcClientFactory();
+        await using var app = builder.Build();
+
+        var returned = app.InitializeSiteGrpcClients();
+
+        returned.Should().BeSameAs(app);
+        app.Services.GetRequiredService<GrpcClientFactoryAccessor>().IsInitialized.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task InitializeSiteGrpcClients_WithoutRegistry_LeavesAccessorUninitialized()
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.Services.AddSingleton<GrpcClientFactoryAccessor>();
+        builder.Services.AddGrpcClient<ConcreteFakeClient>(o => o.Address = new Uri("http://127.0.0.1:5000"));
+        await using var app = builder.Build();
+
+        var returned = app.InitializeSiteGrpcClients();
+
+        returned.Should().BeSameAs(app);
+        app.Services.GetRequiredService<GrpcClientFactoryAccessor>().IsInitialized.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task InitializeSiteGrpcClients_WithFactoryAndRegistry_InitializesAccessor()
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.Services.AddSingleton(Substitute.For<ISiteProfileResolver>());
+        builder.Services.AddGrpcClient<ConcreteFakeClient>(o => o.Address = new Uri("http://127.0.0.1:5000"));
+        builder.Services.AddSiteGrpcClient<ConcreteFakeClient>("TCI", "fcd");
+        builder.Services.AddSiteGrpcClientFactory();
+        await using var app = builder.Build();
+
+        var returned = app.InitializeSiteGrpcClients();
+
+        returned.Should().BeSameAs(app);
+        var accessor = app.Services.GetRequiredService<GrpcClientFactoryAccessor>();
+        accessor.IsInitialized.Should().BeTrue();
+        accessor.CreateClient(typeof(ConcreteFakeClient), "fcd").Should().BeOfType<ConcreteFakeClient>();
     }
 }

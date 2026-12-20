@@ -78,8 +78,7 @@ public sealed class MissingSiteGrpcServiceAttributeAnalyzerTests
                     ("BravoGrpcService.cs", testSource),
                 },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         test.ExpectedDiagnostics.Add(expected);
         await test.RunAsync();
     }
@@ -114,8 +113,7 @@ public sealed class MissingSiteGrpcServiceAttributeAnalyzerTests
                     ("AlphaGrpcService.cs", testSource),
                 },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         test.ExpectedDiagnostics.Add(expected);
         await test.RunAsync();
     }
@@ -148,8 +146,7 @@ public sealed class MissingSiteGrpcServiceAttributeAnalyzerTests
                     ("BravoGrpcService.cs", testSource),
                 },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         // Expect 0 diagnostics
         await test.RunAsync();
     }
@@ -179,8 +176,7 @@ public sealed class MissingSiteGrpcServiceAttributeAnalyzerTests
                     ("AbstractGrpcService.cs", testSource),
                 },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         // Abstract class — skip rule applies, 0 diagnostics
         await test.RunAsync();
     }
@@ -218,9 +214,111 @@ public sealed class MissingSiteGrpcServiceAttributeAnalyzerTests
                     ("MyRegularService.cs", testSource),
                 },
             },
-            ReferenceAssemblies = ReferenceAssemblies.Net.Net80,
-        };
+        }.ConfigureOffline();
         // Non-gRPC base — no diagnostic expected
+        await test.RunAsync();
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 6 — EDGE: non-.Grpc nested outer name match, outer .Grpc ns match,
+    // indirect inheritance, Base-suffixed skip, .Grpc ns skip, non-matching Base, other attr
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task NestedPatterns_IndirectInheritance_AndSkipRules_HandledCorrectly()
+    {
+        const string extraSource = """
+            using System;
+            namespace NonGrpcPkg
+            {
+                public static class DeliveryRpc
+                {
+                    public abstract class DeliveryRpcBase { }
+                }
+
+                public static class UnrelatedOuter
+                {
+                    public abstract class OtherBase { }
+                }
+
+                public abstract class PlainBase { }
+            }
+
+            namespace Shared.Grpc
+            {
+                public static class WrapperOuter
+                {
+                    public abstract class CustomInnerBase { }
+                }
+
+                // Class inside .Grpc namespace -> skipped
+                public class GeneratedConcrete : WrapperOuter.CustomInnerBase { }
+            }
+
+            namespace SiteAssembly
+            {
+                // Intermediate abstract layer
+                public abstract class IntermediateDelivery : NonGrpcPkg.DeliveryRpc.DeliveryRpcBase { }
+
+                // Concrete class ending with "Base" -> skipped
+                public class MyHelperBase : IntermediateDelivery { }
+
+                // Class with unrelated attribute deriving indirectly from nested non-.Grpc base -> MSP021
+                [Obsolete("not site grpc")]
+                public class {|#0:DeliveryConcreteService|} : IntermediateDelivery { }
+
+                // Class deriving from nested class whose outer class is in .Grpc namespace -> MSP021
+                public class {|#1:WrappedGrpcConcreteService|} : Shared.Grpc.WrapperOuter.CustomInnerBase { }
+
+                // Deriving from non-gRPC *Base classes -> no diagnostic
+                public class PlainBaseChild : NonGrpcPkg.PlainBase { }
+                public class NonMatchingOuterChild : NonGrpcPkg.UnrelatedOuter.OtherBase { }
+            }
+            """;
+
+        var test = new CSharpAnalyzerTest<MissingSiteGrpcServiceAttributeAnalyzer, DefaultVerifier>
+        {
+            TestState =
+            {
+                Sources =
+                {
+                    ("AttributeSource.cs", AttributeSource),
+                    ("Extra.cs", extraSource),
+                },
+            },
+        }.ConfigureOffline();
+
+        test.ExpectedDiagnostics.Add(
+            CSharpAnalyzerVerifier<MissingSiteGrpcServiceAttributeAnalyzer>
+                .Diagnostic(MissingSiteGrpcServiceAttributeAnalyzer.DiagnosticId)
+                .WithLocation(0)
+                .WithArguments("DeliveryConcreteService", "DeliveryRpcBase"));
+        test.ExpectedDiagnostics.Add(
+            CSharpAnalyzerVerifier<MissingSiteGrpcServiceAttributeAnalyzer>
+                .Diagnostic(MissingSiteGrpcServiceAttributeAnalyzer.DiagnosticId)
+                .WithLocation(1)
+                .WithArguments("WrappedGrpcConcreteService", "CustomInnerBase"));
+
+        await test.RunAsync();
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 7 — EDGE: SiteGrpcServiceAttribute absent from compilation => no-op
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task MissingAttributeDefinitionInCompilation_NoOp()
+    {
+        const string source = """
+            namespace Shared.Grpc { public abstract class SomeServiceBase { } }
+            namespace SiteAssembly { public class ServiceWithoutAttrPkg : Shared.Grpc.SomeServiceBase { } }
+            """;
+
+        var test = new CSharpAnalyzerTest<MissingSiteGrpcServiceAttributeAnalyzer, DefaultVerifier>
+        {
+            TestState = { Sources = { source } },
+        }.ConfigureOffline();
+
         await test.RunAsync();
     }
 }

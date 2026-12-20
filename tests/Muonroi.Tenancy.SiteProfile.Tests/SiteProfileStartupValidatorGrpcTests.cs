@@ -1,3 +1,5 @@
+using System.Collections;
+
 namespace Muonroi.Tenancy.SiteProfile.Tests;
 
 /// <summary>
@@ -146,6 +148,84 @@ public class SiteProfileStartupValidatorGrpcTests
         logger.Warnings.Should().Contain(w => w.Contains("[SITE-GRPC]") && w.Contains("BRAVO"),
             "BRAVO missing gRPC client must produce a warning");
     }
+
+    private sealed class MissingSiteIdEntry
+    {
+        public Type ClientType => typeof(FakeGrpcClient);
+    }
+
+    private sealed class MissingClientTypeEntry
+    {
+        public string SiteId => "ALPHA";
+    }
+
+    private sealed class NullableEntry(string? siteId, Type? clientType)
+    {
+        public string? SiteId { get; } = siteId;
+        public Type? ClientType { get; } = clientType;
+    }
+
+    [Fact]
+    public async Task ValidateSiteGrpcClientRegistrations_GetAllEntriesThrows_HandledGracefully()
+    {
+        var registry = new SiteGrpcServiceRegistryStub(() => throw new InvalidOperationException("registry failure"));
+        var (validator, logger) = BuildValidatorWithRegistry(_ => { }, registry);
+
+        var act = () => validator.StartAsync(default);
+        await act.Should().NotThrowAsync();
+        logger.Warnings.Should().NotContain(w => w.Contains("[SITE-GRPC]"));
+    }
+
+    [Fact]
+    public async Task ValidateSiteGrpcClientRegistrations_GetAllEntriesReturnsNull_IsNoOp()
+    {
+        var registry = new SiteGrpcServiceRegistryStub(() => null);
+        var (validator, logger) = BuildValidatorWithRegistry(_ => { }, registry);
+
+        await validator.StartAsync(default);
+        logger.Warnings.Should().NotContain(w => w.Contains("[SITE-GRPC]"));
+    }
+
+    [Fact]
+    public async Task ValidateSiteGrpcClientRegistrations_MalformedEntries_SkippedSafely()
+    {
+        var registry = new SiteGrpcServiceRegistryStub(() => new object?[]
+        {
+            null,
+            new MissingSiteIdEntry(),
+            new MissingClientTypeEntry(),
+            new NullableEntry("   ", typeof(FakeGrpcClient)),
+            new NullableEntry("ALPHA", null),
+            new SiteGrpcEntryStub("BRAVO", typeof(FakeGrpcClient))
+        });
+
+        var (validator, logger) = BuildValidatorWithRegistry(_ => { }, registry);
+
+        await validator.StartAsync(default);
+
+        logger.Warnings.Should().ContainSingle(w => w.Contains("[SITE-GRPC]") && w.Contains("BRAVO"));
+    }
+
+    [Fact]
+    public async Task ValidateSiteGrpcClientRegistrations_NonKeyedServiceProvider_IsNoOp()
+    {
+        var registry = new SiteGrpcServiceRegistryStub(
+        [
+            new SiteGrpcEntryStub("BRAVO", typeof(FakeGrpcClient))
+        ]);
+
+        var logger = new CapturingLogger<SiteProfileStartupValidator>();
+        var tracker = new SiteProfileRegistrationTracker();
+        tracker.SetSkipValidation();
+
+        var sp = Substitute.For<IServiceProvider>();
+        sp.GetService(typeof(SiteGrpcServiceRegistryStub)).Returns(registry);
+
+        var validator = new SiteProfileStartupValidator(tracker, sp, logger);
+
+        await validator.StartAsync(default);
+        logger.Warnings.Should().NotContain(w => w.Contains("[SITE-GRPC]"));
+    }
 }
 
 // ─── Stubs for fake SiteGrpcServiceRegistry ────────────────────────────────────
@@ -162,12 +242,18 @@ internal record SiteGrpcEntryStub(string SiteId, Type ClientType);
 /// </summary>
 internal class SiteGrpcServiceRegistryStub
 {
-    private readonly IReadOnlyList<SiteGrpcEntryStub> _entries;
+    private readonly IReadOnlyList<SiteGrpcEntryStub>? _entries;
+    private readonly Func<IEnumerable?>? _provider;
 
     public SiteGrpcServiceRegistryStub(IReadOnlyList<SiteGrpcEntryStub> entries)
     {
         _entries = entries;
     }
 
-    public IReadOnlyList<SiteGrpcEntryStub> GetAllEntries() => _entries;
+    public SiteGrpcServiceRegistryStub(Func<IEnumerable?> provider)
+    {
+        _provider = provider;
+    }
+
+    public IEnumerable? GetAllEntries() => _provider is not null ? _provider() : _entries;
 }

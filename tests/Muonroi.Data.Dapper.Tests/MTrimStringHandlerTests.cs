@@ -25,6 +25,19 @@ public class MTrimStringHandlerTests
         result.Should().Be("42");
     }
 
+    private sealed class NullToStringObject
+    {
+        public override string? ToString() => null;
+    }
+
+    [Fact]
+    public void Parse_WhenToStringReturnsNull_ShouldReturnNull()
+    {
+        string? result = _handler.Parse(new NullToStringObject());
+
+        result.Should().BeNull();
+    }
+
     [Fact]
     public void SetValue_Should_Throw_NotImplementedException()
     {
