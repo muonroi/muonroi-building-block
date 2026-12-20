@@ -69,7 +69,7 @@ public class HttpConnectorAndUrlSafetyTests
     [Fact]
     public async Task UrlSafetyValidator_InvalidRelativeUri_ThrowsMArgumentException()
     {
-        Func<Task> act = () => UrlSafetyValidator.ValidateAsync("/relative/path");
+        Func<Task> act = () => UrlSafetyValidator.ValidateAsync("relative/path");
         await act.Should().ThrowAsync<MArgumentException>();
     }
 

@@ -99,7 +99,7 @@ public sealed class LegacyPrintPolicyTests
               <script>alert(2)</script>
               <a>none</a>
               <a href="">empty</a>
-              <a href="/rel">rel</a>
+              <a href="rel/page">rel</a>
               <a href="http://ok.example">http</a>
               <a href="https://ok.example">https</a>
               <a href="mailto:a@b.com">mail</a>

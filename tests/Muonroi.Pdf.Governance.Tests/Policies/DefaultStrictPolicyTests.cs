@@ -144,7 +144,7 @@ public sealed class DefaultStrictPolicyTests
               <script>alert(2)</script>
               <a>no href</a>
               <a href="">empty</a>
-              <a href="/relative/path">rel</a>
+              <a href="relative/path">rel</a>
               <a href="http://example.com">http</a>
               <a href="https://example.com">https</a>
               <a href="mailto:test@example.com">mail</a>

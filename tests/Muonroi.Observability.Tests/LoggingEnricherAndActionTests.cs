@@ -365,21 +365,36 @@ public class LoggingEnricherAndActionTests
     [Fact]
     public void MSerilogAction_Configure_InvalidFilePath_ThrowsMConfigurationException()
     {
-        IConfiguration config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        // Use a path whose parent segment is an existing regular file so Directory.CreateDirectory
+        // deterministically throws IOException on both Windows and Linux.
+        string blockerFile = Path.Combine(Path.GetTempPath(), $"muonroi-log-blocker-{Guid.NewGuid():N}");
+        File.WriteAllText(blockerFile, "blocker");
+        try
         {
-            ["Serilog:File:Path"] = "Z:\\invalid<>|dir\0\\app.log"
-        }).Build();
+            string invalidPath = Path.Combine(blockerFile, "nested", "app.log");
+            IConfiguration config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Serilog:File:Path"] = invalidPath
+            }).Build();
 
-        using ServiceProvider services = CreateSerilogServices(config);
-        var context = new HostBuilderContext(new Dictionary<object, object>())
+            using ServiceProvider services = CreateSerilogServices(config);
+            var context = new HostBuilderContext(new Dictionary<object, object>())
+            {
+                Configuration = config,
+                HostingEnvironment = new FakeEnvironment()
+            };
+            var loggerConfig = new LoggerConfiguration();
+
+            Action act = () => MSerilogAction.Configure(context, services, loggerConfig, useConsole: false);
+            act.Should().Throw<MConfigurationException>();
+        }
+        finally
         {
-            Configuration = config,
-            HostingEnvironment = new FakeEnvironment()
-        };
-        var loggerConfig = new LoggerConfiguration();
-
-        Action act = () => MSerilogAction.Configure(context, services, loggerConfig, useConsole: false);
-        act.Should().Throw<MConfigurationException>();
+            if (File.Exists(blockerFile))
+            {
+                File.Delete(blockerFile);
+            }
+        }
     }
 
     [Theory]
