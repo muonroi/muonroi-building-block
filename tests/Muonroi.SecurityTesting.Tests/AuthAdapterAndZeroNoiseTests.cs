@@ -17,6 +17,7 @@ using Microsoft.Extensions.Hosting;
 using Muonroi.Core.Abstractions.Diagnostics;
 using Muonroi.Core.Abstractions.SecurityTesting;
 using Muonroi.SecurityTesting.Auth;
+using Muonroi.SecurityTesting.Extensions.Muonroi;
 using Muonroi.SecurityTesting.Hosting;
 using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Scanner;
@@ -788,5 +789,90 @@ public sealed class AuthAdapterAndZeroNoiseTests
             int maxResults = 100,
             CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<MTraceSessionRecord>>([]);
+    }
+
+    [Fact]
+    public void StaticPolicyAuditor_AllowAnonymousWithoutMPublicEndpoint_IsProfileAware()
+    {
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "NonMuonroiEnterpriseApi",
+            Posture = new MApiRuntimePostureMetadata
+            {
+                EnvironmentName = "Production",
+                SwaggerExposedPublicly = false,
+                DeepTraceHeaderAllowedInNonDevelopment = false,
+                RequireTenantClaimForAuthenticatedUser = true,
+                HasMuonroiDiagnostics = false
+            },
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/auth/login",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/auth/login"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata
+                    {
+                        HasAllowAnonymous = true,
+                        HasPublicEndpointAttribute = false,
+                        HasAuthorizeAttribute = false
+                    }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/unprotected",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "GET",
+                        RouteTemplate = "/api/v1/unprotected"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata
+                    {
+                        HasAllowAnonymous = false,
+                        HasPublicEndpointAttribute = false,
+                        HasAuthorizeAttribute = false
+                    }
+                }
+            ]
+        };
+
+        StaticPolicyAuditor auditor = new();
+
+        IReadOnlyList<MSecurityFinding> standardFindings = auditor.Audit(
+            graph,
+            new MuonroiSecurityTestOptions { Profile = SecurityAuditProfile.StandardAspNetCore });
+        standardFindings.Where(f => f.RuleId == MSecurityRuleIds.MSEC001).Select(f => f.EndpointId)
+            .Should().Equal("GET /api/v1/unprotected");
+
+        IReadOnlyList<MSecurityFinding> singleTenantFindings = auditor.Audit(
+            graph,
+            new MuonroiSecurityTestOptions { Profile = SecurityAuditProfile.SingleTenant });
+        singleTenantFindings.Where(f => f.RuleId == MSecurityRuleIds.MSEC001).Select(f => f.EndpointId)
+            .Should().Equal("GET /api/v1/unprotected");
+
+        IReadOnlyList<MSecurityFinding> enterpriseFindings = auditor.Audit(
+            graph,
+            new MuonroiSecurityTestOptions { Profile = SecurityAuditProfile.MuonroiEnterprise });
+        enterpriseFindings.Where(f => f.RuleId == MSecurityRuleIds.MSEC001).Select(f => f.EndpointId)
+            .Should().Equal("POST /api/v1/auth/login", "GET /api/v1/unprotected");
+    }
+
+    [Fact]
+    public void MuonroiSecurityHostCustomizer_PreservesThirdPartyLogBackgroundProcessor()
+    {
+        ServiceCollection services = new();
+        services.AddSingleton<IHostedService, ExternalVendor.Logging.LogBackgroundProcessor>();
+
+        MuonroiSecurityHostCustomizer customizer = new();
+        customizer.ConfigureTestServices(services, new Dictionary<string, object?>());
+
+        services.Should().Contain(
+            d => d.ServiceType == typeof(IHostedService)
+                && d.ImplementationType == typeof(ExternalVendor.Logging.LogBackgroundProcessor),
+            "third-party hosted services named LogBackgroundProcessor outside Muonroi.* namespaces must not be removed");
     }
 }

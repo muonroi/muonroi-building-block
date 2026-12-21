@@ -71,7 +71,7 @@ public sealed class StaticPolicyAuditor
 
         foreach (MApiSecurityEndpointNode endpoint in graph.Endpoints)
         {
-            AuditEndpointAuthGate(endpoint, findings);
+            AuditEndpointAuthGate(endpoint, profile, findings);
             AuditEntityBoundaryExposure(endpoint, findings);
             AuditValidationAndPaginationDrift(endpoint, findings);
         }
@@ -149,10 +149,18 @@ public sealed class StaticPolicyAuditor
         }
     }
 
-    private static void AuditEndpointAuthGate(MApiSecurityEndpointNode endpoint, List<MSecurityFinding> findings)
+    private static void AuditEndpointAuthGate(
+        MApiSecurityEndpointNode endpoint,
+        SecurityAuditProfile profile,
+        List<MSecurityFinding> findings)
     {
         MEndpointAuthMetadata auth = endpoint.EndpointAuth;
         if (auth.HasPublicEndpointAttribute)
+        {
+            return;
+        }
+
+        if (auth.HasAllowAnonymous && profile != SecurityAuditProfile.MuonroiEnterprise)
         {
             return;
         }

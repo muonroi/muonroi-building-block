@@ -45,12 +45,21 @@ public sealed class MuonroiSecurityHostCustomizer : ISecurityHostCustomizer
         for (int i = services.Count - 1; i >= 0; i--)
         {
             ServiceDescriptor d = services[i];
-            string? implName = d.ImplementationType?.Name;
-            string serviceName = d.ServiceType.Name;
+            string? implFullName = d.ImplementationType?.FullName;
+            string? serviceFullName = d.ServiceType.FullName;
 
-            if (string.Equals(implName, "LogBackgroundProcessor", StringComparison.Ordinal)
-                || string.Equals(serviceName, "IMuonroiLogQueue", StringComparison.Ordinal)
-                || string.Equals(serviceName, "DiskBufferStore", StringComparison.Ordinal))
+            bool isMuonroiLogBackgroundProcessor =
+                implFullName is not null
+                && implFullName.StartsWith("Muonroi.", StringComparison.Ordinal)
+                && string.Equals(d.ImplementationType?.Name, "LogBackgroundProcessor", StringComparison.Ordinal);
+
+            bool isMuonroiLogQueueOrBuffer =
+                serviceFullName is not null
+                && serviceFullName.StartsWith("Muonroi.", StringComparison.Ordinal)
+                && (string.Equals(d.ServiceType.Name, "IMuonroiLogQueue", StringComparison.Ordinal)
+                    || string.Equals(d.ServiceType.Name, "DiskBufferStore", StringComparison.Ordinal));
+
+            if (isMuonroiLogBackgroundProcessor || isMuonroiLogQueueOrBuffer)
             {
                 services.RemoveAt(i);
             }
