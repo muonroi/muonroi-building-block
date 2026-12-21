@@ -9,6 +9,11 @@ public sealed class DecisionTableEngineOptions
     public string? SqlServerConnectionString { get; set; }
     /// <summary>PostgreSQL connection string for persistence.</summary>
     public string? PostgresConnectionString { get; set; }
+    /// <summary>
+    /// Optional custom <see cref="DbContextOptionsBuilder"/> configuration callback for EF Core persistence.
+    /// When provided, takes precedence over <see cref="PostgresConnectionString"/> and <see cref="SqlServerConnectionString"/>.
+    /// </summary>
+    public Action<DbContextOptionsBuilder>? ConfigureDbContext { get; set; }
     /// <summary>Database schema name used for decision table tables.</summary>
     public string Schema { get; set; } = "dbo";
     /// <summary>Automatically migrates or creates the database on startup.</summary>

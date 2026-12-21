@@ -8,11 +8,12 @@
   </PropertyGroup>
 
   <ItemGroup>
-<PackageReference Include="MailKit" />
-<PackageReference Include="Microsoft.AspNetCore.Mvc.ApiExplorer" />
+    <PackageReference Include="MailKit" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.ApiExplorer" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" />
     <PackageReference Include="Microsoft.Extensions.Logging" />
     <PackageReference Include="Microsoft.Extensions.Options" />
-<PackageReference Include="Moq" />
+    <PackageReference Include="Moq" />
     <PackageReference Include="Scriban" />
 </ItemGroup>
 

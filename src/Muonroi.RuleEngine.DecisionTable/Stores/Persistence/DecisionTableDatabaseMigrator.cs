@@ -8,6 +8,7 @@ internal sealed class DecisionTableDatabaseMigrator(
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         bool hasConnectionString =
+            options.Value.ConfigureDbContext is not null ||
             !string.IsNullOrWhiteSpace(options.Value.PostgresConnectionString) ||
             !string.IsNullOrWhiteSpace(options.Value.SqlServerConnectionString);
         if (!hasConnectionString || !options.Value.AutoMigrateDatabase)

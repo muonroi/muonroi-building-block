@@ -1,3 +1,5 @@
+using Muonroi.RuleEngine.DecisionTable.Internal;
+
 namespace Muonroi.RuleEngine.DecisionTable.Converters;
 
 /// <summary>
@@ -28,18 +30,15 @@ public sealed class ExcelToDecisionTableConverter
     /// <returns>Parsed decision table.</returns>
     public static DecisionTableModel Convert(Stream stream, string tableName, string? tenantId = null)
     {
-        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-        using IExcelDataReader reader = ExcelReaderFactory.CreateReader(stream);
+        IReadOnlyList<XlsxSheet> sheets = PureXlsxReader.ReadWorkbook(stream);
+        MGuard.State(sheets.Count > 0 && sheets[0].Rows.Count > 0, "Excel file is empty.");
 
-        System.Data.DataSet ds = reader.AsDataSet();
-        MGuard.State(ds.Tables.Count > 0 && ds.Tables[0].Rows.Count > 0, "Excel file is empty.");
-
-        System.Data.DataTable sheet = ds.Tables[0];
-        System.Data.DataRow header = sheet.Rows[0];
+        XlsxSheet sheet = sheets[0];
+        IReadOnlyList<string> header = sheet.Rows[0];
         List<(string Name, bool IsInput)> columns = [];
-        for (int i = 0; i < sheet.Columns.Count; i++)
+        for (int i = 0; i < header.Count; i++)
         {
-            string raw = System.Convert.ToString(header[i], CultureInfo.InvariantCulture)?.Trim() ?? string.Empty;
+            string raw = header[i].Trim();
             if (string.IsNullOrWhiteSpace(raw))
             {
                 continue;
@@ -90,8 +89,8 @@ public sealed class ExcelToDecisionTableConverter
 
         for (int rowIndex = 1; rowIndex < sheet.Rows.Count; rowIndex++)
         {
-            System.Data.DataRow sheetRow = sheet.Rows[rowIndex];
-            if (sheetRow.ItemArray.All(x => string.IsNullOrWhiteSpace(System.Convert.ToString(x, CultureInfo.InvariantCulture))))
+            IReadOnlyList<string> sheetRow = sheet.Rows[rowIndex];
+            if (sheetRow.All(string.IsNullOrWhiteSpace))
             {
                 continue;
             }
@@ -104,20 +103,22 @@ public sealed class ExcelToDecisionTableConverter
             int colIndex = 0;
             for (int i = 0; i < inputCount; i++, colIndex++)
             {
+                string rawValue = colIndex < sheetRow.Count ? sheetRow[colIndex].Trim() : "-";
                 DecisionTableCell item = new()
                 {
                     ColumnId = table.InputColumns[i].Id,
-                    Expression = System.Convert.ToString(sheetRow[colIndex], CultureInfo.InvariantCulture)?.Trim() ?? "-"
+                    Expression = rawValue
                 };
                 row.InputCells.Add(item);
             }
 
             for (int i = 0; i < outputCount; i++, colIndex++)
             {
+                string rawValue = colIndex < sheetRow.Count ? sheetRow[colIndex].Trim() : string.Empty;
                 DecisionTableCell item = new()
                 {
                     ColumnId = table.OutputColumns[i].Id,
-                    Expression = System.Convert.ToString(sheetRow[colIndex], CultureInfo.InvariantCulture)?.Trim() ?? string.Empty
+                    Expression = rawValue
                 };
                 row.OutputCells.Add(item);
             }

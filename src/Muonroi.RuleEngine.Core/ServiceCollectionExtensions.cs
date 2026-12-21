@@ -70,44 +70,92 @@ public static class ServiceCollectionExtensions
     public static IServiceCollection AddRulesFromAssemblies(this IServiceCollection services,
         params Assembly[] assemblies)
     {
-        services.Scan(scan => scan
-            .FromAssemblies(assemblies)
-            .AddClasses(c => c.AssignableTo(typeof(IRule<>)))
-            .AsImplementedInterfaces()
-            .WithScopedLifetime()
-            .AddClasses(c => c.AssignableTo(typeof(IHookHandler<>)))
-            .AsImplementedInterfaces()
-            .WithScopedLifetime());
+        MGuard.NotNull(services);
+        MGuard.NotNull(assemblies);
 
         HashSet<string> keys = [];
-        foreach (TypeInfo? type in assemblies.SelectMany(a => a.DefinedTypes))
-        {
-            foreach (RuleGroupAttribute group in type.GetCustomAttributes<RuleGroupAttribute>())
-            {
-                keys.Add(group.Key);
-                RegisterKeyed(type, group.Key);
-            }
 
-            foreach (TenantRuleGroupAttribute group in type.GetCustomAttributes<TenantRuleGroupAttribute>())
+        foreach (Assembly assembly in assemblies.Where(a => a is not null).Distinct())
+        {
+            foreach (Type type in GetLoadableTypes(assembly))
             {
-                keys.Add(group.Key);
-                RegisterKeyed(type, group.Key);
+                if (!type.IsClass || type.IsAbstract || type.IsGenericTypeDefinition || type.ContainsGenericParameters)
+                {
+                    continue;
+                }
+
+                Type[] interfaces = type.GetInterfaces();
+                if (!interfaces.Any(IsRuleOrHookInterface))
+                {
+                    continue;
+                }
+
+                foreach (Type iface in interfaces)
+                {
+                    if (iface.IsGenericTypeDefinition
+                        || iface == typeof(IDisposable)
+                        || iface == typeof(IAsyncDisposable))
+                    {
+                        continue;
+                    }
+
+                    services.AddScoped(iface, type);
+                }
+
+                foreach (RuleGroupAttribute group in type.GetCustomAttributes<RuleGroupAttribute>())
+                {
+                    keys.Add(group.Key);
+                    RegisterKeyed(type, interfaces, group.Key);
+                }
+
+                foreach (TenantRuleGroupAttribute group in type.GetCustomAttributes<TenantRuleGroupAttribute>())
+                {
+                    keys.Add(group.Key);
+                    RegisterKeyed(type, interfaces, group.Key);
+                }
             }
         }
 
-        foreach (string key in keys) services.AddKeyedScoped(typeof(RuleOrchestrator<>), key, typeof(RuleOrchestrator<>));
+        foreach (string key in keys)
+        {
+            services.AddKeyedScoped(typeof(RuleOrchestrator<>), key, typeof(RuleOrchestrator<>));
+        }
 
         return services;
 
-        void RegisterKeyed(Type type, string key)
+        void RegisterKeyed(Type type, Type[] interfaces, string key)
         {
-            foreach (Type iface in type.GetInterfaces())
+            foreach (Type iface in interfaces)
             {
-                if (!iface.IsGenericType) continue;
-
-                Type def = iface.GetGenericTypeDefinition();
-                if (def == typeof(IRule<>) || def == typeof(IHookHandler<>)) services.AddKeyedScoped(iface, key, type);
+                if (IsRuleOrHookInterface(iface))
+                {
+                    services.AddKeyedScoped(iface, key, type);
+                }
             }
+        }
+    }
+
+    private static bool IsRuleOrHookInterface(Type iface)
+    {
+        if (!iface.IsGenericType)
+        {
+            return false;
+        }
+
+        Type def = iface.GetGenericTypeDefinition();
+        return def == typeof(IRule<>) || def == typeof(IHookHandler<>);
+    }
+
+    private static IEnumerable<Type> GetLoadableTypes(Assembly assembly)
+    {
+        try
+        {
+            return assembly.GetTypes();
+        }
+        catch (ReflectionTypeLoadException ex)
+        {
+            // Partial type loading recovery: return all types that loaded successfully from the assembly.
+            return ex.Types.OfType<Type>();
         }
     }
 }

@@ -19,7 +19,6 @@ global using Muonroi.Core.Abstractions.Models;
 global using System.Net.Http.Json;
 global using Microsoft.Extensions.Options;
 global using Muonroi.Core.Abstractions.Exceptions;
-global using Muonroi.Integration.Connectors.Http;
 global using System.Collections.Concurrent;
 global using Microsoft.Extensions.Caching.Memory;
 global using Muonroi.RuleEngine.Abstractions.Models;

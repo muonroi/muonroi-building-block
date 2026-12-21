@@ -30,7 +30,7 @@ public sealed class HttpRuleWebhookNotifier(
 
         try
         {
-            await UrlSafetyValidator.ValidateAsync(_options.Url);
+            await WebhookUrlSafetyValidator.ValidateAsync(_options.Url, _logger);
         }
         catch (MInternalException ex)
         {

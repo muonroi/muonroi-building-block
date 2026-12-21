@@ -1,4 +1,3 @@
-global using ExcelDataReader;
 global using Muonroi.Logging.Abstractions;
 global using Muonroi.RuleEngine.Abstractions;
 global using Muonroi.RuleEngine.DecisionTable.Models;

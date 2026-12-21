@@ -15,10 +15,6 @@
     <ProjectReference Include="..\Muonroi.Tenancy.Core\Muonroi.Tenancy.Core.csproj" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="BouncyCastle.Cryptography" />
-
-
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
-
   </ItemGroup>
 </Project>
