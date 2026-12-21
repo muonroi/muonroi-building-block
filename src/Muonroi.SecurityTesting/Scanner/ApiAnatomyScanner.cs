@@ -1,4 +1,6 @@
+using Microsoft.AspNetCore.Mvc.Filters;
 using Muonroi.SecurityTesting.Internal;
+using Muonroi.SecurityTesting.Options;
 
 namespace Muonroi.SecurityTesting.Scanner;
 
@@ -73,6 +75,16 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
     /// <inheritdoc />
     public MApiSecurityGraph Scan(IServiceProvider serviceProvider)
+        => Scan(serviceProvider, options: null);
+
+    /// <summary>
+    /// Scans endpoint metadata, Mediator handlers, FluentValidation descriptors, EF Core models, and RuleFlows
+    /// using the supplied <paramref name="options"/> (falling back to <see cref="MuonroiSecurityTestOptions"/> in DI when <see langword="null"/>).
+    /// </summary>
+    /// <param name="serviceProvider">The root or scoped service provider of the target application host.</param>
+    /// <param name="options">Optional security test options supplying recognized custom auth attributes, filters, and global middleware flags.</param>
+    /// <returns>The populated <see cref="MApiSecurityGraph"/>.</returns>
+    public MApiSecurityGraph Scan(IServiceProvider serviceProvider, MuonroiSecurityTestOptions? options)
     {
         ArgumentNullException.ThrowIfNull(serviceProvider);
 
@@ -82,6 +94,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
         using IServiceScope scope = serviceProvider.CreateScope();
         IServiceProvider scopedProvider = scope.ServiceProvider;
+        MuonroiSecurityTestOptions? effectiveOptions = options ?? scopedProvider.GetService<MuonroiSecurityTestOptions>();
 
         IHostEnvironment? hostEnv = scopedProvider.GetService<IHostEnvironment>();
         string appName = !string.IsNullOrWhiteSpace(hostEnv?.ApplicationName)
@@ -121,6 +134,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                     normalizedRoute,
                     efEntities,
                     workflows,
+                    effectiveOptions,
                     logger);
                 endpointNodes.Add(node);
             }
@@ -186,14 +200,60 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         }
 
         bool requireTenantClaim = DetectRequireTenantClaim(scopedProvider, configuration, logger);
+        bool hasMuonroiDiagnostics = DetectHasMuonroiDiagnostics(scopedProvider, logger);
 
         return new MApiRuntimePostureMetadata
         {
             EnvironmentName = environmentName,
             SwaggerExposedPublicly = swaggerExposedPublicly,
             DeepTraceHeaderAllowedInNonDevelopment = deepTraceAllowedInNonDev,
-            RequireTenantClaimForAuthenticatedUser = requireTenantClaim
+            RequireTenantClaimForAuthenticatedUser = requireTenantClaim,
+            HasMuonroiDiagnostics = hasMuonroiDiagnostics
         };
+    }
+
+    private static bool DetectHasMuonroiDiagnostics(
+        IServiceProvider scopedProvider,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        RegisteredHostServiceCatalog? catalog = scopedProvider.GetService<RegisteredHostServiceCatalog>();
+        if (catalog is { HasDiagnosticsPipelineBehavior: true } or { HasRealTraceSessionStore: true })
+        {
+            return true;
+        }
+
+        bool? reflectedDiagOption = TryReadReflectedBoolOption(
+            scopedProvider,
+            "MDiagnosticsSecurityOptions",
+            ["AllowDeepTraceHeaderInNonDevelopment", "AllowDeepTraceHeader", "AllowExternalTraceHeader"],
+            logger);
+        if (reflectedDiagOption.HasValue)
+        {
+            return true;
+        }
+
+        if (ResolveServiceByTypeName(scopedProvider, "MDiagnosticsSecurityOptions", logger) is not null)
+        {
+            return true;
+        }
+
+        (Type ServiceType, object Instance)? resolvedTraceStore = ResolveServiceByTypeName(
+            scopedProvider,
+            "ITraceSessionStore",
+            logger);
+        if (resolvedTraceStore is not null)
+        {
+            object? traceStore = UnwrapTraceSessionStore(
+                resolvedTraceStore.Value.Instance,
+                resolvedTraceStore.Value.ServiceType);
+            if (traceStore is not null
+                && !string.Equals(traceStore.GetType().Name, "NoOpTraceSessionStore", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool DetectPublicSwagger(List<RouteEndpoint> routeEndpoints, IConfiguration? configuration)
@@ -412,6 +472,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         string normalizedRoute,
         List<EfEntityModelEntry> efEntities,
         IReadOnlyList<RuleWorkflowDescriptor> workflows,
+        MuonroiSecurityTestOptions? options,
         ILogger<ApiAnatomyScanner> logger)
     {
         ControllerActionDescriptor? cad = routeEndpoint.Metadata.GetMetadata<ControllerActionDescriptor>();
@@ -430,7 +491,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             httpMethod,
             cad,
             delegateMethod,
-            controllerType);
+            controllerType,
+            options);
 
         MMediatorAuthMetadata? mediatorMetadata = ExtractLayer3Mediator(
             requestBodyType,
@@ -659,7 +721,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         string httpMethod,
         ControllerActionDescriptor? cad,
         MethodInfo? methodInfo,
-        Type? controllerType)
+        Type? controllerType,
+        MuonroiSecurityTestOptions? options)
     {
         bool hasAllowAnonymous = routeEndpoint.Metadata.GetMetadata<IAllowAnonymous>() is not null;
         MPublicEndpointAttribute? publicAttr = routeEndpoint.Metadata.GetMetadata<MPublicEndpointAttribute>()
@@ -702,6 +765,14 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             controllerType);
 
         bool hasPublicEndpoint = publicAttr is not null;
+        (bool hasRecognizedCustomAuthGate, string? recognizedCustomAuthGateName) = ResolveRecognizedCustomAuthGate(
+            routeEndpoint,
+            cad,
+            methodInfo,
+            controllerType,
+            hasAllowAnonymous,
+            hasPublicEndpoint,
+            options);
 
         return new MEndpointAuthMetadata
         {
@@ -715,8 +786,210 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             IsOwnerScoped = ownerAttr is not null,
             OwnerPropertyName = ownerAttr?.OwnerPropertyName,
             OwnerRouteParameterName = ownerAttr?.RouteParameterName,
-            RequiresTenantIsolation = !hasPublicEndpoint && !hasAllowAnonymous
+            RequiresTenantIsolation = !hasPublicEndpoint && !hasAllowAnonymous,
+            HasRecognizedCustomAuthGate = hasRecognizedCustomAuthGate,
+            RecognizedCustomAuthGateName = recognizedCustomAuthGateName
         };
+    }
+
+    private static (bool HasGate, string? GateName) ResolveRecognizedCustomAuthGate(
+        RouteEndpoint routeEndpoint,
+        ControllerActionDescriptor? cad,
+        MethodInfo? methodInfo,
+        Type? controllerType,
+        bool hasAllowAnonymous,
+        bool hasPublicEndpoint,
+        MuonroiSecurityTestOptions? options)
+    {
+        if (options is null)
+        {
+            return (false, null);
+        }
+
+        if (options.RecognizedAuthAttributeNames.Count > 0)
+        {
+            List<object> candidateAttributes = CollectCandidateAuthMetadata(routeEndpoint, methodInfo, controllerType);
+            foreach (object item in candidateAttributes)
+            {
+                if (TryMatchRecognizedTypeHierarchy(item.GetType(), options.RecognizedAuthAttributeNames, out string? matchedName))
+                {
+                    return (true, matchedName);
+                }
+            }
+        }
+
+        if (options.RecognizedAuthFilterTypeNames.Count > 0)
+        {
+            List<Type> candidateFilterTypes = CollectCandidateFilterTypes(routeEndpoint, cad, methodInfo, controllerType);
+            foreach (Type filterType in candidateFilterTypes)
+            {
+                if (TryMatchRecognizedTypeHierarchy(filterType, options.RecognizedAuthFilterTypeNames, out string? matchedName))
+                {
+                    return (true, matchedName);
+                }
+            }
+        }
+
+        if (options.GlobalAuthMiddlewareEnabled && !hasAllowAnonymous && !hasPublicEndpoint)
+        {
+            return (true, "GlobalAuthMiddleware");
+        }
+
+        return (false, null);
+    }
+
+    private static List<object> CollectCandidateAuthMetadata(
+        RouteEndpoint routeEndpoint,
+        MethodInfo? methodInfo,
+        Type? controllerType)
+    {
+        List<object> candidates = [.. routeEndpoint.Metadata];
+        if (controllerType is not null)
+        {
+            foreach (object attr in controllerType.GetCustomAttributes(inherit: true))
+            {
+                if (!candidates.Contains(attr))
+                {
+                    candidates.Add(attr);
+                }
+            }
+        }
+
+        if (methodInfo is not null)
+        {
+            foreach (object attr in methodInfo.GetCustomAttributes(inherit: true))
+            {
+                if (!candidates.Contains(attr))
+                {
+                    candidates.Add(attr);
+                }
+            }
+        }
+
+        return candidates;
+    }
+
+    private static List<Type> CollectCandidateFilterTypes(
+        RouteEndpoint routeEndpoint,
+        ControllerActionDescriptor? cad,
+        MethodInfo? methodInfo,
+        Type? controllerType)
+    {
+        List<Type> types = [];
+        HashSet<Type> seen = [];
+
+        void AddObjectAndWrappedFilterType(object? candidate)
+        {
+            if (candidate is null)
+            {
+                return;
+            }
+
+            Type itemType = candidate.GetType();
+            if (seen.Add(itemType))
+            {
+                types.Add(itemType);
+            }
+
+            if (candidate is ServiceFilterAttribute serviceFilter && seen.Add(serviceFilter.ServiceType))
+            {
+                types.Add(serviceFilter.ServiceType);
+            }
+            else if (candidate is TypeFilterAttribute typeFilter && seen.Add(typeFilter.ImplementationType))
+            {
+                types.Add(typeFilter.ImplementationType);
+            }
+        }
+
+        foreach (object metadataItem in CollectCandidateAuthMetadata(routeEndpoint, methodInfo, controllerType))
+        {
+            AddObjectAndWrappedFilterType(metadataItem);
+        }
+
+        if (cad?.FilterDescriptors is not null)
+        {
+            foreach (FilterDescriptor descriptor in cad.FilterDescriptors)
+            {
+                AddObjectAndWrappedFilterType(descriptor.Filter);
+            }
+        }
+
+        return types;
+    }
+
+    private static bool TryMatchRecognizedTypeHierarchy(
+        Type candidateType,
+        ISet<string> recognizedNames,
+        out string? matchedName)
+    {
+        Type? current = candidateType;
+        while (current is not null && current != typeof(object) && current != typeof(Attribute))
+        {
+            if (TryMatchSingleRecognizedType(current, recognizedNames, out matchedName))
+            {
+                return true;
+            }
+
+            current = current.BaseType;
+        }
+
+        foreach (Type iface in candidateType.GetInterfaces())
+        {
+            if (TryMatchSingleRecognizedType(iface, recognizedNames, out matchedName))
+            {
+                return true;
+            }
+        }
+
+        matchedName = null;
+        return false;
+    }
+
+    private static bool TryMatchSingleRecognizedType(
+        Type candidateType,
+        ISet<string> recognizedNames,
+        out string? matchedName)
+    {
+        string shortName = candidateType.Name;
+        int genericTick = shortName.IndexOf('`');
+        if (genericTick > 0)
+        {
+            shortName = shortName[..genericTick];
+        }
+
+        string? fullName = candidateType.FullName;
+        string strippedAttr = StripAttributeSuffix(shortName);
+
+        foreach (string configured in recognizedNames)
+        {
+            if (string.IsNullOrWhiteSpace(configured))
+            {
+                continue;
+            }
+
+            string trimmed = configured.Trim();
+            string configuredStripped = StripAttributeSuffix(trimmed);
+
+            if (string.Equals(shortName, trimmed, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(strippedAttr, trimmed, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(strippedAttr, configuredStripped, StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrEmpty(fullName) && string.Equals(fullName, trimmed, StringComparison.OrdinalIgnoreCase)))
+            {
+                matchedName = shortName;
+                return true;
+            }
+        }
+
+        matchedName = null;
+        return false;
+    }
+
+    private static string StripAttributeSuffix(string name)
+    {
+        const string suffix = "Attribute";
+        return name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) && name.Length > suffix.Length
+            ? name[..^suffix.Length]
+            : name;
     }
 
     private static List<MPermissionRequirementDescriptor> ExtractMuonroiPermissions(

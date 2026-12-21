@@ -67,7 +67,10 @@ public sealed class PersonaAuthMaterial
     /// <summary>Gets the raw Bearer JWT string, or <see langword="null"/> for <see cref="SecurityPersonaKind.Anonymous"/>.</summary>
     public string? BearerToken { get; init; }
 
-    /// <summary>Gets the <c>X-Tenant-Id</c> HTTP header value to attach to the outbound request, if any.</summary>
+    /// <summary>Gets the HTTP header name used to transmit tenant identity. Defaults to <c>X-Tenant-Id</c>.</summary>
+    public string TenantHeaderName { get; init; } = "X-Tenant-Id";
+
+    /// <summary>Gets the tenant HTTP header value to attach to the outbound request, if any.</summary>
     public string? TenantHeaderValue { get; init; }
 
     /// <summary>Gets the JWT <c>jti</c> identifier embedded in the token, if any.</summary>
@@ -95,6 +98,10 @@ public sealed class PersonaAuthMaterial
         request.Headers.Authorization = null;
         _ = request.Headers.Remove(CustomHeader.TenantId);
         _ = request.Headers.Remove("X-Tenant-Id");
+        if (!string.IsNullOrWhiteSpace(TenantHeaderName))
+        {
+            _ = request.Headers.Remove(TenantHeaderName);
+        }
 
         if (!string.IsNullOrEmpty(BearerToken))
         {
@@ -103,7 +110,10 @@ public sealed class PersonaAuthMaterial
 
         if (!string.IsNullOrWhiteSpace(TenantHeaderValue))
         {
-            request.Headers.TryAddWithoutValidation("X-Tenant-Id", TenantHeaderValue);
+            string headerName = string.IsNullOrWhiteSpace(TenantHeaderName)
+                ? "X-Tenant-Id"
+                : TenantHeaderName;
+            request.Headers.TryAddWithoutValidation(headerName, TenantHeaderValue);
         }
     }
 }
@@ -112,7 +122,7 @@ public sealed class PersonaAuthMaterial
 /// Mints deterministic signed, expired, revoked, algorithm-tampered, and persona-scoped JWTs compatible with
 /// Muonroi authentication, <see cref="IRsaKeyStore"/>, <see cref="ITokenRevocationStore"/>, and ASP.NET Core <see cref="JwtBearerOptions"/>.
 /// </summary>
-public sealed class PersonaTokenMinter
+public sealed class PersonaTokenMinter : ISecurityAuthAdapter
 {
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
     private readonly IMLog<PersonaTokenMinter>? _logger;
@@ -131,6 +141,57 @@ public sealed class PersonaTokenMinter
         _logger = logger;
     }
 
+    /// <inheritdoc />
+    public string SchemeName => "MuonroiJwtBearer";
+
+    /// <inheritdoc />
+    public bool SupportsPersona(SecurityPersonaDescriptor persona)
+    {
+        if (_options.Value.AuditProfile == SecurityAuditProfile.SingleTenant &&
+            persona is SecurityPersonaDescriptor.TenantHeaderClaimMismatch or SecurityPersonaDescriptor.CrossTenantAttacker)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <inheritdoc />
+    public Task<SecurityAuthEnvelope> AuthenticateAsync(
+        SecurityPersonaAuthRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        MGuard.NotNull(request);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!SupportsPersona(request.Persona))
+        {
+            return Task.FromResult(SecurityAuthEnvelope.Unsupported(
+                request.Persona,
+                $"Persona '{request.Persona}' is not supported under AuditProfile '{_options.Value.AuditProfile}'."));
+        }
+
+        PersonaAuthMaterial material = Mint(
+            (SecurityPersonaKind)request.Persona,
+            request.Endpoint,
+            request.HostServices);
+
+        SecurityAuthEnvelope envelope = new()
+        {
+            Persona = request.Persona,
+            IsSupported = true,
+            BearerToken = material.BearerToken,
+            TenantHeaderName = material.TenantHeaderName,
+            TenantHeaderValue = material.TenantHeaderValue,
+            TokenIdentifier = material.Jti,
+            SubjectUserId = material.SubjectUserId,
+            ClaimTenantId = material.ClaimTenantId,
+            RevocationRegisteredInStore = material.RevocationRegisteredInStore
+        };
+
+        return Task.FromResult(envelope);
+    }
+
     /// <summary>
     /// Mints authentication material for the specified <paramref name="persona"/> tailored to the target <paramref name="endpoint"/>.
     /// </summary>
@@ -147,6 +208,9 @@ public sealed class PersonaTokenMinter
         MGuard.NotNull(hostServices);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
+        string tenantHeaderName = string.IsNullOrWhiteSpace(cfg.TenantHeaderName)
+            ? "X-Tenant-Id"
+            : cfg.TenantHeaderName.Trim();
 
         if (persona == SecurityPersonaKind.Anonymous)
         {
@@ -154,6 +218,7 @@ public sealed class PersonaTokenMinter
             {
                 Persona = SecurityPersonaKind.Anonymous,
                 BearerToken = null,
+                TenantHeaderName = tenantHeaderName,
                 TenantHeaderValue = null
             };
         }
@@ -171,7 +236,8 @@ public sealed class PersonaTokenMinter
             endpoint,
             subjectUserId,
             claimTenantId,
-            jti);
+            jti,
+            cfg);
 
         (string issuer, string audience, SigningCredentials signingCredentials) = ResolveSigningParameters(hostServices, cfg);
 
@@ -182,6 +248,7 @@ public sealed class PersonaTokenMinter
             {
                 Persona = persona,
                 BearerToken = unsignedToken,
+                TenantHeaderName = tenantHeaderName,
                 TenantHeaderValue = headerTenantId,
                 Jti = jti,
                 SubjectUserId = subjectUserId,
@@ -227,6 +294,7 @@ public sealed class PersonaTokenMinter
         {
             Persona = persona,
             BearerToken = serializedJwt,
+            TenantHeaderName = tenantHeaderName,
             TenantHeaderValue = headerTenantId,
             Jti = jti,
             SubjectUserId = subjectUserId,
@@ -253,7 +321,8 @@ public sealed class PersonaTokenMinter
         MApiSecurityEndpointNode endpoint,
         string subjectUserId,
         string claimTenantId,
-        string jti)
+        string jti,
+        EnterpriseSecurityAuditOptions cfg)
     {
         List<Claim> claims =
         [
@@ -265,6 +334,14 @@ public sealed class PersonaTokenMinter
             new(ClaimConstants.TenantId, claimTenantId),
             new("tid", claimTenantId)
         ];
+
+        string? customTenantClaim = NormalizeClaimType(cfg.CustomTenantClaimType);
+        if (customTenantClaim is not null &&
+            !string.Equals(customTenantClaim, ClaimConstants.TenantId, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(customTenantClaim, "tid", StringComparison.OrdinalIgnoreCase))
+        {
+            claims.Add(new Claim(customTenantClaim, claimTenantId));
+        }
 
         HashSet<string> requiredRoles = new(StringComparer.OrdinalIgnoreCase);
         foreach (string role in endpoint.EndpointAuth.Roles)
@@ -311,38 +388,51 @@ public sealed class PersonaTokenMinter
 
         if (persona == SecurityPersonaKind.InsufficientPermissionOrRole)
         {
-            AppendInsufficientPrivileges(claims, requiredRoles, bitmaskPermissions, stringPermissions);
+            AppendInsufficientPrivileges(claims, requiredRoles, bitmaskPermissions, stringPermissions, cfg);
             return claims;
         }
 
         foreach (string role in requiredRoles)
         {
-            claims.Add(new Claim(ClaimTypes.Role, role));
-            claims.Add(new Claim("role", role));
+            AddRoleClaims(claims, role, cfg);
         }
 
         if (bitmaskPermissions.Count > 0)
         {
-            long fullBitmask = bitmaskPermissions.Aggregate(0L, static (acc, p) => acc | p.BitmaskValue);
-            claims.Add(new Claim(ClaimConstants.Permission, fullBitmask.ToString(CultureInfo.InvariantCulture)));
+            if (cfg.EmitMuonroiPermissionBitmask)
+            {
+                long fullBitmask = bitmaskPermissions.Aggregate(0L, static (acc, p) => acc | p.BitmaskValue);
+                claims.Add(new Claim(ClaimConstants.Permission, fullBitmask.ToString(CultureInfo.InvariantCulture)));
+            }
+
             foreach (MPermissionRequirementDescriptor perm in bitmaskPermissions)
             {
                 if (!string.IsNullOrWhiteSpace(perm.PermissionName))
                 {
                     claims.Add(new Claim("permissions", perm.PermissionName));
+                    AddCustomPermissionClaim(claims, perm.PermissionName, cfg);
                 }
             }
         }
         else if (stringPermissions.Count > 0)
         {
-            claims.Add(new Claim(ClaimConstants.Permission, string.Join(",", stringPermissions)));
+            if (cfg.EmitMuonroiPermissionBitmask)
+            {
+                claims.Add(new Claim(ClaimConstants.Permission, string.Join(",", stringPermissions)));
+            }
+
             foreach (string perm in stringPermissions)
             {
-                claims.Add(new Claim(ClaimConstants.Permission, perm));
+                if (cfg.EmitMuonroiPermissionBitmask)
+                {
+                    claims.Add(new Claim(ClaimConstants.Permission, perm));
+                }
+
                 claims.Add(new Claim("permissions", perm));
+                AddCustomPermissionClaim(claims, perm, cfg);
             }
         }
-        else
+        else if (cfg.EmitMuonroiPermissionBitmask)
         {
             claims.Add(new Claim(ClaimConstants.Permission, long.MaxValue.ToString(CultureInfo.InvariantCulture)));
         }
@@ -354,19 +444,35 @@ public sealed class PersonaTokenMinter
         List<Claim> claims,
         HashSet<string> requiredRoles,
         List<MPermissionRequirementDescriptor> bitmaskPermissions,
-        HashSet<string> stringPermissions)
+        HashSet<string> stringPermissions,
+        EnterpriseSecurityAuditOptions cfg)
     {
         if (bitmaskPermissions.Count > 0)
         {
             // Keep roles intact when testing missing permission bits so the probe specifically exercises permission enforcement.
             foreach (string role in requiredRoles)
             {
-                claims.Add(new Claim(ClaimTypes.Role, role));
-                claims.Add(new Claim("role", role));
+                AddRoleClaims(claims, role, cfg);
             }
 
-            long strippedMask = ComputeStrippedBitmask(bitmaskPermissions);
-            claims.Add(new Claim(ClaimConstants.Permission, strippedMask.ToString(CultureInfo.InvariantCulture)));
+            if (cfg.EmitMuonroiPermissionBitmask)
+            {
+                long strippedMask = ComputeStrippedBitmask(bitmaskPermissions);
+                claims.Add(new Claim(ClaimConstants.Permission, strippedMask.ToString(CultureInfo.InvariantCulture)));
+            }
+            else if (bitmaskPermissions.Count > 1)
+            {
+                for (int i = 0; i < bitmaskPermissions.Count - 1; i++)
+                {
+                    string permName = bitmaskPermissions[i].PermissionName;
+                    if (!string.IsNullOrWhiteSpace(permName))
+                    {
+                        claims.Add(new Claim("permissions", permName));
+                        AddCustomPermissionClaim(claims, permName, cfg);
+                    }
+                }
+            }
+
             return;
         }
 
@@ -374,18 +480,22 @@ public sealed class PersonaTokenMinter
         {
             foreach (string role in requiredRoles)
             {
-                claims.Add(new Claim(ClaimTypes.Role, role));
-                claims.Add(new Claim("role", role));
+                AddRoleClaims(claims, role, cfg);
             }
 
             string[] ordered = [.. stringPermissions];
             if (ordered.Length > 1)
             {
                 string[] subset = ordered[..^1];
-                claims.Add(new Claim(ClaimConstants.Permission, string.Join(",", subset)));
+                if (cfg.EmitMuonroiPermissionBitmask)
+                {
+                    claims.Add(new Claim(ClaimConstants.Permission, string.Join(",", subset)));
+                }
+
                 foreach (string perm in subset)
                 {
                     claims.Add(new Claim("permissions", perm));
+                    AddCustomPermissionClaim(claims, perm, cfg);
                 }
             }
 
@@ -393,10 +503,47 @@ public sealed class PersonaTokenMinter
         }
 
         // Role-gated endpoint: omit all required roles (since role attributes use OR-semantics) and attach an unprivileged role.
-        claims.Add(new Claim(ClaimTypes.Role, "security-audit-unprivileged"));
-        claims.Add(new Claim("role", "security-audit-unprivileged"));
-        claims.Add(new Claim(ClaimConstants.Permission, "0"));
+        AddRoleClaims(claims, "security-audit-unprivileged", cfg);
+        if (cfg.EmitMuonroiPermissionBitmask)
+        {
+            claims.Add(new Claim(ClaimConstants.Permission, "0"));
+        }
     }
+
+    private static void AddRoleClaims(List<Claim> claims, string role, EnterpriseSecurityAuditOptions cfg)
+    {
+        claims.Add(new Claim(ClaimTypes.Role, role));
+        claims.Add(new Claim("role", role));
+
+        string? customRoleClaim = NormalizeClaimType(cfg.CustomRoleClaimType);
+        if (customRoleClaim is not null &&
+            !string.Equals(customRoleClaim, ClaimTypes.Role, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(customRoleClaim, "role", StringComparison.OrdinalIgnoreCase))
+        {
+            claims.Add(new Claim(customRoleClaim, role));
+        }
+    }
+
+    private static void AddCustomPermissionClaim(List<Claim> claims, string permissionName, EnterpriseSecurityAuditOptions cfg)
+    {
+        string? customPermissionClaim = NormalizeClaimType(cfg.CustomPermissionClaimType);
+        if (customPermissionClaim is null ||
+            string.Equals(customPermissionClaim, "permissions", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        if (cfg.EmitMuonroiPermissionBitmask &&
+            string.Equals(customPermissionClaim, ClaimConstants.Permission, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        claims.Add(new Claim(customPermissionClaim, permissionName));
+    }
+
+    private static string? NormalizeClaimType(string? claimType) =>
+        string.IsNullOrWhiteSpace(claimType) ? null : claimType.Trim();
 
     private static long ComputeStrippedBitmask(List<MPermissionRequirementDescriptor> bitmaskPermissions)
     {

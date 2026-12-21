@@ -15,6 +15,13 @@ namespace Muonroi.SecurityTesting;
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 public sealed class SecurityAuditOrchestrator
 {
+    private const string AuditProfilePropertyKey = "Muonroi.SecurityTesting.AuditProfile";
+    private const string AuthAdapterPropertyKey = "Muonroi.SecurityTesting.AuthAdapter";
+
+    private static readonly Regex RoutePlaceholderRegex = new(
+        @"\{(\*{1,2})?([^}:?*=]+)(?::([^}?=]+))?(\?)?(?:=[^}]+)?\}",
+        RegexOptions.Compiled);
+
     private readonly IApiAnatomyScanner _scanner;
     private readonly StaticPolicyAuditor _staticAuditor;
     private readonly SecurityBaselineStore _baselineStore;
@@ -65,11 +72,30 @@ public sealed class SecurityAuditOrchestrator
             ?? hostContext.Services.GetService<MuonroiSecurityTestOptions>()
             ?? new MuonroiSecurityTestOptions();
 
+        hostContext.Properties[AuditProfilePropertyKey] = effectiveOptions.Profile;
+        if (effectiveOptions.AuthAdapter is not null)
+        {
+            hostContext.Properties[AuthAdapterPropertyKey] = effectiveOptions.AuthAdapter;
+        }
+
         // 1. Extract 5-layer security anatomy graph
-        MApiSecurityGraph graph = _scanner.Scan(hostContext.Services);
+        MApiSecurityGraph graph = _scanner is ApiAnatomyScanner concreteScanner
+            ? concreteScanner.Scan(hostContext.Services, effectiveOptions)
+            : _scanner.Scan(hostContext.Services);
 
         // 2. Run OSS static OWASP policy gate (MSEC001 - MSEC004)
-        List<MSecurityFinding> allFindings = [.. _staticAuditor.Audit(graph)];
+        List<MSecurityFinding> allFindings = [.. _staticAuditor.Audit(graph, effectiveOptions)];
+
+        // 2b. Behavioral Auth Verification for static MSEC001 findings (excluding [AllowAnonymous] endpoints)
+        if (effectiveOptions.EnableBehavioralAuthVerification)
+        {
+            await VerifyStaticMissingAuthBehaviorallyAsync(
+                    hostContext,
+                    graph,
+                    allFindings,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         // 3. Load and apply security-baseline.json if configured
         SecurityBaselineDocument? baseline = null;
@@ -155,6 +181,142 @@ public sealed class SecurityAuditOrchestrator
             report.HasBlockingFailures);
 
         return report;
+    }
+
+    private async Task VerifyStaticMissingAuthBehaviorallyAsync(
+        ISecurityTestHostContext hostContext,
+        MApiSecurityGraph graph,
+        List<MSecurityFinding> findings,
+        CancellationToken cancellationToken)
+    {
+        Dictionary<string, MApiSecurityEndpointNode> endpointsById = graph.Endpoints
+            .GroupBy(static e => e.EndpointId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static g => g.Key, static g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        List<(MSecurityFinding Finding, MApiSecurityEndpointNode Endpoint)> candidates = [];
+        foreach (MSecurityFinding finding in findings)
+        {
+            if (!string.Equals(finding.RuleId, MSecurityRuleIds.MSEC001, StringComparison.OrdinalIgnoreCase)
+                || finding.IsSuppressedByBaseline
+                || finding.IsBehavioralVerified)
+            {
+                continue;
+            }
+
+            if (!endpointsById.TryGetValue(finding.EndpointId, out MApiSecurityEndpointNode? endpoint)
+                || endpoint.EndpointAuth.HasAllowAnonymous)
+            {
+                continue;
+            }
+
+            candidates.Add((finding, endpoint));
+        }
+
+        if (candidates.Count == 0)
+        {
+            return;
+        }
+
+        using HttpClient client = hostContext.CreateClient();
+        client.DefaultRequestHeaders.Authorization = null;
+        _ = client.DefaultRequestHeaders.Remove("Cookie");
+
+        foreach ((MSecurityFinding finding, MApiSecurityEndpointNode endpoint) in candidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            string probeUrl = BuildAnonymousProbeUrl(endpoint);
+            using HttpRequestMessage request = BuildAnonymousProbeRequest(endpoint.Transport.HttpMethod, probeUrl);
+
+            try
+            {
+                using HttpResponseMessage response = await client
+                    .SendAsync(request, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                {
+                    int statusCode = (int)response.StatusCode;
+                    finding.Severity = MSecuritySeverity.Info;
+                    finding.IsBehavioralVerified = true;
+                    finding.Message =
+                        $"{finding.EndpointId}: Static authentication metadata was not detected, but runtime behavioral verification confirmed anonymous access is rejected (HTTP {statusCode} {response.StatusCode}) via middleware or custom filter. Register the custom gate via MuonroiSecurityTestOptions.RecognizedAuthAttributeNames, RecognizedAuthFilterTypeNames, or GlobalAuthMiddlewareEnabled to avoid static noise.";
+                    finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                        ? $"BehavioralVerification=HTTP {statusCode} ({response.StatusCode}); AnonymousProbeUrl={probeUrl}"
+                        : $"{finding.Evidence}; BehavioralVerification=HTTP {statusCode} ({response.StatusCode}); AnonymousProbeUrl={probeUrl}";
+
+                    _logger.LogInformation(
+                        "[SecurityAuditOrchestrator] Behavioral auth verification downgraded MSEC001 on {EndpointId} to Info after receiving HTTP {StatusCode}.",
+                        finding.EndpointId,
+                        statusCode);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "[SecurityAuditOrchestrator] Behavioral auth verification probe failed for {EndpointId} ({ProbeUrl}): {Message}",
+                    finding.EndpointId,
+                    probeUrl,
+                    ex.Message);
+            }
+        }
+    }
+
+    private static HttpRequestMessage BuildAnonymousProbeRequest(string httpMethod, string probeUrl)
+    {
+        HttpMethod method = new(httpMethod);
+        HttpRequestMessage request = new(method, probeUrl);
+        if (string.Equals(httpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(httpMethod, "PUT", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(httpMethod, "PATCH", StringComparison.OrdinalIgnoreCase))
+        {
+            request.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+        }
+
+        return request;
+    }
+
+    private static string BuildAnonymousProbeUrl(MApiSecurityEndpointNode endpoint)
+    {
+        Dictionary<string, string> routeParamTypes = endpoint.Transport.Parameters
+            .Where(static p => string.Equals(p.Source, "Route", StringComparison.OrdinalIgnoreCase))
+            .GroupBy(static p => p.Name, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static g => g.Key, static g => g.First().TypeName, StringComparer.OrdinalIgnoreCase);
+
+        string template = string.IsNullOrWhiteSpace(endpoint.Transport.RouteTemplate)
+            ? "/"
+            : endpoint.Transport.RouteTemplate;
+
+        return RoutePlaceholderRegex.Replace(template, match =>
+        {
+            string paramName = match.Groups[2].Value;
+            string constraint = match.Groups[3].Success ? match.Groups[3].Value : string.Empty;
+            routeParamTypes.TryGetValue(paramName, out string? paramType);
+
+            if (constraint.Contains("guid", StringComparison.OrdinalIgnoreCase)
+                || (paramType is not null && paramType.Contains("Guid", StringComparison.OrdinalIgnoreCase)))
+            {
+                return Guid.NewGuid().ToString("D");
+            }
+
+            if (constraint.Contains("bool", StringComparison.OrdinalIgnoreCase)
+                || (paramType is not null && paramType.Contains("Boolean", StringComparison.OrdinalIgnoreCase)))
+            {
+                return "true";
+            }
+
+            if (constraint.Contains("alpha", StringComparison.OrdinalIgnoreCase))
+            {
+                return "sample";
+            }
+
+            return "1";
+        });
     }
 }
 

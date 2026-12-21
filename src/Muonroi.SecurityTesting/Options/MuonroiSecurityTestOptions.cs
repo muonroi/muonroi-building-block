@@ -104,4 +104,44 @@ public sealed class MuonroiSecurityTestOptions
     /// test host during <c>ConfigureTestServices</c>.
     /// </summary>
     public IList<ISecurityHostCustomizer> HostCustomizers { get; } = [];
+
+    /// <summary>
+    /// Gets or sets the security audit profile controlling which posture rules and multi-tenant probes are enforced.
+    /// Defaults to <see cref="SecurityAuditProfile.MuonroiEnterprise"/>.
+    /// </summary>
+    public SecurityAuditProfile Profile { get; set; } = SecurityAuditProfile.MuonroiEnterprise;
+
+    /// <summary>
+    /// Gets or sets an optional pluggable <see cref="ISecurityAuthAdapter"/> used to authenticate personas
+    /// across JWT Bearer, Cookie/Session, API Key, or custom authentication architectures.
+    /// </summary>
+    public ISecurityAuthAdapter? AuthAdapter { get; set; }
+
+    /// <summary>
+    /// Gets the set of custom authentication attribute names (full name, short name, or short name without
+    /// the <c>Attribute</c> suffix, matched case-insensitively) recognized as valid endpoint auth gates
+    /// so <c>MSEC001</c> is not emitted for non-<c>[Authorize]</c> custom attributes.
+    /// </summary>
+    public ISet<string> RecognizedAuthAttributeNames { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Gets the set of custom MVC authentication/authorization filter type names (full name or short name,
+    /// matched case-insensitively) recognized as valid endpoint auth gates.
+    /// </summary>
+    public ISet<string> RecognizedAuthFilterTypeNames { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Gets or sets a value indicating whether static <c>MSEC001</c> missing-auth findings (excluding
+    /// <c>[AllowAnonymous]</c> endpoints) are verified behaviorally via an anonymous HTTP probe and downgraded
+    /// to <see cref="MSecuritySeverity.Info"/> when the runtime rejects anonymous access with HTTP <c>401</c> or <c>403</c>.
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableBehavioralAuthVerification { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether global authentication middleware protects all endpoints
+    /// that do not explicitly apply <c>[AllowAnonymous]</c> or <see cref="MPublicEndpointAttribute"/>.
+    /// Defaults to <see langword="false"/>.
+    /// </summary>
+    public bool GlobalAuthMiddlewareEnabled { get; set; }
 }

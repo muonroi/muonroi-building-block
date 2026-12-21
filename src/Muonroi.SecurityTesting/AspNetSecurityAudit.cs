@@ -63,7 +63,7 @@ public static class AspNetSecurityAudit
             string formatted = string.Join(
                 Environment.NewLine,
                 report.Findings
-                    .Where(static f => !f.IsSuppressedByBaseline)
+                    .Where(static f => !f.IsSuppressedByBaseline && !f.IsBehavioralVerified)
                     .Select(static f => $"  [{f.RuleId}] ({f.Severity}) {f.EndpointId} -> {f.Message}"));
 
             throw new SecurityAuditFailedException(

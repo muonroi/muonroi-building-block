@@ -98,6 +98,8 @@ public sealed class StatefulCrudAttackRunner
         MGuard.NotNull(graph);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
+        ISecurityAuthAdapter authAdapter = ResolveAuthAdapter(hostContext, cfg);
+        SecurityAuditProfile effectiveProfile = ResolveAuditProfile(hostContext, cfg);
         _dbInterceptor.Reset();
         _ssrfSpyStore.Reset();
         _sensitiveLeakSpy.Reset();
@@ -126,6 +128,8 @@ public sealed class StatefulCrudAttackRunner
             hostContext,
             client,
             graph,
+            authAdapter,
+            effectiveProfile,
             cfg,
             findings,
             () => iastProbes++,
@@ -146,6 +150,8 @@ public sealed class StatefulCrudAttackRunner
                 hostContext.Services,
                 endpoint,
                 targetId,
+                authAdapter,
+                effectiveProfile,
                 cfg,
                 findings,
                 cancellationToken);
@@ -157,6 +163,8 @@ public sealed class StatefulCrudAttackRunner
                     hostContext.Services,
                     endpoint,
                     targetId,
+                    authAdapter,
+                    effectiveProfile,
                     cfg,
                     findings,
                     cancellationToken);
@@ -188,6 +196,8 @@ public sealed class StatefulCrudAttackRunner
                 hostContext.Services,
                 endpoint,
                 seededEntityId,
+                authAdapter,
+                effectiveProfile,
                 cfg,
                 findings,
                 cancellationToken);
@@ -208,6 +218,8 @@ public sealed class StatefulCrudAttackRunner
                 hostContext.Services,
                 endpoint,
                 targetId,
+                authAdapter,
+                effectiveProfile,
                 cfg,
                 findings,
                 cancellationToken);
@@ -223,6 +235,8 @@ public sealed class StatefulCrudAttackRunner
                 hostContext.Services,
                 endpoint,
                 targetId,
+                authAdapter,
+                effectiveProfile,
                 cfg,
                 findings,
                 cancellationToken);
@@ -241,6 +255,8 @@ public sealed class StatefulCrudAttackRunner
         ISecurityTestHostContext hostContext,
         HttpClient client,
         MApiSecurityGraph graph,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
         EnterpriseSecurityAuditOptions cfg,
         List<MSecurityFinding> findings,
         Action incrementIastProbe,
@@ -290,6 +306,15 @@ public sealed class StatefulCrudAttackRunner
                 continue;
             }
 
+            SecurityPersonaKind seedPersona = EndpointPayloadSynthesizer.IsPublicEndpoint(endpoint)
+                ? SecurityPersonaKind.Anonymous
+                : SecurityPersonaKind.AuthorizedOwner;
+
+            if (ShouldSkipPersona((SecurityPersonaDescriptor)seedPersona, effectiveProfile, authAdapter))
+            {
+                continue;
+            }
+
             HashSet<string> sensitiveProps = EndpointPayloadSynthesizer.CollectSensitivePropertyNames(endpoint);
             if (sensitiveProps.Count > 0)
             {
@@ -300,15 +325,20 @@ public sealed class StatefulCrudAttackRunner
                 client,
                 hostContext.Services,
                 endpoint,
-                EndpointPayloadSynthesizer.IsPublicEndpoint(endpoint)
-                    ? SecurityPersonaKind.Anonymous
-                    : SecurityPersonaKind.AuthorizedOwner,
+                seedPersona,
+                authAdapter,
+                effectiveProfile,
                 cfg,
                 targetEntityId: ResolveSeededEntityIdFromMap(endpoint, seededIds),
                 tenantRouteOverride: cfg.TenantAId,
                 parameterOverrides: null,
                 propertyOverrides: null,
                 cancellationToken: cancellationToken);
+
+            if (outcome.WasSkipped)
+            {
+                continue;
+            }
 
             if (outcome.Response is not null)
             {
@@ -338,26 +368,24 @@ public sealed class StatefulCrudAttackRunner
         IServiceProvider hostServices,
         MApiSecurityEndpointNode endpoint,
         string? targetEntityId,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
         EnterpriseSecurityAuditOptions cfg,
         List<MSecurityFinding> findings,
         CancellationToken cancellationToken)
     {
         int executed = 0;
-        bool hasRevocationStore = hostServices.GetService<ITokenRevocationStore>() is not null;
 
         List<SecurityPersonaKind> authPersonas =
         [
             SecurityPersonaKind.Anonymous,
             SecurityPersonaKind.ExpiredToken,
-            SecurityPersonaKind.TamperedAlgorithm
+            SecurityPersonaKind.TamperedAlgorithm,
+            SecurityPersonaKind.RevokedToken
         ];
 
-        if (hasRevocationStore)
-        {
-            authPersonas.Add(SecurityPersonaKind.RevokedToken);
-        }
-
-        if (endpoint.EndpointAuth.RequiresTenantIsolation)
+        if (endpoint.EndpointAuth.RequiresTenantIsolation &&
+            effectiveProfile != SecurityAuditProfile.SingleTenant)
         {
             authPersonas.Add(SecurityPersonaKind.TenantHeaderClaimMismatch);
         }
@@ -365,13 +393,18 @@ public sealed class StatefulCrudAttackRunner
         foreach (SecurityPersonaKind persona in authPersonas)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            executed++;
+            if (ShouldSkipPersona((SecurityPersonaDescriptor)persona, effectiveProfile, authAdapter))
+            {
+                continue;
+            }
 
             ProbeExecutionOutcome outcome = await SendProbeAsync(
                 client,
                 hostServices,
                 endpoint,
                 persona,
+                authAdapter,
+                effectiveProfile,
                 cfg,
                 targetEntityId: targetEntityId,
                 tenantRouteOverride: persona == SecurityPersonaKind.TenantHeaderClaimMismatch ? cfg.TenantBId : cfg.TenantAId,
@@ -379,6 +412,12 @@ public sealed class StatefulCrudAttackRunner
                 propertyOverrides: null,
                 cancellationToken: cancellationToken);
 
+            if (outcome.WasSkipped)
+            {
+                continue;
+            }
+
+            executed++;
             findings.AddRange(outcome.CapturedFindings);
             if (outcome.Response is null || outcome.Scope is null)
             {
@@ -420,21 +459,35 @@ public sealed class StatefulCrudAttackRunner
         IServiceProvider hostServices,
         MApiSecurityEndpointNode endpoint,
         string? targetEntityId,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
         EnterpriseSecurityAuditOptions cfg,
         List<MSecurityFinding> findings,
         CancellationToken cancellationToken)
     {
+        if (ShouldSkipPersona(SecurityPersonaDescriptor.InsufficientPermissionOrRole, effectiveProfile, authAdapter))
+        {
+            return 0;
+        }
+
         ProbeExecutionOutcome outcome = await SendProbeAsync(
             client,
             hostServices,
             endpoint,
             SecurityPersonaKind.InsufficientPermissionOrRole,
+            authAdapter,
+            effectiveProfile,
             cfg,
             targetEntityId: targetEntityId,
             tenantRouteOverride: cfg.TenantAId,
             parameterOverrides: null,
             propertyOverrides: null,
             cancellationToken: cancellationToken);
+
+        if (outcome.WasSkipped)
+        {
+            return 0;
+        }
 
         findings.AddRange(outcome.CapturedFindings);
         if (outcome.Response is null || outcome.Scope is null)
@@ -476,20 +529,24 @@ public sealed class StatefulCrudAttackRunner
         IServiceProvider hostServices,
         MApiSecurityEndpointNode endpoint,
         string seededEntityId,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
         EnterpriseSecurityAuditOptions cfg,
         List<MSecurityFinding> findings,
         CancellationToken cancellationToken)
     {
         int executed = 0;
 
-        if (endpoint.EndpointAuth.RequiresTenantIsolation)
+        if (endpoint.EndpointAuth.RequiresTenantIsolation &&
+            !ShouldSkipPersona(SecurityPersonaDescriptor.CrossTenantAttacker, effectiveProfile, authAdapter))
         {
-            executed++;
             ProbeExecutionOutcome crossTenantOutcome = await SendProbeAsync(
                 client,
                 hostServices,
                 endpoint,
                 SecurityPersonaKind.CrossTenantAttacker,
+                authAdapter,
+                effectiveProfile,
                 cfg,
                 targetEntityId: seededEntityId,
                 tenantRouteOverride: cfg.TenantBId,
@@ -497,47 +554,53 @@ public sealed class StatefulCrudAttackRunner
                 propertyOverrides: null,
                 cancellationToken: cancellationToken);
 
-            findings.AddRange(crossTenantOutcome.CapturedFindings);
-            if (crossTenantOutcome.Response is not null && crossTenantOutcome.Scope is not null)
+            if (!crossTenantOutcome.WasSkipped)
             {
-                using (crossTenantOutcome.Response)
+                executed++;
+                findings.AddRange(crossTenantOutcome.CapturedFindings);
+                if (crossTenantOutcome.Response is not null && crossTenantOutcome.Scope is not null)
                 {
-                    bool bolaHit = EndpointPayloadSynthesizer.IsMeaningfulBolaResponse(
-                        endpoint.Transport.HttpMethod,
-                        crossTenantOutcome.Response.StatusCode,
-                        crossTenantOutcome.ResponseBody) || crossTenantOutcome.Scope.HasSideEffects;
-
-                    if (bolaHit)
+                    using (crossTenantOutcome.Response)
                     {
-                        LayerOracleVerdict verdict = _layerOracle.Evaluate(crossTenantOutcome.Response, crossTenantOutcome.Scope);
-                        findings.Add(new MSecurityFinding
+                        bool bolaHit = EndpointPayloadSynthesizer.IsMeaningfulBolaResponse(
+                            endpoint.Transport.HttpMethod,
+                            crossTenantOutcome.Response.StatusCode,
+                            crossTenantOutcome.ResponseBody) || crossTenantOutcome.Scope.HasSideEffects;
+
+                        if (bolaHit)
                         {
-                            RuleId = MSecurityRuleIds.MSEC103,
-                            Severity = MSecuritySeverity.Critical,
-                            OwaspApiCategory = "API1:2023",
-                            OwaspTop10Category = "A01:2025",
-                            CweId = "CWE-639",
-                            EndpointId = endpoint.EndpointId,
-                            LocationType = endpoint.Transport.ControllerTypeName,
-                            LocationMember = endpoint.Transport.ActionMethodName,
-                            Message = $"Cross-Tenant BOLA on '{endpoint.EndpointId}': '{cfg.TenantBId}/{cfg.UserBId}' accessed or mutated entity '{seededEntityId}' owned by '{cfg.TenantAId}/{cfg.UserAId}'.",
-                            Evidence = $"{verdict.DiagnosticEvidence}, TargetEntityId={seededEntityId}",
-                            IsRuntimeFinding = true
-                        });
+                            LayerOracleVerdict verdict = _layerOracle.Evaluate(crossTenantOutcome.Response, crossTenantOutcome.Scope);
+                            findings.Add(new MSecurityFinding
+                            {
+                                RuleId = MSecurityRuleIds.MSEC103,
+                                Severity = MSecuritySeverity.Critical,
+                                OwaspApiCategory = "API1:2023",
+                                OwaspTop10Category = "A01:2025",
+                                CweId = "CWE-639",
+                                EndpointId = endpoint.EndpointId,
+                                LocationType = endpoint.Transport.ControllerTypeName,
+                                LocationMember = endpoint.Transport.ActionMethodName,
+                                Message = $"Cross-Tenant BOLA on '{endpoint.EndpointId}': '{cfg.TenantBId}/{cfg.UserBId}' accessed or mutated entity '{seededEntityId}' owned by '{cfg.TenantAId}/{cfg.UserAId}'.",
+                                Evidence = $"{verdict.DiagnosticEvidence}, TargetEntityId={seededEntityId}",
+                                IsRuntimeFinding = true
+                            });
+                        }
                     }
                 }
             }
         }
 
         // Intra-tenant BOLA is strictly gated on [MOwnerScoped] (IsOwnerScoped == true) to guarantee zero false positives on tenant-shared resources.
-        if (endpoint.EndpointAuth.IsOwnerScoped)
+        if (endpoint.EndpointAuth.IsOwnerScoped &&
+            !ShouldSkipPersona(SecurityPersonaDescriptor.IntraTenantNonOwner, effectiveProfile, authAdapter))
         {
-            executed++;
             ProbeExecutionOutcome intraTenantOutcome = await SendProbeAsync(
                 client,
                 hostServices,
                 endpoint,
                 SecurityPersonaKind.IntraTenantNonOwner,
+                authAdapter,
+                effectiveProfile,
                 cfg,
                 targetEntityId: seededEntityId,
                 tenantRouteOverride: cfg.TenantAId,
@@ -545,33 +608,37 @@ public sealed class StatefulCrudAttackRunner
                 propertyOverrides: null,
                 cancellationToken: cancellationToken);
 
-            findings.AddRange(intraTenantOutcome.CapturedFindings);
-            if (intraTenantOutcome.Response is not null && intraTenantOutcome.Scope is not null)
+            if (!intraTenantOutcome.WasSkipped)
             {
-                using (intraTenantOutcome.Response)
+                executed++;
+                findings.AddRange(intraTenantOutcome.CapturedFindings);
+                if (intraTenantOutcome.Response is not null && intraTenantOutcome.Scope is not null)
                 {
-                    bool bolaHit = EndpointPayloadSynthesizer.IsMeaningfulBolaResponse(
-                        endpoint.Transport.HttpMethod,
-                        intraTenantOutcome.Response.StatusCode,
-                        intraTenantOutcome.ResponseBody) || intraTenantOutcome.Scope.HasSideEffects;
-
-                    if (bolaHit)
+                    using (intraTenantOutcome.Response)
                     {
-                        LayerOracleVerdict verdict = _layerOracle.Evaluate(intraTenantOutcome.Response, intraTenantOutcome.Scope);
-                        findings.Add(new MSecurityFinding
+                        bool bolaHit = EndpointPayloadSynthesizer.IsMeaningfulBolaResponse(
+                            endpoint.Transport.HttpMethod,
+                            intraTenantOutcome.Response.StatusCode,
+                            intraTenantOutcome.ResponseBody) || intraTenantOutcome.Scope.HasSideEffects;
+
+                        if (bolaHit)
                         {
-                            RuleId = MSecurityRuleIds.MSEC103,
-                            Severity = MSecuritySeverity.Critical,
-                            OwaspApiCategory = "API1:2023",
-                            OwaspTop10Category = "A01:2025",
-                            CweId = "CWE-639",
-                            EndpointId = endpoint.EndpointId,
-                            LocationType = endpoint.Transport.ControllerTypeName,
-                            LocationMember = endpoint.Transport.ActionMethodName,
-                            Message = $"Intra-Tenant Owner BOLA on [MOwnerScoped] endpoint '{endpoint.EndpointId}': user '{cfg.UserBId}' in tenant '{cfg.TenantAId}' accessed or mutated entity '{seededEntityId}' owned by '{cfg.UserAId}'.",
-                            Evidence = $"{verdict.DiagnosticEvidence}, TargetEntityId={seededEntityId}, OwnerProperty={endpoint.EndpointAuth.OwnerPropertyName ?? "CreatorUserId"}",
-                            IsRuntimeFinding = true
-                        });
+                            LayerOracleVerdict verdict = _layerOracle.Evaluate(intraTenantOutcome.Response, intraTenantOutcome.Scope);
+                            findings.Add(new MSecurityFinding
+                            {
+                                RuleId = MSecurityRuleIds.MSEC103,
+                                Severity = MSecuritySeverity.Critical,
+                                OwaspApiCategory = "API1:2023",
+                                OwaspTop10Category = "A01:2025",
+                                CweId = "CWE-639",
+                                EndpointId = endpoint.EndpointId,
+                                LocationType = endpoint.Transport.ControllerTypeName,
+                                LocationMember = endpoint.Transport.ActionMethodName,
+                                Message = $"Intra-Tenant Owner BOLA on [MOwnerScoped] endpoint '{endpoint.EndpointId}': user '{cfg.UserBId}' in tenant '{cfg.TenantAId}' accessed or mutated entity '{seededEntityId}' owned by '{cfg.UserAId}'.",
+                                Evidence = $"{verdict.DiagnosticEvidence}, TargetEntityId={seededEntityId}, OwnerProperty={endpoint.EndpointAuth.OwnerPropertyName ?? "CreatorUserId"}",
+                                IsRuntimeFinding = true
+                            });
+                        }
                     }
                 }
             }
@@ -585,11 +652,22 @@ public sealed class StatefulCrudAttackRunner
         IServiceProvider hostServices,
         MApiSecurityEndpointNode endpoint,
         string? targetEntityId,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
         EnterpriseSecurityAuditOptions cfg,
         List<MSecurityFinding> findings,
         CancellationToken cancellationToken)
     {
         if (EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint) && string.IsNullOrWhiteSpace(targetEntityId))
+        {
+            return 0;
+        }
+
+        SecurityPersonaKind persona = EndpointPayloadSynthesizer.IsPublicEndpoint(endpoint)
+            ? SecurityPersonaKind.Anonymous
+            : SecurityPersonaKind.AuthorizedOwner;
+
+        if (ShouldSkipPersona((SecurityPersonaDescriptor)persona, effectiveProfile, authAdapter))
         {
             return 0;
         }
@@ -609,15 +687,20 @@ public sealed class StatefulCrudAttackRunner
             client,
             hostServices,
             endpoint,
-            EndpointPayloadSynthesizer.IsPublicEndpoint(endpoint)
-                ? SecurityPersonaKind.Anonymous
-                : SecurityPersonaKind.AuthorizedOwner,
+            persona,
+            authAdapter,
+            effectiveProfile,
             cfg,
             targetEntityId: targetEntityId,
             tenantRouteOverride: cfg.TenantAId,
             parameterOverrides: null,
             propertyOverrides: overPostedFields,
             cancellationToken: cancellationToken);
+
+        if (outcome.WasSkipped)
+        {
+            return 0;
+        }
 
         findings.AddRange(outcome.CapturedFindings);
         outcome.Response?.Dispose();
@@ -652,6 +735,8 @@ public sealed class StatefulCrudAttackRunner
         IServiceProvider hostServices,
         MApiSecurityEndpointNode endpoint,
         string? targetEntityId,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
         EnterpriseSecurityAuditOptions cfg,
         List<MSecurityFinding> findings,
         CancellationToken cancellationToken)
@@ -660,6 +745,11 @@ public sealed class StatefulCrudAttackRunner
         SecurityPersonaKind persona = EndpointPayloadSynthesizer.IsPublicEndpoint(endpoint)
             ? SecurityPersonaKind.Anonymous
             : SecurityPersonaKind.AuthorizedOwner;
+
+        if (ShouldSkipPersona((SecurityPersonaDescriptor)persona, effectiveProfile, authAdapter))
+        {
+            return 0;
+        }
 
         IReadOnlyList<string> stringBodyProps = EndpointPayloadSynthesizer.DiscoverStringBodyProperties(endpoint);
         IReadOnlyList<string> stringQueryOrRouteParams = EndpointPayloadSynthesizer.DiscoverStringQueryOrRouteParameters(endpoint);
@@ -671,7 +761,6 @@ public sealed class StatefulCrudAttackRunner
             foreach (string bodyField in stringBodyProps)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                executed++;
 
                 string canary = DbCommandTaintInterceptor.CreateCanary(bodyField);
                 Dictionary<string, JsonNode?> overrides = new(StringComparer.OrdinalIgnoreCase)
@@ -679,34 +768,41 @@ public sealed class StatefulCrudAttackRunner
                     [bodyField] = canary
                 };
 
-                await RunSingleIastProbeAsync(
+                if (await RunSingleIastProbeAsync(
                     client,
                     hostServices,
                     endpoint,
                     persona,
+                    authAdapter,
+                    effectiveProfile,
                     cfg,
                     targetEntityId,
                     parameterOverrides: null,
                     propertyOverrides: overrides,
                     findings,
-                    cancellationToken);
+                    cancellationToken))
+                {
+                    executed++;
+                }
             }
 
             // Ensure endpoints with [MTraceSensitive] properties but zero non-sensitive string overrides are still probed.
-            if (stringBodyProps.Count == 0 && sensitiveProps.Count > 0)
-            {
-                executed++;
+            if (stringBodyProps.Count == 0 && sensitiveProps.Count > 0 &&
                 await RunSingleIastProbeAsync(
                     client,
                     hostServices,
                     endpoint,
                     persona,
+                    authAdapter,
+                    effectiveProfile,
                     cfg,
                     targetEntityId,
                     parameterOverrides: null,
                     propertyOverrides: null,
                     findings,
-                    cancellationToken);
+                    cancellationToken))
+            {
+                executed++;
             }
         }
 
@@ -714,7 +810,6 @@ public sealed class StatefulCrudAttackRunner
         foreach (string paramName in stringQueryOrRouteParams)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            executed++;
 
             string taintValue = EndpointPayloadSynthesizer.LooksLikeUrlField(paramName)
                 ? SsrfHttpSpyHandler.CreateProbeUrl(paramName)
@@ -725,38 +820,47 @@ public sealed class StatefulCrudAttackRunner
                 [paramName] = taintValue
             };
 
-            await RunSingleIastProbeAsync(
+            if (await RunSingleIastProbeAsync(
                 client,
                 hostServices,
                 endpoint,
                 persona,
+                authAdapter,
+                effectiveProfile,
                 cfg,
                 targetEntityId,
                 parameterOverrides: paramOverrides,
                 propertyOverrides: null,
                 findings,
-                cancellationToken);
+                cancellationToken))
+            {
+                executed++;
+            }
 
             // If parameter was not named like a URL, still probe SSRF URL if endpoint declares an Http sink or route hints at outbound fetch.
             if (!EndpointPayloadSynthesizer.LooksLikeUrlField(paramName) && EndpointMayPerformOutboundHttp(endpoint))
             {
-                executed++;
                 Dictionary<string, string> ssrfParamOverrides = new(StringComparer.OrdinalIgnoreCase)
                 {
                     [paramName] = SsrfHttpSpyHandler.CreateProbeUrl(paramName)
                 };
 
-                await RunSingleIastProbeAsync(
+                if (await RunSingleIastProbeAsync(
                     client,
                     hostServices,
                     endpoint,
                     persona,
+                    authAdapter,
+                    effectiveProfile,
                     cfg,
                     targetEntityId,
                     parameterOverrides: ssrfParamOverrides,
                     propertyOverrides: null,
                     findings,
-                    cancellationToken);
+                    cancellationToken))
+                {
+                    executed++;
+                }
             }
         }
 
@@ -769,52 +873,60 @@ public sealed class StatefulCrudAttackRunner
             foreach (string urlField in ssrfBodyCandidates)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                executed++;
 
                 Dictionary<string, JsonNode?> ssrfOverrides = new(StringComparer.OrdinalIgnoreCase)
                 {
                     [urlField] = SsrfHttpSpyHandler.CreateProbeUrl(urlField)
                 };
 
-                await RunSingleIastProbeAsync(
+                if (await RunSingleIastProbeAsync(
                     client,
                     hostServices,
                     endpoint,
                     persona,
+                    authAdapter,
+                    effectiveProfile,
                     cfg,
                     targetEntityId,
                     parameterOverrides: null,
                     propertyOverrides: ssrfOverrides,
                     findings,
-                    cancellationToken);
+                    cancellationToken))
+                {
+                    executed++;
+                }
             }
         }
 
         // 4. Baseline Authenticated GET Probe to detect [MTraceSensitive] leaks (MSEC107) in read responses, logs, traces, or events.
-        if (string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
-        {
-            executed++;
+        if (string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) &&
             await RunSingleIastProbeAsync(
                 client,
                 hostServices,
                 endpoint,
                 persona,
+                authAdapter,
+                effectiveProfile,
                 cfg,
                 targetEntityId,
                 parameterOverrides: null,
                 propertyOverrides: null,
                 findings,
-                cancellationToken);
+                cancellationToken))
+        {
+            executed++;
         }
 
         return executed;
     }
 
-    private async Task RunSingleIastProbeAsync(
+    private async Task<bool> RunSingleIastProbeAsync(
         HttpClient client,
         IServiceProvider hostServices,
         MApiSecurityEndpointNode endpoint,
         SecurityPersonaKind persona,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
         EnterpriseSecurityAuditOptions cfg,
         string? targetEntityId,
         IReadOnlyDictionary<string, string>? parameterOverrides,
@@ -827,12 +939,19 @@ public sealed class StatefulCrudAttackRunner
             hostServices,
             endpoint,
             persona,
+            authAdapter,
+            effectiveProfile,
             cfg,
             targetEntityId: targetEntityId,
             tenantRouteOverride: cfg.TenantAId,
             parameterOverrides: parameterOverrides,
             propertyOverrides: propertyOverrides,
             cancellationToken: cancellationToken);
+
+        if (outcome.WasSkipped)
+        {
+            return false;
+        }
 
         if (outcome.Response is not null)
         {
@@ -843,6 +962,7 @@ public sealed class StatefulCrudAttackRunner
         }
 
         findings.AddRange(outcome.CapturedFindings);
+        return true;
     }
 
     private async Task<ProbeExecutionOutcome> SendProbeAsync(
@@ -850,6 +970,8 @@ public sealed class StatefulCrudAttackRunner
         IServiceProvider hostServices,
         MApiSecurityEndpointNode endpoint,
         SecurityPersonaKind persona,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
         EnterpriseSecurityAuditOptions cfg,
         string? targetEntityId,
         string? tenantRouteOverride,
@@ -857,6 +979,35 @@ public sealed class StatefulCrudAttackRunner
         IReadOnlyDictionary<string, JsonNode?>? propertyOverrides,
         CancellationToken cancellationToken)
     {
+        SecurityPersonaDescriptor descriptor = (SecurityPersonaDescriptor)persona;
+        if (ShouldSkipPersona(descriptor, effectiveProfile, authAdapter))
+        {
+            return ProbeExecutionOutcome.Skipped();
+        }
+
+        (string tenantId, string? headerTenantId, string userId) = ResolvePersonaCoordinates(persona, cfg);
+        SecurityPersonaAuthRequest authRequest = new()
+        {
+            Persona = descriptor,
+            Endpoint = endpoint,
+            HostServices = hostServices,
+            TenantId = tenantId,
+            HeaderTenantId = headerTenantId,
+            UserId = userId,
+            HttpClient = client
+        };
+
+        SecurityAuthEnvelope envelope = await authAdapter.AuthenticateAsync(authRequest, cancellationToken);
+        if (!envelope.IsSupported)
+        {
+            return ProbeExecutionOutcome.Skipped();
+        }
+
+        if (persona == SecurityPersonaKind.RevokedToken && !envelope.RevocationRegisteredInStore)
+        {
+            return ProbeExecutionOutcome.Skipped();
+        }
+
         string requestUri = EndpointPayloadSynthesizer.BuildRequestUri(
             endpoint,
             cfg,
@@ -865,8 +1016,7 @@ public sealed class StatefulCrudAttackRunner
             parameterOverrides: parameterOverrides);
 
         using HttpRequestMessage request = new(new HttpMethod(endpoint.Transport.HttpMethod.ToUpperInvariant()), requestUri);
-        PersonaAuthMaterial authMaterial = _tokenMinter.Mint(persona, endpoint, hostServices);
-        authMaterial.ApplyTo(request);
+        envelope.ApplyTo(request);
 
         JsonObject? bodyPayload = EndpointPayloadSynthesizer.BuildJsonPayload(
             endpoint,
@@ -889,11 +1039,24 @@ public sealed class StatefulCrudAttackRunner
                 ? await response.Content.ReadAsStringAsync(cancellationToken)
                 : null;
 
+            List<MSecurityFinding> capturedFindings = [.. scope.IastFindings];
+            if (cfg.EnableCookieSecurityHygieneChecks)
+            {
+                InspectCookieSecurityHygiene(
+                    response,
+                    endpoint,
+                    persona,
+                    authAdapter,
+                    envelope,
+                    capturedFindings);
+            }
+
             return new ProbeExecutionOutcome(
                 Response: response,
                 ResponseBody: responseBody,
                 Scope: scope,
-                CapturedFindings: [.. scope.IastFindings]);
+                CapturedFindings: capturedFindings,
+                WasSkipped: false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -911,8 +1074,165 @@ public sealed class StatefulCrudAttackRunner
                 Response: null,
                 ResponseBody: null,
                 Scope: scope,
-                CapturedFindings: [.. scope.IastFindings]);
+                CapturedFindings: [.. scope.IastFindings],
+                WasSkipped: false);
         }
+    }
+
+    private ISecurityAuthAdapter ResolveAuthAdapter(
+        ISecurityTestHostContext hostContext,
+        EnterpriseSecurityAuditOptions cfg)
+    {
+        if (cfg.AuthAdapter is not null)
+        {
+            return cfg.AuthAdapter;
+        }
+
+        if (hostContext.Properties.TryGetValue("Muonroi.SecurityTesting.AuthAdapter", out object? propAdapter) &&
+            propAdapter is ISecurityAuthAdapter contextAdapter)
+        {
+            return contextAdapter;
+        }
+
+        return hostContext.Services.GetService<ISecurityAuthAdapter>() ?? _tokenMinter;
+    }
+
+    private static SecurityAuditProfile ResolveAuditProfile(
+        ISecurityTestHostContext hostContext,
+        EnterpriseSecurityAuditOptions cfg)
+    {
+        if (cfg.AuditProfile != SecurityAuditProfile.MuonroiEnterprise)
+        {
+            return cfg.AuditProfile;
+        }
+
+        if (hostContext.Properties.TryGetValue("Muonroi.SecurityTesting.AuditProfile", out object? propProfile) &&
+            propProfile is SecurityAuditProfile contextProfile)
+        {
+            return contextProfile;
+        }
+
+        return SecurityAuditProfile.MuonroiEnterprise;
+    }
+
+    private static bool ShouldSkipPersona(
+        SecurityPersonaDescriptor descriptor,
+        SecurityAuditProfile effectiveProfile,
+        ISecurityAuthAdapter authAdapter)
+    {
+        if (effectiveProfile == SecurityAuditProfile.SingleTenant &&
+            descriptor is SecurityPersonaDescriptor.TenantHeaderClaimMismatch or SecurityPersonaDescriptor.CrossTenantAttacker)
+        {
+            return true;
+        }
+
+        return !authAdapter.SupportsPersona(descriptor);
+    }
+
+    private static (string TenantId, string? HeaderTenantId, string UserId) ResolvePersonaCoordinates(
+        SecurityPersonaKind persona,
+        EnterpriseSecurityAuditOptions cfg)
+    {
+        return persona switch
+        {
+            SecurityPersonaKind.Anonymous => (string.Empty, null, string.Empty),
+            SecurityPersonaKind.TenantHeaderClaimMismatch => (cfg.TenantAId, cfg.TenantBId, cfg.UserAId),
+            SecurityPersonaKind.CrossTenantAttacker => (cfg.TenantBId, cfg.TenantBId, cfg.UserBId),
+            SecurityPersonaKind.IntraTenantNonOwner => (cfg.TenantAId, cfg.TenantAId, cfg.UserBId),
+            _ => (cfg.TenantAId, cfg.TenantAId, cfg.UserAId)
+        };
+    }
+
+    private static void InspectCookieSecurityHygiene(
+        HttpResponseMessage response,
+        MApiSecurityEndpointNode endpoint,
+        SecurityPersonaKind persona,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuthEnvelope envelope,
+        List<MSecurityFinding> findings)
+    {
+        if (!response.Headers.TryGetValues("Set-Cookie", out IEnumerable<string>? setCookieHeaders))
+        {
+            return;
+        }
+
+        bool isCookieOrSessionAdapter = envelope.Cookies.Count > 0 ||
+            authAdapter.SchemeName.Contains("cookie", StringComparison.OrdinalIgnoreCase) ||
+            authAdapter.SchemeName.Contains("session", StringComparison.OrdinalIgnoreCase);
+
+        foreach (string rawHeader in setCookieHeaders)
+        {
+            if (string.IsNullOrWhiteSpace(rawHeader))
+            {
+                continue;
+            }
+
+            string[] segments = rawHeader.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length == 0)
+            {
+                continue;
+            }
+
+            string nameValue = segments[0];
+            int eqIndex = nameValue.IndexOf('=');
+            string cookieName = eqIndex > 0 ? nameValue[..eqIndex].Trim() : nameValue.Trim();
+
+            if (!isCookieOrSessionAdapter && !IsSessionOrAuthCookieName(cookieName))
+            {
+                continue;
+            }
+
+            bool hasHttpOnly = false;
+            for (int i = 1; i < segments.Length; i++)
+            {
+                if (string.Equals(segments[i], "HttpOnly", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasHttpOnly = true;
+                    break;
+                }
+            }
+
+            if (!hasHttpOnly)
+            {
+                findings.Add(new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC101,
+                    Severity = MSecuritySeverity.High,
+                    OwaspApiCategory = "API2:2023",
+                    OwaspTop10Category = "A07:2025",
+                    CweId = "CWE-1004",
+                    EndpointId = endpoint.EndpointId,
+                    LocationType = endpoint.Transport.ControllerTypeName,
+                    LocationMember = endpoint.Transport.ActionMethodName,
+                    Message = $"Insecure Cookie Hygiene on '{endpoint.EndpointId}': Set-Cookie '{cookieName}' lacks the HttpOnly flag.",
+                    Evidence = $"Scheme={authAdapter.SchemeName}, CookieName={cookieName}, Persona={persona}, StatusCode={(int)response.StatusCode}",
+                    IsRuntimeFinding = true
+                });
+            }
+        }
+    }
+
+    private static bool IsSessionOrAuthCookieName(string cookieName)
+    {
+        if (string.IsNullOrWhiteSpace(cookieName))
+        {
+            return false;
+        }
+
+        if (cookieName.Contains("csrf", StringComparison.OrdinalIgnoreCase) ||
+            cookieName.Contains("xsrf", StringComparison.OrdinalIgnoreCase) ||
+            cookieName.Contains("antiforgery", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return cookieName.Contains("session", StringComparison.OrdinalIgnoreCase) ||
+            cookieName.Contains("sid", StringComparison.OrdinalIgnoreCase) ||
+            cookieName.Contains("auth", StringComparison.OrdinalIgnoreCase) ||
+            cookieName.Contains("token", StringComparison.OrdinalIgnoreCase) ||
+            cookieName.Contains("jwt", StringComparison.OrdinalIgnoreCase) ||
+            cookieName.Contains("identity", StringComparison.OrdinalIgnoreCase) ||
+            cookieName.Contains(".AspNetCore.Cookies", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task<string?> ResolveTargetEntityIdAsync(
@@ -1471,7 +1791,12 @@ public sealed class StatefulCrudAttackRunner
         HttpResponseMessage? Response,
         string? ResponseBody,
         SecurityProbeCaptureScope? Scope,
-        IReadOnlyList<MSecurityFinding> CapturedFindings);
+        IReadOnlyList<MSecurityFinding> CapturedFindings,
+        bool WasSkipped = false)
+    {
+        public static ProbeExecutionOutcome Skipped() =>
+            new(null, null, null, [], WasSkipped: true);
+    }
 
     private sealed record EntityProtectedSnapshot(
         string CompositeIdentity,

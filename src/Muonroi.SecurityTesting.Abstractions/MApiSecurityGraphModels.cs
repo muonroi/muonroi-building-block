@@ -116,6 +116,9 @@ public sealed class MApiRuntimePostureMetadata
 
     /// <summary>Gets or sets a value indicating whether authenticated requests strictly require a tenant claim.</summary>
     public bool RequireTenantClaimForAuthenticatedUser { get; set; } = true;
+
+    /// <summary>Gets or sets a value indicating whether Muonroi diagnostics/tracing middleware is registered in the host.</summary>
+    public bool HasMuonroiDiagnostics { get; set; }
 }
 
 /// <summary>
@@ -236,6 +239,12 @@ public sealed class MEndpointAuthMetadata
 
     /// <summary>Gets or sets a value indicating whether cross-tenant isolation is enforced for this endpoint.</summary>
     public bool RequiresTenantIsolation { get; set; } = true;
+
+    /// <summary>Gets or sets a value indicating whether a user-declared custom authentication attribute or filter protects this endpoint.</summary>
+    public bool HasRecognizedCustomAuthGate { get; set; }
+
+    /// <summary>Gets or sets the short type name of the recognized custom authentication attribute or filter, if any.</summary>
+    public string? RecognizedCustomAuthGateName { get; set; }
 }
 
 /// <summary>
@@ -441,6 +450,12 @@ public sealed class MSecurityFinding
 
     /// <summary>Gets or sets a value indicating whether this finding matched an allowed entry in <c>security-baseline.json</c>.</summary>
     public bool IsSuppressedByBaseline { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether a static missing-auth finding was downgraded to informational
+    /// after live runtime behavioral verification confirmed anonymous callers are rejected with <c>401</c>/<c>403</c>.
+    /// </summary>
+    public bool IsBehavioralVerified { get; set; }
 }
 
 /// <summary>
@@ -490,7 +505,7 @@ public sealed class MSecurityAuditReport
     /// <summary>
     /// Gets a value indicating whether the audit contains any unsuppressed findings that must fail a CI gate.
     /// </summary>
-    public bool HasBlockingFailures => Findings.Any(static f => !f.IsSuppressedByBaseline);
+    public bool HasBlockingFailures => Findings.Any(static f => !f.IsSuppressedByBaseline && !f.IsBehavioralVerified);
 }
 
 /// <summary>

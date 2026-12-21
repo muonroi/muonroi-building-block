@@ -61,6 +61,7 @@ public static class EnterpriseSecurityServiceCollectionExtensions
         services.TryAddSingleton<SecurityEnterpriseLicenseGate>();
         services.TryAddSingleton<ISecurityEnterpriseLicenseGate>(static sp => sp.GetRequiredService<SecurityEnterpriseLicenseGate>());
         services.TryAddSingleton<PersonaTokenMinter>();
+        services.TryAddSingleton<ISecurityAuthAdapter>(static sp => sp.GetRequiredService<PersonaTokenMinter>());
 
         // 2. Ambient probe capture & SQL taint interceptor.
         services.TryAddSingleton<SecurityProbeCaptureContext>();

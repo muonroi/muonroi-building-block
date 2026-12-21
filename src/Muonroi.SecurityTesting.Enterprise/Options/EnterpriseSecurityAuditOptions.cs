@@ -63,4 +63,56 @@ public sealed class EnterpriseSecurityAuditOptions
     /// When <see langword="null"/>, defaults to the directory configured in <see cref="LicenseConfigs.Compliance"/>.
     /// </summary>
     public string? EvidenceOutputDirectory { get; set; }
+
+    /// <summary>
+    /// Gets or sets the security audit profile controlling multi-tenant and ecosystem-specific probes.
+    /// Defaults to <see cref="SecurityAuditProfile.MuonroiEnterprise"/>.
+    /// </summary>
+    public SecurityAuditProfile AuditProfile { get; set; } = SecurityAuditProfile.MuonroiEnterprise;
+
+    /// <summary>
+    /// Gets or sets an optional custom <see cref="ISecurityAuthAdapter"/> used to authenticate personas
+    /// (for example Cookie/Session, API Key, OIDC, or custom authentication schemes).
+    /// When <see langword="null"/>, resolves from host context properties, DI, or defaults to
+    /// <see cref="Muonroi.SecurityTesting.Enterprise.Auth.PersonaTokenMinter"/>.
+    /// </summary>
+    public ISecurityAuthAdapter? AuthAdapter { get; set; }
+
+    /// <summary>
+    /// Gets or sets the HTTP header name used to transmit tenant identity on outbound security probes.
+    /// Defaults to <c>X-Tenant-Id</c>.
+    /// </summary>
+    public string TenantHeaderName { get; set; } = "X-Tenant-Id";
+
+    /// <summary>
+    /// Gets or sets an optional custom JWT claim type emitted alongside standard tenant claims
+    /// (for example <c>org_id</c>).
+    /// </summary>
+    public string? CustomTenantClaimType { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional custom JWT claim type emitted alongside standard role claims
+    /// (for example <c>groups</c>).
+    /// </summary>
+    public string? CustomRoleClaimType { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional custom JWT claim type emitted for permission names
+    /// (for example <c>scope</c> or <c>perms</c>).
+    /// </summary>
+    public string? CustomPermissionClaimType { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether <see cref="Muonroi.SecurityTesting.Enterprise.Auth.PersonaTokenMinter"/>
+    /// emits the numeric Muonroi <c>permission</c> bitmask claim. Set to <see langword="false"/> for standard ASP.NET Core
+    /// JWT applications that do not use Muonroi permission bitmasks. Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EmitMuonroiPermissionBitmask { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether HTTP responses returning <c>Set-Cookie</c> headers are checked
+    /// for cookie security hygiene (such as requiring the <c>HttpOnly</c> flag on session/auth cookies).
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableCookieSecurityHygieneChecks { get; set; } = true;
 }

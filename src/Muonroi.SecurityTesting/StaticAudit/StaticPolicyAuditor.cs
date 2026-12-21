@@ -1,3 +1,5 @@
+using Muonroi.SecurityTesting.Options;
+
 namespace Muonroi.SecurityTesting.StaticAudit;
 
 /// <summary>
@@ -49,12 +51,23 @@ public sealed class StaticPolicyAuditor
     /// <param name="graph">The scanned API security graph.</param>
     /// <returns>An ordered read-only list of static <see cref="MSecurityFinding"/> entries.</returns>
     public IReadOnlyList<MSecurityFinding> Audit(MApiSecurityGraph graph)
+        => Audit(graph, options: null);
+
+    /// <summary>
+    /// Audits the specified <paramref name="graph"/> using profile-aware rules from <paramref name="options"/>
+    /// and returns all discovered static security findings.
+    /// </summary>
+    /// <param name="graph">The scanned API security graph.</param>
+    /// <param name="options">Optional security test options controlling the active <see cref="SecurityAuditProfile"/>.</param>
+    /// <returns>An ordered read-only list of static <see cref="MSecurityFinding"/> entries.</returns>
+    public IReadOnlyList<MSecurityFinding> Audit(MApiSecurityGraph graph, MuonroiSecurityTestOptions? options)
     {
         ArgumentNullException.ThrowIfNull(graph);
 
+        SecurityAuditProfile profile = options?.Profile ?? SecurityAuditProfile.MuonroiEnterprise;
         List<MSecurityFinding> findings = [];
 
-        AuditHostPosture(graph, findings);
+        AuditHostPosture(graph, profile, findings);
 
         foreach (MApiSecurityEndpointNode endpoint in graph.Endpoints)
         {
@@ -64,15 +77,19 @@ public sealed class StaticPolicyAuditor
         }
 
         _logger.LogInformation(
-            "[StaticPolicyAuditor] Evaluated {EndpointCount} endpoints for {AppName}; emitted {FindingCount} static findings.",
+            "[StaticPolicyAuditor] Evaluated {EndpointCount} endpoints for {AppName} (Profile={Profile}); emitted {FindingCount} static findings.",
             graph.Endpoints.Count,
             graph.ApplicationName,
+            profile,
             findings.Count);
 
         return findings;
     }
 
-    private static void AuditHostPosture(MApiSecurityGraph graph, List<MSecurityFinding> findings)
+    private static void AuditHostPosture(
+        MApiSecurityGraph graph,
+        SecurityAuditProfile profile,
+        List<MSecurityFinding> findings)
     {
         MApiRuntimePostureMetadata posture = graph.Posture;
 
@@ -94,7 +111,8 @@ public sealed class StaticPolicyAuditor
             });
         }
 
-        if (posture.DeepTraceHeaderAllowedInNonDevelopment)
+        bool shouldEvaluateDeepTrace = profile == SecurityAuditProfile.MuonroiEnterprise || posture.HasMuonroiDiagnostics;
+        if (shouldEvaluateDeepTrace && posture.DeepTraceHeaderAllowedInNonDevelopment)
         {
             findings.Add(new MSecurityFinding
             {
@@ -112,7 +130,7 @@ public sealed class StaticPolicyAuditor
             });
         }
 
-        if (!posture.RequireTenantClaimForAuthenticatedUser)
+        if (profile != SecurityAuditProfile.SingleTenant && !posture.RequireTenantClaimForAuthenticatedUser)
         {
             findings.Add(new MSecurityFinding
             {
@@ -139,8 +157,14 @@ public sealed class StaticPolicyAuditor
             return;
         }
 
+        if (auth.HasRecognizedCustomAuthGate && !auth.HasAllowAnonymous)
+        {
+            return;
+        }
+
         bool hasMediatorAuth = endpoint.Mediator?.HasMAuthorize == true;
         bool lacksAllAuthGates = !auth.HasAuthorizeAttribute
+            && !auth.HasRecognizedCustomAuthGate
             && auth.Permissions.Count == 0
             && !hasMediatorAuth;
 
@@ -161,7 +185,7 @@ public sealed class StaticPolicyAuditor
                 LocationType = endpoint.Transport.ControllerTypeName,
                 LocationMember = endpoint.Transport.ActionMethodName,
                 Message = $"{endpoint.EndpointId}: {reasonDetail}",
-                Evidence = $"HasAllowAnonymous={auth.HasAllowAnonymous}; HasAuthorize={auth.HasAuthorizeAttribute}; Permissions={auth.Permissions.Count}; MediatorHasMAuthorize={hasMediatorAuth}",
+                Evidence = $"HasAllowAnonymous={auth.HasAllowAnonymous}; HasAuthorize={auth.HasAuthorizeAttribute}; HasRecognizedCustomAuthGate={auth.HasRecognizedCustomAuthGate}; Permissions={auth.Permissions.Count}; MediatorHasMAuthorize={hasMediatorAuth}",
                 IsRuntimeFinding = false
             });
         }
