@@ -73,25 +73,25 @@ public static class MSecurityRuleIds
     /// <summary>Business Logic: Unbounded batch amplification, bulk array DoS, or missing rate-limiting on sensitive endpoints.</summary>
     public const string MSEC205 = "MSEC205";
 
-    /// <summary>Deep Simulation (Nỏ Thần): DI container or startup lifecycle defect (missing registration, captive Scoped-in-Singleton dependency, or root disposable leak).</summary>
+    /// <summary>Deep Runtime Simulation: DI container or startup lifecycle defect (missing registration, captive Scoped-in-Singleton dependency, or root disposable leak).</summary>
     public const string MSEC301 = "MSEC301";
 
-    /// <summary>Deep Simulation (Nỏ Thần): Middleware pipeline defect (swallowed exception returning 200 or cross-request AsyncLocal/tenant/header bleed).</summary>
+    /// <summary>Deep Runtime Simulation: Middleware pipeline defect (swallowed exception returning 200 or cross-request AsyncLocal/tenant/header bleed).</summary>
     public const string MSEC302 = "MSEC302";
 
-    /// <summary>Deep Simulation (Nỏ Thần): Combinatorial multi-step API flow vulnerability (post-transition mutation, FK-less cross-resource BOLA pivot, use-after-delete zombie action, post-revoke replay, or cross-endpoint concurrent race).</summary>
+    /// <summary>Deep Runtime Simulation: Combinatorial multi-step API flow vulnerability (post-transition mutation, FK-less cross-resource BOLA pivot, use-after-delete zombie action, post-revoke replay, or cross-endpoint concurrent race).</summary>
     public const string MSEC303 = "MSEC303";
 
-    /// <summary>Deep Simulation (Nỏ Thần): Inside-Out differential or REST contract defect (safe GET mutating DB, domain exception leaking 500/stack trace, or strict REST violation).</summary>
+    /// <summary>Deep Runtime Simulation: Inside-Out differential or REST contract defect (safe GET mutating DB, domain exception leaking 500/stack trace, or strict REST violation).</summary>
     public const string MSEC304 = "MSEC304";
 
-    /// <summary>Deep Simulation (Nỏ Thần): Cross-service mesh Confused Deputy vulnerability (dropped/mutated tenant or auth context across service boundary).</summary>
+    /// <summary>Deep Runtime Simulation: Cross-service mesh Confused Deputy vulnerability (dropped/mutated tenant or auth context across service boundary).</summary>
     public const string MSEC305 = "MSEC305";
 
-    /// <summary>Deep Simulation (Nỏ Thần): Cross-service partial-failure, duplicate-event corruption, or zero-trust virtual downstream resilience failure.</summary>
+    /// <summary>Deep Runtime Simulation: Cross-service partial-failure, duplicate-event corruption, or zero-trust virtual downstream resilience failure.</summary>
     public const string MSEC306 = "MSEC306";
 
-    /// <summary>Deep Simulation (Nỏ Thần): Second-order injection or stored taint chaining (stored cleanly at API 1, triggered at SQL/SSRF/Template/PDF sink at API 2).</summary>
+    /// <summary>Deep Runtime Simulation: Second-order injection or stored taint chaining (stored cleanly at API 1, triggered at SQL/SSRF/Template/PDF sink at API 2).</summary>
     public const string MSEC308 = "MSEC308";
 
     /// <summary>

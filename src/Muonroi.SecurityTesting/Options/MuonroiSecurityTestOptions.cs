@@ -219,7 +219,7 @@ public sealed class MuonroiSecurityTestOptions
     public bool EnforceStrictSecurityHeaders { get; set; }
 
     /// <summary>
-    /// Gets or sets a value indicating whether Nỏ Thần deep runtime simulation modules
+    /// Gets or sets a value indicating whether deep runtime simulation modules
     /// (<c>MSEC301</c>–<c>MSEC308</c>) and pipeline lifecycle instrumentation are enabled.
     /// Defaults to <see langword="false"/>.
     /// </summary>
@@ -242,9 +242,9 @@ public sealed class MuonroiSecurityTestOptions
 
     /// <summary>
     /// Gets or sets the deterministic PRNG seed governing combinatorial deep simulation flows.
-    /// Defaults to <c>0x4E4F5448414E2026UL</c>.
+    /// Defaults to <c>0x4D53454353494D31UL</c>.
     /// </summary>
-    public ulong SimulationSeed { get; set; } = 0x4E4F5448414E2026UL;
+    public ulong SimulationSeed { get; set; } = 0x4D53454353494D31UL;
 
     /// <summary>
     /// Gets or sets the wall-clock execution budget for deep runtime simulation.

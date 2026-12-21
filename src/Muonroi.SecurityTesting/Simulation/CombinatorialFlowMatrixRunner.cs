@@ -24,7 +24,7 @@ public sealed class CombinatorialFlowMatrixRunner(
     MuonroiSecurityTestOptions? options = null,
     ILogger<CombinatorialFlowMatrixRunner>? logger = null) : ISecurityDeepSimulationModule
 {
-    private const ulong DefaultSeed = 0x4E4F5448414E2026UL;
+    private const ulong DefaultSeed = 0x4D53454353494D31UL;
     private const int DefaultMaxRequests = 2000;
     private const int DefaultMaxFlowDepth = 4;
     private static readonly TimeSpan DefaultTimeBudget = TimeSpan.FromMinutes(15);

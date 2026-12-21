@@ -119,7 +119,7 @@ public sealed class SecurityDeepSimulationModuleResult
 }
 
 /// <summary>
-/// Pluggable deep runtime simulation module executed when Nỏ Thần deep simulation mode is enabled.
+/// Pluggable deep runtime simulation module executed when deep runtime simulation mode is enabled.
 /// </summary>
 public interface ISecurityDeepSimulationModule
 {
