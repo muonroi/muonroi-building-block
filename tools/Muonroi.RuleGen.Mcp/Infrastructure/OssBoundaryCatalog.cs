@@ -99,7 +99,7 @@ internal sealed class OssBoundaryCatalog
                 .Descendants("ProjectReference")
                 .Select(x => x.Attribute("Include")?.Value)
                 .Where(x => !string.IsNullOrWhiteSpace(x))
-                .Select(x => Path.GetFileNameWithoutExtension(x!))
+                .Select(x => Path.GetFileNameWithoutExtension(x!.Replace('\\', '/')))
                 ?? [];
 
             foreach (string reference in projectRefs)

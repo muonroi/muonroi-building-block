@@ -17,6 +17,7 @@
     <ProjectReference Include="..\..\src\Muonroi.RuleEngine.DecisionTable\Muonroi.RuleEngine.DecisionTable.csproj" />
     <ProjectReference Include="..\..\src\Muonroi.RuleEngine.Abstractions\Muonroi.RuleEngine.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\Muonroi.RuleEngine.DecisionTable.Web\Muonroi.RuleEngine.DecisionTable.Web.csproj" />
+    <ProjectReference Include="..\..\tools\Muonroi.DecisionTableGen\Muonroi.DecisionTableGen.csproj" />
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />

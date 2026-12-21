@@ -12,7 +12,7 @@ public static class MapperServiceCollectionExtensions
     {
         if (assemblies == null || assemblies.Length == 0)
         {
-            assemblies = AppDomain.CurrentDomain.GetAssemblies();
+            assemblies = [.. AppDomain.CurrentDomain.GetAssemblies().Where(static a => !a.IsDynamic)];
         }
 
         MappingConfiguration configuration = new();
