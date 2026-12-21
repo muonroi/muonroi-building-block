@@ -154,9 +154,7 @@ public sealed class Wave6DeepSimulationTests
             grpcReq.Content.Headers.ContentType = new MediaTypeHeaderValue("application/grpc");
 
             using HttpResponseMessage grpcRes = await client.SendAsync(grpcReq);
-            string grpcStatus = grpcRes.Headers.TryGetValues("grpc-status", out IEnumerable<string>? vals)
-                ? vals.FirstOrDefault() ?? "0"
-                : "0";
+            string grpcStatus = ReadGrpcStatus(grpcRes);
             byte[] payload = await grpcRes.Content.ReadAsByteArrayAsync();
             if (grpcStatus != "0" || (payload.Length >= 5 && payload[4] == 0x7F))
             {
@@ -181,9 +179,7 @@ public sealed class Wave6DeepSimulationTests
             }
 
             using HttpResponseMessage grpcRes = await client.SendAsync(grpcReq);
-            string grpcStatus = grpcRes.Headers.TryGetValues("grpc-status", out IEnumerable<string>? vals)
-                ? vals.FirstOrDefault() ?? "0"
-                : "0";
+            string grpcStatus = ReadGrpcStatus(grpcRes);
             byte[] payload = await grpcRes.Content.ReadAsByteArrayAsync();
             if (grpcStatus != "0" || (payload.Length >= 5 && payload[4] == 0x7F))
             {
@@ -294,6 +290,181 @@ public sealed class Wave6DeepSimulationTests
                 && f.EndpointId == "POST /api/v1/minimal-promo"
                 && f.Evidence != null
                 && f.Evidence.Contains("MINIMAL_SECRET_42", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void VirtualGrpcDownstreamHandler_PlacesGrpcStatusInTrailingHeadersOnly_ForHealthyAndCorruptedFrames()
+    {
+        VirtualGrpcDownstreamHandler handler = new()
+        {
+            CustomProtobufResponder = _ => [0x08, 0x01]
+        };
+
+        using HttpRequestMessage healthyReq = new(HttpMethod.Post, "http://grpc.local/acme.v1.Auth/VerifyToken")
+        {
+            Content = new ByteArrayContent([0, 0, 0, 0, 0])
+        };
+        healthyReq.Content.Headers.ContentType = new MediaTypeHeaderValue("application/grpc");
+
+        using HttpResponseMessage healthyRes = handler.BuildGrpcResponse(healthyReq);
+        healthyRes.Headers.Contains("grpc-status").Should().BeFalse(
+            "putting grpc-status in initial HTTP/2 Headers causes Grpc.Net.Client to treat the response as Trailers-Only and skip the protobuf body");
+        healthyRes.TrailingHeaders.TryGetValues("grpc-status", out IEnumerable<string>? healthyTrailers).Should().BeTrue();
+        healthyTrailers!.Should().ContainSingle("0");
+
+        handler.Mode = VirtualGrpcFaultMode.CorruptedFrame;
+        using HttpResponseMessage corruptedRes = handler.BuildGrpcResponse(healthyReq);
+        corruptedRes.Headers.Contains("grpc-status").Should().BeFalse();
+        corruptedRes.TrailingHeaders.TryGetValues("grpc-status", out IEnumerable<string>? corruptedTrailers).Should().BeTrue();
+        corruptedTrailers!.Should().ContainSingle("0");
+    }
+
+    [Fact]
+    public void IlBranchSeedExtractor_ExtractsGenericEnumTryParseNames_And_ResourceValuePoolHarvestsLicenseKey()
+    {
+        MApiSecurityEndpointNode endpoint = new()
+        {
+            EndpointId = "POST /api/v1/keys/generate",
+            Transport = new MApiTransportMetadata
+            {
+                HttpMethod = "POST",
+                RouteTemplate = "/api/v1/keys/generate",
+                ControllerTypeName = typeof(EnumParseKeyProducerController).FullName,
+                ActionMethodName = nameof(EnumParseKeyProducerController.Generate),
+                RequestBodyTypeName = typeof(GenerateKeyDto).FullName
+            }
+        };
+
+        IlBranchSeedExtractor extractor = new();
+        EndpointBranchSeedCorpus corpus = extractor.Extract(endpoint);
+
+        corpus.ParsedEnumTypes.Should().ContainKey(nameof(PromoTier));
+        corpus.ParsedEnumTypes[nameof(PromoTier)].Should().Contain(["Standard", "Enterprise"]);
+        corpus.StringSeeds.Should().Contain(["Standard", "Enterprise"]);
+
+        ResourceValuePool pool = new();
+        pool.ExtractAndRecordFromJson(
+            "keys",
+            SecurityPersonaDescriptor.AuthorizedOwner,
+            """{"licenseKey":"MRR-test-key-001","signingKey":"rsa-private-ignore","publicKey":"pem-ignore"}""");
+
+        IReadOnlyList<string> harvestedIds = pool.GetAllIds("keys");
+        harvestedIds.Should().Contain("MRR-test-key-001");
+        harvestedIds.Should().NotContain("rsa-private-ignore");
+        harvestedIds.Should().NotContain("pem-ignore");
+    }
+
+    [Fact]
+    public async Task CombinatorialFlowMatrixRunner_SeedsProducerWithIlParsedEnum_And_ChainsHarvestedKeyToConsumer()
+    {
+        MSecurityAuditReport report = await AspNetSecurityAudit.RunDeepSimulationAsync<KeyProducerConsumerStartup>(
+            options =>
+            {
+                options.EnvironmentName = Environments.Production;
+                options.Profile = SecurityAuditProfile.SingleTenant;
+                options.EnableBoundaryValidationRunner = false;
+                options.EnableBuiltInBusinessLogicPacks = false;
+                options.EnableBuiltInSinkProbes = false;
+                options.EnableIlBranchSeedFuzzing = false;
+                options.EnableAdaptiveRandomWalk = true;
+                options.MaxAdaptiveWalkChains = 20;
+                options.MaxSimulationRequests = 150;
+                options.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
+            });
+
+        report.Coverage.SimulationFlowChainsExecuted.Should().BeGreaterThanOrEqualTo(1);
+        report.Findings.Should().Contain(
+            f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.EndpointId == "POST /api/v1/keys/{licenseKey}/renew",
+            "warmed-up producer should generate a valid key using IL-parsed PromoTier enum and chain it into the renew endpoint");
+    }
+
+    private static string ReadGrpcStatus(HttpResponseMessage response)
+    {
+        if (response.TrailingHeaders.TryGetValues("grpc-status", out IEnumerable<string>? trailingVals))
+        {
+            return trailingVals.FirstOrDefault() ?? "0";
+        }
+
+        if (response.Headers.TryGetValues("grpc-status", out IEnumerable<string>? headerVals))
+        {
+            return headerVals.FirstOrDefault() ?? "0";
+        }
+
+        return "0";
+    }
+
+    public sealed class GenerateKeyDto
+    {
+        public string OrganizationId { get; set; } = string.Empty;
+        public string Tier { get; set; } = string.Empty;
+    }
+
+    [ApiController]
+    [AllowAnonymous]
+    [Route("api/v1/keys")]
+    public sealed class EnumParseKeyProducerController : ControllerBase
+    {
+        [HttpPost("generate")]
+        public IActionResult Generate([FromBody] GenerateKeyDto req)
+        {
+            if (!Enum.TryParse<PromoTier>(req.Tier, ignoreCase: true, out _))
+            {
+                return BadRequest(new { error = "invalid_tier" });
+            }
+
+            return Ok(new { licenseKey = "MRR-generated-001" });
+        }
+    }
+
+    public sealed class KeyProducerConsumerStartup
+    {
+        private readonly HashSet<string> _issuedKeys = new(StringComparer.Ordinal);
+
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddRouting();
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(endpoints =>
+            {
+                endpoints.MapPost("/api/v1/keys/generate", [AllowAnonymous] (GenerateKeyDto req) =>
+                {
+                    if (string.IsNullOrWhiteSpace(req.OrganizationId)
+                        || !Enum.TryParse<PromoTier>(req.Tier, ignoreCase: true, out _))
+                    {
+                        return Results.BadRequest(new { error = "invalid_input" });
+                    }
+
+                    string key = $"MRR-{Guid.NewGuid():N}";
+                    lock (_issuedKeys)
+                    {
+                        _issuedKeys.Add(key);
+                    }
+
+                    return Results.Ok(new { licenseKey = key });
+                });
+
+                endpoints.MapPost("/api/v1/keys/{licenseKey}/renew", [AllowAnonymous] (string licenseKey) =>
+                {
+                    bool exists;
+                    lock (_issuedKeys)
+                    {
+                        exists = _issuedKeys.Contains(licenseKey);
+                    }
+
+                    if (exists)
+                    {
+                        return Results.StatusCode(StatusCodes.Status500InternalServerError);
+                    }
+
+                    return Results.NotFound(new { error = "not_found" });
+                });
+            });
+        }
     }
 
     public sealed class MinimalApiHiddenBranchStartup

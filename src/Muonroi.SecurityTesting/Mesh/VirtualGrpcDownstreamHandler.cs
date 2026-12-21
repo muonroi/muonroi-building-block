@@ -223,7 +223,9 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
             Content = new ByteArrayContent(frame)
         };
         response.Content.Headers.ContentType = new MediaTypeHeaderValue("application/grpc");
-        response.Headers.TryAddWithoutValidation("grpc-status", "0");
+        // Per the gRPC over HTTP/2 wire specification, grpc-status MUST be placed in TrailingHeaders
+        // (never initial response Headers) when a length-prefixed protobuf message body is present;
+        // otherwise Grpc.Net.Client treats the response as Trailers-Only and skips reading the body.
         response.TrailingHeaders.TryAddWithoutValidation("grpc-status", "0");
         return response;
     }
@@ -258,7 +260,6 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
             Content = new ByteArrayContent(CorruptedGrpcFrame)
         };
         response.Content.Headers.ContentType = new MediaTypeHeaderValue("application/grpc");
-        response.Headers.TryAddWithoutValidation("grpc-status", "0");
         response.TrailingHeaders.TryAddWithoutValidation("grpc-status", "0");
         return response;
     }

@@ -187,7 +187,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                     // Step 1: Producer creates a fresh resource as AuthorizedOwner.
                     string createUrl = MaterializeRoute(producer.Endpoint, resourceId: null);
-                    string? createBody = BuildProducerBodyJson(producer.Endpoint);
+                    string? createBody = BuildProducerBodyJson(producer.Endpoint, GetBranchSeeds(state));
                     StepExecutionResult createResult = await SendStepAsync(
                             state,
                             producer.Endpoint,
@@ -472,7 +472,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             // Step 1: AuthorizedOwner creates Resource 1 and captures idA.
             string produceUrl = MaterializeRoute(link.Producer.Endpoint, resourceId: null);
-            string? produceBody = BuildProducerBodyJson(link.Producer.Endpoint);
+            string? produceBody = BuildProducerBodyJson(link.Producer.Endpoint, GetBranchSeeds(state));
             StepExecutionResult produceResult = await SendStepAsync(
                     state,
                     link.Producer.Endpoint,
@@ -602,7 +602,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 // Step 1: Create resource.
                 string createUrl = MaterializeRoute(producer.Endpoint, resourceId: null);
-                string? createBody = BuildProducerBodyJson(producer.Endpoint);
+                string? createBody = BuildProducerBodyJson(producer.Endpoint, GetBranchSeeds(state));
                 StepExecutionResult createResult = await SendStepAsync(
                         state,
                         producer.Endpoint,
@@ -752,7 +752,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
 
             string createUrl = MaterializeRoute(producer.Endpoint, resourceId: null);
-            string? createBody = BuildProducerBodyJson(producer.Endpoint);
+            string? createBody = BuildProducerBodyJson(producer.Endpoint, GetBranchSeeds(state));
             StepExecutionResult createResult = await SendStepAsync(
                     state,
                     producer.Endpoint,
@@ -872,7 +872,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             state.FlowChainsExecuted++;
             string createUrl = MaterializeRoute(producer.Endpoint, resourceId: null);
-            string? createBody = BuildProducerBodyJson(producer.Endpoint);
+            string? createBody = BuildProducerBodyJson(producer.Endpoint, GetBranchSeeds(state));
             StepExecutionResult createResult = await SendStepAsync(
                     state,
                     producer.Endpoint,
@@ -1099,15 +1099,102 @@ public sealed class CombinatorialFlowMatrixRunner(
         }
     }
 
-    private string? BuildProducerBodyJson(MApiSecurityEndpointNode endpoint)
+    private string? BuildProducerBodyJson(
+        MApiSecurityEndpointNode endpoint,
+        IReadOnlyDictionary<string, EndpointBranchSeedCorpus>? branchSeeds = null)
     {
         JsonObject? baseline = _boundaryExtractor.BuildBaselinePayload(endpoint);
-        if (baseline is not null)
+        if (baseline is null && !RequiresRequestBody(endpoint))
         {
-            return baseline.ToJsonString();
+            return null;
         }
 
-        return RequiresRequestBody(endpoint) ? "{}" : null;
+        baseline ??= new JsonObject();
+
+        // Populate DTO properties that have no FluentValidation rule and align string-encoded enums
+        // with dynamically parsed enum types discovered from IL (e.g., Enum.TryParse<LicenseTier>(request.Tier)).
+        if (!string.IsNullOrWhiteSpace(endpoint.Transport.RequestBodyTypeName))
+        {
+            Type? bodyType = IlBranchSeedExtractor.ResolveTypeByFullName(endpoint.Transport.RequestBodyTypeName);
+            EndpointBranchSeedCorpus? corpus = branchSeeds is not null
+                && branchSeeds.TryGetValue(endpoint.EndpointId, out EndpointBranchSeedCorpus? found)
+                    ? found
+                    : null;
+
+            if (bodyType is not null)
+            {
+                foreach (PropertyInfo prop in bodyType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (!prop.CanWrite || prop.GetIndexParameters().Length > 0)
+                    {
+                        continue;
+                    }
+
+                    string jsonKey = ToCamelCase(prop.Name);
+                    Type unwrapped = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+
+                    if (unwrapped == typeof(string))
+                    {
+                        string? matchedEnumValue = FindMatchingParsedEnumValue(prop.Name, corpus);
+                        if (!string.IsNullOrWhiteSpace(matchedEnumValue))
+                        {
+                            baseline[jsonKey] = matchedEnumValue;
+                        }
+                        else if (!baseline.ContainsKey(jsonKey))
+                        {
+                            baseline[jsonKey] = prop.Name.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                                ? "11111111-1111-1111-1111-111111111111"
+                                : "valid-sample-value";
+                        }
+                    }
+                    else if (!baseline.ContainsKey(jsonKey))
+                    {
+                        if (unwrapped.IsEnum)
+                        {
+                            string[] names = Enum.GetNames(unwrapped);
+                            if (names.Length > 0)
+                            {
+                                baseline[jsonKey] = names[^1];
+                            }
+                        }
+                        else if (unwrapped == typeof(int) || unwrapped == typeof(long))
+                        {
+                            baseline[jsonKey] = 30;
+                        }
+                        else if (unwrapped == typeof(bool))
+                        {
+                            baseline[jsonKey] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        return baseline.ToJsonString();
+    }
+
+    private static string? FindMatchingParsedEnumValue(string propertyName, EndpointBranchSeedCorpus? corpus)
+    {
+        if (corpus is null || corpus.ParsedEnumTypes.Count == 0)
+        {
+            return null;
+        }
+
+        foreach ((string enumTypeName, IReadOnlyList<string> enumValues) in corpus.ParsedEnumTypes)
+        {
+            if (enumValues.Count == 0)
+            {
+                continue;
+            }
+
+            if (enumTypeName.Contains(propertyName, StringComparison.OrdinalIgnoreCase)
+                || propertyName.Contains(enumTypeName, StringComparison.OrdinalIgnoreCase))
+            {
+                return enumValues[^1];
+            }
+        }
+
+        return null;
     }
 
     private string? BuildTransitionOrEmptyBodyJson(MApiSecurityEndpointNode endpoint)
@@ -1530,7 +1617,9 @@ public sealed class CombinatorialFlowMatrixRunner(
             state.ValuePool.RecordValue(family, SecurityPersonaDescriptor.AuthorizedOwner, "id", value);
         }
 
-        // Probe up to 1 collection Reader per family to harvest real IDs for RPC families whose Producers return bool.
+        IReadOnlyDictionary<string, EndpointBranchSeedCorpus>? branchSeeds = GetBranchSeeds(state);
+
+        // Probe up to 1 collection Reader OR Producer per family to harvest real IDs for subsequent C1-C6 & Tier A chains.
         foreach (ResourceFamilyGroup family in flowGraph.Families.Values.OrderBy(static f => f.ResourceFamily, StringComparer.OrdinalIgnoreCase))
         {
             if (!state.HasBudget(1))
@@ -1545,30 +1634,61 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             ClassifiedEndpointNode? collectionReader = family.Readers.FirstOrDefault(
                 static r => !RoutePlaceholderRegex.IsMatch(r.Endpoint.Transport.RouteTemplate ?? string.Empty));
-            if (collectionReader is null)
+            if (collectionReader is not null)
+            {
+                string url = MaterializeRoute(collectionReader.Endpoint, resourceId: null);
+                StepExecutionResult readResult = await SendStepAsync(
+                        state,
+                        collectionReader.Endpoint,
+                        url,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        jsonBody: null,
+                        stepIndex: 0,
+                        chainLabel: "PoolWarmupRead",
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (readResult.IsSuccess && !string.IsNullOrWhiteSpace(readResult.ResponseBody))
+                {
+                    _ = ExtractResourceId(
+                        state.ValuePool,
+                        family.ResourceFamily,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        readResult);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(state.ValuePool.GetLatestId(family.ResourceFamily, SecurityPersonaDescriptor.AuthorizedOwner))
+                || !state.HasBudget(1))
             {
                 continue;
             }
 
-            string url = MaterializeRoute(collectionReader.Endpoint, resourceId: null);
-            StepExecutionResult readResult = await SendStepAsync(
-                    state,
-                    collectionReader.Endpoint,
-                    url,
-                    SecurityPersonaDescriptor.AuthorizedOwner,
-                    jsonBody: null,
-                    stepIndex: 0,
-                    chainLabel: "PoolWarmupRead",
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            if (readResult.IsSuccess && !string.IsNullOrWhiteSpace(readResult.ResponseBody))
+            ClassifiedEndpointNode? rootProducer = family.Producers.FirstOrDefault(
+                static p => !RoutePlaceholderRegex.IsMatch(p.Endpoint.Transport.RouteTemplate ?? string.Empty));
+            if (rootProducer is not null)
             {
-                _ = ExtractResourceId(
-                    state.ValuePool,
-                    family.ResourceFamily,
-                    SecurityPersonaDescriptor.AuthorizedOwner,
-                    readResult);
+                string produceUrl = MaterializeRoute(rootProducer.Endpoint, resourceId: null);
+                string? produceBody = BuildProducerBodyJson(rootProducer.Endpoint, branchSeeds);
+                StepExecutionResult produceResult = await SendStepAsync(
+                        state,
+                        rootProducer.Endpoint,
+                        produceUrl,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        produceBody,
+                        stepIndex: 0,
+                        chainLabel: "PoolWarmupProduce",
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (produceResult.IsSuccess && !string.IsNullOrWhiteSpace(produceResult.ResponseBody))
+                {
+                    _ = ExtractResourceId(
+                        state.ValuePool,
+                        family.ResourceFamily,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        produceResult);
+                }
             }
         }
     }
@@ -1589,11 +1709,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             ?? "Production";
         bool isDevelopment = string.Equals(environmentName, "Development", StringComparison.OrdinalIgnoreCase);
 
-        IReadOnlyDictionary<string, EndpointBranchSeedCorpus>? branchSeeds =
-            state.Context.HostContext.Properties.TryGetValue(IlBranchSeedExtractor.BranchSeedsPropertyKey, out object? rawSeeds)
-            && rawSeeds is IReadOnlyDictionary<string, EndpointBranchSeedCorpus> typedSeeds
-                ? typedSeeds
-                : null;
+        IReadOnlyDictionary<string, EndpointBranchSeedCorpus>? branchSeeds = GetBranchSeeds(state);
 
         List<ClassifiedEndpointNode> orderedNodes = flowGraph.Nodes
             .OrderBy(static n => n.Endpoint.EndpointId, StringComparer.OrdinalIgnoreCase)
@@ -1856,18 +1972,21 @@ public sealed class CombinatorialFlowMatrixRunner(
             return null;
         }
 
-        string baseJson = BuildProducerBodyJson(endpoint) ?? "{}";
+        string baseJson = BuildProducerBodyJson(endpoint, branchSeeds) ?? "{}";
         try
         {
             JsonObject obj = JsonNode.Parse(baseJson)?.AsObject() ?? new JsonObject();
 
-            // Inject pooled resource ID into any *Id body property for RPC commands (e.g. LockUser, DeleteUser).
+            // Inject pooled resource ID into any *Id or *Key body property for RPC commands (e.g. LockUser, DeleteUser, RevokeLicense).
             if (!string.IsNullOrWhiteSpace(pooledId))
             {
                 foreach (string key in obj.Select(static kv => kv.Key).ToList())
                 {
                     if (string.Equals(key, "id", StringComparison.OrdinalIgnoreCase)
-                        || key.EndsWith("Id", StringComparison.OrdinalIgnoreCase))
+                        || key.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                        || (key.EndsWith("Key", StringComparison.OrdinalIgnoreCase)
+                            && !key.Contains("secret", StringComparison.OrdinalIgnoreCase)
+                            && !key.Contains("signing", StringComparison.OrdinalIgnoreCase)))
                     {
                         obj[key] = pooledId;
                     }
@@ -1911,6 +2030,29 @@ public sealed class CombinatorialFlowMatrixRunner(
         state ^= state << 25;
         state ^= state >> 27;
         return state * 0x2545F4914F6CDD1DUL;
+    }
+
+    private static IReadOnlyDictionary<string, EndpointBranchSeedCorpus>? GetBranchSeeds(SimulationExecutionState state)
+    {
+        if (state.Context.HostContext.Properties.TryGetValue(IlBranchSeedExtractor.BranchSeedsPropertyKey, out object? raw)
+            && raw is IReadOnlyDictionary<string, EndpointBranchSeedCorpus> typed)
+        {
+            return typed;
+        }
+
+        IlBranchSeedExtractor extractor = new();
+        Dictionary<string, EndpointBranchSeedCorpus> extracted = new(StringComparer.OrdinalIgnoreCase);
+        foreach (MApiSecurityEndpointNode endpoint in state.Context.Graph.Endpoints)
+        {
+            EndpointBranchSeedCorpus corpus = extractor.Extract(endpoint, state.Context.HostContext.Services);
+            if (corpus.HasAnySeeds || corpus.ParsedEnumTypes.Count > 0)
+            {
+                extracted[endpoint.EndpointId] = corpus;
+            }
+        }
+
+        state.Context.HostContext.Properties[IlBranchSeedExtractor.BranchSeedsPropertyKey] = extracted;
+        return extracted;
     }
 
     private static ulong NormalizeSeed(ulong seed) => seed == 0UL ? DefaultSeed : seed;

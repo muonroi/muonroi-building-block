@@ -427,7 +427,11 @@ public sealed class ResourceValuePool(ILogger? logger = null)
                 {
                     candidates.Add((prop.Name, scalar, 4 + depthOffset));
                 }
-                else if (string.Equals(prop.Name, "code", StringComparison.OrdinalIgnoreCase))
+                else if (string.Equals(prop.Name, "code", StringComparison.OrdinalIgnoreCase)
+                    || (prop.Name.EndsWith("Key", StringComparison.OrdinalIgnoreCase)
+                        && !prop.Name.Contains("signing", StringComparison.OrdinalIgnoreCase)
+                        && !prop.Name.Contains("public", StringComparison.OrdinalIgnoreCase)
+                        && !prop.Name.Contains("secret", StringComparison.OrdinalIgnoreCase)))
                 {
                     candidates.Add((prop.Name, scalar, 5 + depthOffset));
                 }

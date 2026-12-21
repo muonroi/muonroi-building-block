@@ -1102,7 +1102,7 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 {
                     genericContainerHelper
                         .MakeGenericMethod(ctxType)
-                        .Invoke(null, [services, providerName, _containerConnectionString]);
+                        .Invoke(null, [services, providerName, _containerConnectionString, SecurityOptions.RequireRealDatabaseContainer]);
                 }
             }
 
@@ -1152,12 +1152,25 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     private static void ReplaceDbContextWithContainerProvider<TDbContext>(
         IServiceCollection services,
         string providerName,
-        string connectionString)
+        string connectionString,
+        bool requireRealDatabaseContainer)
         where TDbContext : DbContext
     {
         MethodInfo? providerExtension = FindRelationalUseExtension(providerName);
         if (providerExtension is null)
         {
+            NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogWarning(
+                "[MuonroiSecurityWebAppFactory] Could not locate EF Core relational extension method for provider '{ProviderName}' while rebinding DbContext '{DbContextType}'.",
+                providerName,
+                typeof(TDbContext).FullName);
+
+            if (requireRealDatabaseContainer)
+            {
+                throw new InvalidOperationException(
+                    $"Could not locate the EF Core '{providerName}' Use*() extension method to rebind '{typeof(TDbContext).Name}' to the ephemeral database container. " +
+                    "Ensure the matching EF Core provider package (e.g., Npgsql.EntityFrameworkCore.PostgreSQL or Microsoft.EntityFrameworkCore.SqlServer) is present in the test output directory.");
+            }
+
             return;
         }
 
@@ -1189,7 +1202,7 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         services.TryAddScoped<TDbContext>();
     }
 
-    private static MethodInfo? FindRelationalUseExtension(string providerName)
+    internal static MethodInfo? FindRelationalUseExtension(string providerName)
     {
         (string AssemblyName, string TypeName, string MethodName)[] candidates = providerName switch
         {
@@ -1211,8 +1224,7 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
         foreach ((string assemblyName, string typeName, string methodName) in candidates)
         {
-            Assembly? asm = AppDomain.CurrentDomain.GetAssemblies()
-                .FirstOrDefault(a => string.Equals(a.GetName().Name, assemblyName, StringComparison.OrdinalIgnoreCase));
+            Assembly? asm = TryLoadOptionalAssembly(assemblyName);
 
             Type? extType = asm?.GetType(typeName, throwOnError: false);
             if (extType is null)

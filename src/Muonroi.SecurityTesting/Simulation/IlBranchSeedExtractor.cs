@@ -24,6 +24,10 @@ public sealed class EndpointBranchSeedCorpus
     public IReadOnlyDictionary<string, IReadOnlyList<string>> EnumSeedsByField { get; init; } =
         new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Gets enum member names for enum types parsed dynamically in IL (for example <c>Enum.TryParse&lt;TEnum&gt;</c>), keyed by enum type name.</summary>
+    public IReadOnlyDictionary<string, IReadOnlyList<string>> ParsedEnumTypes { get; init; } =
+        new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Gets the number of IL method bodies inspected while building this corpus.</summary>
     public int InspectedMethodCount { get; init; }
 
@@ -119,6 +123,7 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
         HashSet<long> numericSeeds = [];
         HashSet<double> decimalSeeds = [];
         Dictionary<string, IReadOnlyList<string>> enumSeedsByField = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, IReadOnlyList<string>> parsedEnumTypes = new(StringComparer.OrdinalIgnoreCase);
         HashSet<MethodBase> visitedMethods = [];
 
         // 1. Inspect controller action method (MVC) or Minimal API delegate MethodInfo (EndpointDataSource)
@@ -126,7 +131,7 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
             ?? ResolveMinimalApiMethod(endpoint, serviceProvider);
         if (actionMethod is not null)
         {
-            InspectMethodGraph(actionMethod, depth: 0, visitedMethods, stringSeeds, numericSeeds, decimalSeeds);
+            InspectMethodGraph(actionMethod, depth: 0, visitedMethods, stringSeeds, numericSeeds, decimalSeeds, parsedEnumTypes);
         }
 
         // 2. Inspect MediatR IRequestHandler<TRequest, TResponse>.Handle implementation (if present)
@@ -134,7 +139,7 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
         {
             foreach (MethodInfo handlerMethod in ResolveMediatorHandlerMethods(endpoint.Mediator.RequestTypeName, serviceProvider))
             {
-                InspectMethodGraph(handlerMethod, depth: 0, visitedMethods, stringSeeds, numericSeeds, decimalSeeds);
+                InspectMethodGraph(handlerMethod, depth: 0, visitedMethods, stringSeeds, numericSeeds, decimalSeeds, parsedEnumTypes);
             }
         }
 
@@ -163,6 +168,7 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
             NumericSeeds = orderedNumbers,
             DecimalSeeds = orderedDecimals,
             EnumSeedsByField = enumSeedsByField,
+            ParsedEnumTypes = parsedEnumTypes,
             InspectedMethodCount = visitedMethods.Count
         };
     }
@@ -173,7 +179,8 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
         HashSet<MethodBase> visited,
         HashSet<string> stringSeeds,
         HashSet<long> numericSeeds,
-        HashSet<double> decimalSeeds)
+        HashSet<double> decimalSeeds,
+        Dictionary<string, IReadOnlyList<string>> parsedEnumTypes)
     {
         if (depth > MaxHelperCallDepth || !visited.Add(method))
         {
@@ -189,7 +196,7 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
                 BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
             if (moveNext is not null)
             {
-                InspectMethodGraph(moveNext, depth, visited, stringSeeds, numericSeeds, decimalSeeds);
+                InspectMethodGraph(moveNext, depth, visited, stringSeeds, numericSeeds, decimalSeeds, parsedEnumTypes);
             }
         }
 
@@ -233,13 +240,14 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
             stringSeeds,
             numericSeeds,
             decimalSeeds,
+            parsedEnumTypes,
             calledHelpers);
 
         if (depth < MaxHelperCallDepth)
         {
             foreach (MethodBase helper in calledHelpers)
             {
-                InspectMethodGraph(helper, depth + 1, visited, stringSeeds, numericSeeds, decimalSeeds);
+                InspectMethodGraph(helper, depth + 1, visited, stringSeeds, numericSeeds, decimalSeeds, parsedEnumTypes);
             }
         }
     }
@@ -253,6 +261,7 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
         HashSet<string> stringSeeds,
         HashSet<long> numericSeeds,
         HashSet<double> decimalSeeds,
+        Dictionary<string, IReadOnlyList<string>> parsedEnumTypes,
         List<MethodBase> calledHelpers)
     {
         Type? rootOwnerType = ResolveEnclosingNonStateMachineType(declaringType);
@@ -397,7 +406,7 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
 
                     int methodToken = BinaryPrimitives.ReadInt32LittleEndian(il.AsSpan(offset, 4));
                     offset += 4;
-                    TryRecordHelperMethod(module, methodToken, genericTypeArgs, genericMethodArgs, rootOwnerType, calledHelpers);
+                    TryRecordHelperMethod(module, methodToken, genericTypeArgs, genericMethodArgs, rootOwnerType, stringSeeds, parsedEnumTypes, calledHelpers);
                     break;
 
                 // switch <uint32 count> <count * int32>
@@ -457,13 +466,10 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
         Type[] genericTypeArgs,
         Type[] genericMethodArgs,
         Type? rootOwnerType,
+        HashSet<string> stringSeeds,
+        Dictionary<string, IReadOnlyList<string>> parsedEnumTypes,
         List<MethodBase> calledHelpers)
     {
-        if (rootOwnerType is null)
-        {
-            return;
-        }
-
         try
         {
             MethodBase? resolved = module.ResolveMethod(metadataToken, genericTypeArgs, genericMethodArgs);
@@ -472,8 +478,29 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
                 return;
             }
 
-            if (resolved.DeclaringType == rootOwnerType
-                || resolved.DeclaringType.DeclaringType == rootOwnerType)
+            // Capture enum types dynamically parsed via Enum.TryParse<TEnum> / Enum.Parse<TEnum>
+            if (resolved.IsGenericMethod)
+            {
+                foreach (Type genericArg in resolved.GetGenericArguments())
+                {
+                    if (genericArg.IsEnum)
+                    {
+                        string[] names = Enum.GetNames(genericArg);
+                        if (names.Length > 0)
+                        {
+                            parsedEnumTypes[genericArg.Name] = names;
+                            foreach (string enumName in names)
+                            {
+                                stringSeeds.Add(enumName);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (rootOwnerType is not null
+                && (resolved.DeclaringType == rootOwnerType
+                    || resolved.DeclaringType.DeclaringType == rootOwnerType))
             {
                 calledHelpers.Add(resolved);
             }
