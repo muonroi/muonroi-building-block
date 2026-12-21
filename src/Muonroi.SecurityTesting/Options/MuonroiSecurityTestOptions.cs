@@ -144,4 +144,30 @@ public sealed class MuonroiSecurityTestOptions
     /// Defaults to <see langword="false"/>.
     /// </summary>
     public bool GlobalAuthMiddlewareEnabled { get; set; }
+
+    /// <summary>
+    /// Gets the list of custom <see cref="ISecurityAttackScenario"/> probes (for example domain race conditions,
+    /// privilege escalation, or workflow checks) executed during Phase 6 of the audit.
+    /// </summary>
+    public IList<ISecurityAttackScenario> CustomScenarios { get; } = [];
+
+    /// <summary>
+    /// Gets or sets a value indicating whether built-in OSS business-logic attack packs
+    /// (<c>WebhookForgeryAndReplayScenario</c> / <c>MSEC203</c> and <c>BulkAmplificationAndRateLimitScenario</c> / <c>MSEC205</c>)
+    /// execute automatically against matching endpoints.
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableBuiltInBusinessLogicPacks { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets the default simultaneous concurrency burst size used by race-condition attack probes (<c>MSEC201</c>).
+    /// Defaults to <c>8</c>.
+    /// </summary>
+    public int RaceConditionBurstSize { get; set; } = 8;
+
+    /// <summary>
+    /// Gets or sets the number of items sent in a single bulk/batch amplification probe (<c>MSEC205</c>).
+    /// Defaults to <c>250</c>.
+    /// </summary>
+    public int BulkAmplificationItemCount { get; set; } = 250;
 }

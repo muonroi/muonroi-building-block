@@ -1,0 +1,531 @@
+using System.Collections;
+
+namespace Muonroi.SecurityTesting.Scenarios;
+
+/// <summary>
+/// Built-in OSS business-logic security pack (<c>MSEC205</c>) that detects explicit batch/bulk <c>POST</c>/<c>PUT</c>
+/// endpoints (<c>/batch</c>, <c>/bulk</c>, <c>/import</c>, <c>/mass</c>) and sends an oversized batch payload to verify
+/// that unbounded batch sizes are rejected with HTTP <c>4xx</c> rather than accepted (<c>2xx</c>) or crashing (<c>5xx</c>).
+/// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
+public sealed class BulkAmplificationAndRateLimitScenario : ISecurityAttackScenario
+{
+    private static readonly Regex RoutePlaceholderRegex = new(
+        @"\{(\*{1,2})?([^}:?*=]+)(?::([^}?=]+))?(\?)?(?:=[^}]+)?\}",
+        RegexOptions.Compiled);
+
+    private static readonly HashSet<string> BatchRouteSegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "batch",
+        "bulk",
+        "import",
+        "mass"
+    };
+
+    private static readonly string[] PreferredCollectionPropertyNames =
+    [
+        "items",
+        "records",
+        "entries",
+        "orders",
+        "requests",
+        "rows",
+        "data",
+        "batch"
+    ];
+
+    private readonly int _itemCount;
+    private readonly ILogger<BulkAmplificationAndRateLimitScenario>? _logger;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="BulkAmplificationAndRateLimitScenario"/> class.
+    /// </summary>
+    /// <param name="itemCount">Number of items to include in the bulk amplification payload. Defaults to <c>250</c>.</param>
+    /// <param name="logger">Optional structured logger.</param>
+    public BulkAmplificationAndRateLimitScenario(
+        int itemCount = 250,
+        ILogger<BulkAmplificationAndRateLimitScenario>? logger = null)
+    {
+        _itemCount = Math.Max(1, itemCount);
+        _logger = logger;
+    }
+
+    /// <inheritdoc />
+    public string Name => "BulkAmplificationAndRateLimitPack";
+
+    /// <inheritdoc />
+    public string RuleId => MSecurityRuleIds.MSEC205;
+
+    /// <inheritdoc />
+    public async Task<SecurityScenarioResult> ExecuteAsync(
+        SecurityScenarioContext context,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+
+        ILogger logger = _logger
+            ?? context.HostContext.Services.GetService<ILogger<BulkAmplificationAndRateLimitScenario>>()
+            ?? (ILogger)NullLogger<BulkAmplificationAndRateLimitScenario>.Instance;
+
+        List<MSecurityFinding> findings = [];
+        int probesExecuted = 0;
+
+        foreach (MApiSecurityEndpointNode endpoint in context.Graph.Endpoints)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (!IsBatchEndpointCandidate(endpoint))
+            {
+                continue;
+            }
+
+            string probeUrl = BuildProbeUrl(endpoint);
+            string payloadJson = BuildBulkPayloadJson(endpoint, _itemCount);
+            HttpMethod method = new(endpoint.Transport.HttpMethod);
+
+            using HttpRequestMessage? request = await context
+                .CreateAuthenticatedRequestAsync(
+                    method,
+                    probeUrl,
+                    SecurityPersonaDescriptor.AuthorizedOwner,
+                    endpoint,
+                    payloadJson,
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            if (request is null)
+            {
+                continue;
+            }
+
+            probesExecuted++;
+
+            try
+            {
+                using HttpResponseMessage response = await context.Client
+                    .SendAsync(request, cancellationToken)
+                    .ConfigureAwait(false);
+
+                int statusCode = (int)response.StatusCode;
+                if (statusCode is >= 200 and <= 299)
+                {
+                    string body = await response.Content
+                        .ReadAsStringAsync(cancellationToken)
+                        .ConfigureAwait(false);
+                    string snippet = body.Length <= 200 ? body : body[..200] + "...";
+
+                    findings.Add(new MSecurityFinding
+                    {
+                        RuleId = MSecurityRuleIds.MSEC205,
+                        Severity = MSecuritySeverity.High,
+                        OwaspApiCategory = "API4:2023",
+                        OwaspTop10Category = "A04:2025",
+                        CweId = "CWE-770",
+                        EndpointId = endpoint.EndpointId,
+                        LocationType = endpoint.Transport.ControllerTypeName ?? nameof(BulkAmplificationAndRateLimitScenario),
+                        LocationMember = endpoint.Transport.ActionMethodName ?? Name,
+                        Message = $"Batch/bulk endpoint '{endpoint.EndpointId}' accepted an unbounded {_itemCount}-item payload with HTTP {statusCode} ({response.StatusCode}). Enforce an explicit maximum batch item limit.",
+                        Evidence = $"ProbeUrl={probeUrl}; ItemCount={_itemCount}; Status=HTTP {statusCode} ({response.StatusCode}); Body={snippet}",
+                        IsRuntimeFinding = true,
+                        IsSuppressedByBaseline = false
+                    });
+                }
+                else if (statusCode >= 500)
+                {
+                    string body = await response.Content
+                        .ReadAsStringAsync(cancellationToken)
+                        .ConfigureAwait(false);
+                    string snippet = body.Length <= 200 ? body : body[..200] + "...";
+
+                    findings.Add(new MSecurityFinding
+                    {
+                        RuleId = MSecurityRuleIds.MSEC205,
+                        Severity = MSecuritySeverity.High,
+                        OwaspApiCategory = "API4:2023",
+                        OwaspTop10Category = "A04:2025",
+                        CweId = "CWE-770",
+                        EndpointId = endpoint.EndpointId,
+                        LocationType = endpoint.Transport.ControllerTypeName ?? nameof(BulkAmplificationAndRateLimitScenario),
+                        LocationMember = endpoint.Transport.ActionMethodName ?? Name,
+                        Message = $"Batch/bulk endpoint '{endpoint.EndpointId}' crashed with HTTP {statusCode} ({response.StatusCode}) under a {_itemCount}-item bulk amplification payload.",
+                        Evidence = $"ProbeUrl={probeUrl}; ItemCount={_itemCount}; Status=HTTP {statusCode} ({response.StatusCode}); Body={snippet}",
+                        IsRuntimeFinding = true,
+                        IsSuppressedByBaseline = false
+                    });
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(
+                    ex,
+                    "[BulkAmplificationAndRateLimitScenario] Bulk amplification probe threw {ExceptionType} on {EndpointId} ({ProbeUrl}): {Message}",
+                    ex.GetType().Name,
+                    endpoint.EndpointId,
+                    probeUrl,
+                    ex.Message);
+
+                findings.Add(new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC205,
+                    Severity = MSecuritySeverity.High,
+                    OwaspApiCategory = "API4:2023",
+                    OwaspTop10Category = "A04:2025",
+                    CweId = "CWE-770",
+                    EndpointId = endpoint.EndpointId,
+                    LocationType = endpoint.Transport.ControllerTypeName ?? nameof(BulkAmplificationAndRateLimitScenario),
+                    LocationMember = endpoint.Transport.ActionMethodName ?? Name,
+                    Message = $"Batch/bulk endpoint '{endpoint.EndpointId}' threw unhandled {ex.GetType().Name} under a {_itemCount}-item bulk amplification payload.",
+                    Evidence = $"ProbeUrl={probeUrl}; ItemCount={_itemCount}; Exception={ex.GetType().Name}: {ex.Message}",
+                    IsRuntimeFinding = true,
+                    IsSuppressedByBaseline = false
+                });
+            }
+        }
+
+        return new SecurityScenarioResult
+        {
+            Findings = findings,
+            ProbesExecuted = probesExecuted
+        };
+    }
+
+    internal static bool IsBatchEndpointCandidate(MApiSecurityEndpointNode endpoint)
+    {
+        if (!string.Equals(endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(endpoint.Transport.HttpMethod, "PUT", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string route = endpoint.Transport.RouteTemplate ?? string.Empty;
+        string[] segments = route.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        foreach (string segment in segments)
+        {
+            if (BatchRouteSegments.Contains(segment))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static string BuildBulkPayloadJson(MApiSecurityEndpointNode endpoint, int itemCount)
+    {
+        Type? bodyType = ResolveType(endpoint.Transport.RequestBodyTypeName);
+
+        if (bodyType is null || bodyType == typeof(object) || bodyType == typeof(JsonElement) || bodyType == typeof(JsonNode))
+        {
+            return BuildJsonArray(elementType: null, itemCount).ToJsonString();
+        }
+
+        if (TryGetCollectionElementType(bodyType, out Type? directElementType))
+        {
+            return BuildJsonArray(directElementType, itemCount).ToJsonString();
+        }
+
+        PropertyInfo[] properties = bodyType.GetProperties(BindingFlags.Public | BindingFlags.Instance);
+        PropertyInfo? collectionProperty = FindBatchCollectionProperty(properties);
+        if (collectionProperty is not null
+            && TryGetCollectionElementType(collectionProperty.PropertyType, out Type? nestedElementType))
+        {
+            JsonObject wrapper = new();
+            foreach (PropertyInfo prop in properties)
+            {
+                if (!prop.CanRead || !prop.CanWrite)
+                {
+                    continue;
+                }
+
+                string jsonName = ResolveJsonPropertyName(prop);
+                if (prop == collectionProperty)
+                {
+                    wrapper[jsonName] = BuildJsonArray(nestedElementType, itemCount);
+                }
+                else
+                {
+                    wrapper[jsonName] = BuildSampleValue(prop.PropertyType, 0, depth: 0);
+                }
+            }
+
+            return wrapper.ToJsonString();
+        }
+
+        return BuildJsonArray(elementType: null, itemCount).ToJsonString();
+    }
+
+    private static PropertyInfo? FindBatchCollectionProperty(PropertyInfo[] properties)
+    {
+        List<PropertyInfo> collectionProperties = [];
+        foreach (PropertyInfo prop in properties)
+        {
+            if (prop.CanRead && prop.CanWrite && TryGetCollectionElementType(prop.PropertyType, out _))
+            {
+                collectionProperties.Add(prop);
+            }
+        }
+
+        if (collectionProperties.Count == 0)
+        {
+            return null;
+        }
+
+        foreach (string preferred in PreferredCollectionPropertyNames)
+        {
+            PropertyInfo? match = collectionProperties.FirstOrDefault(p =>
+                string.Equals(p.Name, preferred, StringComparison.OrdinalIgnoreCase));
+            if (match is not null)
+            {
+                return match;
+            }
+        }
+
+        return collectionProperties[0];
+    }
+
+    private static JsonArray BuildJsonArray(Type? elementType, int itemCount)
+    {
+        JsonArray array = new();
+        for (int i = 0; i < itemCount; i++)
+        {
+            array.Add(BuildSampleValue(elementType, i, depth: 0));
+        }
+
+        return array;
+    }
+
+    private static JsonNode? BuildSampleValue(Type? type, int index, int depth)
+    {
+        if (type is null || type == typeof(object) || type == typeof(JsonElement) || type == typeof(JsonNode))
+        {
+            return new JsonObject
+            {
+                ["id"] = index + 1,
+                ["name"] = $"bulk-item-{index + 1}",
+                ["quantity"] = 1
+            };
+        }
+
+        Type effectiveType = Nullable.GetUnderlyingType(type) ?? type;
+
+        if (effectiveType == typeof(string))
+        {
+            return JsonValue.Create($"bulk-item-{index + 1}");
+        }
+
+        if (effectiveType == typeof(bool))
+        {
+            return JsonValue.Create(true);
+        }
+
+        if (effectiveType == typeof(int) || effectiveType == typeof(short) || effectiveType == typeof(byte))
+        {
+            return JsonValue.Create(index + 1);
+        }
+
+        if (effectiveType == typeof(long))
+        {
+            return JsonValue.Create((long)(index + 1));
+        }
+
+        if (effectiveType == typeof(decimal))
+        {
+            return JsonValue.Create(10.00m);
+        }
+
+        if (effectiveType == typeof(double) || effectiveType == typeof(float))
+        {
+            return JsonValue.Create(10.0d);
+        }
+
+        if (effectiveType == typeof(Guid))
+        {
+            return JsonValue.Create(Guid.NewGuid());
+        }
+
+        if (effectiveType == typeof(DateTime))
+        {
+            return JsonValue.Create(DateTime.UtcNow);
+        }
+
+        if (effectiveType == typeof(DateTimeOffset))
+        {
+            return JsonValue.Create(DateTimeOffset.UtcNow);
+        }
+
+        if (effectiveType.IsEnum)
+        {
+            Array values = Enum.GetValues(effectiveType);
+            object? firstValue = values.Length > 0 ? values.GetValue(0) : 0;
+            return JsonValue.Create(firstValue?.ToString() ?? "0");
+        }
+
+        if (TryGetCollectionElementType(effectiveType, out Type? innerElementType))
+        {
+            JsonArray nested = new();
+            if (depth < 2)
+            {
+                nested.Add(BuildSampleValue(innerElementType, index, depth + 1));
+            }
+
+            return nested;
+        }
+
+        JsonObject obj = new();
+        if (depth >= 2)
+        {
+            return obj;
+        }
+
+        foreach (PropertyInfo prop in effectiveType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (!prop.CanRead || !prop.CanWrite)
+            {
+                continue;
+            }
+
+            string jsonName = ResolveJsonPropertyName(prop);
+            obj[jsonName] = BuildSampleValue(prop.PropertyType, index, depth + 1);
+        }
+
+        return obj;
+    }
+
+    private static string ResolveJsonPropertyName(PropertyInfo property)
+    {
+        JsonPropertyNameAttribute? attr = property.GetCustomAttribute<JsonPropertyNameAttribute>(inherit: true);
+        if (attr is not null && !string.IsNullOrWhiteSpace(attr.Name))
+        {
+            return attr.Name;
+        }
+
+        string name = property.Name;
+        return name.Length == 0
+            ? name
+            : char.ToLowerInvariant(name[0]) + name[1..];
+    }
+
+    private static bool TryGetCollectionElementType(Type type, out Type? elementType)
+    {
+        elementType = null;
+        if (type == typeof(string) || type == typeof(byte[]))
+        {
+            return false;
+        }
+
+        if (type.IsArray)
+        {
+            elementType = type.GetElementType();
+            return true;
+        }
+
+        if (type.IsGenericType)
+        {
+            Type genericDef = type.GetGenericTypeDefinition();
+            if (genericDef == typeof(Dictionary<,>)
+                || genericDef == typeof(IDictionary<,>)
+                || genericDef == typeof(IReadOnlyDictionary<,>))
+            {
+                return false;
+            }
+
+            if (genericDef == typeof(IEnumerable<>)
+                || genericDef == typeof(ICollection<>)
+                || genericDef == typeof(IList<>)
+                || genericDef == typeof(IReadOnlyCollection<>)
+                || genericDef == typeof(IReadOnlyList<>)
+                || genericDef == typeof(List<>))
+            {
+                elementType = type.GetGenericArguments()[0];
+                return true;
+            }
+        }
+
+        foreach (Type iface in type.GetInterfaces())
+        {
+            if (iface.IsGenericType && iface.GetGenericTypeDefinition() == typeof(IEnumerable<>))
+            {
+                if (typeof(IDictionary).IsAssignableFrom(type))
+                {
+                    return false;
+                }
+
+                elementType = iface.GetGenericArguments()[0];
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static Type? ResolveType(string? typeName)
+    {
+        if (string.IsNullOrWhiteSpace(typeName))
+        {
+            return null;
+        }
+
+        Type? direct = Type.GetType(typeName, throwOnError: false);
+        if (direct is not null)
+        {
+            return direct;
+        }
+
+        return Type.GetType(
+            typeName,
+            assemblyResolver: static asmName =>
+                AppDomain.CurrentDomain.GetAssemblies()
+                    .FirstOrDefault(a => string.Equals(a.GetName().Name, asmName.Name, StringComparison.OrdinalIgnoreCase)),
+            typeResolver: static (assembly, name, ignoreCase) =>
+            {
+                if (assembly is not null)
+                {
+                    return assembly.GetType(name, throwOnError: false, ignoreCase: ignoreCase);
+                }
+
+                foreach (Assembly loaded in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    Type? candidate = loaded.GetType(name, throwOnError: false, ignoreCase: ignoreCase);
+                    if (candidate is not null)
+                    {
+                        return candidate;
+                    }
+                }
+
+                return null;
+            },
+            throwOnError: false);
+    }
+
+    private static string BuildProbeUrl(MApiSecurityEndpointNode endpoint)
+    {
+        Dictionary<string, string> routeParamTypes = endpoint.Transport.Parameters
+            .Where(static p => string.Equals(p.Source, "Route", StringComparison.OrdinalIgnoreCase))
+            .GroupBy(static p => p.Name, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static g => g.Key, static g => g.First().TypeName, StringComparer.OrdinalIgnoreCase);
+
+        string template = string.IsNullOrWhiteSpace(endpoint.Transport.RouteTemplate)
+            ? "/"
+            : endpoint.Transport.RouteTemplate;
+
+        return RoutePlaceholderRegex.Replace(template, match =>
+        {
+            string paramName = match.Groups[2].Value;
+            string constraint = match.Groups[3].Success ? match.Groups[3].Value : string.Empty;
+            routeParamTypes.TryGetValue(paramName, out string? paramType);
+
+            if (constraint.Contains("guid", StringComparison.OrdinalIgnoreCase)
+                || (paramType is not null && paramType.Contains("Guid", StringComparison.OrdinalIgnoreCase)))
+            {
+                return Guid.NewGuid().ToString("D");
+            }
+
+            return "1";
+        });
+    }
+}

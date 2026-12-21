@@ -10,10 +10,12 @@ namespace Muonroi.SecurityTesting.Enterprise.Execution;
 /// <param name="Findings">All deduplicated Enterprise runtime and IAST findings (<c>MSEC101</c>–<c>MSEC107</c>).</param>
 /// <param name="PersonaProbesExecuted">Total number of persona-based authentication, BFLA, BOLA, and Mass Assignment probes executed.</param>
 /// <param name="IastProbesExecuted">Total number of IAST SQL taint, SSRF, and sensitive-leak probes executed.</param>
+/// <param name="SeededEntityIds">Optional map of seeded entity identifiers collected during baseline seeding.</param>
 public sealed record StatefulCrudAttackRunSummary(
     IReadOnlyList<MSecurityFinding> Findings,
     int PersonaProbesExecuted,
-    int IastProbesExecuted);
+    int IastProbesExecuted,
+    IReadOnlyDictionary<string, string>? SeededEntityIds = null);
 
 /// <summary>
 /// Orchestrates stateful <see cref="ISecurityDataSeeder"/> and producer <c>POST</c> seeding followed by the complete
@@ -248,7 +250,7 @@ public sealed class StatefulCrudAttackRunner
         findings.AddRange(_sensitiveLeakSpy.Findings);
 
         IReadOnlyList<MSecurityFinding> deduplicated = DeduplicateFindings(findings);
-        return new StatefulCrudAttackRunSummary(deduplicated, personaProbes, iastProbes);
+        return new StatefulCrudAttackRunSummary(deduplicated, personaProbes, iastProbes, seededIds);
     }
 
     private async Task<Dictionary<string, string>> SeedBaselineEntitiesAsync(
@@ -1077,6 +1079,18 @@ public sealed class StatefulCrudAttackRunner
                 CapturedFindings: [.. scope.IastFindings],
                 WasSkipped: false);
         }
+    }
+
+    internal ISecurityAuthAdapter ResolveActiveAuthAdapter(ISecurityTestHostContext hostContext)
+    {
+        MGuard.NotNull(hostContext);
+        return ResolveAuthAdapter(hostContext, _options.Value);
+    }
+
+    internal SecurityAuditProfile ResolveEffectiveAuditProfile(ISecurityTestHostContext hostContext)
+    {
+        MGuard.NotNull(hostContext);
+        return ResolveAuditProfile(hostContext, _options.Value);
     }
 
     private ISecurityAuthAdapter ResolveAuthAdapter(

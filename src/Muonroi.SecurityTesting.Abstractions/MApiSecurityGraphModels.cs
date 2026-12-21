@@ -40,6 +40,21 @@ public static class MSecurityRuleIds
     /// <summary>Enterprise IAST Sink: Value of a <c>MTraceSensitiveAttribute</c> member leaked to HTTP response, log sink, trace store, or message bus.</summary>
     public const string MSEC107 = "MSEC107";
 
+    /// <summary>Business Logic: Concurrency race condition, double-spend, or quota bypass under simultaneous burst requests (TOCTOU).</summary>
+    public const string MSEC201 = "MSEC201";
+
+    /// <summary>Business Logic: Vertical/horizontal privilege escalation or unauthorized user/tenant impersonation.</summary>
+    public const string MSEC202 = "MSEC202";
+
+    /// <summary>Business Logic: Webhook or callback forgery, missing/invalid HMAC signature acceptance, or timestamp replay acceptance.</summary>
+    public const string MSEC203 = "MSEC203";
+
+    /// <summary>Business Logic: Workflow state-machine skipping or duplicate terminal state transition acceptance.</summary>
+    public const string MSEC204 = "MSEC204";
+
+    /// <summary>Business Logic: Unbounded batch amplification, bulk array DoS, or missing rate-limiting on sensitive endpoints.</summary>
+    public const string MSEC205 = "MSEC205";
+
     /// <summary>
     /// Determines whether a finding with the specified rule ID and runtime classification is eligible
     /// for temporary suppression in <c>security-baseline.json</c>.
@@ -480,6 +495,9 @@ public sealed class MSecurityCoverageAxisReport
 
     /// <summary>Gets or sets the number of IAST canary taint and sink verification probes executed.</summary>
     public int IastProbesExecuted { get; set; }
+
+    /// <summary>Gets or sets the number of business-logic attack scenario probes executed (<c>MSEC201</c>–<c>MSEC205</c> and custom scenarios).</summary>
+    public int BusinessLogicProbesExecuted { get; set; }
 }
 
 /// <summary>
@@ -571,6 +589,9 @@ public sealed class MSecurityEnterpriseRunResult
 
     /// <summary>Gets or sets the count of IAST sink probes executed.</summary>
     public int IastProbesExecuted { get; set; }
+
+    /// <summary>Gets or sets the count of business-logic scenario probes executed.</summary>
+    public int BusinessLogicProbesExecuted { get; set; }
 
     /// <summary>Gets or sets the written compliance evidence pack file path, if enabled.</summary>
     public string? EvidencePackFilePath { get; set; }

@@ -2,14 +2,16 @@ using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Reporting;
 using Muonroi.SecurityTesting.Runtime;
 using Muonroi.SecurityTesting.Scanner;
+using Muonroi.SecurityTesting.Scenarios;
 using Muonroi.SecurityTesting.StaticAudit;
 
 namespace Muonroi.SecurityTesting;
 
 /// <summary>
-/// Orchestrates end-to-end OSS and optional Enterprise security auditing across five phases:
+/// Orchestrates end-to-end OSS and optional Enterprise security auditing across six execution phases:
 /// anatomy scanning, static policy evaluation, baseline suppression, 1-at-a-time boundary mutation probing,
-/// optional <see cref="ISecuritySuiteEnterprisePlugin"/> execution, and SARIF v2.1.0 report export.
+/// optional <see cref="ISecuritySuiteEnterprisePlugin"/> execution, business-logic attack scenarios
+/// (<c>MSEC201</c>–<c>MSEC205</c> and custom scenarios), and SARIF v2.1.0 report export.
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
@@ -17,6 +19,7 @@ public sealed class SecurityAuditOrchestrator
 {
     private const string AuditProfilePropertyKey = "Muonroi.SecurityTesting.AuditProfile";
     private const string AuthAdapterPropertyKey = "Muonroi.SecurityTesting.AuthAdapter";
+    private const string SeededEntityIdsPropertyKey = "Muonroi.EnterpriseSecurity.SeededEntityIds";
 
     private static readonly Regex RoutePlaceholderRegex = new(
         @"\{(\*{1,2})?([^}:?*=]+)(?::([^}?=]+))?(\?)?(?:=[^}]+)?\}",
@@ -125,6 +128,7 @@ public sealed class SecurityAuditOrchestrator
         // 5. Optional Enterprise plugin (7-persona BOLA/BFLA, Mass Assignment, IAST sinks, Evidence Pack)
         int personaProbesExecuted = 0;
         int iastProbesExecuted = 0;
+        int enterpriseBusinessLogicProbes = 0;
         string? evidencePackPath = null;
         string? evidencePackSha256 = null;
 
@@ -144,10 +148,22 @@ public sealed class SecurityAuditOrchestrator
                 allFindings.AddRange(enterpriseResult.Findings);
                 personaProbesExecuted = enterpriseResult.PersonaProbesExecuted;
                 iastProbesExecuted = enterpriseResult.IastProbesExecuted;
+                enterpriseBusinessLogicProbes = enterpriseResult.BusinessLogicProbesExecuted;
                 evidencePackPath = enterpriseResult.EvidencePackFilePath;
                 evidencePackSha256 = enterpriseResult.EvidencePackSha256;
             }
         }
+
+        // 6. Business-Logic Attack Scenarios (custom DSL scenarios, DI-registered scenarios, and built-in OSS packs)
+        int ossScenarioProbes = await ExecuteBusinessLogicScenariosAsync(
+                hostContext,
+                graph,
+                effectiveOptions,
+                allFindings,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        int businessLogicProbesExecuted = enterpriseBusinessLogicProbes + ossScenarioProbes;
 
         MSecurityAuditReport report = new()
         {
@@ -160,13 +176,14 @@ public sealed class SecurityAuditOrchestrator
                 BoundaryMutationsExecuted = boundaryMutationsExecuted,
                 UnhandledServerErrors = unhandledServerErrors,
                 PersonaProbesExecuted = personaProbesExecuted,
-                IastProbesExecuted = iastProbesExecuted
+                IastProbesExecuted = iastProbesExecuted,
+                BusinessLogicProbesExecuted = businessLogicProbesExecuted
             },
             EvidencePackFilePath = evidencePackPath,
             EvidencePackSha256 = evidencePackSha256
         };
 
-        // 6. Export SARIF v2.1.0 report if requested
+        // 7. Export SARIF v2.1.0 report if requested
         if (!string.IsNullOrWhiteSpace(effectiveOptions.SarifOutputPath))
         {
             await _sarifWriter
@@ -181,6 +198,106 @@ public sealed class SecurityAuditOrchestrator
             report.HasBlockingFailures);
 
         return report;
+    }
+
+    private async Task<int> ExecuteBusinessLogicScenariosAsync(
+        ISecurityTestHostContext hostContext,
+        MApiSecurityGraph graph,
+        MuonroiSecurityTestOptions effectiveOptions,
+        List<MSecurityFinding> allFindings,
+        CancellationToken cancellationToken)
+    {
+        List<ISecurityAttackScenario> scenarios = [];
+        HashSet<string> seenScenarioNames = new(StringComparer.OrdinalIgnoreCase);
+
+        void AddScenarioIfUnique(ISecurityAttackScenario? scenario)
+        {
+            if (scenario is null || string.IsNullOrWhiteSpace(scenario.Name))
+            {
+                return;
+            }
+
+            if (seenScenarioNames.Add(scenario.Name))
+            {
+                scenarios.Add(scenario);
+            }
+        }
+
+        foreach (ISecurityAttackScenario customScenario in effectiveOptions.CustomScenarios)
+        {
+            AddScenarioIfUnique(customScenario);
+        }
+
+        foreach (ISecurityAttackScenario registeredScenario in hostContext.Services.GetServices<ISecurityAttackScenario>())
+        {
+            AddScenarioIfUnique(registeredScenario);
+        }
+
+        if (effectiveOptions.EnableBuiltInBusinessLogicPacks)
+        {
+            AddScenarioIfUnique(new WebhookForgeryAndReplayScenario());
+            AddScenarioIfUnique(new BulkAmplificationAndRateLimitScenario(effectiveOptions.BulkAmplificationItemCount));
+        }
+
+        if (scenarios.Count == 0)
+        {
+            return 0;
+        }
+
+        IReadOnlyDictionary<string, string> seededEntityIds =
+            hostContext.Properties.TryGetValue(SeededEntityIdsPropertyKey, out object? rawSeeded)
+            && rawSeeded is IReadOnlyDictionary<string, string> typedSeeded
+                ? typedSeeded
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        ISecurityAuthAdapter? activeAuthAdapter = effectiveOptions.AuthAdapter
+            ?? hostContext.Services.GetService<ISecurityAuthAdapter>();
+
+        using HttpClient scenarioClient = hostContext.CreateClient();
+        SecurityScenarioContext scenarioContext = new()
+        {
+            HostContext = hostContext,
+            Graph = graph,
+            Client = scenarioClient,
+            AuthAdapter = activeAuthAdapter,
+            Profile = effectiveOptions.Profile,
+            SeededEntityIds = seededEntityIds
+        };
+
+        int totalProbesExecuted = 0;
+
+        foreach (ISecurityAttackScenario scenario in scenarios)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            try
+            {
+                SecurityScenarioResult result = await scenario
+                    .ExecuteAsync(scenarioContext, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (result is not null)
+                {
+                    allFindings.AddRange(result.Findings);
+                    totalProbesExecuted += result.ProbesExecuted;
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "[SecurityAuditOrchestrator] Business-logic attack scenario '{ScenarioName}' ({RuleId}) failed: {Message}",
+                    scenario.Name,
+                    scenario.RuleId,
+                    ex.Message);
+            }
+        }
+
+        return totalProbesExecuted;
     }
 
     private async Task VerifyStaticMissingAuthBehaviorallyAsync(

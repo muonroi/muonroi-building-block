@@ -115,4 +115,18 @@ public sealed class EnterpriseSecurityAuditOptions
     /// Defaults to <see langword="true"/>.
     /// </summary>
     public bool EnableCookieSecurityHygieneChecks { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the built-in Enterprise business-logic attack scenario packs
+    /// (<c>MSEC201</c> concurrency race condition, <c>MSEC202</c> privilege escalation and impersonation,
+    /// and <c>MSEC204</c> workflow state-machine skipping) execute during an Enterprise audit run.
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableBusinessLogicScenarioPacks { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets the number of simultaneous requests launched during a <c>MSEC201</c> concurrency race-condition burst.
+    /// Values below <c>2</c> are clamped to <c>2</c> at execution time. Defaults to <c>8</c>.
+    /// </summary>
+    public int RaceConditionBurstSize { get; set; } = 8;
 }

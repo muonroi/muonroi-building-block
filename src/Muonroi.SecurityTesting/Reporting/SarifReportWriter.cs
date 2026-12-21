@@ -68,7 +68,8 @@ public sealed class SarifReportWriter
                         ["totalEndpoints"] = report.Coverage.TotalEndpoints,
                         ["boundaryMutationsExecuted"] = report.Coverage.BoundaryMutationsExecuted,
                         ["personaProbesExecuted"] = report.Coverage.PersonaProbesExecuted,
-                        ["iastProbesExecuted"] = report.Coverage.IastProbesExecuted
+                        ["iastProbesExecuted"] = report.Coverage.IastProbesExecuted,
+                        ["businessLogicProbesExecuted"] = report.Coverage.BusinessLogicProbesExecuted
                     }
                 }
             ]
@@ -286,7 +287,52 @@ public sealed class SarifReportWriter
             "error",
             "API3:2023",
             "A02:2025",
-            "CWE-200")
+            "CWE-200"),
+        CreateRule(
+            MSecurityRuleIds.MSEC201,
+            "BusinessLogicConcurrencyRaceCondition",
+            "Endpoint is vulnerable to concurrency race condition, double-spend, or quota bypass under simultaneous burst requests (TOCTOU).",
+            "State-mutating operations enforcing single-use tokens, quotas, balances, or inventory limits must use atomic synchronization, optimistic concurrency, or distributed locks to prevent time-of-check/time-of-use (TOCTOU) race conditions.",
+            "error",
+            "API6:2023",
+            "A04:2025",
+            "CWE-362"),
+        CreateRule(
+            MSecurityRuleIds.MSEC202,
+            "BusinessLogicPrivilegeEscalationOrImpersonation",
+            "Endpoint permitted vertical or horizontal privilege escalation or unauthorized user/tenant impersonation.",
+            "Endpoints must derive caller identity and privilege boundaries exclusively from verified authentication tokens and reject self-elevation or cross-principal impersonation attempts.",
+            "error",
+            "API5:2023",
+            "A01:2025",
+            "CWE-269"),
+        CreateRule(
+            MSecurityRuleIds.MSEC203,
+            "WebhookForgeryOrReplayAcceptance",
+            "Webhook or callback endpoint accepted an unsigned payload, forged HMAC signature, or stale replay timestamp.",
+            "Webhook and callback receivers must verify cryptographic HMAC signatures over the raw request body using constant-time comparison and enforce a narrow timestamp replay window.",
+            "error",
+            "API8:2023",
+            "A07:2025",
+            "CWE-345"),
+        CreateRule(
+            MSecurityRuleIds.MSEC204,
+            "WorkflowStateMachineSkippingOrDuplicateTransition",
+            "Endpoint permitted skipping mandatory workflow states or re-executing a terminal state transition.",
+            "Multi-step business workflows must enforce valid state-machine transitions server-side and reject out-of-order, skipped, or duplicate terminal transitions.",
+            "error",
+            "API6:2023",
+            "A04:2025",
+            "CWE-841"),
+        CreateRule(
+            MSecurityRuleIds.MSEC205,
+            "BulkAmplificationOrMissingRateLimit",
+            "Batch or bulk endpoint accepted an unbounded item payload or crashed with HTTP 5xx under bulk amplification.",
+            "Batch, bulk, and import endpoints must enforce explicit maximum item count limits, reject oversized arrays with HTTP 400/413/422/429, and apply rate-limiting to prevent resource exhaustion.",
+            "error",
+            "API4:2023",
+            "A04:2025",
+            "CWE-770")
     ];
 
     private static SarifReportingDescriptor CreateRule(

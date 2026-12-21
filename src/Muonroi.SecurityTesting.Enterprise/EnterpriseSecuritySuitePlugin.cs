@@ -3,12 +3,14 @@ using Muonroi.SecurityTesting.Enterprise.Execution;
 using Muonroi.SecurityTesting.Enterprise.Iast;
 using Muonroi.SecurityTesting.Enterprise.License;
 using Muonroi.SecurityTesting.Enterprise.Options;
+using Muonroi.SecurityTesting.Enterprise.Scenarios;
 
 namespace Muonroi.SecurityTesting.Enterprise;
 
 /// <summary>
 /// Commercial <see cref="ISecuritySuiteEnterprisePlugin"/> implementation coordinating license verification,
 /// stateful 7-persona BOLA/BFLA/Mass-Assignment runtime attacks, IAST sink verification (<c>MSEC101</c>–<c>MSEC107</c>),
+/// stateful business-logic attack scenario packs (<c>MSEC201</c>, <c>MSEC202</c>, <c>MSEC204</c>),
 /// and tamper-evident SHA-256 compliance evidence pack generation.
 /// </summary>
 public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlugin
@@ -19,6 +21,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
     private readonly DbCommandTaintInterceptor _dbInterceptor;
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
     private readonly IMLog<EnterpriseSecuritySuitePlugin>? _logger;
+    private readonly IReadOnlyList<ISecurityAttackScenario> _businessLogicPacks;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="EnterpriseSecuritySuitePlugin"/> class.
@@ -29,13 +32,19 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
     /// <param name="dbInterceptor">EF Core SQL command taint interceptor.</param>
     /// <param name="options">Enterprise security audit options.</param>
     /// <param name="logger">Optional structured Muonroi logger.</param>
+    /// <param name="raceConditionPack">Optional <c>MSEC201</c> concurrency race-condition scenario pack.</param>
+    /// <param name="privilegeEscalationPack">Optional <c>MSEC202</c> privilege-escalation and impersonation scenario pack.</param>
+    /// <param name="workflowStateMachinePack">Optional <c>MSEC204</c> workflow state-machine skipping scenario pack.</param>
     public EnterpriseSecuritySuitePlugin(
         ISecurityEnterpriseLicenseGate licenseGate,
         StatefulCrudAttackRunner attackRunner,
         SecurityComplianceEvidenceExporter evidenceExporter,
         DbCommandTaintInterceptor dbInterceptor,
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        IMLog<EnterpriseSecuritySuitePlugin>? logger = null)
+        IMLog<EnterpriseSecuritySuitePlugin>? logger = null,
+        ConcurrencyRaceConditionPack? raceConditionPack = null,
+        PrivilegeEscalationAndImpersonationPack? privilegeEscalationPack = null,
+        WorkflowStateMachineSkippingPack? workflowStateMachinePack = null)
     {
         _licenseGate = MGuard.NotNull(licenseGate);
         _attackRunner = MGuard.NotNull(attackRunner);
@@ -43,6 +52,12 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         _dbInterceptor = MGuard.NotNull(dbInterceptor);
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _logger = logger;
+        _businessLogicPacks =
+        [
+            raceConditionPack ?? new ConcurrencyRaceConditionPack(_options),
+            privilegeEscalationPack ?? new PrivilegeEscalationAndImpersonationPack(_options),
+            workflowStateMachinePack ?? new WorkflowStateMachineSkippingPack(_options)
+        ];
     }
 
     /// <inheritdoc />
@@ -65,14 +80,54 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             graph,
             cancellationToken);
 
+        IReadOnlyDictionary<string, string> seededEntityIds =
+            summary.SeededEntityIds ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        hostContext.Properties["Muonroi.EnterpriseSecurity.SeededEntityIds"] = seededEntityIds;
+
+        List<MSecurityFinding> allFindings = [.. summary.Findings];
+        int businessLogicProbesExecuted = 0;
+
+        EnterpriseSecurityAuditOptions cfg = _options.Value;
+        if (cfg.EnableBusinessLogicScenarioPacks)
+        {
+            ISecurityAuthAdapter activeAuthAdapter = _attackRunner.ResolveActiveAuthAdapter(hostContext);
+            SecurityAuditProfile effectiveProfile = _attackRunner.ResolveEffectiveAuditProfile(hostContext);
+
+            using HttpClient scenarioClient = hostContext.CreateClient();
+            SecurityScenarioContext scenarioContext = new()
+            {
+                HostContext = hostContext,
+                Graph = graph,
+                Client = scenarioClient,
+                AuthAdapter = activeAuthAdapter,
+                Profile = effectiveProfile,
+                TenantAId = cfg.TenantAId,
+                TenantBId = cfg.TenantBId,
+                UserAId = cfg.UserAId,
+                UserBId = cfg.UserBId,
+                SeededEntityIds = seededEntityIds
+            };
+
+            foreach (ISecurityAttackScenario pack in _businessLogicPacks)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                SecurityScenarioResult packResult = await pack.ExecuteAsync(scenarioContext, cancellationToken);
+                businessLogicProbesExecuted += packResult.ProbesExecuted;
+                if (packResult.Findings.Count > 0)
+                {
+                    allFindings.AddRange(packResult.Findings);
+                }
+            }
+        }
+
         string? evidencePackPath = null;
         string? evidencePackSha256 = null;
 
-        if (_options.Value.ExportComplianceEvidencePack)
+        if (cfg.ExportComplianceEvidencePack)
         {
             SecurityComplianceExportResult exportResult = await _evidenceExporter.ExportAsync(
                 graph,
-                summary.Findings,
+                allFindings,
                 summary.PersonaProbesExecuted,
                 summary.IastProbesExecuted,
                 cancellationToken);
@@ -83,23 +138,26 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
 
         hostContext.Properties["Muonroi.EnterpriseSecurity.PersonaProbesExecuted"] = summary.PersonaProbesExecuted;
         hostContext.Properties["Muonroi.EnterpriseSecurity.IastProbesExecuted"] = summary.IastProbesExecuted;
-        hostContext.Properties["Muonroi.EnterpriseSecurity.FindingCount"] = summary.Findings.Count;
+        hostContext.Properties["Muonroi.EnterpriseSecurity.BusinessLogicProbesExecuted"] = businessLogicProbesExecuted;
+        hostContext.Properties["Muonroi.EnterpriseSecurity.FindingCount"] = allFindings.Count;
         hostContext.Properties["Muonroi.EnterpriseSecurity.EvidencePackFilePath"] = evidencePackPath;
         hostContext.Properties["Muonroi.EnterpriseSecurity.EvidencePackSha256"] = evidencePackSha256;
 
         _logger?.Info(
-            "[EnterpriseSecuritySuitePlugin] Completed Enterprise audit for '{ApplicationName}': Endpoints={Endpoints}, PersonaProbes={PersonaProbes}, IastProbes={IastProbes}, Findings={Findings}",
+            "[EnterpriseSecuritySuitePlugin] Completed Enterprise audit for '{ApplicationName}': Endpoints={Endpoints}, PersonaProbes={PersonaProbes}, IastProbes={IastProbes}, BusinessLogicProbes={BusinessLogicProbes}, Findings={Findings}",
             graph.ApplicationName,
             graph.Endpoints.Count,
             summary.PersonaProbesExecuted,
             summary.IastProbesExecuted,
-            summary.Findings.Count);
+            businessLogicProbesExecuted,
+            allFindings.Count);
 
         return new MSecurityEnterpriseRunResult
         {
-            Findings = summary.Findings,
+            Findings = allFindings,
             PersonaProbesExecuted = summary.PersonaProbesExecuted,
             IastProbesExecuted = summary.IastProbesExecuted,
+            BusinessLogicProbesExecuted = businessLogicProbesExecuted,
             EvidencePackFilePath = evidencePackPath,
             EvidencePackSha256 = evidencePackSha256
         };
