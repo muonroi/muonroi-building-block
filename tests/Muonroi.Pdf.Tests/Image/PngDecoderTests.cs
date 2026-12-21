@@ -47,19 +47,21 @@ public sealed class PngDecoderTests
         result.Width.Should().Be(16);
         result.Height.Should().Be(16);
 
-        byte[] rawRgb = RoundTripPngToRawRgb(png, 16, 16);
+        (byte[] rawRgb, byte[]? alphaMask) = RoundTripPngWithAlpha(png, 16, 16);
         rawRgb.Length.Should().Be(16 * 16 * 3);
+        alphaMask.Should().NotBeNull("palette PNG with tRNS transparency must emit a real /SMask");
 
-        // Index 0 = red (#FF0000) with alpha=0 → composited onto white → should be (255,255,255)
-        rawRgb[0].Should().Be(255, "fully-transparent pixel composited onto white — R");
-        rawRgb[1].Should().Be(255, "fully-transparent pixel composited onto white — G");
-        rawRgb[2].Should().Be(255, "fully-transparent pixel composited onto white — B");
+        // Index 0 = red (#FF0000) with alpha=0 → RGB preserved as (255,0,0), /SMask alpha=0
+        rawRgb[0].Should().Be(255, "red channel preserved for /SMask compositing");
+        rawRgb[1].Should().Be(0,   "green channel preserved for /SMask compositing");
+        rawRgb[2].Should().Be(0,   "blue channel preserved for /SMask compositing");
+        alphaMask![0].Should().Be(0, "fully-transparent index-0 pixel has /SMask alpha=0");
 
-        // Index 1 = green (#00FF00) with alpha=255 (opaque) → should be (0,255,0)
-        // First index-1 pixel starts at column 4 in row 0: offset = 4 * 3
+        // Index 1 = green (#00FF00) with alpha=255 (opaque) → (0,255,0), /SMask alpha=255
         rawRgb[4 * 3].Should().Be(0,   "opaque green pixel — R");
         rawRgb[4 * 3 + 1].Should().Be(255, "opaque green pixel — G");
         rawRgb[4 * 3 + 2].Should().Be(0,   "opaque green pixel — B");
+        alphaMask[4].Should().Be(255, "opaque index-1 pixel has /SMask alpha=255");
     }
 
     // ── 3. RGBA composited onto white ────────────────────────────────────────
@@ -75,19 +77,18 @@ public sealed class PngDecoderTests
         result.Width.Should().Be(32);
         result.Height.Should().Be(32);
 
-        byte[] rawRgb = RoundTripPngToRawRgb(png, 32, 32);
+        (byte[] rawRgb, byte[]? alphaMask) = RoundTripPngWithAlpha(png, 32, 32);
         rawRgb.Length.Should().Be(32 * 32 * 3);
+        alphaMask.Should().NotBeNull("RGBA PNG with transparency must emit a real /SMask");
 
         // Top row (y=0): alpha=255 (opaque) → pixel = (50, 100, 200)
         rawRgb[0].Should().Be(50,  "top-row R — fully opaque blue pixel");
         rawRgb[1].Should().Be(100, "top-row G — fully opaque blue pixel");
         rawRgb[2].Should().Be(200, "top-row B — fully opaque blue pixel");
+        alphaMask![0].Should().Be(255, "top-row opaque pixel has /SMask alpha=255");
 
-        // Bottom row (y=31): alpha=0 (transparent) → composited onto white → (255,255,255)
-        int lastRowStart = 31 * 32 * 3;
-        rawRgb[lastRowStart].Should().Be(255,     "bottom-row R — fully transparent composited to white");
-        rawRgb[lastRowStart + 1].Should().Be(255, "bottom-row G — fully transparent composited to white");
-        rawRgb[lastRowStart + 2].Should().Be(255, "bottom-row B — fully transparent composited to white");
+        // Bottom row (y=31): alpha=0 (transparent) → /SMask alpha=0
+        alphaMask[31 * 32].Should().Be(0, "bottom-row transparent pixel has /SMask alpha=0");
     }
 
     // ── 4. Grayscale (color_type=0) decodes to R=G=B ─────────────────────────
@@ -130,19 +131,18 @@ public sealed class PngDecoderTests
         result.Width.Should().Be(8);
         result.Height.Should().Be(8);
 
-        byte[] rawRgb = RoundTripPngToRawRgb(png, 8, 8);
+        (byte[] rawRgb, byte[]? alphaMask) = RoundTripPngWithAlpha(png, 8, 8);
         rawRgb.Length.Should().Be(8 * 8 * 3);
+        alphaMask.Should().NotBeNull("GrayAlpha PNG with transparency must emit a real /SMask");
 
         // Top row (y=0): alpha=255 (opaque) → gray 200 → (200,200,200)
         rawRgb[0].Should().Be(200, "top-row opaque gray — R");
         rawRgb[1].Should().Be(200, "top-row opaque gray — G");
         rawRgb[2].Should().Be(200, "top-row opaque gray — B");
+        alphaMask![0].Should().Be(255, "top-row opaque pixel has /SMask alpha=255");
 
-        // Bottom row (y=7): alpha=0 (transparent) → composited onto white → (255,255,255)
-        int lastRowStart = 7 * 8 * 3;
-        rawRgb[lastRowStart].Should().Be(255,     "bottom-row transparent composited to white — R");
-        rawRgb[lastRowStart + 1].Should().Be(255, "bottom-row transparent composited to white — G");
-        rawRgb[lastRowStart + 2].Should().Be(255, "bottom-row transparent composited to white — B");
+        // Bottom row (y=7): alpha=0 (transparent) → /SMask alpha=0
+        alphaMask[7 * 8].Should().Be(0, "bottom-row transparent pixel has /SMask alpha=0");
     }
 
     // ── 4c. 16-bit grayscale still fails loud ────────────────────────────────
@@ -212,10 +212,11 @@ public sealed class PngDecoderTests
     /// For unit-test purposes we call the public pipeline (writer round-trip) rather than the
     /// private method directly, which keeps tests decoupled from internal implementation names.
     /// </summary>
-    private static byte[] RoundTripPngToRawRgb(byte[] pngBytes, int width, int height)
+    private static byte[] RoundTripPngToRawRgb(byte[] pngBytes, int width, int height) =>
+        RoundTripPngWithAlpha(pngBytes, width, height).RawRgb;
+
+    private static (byte[] RawRgb, byte[]? AlphaMask) RoundTripPngWithAlpha(byte[] pngBytes, int width, int height)
     {
-        // Use the writer's full PNG→XObject path to confirm no exception, then verify
-        // that the compressed output, when inflated, has exactly width*height*3 bytes.
         const string src = "fixture.png";
         var image = new DecodedImage(width, height, pngBytes, "image/png");
         var pageList = new PositionedPageList();
@@ -235,48 +236,36 @@ public sealed class PngDecoderTests
         writer.WriteAsync(pageList, new Muonroi.Pdf.Abstractions.PdfRenderOptions(), ms, CancellationToken.None)
               .GetAwaiter().GetResult();
 
-        // The raw RGB bytes we want are the FlateDecode-compressed stream inside the PDF.
-        // Extract by finding the stream start and decompressing.
         byte[] pdfBytes = ms.ToArray();
-        return ExtractFirstFlateDecodeStream(pdfBytes);
+        return (ExtractFlateDecodeStreamForColorSpace(pdfBytes, "/DeviceRGB")!,
+                ExtractFlateDecodeStreamForColorSpace(pdfBytes, "/DeviceGray"));
     }
 
-    /// <summary>
-    /// Extracts and decompresses the image XObject FlateDecode stream from a PDF.
-    /// Finds the object dictionary containing both /DeviceRGB and /FlateDecode (the image XObject),
-    /// then decompresses its stream data.
-    /// </summary>
-    private static byte[] ExtractFirstFlateDecodeStream(byte[] pdfBytes)
+    private static byte[]? ExtractFlateDecodeStreamForColorSpace(byte[] pdfBytes, string colorSpaceToken)
     {
         string pdfLatin = Encoding.Latin1.GetString(pdfBytes);
 
-        // Find the image XObject: look for /DeviceRGB followed (within a reasonable range) by
-        // /FlateDecode. Both must appear in the same object dictionary before "stream".
-        // Strategy: scan for /DeviceRGB, then check if /FlateDecode appears before the next "stream".
         int searchFrom = 0;
         while (true)
         {
-            int deviceRgb = pdfLatin.IndexOf("/DeviceRGB", searchFrom, StringComparison.Ordinal);
-            if (deviceRgb < 0)
-                throw new InvalidDataException("No /DeviceRGB entry found in PDF — image XObject missing");
+            int cs = pdfLatin.IndexOf(colorSpaceToken, searchFrom, StringComparison.Ordinal);
+            if (cs < 0)
+                return null;
 
-            // Find the next "stream" after /DeviceRGB
-            int streamKeyword = pdfLatin.IndexOf("stream", deviceRgb, StringComparison.Ordinal);
+            int streamKeyword = pdfLatin.IndexOf("stream", cs, StringComparison.Ordinal);
             if (streamKeyword < 0)
-                throw new InvalidDataException("No stream keyword after /DeviceRGB");
+                return null;
 
-            // Check /FlateDecode appears between /DeviceRGB and "stream"
-            int flateDecode = pdfLatin.IndexOf("/FlateDecode", deviceRgb, streamKeyword - deviceRgb, StringComparison.Ordinal);
+            int flateDecode = pdfLatin.IndexOf("/FlateDecode", cs, streamKeyword - cs, StringComparison.Ordinal);
             if (flateDecode >= 0)
             {
-                // Found the image XObject stream
-                int dataStart = streamKeyword + 6; // skip "stream"
+                int dataStart = streamKeyword + 6;
                 if (dataStart < pdfBytes.Length && pdfBytes[dataStart] == '\r') dataStart++;
                 if (dataStart < pdfBytes.Length && pdfBytes[dataStart] == '\n') dataStart++;
 
                 int endStream = pdfLatin.IndexOf("endstream", dataStart, StringComparison.Ordinal);
                 if (endStream < 0)
-                    throw new InvalidDataException("No endstream keyword found after image stream");
+                    return null;
 
                 int dataEnd = endStream;
                 while (dataEnd > dataStart && (pdfBytes[dataEnd - 1] == '\n' || pdfBytes[dataEnd - 1] == '\r'))
@@ -290,7 +279,7 @@ public sealed class PngDecoderTests
                 return outMs.ToArray();
             }
 
-            searchFrom = deviceRgb + 1;
+            searchFrom = cs + 1;
         }
     }
 

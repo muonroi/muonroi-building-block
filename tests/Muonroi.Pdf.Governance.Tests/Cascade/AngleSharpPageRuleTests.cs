@@ -28,8 +28,8 @@ public sealed class AngleSharpPageRuleTests
             "<html><head><style>body { color: #000; } @page { size: A4; margin: 15mm; }</style></head><body></body></html>")
             .ConfigureAwait(false);
         d1.PageRule.Should().NotBeNull();
-        // AngleSharp.Css beta.147 does not retain @page size in ICssPageRule.Style, so Size resolves to null
-        d1.PageRule!.Size.Should().BeNull();
+        // Owned CSS parser preserves @page size cleanly (fixing AngleSharp.Css beta drop).
+        d1.PageRule!.Size.Should().Be("A4");
         d1.PageRule.Margins.Should().Be(PdfMargins.Uniform(15));
         d1.PageRule.HasTopMarginBoxes.Should().BeFalse();
         d1.PageRule.HasBottomMarginBoxes.Should().BeFalse();
@@ -73,9 +73,15 @@ public sealed class AngleSharpPageRuleTests
         doc.PageRule.Margins.BottomMm.Should().BeApproximately(20 * 0.352778, 0.01);
         doc.PageRule.Margins.LeftMm.Should().BeApproximately(40 * 0.264583, 0.01);
 
-        // Empty @page and unsupported units fall back to 10mm
-        IStyledDocument empty = await ParseAndCascadeAsync(
+        // Inches are supported (2in = 50.8mm); unsupported units fall back to 10mm
+        IStyledDocument inchDoc = await ParseAndCascadeAsync(
             "<html><head><style>@page { margin-top: 2in; }</style></head><body></body></html>")
+            .ConfigureAwait(false);
+        inchDoc.PageRule.Should().NotBeNull();
+        inchDoc.PageRule!.Margins.TopMm.Should().BeApproximately(50.8, 0.01);
+
+        IStyledDocument empty = await ParseAndCascadeAsync(
+            "<html><head><style>@page { margin-top: 2vw; }</style></head><body></body></html>")
             .ConfigureAwait(false);
         empty.PageRule.Should().NotBeNull();
         empty.PageRule!.Margins.Should().Be(PdfMargins.Default10mm);

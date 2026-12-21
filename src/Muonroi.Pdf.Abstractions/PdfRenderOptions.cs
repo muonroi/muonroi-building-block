@@ -58,4 +58,16 @@ public sealed record PdfRenderOptions
     /// Template identifier emitted in telemetry tags (hashed, no content). Optional but recommended.
     /// </summary>
     public string? TemplateId { get; init; }
+
+    /// <summary>Optional ISO 32000-1 AES-128 password encryption and permission settings.</summary>
+    public PdfEncryptionOptions? Encryption { get; init; }
+
+    /// <summary>Optional archival PDF/A conformance level (e.g. <see cref="PdfAConformance.PdfA2b"/>).</summary>
+    public PdfAConformance Conformance { get; init; } = PdfAConformance.None;
+
+    /// <summary>Optional document metadata (<c>/Info</c> and XMP metadata stream).</summary>
+    public PdfDocumentMetadata? Metadata { get; init; }
+
+    /// <summary>Optional PAdES / PKCS#7 digital signature settings.</summary>
+    public PdfSignatureOptions? Signature { get; init; }
 }

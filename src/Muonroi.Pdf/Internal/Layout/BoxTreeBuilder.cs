@@ -134,6 +134,9 @@ internal sealed class BoxTreeBuilder
         if (string.Equals(node.LocalName, "img", StringComparison.OrdinalIgnoreCase))
             return new ReplacedBox { Source = node, Src = node.GetAttribute("src") };
 
+        if (string.Equals(node.LocalName, "svg", StringComparison.OrdinalIgnoreCase))
+            return SvgBox.Parse(node);
+
         // HTML5 semantic element dispatch — before display-based dispatch
         string localName = node.LocalName?.ToLowerInvariant() ?? string.Empty;
 

@@ -16,7 +16,7 @@ internal sealed class FlexLayoutEngine
 
     internal FlexLayoutEngine(BlockLayoutEngine blockEngine)
     {
-        MGuard.NotNull(blockEngine);
+        ArgumentNullException.ThrowIfNull(blockEngine);
         _blockEngine = blockEngine;
     }
 
@@ -42,9 +42,9 @@ internal sealed class FlexLayoutEngine
 
     public float Layout(FlexContainerBox container, LayoutContext context, List<PositionedElement> output, int pageIndex)
     {
-        MGuard.NotNull(container);
-        MGuard.NotNull(context);
-        MGuard.NotNull(output);
+        ArgumentNullException.ThrowIfNull(container);
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(output);
 
         bool isRow = container.FlexDirection is "row" or "row-reverse";
         bool reverseMain = container.FlexDirection is "row-reverse" or "column-reverse";

@@ -21,7 +21,7 @@ public sealed class AngleSharpCascadeEngineAndDocumentTests
 
         Func<Task> act = async () => await engine.CascadeAsync(foreignDoc, null).ConfigureAwait(false);
 
-        await act.Should().ThrowAsync<MArgumentException>().ConfigureAwait(false);
+        await act.Should().ThrowAsync<ArgumentException>().ConfigureAwait(false);
     }
 
     [Fact]

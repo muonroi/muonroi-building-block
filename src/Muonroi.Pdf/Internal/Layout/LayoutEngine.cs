@@ -57,9 +57,9 @@ internal sealed class LayoutEngine
         CancellationToken ct,
         RunningContentSpec? running = null)
     {
-        SixLaborsTextMetrics? realMetrics = null;
+        TrueTypeTextMetrics? realMetrics = null;
         IReadOnlyDictionary<string, ReadOnlyMemory<byte>> fontBytesMap = new Dictionary<string, ReadOnlyMemory<byte>>();
-        FontCollection? fontCollection = null;
+        TrueTypeFontCollection? fontCollection = null;
 
         if (fontResolver != null)
         {
@@ -256,7 +256,8 @@ internal sealed class LayoutEngine
             pageWidthPt,
             pageHeightPt,
             totalPages,
-            rc);
+            rc,
+            context.TableHeaders);
     }
 
     // Phase 13: lay out each header/footer column fragment with the SAME text metrics as the body,

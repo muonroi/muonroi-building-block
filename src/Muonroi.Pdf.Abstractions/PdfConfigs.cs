@@ -69,17 +69,17 @@ public sealed class PdfPolicySettings
     /// at most one aggregate warning per page. Rendering is <em>not</em> aborted.
     /// </para>
     /// </summary>
-    public bool SoftDegradeUnknownDisplay { get; init; } = false;
+    public bool SoftDegradeUnknownDisplay { get; set; } = false;
 
     /// <summary>
-    /// When <c>true</c>, <c>LegacyPrintPolicy</c> ACCEPTS <c>display:flex/inline-flex</c> and
-    /// flex sub-properties (the engine renders real Flexbox via <c>FlexLayoutEngine</c>).
-    /// CSS Grid stays blocked even when this is <c>true</c> (grid is a later phase).
-    /// <c>DefaultStrictPolicy</c> ignores this flag and always blocks flex.
+    /// When <c>true</c>, <c>LegacyPrintPolicy</c> ACCEPTS <c>display:flex/inline-flex</c>,
+    /// <c>display:grid/inline-grid</c>, and their sub-properties (the engine renders real
+    /// Flexbox via <c>FlexLayoutEngine</c> and real CSS Grid via <c>GridLayoutEngine</c>).
+    /// <c>DefaultStrictPolicy</c> ignores this flag and always blocks flex/grid.
     /// Default <c>false</c> preserves the strict (fail-loud) / soft-degrade-to-block charter
     /// with zero breaking change.
     /// </summary>
-    public bool AllowModernLayout { get; init; } = false;
+    public bool AllowModernLayout { get; set; } = false;
 }
 
 /// <summary>

@@ -50,9 +50,12 @@ internal static class BundledFonts
         Assembly asm = typeof(BundledFonts).Assembly;
         using Stream? stream = asm.GetManifestResourceStream(resourceName);
         if (stream is null)
-            return MGuard.Fail<ReadOnlyMemory<byte>>(
-                $"Embedded resource '{resourceName}' not found. Ensure the TTF file is marked as EmbeddedResource.",
-                "FONT-RESOURCE-MISSING");
+        {
+#pragma warning disable MSTD0001
+            throw new InvalidOperationException(
+                $"Embedded resource '{resourceName}' not found (FONT-RESOURCE-MISSING). Ensure the TTF file is marked as EmbeddedResource.");
+#pragma warning restore MSTD0001
+        }
         using var ms = new MemoryStream((int)stream.Length);
         stream.CopyTo(ms);
         return new ReadOnlyMemory<byte>(ms.ToArray());

@@ -53,7 +53,7 @@ public sealed class CascadeResolverAndCssRuleSetTests
         IStyledNode target = FindById(doc.Root, "target");
 
         // #target has highest specificity for color
-        target.Style.GetValue("color").Should().Contain("0, 0, 255");
+        target.Style.GetValue("color").Should().Be("blue");
         // !important beats later non-important rule
         target.Style.GetValue("font-size").Should().Be("10px");
     }

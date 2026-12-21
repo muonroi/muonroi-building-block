@@ -83,7 +83,8 @@ internal sealed class BlockLayoutEngine
             PageMargins = context.PageMargins,
             TextAlign = box.TextAlign ?? context.TextAlign,  // inherit text-align from container
             ContainingBlockRect = context.ContainingBlockRect,  // propagate from parent by default
-            ContentOriginX = context.ContentOriginX  // Fix A2: propagate cell origin into nested blocks
+            ContentOriginX = context.ContentOriginX,  // Fix A2: propagate cell origin into nested blocks
+            TableHeaders = context.TableHeaders  // Share table header list so PaginationEngine sees nested <thead> groups
         };
 
         // If this box is a containing block, set it on the child context now.
@@ -510,6 +511,25 @@ internal sealed class BlockLayoutEngine
                 {
                     Source = gridChild,
                     Position = new Rect(gridOriginX + gridChild.MarginLeft, startY, childWidth, h),
+                    PageIndex = pageIndex
+                });
+                ctx.CurrentY = startY + h;
+                return h;
+            }
+
+            case SvgBox svgChild:
+            {
+                float w = svgChild.Width > 0f ? svgChild.Width
+                    : (svgChild.IntrinsicWidthPt > 0f ? MathF.Min(svgChild.IntrinsicWidthPt, childWidth) : childWidth);
+                float h = svgChild.Height > 0f ? svgChild.Height
+                    : (svgChild.IntrinsicHeightPt > 0f && svgChild.IntrinsicWidthPt > 0f
+                        ? svgChild.IntrinsicHeightPt * (w / svgChild.IntrinsicWidthPt)
+                        : (svgChild.IntrinsicHeightPt > 0f ? svgChild.IntrinsicHeightPt : 100f));
+                float svgOriginX = ctx.ContentOriginX > 0f ? ctx.ContentOriginX : ctx.PageMarginLeftPt;
+                output.Add(new PositionedElement
+                {
+                    Source = svgChild,
+                    Position = new Rect(svgOriginX + svgChild.MarginLeft, startY, w, h),
                     PageIndex = pageIndex
                 });
                 ctx.CurrentY = startY + h;

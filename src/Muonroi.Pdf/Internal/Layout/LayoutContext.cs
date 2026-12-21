@@ -42,4 +42,19 @@ internal sealed class LayoutContext
     /// Per-phase scope: single BFC per RunLayout call — nested BFC stacks deferred to Phase 8.9.
     /// </summary>
     public List<FloatExclusion> Exclusions { get; set; } = new();
+
+    /// <summary>
+    /// Multi-page table header groups (<c>&lt;thead&gt;</c>) recorded during table layout so
+    /// <see cref="PaginationEngine"/> can repeat headers at the top of continuation pages.
+    /// </summary>
+    public List<TableHeaderRepeatGroup> TableHeaders { get; set; } = new();
+}
+
+internal sealed class TableHeaderRepeatGroup
+{
+    public float TableStartY { get; init; }
+    public float TableEndY { get; init; }
+    public float HeaderStartY { get; init; }
+    public float HeaderHeight { get; init; }
+    public required List<PositionedElement> HeaderElements { get; init; }
 }

@@ -14,7 +14,7 @@ public sealed class CssRuleSetTests
     // -----------------------------------------------------------------------
     // Helper: parse HTML → IDocument via the existing AngleSharpHtmlParser path.
     // -----------------------------------------------------------------------
-    private static async Task<IDocument> ParseDocumentAsync(string html)
+    private static async Task<OwnedDocument> ParseDocumentAsync(string html)
     {
         var parser = new AngleSharpHtmlParser();
         IParsedDocument parsed = await parser.ParseAsync(html).ConfigureAwait(false);
@@ -31,7 +31,7 @@ public sealed class CssRuleSetTests
     public async Task SingleSelector_ProducesOneRuleWithColorDeclaration()
     {
         const string html = "<html><head><style>.a { color: red }</style></head><body></body></html>";
-        IDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
+        OwnedDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
 
         CssRuleSet ruleSet = CssRuleSet.FromDocument(document);
 
@@ -50,7 +50,7 @@ public sealed class CssRuleSetTests
     public async Task GroupedSelector_SplitsIntoTwoRuleEntries()
     {
         const string html = "<html><head><style>.a, .b { color: red }</style></head><body></body></html>";
-        IDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
+        OwnedDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
 
         CssRuleSet ruleSet = CssRuleSet.FromDocument(document);
 
@@ -69,7 +69,7 @@ public sealed class CssRuleSetTests
     public async Task ImportantDeclaration_SetsImportantFlagTrue()
     {
         const string html = "<html><head><style>.x { margin: 0 !important }</style></head><body></body></html>";
-        IDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
+        OwnedDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
 
         CssRuleSet ruleSet = CssRuleSet.FromDocument(document);
 
@@ -87,7 +87,7 @@ public sealed class CssRuleSetTests
     public async Task SourceOrder_IsStrictlyIncreasingAcrossRules()
     {
         const string html = "<html><head><style>.a { color: red } .b { color: blue }</style></head><body></body></html>";
-        IDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
+        OwnedDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
 
         CssRuleSet ruleSet = CssRuleSet.FromDocument(document);
 
@@ -110,7 +110,7 @@ public sealed class CssRuleSetTests
             ".cls { color: green } " +
             "div { color: blue }" +
             "</style></head><body></body></html>";
-        IDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
+        OwnedDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
 
         CssRuleSet ruleSet = CssRuleSet.FromDocument(document);
 
@@ -131,7 +131,7 @@ public sealed class CssRuleSetTests
     public async Task AtPageOnly_ProducesZeroRules()
     {
         const string html = "<html><head><style>@page { margin: 1cm }</style></head><body></body></html>";
-        IDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
+        OwnedDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
 
         CssRuleSet ruleSet = CssRuleSet.FromDocument(document);
 

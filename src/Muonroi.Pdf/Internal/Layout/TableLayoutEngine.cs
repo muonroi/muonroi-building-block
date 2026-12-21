@@ -22,7 +22,7 @@ internal sealed class TableLayoutEngine
         float startY = context.CurrentY;
         float tableX = context.PageMarginLeftPt;
 
-        var rows = CollectRows(table);
+        var rows = CollectRows(table, out int headerRowCount);
         if (rows.Count == 0) return 0f;
 
         int columnCount = ComputeColumnCount(rows);
@@ -82,6 +82,7 @@ internal sealed class TableLayoutEngine
             rowY[r] = rowY[r - 1] + rowHeights[r - 1] + borderSpacing;
 
         // Final pass: lay out each cell for real and emit PositionedElements.
+        List<PositionedElement>? headerElements = headerRowCount > 0 ? new List<PositionedElement>() : null;
         for (int r = 0; r < rows.Count; r++)
         {
             foreach (var cell in rows[r])
@@ -102,33 +103,54 @@ internal sealed class TableLayoutEngine
                     "bottom" => MathF.Max(0f, cellHeight - contentHeight - cell.PaddingBottom),
                     _ => 0f  // "top" is default
                 };
-                // Fix A2: pass absolute cell content-left X as ContentOriginX so that
-                // inline/block content inside this cell renders at the cell's column position.
-                // cellX = colX[cell.ColumnIndex]; content starts at cellX + PaddingLeft + BorderLeft.
                 float cellContentOriginX = cellX + cell.PaddingLeft + cell.BorderLeft;
                 var cellCtx = CellContext(context, cellWidth, cellY + cell.PaddingTop + vAlignOffset,
                     cell: cell, cellOriginX: cellContentOriginX, cellHeight: cellHeight);
                 var cellOut = new List<PositionedElement>();
-                // G23b: prevent double-application of WidthRaw % in the final layout pass.
                 var savedWidthRaw = cell.WidthRaw;
                 cell.Width = cellWidth;
                 cell.WidthRaw = null;
                 _blockEngine.Layout(cell, cellCtx, cellOut, pageIndex);
-                cell.WidthRaw = savedWidthRaw;  // restore defensively
+                cell.WidthRaw = savedWidthRaw;
 
-                output.Add(new PositionedElement
+                var cellElement = new PositionedElement
                 {
                     Position = new Rect(cellX, cellY, cellWidth, cellHeight),
                     Source = cell,
                     PageIndex = pageIndex
-                });
+                };
+                output.Add(cellElement);
                 output.AddRange(cellOut);
+
+                if (headerElements is not null && r < headerRowCount)
+                {
+                    headerElements.Add(cellElement);
+                    headerElements.AddRange(cellOut);
+                }
             }
         }
 
         float tableHeight = borderSpacing;
         foreach (float h in rowHeights)
             tableHeight += h + borderSpacing;
+
+        if (headerElements is { Count: > 0 } && headerRowCount < rows.Count)
+        {
+            float headerStartY = rowY[0];
+            float headerEndY = rowY[headerRowCount];
+            float headerHeight = headerEndY - headerStartY;
+            if (headerHeight > 0f)
+            {
+                context.TableHeaders.Add(new TableHeaderRepeatGroup
+                {
+                    TableStartY = startY,
+                    TableEndY = startY + tableHeight,
+                    HeaderStartY = headerStartY,
+                    HeaderHeight = headerHeight,
+                    HeaderElements = headerElements
+                });
+            }
+        }
 
         context.CurrentY = startY + tableHeight;
         return tableHeight;
@@ -206,7 +228,7 @@ internal sealed class TableLayoutEngine
     }
 
     // Collect all TableRowBox children from row groups (header → body → footer).
-    private static List<List<TableCellBox>> CollectRows(TableBox table)
+    private static List<List<TableCellBox>> CollectRows(TableBox table, out int headerRowCount)
     {
         var headers = new List<TableRowGroupBox>();
         var bodies = new List<TableRowGroupBox>();
@@ -223,8 +245,22 @@ internal sealed class TableLayoutEngine
             }
         }
 
+        headerRowCount = 0;
         var result = new List<List<TableCellBox>>();
-        foreach (var group in headers.Concat(bodies).Concat(footers))
+        foreach (var group in headers)
+        {
+            foreach (var child in group.Children)
+            {
+                if (child is not TableRowBox row) continue;
+                var cells = row.Children.OfType<TableCellBox>().ToList();
+                if (cells.Count > 0)
+                {
+                    result.Add(cells);
+                    headerRowCount++;
+                }
+            }
+        }
+        foreach (var group in bodies.Concat(footers))
         {
             foreach (var child in group.Children)
             {

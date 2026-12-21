@@ -4,12 +4,12 @@ public sealed class VietnameseDiacriticTests
 {
     private const string FontFamily = "Noto Sans";
 
-    private static (SixLaborsTextMetrics Metrics, FontCollection Collection) BuildMetrics()
+    private static (TrueTypeTextMetrics Metrics, TrueTypeFontCollection Collection) BuildMetrics()
     {
         byte[] fontBytes = LoadTestFontBytes();
-        var collection = new FontCollection();
-        collection.Add(new MemoryStream(fontBytes));
-        return (new SixLaborsTextMetrics(collection), collection);
+        var collection = new TrueTypeFontCollection();
+        collection.Add(fontBytes);
+        return (new TrueTypeTextMetrics(collection), collection);
     }
 
     [Fact]

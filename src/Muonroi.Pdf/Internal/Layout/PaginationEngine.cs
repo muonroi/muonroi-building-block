@@ -27,7 +27,8 @@ internal sealed class PaginationEngine
         float pageWidth,
         float pageHeight,
         int totalPages,
-        RenderedRunningContent? running)
+        RenderedRunningContent? running,
+        IReadOnlyList<TableHeaderRepeatGroup>? tableHeaders = null)
     {
         var result = new PositionedPageList();
 
@@ -37,7 +38,7 @@ internal sealed class PaginationEngine
         }
         else
         {
-            PaginateBody(elements, pageBodyHeight, pageTopMarginPt, pageWidth, result);
+            PaginateBody(elements, pageBodyHeight, pageTopMarginPt, pageWidth, result, tableHeaders);
         }
 
         CollectLinkAnnotations(result);
@@ -52,7 +53,8 @@ internal sealed class PaginationEngine
         float pageBodyHeight,
         float pageTopMarginPt,
         float pageWidth,
-        PositionedPageList result)
+        PositionedPageList result,
+        IReadOnlyList<TableHeaderRepeatGroup>? tableHeaders)
     {
         _ = pageWidth;
 
@@ -61,6 +63,7 @@ internal sealed class PaginationEngine
 
         int pageIndex = 0;
         float pageBodyStart = 0f;  // Y in continuous space where current page's body starts
+        float activeHeaderShiftY = 0f;
 
         var currentPage = new PositionedPage { PageIndex = pageIndex };
         result.Pages.Add(currentPage);
@@ -73,29 +76,49 @@ internal sealed class PaginationEngine
             bool forceBreak = string.Equals(src.PageBreakBefore, "always", StringComparison.OrdinalIgnoreCase);
 
             float elBottom = el.Position.Y + el.Position.Height;
-            bool naturalBreak = elBottom > pageBodyStart + pageBodyHeight;
+            bool naturalBreak = (elBottom - pageBodyStart + activeHeaderShiftY) > pageBodyHeight;
 
             bool avoidBreak = string.Equals(src.PageBreakInside, "avoid", StringComparison.OrdinalIgnoreCase);
             bool fitsOnNextPage = el.Position.Height <= pageBodyHeight; // PITFALL 4: oversized element must still land
 
-            if (forceBreak || (naturalBreak && (!avoidBreak || !fitsOnNextPage)))
+            if (forceBreak || (naturalBreak && (!avoidBreak || !fitsOnNextPage)) || (naturalBreak && avoidBreak && fitsOnNextPage))
             {
                 pageIndex++;
                 pageBodyStart = el.Position.Y;
+                activeHeaderShiftY = 0f;
                 currentPage = new PositionedPage { PageIndex = pageIndex };
                 result.Pages.Add(currentPage);
-            }
-            else if (naturalBreak && avoidBreak && fitsOnNextPage)
-            {
-                // page-break-inside:avoid: element doesn't fit on current page — start new page.
-                pageIndex++;
-                pageBodyStart = el.Position.Y;
-                currentPage = new PositionedPage { PageIndex = pageIndex };
-                result.Pages.Add(currentPage);
+
+                // Repeating <thead>: if this continuation page begins inside a multi-page table body,
+                // stamp a cloned copy of the table's header rows at the top of the new page.
+                if (tableHeaders is { Count: > 0 })
+                {
+                    foreach (TableHeaderRepeatGroup group in tableHeaders)
+                    {
+                        if (el.Position.Y >= group.HeaderStartY + group.HeaderHeight - 0.5f &&
+                            el.Position.Y < group.TableEndY &&
+                            group.HeaderHeight < pageBodyHeight * 0.5f)
+                        {
+                            foreach (PositionedElement he in group.HeaderElements)
+                            {
+                                float hLocalY = (he.Position.Y - group.HeaderStartY) + pageTopMarginPt;
+                                currentPage.Elements.Add(new PositionedElement
+                                {
+                                    Position = new Rect(he.Position.X, hLocalY, he.Position.Width, he.Position.Height),
+                                    Source = he.Source,
+                                    RenderedText = he.RenderedText,
+                                    PageIndex = pageIndex
+                                });
+                            }
+                            activeHeaderShiftY = group.HeaderHeight;
+                            break;
+                        }
+                    }
+                }
             }
 
             // Translate from continuous Y to page-local Y (body starts at the effective top margin).
-            float localY = el.Position.Y - pageBodyStart + pageTopMarginPt;
+            float localY = el.Position.Y - pageBodyStart + activeHeaderShiftY + pageTopMarginPt;
 
             currentPage.Elements.Add(new PositionedElement
             {

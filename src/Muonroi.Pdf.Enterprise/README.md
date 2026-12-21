@@ -3,7 +3,7 @@
 > Enterprise extensions for Muonroi.Pdf: template registry, hot-reload, quality scoring, and capability gates.
 
 [![NuGet](https://img.shields.io/nuget/v/Muonroi.Pdf.Enterprise.svg)](https://www.nuget.org/packages/Muonroi.Pdf.Enterprise/)
-[![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](../../LICENSE-APACHE)
+[![License](https://img.shields.io/badge/license-Commercial-blue.svg)](../../LICENSE-COMMERCIAL)
 
 ## Overview
 
@@ -38,7 +38,7 @@ using Muonroi.Pdf.Enterprise.Extensions;
 var builder = WebApplication.CreateBuilder(args);
 
 // 1. Add OSS PDF features
-builder.Services.AddMPdfService(builder.Configuration);
+builder.Services.AddPdf(builder.Configuration);
 
 // 2. Wrap and inject Enterprise capabilities
 builder.Services.AddEnterprisePdfServices(builder.Configuration);
@@ -92,10 +92,10 @@ The HTTP template registry is cached in memory by `HttpPdfTemplateRegistry`. By 
 ### Full PDF Production Stack
 ```csharp
 builder.Services
-    .AddMPdfService(config)             
-    .AddPdfGovernance(config)           
-    .AddPdfDesignSystem(config)         
-    .AddEnterprisePdfServices(config);  
+    .AddPdf(config)
+    .AddPdfGovernance(config)
+    .AddPdfDesignSystem(config)
+    .AddEnterprisePdfServices(config);
 ```
 
 ## Samples
@@ -103,4 +103,4 @@ builder.Services
 
 ## License
 
-Apache 2.0 â€” see [LICENSE-APACHE](../../LICENSE-APACHE).
+Commercial — see [LICENSE-COMMERCIAL](../../LICENSE-COMMERCIAL).

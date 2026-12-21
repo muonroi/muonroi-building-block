@@ -13,12 +13,15 @@ The library implements a full CSS box-tree layout model via `MPdfService`, handl
 
 ## Features
 
-- **Managed Layout Engine**: Implements the CSS box model natively in C#. Parses HTML/CSS and builds a layout tree composed of block, inline, and table boxes.
+- **Zero Third-Party Dependencies**: 100% pure-managed C# with an owned HTML5/CSS3 parser, owned TrueType font metrics & subsetter, owned PDF 1.7 writer, and full NativeAOT compatibility — zero browser binaries, zero native libraries, zero third-party NuGet packages.
+- **Standalone & Ecosystem-Agnostic**: Runs anywhere with zero Muonroi core dependencies — either via direct factory (`MPdf.RenderToBytesAsync(...)`) without DI or via standard `services.AddPdf(...)`. For Muonroi multi-tenant + telemetry integration, install the optional bridge package `Muonroi.Pdf.Extensions.Muonroi` (`services.AddMuonroiPdf(config)`).
+- **Managed Layout Engine**: Implements the CSS box model natively in C#. Parses HTML/CSS and builds a layout tree composed of block, inline, table, and inline `<svg>` boxes.
 - **Modern Layouts (Flexbox & Grid)**: True CSS Flexbox and CSS Grid layout algorithms (opt-in). Supports flex directions, wrapping, grid tracks, repeating tracks, and fractional (`fr`) units.
-- **Pagination & Page Breaks**: Intelligent pagination that prevents awkward breaks inside tables or paragraphs when possible. Support for `page-break-before`, `page-break-after`, and `page-break-inside`.
-- **Advanced Text Layout**: Real text measurement using embedded TrueType fonts, supporting line breaking, alignment, and justification.
-- **Running Headers/Footers**: Dynamic headers and footers with programmatic page numbering (`counter(page)`).
-- **Graphics & Colors**: Linear and radial gradients, image rendering (data URIs, PNGs, JPEGs), borders, and rounded corners.
+- **Pagination & Multi-Page Tables**: Intelligent pagination with `page-break-before`, `page-break-after`, `page-break-inside`, and automatic `<thead>` repetition across continuation pages.
+- **Advanced Text Layout**: Real TrueType metrics & glyph subsetting (`Identity-H` CID Type0 fonts), full Unicode/Vietnamese diacritic rendering, line breaking, alignment, and justification.
+- **Running Headers/Footers**: Dynamic headers and footers with programmatic page numbering (`counter(page)` / `counter(pages)`).
+- **Graphics, Alpha & Inline SVG**: Rounded corners (`border-radius`), CSS `opacity` and `rgba(...)` alpha (`/ExtGState`), linear/radial gradients, JPEG + real transparent PNG (`/SMask`), and native inline `<svg>` vector rendering.
+- **Security, Compliance & Digital Signatures**: Pure-BCL ISO 32000-1 AES-128-CBC encryption (`/Encrypt` V=4 R=4 with granular `PdfPermissions`), ISO 19005-2 PDF/A-2b archival conformance (uncompressed XMP metadata + ICC v2.1 sRGB OutputIntent), and PAdES-B (`ETSI.CAdES.detached`) / PKCS#7 (`adbe.pkcs7.detached`) RSA & ECDSA digital signatures.
 
 ## Installation
 
@@ -28,7 +31,30 @@ dotnet add package Muonroi.Pdf
 
 ## Quick Start
 
-The following example demonstrates how to set up the engine, enable modern layouts, and generate a PDF with CSS Grid and Flexbox.
+### Zero-DI Direct Usage (`MPdf`)
+
+For CLI tools, serverless functions, background workers, or NativeAOT binaries without a DI container:
+
+```csharp
+using Muonroi.Pdf;
+using Muonroi.Pdf.Abstractions;
+
+(byte[] pdfBytes, PdfRenderResult result) = await MPdf.RenderToBytesAsync(
+    "<html><body><h1>Hello PDF</h1><p>Zero third-party dependencies.</p></body></html>",
+    new PdfRenderOptions
+    {
+        PageSize = PdfPageSize.A4,
+        Margins = PdfMargins.Uniform(15),
+        Conformance = PdfAConformance.PdfA2b,
+        Metadata = new PdfDocumentMetadata { Title = "Invoice #1001", Author = "Acme Corp" }
+    });
+await File.WriteAllBytesAsync("invoice.pdf", pdfBytes);
+Console.WriteLine($"Rendered {result.PageCount} page(s), {result.ByteCount} bytes");
+```
+
+### Standard .NET DI Usage
+
+The following example demonstrates how to set up the engine with `Microsoft.Extensions.DependencyInjection`, enable modern layouts, and generate a PDF with CSS Grid and Flexbox.
 
 ```csharp
 using Microsoft.Extensions.DependencyInjection;
@@ -45,7 +71,7 @@ builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
     ["PdfConfigs:Policy:AllowModernLayout"] = "true"
 });
 
-builder.Services.AddMPdfService(builder.Configuration);
+builder.Services.AddPdf(builder.Configuration);
 using IHost host = builder.Build();
 
 // 2. Retrieve the PDF service
@@ -103,31 +129,40 @@ The primary facade for rendering documents. Implemented by `MPdfService`.
 - `Task<PdfRenderResult> RenderAsync(string html, Stream output, PdfRenderOptions options, CancellationToken ct)`: Renders a single HTML document to the output stream.
 
 ### `PdfRenderOptions`
-Defines layout boundaries.
+Defines layout boundaries and enterprise output options.
 - `PageSize`: Standard sizes (`A4`, `Letter`, `Legal`).
 - `Orientation`: `Portrait` or `Landscape`.
 - `Margins`: Defines top, right, bottom, and left margins.
+- `Encryption`: Optional `PdfEncryptionOptions` for ISO 32000-1 AES-128-CBC password protection and `PdfPermissions`.
+- `Conformance`: Optional `PdfAConformance.PdfA2b` archival mode (XMP + sRGB OutputIntent).
+- `Metadata`: Optional `PdfDocumentMetadata` (`/Info` + XMP).
+- `Signature`: Optional `PdfSignatureOptions` for PAdES-B / PKCS#7 RSA or ECDSA digital signing.
 
 ## Ecosystem Combinations
 
-### + Muonroi.Pdf.Governance â†’ Secured PDF Generation Pipeline
-When combined with Governance, the PDF engine can sanitize all user-supplied CSS payloads through `LegacyPrintPolicy`, stripping out potentially dangerous expressions or unsupported properties before they reach `MPdfService`, ensuring deterministic layout boundaries.
+### + Muonroi.Pdf.Extensions.Muonroi -> Muonroi Platform Integration
+Optional thin bridge package that wires `ITenantContext` into `IPdfTenantResolver` and registers `PdfTelemetryDescriptor` with `Muonroi.Governance` / `Muonroi.Logging`:
+```csharp
+builder.Services.AddMuonroiPdf(builder.Configuration);
+```
 
-### + Muonroi.Pdf.DesignSystem.Default â†’ Pre-built Document Templating
+### + Muonroi.Pdf.Governance -> Secured PDF Generation Pipeline
+When combined with Governance, the PDF engine can sanitize all user-supplied CSS payloads through `DefaultStrictPolicy` or `LegacyPrintPolicy`, stripping out potentially dangerous expressions or unsupported properties before they reach `MPdfService`, ensuring deterministic layout boundaries.
+
+### + Muonroi.Pdf.DesignSystem.Default -> Pre-built Document Templating
 Combines the raw engine power with out-of-the-box styled templates. Instead of hand-writing HTML layouts, you can supply your data model to a Design System template which dynamically generates the HTML payload for `IMPdfService`.
 
-### Full PDF Production Stack
+### Full Muonroi PDF Production Stack
 ```csharp
 builder.Services
-    .AddMPdfService(config)
-    .AddPdfGovernance(config)
-    .AddPdfDesignSystem(config)
-    .AddMuonroiObservability(config);
+    .AddMuonroiPdf(config)
+    .AddPdfDesignSystem(config);
 ```
 
 ## Samples
-- [`Muonroi.Pdf.Samples`](../../samples/Muonroi.Pdf.Samples)
+- [`Muonroi.Pdf.AotSample`](../../samples/Muonroi.Pdf.AotSample)
+- [`Quickstart.Pdf`](../../samples/Quickstart.Pdf)
 
 ## License
 
-Apache 2.0 â€” see [LICENSE-APACHE](../../LICENSE-APACHE).
+Apache 2.0 — see [LICENSE-APACHE](../../LICENSE-APACHE).

@@ -5,6 +5,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageId>Muonroi.Pdf.DesignSystem.Default</PackageId>
+    <PackageLicenseFile></PackageLicenseFile>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <IsPackable>false</IsPackable>
     <Description>Default HTML/CSS design system templates for Muonroi PDF rendering — invoice, receipt, and report.</Description>
   </PropertyGroup>
@@ -12,7 +14,6 @@
     <EmbeddedResource Include="Templates\**\*.html" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="..\Muonroi.Core.Abstractions\Muonroi.Core.Abstractions.csproj" />
     <ProjectReference Include="..\Muonroi.Pdf.Abstractions\Muonroi.Pdf.Abstractions.csproj" />
   </ItemGroup>
 </Project>

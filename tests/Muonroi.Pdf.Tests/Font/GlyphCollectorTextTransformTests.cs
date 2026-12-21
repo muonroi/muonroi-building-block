@@ -8,15 +8,15 @@ public sealed class GlyphCollectorTextTransformTests
 {
     private const string FontFamily = "Noto Sans";
 
-    private static FontCollection BuildCollection()
+    private static TrueTypeFontCollection BuildCollection()
     {
         using Stream? stream = typeof(GlyphCollectorTextTransformTests).Assembly
             .GetManifestResourceStream("Muonroi.Pdf.Tests.TestResources.TestFont.ttf")
             ?? throw new InvalidOperationException("TestFont.ttf embedded resource not found");
         using var ms = new MemoryStream();
         stream.CopyTo(ms);
-        var collection = new FontCollection();
-        collection.Add(new MemoryStream(ms.ToArray()));
+        var collection = new TrueTypeFontCollection();
+        collection.Add(ms.ToArray());
         return collection;
     }
 

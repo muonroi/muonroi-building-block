@@ -56,6 +56,7 @@ internal static class PdfServiceTestHarness
         // no-op double instead.
         services.TryAddSingleton<IMLog<MPdfService>>(new NoOpLog<MPdfService>());
         services.TryAddSingleton<ITenantContext>(new FakeTenantContext { TenantId = TenantId });
+        services.TryAddSingleton<IPdfTenantResolver, Muonroi.Pdf.Extensions.Muonroi.MuonroiPdfTenantResolver>();
         services.TryAddSingleton<IFontResolver>(new EmbeddedTestFontResolver());
         return services;
     }

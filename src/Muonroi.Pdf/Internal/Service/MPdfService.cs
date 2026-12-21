@@ -4,11 +4,12 @@ namespace Muonroi.Pdf.Internal.Service;
 /// End-to-end HTML/CSS → PDF orchestrator. Drives parse → cascade → policy → layout → write,
 /// enforces the render timeout via a linked <see cref="CancellationTokenSource"/> (PIPE-08),
 /// and emits a <c>pdf.render</c> span plus operation/page-count metrics (TEL-02/03/04).
-/// Singleton-safe: the scoped <see cref="ITenantContext"/> is resolved per-call via
-/// <see cref="IServiceProvider"/> to avoid a captive-dependency scope violation (T-06-05).
+/// Singleton-safe: ambient tenant tagging delegates to <see cref="IPdfTenantResolver"/>.
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001",
-    Justification = "PdfInputLimitException and PdfPolicyException are public PDF-contract exception types; consumers catch them directly. Cannot change hierarchy.")]
+    Justification = "Standalone OSS package — uses PdfInputLimitException, PdfPolicyException, and idiomatic .NET InvalidOperationException.")]
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0003",
+    Justification = "Standalone OSS package — uses standard Microsoft.Extensions.Logging.ILogger to avoid Muonroi.Logging coupling.")]
 internal sealed class MPdfService(
     IHtmlParser htmlParser,
     ICssCascadeEngine cascadeEngine,
@@ -17,20 +18,20 @@ internal sealed class MPdfService(
     IImageDecoder imageDecoder,
     IResourceResolver resourceResolver,
     IOptions<PdfConfigs> configs,
-    IServiceProvider serviceProvider,
-    IMLog<MPdfService> log,
-    IFontResolver? fontResolver = null) : IMPdfService
+    ILogger<MPdfService>? log = null,
+    IFontResolver? fontResolver = null,
+    IPdfTenantResolver? tenantResolver = null) : IMPdfService
 {
-    private readonly IHtmlParser _htmlParser = MGuard.NotNull(htmlParser);
-    private readonly ICssCascadeEngine _cascadeEngine = MGuard.NotNull(cascadeEngine);
-    private readonly IPdfCssPolicy _cssPolicy = MGuard.NotNull(cssPolicy);
-    private readonly IPdfWriter _writer = MGuard.NotNull(writer);
-    private readonly IImageDecoder _imageDecoder = MGuard.NotNull(imageDecoder);
-    private readonly IResourceResolver _resourceResolver = MGuard.NotNull(resourceResolver);
-    private readonly IServiceProvider _serviceProvider = MGuard.NotNull(serviceProvider);
-    private readonly IMLog<MPdfService> _log = MGuard.NotNull(log);
+    private readonly IHtmlParser _htmlParser = htmlParser ?? throw new ArgumentNullException(nameof(htmlParser));
+    private readonly ICssCascadeEngine _cascadeEngine = cascadeEngine ?? throw new ArgumentNullException(nameof(cascadeEngine));
+    private readonly IPdfCssPolicy _cssPolicy = cssPolicy ?? throw new ArgumentNullException(nameof(cssPolicy));
+    private readonly IPdfWriter _writer = writer ?? throw new ArgumentNullException(nameof(writer));
+    private readonly IImageDecoder _imageDecoder = imageDecoder ?? throw new ArgumentNullException(nameof(imageDecoder));
+    private readonly IResourceResolver _resourceResolver = resourceResolver ?? throw new ArgumentNullException(nameof(resourceResolver));
+    private readonly ILogger<MPdfService> _log = log ?? NullLogger<MPdfService>.Instance;
     private readonly IFontResolver? _fontResolver = fontResolver;
-    private readonly PdfConfigs _configs = MGuard.NotNull(configs).Value;
+    private readonly IPdfTenantResolver _tenantResolver = tenantResolver ?? NullPdfTenantResolver.Instance;
+    private readonly PdfConfigs _configs = (configs ?? throw new ArgumentNullException(nameof(configs))).Value;
 
     public async Task<PdfRenderResult> RenderAsync(
         string html,
@@ -38,9 +39,9 @@ internal sealed class MPdfService(
         PdfRenderOptions options,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(html);
-        MGuard.NotNull(destination);
-        MGuard.NotNull(options);
+        ArgumentNullException.ThrowIfNull(html);
+        ArgumentNullException.ThrowIfNull(destination);
+        ArgumentNullException.ThrowIfNull(options);
 
         // T-06-04: size-gate untrusted HTML before parsing — early exit.
         int htmlBytes = Encoding.UTF8.GetByteCount(html);
@@ -55,7 +56,7 @@ internal sealed class MPdfService(
         cts.CancelAfter(TimeSpan.FromMilliseconds(_configs.Limits.MaxRenderDurationMs));
 
         using Activity? activity = PdfMetrics.Source.StartActivity("pdf.render", ActivityKind.Internal);
-        string tenantId = _serviceProvider.GetService<ITenantContext>()?.TenantId ?? "unknown";
+        string tenantId = _tenantResolver.GetTenantId() ?? "unknown";
         activity?.SetTag(PdfTelemetryNames.TemplateIdTag, options.TemplateId ?? string.Empty);
         activity?.SetTag(PdfTelemetryNames.TenantIdTag, tenantId);
 
@@ -63,11 +64,11 @@ internal sealed class MPdfService(
         try
         {
             IParsedDocument parsed = await _htmlParser.ParseAsync(html, cts.Token).ConfigureAwait(false);
-            IStyledDocument styled = await _cascadeEngine.CascadeAsync(parsed, null, cts.Token).ConfigureAwait(false);
+            IStyledDocument styled = await _cascadeEngine.CascadeAsync(parsed, options.UserStyleSheet, cts.Token).ConfigureAwait(false);
 
             if (styled is not IPdfDocumentContext documentContext)
             {
-                return MGuard.Fail<PdfRenderResult>(
+                throw new InvalidOperationException(
                     "Styled document must implement IPdfDocumentContext for policy validation.");
             }
 
@@ -226,7 +227,7 @@ internal sealed class MPdfService(
             IStyledDocument styled = await _cascadeEngine.CascadeAsync(parsed, null, cts.Token).ConfigureAwait(false);
 
             if (styled is not IPdfDocumentContext documentContext)
-                return MGuard.Fail<PdfRenderResult>("Styled document must implement IPdfDocumentContext for policy validation.");
+                throw new InvalidOperationException("Styled document must implement IPdfDocumentContext for policy validation.");
 
             PolicyValidationResult policy = await _cssPolicy.ValidateAsync(documentContext, cts.Token).ConfigureAwait(false);
             if (!policy.Accepted)
@@ -276,7 +277,7 @@ internal sealed class MPdfService(
         totalElapsed = sw.Elapsed;
 
         using Activity? activity = PdfMetrics.Source.StartActivity("pdf.render.multi", ActivityKind.Internal);
-        string tenantId = _serviceProvider.GetService<ITenantContext>()?.TenantId ?? "unknown";
+        string tenantId = _tenantResolver.GetTenantId() ?? "unknown";
         activity?.SetTag(PdfTelemetryNames.TemplateIdTag, options.TemplateId ?? string.Empty);
         activity?.SetTag(PdfTelemetryNames.TenantIdTag, tenantId);
 
