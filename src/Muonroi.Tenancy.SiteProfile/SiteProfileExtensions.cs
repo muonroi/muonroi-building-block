@@ -76,6 +76,9 @@ public static class SiteProfileExtensions
     /// Scans assemblies for ISiteProfile implementations via reflection,
     /// then delegates to the core registration method.
     /// </summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Reflection-based assembly scanning is opt-in startup discovery; AOT consumers use source-generated AddMultiSiteProfilesCore.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Discovered ISiteProfile types with parameterless constructors are instantiated once at startup.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Parameterless constructor check on discovered ISiteProfile types runs once at startup.")]
     public static IServiceCollection AddMultiSiteProfiles(
         this IServiceCollection services,
         IConfiguration configuration,
@@ -89,14 +92,14 @@ public static class SiteProfileExtensions
         var discoveredProfiles = new List<ISiteProfile>();
         foreach (var assembly in assemblies)
         {
-            var profileTypes = assembly.GetTypes()
-                .Where(t => t is { IsAbstract: false, IsInterface: false }
-                    && typeof(ISiteProfile).IsAssignableFrom(t)
-                    && t.GetConstructor(Type.EmptyTypes) is not null);
-
-            foreach (var type in profileTypes)
+            foreach (var type in assembly.GetTypes())
             {
-                discoveredProfiles.Add((ISiteProfile)MGuard.NotNull(Activator.CreateInstance(type)));
+                if (type is { IsAbstract: false, IsInterface: false }
+                    && typeof(ISiteProfile).IsAssignableFrom(type)
+                    && type.GetConstructor(Type.EmptyTypes) is not null)
+                {
+                    discoveredProfiles.Add((ISiteProfile)MGuard.NotNull(Activator.CreateInstance(type)));
+                }
             }
         }
 

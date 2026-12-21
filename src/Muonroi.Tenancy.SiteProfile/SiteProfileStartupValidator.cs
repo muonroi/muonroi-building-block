@@ -105,6 +105,8 @@ internal sealed class SiteProfileStartupValidator(
     ///
     /// Non-blocking: warnings only. Does not throw.
     /// </summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Startup diagnostic scan of configured SiteAssemblies; non-blocking and gracefully skips unloaded types.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Discovered ISiteProfile types are instantiated once at startup only to inspect SiteId for diagnostic warnings.")]
     private void ValidateSiteAssemblyDiscovery()
     {
         var options = serviceProvider.GetService<IOptions<SiteProfileOptions>>()?.Value;
@@ -135,9 +137,13 @@ internal sealed class SiteProfileStartupValidator(
                 {
                     instance = Activator.CreateInstance(profileType) as ISiteProfile;
                 }
-                catch
+                catch (Exception ex)
                 {
                     // Cannot instantiate to get SiteId — skip discovery check for this profile
+                    logger.LogDebug(
+                        ex,
+                        "[SITE-ASSEMBLY] Skipping ISiteProfile '{ProfileType}' during assembly discovery validation because it could not be instantiated.",
+                        profileType.Name);
                     continue;
                 }
 
@@ -165,6 +171,9 @@ internal sealed class SiteProfileStartupValidator(
     ///
     /// Logs a warning for each missing client registration (per D-13 — warning, not exception).
     /// </summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Startup diagnostic discovery of optional source-generated SiteGrpcServiceRegistry; no-op when gRPC is unused.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Optional SiteGrpcServiceRegistry fallback instantiation runs once at startup for diagnostic warnings.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Reflection lookup of well-known SiteGrpcServiceRegistry methods and entry properties runs once at startup.")]
     private void ValidateSiteGrpcClientRegistrations()
     {
         // Discover registry type: look for any type whose name contains "SiteGrpcServiceRegistry"
@@ -174,7 +183,12 @@ internal sealed class SiteProfileStartupValidator(
             .SelectMany(a =>
             {
                 try { return a.GetTypes(); }
-                catch { return []; }
+                catch (Exception ex)
+                {
+                    // Dynamic or partially loaded assemblies may throw on GetTypes() — non-fatal diagnostic scan
+                    logger.LogDebug(ex, "[SITE-GRPC] Skipping assembly '{Assembly}' during gRPC registry discovery.", a.GetName().Name);
+                    return [];
+                }
             })
             .FirstOrDefault(t => t.Name.Contains("SiteGrpcServiceRegistry", StringComparison.Ordinal)
                 && !t.IsAbstract
@@ -195,9 +209,10 @@ internal sealed class SiteProfileStartupValidator(
             {
                 registryInstance = Activator.CreateInstance(registryType);
             }
-            catch
+            catch (Exception ex)
             {
                 // Cannot instantiate registry — skip gRPC validation
+                logger.LogDebug(ex, "[SITE-GRPC] Skipping gRPC validation: failed to instantiate registry '{RegistryType}'.", registryType.Name);
                 return;
             }
         }
@@ -223,8 +238,10 @@ internal sealed class SiteProfileStartupValidator(
                 ? getAllMethod.Invoke(null, null) as IEnumerable
                 : getAllMethod.Invoke(registryInstance, null) as IEnumerable;
         }
-        catch
+        catch (Exception ex)
         {
+            // Registry invocation failed — non-blocking diagnostic check skips gRPC validation
+            logger.LogDebug(ex, "[SITE-GRPC] Skipping gRPC validation: failed to invoke '{Method}' on '{RegistryType}'.", getAllMethod.Name, registryType.Name);
             return;
         }
 

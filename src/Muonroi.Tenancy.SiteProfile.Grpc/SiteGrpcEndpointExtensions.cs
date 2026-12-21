@@ -37,7 +37,11 @@ namespace Muonroi.Tenancy.SiteProfile.Grpc;
 public static class SiteGrpcEndpointExtensions
 {
     // Cached reflection: MapGrpcService<T>() is generic, we need to call it per-type
-    private static readonly MethodInfo MapGrpcServiceMethod =
+    private static readonly MethodInfo MapGrpcServiceMethod = ResolveMapGrpcServiceMethod();
+
+    [UnconditionalSuppressMessage("Trimming", "IL2111", Justification = "GrpcEndpointRouteBuilderExtensions.MapGrpcService<TService> is invoked only for concrete gRPC service types registered at startup.")]
+    [UnconditionalSuppressMessage("AOT", "IL3051", Justification = "GrpcEndpointRouteBuilderExtensions.MapGrpcService<TService> lookup runs once at startup.")]
+    private static MethodInfo ResolveMapGrpcServiceMethod() =>
         typeof(GrpcEndpointRouteBuilderExtensions)
             .GetMethods(BindingFlags.Public | BindingFlags.Static)
             .First(m => m.Name == nameof(GrpcEndpointRouteBuilderExtensions.MapGrpcService)
@@ -57,6 +61,9 @@ public static class SiteGrpcEndpointExtensions
     /// <param name="app">The endpoint route builder (typically WebApplication).</param>
     /// <param name="assemblies">Assemblies to scan for <see cref="SiteGrpcServiceAttribute"/>.</param>
     /// <returns>List of (SiteId, ServiceType) pairs that were mapped.</returns>
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Reflection-based assembly scanning is opt-in startup discovery; AOT consumers use source-generated MapSiteGrpcServices(registryProvider).")]
+    [UnconditionalSuppressMessage("Trimming", "IL2060", Justification = "Discovered gRPC service types are rooted by [SiteGrpcService] registration at startup.")]
+    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Per-site gRPC endpoint mapping runs once at startup; NativeAOT consumers can call app.MapGrpcService<T>() directly.")]
     public static IReadOnlyList<(string SiteId, Type ServiceType)> MapSiteGrpcServices(
         this IEndpointRouteBuilder app,
         params Assembly[] assemblies)
@@ -97,6 +104,8 @@ public static class SiteGrpcEndpointExtensions
     /// Typically <c>SiteGrpcServiceRegistry.GetAllSiteGrpcServices</c> from source-generated code.
     /// </param>
     /// <returns>List of (SiteId, ServiceType) pairs that were mapped.</returns>
+    [UnconditionalSuppressMessage("Trimming", "IL2060", Justification = "gRPC service types are explicitly supplied via compile-time SiteGrpcServiceDescriptor entries.")]
+    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Per-site gRPC endpoint mapping runs once at startup for compile-time registered descriptors.")]
     public static IReadOnlyList<(string SiteId, Type ServiceType)> MapSiteGrpcServices(
         this IEndpointRouteBuilder app,
         Func<IReadOnlyList<SiteGrpcServiceDescriptor>> registryProvider)
@@ -127,6 +136,9 @@ public static class SiteGrpcEndpointExtensions
     /// </code>
     /// </example>
     /// </summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2060", Justification = "gRPC service types are supplied by source-generated descriptor records at startup.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Source-generated descriptor records always declare public SiteId and ServiceType properties.")]
+    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Per-site gRPC endpoint mapping runs once at startup for source-generated descriptors.")]
     public static IReadOnlyList<(string SiteId, Type ServiceType)> MapSiteGrpcServices<TDescriptor>(
         this IEndpointRouteBuilder app,
         Func<IReadOnlyList<TDescriptor>> registryProvider)

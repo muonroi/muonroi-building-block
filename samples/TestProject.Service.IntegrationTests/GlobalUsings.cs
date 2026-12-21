@@ -27,7 +27,6 @@ global using TestProject.Service.Sites.Bravo;
 global using FluentAssertions;
 global using Muonroi.Mediator.Mediator.Interfaces;
 global using TestProject.Service.Sites.Alpha;
-global using Dapper.Extensions;
 global using Npgsql;
 global using Microsoft.Extensions.Options;
 global using System.Diagnostics.Metrics;

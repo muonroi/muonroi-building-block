@@ -11,6 +11,9 @@
     <Description>gRPC site resolution interceptor for multi-site services. Extracts SiteCode from gRPC metadata and resolves ISiteProfile per request.</Description>
     <AssemblyVersion>1.0.0.0</AssemblyVersion>
     <FileVersion>1.0.0.0</FileVersion>
+    <PackageLicenseFile></PackageLicenseFile>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <IsAotCompatible>true</IsAotCompatible>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Muonroi.Tenancy.SiteProfile.Grpc.Tests" />

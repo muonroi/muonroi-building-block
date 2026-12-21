@@ -25,6 +25,11 @@ public sealed class GrpcClientFactoryAccessor
     /// Pre-resolves gRPC clients from the registry and caches their CallInvokers.
     /// Called once at startup from <see cref="SiteGrpcExtensions.InitializeSiteGrpcClients"/>.
     /// </summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2060", Justification = "GrpcClientFactory.CreateClient<TClient> is invoked once at startup for concrete client types registered via AddSiteGrpcClient<TClient>.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Client types are registered via generic AddSiteGrpcClient<TClient> and preserved by DI registration.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "ClientType public constructors are preserved by AddGrpcClient<TClient>() registration.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2111", Justification = "GrpcClientFactory.CreateClient<TClient> is invoked only for concrete gRPC client types rooted by AddGrpcClient<TClient>().")]
+    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "GrpcClientFactory.CreateClient<TClient> closed generic is already rooted by services.AddGrpcClient<TClient>() at startup.")]
     internal void Initialize(GrpcClientFactory factory, SiteGrpcClientRegistry registry)
     {
         MGuard.NotNull(factory);
@@ -71,6 +76,7 @@ public sealed class GrpcClientFactoryAccessor
     /// Creates a gRPC client of the exact <paramref name="clientType"/> using a cached CallInvoker.
     /// This handles the cross-assembly proto type issue by creating the client with the caller's Type.
     /// </summary>
+    [UnconditionalSuppressMessage("Trimming", "IL2070", Justification = "gRPC ClientBase types always retain their public CallInvoker constructor because they are registered via AddGrpcClient<TClient>.")]
     internal object? CreateClient(Type clientType, string serviceName)
     {
         string fullName = clientType.FullName!;

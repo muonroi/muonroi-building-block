@@ -1,3 +1,5 @@
+using System.Runtime.ExceptionServices;
+
 namespace Muonroi.Tenancy.SiteProfile.Web;
 
 /// <summary>
@@ -16,6 +18,9 @@ public static class SiteProfileDbContextExtensions
 {
     // Key used to store/retrieve SiteDbInfrastructureOptions from DI
     internal const string InfrastructureOptionsKey = "SiteDbContext:InfrastructureOptions";
+
+    private const string SqlServerAssemblyName = "Microsoft.EntityFrameworkCore.SqlServer";
+    private const string SqlServerExtensionsTypeName = "Microsoft.EntityFrameworkCore.SqlServerDbContextOptionsExtensions";
 
     /// <summary>
     /// One-call setup for the entire site DbContext infrastructure.
@@ -111,8 +116,8 @@ public static class SiteProfileDbContextExtensions
             }
             else
             {
-                // Default: SQL Server for backward compatibility
-                builder.UseSqlServer(cs);
+                // Default: SQL Server for backward compatibility (bound via reflection so this package has no hard SQL Server dependency)
+                InvokeSqlServerProvider(builder, cs);
             }
 
             return builder.Options;
@@ -229,6 +234,75 @@ public static class SiteProfileDbContextExtensions
     {
         services.AddSiteResolvedService<IRequestHandler<TCmd, TResp>>();
         return services;
+    }
+
+    // -----------------------------------------------------------------------
+    // Reflection fallback for optional EF Core SQL Server provider
+    // -----------------------------------------------------------------------
+
+    [SuppressMessage(
+        "Muonroi.CodeStandards",
+        "MSTD0001",
+        Justification = "Throws InvalidOperationException with installation instructions when the optional EF Core SQL Server provider package is not loaded.")]
+    private static void InvokeSqlServerProvider(DbContextOptionsBuilder builder, string connectionString)
+    {
+        (Assembly? providerAssembly, Exception? loadError) = TryLoadProviderAssembly(SqlServerAssemblyName);
+        Type? extensionType = providerAssembly?.GetType(SqlServerExtensionsTypeName, throwOnError: false);
+
+        MethodInfo? useSqlServerMethod = extensionType?.GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .FirstOrDefault(m =>
+                string.Equals(m.Name, "UseSqlServer", StringComparison.Ordinal)
+                && !m.IsGenericMethodDefinition
+                && m.GetParameters() is { Length: >= 2 } parameters
+                && parameters[0].ParameterType == typeof(DbContextOptionsBuilder)
+                && parameters[1].ParameterType == typeof(string));
+
+        if (useSqlServerMethod is null)
+        {
+            throw new InvalidOperationException(
+                $"EF Core provider '{SqlServerAssemblyName}' is not loaded and 'UseSqlServer' could not be invoked. " +
+                $"Install the '{SqlServerAssemblyName}' NuGet package in your host application or configure persistence explicitly via " +
+                $"{nameof(SiteDbInfrastructureOptions)}.{nameof(SiteDbInfrastructureOptions.ConfigureDbContext)}.",
+                loadError);
+        }
+
+        ParameterInfo[] methodParameters = useSqlServerMethod.GetParameters();
+        object?[] invokeArgs = new object?[methodParameters.Length];
+        invokeArgs[0] = builder;
+        invokeArgs[1] = connectionString;
+        for (int i = 2; i < methodParameters.Length; i++)
+        {
+            invokeArgs[i] = methodParameters[i].HasDefaultValue ? methodParameters[i].DefaultValue : null;
+        }
+
+        try
+        {
+            useSqlServerMethod.Invoke(null, invokeArgs);
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException is not null)
+        {
+            ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+        }
+    }
+
+    private static (Assembly? Assembly, Exception? Error) TryLoadProviderAssembly(string assemblyName)
+    {
+        Assembly? loaded = AppDomain.CurrentDomain.GetAssemblies()
+            .FirstOrDefault(a => string.Equals(a.GetName().Name, assemblyName, StringComparison.OrdinalIgnoreCase));
+        if (loaded is not null)
+        {
+            return (loaded, null);
+        }
+
+        try
+        {
+            return (Assembly.Load(new AssemblyName(assemblyName)), null);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or FileLoadException or BadImageFormatException)
+        {
+            // Optional EF Core provider package is not installed; return the load error so the caller surfaces it in InvalidOperationException.
+            return (null, ex);
+        }
     }
 
     // -----------------------------------------------------------------------
