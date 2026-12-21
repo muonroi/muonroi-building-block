@@ -121,8 +121,9 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
         Dictionary<string, IReadOnlyList<string>> enumSeedsByField = new(StringComparer.OrdinalIgnoreCase);
         HashSet<MethodBase> visitedMethods = [];
 
-        // 1. Inspect controller action method (if MVC controller-backed)
-        MethodInfo? actionMethod = ResolveControllerActionMethod(endpoint);
+        // 1. Inspect controller action method (MVC) or Minimal API delegate MethodInfo (EndpointDataSource)
+        MethodInfo? actionMethod = ResolveControllerActionMethod(endpoint)
+            ?? ResolveMinimalApiMethod(endpoint, serviceProvider);
         if (actionMethod is not null)
         {
             InspectMethodGraph(actionMethod, depth: 0, visitedMethods, stringSeeds, numericSeeds, decimalSeeds);
@@ -574,6 +575,51 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
             ?? controllerType
                 .GetMethods(BindingFlags.Public | BindingFlags.Instance)
                 .FirstOrDefault(m => string.Equals(m.Name, endpoint.Transport.ActionMethodName, StringComparison.Ordinal));
+    }
+
+    private static MethodInfo? ResolveMinimalApiMethod(
+        MApiSecurityEndpointNode endpoint,
+        IServiceProvider? serviceProvider)
+    {
+        if (serviceProvider is null)
+        {
+            return null;
+        }
+
+        string targetRoute = (endpoint.Transport.RouteTemplate ?? string.Empty).Trim('/');
+        string targetVerb = (endpoint.Transport.HttpMethod ?? "GET").Trim().ToUpperInvariant();
+
+        foreach (EndpointDataSource dataSource in serviceProvider.GetServices<EndpointDataSource>())
+        {
+            foreach (Endpoint ep in dataSource.Endpoints)
+            {
+                if (ep is not RouteEndpoint routeEp)
+                {
+                    continue;
+                }
+
+                string rawPattern = (routeEp.RoutePattern.RawText ?? string.Empty).Trim('/');
+                if (!string.Equals(rawPattern, targetRoute, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                HttpMethodMetadata? httpMeta = routeEp.Metadata.GetMetadata<HttpMethodMetadata>();
+                if (httpMeta is not null
+                    && !httpMeta.HttpMethods.Any(m => string.Equals(m, targetVerb, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                MethodInfo? handlerMethod = routeEp.Metadata.GetMetadata<MethodInfo>();
+                if (handlerMethod is not null)
+                {
+                    return handlerMethod;
+                }
+            }
+        }
+
+        return null;
     }
 
     private IEnumerable<MethodInfo> ResolveMediatorHandlerMethods(string requestTypeName, IServiceProvider? serviceProvider)

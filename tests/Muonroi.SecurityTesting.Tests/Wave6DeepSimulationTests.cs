@@ -272,6 +272,56 @@ public sealed class Wave6DeepSimulationTests
         empty401Report.Findings.Should().NotContain(f => f.RuleId == MSecurityRuleIds.MSEC304);
     }
 
+    [Fact]
+    public async Task BranchGuidedFuzzSimulationModule_ExtractsAndTriggersMinimalApiLambdaBranch_MSEC307()
+    {
+        MSecurityAuditReport report = await AspNetSecurityAudit.RunDeepSimulationAsync<MinimalApiHiddenBranchStartup>(
+            options =>
+            {
+                options.EnvironmentName = Environments.Production;
+                options.Profile = SecurityAuditProfile.SingleTenant;
+                options.EnableBoundaryValidationRunner = false;
+                options.EnableBuiltInBusinessLogicPacks = false;
+                options.EnableBuiltInSinkProbes = false;
+                options.EnableIlBranchSeedFuzzing = true;
+                options.EnableAdaptiveRandomWalk = false;
+                options.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
+            });
+
+        report.Findings.Should().Contain(
+            f => f.RuleId == MSecurityRuleIds.MSEC307
+                && f.Severity == MSecuritySeverity.High
+                && f.EndpointId == "POST /api/v1/minimal-promo"
+                && f.Evidence != null
+                && f.Evidence.Contains("MINIMAL_SECRET_42", StringComparison.Ordinal));
+    }
+
+    public sealed class MinimalApiHiddenBranchStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddRouting();
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(endpoints =>
+            {
+                endpoints.MapPost("/api/v1/minimal-promo", [AllowAnonymous] async (PromoApplyRequest req) =>
+                {
+                    await Task.Yield();
+                    if (string.Equals(req.PromoCode, "MINIMAL_SECRET_42", StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException("Unhandled Minimal API secret branch crash.");
+                    }
+
+                    return Results.Ok(new { ok = true });
+                });
+            });
+        }
+    }
+
     private static MApiSecurityEndpointNode CreateNode(string method, string route, string action, string? bodyType)
         => new()
         {
