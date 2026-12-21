@@ -5,10 +5,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageId>Muonroi.SecurityTesting</PackageId>
-    <Description>Runtime API security anatomy scanner, static OWASP policy gate, 1-at-a-time validation boundary coverage runner, and SARIF v2.1.0 exporter for Muonroi applications.</Description>
+    <Description>Standalone ASP.NET Core runtime API security anatomy scanner, OWASP policy gate (MSEC001-MSEC004), 1-at-a-time validation boundary coverage runner, and SARIF v2.1.0 exporter with zero third-party NuGet dependencies.</Description>
     <PackageLicenseFile></PackageLicenseFile>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
-    <PackageTags>security;testing;owasp;validation;sarif;muonroi</PackageTags>
+    <PackageTags>security;testing;owasp;validation;sarif;aspnetcore;muonroi</PackageTags>
   </PropertyGroup>
 
   <ItemGroup>
@@ -16,38 +16,19 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Muonroi.SecurityTesting.Extensions.Muonroi" />
     <InternalsVisibleTo Include="Muonroi.SecurityTesting.Tests" />
     <InternalsVisibleTo Include="Muonroi.SecurityTesting.Enterprise" />
     <InternalsVisibleTo Include="Muonroi.SecurityTesting.Enterprise.Tests" />
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="FluentValidation" />
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
     <PackageReference Include="Microsoft.AspNetCore.TestHost" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" />
-    <PackageReference Include="Testcontainers.PostgreSql" />
-    <PackageReference Include="Testcontainers.MsSql" />
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\Muonroi.Core.Abstractions\Muonroi.Core.Abstractions.csproj" />
-    <ProjectReference Include="..\Muonroi.Core\Muonroi.Core.csproj" />
-    <ProjectReference Include="..\Muonroi.Logging.Abstractions\Muonroi.Logging.Abstractions.csproj" />
-    <ProjectReference Include="..\Muonroi.Logging\Muonroi.Logging.csproj" />
-    <ProjectReference Include="..\Muonroi.AspNetCore\Muonroi.AspNetCore.csproj" />
-    <ProjectReference Include="..\Muonroi.Mediator\Muonroi.Mediator.csproj" />
-    <ProjectReference Include="..\Muonroi.Tenancy.Abstractions\Muonroi.Tenancy.Abstractions.csproj" />
-    <ProjectReference Include="..\Muonroi.Tenancy.Core\Muonroi.Tenancy.Core.csproj" />
-    <ProjectReference Include="..\Muonroi.Data.Abstractions\Muonroi.Data.Abstractions.csproj" />
-    <ProjectReference Include="..\Muonroi.Data.EntityFrameworkCore\Muonroi.Data.EntityFrameworkCore.csproj" />
-    <ProjectReference Include="..\Muonroi.Messaging.Abstractions\Muonroi.Messaging.Abstractions.csproj" />
-    <ProjectReference Include="..\Muonroi.BackgroundJobs.Abstractions\Muonroi.BackgroundJobs.Abstractions.csproj" />
-    <ProjectReference Include="..\Muonroi.Caching.Abstractions\Muonroi.Caching.Abstractions.csproj" />
-    <ProjectReference Include="..\Muonroi.Caching.Memory\Muonroi.Caching.Memory.csproj" />
-    <ProjectReference Include="..\Muonroi.RuleEngine.Abstractions\Muonroi.RuleEngine.Abstractions.csproj" />
-    <ProjectReference Include="..\Muonroi.RuleEngine.Runtime\Muonroi.RuleEngine.Runtime.csproj" />
-    <ProjectReference Include="..\Muonroi.RuleEngine.Proliferation\Muonroi.RuleEngine.Proliferation.csproj" />
-    <ProjectReference Include="..\Muonroi.Diagnostics\Muonroi.Diagnostics.csproj" />
+    <ProjectReference Include="..\Muonroi.SecurityTesting.Abstractions\Muonroi.SecurityTesting.Abstractions.csproj" />
   </ItemGroup>
 </Project>

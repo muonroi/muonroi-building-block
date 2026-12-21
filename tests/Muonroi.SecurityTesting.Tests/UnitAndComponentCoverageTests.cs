@@ -26,31 +26,8 @@ namespace Muonroi.SecurityTesting.Tests;
 public sealed class UnitAndComponentCoverageTests
 {
     [Fact]
-    public void FallbackNullMLog_And_RegisteredHostServiceCatalog_Exercise_All_Members()
+    public void RegisteredHostServiceCatalog_Defaults_Are_Empty()
     {
-        FallbackNullMLog<string> logger = FallbackNullMLog<string>.Instance;
-
-        logger.IsEnabled(LogLevel.Information).Should().BeFalse();
-        using (IDisposable? scope = logger.BeginScope("scope-state"))
-        {
-            scope.Should().NotBeNull();
-        }
-
-        using (IMLogContextScope propScope = logger.BeginProperty("key", "value"))
-        {
-            propScope.Should().NotBeNull();
-        }
-
-        logger.Log(LogLevel.Warning, new EventId(1, "Test"), "state", null, static (s, _) => s);
-        logger.Info("info {Arg}", 1);
-        logger.Warn("warn {Arg}", 2);
-        logger.Error(new InvalidOperationException("boom"), "error {Arg}", 3);
-        logger.Debug("debug {Arg}", 4);
-        logger.InfoTrace("trace {Arg}", 5);
-        logger.InfoContext("ctx", request: new { a = 1 }, result: new { b = 2 });
-        logger.ErrorContext(new InvalidOperationException("err"), "err-ctx", request: new { a = 1 });
-        logger.Audit("Create", "Order", "123", isSuccess: true, previousStatus: "New", newStatus: "Paid", extraData: new { x = 1 });
-
         RegisteredHostServiceCatalog catalog = new();
         catalog.DbContextTypes.Should().BeEmpty();
         catalog.HasDiagnosticsPipelineBehavior.Should().BeFalse();
@@ -284,9 +261,9 @@ public sealed class UnitAndComponentCoverageTests
             store.ApplyBaseline([f1], loadedSync);
             f1.IsSuppressedByBaseline.Should().BeTrue();
 
-            // Missing file throws MConfigurationException
+            // Missing file throws InvalidOperationException
             Action missingLoad = () => store.Load(Path.Combine(tempDir, "does-not-exist.json"));
-            missingLoad.Should().Throw<MConfigurationException>();
+            missingLoad.Should().Throw<InvalidOperationException>();
         }
         finally
         {
@@ -296,21 +273,21 @@ public sealed class UnitAndComponentCoverageTests
             }
         }
 
-        // Malformed JSON throws MConfigurationException
+        // Malformed JSON throws InvalidOperationException
         Action malformed = () => store.ParseAndValidate("{ not valid json ");
-        malformed.Should().Throw<MConfigurationException>();
+        malformed.Should().Throw<InvalidOperationException>();
 
-        // Null JSON document throws MConfigurationException
+        // Null JSON document throws InvalidOperationException
         Action nullDoc = () => store.ParseAndValidate("null");
-        nullDoc.Should().Throw<MConfigurationException>();
+        nullDoc.Should().Throw<InvalidOperationException>();
 
-        // Missing ruleId throws MConfigurationException
+        // Missing ruleId throws InvalidOperationException
         Action missingRule = () => store.ParseAndValidate("""{"version":"1.0","entries":[{"ruleId":"","endpointId":"HOST"}]}""");
-        missingRule.Should().Throw<MConfigurationException>();
+        missingRule.Should().Throw<InvalidOperationException>();
 
-        // Missing endpointId throws MConfigurationException
+        // Missing endpointId throws InvalidOperationException
         Action missingEndpoint = () => store.ParseAndValidate("""{"version":"1.0","entries":[{"ruleId":"MSEC004","endpointId":""}]}""");
-        missingEndpoint.Should().Throw<MConfigurationException>();
+        missingEndpoint.Should().Throw<InvalidOperationException>();
     }
 
     [Fact]

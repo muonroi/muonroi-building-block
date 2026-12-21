@@ -1,4 +1,3 @@
-using Muonroi.SecurityTesting.Internal;
 using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Reporting;
 using Muonroi.SecurityTesting.Runtime;
@@ -12,6 +11,8 @@ namespace Muonroi.SecurityTesting;
 /// anatomy scanning, static policy evaluation, baseline suppression, 1-at-a-time boundary mutation probing,
 /// optional <see cref="ISecuritySuiteEnterprisePlugin"/> execution, and SARIF v2.1.0 report export.
 /// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 public sealed class SecurityAuditOrchestrator
 {
     private readonly IApiAnatomyScanner _scanner;
@@ -19,7 +20,7 @@ public sealed class SecurityAuditOrchestrator
     private readonly SecurityBaselineStore _baselineStore;
     private readonly ValidationCoverageRunner _validationRunner;
     private readonly SarifReportWriter _sarifWriter;
-    private readonly IMLog<SecurityAuditOrchestrator> _logger;
+    private readonly ILogger<SecurityAuditOrchestrator> _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SecurityAuditOrchestrator"/> class.
@@ -29,21 +30,21 @@ public sealed class SecurityAuditOrchestrator
     /// <param name="baselineStore">Optional security baseline store.</param>
     /// <param name="validationRunner">Optional boundary validation coverage runner.</param>
     /// <param name="sarifWriter">Optional SARIF v2.1.0 report writer.</param>
-    /// <param name="logger">Optional Muonroi structured logger.</param>
+    /// <param name="logger">Optional structured logger.</param>
     public SecurityAuditOrchestrator(
         IApiAnatomyScanner? scanner = null,
         StaticPolicyAuditor? staticAuditor = null,
         SecurityBaselineStore? baselineStore = null,
         ValidationCoverageRunner? validationRunner = null,
         SarifReportWriter? sarifWriter = null,
-        IMLog<SecurityAuditOrchestrator>? logger = null)
+        ILogger<SecurityAuditOrchestrator>? logger = null)
     {
         _scanner = scanner ?? new ApiAnatomyScanner();
         _staticAuditor = staticAuditor ?? new StaticPolicyAuditor();
         _baselineStore = baselineStore ?? new SecurityBaselineStore();
         _validationRunner = validationRunner ?? new ValidationCoverageRunner();
         _sarifWriter = sarifWriter ?? new SarifReportWriter();
-        _logger = logger ?? FallbackNullMLog<SecurityAuditOrchestrator>.Instance;
+        _logger = logger ?? NullLogger<SecurityAuditOrchestrator>.Instance;
     }
 
     /// <summary>
@@ -58,7 +59,7 @@ public sealed class SecurityAuditOrchestrator
         MuonroiSecurityTestOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(hostContext);
+        ArgumentNullException.ThrowIfNull(hostContext);
 
         MuonroiSecurityTestOptions effectiveOptions = options
             ?? hostContext.Services.GetService<MuonroiSecurityTestOptions>()
@@ -106,7 +107,7 @@ public sealed class SecurityAuditOrchestrator
             ISecuritySuiteEnterprisePlugin? enterprisePlugin = hostContext.Services.GetService<ISecuritySuiteEnterprisePlugin>();
             if (enterprisePlugin is not null)
             {
-                _logger.Info(
+                _logger.LogInformation(
                     "[SecurityAuditOrchestrator] Executing Enterprise security plugin {PluginType}.",
                     enterprisePlugin.GetType().FullName);
 
@@ -147,7 +148,7 @@ public sealed class SecurityAuditOrchestrator
                 .ConfigureAwait(false);
         }
 
-        _logger.Info(
+        _logger.LogInformation(
             "[SecurityAuditOrchestrator] Completed security audit for {ApplicationName}: {TotalFindings} findings (Blocking={HasBlockingFailures}).",
             graph.ApplicationName,
             report.Findings.Count,
@@ -160,6 +161,7 @@ public sealed class SecurityAuditOrchestrator
 /// <summary>
 /// Dependency injection registration extensions for <c>Muonroi.SecurityTesting</c>.
 /// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
 public static class SecurityTestingServiceCollectionExtensions
 {
     /// <summary>
@@ -173,7 +175,7 @@ public static class SecurityTestingServiceCollectionExtensions
         this IServiceCollection services,
         Action<MuonroiSecurityTestOptions>? configure = null)
     {
-        MGuard.NotNull(services);
+        ArgumentNullException.ThrowIfNull(services);
 
         MuonroiSecurityTestOptions options = new();
         configure?.Invoke(options);

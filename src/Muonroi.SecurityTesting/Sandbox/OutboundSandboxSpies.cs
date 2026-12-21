@@ -18,6 +18,12 @@ public static class SandboxPropertyKeys
 
     /// <summary>Key mapping to <see cref="IReadOnlyList{T}"/> of <see cref="SandboxScheduledJobRecord"/> entries.</summary>
     public const string ScheduledJobs = "ScheduledJobs";
+
+    /// <summary>Internal property bag key storing the active <see cref="SandboxMessageRouterSpy"/> instance for host customizers.</summary>
+    internal const string MessageRouterSpyInstance = "__Muonroi.SecurityTesting.MessageRouterSpy";
+
+    /// <summary>Internal property bag key storing the active <see cref="SandboxBackgroundJobSpy"/> instance for host customizers.</summary>
+    internal const string BackgroundJobSpyInstance = "__Muonroi.SecurityTesting.BackgroundJobSpy";
 }
 
 /// <summary>
@@ -95,6 +101,7 @@ public sealed record SandboxOutboundHttpRequestRecord(
 /// <summary>
 /// Collects all outbound <see cref="HttpClient"/> calls intercepted inside the security test sandbox.
 /// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
 public sealed class SandboxOutboundHttpSpy
 {
     private readonly ThreadSafeSandboxList<Uri> _uris = new();
@@ -113,8 +120,8 @@ public sealed class SandboxOutboundHttpSpy
     /// <param name="requestUri">Target URI.</param>
     public void Record(string method, Uri requestUri)
     {
-        MGuard.NotEmpty(method);
-        MGuard.NotNull(requestUri);
+        ArgumentException.ThrowIfNullOrWhiteSpace(method);
+        ArgumentNullException.ThrowIfNull(requestUri);
 
         _uris.Add(requestUri);
         _requests.Add(new SandboxOutboundHttpRequestRecord(method, requestUri, DateTimeOffset.UtcNow));
@@ -134,6 +141,7 @@ public sealed class SandboxOutboundHttpSpy
 /// Delegating handler injected into all <see cref="IHttpClientFactory"/> pipelines to block external internet
 /// calls deterministically while recording attempted URIs in <see cref="SandboxOutboundHttpSpy"/>.
 /// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
 public sealed class SandboxOutboundHttpInterceptingHandler : DelegatingHandler
 {
     private readonly SandboxOutboundHttpSpy _spy;
@@ -144,7 +152,8 @@ public sealed class SandboxOutboundHttpInterceptingHandler : DelegatingHandler
     /// <param name="spy">Shared outbound HTTP spy collector.</param>
     public SandboxOutboundHttpInterceptingHandler(SandboxOutboundHttpSpy spy)
     {
-        _spy = MGuard.NotNull(spy);
+        ArgumentNullException.ThrowIfNull(spy);
+        _spy = spy;
     }
 
     /// <inheritdoc />
@@ -152,7 +161,7 @@ public sealed class SandboxOutboundHttpInterceptingHandler : DelegatingHandler
         HttpRequestMessage request,
         CancellationToken cancellationToken)
     {
-        MGuard.NotNull(request);
+        ArgumentNullException.ThrowIfNull(request);
 
         Uri uri = request.RequestUri ?? new Uri("http://unknown.sandbox.invalid/");
         _spy.Record(request.Method.Method, uri);
@@ -179,6 +188,7 @@ public sealed class SandboxOutboundHttpInterceptingHandler : DelegatingHandler
 /// <see cref="IHttpMessageHandlerBuilderFilter"/> that attaches <see cref="SandboxOutboundHttpInterceptingHandler"/>
 /// to every <see cref="HttpClient"/> constructed via <see cref="IHttpClientFactory"/> in the host under test.
 /// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
 public sealed class SandboxHttpMessageHandlerBuilderFilter : IHttpMessageHandlerBuilderFilter
 {
     private readonly SandboxOutboundHttpSpy _spy;
@@ -189,13 +199,14 @@ public sealed class SandboxHttpMessageHandlerBuilderFilter : IHttpMessageHandler
     /// <param name="spy">Shared outbound HTTP spy collector.</param>
     public SandboxHttpMessageHandlerBuilderFilter(SandboxOutboundHttpSpy spy)
     {
-        _spy = MGuard.NotNull(spy);
+        ArgumentNullException.ThrowIfNull(spy);
+        _spy = spy;
     }
 
     /// <inheritdoc />
     public Action<HttpMessageHandlerBuilder> Configure(Action<HttpMessageHandlerBuilder> next)
     {
-        MGuard.NotNull(next);
+        ArgumentNullException.ThrowIfNull(next);
 
         return builder =>
         {
@@ -221,8 +232,11 @@ public sealed record SandboxRoutedMessageRecord(
     DateTimeOffset RoutedAtUtc);
 
 /// <summary>
-/// Deterministic in-memory recorder backing <see cref="SandboxMessageRouterSpy{TMessage}"/> registrations.
+/// Deterministic in-memory recorder capturing routed messages during security test execution.
+/// Framework-specific adapters (such as <c>Muonroi.SecurityTesting.Extensions.Muonroi</c>) forward
+/// intercepted messages into this recorder.
 /// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
 public sealed class SandboxMessageRouterSpy
 {
     private readonly ThreadSafeSandboxList<SandboxRoutedMessageRecord> _messages = new();
@@ -236,7 +250,7 @@ public sealed class SandboxMessageRouterSpy
     /// <param name="record">Captured routing record.</param>
     public void Record(SandboxRoutedMessageRecord record)
     {
-        MGuard.NotNull(record);
+        ArgumentNullException.ThrowIfNull(record);
         _messages.Add(record);
     }
 
@@ -244,51 +258,6 @@ public sealed class SandboxMessageRouterSpy
     /// Clears all captured messages.
     /// </summary>
     public void Reset() => _messages.Clear();
-}
-
-/// <summary>
-/// Open-generic <see cref="IMessageRouter{TMessage}"/> spy that captures outgoing messages in memory
-/// without requiring an external broker.
-/// </summary>
-/// <typeparam name="TMessage">Message type.</typeparam>
-public sealed class SandboxMessageRouterSpy<TMessage> : IMessageRouter<TMessage>
-    where TMessage : class
-{
-    private readonly SandboxMessageRouterSpy _recorder;
-
-    /// <summary>
-    /// Initializes a new instance of the <see cref="SandboxMessageRouterSpy{TMessage}"/> class.
-    /// </summary>
-    /// <param name="recorder">Shared singleton message recorder.</param>
-    public SandboxMessageRouterSpy(SandboxMessageRouterSpy recorder)
-    {
-        _recorder = MGuard.NotNull(recorder);
-    }
-
-    /// <inheritdoc />
-    public int Order => 0;
-
-    /// <inheritdoc />
-    public string Code => "Muonroi.SecurityTesting.SandboxMessageRouterSpy";
-
-    /// <inheritdoc />
-    public Task<IRoutingDecision> RouteAsync(
-        TMessage message,
-        IRoutingContext context,
-        CancellationToken ct = default)
-    {
-        MGuard.NotNull(message);
-        MGuard.NotNull(context);
-
-        _recorder.Record(new SandboxRoutedMessageRecord(
-            typeof(TMessage).FullName ?? typeof(TMessage).Name,
-            message,
-            context.TenantId,
-            context.CorrelationId,
-            DateTimeOffset.UtcNow));
-
-        return Task.FromResult(RoutingDecision.PassThrough);
-    }
 }
 
 /// <summary>
@@ -311,10 +280,11 @@ public sealed record SandboxScheduledJobRecord(
     DateTimeOffset RecordedAtUtc);
 
 /// <summary>
-/// Deterministic in-memory <see cref="IBackgroundJobScheduler"/> spy that captures scheduled and recurring jobs
+/// Deterministic in-memory background job spy that captures scheduled and recurring jobs
 /// without dispatching external background workers.
 /// </summary>
-public sealed class SandboxBackgroundJobSpy : IBackgroundJobScheduler
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
+public sealed class SandboxBackgroundJobSpy
 {
     private readonly ThreadSafeSandboxList<SandboxScheduledJobRecord> _jobs = new();
     private int _counter;
@@ -322,47 +292,84 @@ public sealed class SandboxBackgroundJobSpy : IBackgroundJobScheduler
     /// <summary>Gets all background job operations recorded during test execution.</summary>
     public IReadOnlyList<SandboxScheduledJobRecord> ScheduledJobs => _jobs;
 
-    /// <inheritdoc />
-    public string Enqueue<T>(Expression<Func<T, Task>> methodCall)
+    /// <summary>
+    /// Records a background job operation with a generated synthetic job identifier.
+    /// </summary>
+    /// <param name="operation">Scheduler operation name.</param>
+    /// <param name="jobTypeName">Target job CLR type name.</param>
+    /// <param name="expressionSummary">Optional serialized expression summary.</param>
+    /// <param name="scheduledForUtc">Optional scheduled UTC timestamp.</param>
+    /// <param name="cronExpression">Optional CRON expression.</param>
+    /// <returns>The synthetic job identifier assigned to the recorded entry.</returns>
+    public string Record(
+        string operation,
+        string jobTypeName,
+        string? expressionSummary = null,
+        DateTimeOffset? scheduledForUtc = null,
+        string? cronExpression = null)
     {
-        MGuard.NotNull(methodCall);
+        ArgumentException.ThrowIfNullOrWhiteSpace(operation);
+        ArgumentException.ThrowIfNullOrWhiteSpace(jobTypeName);
+
         string id = NextJobId();
         _jobs.Add(new SandboxScheduledJobRecord(
             id,
-            "Enqueue",
-            typeof(T).FullName ?? typeof(T).Name,
-            methodCall.ToString(),
-            null,
-            null,
+            operation,
+            jobTypeName,
+            expressionSummary,
+            scheduledForUtc,
+            cronExpression,
             DateTimeOffset.UtcNow));
         return id;
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Records an immediate background job enqueue invocation.
+    /// </summary>
+    /// <typeparam name="T">Target job service type.</typeparam>
+    /// <param name="methodCall">Job invocation expression.</param>
+    /// <returns>The synthetic job identifier.</returns>
+    public string Enqueue<T>(Expression<Func<T, Task>> methodCall)
+    {
+        ArgumentNullException.ThrowIfNull(methodCall);
+        return Record(
+            "Enqueue",
+            typeof(T).FullName ?? typeof(T).Name,
+            methodCall.ToString());
+    }
+
+    /// <summary>
+    /// Records a delayed background job scheduling invocation.
+    /// </summary>
+    /// <typeparam name="T">Target job service type.</typeparam>
+    /// <param name="methodCall">Job invocation expression.</param>
+    /// <param name="enqueueAt">Scheduled execution timestamp.</param>
+    /// <returns>The synthetic job identifier.</returns>
     public string Schedule<T>(Expression<Func<T, Task>> methodCall, DateTimeOffset enqueueAt)
     {
-        MGuard.NotNull(methodCall);
-        string id = NextJobId();
-        _jobs.Add(new SandboxScheduledJobRecord(
-            id,
+        ArgumentNullException.ThrowIfNull(methodCall);
+        return Record(
             "Schedule",
             typeof(T).FullName ?? typeof(T).Name,
             methodCall.ToString(),
-            enqueueAt,
-            null,
-            DateTimeOffset.UtcNow));
-        return id;
+            enqueueAt);
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Records a recurring background job registration or update.
+    /// </summary>
+    /// <typeparam name="T">Target job service type.</typeparam>
+    /// <param name="recurringJobId">Recurring job identifier.</param>
+    /// <param name="methodCall">Job invocation expression.</param>
+    /// <param name="cronExpression">CRON schedule expression.</param>
     public void AddOrUpdateRecurring<T>(
         string recurringJobId,
         Expression<Func<T, Task>> methodCall,
         string cronExpression)
     {
-        MGuard.NotEmpty(recurringJobId);
-        MGuard.NotNull(methodCall);
-        MGuard.NotEmpty(cronExpression);
+        ArgumentException.ThrowIfNullOrWhiteSpace(recurringJobId);
+        ArgumentNullException.ThrowIfNull(methodCall);
+        ArgumentException.ThrowIfNullOrWhiteSpace(cronExpression);
 
         _jobs.Add(new SandboxScheduledJobRecord(
             recurringJobId,
@@ -374,10 +381,13 @@ public sealed class SandboxBackgroundJobSpy : IBackgroundJobScheduler
             DateTimeOffset.UtcNow));
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Records removal of a recurring background job.
+    /// </summary>
+    /// <param name="recurringJobId">Recurring job identifier.</param>
     public void RemoveRecurring(string recurringJobId)
     {
-        MGuard.NotEmpty(recurringJobId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(recurringJobId);
         _jobs.Add(new SandboxScheduledJobRecord(
             recurringJobId,
             "RemoveRecurring",

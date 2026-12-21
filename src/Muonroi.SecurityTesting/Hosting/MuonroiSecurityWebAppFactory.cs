@@ -2,29 +2,33 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Muonroi.SecurityTesting.Internal;
 using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Sandbox;
-using Testcontainers.MsSql;
-using Testcontainers.PostgreSql;
 
 namespace Muonroi.SecurityTesting.Hosting;
 
 /// <summary>
-/// Deterministic in-process <see cref="WebApplicationFactory{TEntryPoint}"/> for Muonroi API security and validation testing.
-/// Configures synchronous <see cref="IMLog{T}"/> logging, replaces external messaging/job/cache/HTTP dependencies
-/// with in-memory sandbox spies, provisions relational SQLite in-memory (or PostgreSQL / SQL Server Testcontainers),
+/// Deterministic in-process <see cref="WebApplicationFactory{TEntryPoint}"/> for ASP.NET Core API security and validation testing.
+/// Replaces external cache and outbound HTTP dependencies with in-memory sandbox spies, invokes pluggable
+/// <see cref="ISecurityHostCustomizer"/> extensions (such as <c>Muonroi.SecurityTesting.Extensions.Muonroi</c>),
+/// provisions relational SQLite in-memory (or pluggable PostgreSQL / SQL Server Testcontainers),
 /// and auto-wires <c>Muonroi.SecurityTesting.Enterprise</c> when installed.
 /// </summary>
 /// <typeparam name="TEntryPoint">Application entry point or marker class.</typeparam>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<TEntryPoint>, ISecurityTestHostContext
     where TEntryPoint : class
 {
+    private const string MuonroiExtensionsAssemblyName = "Muonroi.SecurityTesting.Extensions.Muonroi";
+    private const string TestcontainersAssemblyName = "Muonroi.SecurityTesting.Testcontainers";
+    private const string EnterpriseAssemblyName = "Muonroi.SecurityTesting.Enterprise";
+
     private readonly SandboxOutboundHttpSpy _outboundHttpSpy = new();
     private readonly SandboxMessageRouterSpy _messageRouterSpy = new();
     private readonly SandboxBackgroundJobSpy _backgroundJobSpy = new();
     private readonly ConcurrentDictionary<string, object?> _properties = new(StringComparer.OrdinalIgnoreCase);
 
     private SqliteConnection? _sqliteConnection;
-    private PostgreSqlContainer? _postgresContainer;
-    private MsSqlContainer? _msSqlContainer;
+    private ISecurityDatabaseContainerHandle? _databaseContainer;
     private string? _containerConnectionString;
     private IReadOnlyList<Type> _discoveredDbContextTypes = [];
 
@@ -45,13 +49,16 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         MuonroiSecurityTestOptions options,
         Action<IServiceCollection>? configureAdditionalTestServices = null)
     {
-        SecurityOptions = MGuard.NotNull(options);
+        ArgumentNullException.ThrowIfNull(options);
+        SecurityOptions = options;
         ConfigureAdditionalTestServices = configureAdditionalTestServices;
 
         _properties[SandboxPropertyKeys.OutboundHttpUris] = _outboundHttpSpy.AttemptedUris;
         _properties[SandboxPropertyKeys.OutboundHttpRequests] = _outboundHttpSpy.AttemptedRequests;
         _properties[SandboxPropertyKeys.RoutedMessages] = _messageRouterSpy.RoutedMessages;
         _properties[SandboxPropertyKeys.ScheduledJobs] = _backgroundJobSpy.ScheduledJobs;
+        _properties[SandboxPropertyKeys.MessageRouterSpyInstance] = _messageRouterSpy;
+        _properties[SandboxPropertyKeys.BackgroundJobSpyInstance] = _backgroundJobSpy;
     }
 
     /// <summary>
@@ -128,7 +135,7 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     /// <inheritdoc />
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
-        MGuard.NotNull(builder);
+        ArgumentNullException.ThrowIfNull(builder);
 
         string? webContentRoot = builder.GetSetting(WebHostDefaults.ContentRootKey);
         if (string.IsNullOrWhiteSpace(webContentRoot) || !Directory.Exists(webContentRoot))
@@ -163,20 +170,15 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             });
         }
 
-        builder.ConfigureLogging(logging =>
-        {
-            logging.AddMuonroiLogging(useAsyncQueue: false);
-        });
-
         builder.ConfigureTestServices(services =>
         {
-            EnforceSynchronousMuonroiLogging(services);
             RegisteredHostServiceCatalog catalog = CaptureHostServiceCatalog(services);
             _discoveredDbContextTypes = catalog.DbContextTypes;
             services.RemoveAll<RegisteredHostServiceCatalog>();
             services.AddSingleton(catalog);
 
             ReplaceSandboxInfrastructure(services);
+            ApplyHostCustomizers(services);
             ReconfigureDatabaseProviders(services, catalog.DbContextTypes);
 
             services.AddMuonroiSecurityTesting();
@@ -195,7 +197,7 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     /// <inheritdoc />
     protected override IHost CreateHost(IHostBuilder builder)
     {
-        MGuard.NotNull(builder);
+        ArgumentNullException.ThrowIfNull(builder);
 
         if (!string.IsNullOrWhiteSpace(SecurityOptions.EnvironmentName))
         {
@@ -235,16 +237,10 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             _sqliteConnection?.Dispose();
             _sqliteConnection = null;
 
-            if (_postgresContainer is not null)
+            if (_databaseContainer is not null)
             {
-                _postgresContainer.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                _postgresContainer = null;
-            }
-
-            if (_msSqlContainer is not null)
-            {
-                _msSqlContainer.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                _msSqlContainer = null;
+                _databaseContainer.Dispose();
+                _databaseContainer = null;
             }
         }
     }
@@ -260,16 +256,10 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             _sqliteConnection = null;
         }
 
-        if (_postgresContainer is not null)
+        if (_databaseContainer is not null)
         {
-            await _postgresContainer.DisposeAsync().ConfigureAwait(false);
-            _postgresContainer = null;
-        }
-
-        if (_msSqlContainer is not null)
-        {
-            await _msSqlContainer.DisposeAsync().ConfigureAwait(false);
-            _msSqlContainer = null;
+            await _databaseContainer.DisposeAsync().ConfigureAwait(false);
+            _databaseContainer = null;
         }
 
         GC.SuppressFinalize(this);
@@ -289,23 +279,11 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 break;
 
             case SecurityDatabaseProvider.PostgreSqlTestcontainer:
-                if (_postgresContainer is null)
-                {
-                    _postgresContainer = new PostgreSqlBuilder(SecurityOptions.PostgreSqlContainerImage).Build();
-                    _postgresContainer.StartAsync().GetAwaiter().GetResult();
-                    _containerConnectionString = _postgresContainer.GetConnectionString();
-                }
-
+                StartDatabaseContainer("PostgreSql", SecurityOptions.PostgreSqlContainerImage);
                 break;
 
             case SecurityDatabaseProvider.MsSqlTestcontainer:
-                if (_msSqlContainer is null)
-                {
-                    _msSqlContainer = new MsSqlBuilder(SecurityOptions.MsSqlContainerImage).Build();
-                    _msSqlContainer.StartAsync().GetAwaiter().GetResult();
-                    _containerConnectionString = _msSqlContainer.GetConnectionString();
-                }
-
+                StartDatabaseContainer("SqlServer", SecurityOptions.MsSqlContainerImage);
                 break;
 
             case SecurityDatabaseProvider.UseApplicationDefault:
@@ -313,23 +291,156 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         }
     }
 
-    private static void EnforceSynchronousMuonroiLogging(IServiceCollection services)
+    private void StartDatabaseContainer(string providerName, string imageName)
     {
-        for (int i = services.Count - 1; i >= 0; i--)
+        if (_databaseContainer is not null)
         {
-            ServiceDescriptor d = services[i];
-            string? implName = d.ImplementationType?.Name;
-            string serviceName = d.ServiceType.Name;
+            return;
+        }
 
-            if (string.Equals(implName, "LogBackgroundProcessor", StringComparison.Ordinal)
-                || string.Equals(serviceName, "IMuonroiLogQueue", StringComparison.Ordinal)
-                || string.Equals(serviceName, "DiskBufferStore", StringComparison.Ordinal))
+        ISecurityDatabaseContainerProvider? provider = SecurityOptions.DatabaseContainerProvider;
+        if (provider is not null && !provider.CanHandle(providerName))
+        {
+            provider = null;
+        }
+
+        provider ??= TryDiscoverContainerProvider(providerName);
+        if (provider is null)
+        {
+            throw new InvalidOperationException(
+                "Install package 'Muonroi.SecurityTesting.Testcontainers' or configure SecurityOptions.DatabaseContainerProvider to use Testcontainers.");
+        }
+
+        _databaseContainer = provider.Start(providerName, imageName);
+        _containerConnectionString = _databaseContainer.ConnectionString;
+    }
+
+    private static ISecurityDatabaseContainerProvider? TryDiscoverContainerProvider(string providerName)
+    {
+        List<Assembly> candidateAssemblies = [];
+
+        Assembly? testcontainersAssembly = TryLoadOptionalAssembly(TestcontainersAssemblyName);
+        if (testcontainersAssembly is not null)
+        {
+            candidateAssemblies.Add(testcontainersAssembly);
+        }
+
+        foreach (Assembly loaded in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (loaded.IsDynamic || candidateAssemblies.Contains(loaded))
             {
-                services.RemoveAt(i);
+                continue;
+            }
+
+            string? name = loaded.GetName().Name;
+            if (name is null
+                || name.StartsWith("System.", StringComparison.Ordinal)
+                || name.StartsWith("Microsoft.", StringComparison.Ordinal)
+                || string.Equals(name, "System", StringComparison.Ordinal)
+                || string.Equals(name, "netstandard", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            candidateAssemblies.Add(loaded);
+        }
+
+        foreach (Assembly assembly in candidateAssemblies)
+        {
+            foreach (Type candidateType in GetLoadableTypes(assembly))
+            {
+                if (candidateType.IsAbstract
+                    || candidateType.IsInterface
+                    || !typeof(ISecurityDatabaseContainerProvider).IsAssignableFrom(candidateType))
+                {
+                    continue;
+                }
+
+                ConstructorInfo? ctor = candidateType.GetConstructor(Type.EmptyTypes);
+                if (ctor is null)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    if (Activator.CreateInstance(candidateType) is ISecurityDatabaseContainerProvider instance
+                        && instance.CanHandle(providerName))
+                    {
+                        return instance;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+                        ex,
+                        "[MuonroiSecurityWebAppFactory] Failed to instantiate ISecurityDatabaseContainerProvider '{TypeName}': {Message}",
+                        candidateType.FullName,
+                        ex.Message);
+                }
             }
         }
 
-        services.TryAddSingleton<ISystemExecutionContextAccessor, SystemExecutionContextAccessor>();
+        return null;
+    }
+
+    private void ApplyHostCustomizers(IServiceCollection services)
+    {
+        HashSet<Type> explicitTypes = [];
+        List<ISecurityHostCustomizer> explicitCustomizers = [];
+
+        foreach (ISecurityHostCustomizer customizer in SecurityOptions.HostCustomizers)
+        {
+            if (customizer is null)
+            {
+                continue;
+            }
+
+            explicitTypes.Add(customizer.GetType());
+            explicitCustomizers.Add(customizer);
+        }
+
+        Assembly? extensionsAssembly = TryLoadOptionalAssembly(MuonroiExtensionsAssemblyName);
+        if (extensionsAssembly is not null)
+        {
+            foreach (Type customizerType in GetLoadableTypes(extensionsAssembly))
+            {
+                if (customizerType.IsAbstract
+                    || customizerType.IsInterface
+                    || !typeof(ISecurityHostCustomizer).IsAssignableFrom(customizerType)
+                    || explicitTypes.Contains(customizerType))
+                {
+                    continue;
+                }
+
+                ConstructorInfo? ctor = customizerType.GetConstructor(Type.EmptyTypes);
+                if (ctor is null)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    if (Activator.CreateInstance(customizerType) is ISecurityHostCustomizer discovered)
+                    {
+                        discovered.ConfigureTestServices(services, _properties);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogWarning(
+                        ex,
+                        "[MuonroiSecurityWebAppFactory] Failed to execute auto-discovered ISecurityHostCustomizer '{TypeName}': {Message}",
+                        customizerType.FullName,
+                        ex.Message);
+                }
+            }
+        }
+
+        foreach (ISecurityHostCustomizer customizer in explicitCustomizers)
+        {
+            customizer.ConfigureTestServices(services, _properties);
+        }
     }
 
     private static RegisteredHostServiceCatalog CaptureHostServiceCatalog(IServiceCollection services)
@@ -345,7 +456,7 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 && !st.IsGenericTypeDefinition
                 && typeof(DbContext).IsAssignableFrom(st)
                 && st != typeof(DbContext)
-                && st != typeof(MDbContext))
+                && !string.Equals(st.Name, "MDbContext", StringComparison.Ordinal))
             {
                 dbContextTypes.Add(st);
             }
@@ -354,10 +465,12 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 && st.GenericTypeArguments[0] is Type optCtxType
                 && !optCtxType.IsAbstract
                 && optCtxType != typeof(DbContext)
-                && optCtxType != typeof(MDbContext))
+                && !string.Equals(optCtxType.Name, "MDbContext", StringComparison.Ordinal))
             {
                 dbContextTypes.Add(optCtxType);
             }
+
+            bool isTraceStoreService = string.Equals(st.Name, "ITraceSessionStore", StringComparison.Ordinal);
 
             if (d.ImplementationType is Type implType)
             {
@@ -367,19 +480,32 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                     hasDiagBehavior = true;
                 }
 
-                if (st == typeof(ITraceSessionStore)
+                if (isTraceStoreService
                     && !string.Equals(implType.Name, "NoOpTraceSessionStore", StringComparison.Ordinal)
                     && !string.Equals(implType.Name, "SensitiveLeakTraceStoreSpy", StringComparison.Ordinal))
                 {
                     hasRealTraceStore = true;
                 }
             }
-            else if (st == typeof(ITraceSessionStore)
-                && d.ImplementationInstance is object inst
-                && !string.Equals(inst.GetType().Name, "NoOpTraceSessionStore", StringComparison.Ordinal)
-                && !string.Equals(inst.GetType().Name, "SensitiveLeakTraceStoreSpy", StringComparison.Ordinal))
+            else if (isTraceStoreService && d.ImplementationInstance is object inst)
             {
-                hasRealTraceStore = true;
+                string instName = inst.GetType().Name;
+                if (string.Equals(instName, "SensitiveLeakTraceStoreSpy", StringComparison.Ordinal))
+                {
+                    PropertyInfo? innerStoreProp = inst.GetType().GetProperty(
+                        "InnerStore",
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    object? innerStore = innerStoreProp?.GetValue(inst);
+                    if (innerStore is not null
+                        && !string.Equals(innerStore.GetType().Name, "NoOpTraceSessionStore", StringComparison.Ordinal))
+                    {
+                        hasRealTraceStore = true;
+                    }
+                }
+                else if (!string.Equals(instName, "NoOpTraceSessionStore", StringComparison.Ordinal))
+                {
+                    hasRealTraceStore = true;
+                }
             }
         }
 
@@ -393,30 +519,15 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
     private void ReplaceSandboxInfrastructure(IServiceCollection services)
     {
-        // 1. Outbound IMessageRouter<T> -> SandboxMessageRouterSpy<T>
-        for (int i = services.Count - 1; i >= 0; i--)
-        {
-            Type st = services[i].ServiceType;
-            if ((st.IsGenericTypeDefinition && st == typeof(IMessageRouter<>))
-                || (st.IsGenericType && st.GetGenericTypeDefinition() == typeof(IMessageRouter<>)))
-            {
-                services.RemoveAt(i);
-            }
-        }
-
+        // 1. Register standalone spy recorders (framework bridges such as Muonroi.SecurityTesting.Extensions.Muonroi wire adapters to these)
         services.AddSingleton(_messageRouterSpy);
-        services.AddSingleton(typeof(IMessageRouter<>), typeof(SandboxMessageRouterSpy<>));
-
-        // 2. IBackgroundJobScheduler -> SandboxBackgroundJobSpy
-        services.RemoveAll<IBackgroundJobScheduler>();
         services.AddSingleton(_backgroundJobSpy);
-        services.AddSingleton<IBackgroundJobScheduler>(_backgroundJobSpy);
 
-        // 3. IDistributedCache -> deterministic in-memory MemoryDistributedCache
+        // 2. IDistributedCache -> deterministic in-memory MemoryDistributedCache
         services.RemoveAll<IDistributedCache>();
         services.AddDistributedMemoryCache();
 
-        // 4. Outbound HttpClient interceptor filter
+        // 3. Outbound HttpClient interceptor filter
         services.AddSingleton(_outboundHttpSpy);
         services.AddSingleton<IHttpMessageHandlerBuilderFilter, SandboxHttpMessageHandlerBuilderFilter>();
     }
@@ -589,9 +700,9 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
     private void InitializeRelationalSchemas(IServiceProvider rootServices)
     {
-        IMLog<MuonroiSecurityWebAppFactory<TEntryPoint>> logger =
-            rootServices.GetService<IMLog<MuonroiSecurityWebAppFactory<TEntryPoint>>>()
-            ?? FallbackNullMLog<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance;
+        ILogger<MuonroiSecurityWebAppFactory<TEntryPoint>> logger =
+            rootServices.GetService<ILogger<MuonroiSecurityWebAppFactory<TEntryPoint>>>()
+            ?? NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance;
 
         using IServiceScope scope = rootServices.CreateScope();
         foreach (Type ctxType in _discoveredDbContextTypes)
@@ -605,7 +716,8 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             }
             catch (Exception ex)
             {
-                logger.Warn(
+                logger.LogWarning(
+                    ex,
                     "[MuonroiSecurityWebAppFactory] EnsureCreated failed for DbContext {ContextType}: {Message}",
                     ctxType.FullName,
                     ex.Message);
@@ -615,38 +727,14 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
     private static void TryAutoWireEnterpriseAssembly(IServiceCollection services)
     {
-        const string enterpriseAssemblyName = "Muonroi.SecurityTesting.Enterprise";
         const string autoWireTypeName = "Muonroi.SecurityTesting.Enterprise.EnterpriseSecurityAutoWire";
 
-        if (HasCustomNonEnterprisePlugin(services, enterpriseAssemblyName))
+        if (HasCustomNonEnterprisePlugin(services, EnterpriseAssemblyName))
         {
             return;
         }
 
-        Assembly? enterpriseAssembly = AppDomain.CurrentDomain.GetAssemblies()
-            .FirstOrDefault(static a =>
-                !a.IsDynamic
-                && string.Equals(a.GetName().Name, enterpriseAssemblyName, StringComparison.OrdinalIgnoreCase));
-
-        if (enterpriseAssembly is null)
-        {
-            string candidateDll = Path.Combine(AppContext.BaseDirectory, enterpriseAssemblyName + ".dll");
-            if (File.Exists(candidateDll))
-            {
-                try
-                {
-                    enterpriseAssembly = Assembly.LoadFrom(candidateDll);
-                }
-                catch (Exception ex)
-                {
-                    FallbackNullMLog<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.Debug(
-                        "[MuonroiSecurityWebAppFactory] Could not load {Assembly} from {Path}: {Message}",
-                        enterpriseAssemblyName,
-                        candidateDll,
-                        ex.Message);
-                }
-            }
-        }
+        Assembly? enterpriseAssembly = TryLoadOptionalAssembly(EnterpriseAssemblyName);
 
         Type? autoWireType = enterpriseAssembly?.GetType(autoWireTypeName, throwOnError: false);
         MethodInfo? method = autoWireType?.GetMethod(
@@ -657,6 +745,86 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             modifiers: null);
 
         method?.Invoke(null, [services]);
+    }
+
+    private static Assembly? TryLoadOptionalAssembly(string assemblyName)
+    {
+        Assembly? existing = AppDomain.CurrentDomain.GetAssemblies()
+            .FirstOrDefault(a =>
+                !a.IsDynamic
+                && string.Equals(a.GetName().Name, assemblyName, StringComparison.OrdinalIgnoreCase));
+
+        if (existing is not null)
+        {
+            return existing;
+        }
+
+        try
+        {
+            return Assembly.Load(assemblyName);
+        }
+        catch (FileNotFoundException ex)
+        {
+            // Optional extension assembly is absent when running standalone outside that package.
+            NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+                ex,
+                "[MuonroiSecurityWebAppFactory] Optional assembly '{AssemblyName}' is not present.",
+                assemblyName);
+        }
+        catch (Exception ex)
+        {
+            NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+                ex,
+                "[MuonroiSecurityWebAppFactory] Could not load optional assembly '{AssemblyName}': {Message}",
+                assemblyName,
+                ex.Message);
+        }
+
+        string candidateDll = Path.Combine(AppContext.BaseDirectory, assemblyName + ".dll");
+        if (File.Exists(candidateDll))
+        {
+            try
+            {
+                return Assembly.LoadFrom(candidateDll);
+            }
+            catch (Exception ex)
+            {
+                NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+                    ex,
+                    "[MuonroiSecurityWebAppFactory] Could not load {Assembly} from {Path}: {Message}",
+                    assemblyName,
+                    candidateDll,
+                    ex.Message);
+            }
+        }
+
+        return null;
+    }
+
+    private static IEnumerable<Type> GetLoadableTypes(Assembly assembly)
+    {
+        try
+        {
+            return assembly.GetTypes();
+        }
+        catch (ReflectionTypeLoadException ex)
+        {
+            NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+                ex,
+                "[MuonroiSecurityWebAppFactory] Partial type load while scanning '{AssemblyName}'.",
+                assembly.GetName().Name);
+
+            List<Type> loaded = [];
+            foreach (Type? t in ex.Types)
+            {
+                if (t is not null)
+                {
+                    loaded.Add(t);
+                }
+            }
+
+            return loaded;
+        }
     }
 
     private static bool HasCustomNonEnterprisePlugin(IServiceCollection services, string enterpriseAssemblyName)

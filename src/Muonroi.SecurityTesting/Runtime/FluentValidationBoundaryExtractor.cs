@@ -34,6 +34,7 @@ public sealed class BoundaryMutationCase
 /// Synthesizes valid baseline DTO payloads and 1-at-a-time boundary/type-mismatch mutations from
 /// <see cref="MApiSecurityEndpointNode"/> constraints (FluentValidation, DataAnnotations, EF Core columns, and pagination parameters).
 /// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
 public sealed class FluentValidationBoundaryExtractor
 {
     private static readonly Regex RouteTokenRegex = new(@"\{([^}]+)\}", RegexOptions.Compiled);
@@ -45,7 +46,7 @@ public sealed class FluentValidationBoundaryExtractor
     /// <returns>A populated <see cref="JsonObject"/>, or <see langword="null"/> if the endpoint accepts no JSON body.</returns>
     public JsonObject? BuildBaselinePayload(MApiSecurityEndpointNode endpoint)
     {
-        MGuard.NotNull(endpoint);
+        ArgumentNullException.ThrowIfNull(endpoint);
 
         if (string.IsNullOrWhiteSpace(endpoint.Transport.RequestBodyTypeName))
         {
@@ -87,8 +88,9 @@ public sealed class FluentValidationBoundaryExtractor
         MApiSecurityEndpointNode endpoint,
         int maxMutationsPerEndpoint = 30)
     {
-        MGuard.NotNull(endpoint);
-        MGuard.InRange(maxMutationsPerEndpoint, 1, 10000);
+        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxMutationsPerEndpoint, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(maxMutationsPerEndpoint, 10000);
 
         List<BoundaryMutationCase> mutations = [];
         string basePath = MaterializeRouteTemplate(endpoint.Transport.RouteTemplate, endpoint.Transport.Parameters);

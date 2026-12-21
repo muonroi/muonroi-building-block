@@ -1,5 +1,3 @@
-using Muonroi.SecurityTesting.Internal;
-
 namespace Muonroi.SecurityTesting.StaticAudit;
 
 /// <summary>
@@ -56,6 +54,8 @@ public sealed class SecurityBaselineDocument
 /// suppression of critical authentication/authorization/BOLA/injection rules (<c>MSEC001</c>, <c>MSEC101</c>–<c>MSEC107</c>)
 /// and live runtime crash findings.
 /// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 public sealed class SecurityBaselineStore
 {
     private static readonly JsonSerializerOptions SerializerOptions = new()
@@ -65,28 +65,31 @@ public sealed class SecurityBaselineStore
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
-    private readonly IMLog<SecurityBaselineStore> _logger;
+    private readonly ILogger<SecurityBaselineStore> _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SecurityBaselineStore"/> class.
     /// </summary>
-    /// <param name="logger">Optional Muonroi structured logger.</param>
-    public SecurityBaselineStore(IMLog<SecurityBaselineStore>? logger = null)
+    /// <param name="logger">Optional structured logger.</param>
+    public SecurityBaselineStore(ILogger<SecurityBaselineStore>? logger = null)
     {
-        _logger = logger ?? FallbackNullMLog<SecurityBaselineStore>.Instance;
+        _logger = logger ?? NullLogger<SecurityBaselineStore>.Instance;
     }
 
     /// <summary>
     /// Loads and validates a <see cref="SecurityBaselineDocument"/> from <paramref name="filePath"/>.
-    /// Throws <c>MConfigurationException</c> via <see cref="MGuard"/> if any entry attempts to suppress
+    /// Throws <see cref="InvalidOperationException"/> if the file is missing or any entry attempts to suppress
     /// a non-baselinable rule or runtime finding.
     /// </summary>
     /// <param name="filePath">Path to <c>security-baseline.json</c>.</param>
     /// <returns>The validated <see cref="SecurityBaselineDocument"/>.</returns>
     public SecurityBaselineDocument Load(string filePath)
     {
-        MGuard.NotEmpty(filePath);
-        MGuard.Configured(File.Exists(filePath), $"Security baseline file '{filePath}' does not exist.", "security-baseline.json");
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+        if (!File.Exists(filePath))
+        {
+            throw new InvalidOperationException($"Security baseline file '{filePath}' does not exist.");
+        }
 
         string json = File.ReadAllText(filePath, Encoding.UTF8);
         return ParseAndValidate(json);
@@ -100,8 +103,11 @@ public sealed class SecurityBaselineStore
     /// <returns>The validated <see cref="SecurityBaselineDocument"/>.</returns>
     public async Task<SecurityBaselineDocument> LoadAsync(string filePath, CancellationToken cancellationToken = default)
     {
-        MGuard.NotEmpty(filePath);
-        MGuard.Configured(File.Exists(filePath), $"Security baseline file '{filePath}' does not exist.", "security-baseline.json");
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+        if (!File.Exists(filePath))
+        {
+            throw new InvalidOperationException($"Security baseline file '{filePath}' does not exist.");
+        }
 
         string json = await File.ReadAllTextAsync(filePath, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
         return ParseAndValidate(json);
@@ -114,27 +120,31 @@ public sealed class SecurityBaselineStore
     /// <returns>The validated <see cref="SecurityBaselineDocument"/>.</returns>
     public SecurityBaselineDocument ParseAndValidate(string json)
     {
-        MGuard.NotEmpty(json);
+        ArgumentException.ThrowIfNullOrWhiteSpace(json);
 
-        SecurityBaselineDocument? document = null;
+        SecurityBaselineDocument? document;
         try
         {
             document = JsonSerializer.Deserialize<SecurityBaselineDocument>(json, SerializerOptions);
         }
         catch (JsonException ex)
         {
-            _logger.Error(ex, "[SecurityBaselineStore] Malformed JSON in security-baseline.json: {Message}", ex.Message);
-            MGuard.Configured(false, $"Malformed JSON in security-baseline.json: {ex.Message}", "security-baseline.json");
+            _logger.LogError(ex, "[SecurityBaselineStore] Malformed JSON in security-baseline.json: {Message}", ex.Message);
+            throw new InvalidOperationException($"Malformed JSON in security-baseline.json: {ex.Message}", ex);
         }
 
-        SecurityBaselineDocument validated = MGuard.Configured(document, "security-baseline.json");
-        ValidateDocumentEntries(validated);
-        return validated;
+        if (document is null)
+        {
+            throw new InvalidOperationException("Security baseline document 'security-baseline.json' deserialized to null.");
+        }
+
+        ValidateDocumentEntries(document);
+        return document;
     }
 
     /// <summary>
     /// Builds a validated <see cref="SecurityBaselineDocument"/> from eligible static findings and writes it to disk.
-    /// Throws <c>MConfigurationException</c> via <see cref="MGuard"/> if any supplied finding is non-baselinable.
+    /// Throws <see cref="InvalidOperationException"/> if any supplied finding is non-baselinable.
     /// </summary>
     /// <param name="filePath">Target file path.</param>
     /// <param name="findings">Findings to record in the baseline.</param>
@@ -146,9 +156,9 @@ public sealed class SecurityBaselineStore
         string justification,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotEmpty(filePath);
-        MGuard.NotNull(findings);
-        MGuard.NotEmpty(justification);
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+        ArgumentNullException.ThrowIfNull(findings);
+        ArgumentException.ThrowIfNullOrWhiteSpace(justification);
 
         SecurityBaselineDocument document = CreateDocument(findings, justification);
         string? directory = Path.GetDirectoryName(Path.GetFullPath(filePath));
@@ -160,7 +170,7 @@ public sealed class SecurityBaselineStore
         string json = JsonSerializer.Serialize(document, SerializerOptions);
         await File.WriteAllTextAsync(filePath, json, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
 
-        _logger.Info("[SecurityBaselineStore] Wrote {EntryCount} baseline entries to {FilePath}.", document.Entries.Count, filePath);
+        _logger.LogInformation("[SecurityBaselineStore] Wrote {EntryCount} baseline entries to {FilePath}.", document.Entries.Count, filePath);
     }
 
     /// <summary>
@@ -171,8 +181,8 @@ public sealed class SecurityBaselineStore
     /// <returns>A validated <see cref="SecurityBaselineDocument"/>.</returns>
     public SecurityBaselineDocument CreateDocument(IEnumerable<MSecurityFinding> findings, string justification)
     {
-        MGuard.NotNull(findings);
-        MGuard.NotEmpty(justification);
+        ArgumentNullException.ThrowIfNull(findings);
+        ArgumentException.ThrowIfNullOrWhiteSpace(justification);
 
         List<SecurityBaselineEntry> entries = [];
         HashSet<string> keys = new(StringComparer.OrdinalIgnoreCase);
@@ -212,7 +222,7 @@ public sealed class SecurityBaselineStore
     /// <param name="baseline">Validated baseline document, or <see langword="null"/> when no baseline is active.</param>
     public void ApplyBaseline(IReadOnlyList<MSecurityFinding> findings, SecurityBaselineDocument? baseline)
     {
-        MGuard.NotNull(findings);
+        ArgumentNullException.ThrowIfNull(findings);
         if (baseline is null)
         {
             return;
@@ -250,21 +260,22 @@ public sealed class SecurityBaselineStore
             }
         }
 
-        _logger.Info("[SecurityBaselineStore] Applied baseline: {SuppressedCount} findings suppressed.", suppressedCount);
+        _logger.LogInformation("[SecurityBaselineStore] Applied baseline: {SuppressedCount} findings suppressed.", suppressedCount);
     }
 
     private static void ValidateDocumentEntries(SecurityBaselineDocument document)
     {
         foreach (SecurityBaselineEntry entry in document.Entries)
         {
-            MGuard.Configured(
-                !string.IsNullOrWhiteSpace(entry.RuleId),
-                "Baseline entry in security-baseline.json is missing a non-empty 'ruleId'.",
-                "security-baseline.json");
-            MGuard.Configured(
-                !string.IsNullOrWhiteSpace(entry.EndpointId),
-                $"Baseline entry for rule '{entry.RuleId}' in security-baseline.json is missing 'endpointId'.",
-                "security-baseline.json");
+            if (string.IsNullOrWhiteSpace(entry.RuleId))
+            {
+                throw new InvalidOperationException("Baseline entry in security-baseline.json is missing a non-empty 'ruleId'.");
+            }
+
+            if (string.IsNullOrWhiteSpace(entry.EndpointId))
+            {
+                throw new InvalidOperationException($"Baseline entry for rule '{entry.RuleId}' in security-baseline.json is missing 'endpointId'.");
+            }
 
             EnsureCanBeBaselined(entry.RuleId, entry.IsRuntimeFinding, entry.EndpointId);
         }
@@ -272,12 +283,12 @@ public sealed class SecurityBaselineStore
 
     private static void EnsureCanBeBaselined(string ruleId, bool isRuntimeFinding, string endpointId)
     {
-        bool allowed = MSecurityRuleIds.CanBeBaselined(ruleId, isRuntimeFinding);
-        MGuard.Configured(
-            allowed,
-            $"Finding '{ruleId}' on '{endpointId}' (isRuntimeFinding={isRuntimeFinding}) cannot be suppressed in security-baseline.json. " +
-            "Critical authentication, authorization, BOLA/BFLA, injection, and live runtime 5xx findings are non-baselinable.",
-            "security-baseline.json");
+        if (!MSecurityRuleIds.CanBeBaselined(ruleId, isRuntimeFinding))
+        {
+            throw new InvalidOperationException(
+                $"Finding '{ruleId}' on '{endpointId}' (isRuntimeFinding={isRuntimeFinding}) cannot be suppressed in security-baseline.json. " +
+                "Critical authentication, authorization, BOLA/BFLA, injection, and live runtime 5xx findings are non-baselinable.");
+        }
     }
 
     private static string BuildKey(string ruleId, string endpointId, string? locationMember)

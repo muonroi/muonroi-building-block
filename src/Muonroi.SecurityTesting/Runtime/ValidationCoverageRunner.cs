@@ -1,4 +1,3 @@
-using Muonroi.SecurityTesting.Internal;
 using Muonroi.SecurityTesting.Options;
 
 namespace Muonroi.SecurityTesting.Runtime;
@@ -23,22 +22,24 @@ public sealed class ValidationCoverageRunResult
 /// emitting high-severity non-baselinable runtime <c>MSEC003</c> findings whenever a mutation triggers an HTTP 5xx
 /// response or an unhandled server exception.
 /// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 public sealed class ValidationCoverageRunner
 {
     private readonly FluentValidationBoundaryExtractor _extractor;
-    private readonly IMLog<ValidationCoverageRunner> _logger;
+    private readonly ILogger<ValidationCoverageRunner> _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ValidationCoverageRunner"/> class.
     /// </summary>
     /// <param name="extractor">Optional boundary mutation extractor.</param>
-    /// <param name="logger">Optional Muonroi structured logger.</param>
+    /// <param name="logger">Optional structured logger.</param>
     public ValidationCoverageRunner(
         FluentValidationBoundaryExtractor? extractor = null,
-        IMLog<ValidationCoverageRunner>? logger = null)
+        ILogger<ValidationCoverageRunner>? logger = null)
     {
         _extractor = extractor ?? new FluentValidationBoundaryExtractor();
-        _logger = logger ?? FallbackNullMLog<ValidationCoverageRunner>.Instance;
+        _logger = logger ?? NullLogger<ValidationCoverageRunner>.Instance;
     }
 
     /// <summary>
@@ -55,8 +56,8 @@ public sealed class ValidationCoverageRunner
         MuonroiSecurityTestOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(hostContext);
-        MGuard.NotNull(graph);
+        ArgumentNullException.ThrowIfNull(hostContext);
+        ArgumentNullException.ThrowIfNull(graph);
 
         MuonroiSecurityTestOptions effectiveOptions = options ?? new MuonroiSecurityTestOptions();
         int maxMutations = Math.Max(1, effectiveOptions.MaxBoundaryMutationsPerEndpoint);
@@ -108,7 +109,8 @@ public sealed class ValidationCoverageRunner
                 catch (Exception ex)
                 {
                     unhandledServerErrors++;
-                    _logger.Warn(
+                    _logger.LogWarning(
+                        ex,
                         "[ValidationCoverageRunner] Unhandled server exception on {EndpointId} field '{TargetField}' ({MutationKind}): {ExceptionType}: {Message}",
                         endpoint.EndpointId,
                         mutation.TargetField,
@@ -129,7 +131,7 @@ public sealed class ValidationCoverageRunner
             }
         }
 
-        _logger.Info(
+        _logger.LogInformation(
             "[ValidationCoverageRunner] Executed {MutationsExecuted} boundary mutations; observed {ServerErrors} 5xx/unhandled errors and emitted {FindingCount} runtime findings.",
             mutationsExecuted,
             unhandledServerErrors,

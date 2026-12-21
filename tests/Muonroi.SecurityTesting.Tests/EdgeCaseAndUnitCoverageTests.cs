@@ -273,7 +273,7 @@ public sealed class EdgeCaseAndUnitCoverageTests
     }
 
     [Fact]
-    public void AssertZeroBlockingFindings_Throws_MInternalException_When_Unsuppressed_Findings_Exist()
+    public void AssertZeroBlockingFindings_Throws_SecurityAuditFailedException_When_Unsuppressed_Findings_Exist()
     {
         MSecurityAuditReport cleanReport = new()
         {
@@ -308,7 +308,7 @@ public sealed class EdgeCaseAndUnitCoverageTests
         };
 
         Action failAct = () => SuiteAssertionProbe.Verify(failingReport);
-        failAct.Should().Throw<MInternalException>()
+        failAct.Should().Throw<SecurityAuditFailedException>()
             .Which.Message.Should().Contain("MSEC001");
     }
 

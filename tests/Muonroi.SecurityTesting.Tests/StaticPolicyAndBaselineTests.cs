@@ -120,7 +120,7 @@ public sealed class StaticPolicyAndBaselineTests
             msec002Finding.IsSuppressedByBaseline.Should().BeTrue();
             runtimeMsec003Finding.IsSuppressedByBaseline.Should().BeFalse();
 
-            // 2. Attempting to baseline MSEC001 throws MConfigurationException via MGuard
+            // 2. Attempting to baseline MSEC001 throws InvalidOperationException via MGuard
             MSecurityFinding msec001Finding = new()
             {
                 RuleId = MSecurityRuleIds.MSEC001,
@@ -130,11 +130,11 @@ public sealed class StaticPolicyAndBaselineTests
             };
 
             Func<Task> saveMsec001 = () => store.SaveAsync(validBaselinePath, [msec001Finding], "Attempted bypass");
-            await saveMsec001.Should().ThrowAsync<MConfigurationException>();
+            await saveMsec001.Should().ThrowAsync<InvalidOperationException>();
 
-            // 3. Attempting to baseline runtime MSEC003 throws MConfigurationException
+            // 3. Attempting to baseline runtime MSEC003 throws InvalidOperationException
             Func<Task> saveRuntimeMsec003 = () => store.SaveAsync(validBaselinePath, [runtimeMsec003Finding], "Attempted crash suppression");
-            await saveRuntimeMsec003.Should().ThrowAsync<MConfigurationException>();
+            await saveRuntimeMsec003.Should().ThrowAsync<InvalidOperationException>();
 
             // 4. Maliciously hand-edited JSON containing MSEC001 or MSEC103 is rejected on Load/Parse
             const string forgedMsec001Json = """
@@ -151,7 +151,7 @@ public sealed class StaticPolicyAndBaselineTests
                 }
                 """;
             Action parseMsec001 = () => store.ParseAndValidate(forgedMsec001Json);
-            parseMsec001.Should().Throw<MConfigurationException>();
+            parseMsec001.Should().Throw<InvalidOperationException>();
 
             const string forgedEnterpriseBolaJson = """
                 {
@@ -166,7 +166,7 @@ public sealed class StaticPolicyAndBaselineTests
                 }
                 """;
             Action parseMsec103 = () => store.ParseAndValidate(forgedEnterpriseBolaJson);
-            parseMsec103.Should().Throw<MConfigurationException>();
+            parseMsec103.Should().Throw<InvalidOperationException>();
         }
         finally
         {

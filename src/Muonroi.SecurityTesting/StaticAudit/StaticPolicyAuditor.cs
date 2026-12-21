@@ -1,27 +1,27 @@
-using Muonroi.SecurityTesting.Internal;
-
 namespace Muonroi.SecurityTesting.StaticAudit;
 
 /// <summary>
 /// Evaluates an extracted <see cref="MApiSecurityGraph"/> against OSS OWASP API Security 2023
 /// and OWASP Top 10:2025 static policy gates (<c>MSEC001</c> through <c>MSEC004</c>).
 /// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 public sealed class StaticPolicyAuditor
 {
     private static readonly HashSet<string> ServerManagedEntityColumns = new(StringComparer.OrdinalIgnoreCase)
     {
-        nameof(MEntity.Id),
-        nameof(MEntity.EntityId),
-        nameof(MEntity.CreatedDateTs),
-        nameof(MEntity.LastModificationTimeTs),
-        nameof(MEntity.DeletedDateTs),
-        nameof(MEntity.IsDeleted),
-        nameof(MEntity.CreationTime),
-        nameof(MEntity.CreatorUserId),
-        nameof(MEntity.LastModificationTime),
-        nameof(MEntity.LastModificationUserId),
-        nameof(MEntity.DeletionTime),
-        nameof(MEntity.DeletedUserId),
+        "Id",
+        "EntityId",
+        "CreatedDateTs",
+        "LastModificationTimeTs",
+        "DeletedDateTs",
+        "IsDeleted",
+        "CreationTime",
+        "CreatorUserId",
+        "LastModificationTime",
+        "LastModificationUserId",
+        "DeletionTime",
+        "DeletedUserId",
         "TenantId"
     };
 
@@ -32,15 +32,15 @@ public sealed class StaticPolicyAuditor
         "take"
     };
 
-    private readonly IMLog<StaticPolicyAuditor> _logger;
+    private readonly ILogger<StaticPolicyAuditor> _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="StaticPolicyAuditor"/> class.
     /// </summary>
-    /// <param name="logger">Optional Muonroi structured logger.</param>
-    public StaticPolicyAuditor(IMLog<StaticPolicyAuditor>? logger = null)
+    /// <param name="logger">Optional structured logger.</param>
+    public StaticPolicyAuditor(ILogger<StaticPolicyAuditor>? logger = null)
     {
-        _logger = logger ?? FallbackNullMLog<StaticPolicyAuditor>.Instance;
+        _logger = logger ?? NullLogger<StaticPolicyAuditor>.Instance;
     }
 
     /// <summary>
@@ -50,7 +50,7 @@ public sealed class StaticPolicyAuditor
     /// <returns>An ordered read-only list of static <see cref="MSecurityFinding"/> entries.</returns>
     public IReadOnlyList<MSecurityFinding> Audit(MApiSecurityGraph graph)
     {
-        MGuard.NotNull(graph);
+        ArgumentNullException.ThrowIfNull(graph);
 
         List<MSecurityFinding> findings = [];
 
@@ -63,7 +63,7 @@ public sealed class StaticPolicyAuditor
             AuditValidationAndPaginationDrift(endpoint, findings);
         }
 
-        _logger.Info(
+        _logger.LogInformation(
             "[StaticPolicyAuditor] Evaluated {EndpointCount} endpoints for {AppName}; emitted {FindingCount} static findings.",
             graph.Endpoints.Count,
             graph.ApplicationName,

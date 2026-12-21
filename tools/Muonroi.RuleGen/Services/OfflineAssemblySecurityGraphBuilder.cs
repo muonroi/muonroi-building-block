@@ -1031,6 +1031,12 @@ internal static class OfflineAssemblySecurityGraphBuilder
                 return LoadFromAssemblyPath(candidateSibling);
             }
 
+            string candidateHostDir = Path.Combine(AppContext.BaseDirectory, $"{assemblyName.Name}.dll");
+            if (File.Exists(candidateHostDir))
+            {
+                return Default.LoadFromAssemblyPath(candidateHostDir);
+            }
+
             return null;
         }
     }

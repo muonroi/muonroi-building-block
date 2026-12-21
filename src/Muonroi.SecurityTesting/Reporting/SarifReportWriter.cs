@@ -1,11 +1,11 @@
-using Muonroi.SecurityTesting.Internal;
-
 namespace Muonroi.SecurityTesting.Reporting;
 
 /// <summary>
 /// Serializes an <see cref="MSecurityAuditReport"/> to OASIS Static Analysis Results Interchange Format
 /// (SARIF) v2.1.0 JSON with full OWASP API Security 2023, OWASP Top 10:2025, and CWE rule metadata.
 /// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 public sealed class SarifReportWriter
 {
     private const string SarifSchemaUri = "https://json.schemastore.org/sarif-2.1.0.json";
@@ -19,15 +19,15 @@ public sealed class SarifReportWriter
 
     private static readonly IReadOnlyList<SarifReportingDescriptor> CanonicalRules = BuildCanonicalRules();
 
-    private readonly IMLog<SarifReportWriter> _logger;
+    private readonly ILogger<SarifReportWriter> _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SarifReportWriter"/> class.
     /// </summary>
-    /// <param name="logger">Optional Muonroi structured logger.</param>
-    public SarifReportWriter(IMLog<SarifReportWriter>? logger = null)
+    /// <param name="logger">Optional structured logger.</param>
+    public SarifReportWriter(ILogger<SarifReportWriter>? logger = null)
     {
-        _logger = logger ?? FallbackNullMLog<SarifReportWriter>.Instance;
+        _logger = logger ?? NullLogger<SarifReportWriter>.Instance;
     }
 
     /// <summary>
@@ -37,7 +37,7 @@ public sealed class SarifReportWriter
     /// <returns>Formatted SARIF v2.1.0 JSON text.</returns>
     public string Serialize(MSecurityAuditReport report)
     {
-        MGuard.NotNull(report);
+        ArgumentNullException.ThrowIfNull(report);
 
         string toolVersion = typeof(SarifReportWriter).Assembly.GetName().Version?.ToString() ?? "1.0.0";
         List<SarifResult> results = report.Findings.Select(MapFindingToSarifResult).ToList();
@@ -88,8 +88,8 @@ public sealed class SarifReportWriter
         string outputPath,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(report);
-        MGuard.NotEmpty(outputPath);
+        ArgumentNullException.ThrowIfNull(report);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
 
         string fullPath = Path.GetFullPath(outputPath);
         string? directory = Path.GetDirectoryName(fullPath);
@@ -101,7 +101,7 @@ public sealed class SarifReportWriter
         string json = Serialize(report);
         await File.WriteAllTextAsync(fullPath, json, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
 
-        _logger.Info(
+        _logger.LogInformation(
             "[SarifReportWriter] Exported SARIF v2.1.0 report with {ResultCount} results to {OutputPath}.",
             report.Findings.Count,
             fullPath);

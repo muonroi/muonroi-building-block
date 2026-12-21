@@ -90,4 +90,18 @@ public sealed class MuonroiSecurityTestOptions
     /// Defaults to <c>mcr.microsoft.com/mssql/server:2022-latest</c>.
     /// </summary>
     public string MsSqlContainerImage { get; set; } = "mcr.microsoft.com/mssql/server:2022-latest";
+
+    /// <summary>
+    /// Gets or sets an optional explicit <see cref="ISecurityDatabaseContainerProvider"/> used when
+    /// <see cref="DatabaseProvider"/> is <see cref="SecurityDatabaseProvider.PostgreSqlTestcontainer"/> or
+    /// <see cref="SecurityDatabaseProvider.MsSqlTestcontainer"/>. When <see langword="null"/>, the host attempts
+    /// to auto-discover a provider from <c>Muonroi.SecurityTesting.Testcontainers</c>.
+    /// </summary>
+    public ISecurityDatabaseContainerProvider? DatabaseContainerProvider { get; set; }
+
+    /// <summary>
+    /// Gets the list of explicit <see cref="ISecurityHostCustomizer"/> instances applied to the in-process
+    /// test host during <c>ConfigureTestServices</c>.
+    /// </summary>
+    public IList<ISecurityHostCustomizer> HostCustomizers { get; } = [];
 }

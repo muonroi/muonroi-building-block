@@ -37,7 +37,7 @@ public static class MSecurityRuleIds
     /// <summary>Enterprise IAST Sink: Outbound HTTP SSRF sink receiving canary taint token or targeting loopback/link-local/private metadata addresses.</summary>
     public const string MSEC106 = "MSEC106";
 
-    /// <summary>Enterprise IAST Sink: Value of a <see cref="MTraceSensitiveAttribute"/> member leaked to HTTP response, log sink, trace store, or message bus.</summary>
+    /// <summary>Enterprise IAST Sink: Value of a <c>MTraceSensitiveAttribute</c> member leaked to HTTP response, log sink, trace store, or message bus.</summary>
     public const string MSEC107 = "MSEC107";
 
     /// <summary>
@@ -168,7 +168,7 @@ public sealed class MApiTransportMetadata
     /// <summary>Gets or sets a value indicating whether an action parameter binds a domain <c>MEntity</c> directly.</summary>
     public bool BindsEntityDirectly { get; set; }
 
-    /// <summary>Gets or sets a value indicating whether the response directly exposes an entity containing <see cref="MTraceSensitiveAttribute"/> members.</summary>
+    /// <summary>Gets or sets a value indicating whether the response directly exposes an entity containing <c>MTraceSensitiveAttribute</c> members.</summary>
     public bool ExposesSensitiveEntityDirectly { get; set; }
 
     /// <summary>Gets or sets the bound route, query, header, and body parameters.</summary>
@@ -195,7 +195,7 @@ public sealed class MApiParameterDescriptor
     /// <summary>Gets or sets a value indicating whether this parameter controls query pagination (<c>pageIndex</c>, <c>pageSize</c>, etc.).</summary>
     public bool IsPaginationParameter { get; set; }
 
-    /// <summary>Gets or sets a value indicating whether the parameter or its type carries <see cref="MTraceSensitiveAttribute"/>.</summary>
+    /// <summary>Gets or sets a value indicating whether the parameter or its type carries <c>MTraceSensitiveAttribute</c>.</summary>
     public bool IsSensitive { get; set; }
 }
 
@@ -301,7 +301,7 @@ public sealed class MValidationAndStorageMetadata
     /// <summary>Gets or sets extracted EF Core database column constraint descriptors.</summary>
     public IReadOnlyList<MDbColumnConstraintDescriptor> DbColumnConstraints { get; set; } = [];
 
-    /// <summary>Gets or sets property names marked with <see cref="MTraceSensitiveAttribute"/> on request, entity, or response types.</summary>
+    /// <summary>Gets or sets property names marked with <c>MTraceSensitiveAttribute</c> on request, entity, or response types.</summary>
     public IReadOnlyList<string> SensitivePropertyNames { get; set; } = [];
 }
 
@@ -346,7 +346,7 @@ public sealed class MFieldConstraintDescriptor
     /// <summary>Gets or sets a value indicating whether email format validation is applied.</summary>
     public bool IsEmail { get; set; }
 
-    /// <summary>Gets or sets a value indicating whether the property carries <see cref="MTraceSensitiveAttribute"/>.</summary>
+    /// <summary>Gets or sets a value indicating whether the property carries <c>MTraceSensitiveAttribute</c>.</summary>
     public bool IsSensitive { get; set; }
 }
 

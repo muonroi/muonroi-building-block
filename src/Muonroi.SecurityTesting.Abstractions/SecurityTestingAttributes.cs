@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace Muonroi.Core.Abstractions.SecurityTesting;
 
 /// <summary>
@@ -5,6 +7,7 @@ namespace Muonroi.Core.Abstractions.SecurityTesting;
 /// with a mandatory security justification recorded in the security audit graph and SARIF report.
 /// </summary>
 [AttributeUsage(AttributeTargets.Class | AttributeTargets.Method, Inherited = true, AllowMultiple = false)]
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone zero-dependency abstractions package uses standard ArgumentException guards.")]
 public sealed class MPublicEndpointAttribute : Attribute
 {
     /// <summary>
@@ -13,7 +16,9 @@ public sealed class MPublicEndpointAttribute : Attribute
     /// <param name="reason">Mandatory business or technical justification for exposing the endpoint anonymously.</param>
     public MPublicEndpointAttribute(string reason)
     {
-        Reason = MGuard.NotEmpty(reason);
+        if (string.IsNullOrWhiteSpace(reason))
+            throw new ArgumentException("Reason for public endpoint cannot be null or whitespace.", nameof(reason));
+        Reason = reason;
     }
 
     /// <summary>

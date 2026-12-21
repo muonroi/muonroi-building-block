@@ -17,5 +17,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Muonroi.Logging.Abstractions\Muonroi.Logging.Abstractions.csproj" />
+    <ProjectReference Include="..\Muonroi.SecurityTesting.Abstractions\Muonroi.SecurityTesting.Abstractions.csproj" />
   </ItemGroup>
 </Project>
