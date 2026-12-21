@@ -214,7 +214,7 @@ public sealed class DeferredMinorFixTests : IDisposable
     {
         var options = new MEcsFileOptions { Directory = directory, FilePrefix = prefix, MaxFileBytes = maxFileBytes, RetainedFiles = retained };
 
-        Assert.Throws<MArgumentException>(() => new MEcsFileSink(options, new MLogMasker(new MLogMaskingOptions())));
+        Assert.ThrowsAny<ArgumentException>(() => new MEcsFileSink(options, new MLogMasker(new MLogMaskingOptions())));
     }
 
     // C3 review (declined to judge, now fixed): a live priority record the file could not take was lost.

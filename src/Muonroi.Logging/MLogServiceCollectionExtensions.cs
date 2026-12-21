@@ -26,10 +26,18 @@ public static class MLogServiceCollectionExtensions
             sp.GetRequiredService<IOptions<MLogPayloadOptions>>().Value,
             sp.GetRequiredService<MLogMasker>()));
 
+        builder.Services.TryAddSingleton<ISystemExecutionContextAccessor, SystemExecutionContextAccessor>();
+        builder.Services.TryAddSingleton<ILogExecutionContextProvider>(NullLogExecutionContextProvider.Instance);
         builder.Services.AddSingleton<IMLogContext, MLogContext>();
         builder.Services.AddSingleton(typeof(IMLog<>), typeof(MLog<>));
         builder.Services.AddSingleton<IMLogFactory, MLogFactory>();
         builder.Services.AddSingleton<ILogScopeFactory, MLogScopeFactory>();
+        builder.Services.TryAddSingleton<IMLogScopeFactory>(sp =>
+            sp.GetService<ILogScopeFactory>() as IMLogScopeFactory
+            ?? new StandaloneLogScopeFactory(
+                sp.GetRequiredService<ILoggerFactory>(),
+                sp.GetRequiredService<MLogMasker>(),
+                sp.GetRequiredService<MLogPayloadSerializer>()));
         
         // Register default gap implementations for Argument Resolver and Exception Classifier
         builder.Services.AddSingleton<Muonroi.Logging.Abstractions.IMLogArgumentResolver, MLogArgumentResolver>();

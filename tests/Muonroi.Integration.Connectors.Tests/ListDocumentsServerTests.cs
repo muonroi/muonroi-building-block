@@ -247,7 +247,7 @@ public class ListDocumentsServerTests
         (HttpConnector inner, FakeHttpMessageHandler handler) = MakeConnector(response);
         IServiceTaskConnector preset = new AzureDevOpsPresetConnector(inner);
         ConnectorContext ctx = MakeContext(
-            "https://dev.azure.com/org/FCD/_apis/wit/workitems",
+            "https://azure.example.com/org/FCD/_apis/wit/workitems",
             "Basic OjpwYXQ="); // Basic base64(":pat")
 
         // Act
@@ -286,7 +286,7 @@ public class ListDocumentsServerTests
         };
         (HttpConnector inner, FakeHttpMessageHandler handler) = MakeConnector(response);
         IServiceTaskConnector preset = new AzureDevOpsPresetConnector(inner);
-        ConnectorContext ctx = MakeContext("https://dev.azure.com/org/FCD/_apis/wit/workitems");
+        ConnectorContext ctx = MakeContext("https://azure.example.com/org/FCD/_apis/wit/workitems");
 
         // Act — no SearchText
         await preset.ListDocumentsAsync(
@@ -309,7 +309,7 @@ public class ListDocumentsServerTests
         };
         (HttpConnector inner, _) = MakeConnector(response);
         IServiceTaskConnector preset = new AzureDevOpsPresetConnector(inner);
-        ConnectorContext ctx = MakeContext("https://dev.azure.com/org/FCD/_apis/wit/workitems");
+        ConnectorContext ctx = MakeContext("https://azure.example.com/org/FCD/_apis/wit/workitems");
 
         // Act
         ConnectorBrowseResult? result = await preset.ListDocumentsAsync(
@@ -357,7 +357,7 @@ public class ListDocumentsServerTests
         };
         (HttpConnector inner, FakeHttpMessageHandler handler) = MakeConnector(response);
         IServiceTaskConnector preset = new GitHubPresetConnector(inner);
-        ConnectorContext ctx = MakeContext("https://api.github.com/repos/org/repo/contents/README.md");
+        ConnectorContext ctx = MakeContext("https://github.example.com/repos/org/repo/contents/README.md");
 
         // Act — with SearchText
         ConnectorBrowseResult? result = await preset.ListDocumentsAsync(
@@ -398,7 +398,7 @@ public class ListDocumentsServerTests
         };
         (HttpConnector inner, _) = MakeConnector(response);
         IServiceTaskConnector preset = new GitHubPresetConnector(inner);
-        ConnectorContext ctx = MakeContext("https://api.github.com/repos/org/repo/contents/README.md");
+        ConnectorContext ctx = MakeContext("https://github.example.com/repos/org/repo/contents/README.md");
 
         // Act
         ConnectorBrowseResult? result = await preset.ListDocumentsAsync(

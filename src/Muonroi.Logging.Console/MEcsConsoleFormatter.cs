@@ -17,6 +17,7 @@ public sealed class MEcsConsoleFormatterOptions : ConsoleFormatterOptions
 /// Console formatter <c>muonroi-ecs</c>: writes every record as one ECS JSON line (see
 /// <see cref="MEcsDocumentWriter"/>), ready for Filebeat/Elastic Agent → Kibana or Promtail/Alloy → Loki → Grafana.
 /// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone zero-dependency Muonroi.Logging.Console uses standard .NET guards.")]
 public sealed class MEcsConsoleFormatter : ConsoleFormatter, IDisposable
 {
     /// <summary>The formatter name to set in <see cref="ConsoleLoggerOptions.FormatterName"/>.</summary>
@@ -32,8 +33,9 @@ public sealed class MEcsConsoleFormatter : ConsoleFormatter, IDisposable
     public MEcsConsoleFormatter(IOptionsMonitor<MEcsConsoleFormatterOptions> options, IOptions<MLogMaskingOptions> masking)
         : base(FormatterName)
     {
-        MGuard.NotNull(options);
-        _masker = new MLogMasker(MGuard.NotNull(masking).Value);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(masking);
+        _masker = new MLogMasker(masking.Value);
         _writer = CreateWriter(options.CurrentValue);
         _reload = options.OnChange(updated => _writer = CreateWriter(updated));
     }
@@ -41,7 +43,7 @@ public sealed class MEcsConsoleFormatter : ConsoleFormatter, IDisposable
     /// <inheritdoc />
     public override void Write<TState>(in LogEntry<TState> logEntry, IExternalScopeProvider? scopeProvider, TextWriter textWriter)
     {
-        MGuard.NotNull(textWriter);
+        ArgumentNullException.ThrowIfNull(textWriter);
         MEcsLogRecord record = MEcsMelRecord.Create(
             DateTimeOffset.UtcNow, logEntry.LogLevel, logEntry.Category, logEntry.State, logEntry.Exception, logEntry.Formatter, scopeProvider);
         textWriter.Write(_writer.Format(record));
@@ -62,6 +64,7 @@ public sealed class MEcsConsoleFormatter : ConsoleFormatter, IDisposable
 }
 
 /// <summary>Registers the <c>muonroi-ecs</c> console formatter.</summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone zero-dependency Muonroi.Logging.Console uses standard .NET guards.")]
 public static class MEcsConsoleLoggingExtensions
 {
     /// <summary>
@@ -70,9 +73,11 @@ public static class MEcsConsoleLoggingExtensions
     /// <param name="builder">The logging builder.</param>
     /// <param name="configure">Optional formatter configuration (service name/version/environment).</param>
     /// <returns>The same builder.</returns>
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "MEcsConsoleFormatterOptions is a concrete options type with primitive string properties.")]
+    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "MEcsConsoleFormatterOptions is a concrete options type with primitive string properties.")]
     public static ILoggingBuilder AddMuonroiEcsConsole(this ILoggingBuilder builder, Action<MEcsConsoleFormatterOptions>? configure = null)
     {
-        MGuard.NotNull(builder);
+        ArgumentNullException.ThrowIfNull(builder);
         builder.AddConsole(options => options.FormatterName = MEcsConsoleFormatter.FormatterName);
         builder.AddConsoleFormatter<MEcsConsoleFormatter, MEcsConsoleFormatterOptions>(configure ?? (_ => { }));
         return builder;
