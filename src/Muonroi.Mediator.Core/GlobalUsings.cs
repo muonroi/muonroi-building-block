@@ -1,0 +1,16 @@
+global using Microsoft.Extensions.DependencyInjection;
+global using Microsoft.Extensions.Logging;
+global using Muonroi.Mediator.Behaviours;
+global using Muonroi.Mediator.Mediator;
+global using Muonroi.Mediator.Mediator.Context;
+global using Muonroi.Mediator.Mediator.Interfaces;
+global using Muonroi.Mediator.Mediator.Pipeline;
+global using System;
+global using System.Collections.Concurrent;
+global using System.Collections.Generic;
+global using System.Diagnostics.CodeAnalysis;
+global using System.Linq;
+global using System.Reflection;
+global using System.Runtime.CompilerServices;
+global using System.Threading;
+global using System.Threading.Tasks;

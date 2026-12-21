@@ -50,7 +50,7 @@ public class MediatorAdditionalTests
     {
         MMediator mediator = new(_ => null);
 
-        await Assert.ThrowsAsync<MInternalException>(() => mediator.Send(new MediatorTests.PingRequest()));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => mediator.Send(new MediatorTests.PingRequest()));
     }
 
     [Fact]
@@ -58,7 +58,7 @@ public class MediatorAdditionalTests
     {
         MMediator mediator = new(_ => null);
 
-        await Assert.ThrowsAsync<MInternalException>(() => mediator.Send(new object()));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => mediator.Send(new object()));
     }
 
     private class PingVoid : IRequest
@@ -167,7 +167,7 @@ public class MediatorAdditionalTests
 
         // Also test a non-request object that implements a generic interface (IEnumerable<int> / IList<int>)
         Func<Task> badGeneric = () => mediator.Send((object)new List<int> { 1, 2 });
-        await badGeneric.Should().ThrowAsync<MInternalException>();
+        await badGeneric.Should().ThrowAsync<InvalidOperationException>();
     }
 
     [Fact]
@@ -175,7 +175,7 @@ public class MediatorAdditionalTests
     {
         MMediator nullHandlerMediator = new(_ => null);
 
-        await Assert.ThrowsAsync<MArgumentException>(
+        await Assert.ThrowsAsync<ArgumentNullException>(
             () => nullHandlerMediator.Publish<StrategyNotification>(null!, MNotificationStrategy.Sequential));
 
         // Null IEnumerable<INotificationHandler<T>> returns gracefully
@@ -233,7 +233,7 @@ public class MediatorAdditionalTests
         using ServiceProvider provider = services.BuildServiceProvider();
         IMediator mediator = provider.GetRequiredService<IMediator>();
 
-        await Assert.ThrowsAsync<MArgumentException>(() => mediator.Publish((object)null!));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => mediator.Publish((object)null!));
 
         await mediator.Publish((object)new PlainObjectNotification("plain-1"));
         await mediator.Publish((object)new StrategyNotification("strat-1", MNotificationStrategy.ParallelWaitAll));
@@ -253,13 +253,13 @@ public class MediatorAdditionalTests
         IMediator mediator = provider.GetRequiredService<IMediator>();
 
         Action nullCall = () => mediator.CreateStream((object)null!);
-        nullCall.Should().Throw<MArgumentException>();
+        nullCall.Should().Throw<ArgumentNullException>();
 
         Action plainObjectCall = () => mediator.CreateStream(new object());
-        plainObjectCall.Should().Throw<MInternalException>();
+        plainObjectCall.Should().Throw<InvalidOperationException>();
 
         Action otherGenericCall = () => mediator.CreateStream(new List<int>());
-        otherGenericCall.Should().Throw<MInternalException>();
+        otherGenericCall.Should().Throw<InvalidOperationException>();
 
         List<object?> items = [];
         await foreach (object? item in mediator.CreateStream((object)new MultiInterfaceStreamRequest(3)))

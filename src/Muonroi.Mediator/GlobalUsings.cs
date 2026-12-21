@@ -5,7 +5,6 @@ global using Muonroi.Core.Abstractions.Interfaces;
 global using Muonroi.Mapper.Interfaces;
 global using Muonroi.Mediator.Mediator;
 global using Muonroi.Mediator.Mediator.Interfaces;
-global using Muonroi.Mediator.Mediator.Pipeline;
 global using System;
 global using System.Collections.Generic;
 global using System.Diagnostics;

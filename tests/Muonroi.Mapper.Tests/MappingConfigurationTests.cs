@@ -136,34 +136,34 @@ public class SimpleMapperTests
     public void Map_Generic_Should_Throw_On_Null_Source()
     {
         Action act = () => _mapper.Map<PersonEntity>(null!);
-        act.Should().Throw<MArgumentException>();
+        act.Should().Throw<ArgumentNullException>();
     }
 
     [Fact]
     public void Map_With_Destination_Should_Throw_On_Null_Source()
     {
         Action act = () => _mapper.Map<PersonDto, PersonEntity>(null!, new PersonEntity());
-        act.Should().Throw<MArgumentException>();
+        act.Should().Throw<ArgumentNullException>();
     }
 
     [Fact]
     public void Map_With_Destination_Should_Throw_On_Null_Destination()
     {
         Action act = () => _mapper.Map(new PersonDto(), (PersonEntity)null!);
-        act.Should().Throw<MArgumentException>();
+        act.Should().Throw<ArgumentNullException>();
     }
 
     [Fact]
     public void Map_Object_Should_Throw_On_Null_Source()
     {
         Action act = () => _mapper.Map(null!, new PersonEntity());
-        act.Should().Throw<MArgumentException>();
+        act.Should().Throw<ArgumentNullException>();
     }
 
     [Fact]
     public void Map_Object_Should_Throw_On_Null_Destination()
     {
         Action act = () => _mapper.Map(new PersonDto(), null!);
-        act.Should().Throw<MArgumentException>();
+        act.Should().Throw<ArgumentNullException>();
     }
 }

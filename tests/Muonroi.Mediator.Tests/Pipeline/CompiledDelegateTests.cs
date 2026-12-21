@@ -91,7 +91,7 @@ public class CompiledDelegateTests
         services.AddSingleton<IMediator>(sp => new MMediator(sp.GetService));
         IMediator mediator = services.BuildServiceProvider().GetRequiredService<IMediator>();
 
-        await Assert.ThrowsAsync<MInternalException>(
+        await Assert.ThrowsAsync<InvalidOperationException>(
             () => mediator.Send(new EchoRequest("test")));
     }
 
