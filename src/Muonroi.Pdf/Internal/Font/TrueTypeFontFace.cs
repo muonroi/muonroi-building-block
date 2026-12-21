@@ -2,8 +2,8 @@ namespace Muonroi.Pdf.Internal.Font;
 
 /// <summary>
 /// Pure-managed TrueType/OpenType font face metrics reader (zero third-party dependencies).
-/// Reads <c>head</c>, <c>hhea</c>, <c>hmtx</c>, <c>OS/2</c>, <c>cmap</c>, and <c>name</c> tables
-/// directly from SFNT font bytes for exact glyph advance width and vertical metrics calculation.
+/// Reads <c>head</c>, <c>hhea</c>, <c>hmtx</c>, <c>OS/2</c>, <c>cmap</c>, <c>name</c>, and optional <c>kern</c> tables
+/// directly from SFNT font bytes for exact glyph advance width, kerning, and vertical metrics calculation.
 /// Thread-safe and immutable after construction.
 /// </summary>
 internal sealed class TrueTypeFontFace
@@ -21,6 +21,7 @@ internal sealed class TrueTypeFontFace
     internal short Descender { get; }
     internal short LineGap { get; }
     internal int LineHeight => Ascender - Descender + LineGap;
+    internal TrueTypeKerningTable? Kerning { get; }
 
     private TrueTypeFontFace(
         ReadOnlyMemory<byte> fontBytes,
@@ -33,7 +34,8 @@ internal sealed class TrueTypeFontFace
         short lineGap,
         ushort[] advanceWidths,
         CmapFormat4? cmap4,
-        CmapFormat12? cmap12)
+        CmapFormat12? cmap12,
+        TrueTypeKerningTable? kerning)
     {
         _fontBytes = fontBytes;
         FamilyName = familyName;
@@ -46,6 +48,7 @@ internal sealed class TrueTypeFontFace
         _advanceWidths = advanceWidths;
         _cmap4 = cmap4;
         _cmap12 = cmap12;
+        Kerning = kerning;
     }
 
     internal static TrueTypeFontFace? TryParse(ReadOnlyMemory<byte> fontBytes)
@@ -64,6 +67,7 @@ internal sealed class TrueTypeFontFace
         int os2Off = -1, os2Len = 0;
         int cmapOff = -1, cmapLen = 0;
         int nameOff = -1, nameLen = 0;
+        int kernOff = -1, kernLen = 0;
 
         for (int i = 0; i < numTables; i++)
         {
@@ -80,6 +84,7 @@ internal sealed class TrueTypeFontFace
             else if (tag.SequenceEqual("OS/2"u8)) { os2Off = (int)offset; os2Len = (int)length; }
             else if (tag.SequenceEqual("cmap"u8)) { cmapOff = (int)offset; cmapLen = (int)length; }
             else if (tag.SequenceEqual("name"u8)) { nameOff = (int)offset; nameLen = (int)length; }
+            else if (tag.SequenceEqual("kern"u8)) { kernOff = (int)offset; kernLen = (int)length; }
         }
 
         if (headOff < 0 || headLen < 46 || hheaOff < 0 || hheaLen < 36)
@@ -131,12 +136,20 @@ internal sealed class TrueTypeFontFace
         ushort[] advanceWidths = ParseHmtx(span, hmtxOff, hmtxLen, numberOfHMetrics, unitsPerEm);
         (CmapFormat4? cmap4, CmapFormat12? cmap12) = ParseCmap(span, cmapOff, cmapLen);
         string familyName = ParseFamilyName(span, nameOff, nameLen);
+        TrueTypeKerningTable? kerning = kernOff >= 0
+            ? TrueTypeKerningTable.TryParse(span, kernOff, kernLen)
+            : null;
 
         return new TrueTypeFontFace(
             fontBytes, familyName, isBold, isItalic,
             unitsPerEm, ascender, descender, lineGap,
-            advanceWidths, cmap4, cmap12);
+            advanceWidths, cmap4, cmap12, kerning);
     }
+
+    internal float GetKerningPt(ushort leftGid, ushort rightGid, float fontSizePt) =>
+        Kerning is not null && UnitsPerEm > 0
+            ? (Kerning.GetAdjustmentFUnits(leftGid, rightGid) * fontSizePt) / UnitsPerEm
+            : 0f;
 
     internal float GetCharAdvanceWidth(int codepoint, float fontSize)
     {

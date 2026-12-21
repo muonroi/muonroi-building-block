@@ -20,8 +20,10 @@ The library implements a full CSS box-tree layout model via `MPdfService`, handl
 - **Pagination & Multi-Page Tables**: Intelligent pagination with `page-break-before`, `page-break-after`, `page-break-inside`, and automatic `<thead>` repetition across continuation pages.
 - **Advanced Text Layout**: Real TrueType metrics & glyph subsetting (`Identity-H` CID Type0 fonts), full Unicode/Vietnamese diacritic rendering, line breaking, alignment, and justification.
 - **Running Headers/Footers**: Dynamic headers and footers with programmatic page numbering (`counter(page)` / `counter(pages)`).
-- **Graphics, Alpha & Inline SVG**: Rounded corners (`border-radius`), CSS `opacity` and `rgba(...)` alpha (`/ExtGState`), linear/radial gradients, JPEG + real transparent PNG (`/SMask`), and native inline `<svg>` vector rendering.
-- **Security, Compliance & Digital Signatures**: Pure-BCL ISO 32000-1 AES-128-CBC encryption (`/Encrypt` V=4 R=4 with granular `PdfPermissions`), ISO 19005-2 PDF/A-2b archival conformance (uncompressed XMP metadata + ICC v2.1 sRGB OutputIntent), and PAdES-B (`ETSI.CAdES.detached`) / PKCS#7 (`adbe.pkcs7.detached`) RSA & ECDSA digital signatures.
+- **Graphics, Alpha, Shadows & Inline SVG**: Rounded corners (`border-radius`), CSS `box-shadow`, `z-index` stacking, CSS `opacity` and `rgba(...)` alpha (`/ExtGState`), linear/radial gradients, JPEG + real transparent PNG (`/SMask`), and native inline `<svg>` vector rendering.
+- **Typography, BiDi & Lean AOT Footprint**: Pure-managed TrueType metrics + `kern` table parsing, UAX #9 BiDi RTL visual reordering + Arabic contextual shaping, and optional font splitting (`-p:PdfEmbedBundledFonts=false` shrinks `Muonroi.Pdf.dll` by ~3.6 MB; opt back in via `Muonroi.Pdf.Fonts.Liberation` / `AddLiberationFonts()`).
+- **Streaming & Object Stream Compression**: Choose `PdfWriterMode.Buffered` (default), `PdfWriterMode.Streaming` (direct incremental stream flush for large documents), or `PdfWriterMode.CompressedObjectStreams` (PDF 1.5 `/ObjStm` + binary `/XRef` streams).
+- **Security, Compliance, Accessibility & Digital Signatures**: Pure-BCL ISO 32000-1 AES-128-CBC (V=4 R=4) & ISO 32000-2 AES-256-CBC (V=5 R=6) encryption, ISO 19005-2 PDF/A-2b archival conformance (XMP + ICC v2.1 sRGB OutputIntent), ISO 14289-1 PDF/UA-1 Tagged PDF (`EnableTaggedPdf = true`: `/StructTreeRoot`, `/ParentTree`, `/MarkInfo`, `BDC`/`EMC`, `pdfuaid:part=1`), and PAdES-B/T/LT (`ETSI.CAdES.detached` + RFC 3161 TSA timestamping + `/DSS` LTV store + visible `/AP` signature stamp) & PKCS#7 RSA/ECDSA signatures.
 
 ## Installation
 
@@ -133,10 +135,12 @@ Defines layout boundaries and enterprise output options.
 - `PageSize`: Standard sizes (`A4`, `Letter`, `Legal`).
 - `Orientation`: `Portrait` or `Landscape`.
 - `Margins`: Defines top, right, bottom, and left margins.
-- `Encryption`: Optional `PdfEncryptionOptions` for ISO 32000-1 AES-128-CBC password protection and `PdfPermissions`.
+- `Encryption`: Optional `PdfEncryptionOptions` for ISO 32000-1 AES-128 or ISO 32000-2 AES-256 password protection and `PdfPermissions`.
 - `Conformance`: Optional `PdfAConformance.PdfA2b` archival mode (XMP + sRGB OutputIntent).
+- `EnableTaggedPdf`: Emits ISO 14289-1 PDF/UA-1 structure tree (`/StructTreeRoot`, `/ParentTree`, `BDC`/`EMC`, `pdfuaid:part=1`).
+- `WriterMode`: `Buffered` (default), `Streaming`, or `CompressedObjectStreams` (`/ObjStm` + `/XRef`).
 - `Metadata`: Optional `PdfDocumentMetadata` (`/Info` + XMP).
-- `Signature`: Optional `PdfSignatureOptions` for PAdES-B / PKCS#7 RSA or ECDSA digital signing.
+- `Signature`: Optional `PdfSignatureOptions` for PAdES-B/T/LT or PKCS#7 RSA/ECDSA signing, visible `/AP` stamp, RFC 3161 TSA, and `/DSS` LTV.
 
 ## Ecosystem Combinations
 

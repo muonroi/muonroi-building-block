@@ -112,7 +112,23 @@ internal sealed class BoxTreeBuilder
                 break;
         }
 
+        if (!string.IsNullOrEmpty(box.SemanticTag))
+            PropagateSemanticTag(box, box.SemanticTag);
+
         return box;
+    }
+
+    private static void PropagateSemanticTag(BoxNode parent, string semanticTag)
+    {
+        foreach (BoxNode child in parent.Children)
+        {
+            if (string.IsNullOrEmpty(child.SemanticTag))
+            {
+                child.SemanticTag = semanticTag;
+                if (child.Children.Count > 0)
+                    PropagateSemanticTag(child, semanticTag);
+            }
+        }
     }
 
     // HTML5 §15.3 UA stylesheet: elements whose computed display is "inline" by default.
@@ -355,6 +371,35 @@ internal sealed class BoxTreeBuilder
             {
                 box.Opacity = Math.Clamp(opacity, 0f, 1f);
             }
+        }
+
+        // box-shadow
+        var boxShadowVal = style.GetValue("box-shadow");
+        if (!string.IsNullOrEmpty(boxShadowVal))
+        {
+            IReadOnlyList<BoxShadowLayer> shadows = BoxShadowParser.Parse(boxShadowVal);
+            if (shadows.Count > 0)
+                box.BoxShadows = shadows;
+        }
+
+        // z-index
+        var zIndexVal = style.GetValue("z-index");
+        if (!string.IsNullOrEmpty(zIndexVal) &&
+            int.TryParse(zIndexVal.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int zIndex))
+        {
+            box.ZIndex = zIndex;
+        }
+
+        // Semantic HTML tag & alt text for PDF/UA-1 tagging
+        if (box.Source is { IsText: false })
+        {
+            if (!string.IsNullOrEmpty(box.Source.LocalName))
+                box.SemanticTag = box.Source.LocalName.ToLowerInvariant();
+            string? alt = box.Source.GetAttribute("alt");
+            if (string.IsNullOrWhiteSpace(alt))
+                alt = box.Source.GetAttribute("aria-label");
+            if (!string.IsNullOrWhiteSpace(alt))
+                box.AltText = alt;
         }
 
         // text-align is an inherited property — live on BoxNode base
@@ -1526,7 +1571,7 @@ internal sealed class BoxTreeBuilder
         bool hasBlockLevel = false;
         foreach (var child in children)
         {
-            if (child is BlockBox or AnonymousBox or TableBox or ReplacedBox)
+            if (child is BlockBox or AnonymousBox or TableBox or ReplacedBox or SvgBox)
             {
                 hasBlockLevel = true;
                 break;
@@ -1541,7 +1586,7 @@ internal sealed class BoxTreeBuilder
 
         foreach (var child in children)
         {
-            if (child is BlockBox or AnonymousBox or TableBox or ReplacedBox)
+            if (child is BlockBox or AnonymousBox or TableBox or ReplacedBox or SvgBox)
             {
                 if (pendingInline.Count > 0)
                 {

@@ -13,6 +13,9 @@
     <PackageTags>pdf;html;css;pure-managed;aot;zero-dependency;muonroi</PackageTags>
     <!-- 100% pure-managed, zero third-party dependencies, zero reflection-emit in hot path. -->
     <IsAotCompatible>true</IsAotCompatible>
+    <!-- Set -p:PdfEmbedBundledFonts=false to drop ~3.8 MB of embedded Liberation TTFs
+         (e.g. for slim NativeAOT/container builds or when opting into Muonroi.Pdf.Fonts.Liberation). -->
+    <PdfEmbedBundledFonts Condition="'$(PdfEmbedBundledFonts)' == ''">true</PdfEmbedBundledFonts>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
@@ -33,7 +36,7 @@
     <!-- Liberation Fonts © Red Hat, Inc. — SIL Open Font License 1.1 (OFL-1.1).
          https://github.com/liberationfonts/liberation-fonts
          Bundled as embedded resources; no linking required by OFL. -->
-    <EmbeddedResource Include="Internal/Font/Resources/*.ttf" />
+    <EmbeddedResource Include="Internal/Font/Resources/*.ttf" Condition="'$(PdfEmbedBundledFonts)' == 'true'" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Muonroi.Pdf.SourceGenerators\Muonroi.Pdf.SourceGenerators.csproj"

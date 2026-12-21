@@ -30,6 +30,14 @@ internal static class BundledFonts
     private static readonly string[] MonoAliases =
         ["Courier New", "Courier", "monospace", FamilyMono];
 
+    /// <summary>
+    /// True when the Liberation TTF embedded resources are compiled into <c>Muonroi.Pdf.dll</c>
+    /// (controlled by MSBuild property <c>PdfEmbedBundledFonts</c>, default <c>true</c>).
+    /// </summary>
+    internal static bool AreBundledFontsEmbedded { get; } =
+        typeof(BundledFonts).Assembly.GetManifestResourceStream(
+            "Muonroi.Pdf.Internal.Font.Resources.LiberationSans-Regular.ttf") is not null;
+
     // Lazy-loaded font bytes per variant.
     private static readonly Lazy<ReadOnlyMemory<byte>> _sansRegular = new(() => Load("LiberationSans-Regular.ttf"));
     private static readonly Lazy<ReadOnlyMemory<byte>> _sansBold = new(() => Load("LiberationSans-Bold.ttf"));
@@ -73,6 +81,12 @@ internal static class BundledFonts
         out ReadOnlyMemory<byte> bytes,
         out string canonicalFamily)
     {
+        if (!AreBundledFontsEmbedded)
+        {
+            bytes = default;
+            canonicalFamily = string.Empty;
+            return false;
+        }
         string[] aliases;
         Lazy<ReadOnlyMemory<byte>>[] variants;
         string canon;
@@ -126,6 +140,8 @@ internal static class BundledFonts
     /// </summary>
     internal static IEnumerable<(string Family, FontWeight Weight, FontStyle Style, ReadOnlyMemory<byte> Bytes)> AllVariants()
     {
+        if (!AreBundledFontsEmbedded)
+            yield break;
         // Liberation Sans
         yield return (FamilySans, FontWeight.Normal, FontStyle.Normal, _sansRegular.Value);
         yield return (FamilySans, FontWeight.Bold, FontStyle.Normal, _sansBold.Value);

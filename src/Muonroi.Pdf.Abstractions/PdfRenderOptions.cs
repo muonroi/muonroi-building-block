@@ -59,15 +59,24 @@ public sealed record PdfRenderOptions
     /// </summary>
     public string? TemplateId { get; init; }
 
-    /// <summary>Optional ISO 32000-1 AES-128 password encryption and permission settings.</summary>
+    /// <summary>Optional ISO 32000 AES-128/AES-256 password encryption and permission settings.</summary>
     public PdfEncryptionOptions? Encryption { get; init; }
 
     /// <summary>Optional archival PDF/A conformance level (e.g. <see cref="PdfAConformance.PdfA2b"/>).</summary>
     public PdfAConformance Conformance { get; init; } = PdfAConformance.None;
 
+    /// <summary>
+    /// When <see langword="true"/>, emits PDF/UA-1 tagged structure (<c>/StructTreeRoot</c>, <c>/MarkInfo</c>,
+    /// <c>/ParentTree</c>, <c>BDC</c>/<c>EMC</c> marked content, and <c>pdfuaid:part=1</c> XMP metadata).
+    /// </summary>
+    public bool EnableTaggedPdf { get; init; }
+
+    /// <summary>Output writer buffering/compression mode. Default: <see cref="PdfWriterMode.Buffered"/>.</summary>
+    public PdfWriterMode WriterMode { get; init; } = PdfWriterMode.Buffered;
+
     /// <summary>Optional document metadata (<c>/Info</c> and XMP metadata stream).</summary>
     public PdfDocumentMetadata? Metadata { get; init; }
 
-    /// <summary>Optional PAdES / PKCS#7 digital signature settings.</summary>
+    /// <summary>Optional PAdES-B/T/LT or PKCS#7 digital signature settings.</summary>
     public PdfSignatureOptions? Signature { get; init; }
 }

@@ -1,8 +1,9 @@
 namespace Muonroi.Pdf.Internal.Writer;
 
 /// <summary>
-/// Pure-managed ISO 19005-2 (PDF/A-2b) conformance helper: builds uncompressed XMP metadata packets
-/// and a structurally valid ICC v2.1 sRGB OutputIntent profile with zero external assets or dependencies.
+/// Pure-managed ISO 19005-2 (PDF/A-2b) and ISO 14289-1 (PDF/UA-1) conformance helper: builds uncompressed
+/// XMP metadata packets and a structurally valid ICC v2.1 sRGB OutputIntent profile with zero external
+/// assets or dependencies.
 /// </summary>
 internal static class PdfAConformanceHelper
 {
@@ -10,41 +11,62 @@ internal static class PdfAConformanceHelper
 
     internal static byte[] GetSrgbIccProfile() => SrgbIccProfileBytes.Value;
 
-    internal static byte[] BuildXmpMetadata(PdfDocumentMetadata? metadata, string isoTimestamp)
+    internal static byte[] BuildXmpMetadata(
+        PdfDocumentMetadata? metadata,
+        string isoTimestamp,
+        bool includePdfA2b = true,
+        bool includePdfUa1 = false)
     {
-        string title = EscapeXml(metadata?.Title ?? string.Empty);
+        string rawTitle = metadata?.Title ?? string.Empty;
+        if (includePdfUa1 && string.IsNullOrWhiteSpace(rawTitle))
+            rawTitle = "Document";
+
+        string title = EscapeXml(rawTitle);
         string author = EscapeXml(metadata?.Author ?? string.Empty);
         string subject = EscapeXml(metadata?.Subject ?? string.Empty);
         string keywords = EscapeXml(metadata?.Keywords ?? string.Empty);
         string creator = EscapeXml(metadata?.Creator ?? "Muonroi.Pdf");
+        string timestamp = EscapeXml(isoTimestamp);
 
-        string xml = $"""
-            <?xpacket begin="{'\uFEFF'}" id="W5M0MpCehiHzreSzNTczkc9d"?>
-            <x:xmpmeta xmlns:x="adobe:ns:meta/">
-              <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-                <rdf:Description rdf:about=""
-                    xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/"
-                    xmlns:dc="http://purl.org/dc/elements/1.1/"
-                    xmlns:pdf="http://ns.adobe.com/pdf/1.3/"
-                    xmlns:xmp="http://ns.adobe.com/xap/1.0/">
-                  <pdfaid:part>2</pdfaid:part>
-                  <pdfaid:conformance>B</pdfaid:conformance>
-                  <dc:format>application/pdf</dc:format>
-                  <dc:title><rdf:Alt><rdf:li xml:lang="x-default">{title}</rdf:li></rdf:Alt></dc:title>
-                  <dc:creator><rdf:Seq><rdf:li>{author}</rdf:li></rdf:Seq></dc:creator>
-                  <dc:description><rdf:Alt><rdf:li xml:lang="x-default">{subject}</rdf:li></rdf:Alt></dc:description>
-                  <pdf:Keywords>{keywords}</pdf:Keywords>
-                  <pdf:Producer>Muonroi.Pdf</pdf:Producer>
-                  <xmp:CreatorTool>{creator}</xmp:CreatorTool>
-                  <xmp:CreateDate>{isoTimestamp}</xmp:CreateDate>
-                  <xmp:ModifyDate>{isoTimestamp}</xmp:ModifyDate>
-                </rdf:Description>
-              </rdf:RDF>
-            </x:xmpmeta>
-            <?xpacket end="w"?>
-            """;
+        var sb = new StringBuilder(1024);
+        sb.Append("<?xpacket begin=\"").Append('\uFEFF').Append("\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n");
+        sb.Append("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n");
+        sb.Append("  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n");
+        sb.Append("    <rdf:Description rdf:about=\"\"");
+        if (includePdfA2b)
+            sb.Append("\n        xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\"");
+        if (includePdfUa1)
+            sb.Append("\n        xmlns:pdfuaid=\"http://www.aiim.org/pdfua/ns/id/\"");
+        sb.Append("\n        xmlns:dc=\"http://purl.org/dc/elements/1.1/\"");
+        sb.Append("\n        xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\"");
+        sb.Append("\n        xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">\n");
 
-        return Encoding.UTF8.GetBytes(xml.Replace("\r\n", "\n"));
+        if (includePdfA2b)
+        {
+            sb.Append("      <pdfaid:part>2</pdfaid:part>\n");
+            sb.Append("      <pdfaid:conformance>B</pdfaid:conformance>\n");
+        }
+
+        if (includePdfUa1)
+        {
+            sb.Append("      <pdfuaid:part>1</pdfuaid:part>\n");
+        }
+
+        sb.Append("      <dc:format>application/pdf</dc:format>\n");
+        sb.Append("      <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">").Append(title).Append("</rdf:li></rdf:Alt></dc:title>\n");
+        sb.Append("      <dc:creator><rdf:Seq><rdf:li>").Append(author).Append("</rdf:li></rdf:Seq></dc:creator>\n");
+        sb.Append("      <dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">").Append(subject).Append("</rdf:li></rdf:Alt></dc:description>\n");
+        sb.Append("      <pdf:Keywords>").Append(keywords).Append("</pdf:Keywords>\n");
+        sb.Append("      <pdf:Producer>Muonroi.Pdf</pdf:Producer>\n");
+        sb.Append("      <xmp:CreatorTool>").Append(creator).Append("</xmp:CreatorTool>\n");
+        sb.Append("      <xmp:CreateDate>").Append(timestamp).Append("</xmp:CreateDate>\n");
+        sb.Append("      <xmp:ModifyDate>").Append(timestamp).Append("</xmp:ModifyDate>\n");
+        sb.Append("    </rdf:Description>\n");
+        sb.Append("  </rdf:RDF>\n");
+        sb.Append("</x:xmpmeta>\n");
+        sb.Append("<?xpacket end=\"w\"?>");
+
+        return Encoding.UTF8.GetBytes(sb.ToString());
     }
 
     /// <summary>

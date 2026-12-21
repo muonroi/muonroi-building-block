@@ -8,8 +8,11 @@ namespace Muonroi.Pdf.Internal.Writer;
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001",
     Justification = "PdfFormatException is the public PDF-contract exception type.")]
-internal sealed class PdfEncryptor
+internal sealed class PdfEncryptor : IPdfStreamEncryptor
 {
+    public bool EncryptMetadata => true;
+
+    public string RequiredPdfHeader => "1.7";
     private static readonly byte[] PasswordPadding =
     [
         0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41,
@@ -40,7 +43,7 @@ internal sealed class PdfEncryptor
         UserHash = ComputeUserHash(_fileKey, FileId);
     }
 
-    internal string BuildEncryptDictionary()
+    public string BuildEncryptDictionary()
     {
         return $"<< /Filter /Standard /V 4 /R 4 /Length 128 " +
                $"/CF << /StdCF << /Type /CryptFilter /CFM /AESV2 /AuthEvent /DocOpen /Length 16 >> >> " +
@@ -49,7 +52,7 @@ internal sealed class PdfEncryptor
                $"/U <{Convert.ToHexString(UserHash)}> >>";
     }
 
-    internal byte[] EncryptData(byte[] plain, int objectId, int generation = 0)
+    public byte[] EncryptData(byte[] plain, int objectId, int generation = 0)
     {
         byte[] objKey = DeriveObjectKey(objectId, generation);
         byte[] iv = DeriveDeterministicIv(objKey, objectId, generation);
@@ -69,7 +72,7 @@ internal sealed class PdfEncryptor
         return output;
     }
 
-    internal byte[] DecryptData(byte[] encrypted, int objectId, int generation = 0)
+    public byte[] DecryptData(byte[] encrypted, int objectId, int generation = 0)
     {
         if (encrypted.Length < 32)
             throw new PdfFormatException("PDF-ENCRYPT", "Encrypted PDF stream/string too short for AES-128-CBC.");

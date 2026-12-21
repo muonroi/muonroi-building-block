@@ -189,4 +189,16 @@ internal abstract class BoxNode
 
     /// <summary>CSS opacity (CSS3). Default: 1f (opaque).</summary>
     public float Opacity { get; set; } = 1f;
+
+    /// <summary>Parsed CSS box-shadow layers (null when none declared).</summary>
+    public IReadOnlyList<BoxShadowLayer>? BoxShadows { get; set; }
+
+    /// <summary>CSS z-index stacking order (null when auto/not declared).</summary>
+    public int? ZIndex { get; set; }
+
+    /// <summary>Lowercase HTML semantic tag name propagated for PDF/UA-1 tagging (e.g. "h1", "p", "td", "img").</summary>
+    public string? SemanticTag { get; set; }
+
+    /// <summary>Alternative text from <c>alt</c> or <c>aria-label</c> attribute for PDF/UA-1 <c>/Figure /Alt</c>.</summary>
+    public string? AltText { get; set; }
 }
