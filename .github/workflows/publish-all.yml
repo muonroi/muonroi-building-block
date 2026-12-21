@@ -25,7 +25,6 @@ env:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   # ─────────────────────────────────────────────
@@ -72,6 +71,11 @@ jobs:
     name: Pack & Push All Packages
     needs: validate
     runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
 
@@ -97,7 +101,11 @@ jobs:
 
       - name: Set version from input override (if manual trigger)
         if: github.event_name == 'workflow_dispatch' && inputs.version_override != ''
-        run: echo "PACKAGE_VERSION=${{ inputs.version_override }}" >> "$GITHUB_ENV"
+        env:
+          VERSION_OVERRIDE: ${{ inputs.version_override }}
+        run: |
+          [[ "$VERSION_OVERRIDE" =~ ^[0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || exit 1
+          echo "PACKAGE_VERSION=$VERSION_OVERRIDE" >> "$GITHUB_ENV"
 
       # ── Pack ALL projects (deduplicated) ───────
       - name: Pack all packages
@@ -223,11 +231,20 @@ jobs:
         run: ls -la ./artifacts/all/
 
       # ── Push to NuGet.org (ALL packages) ───────
+      - name: Authenticate to NuGet.org with GitHub OIDC
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run == false }}
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        id: nuget_login
+        with:
+          user: muonroi
+
       - name: Push to NuGet.org
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run == false }}
+        env:
+          NUGET_API_KEY: ${{ steps.nuget_login.outputs.NUGET_API_KEY }}
         run: |
           dotnet nuget push "./artifacts/all/*.nupkg" \
-            --api-key "${{ secrets.NUGET_ORG_API_KEY }}" \
+            --api-key "$NUGET_API_KEY" \
             --source "https://api.nuget.org/v3/index.json" \
             --skip-duplicate
 
