@@ -12,11 +12,11 @@ internal static class CommandLineWriter
         table.AddColumn("Command");
         table.AddColumn("Description");
 
-        table.AddRow("[yellow]extract[/]", "Extract methods marked with [MExtractAsRule] into rule classes.");
+        table.AddRow("[yellow]extract[/]", "Extract methods marked with [[MExtractAsRule]] into rule classes.");
         table.AddRow("[yellow]verify[/]", "Verify rules for consistency, circular dependencies, and validity.");
         table.AddRow("[yellow]register[/]", "Generate DI registration + optional generated dispatcher classes.");
         table.AddRow("[yellow]generate-tests[/]", "Generate unit test scaffolds for extracted rules.");
-        table.AddRow("[yellow]merge[/]", "Merge runtime JSON, generated *.g.cs rules, or [MExtractAsRule] source folder into a target class.");
+        table.AddRow("[yellow]merge[/]", "Merge runtime JSON, generated *.g.cs rules, or [[MExtractAsRule]] source folder into a target class.");
         table.AddRow("[yellow]split[/]", "Split rules from a file into individual rule files.");
         table.AddRow("[yellow]watch[/]", "Watch directory for changes and auto-regenerate rules.");
         table.AddRow("[yellow]proliferate[/]", "Generate AI/synthetic test scenarios for a workflow ruleset.");
