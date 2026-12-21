@@ -2,6 +2,7 @@ using Muonroi.SecurityTesting.Enterprise.Auth;
 using Muonroi.SecurityTesting.Enterprise.Compliance;
 using Muonroi.SecurityTesting.Enterprise.Execution;
 using Muonroi.SecurityTesting.Enterprise.Iast;
+using Muonroi.SecurityTesting.Enterprise.Iast.Probes;
 using Muonroi.SecurityTesting.Enterprise.License;
 using Muonroi.SecurityTesting.Enterprise.Options;
 using Muonroi.SecurityTesting.Enterprise.Scenarios;
@@ -84,11 +85,14 @@ public static class EnterpriseSecurityServiceCollectionExtensions
         services.TryAddSingleton<RegisteredDbContextRegistry>();
         ReconcileEnterpriseSpiesAndInterceptors(services);
 
-        // 6. Stateful CRUD attack runner, business-logic attack packs, compliance evidence exporter, and Enterprise plugin.
+        // 6. Stateful CRUD attack runner, business-logic attack packs, extended IAST sink probes, compliance evidence exporter, and Enterprise plugin.
         services.TryAddSingleton<StatefulCrudAttackRunner>();
         services.TryAddSingleton<ConcurrencyRaceConditionPack>();
         services.TryAddSingleton<PrivilegeEscalationAndImpersonationPack>();
         services.TryAddSingleton<WorkflowStateMachineSkippingPack>();
+        services.TryAddSingleton<ExpressionAndTemplateInjectionProbe>();
+        services.TryAddSingleton<FileUploadPathTraversalProbe>();
+        services.TryAddSingleton<PdfAndHtmlRenderingSsrfProbe>();
         services.TryAddSingleton<SecurityComplianceEvidenceExporter>();
         services.TryAddSingleton<EnterpriseSecuritySuitePlugin>();
         services.TryAddSingleton<ISecuritySuiteEnterprisePlugin>(

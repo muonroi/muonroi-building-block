@@ -1,4 +1,5 @@
 using Muonroi.SecurityTesting.Options;
+using Muonroi.SecurityTesting.Probes;
 using Muonroi.SecurityTesting.Reporting;
 using Muonroi.SecurityTesting.Runtime;
 using Muonroi.SecurityTesting.Scanner;
@@ -8,10 +9,11 @@ using Muonroi.SecurityTesting.StaticAudit;
 namespace Muonroi.SecurityTesting;
 
 /// <summary>
-/// Orchestrates end-to-end OSS and optional Enterprise security auditing across six execution phases:
+/// Orchestrates end-to-end OSS and optional Enterprise security auditing across seven execution phases:
 /// anatomy scanning, static policy evaluation, baseline suppression, 1-at-a-time boundary mutation probing,
 /// optional <see cref="ISecuritySuiteEnterprisePlugin"/> execution, business-logic attack scenarios
-/// (<c>MSEC201</c>–<c>MSEC205</c> and custom scenarios), and SARIF v2.1.0 report export.
+/// (<c>MSEC201</c>–<c>MSEC205</c> and custom scenarios), pluggable IAST sink probes
+/// (<c>MSEC111</c>–<c>MSEC113</c>, DI-registered, and custom probes), and SARIF v2.1.0 report export.
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
@@ -165,6 +167,17 @@ public sealed class SecurityAuditOrchestrator
 
         int businessLogicProbesExecuted = enterpriseBusinessLogicProbes + ossScenarioProbes;
 
+        // 7. Pluggable IAST Sink Probes (custom probes, DI-registered probes, and built-in OSS sink probes MSEC111-MSEC113)
+        int ossIastProbes = await ExecuteIastProbesAsync(
+                hostContext,
+                graph,
+                effectiveOptions,
+                allFindings,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        iastProbesExecuted += ossIastProbes;
+
         MSecurityAuditReport report = new()
         {
             Graph = graph,
@@ -183,7 +196,7 @@ public sealed class SecurityAuditOrchestrator
             EvidencePackSha256 = evidencePackSha256
         };
 
-        // 7. Export SARIF v2.1.0 report if requested
+        // 8. Export SARIF v2.1.0 report if requested
         if (!string.IsNullOrWhiteSpace(effectiveOptions.SarifOutputPath))
         {
             await _sarifWriter
@@ -293,6 +306,107 @@ public sealed class SecurityAuditOrchestrator
                     "[SecurityAuditOrchestrator] Business-logic attack scenario '{ScenarioName}' ({RuleId}) failed: {Message}",
                     scenario.Name,
                     scenario.RuleId,
+                    ex.Message);
+            }
+        }
+
+        return totalProbesExecuted;
+    }
+
+    private async Task<int> ExecuteIastProbesAsync(
+        ISecurityTestHostContext hostContext,
+        MApiSecurityGraph graph,
+        MuonroiSecurityTestOptions effectiveOptions,
+        List<MSecurityFinding> allFindings,
+        CancellationToken cancellationToken)
+    {
+        List<ISecurityIastProbe> probes = [];
+        HashSet<string> seenProbeNames = new(StringComparer.OrdinalIgnoreCase);
+
+        void AddProbeIfUnique(ISecurityIastProbe? probe)
+        {
+            if (probe is null || string.IsNullOrWhiteSpace(probe.Name))
+            {
+                return;
+            }
+
+            if (seenProbeNames.Add(probe.Name))
+            {
+                probes.Add(probe);
+            }
+        }
+
+        foreach (ISecurityIastProbe customProbe in effectiveOptions.CustomIastProbes)
+        {
+            AddProbeIfUnique(customProbe);
+        }
+
+        foreach (ISecurityIastProbe registeredProbe in hostContext.Services.GetServices<ISecurityIastProbe>())
+        {
+            AddProbeIfUnique(registeredProbe);
+        }
+
+        if (effectiveOptions.EnableBuiltInSinkProbes)
+        {
+            AddProbeIfUnique(new DeserializationAndNestingProbe());
+            AddProbeIfUnique(new SignalRHubAuthorizationProbe());
+            AddProbeIfUnique(new OpenRedirectAndHeadersProbe(effectiveOptions.EnforceStrictSecurityHeaders));
+        }
+
+        if (probes.Count == 0)
+        {
+            return 0;
+        }
+
+        IReadOnlyDictionary<string, string> seededEntityIds =
+            hostContext.Properties.TryGetValue(SeededEntityIdsPropertyKey, out object? rawSeeded)
+            && rawSeeded is IReadOnlyDictionary<string, string> typedSeeded
+                ? typedSeeded
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        ISecurityAuthAdapter? activeAuthAdapter = effectiveOptions.AuthAdapter
+            ?? hostContext.Services.GetService<ISecurityAuthAdapter>();
+
+        using HttpClient probeClient = hostContext.CreateClient();
+        SecurityScenarioContext probeContext = new()
+        {
+            HostContext = hostContext,
+            Graph = graph,
+            Client = probeClient,
+            AuthAdapter = activeAuthAdapter,
+            Profile = effectiveOptions.Profile,
+            SeededEntityIds = seededEntityIds
+        };
+
+        int totalProbesExecuted = 0;
+
+        foreach (ISecurityIastProbe probe in probes)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            try
+            {
+                SecurityIastProbeResult result = await probe
+                    .ProbeAsync(probeContext, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (result is not null)
+                {
+                    allFindings.AddRange(result.Findings);
+                    totalProbesExecuted += result.ProbesExecuted;
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "[SecurityAuditOrchestrator] IAST sink probe '{ProbeName}' ({RuleId}) failed: {Message}",
+                    probe.Name,
+                    probe.RuleId,
                     ex.Message);
             }
         }

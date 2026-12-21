@@ -1,6 +1,7 @@
 using Muonroi.SecurityTesting.Enterprise.Compliance;
 using Muonroi.SecurityTesting.Enterprise.Execution;
 using Muonroi.SecurityTesting.Enterprise.Iast;
+using Muonroi.SecurityTesting.Enterprise.Iast.Probes;
 using Muonroi.SecurityTesting.Enterprise.License;
 using Muonroi.SecurityTesting.Enterprise.Options;
 using Muonroi.SecurityTesting.Enterprise.Scenarios;
@@ -9,7 +10,7 @@ namespace Muonroi.SecurityTesting.Enterprise;
 
 /// <summary>
 /// Commercial <see cref="ISecuritySuiteEnterprisePlugin"/> implementation coordinating license verification,
-/// stateful 7-persona BOLA/BFLA/Mass-Assignment runtime attacks, IAST sink verification (<c>MSEC101</c>–<c>MSEC107</c>),
+/// stateful 7-persona BOLA/BFLA/Mass-Assignment runtime attacks, IAST sink verification (<c>MSEC101</c>–<c>MSEC110</c>),
 /// stateful business-logic attack scenario packs (<c>MSEC201</c>, <c>MSEC202</c>, <c>MSEC204</c>),
 /// and tamper-evident SHA-256 compliance evidence pack generation.
 /// </summary>
@@ -22,6 +23,9 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
     private readonly IMLog<EnterpriseSecuritySuitePlugin>? _logger;
     private readonly IReadOnlyList<ISecurityAttackScenario> _businessLogicPacks;
+    private readonly ExpressionAndTemplateInjectionProbe _expressionInjectionProbe;
+    private readonly FileUploadPathTraversalProbe _fileUploadPathTraversalProbe;
+    private readonly PdfAndHtmlRenderingSsrfProbe? _pdfRenderingSsrfProbe;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="EnterpriseSecuritySuitePlugin"/> class.
@@ -35,6 +39,9 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
     /// <param name="raceConditionPack">Optional <c>MSEC201</c> concurrency race-condition scenario pack.</param>
     /// <param name="privilegeEscalationPack">Optional <c>MSEC202</c> privilege-escalation and impersonation scenario pack.</param>
     /// <param name="workflowStateMachinePack">Optional <c>MSEC204</c> workflow state-machine skipping scenario pack.</param>
+    /// <param name="expressionInjectionProbe">Optional <c>MSEC108</c> expression and template injection probe.</param>
+    /// <param name="fileUploadPathTraversalProbe">Optional <c>MSEC109</c> file upload path traversal and dangerous file type probe.</param>
+    /// <param name="pdfAndHtmlRenderingSsrfProbe">Optional <c>MSEC110</c> PDF and HTML rendering SSRF probe.</param>
     public EnterpriseSecuritySuitePlugin(
         ISecurityEnterpriseLicenseGate licenseGate,
         StatefulCrudAttackRunner attackRunner,
@@ -44,7 +51,10 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         IMLog<EnterpriseSecuritySuitePlugin>? logger = null,
         ConcurrencyRaceConditionPack? raceConditionPack = null,
         PrivilegeEscalationAndImpersonationPack? privilegeEscalationPack = null,
-        WorkflowStateMachineSkippingPack? workflowStateMachinePack = null)
+        WorkflowStateMachineSkippingPack? workflowStateMachinePack = null,
+        ExpressionAndTemplateInjectionProbe? expressionInjectionProbe = null,
+        FileUploadPathTraversalProbe? fileUploadPathTraversalProbe = null,
+        PdfAndHtmlRenderingSsrfProbe? pdfAndHtmlRenderingSsrfProbe = null)
     {
         _licenseGate = MGuard.NotNull(licenseGate);
         _attackRunner = MGuard.NotNull(attackRunner);
@@ -58,6 +68,9 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             privilegeEscalationPack ?? new PrivilegeEscalationAndImpersonationPack(_options),
             workflowStateMachinePack ?? new WorkflowStateMachineSkippingPack(_options)
         ];
+        _expressionInjectionProbe = expressionInjectionProbe ?? new ExpressionAndTemplateInjectionProbe(_options);
+        _fileUploadPathTraversalProbe = fileUploadPathTraversalProbe ?? new FileUploadPathTraversalProbe(_options);
+        _pdfRenderingSsrfProbe = pdfAndHtmlRenderingSsrfProbe;
     }
 
     /// <inheritdoc />
@@ -85,10 +98,11 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         hostContext.Properties["Muonroi.EnterpriseSecurity.SeededEntityIds"] = seededEntityIds;
 
         List<MSecurityFinding> allFindings = [.. summary.Findings];
+        int iastProbesExecuted = summary.IastProbesExecuted;
         int businessLogicProbesExecuted = 0;
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
-        if (cfg.EnableBusinessLogicScenarioPacks)
+        if (cfg.EnableBusinessLogicScenarioPacks || cfg.EnableExtendedIastSinkProbes)
         {
             ISecurityAuthAdapter activeAuthAdapter = _attackRunner.ResolveActiveAuthAdapter(hostContext);
             SecurityAuditProfile effectiveProfile = _attackRunner.ResolveEffectiveAuditProfile(hostContext);
@@ -108,17 +122,49 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
                 SeededEntityIds = seededEntityIds
             };
 
-            foreach (ISecurityAttackScenario pack in _businessLogicPacks)
+            if (cfg.EnableBusinessLogicScenarioPacks)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                SecurityScenarioResult packResult = await pack.ExecuteAsync(scenarioContext, cancellationToken);
-                businessLogicProbesExecuted += packResult.ProbesExecuted;
-                if (packResult.Findings.Count > 0)
+                foreach (ISecurityAttackScenario pack in _businessLogicPacks)
                 {
-                    allFindings.AddRange(packResult.Findings);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    SecurityScenarioResult packResult = await pack.ExecuteAsync(scenarioContext, cancellationToken);
+                    businessLogicProbesExecuted += packResult.ProbesExecuted;
+                    if (packResult.Findings.Count > 0)
+                    {
+                        allFindings.AddRange(packResult.Findings);
+                    }
+                }
+            }
+
+            if (cfg.EnableExtendedIastSinkProbes)
+            {
+                PdfAndHtmlRenderingSsrfProbe pdfProbe = _pdfRenderingSsrfProbe
+                    ?? new PdfAndHtmlRenderingSsrfProbe(
+                        hostContext.Services.GetService<SsrfHttpSpyStore>() ?? new SsrfHttpSpyStore(),
+                        hostContext.Services.GetService<SecurityProbeCaptureContext>() ?? new SecurityProbeCaptureContext(),
+                        _options);
+
+                ISecurityIastProbe[] extendedSinkProbes =
+                [
+                    _expressionInjectionProbe,
+                    _fileUploadPathTraversalProbe,
+                    pdfProbe
+                ];
+
+                foreach (ISecurityIastProbe probe in extendedSinkProbes)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    SecurityIastProbeResult probeResult = await probe.ProbeAsync(scenarioContext, cancellationToken);
+                    iastProbesExecuted += probeResult.ProbesExecuted;
+                    if (probeResult.Findings.Count > 0)
+                    {
+                        allFindings.AddRange(probeResult.Findings);
+                    }
                 }
             }
         }
+
+        List<MSecurityFinding> deduplicatedFindings = DeduplicateFindings(allFindings);
 
         string? evidencePackPath = null;
         string? evidencePackSha256 = null;
@@ -127,9 +173,9 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         {
             SecurityComplianceExportResult exportResult = await _evidenceExporter.ExportAsync(
                 graph,
-                allFindings,
+                deduplicatedFindings,
                 summary.PersonaProbesExecuted,
-                summary.IastProbesExecuted,
+                iastProbesExecuted,
                 cancellationToken);
 
             evidencePackPath = exportResult.EvidencePackFilePath;
@@ -137,9 +183,9 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         }
 
         hostContext.Properties["Muonroi.EnterpriseSecurity.PersonaProbesExecuted"] = summary.PersonaProbesExecuted;
-        hostContext.Properties["Muonroi.EnterpriseSecurity.IastProbesExecuted"] = summary.IastProbesExecuted;
+        hostContext.Properties["Muonroi.EnterpriseSecurity.IastProbesExecuted"] = iastProbesExecuted;
         hostContext.Properties["Muonroi.EnterpriseSecurity.BusinessLogicProbesExecuted"] = businessLogicProbesExecuted;
-        hostContext.Properties["Muonroi.EnterpriseSecurity.FindingCount"] = allFindings.Count;
+        hostContext.Properties["Muonroi.EnterpriseSecurity.FindingCount"] = deduplicatedFindings.Count;
         hostContext.Properties["Muonroi.EnterpriseSecurity.EvidencePackFilePath"] = evidencePackPath;
         hostContext.Properties["Muonroi.EnterpriseSecurity.EvidencePackSha256"] = evidencePackSha256;
 
@@ -148,18 +194,35 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             graph.ApplicationName,
             graph.Endpoints.Count,
             summary.PersonaProbesExecuted,
-            summary.IastProbesExecuted,
+            iastProbesExecuted,
             businessLogicProbesExecuted,
-            allFindings.Count);
+            deduplicatedFindings.Count);
 
         return new MSecurityEnterpriseRunResult
         {
-            Findings = allFindings,
+            Findings = deduplicatedFindings,
             PersonaProbesExecuted = summary.PersonaProbesExecuted,
-            IastProbesExecuted = summary.IastProbesExecuted,
+            IastProbesExecuted = iastProbesExecuted,
             BusinessLogicProbesExecuted = businessLogicProbesExecuted,
             EvidencePackFilePath = evidencePackPath,
             EvidencePackSha256 = evidencePackSha256
         };
+    }
+
+    private static List<MSecurityFinding> DeduplicateFindings(IEnumerable<MSecurityFinding> rawFindings)
+    {
+        List<MSecurityFinding> result = [];
+        HashSet<string> seenKeys = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (MSecurityFinding finding in rawFindings)
+        {
+            string dedupKey = $"{finding.RuleId}|{finding.EndpointId}|{finding.LocationMember}|{finding.Message}";
+            if (seenKeys.Add(dedupKey))
+            {
+                result.Add(finding);
+            }
+        }
+
+        return result;
     }
 }

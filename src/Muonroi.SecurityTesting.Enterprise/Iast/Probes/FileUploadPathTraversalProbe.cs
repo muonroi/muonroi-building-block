@@ -1,0 +1,521 @@
+using Muonroi.SecurityTesting.Enterprise.Execution;
+using Muonroi.SecurityTesting.Enterprise.Options;
+using Muonroi.SecurityTesting.Enterprise.Scenarios;
+
+namespace Muonroi.SecurityTesting.Enterprise.Iast.Probes;
+
+/// <summary>
+/// Enterprise deep IAST sink probe (<c>MSEC109</c>) that inspects file upload, attachment, media, and file download
+/// endpoints for path traversal (<c>CWE-22</c>) and unrestricted dangerous executable/active-script upload acceptance (<c>CWE-434</c>).
+/// </summary>
+public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
+{
+    private const string TraversalUploadFileName = "../../muonroi_traversal_probe.txt";
+    private const string TraversalUploadContent = "muonroi-path-traversal-canary";
+    private const string DangerousExecutableFileName = "invoice.pdf.exe";
+    private const string DangerousExecutableContent = "MZ-MUONROI-DANGEROUS-UPLOAD-CANARY";
+    private const string DangerousSvgFileName = "probe.svg";
+    private const string DangerousSvgContent = "<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"></svg>";
+    private const int MaxEvidenceBodyLength = 240;
+
+    private static readonly string[] TargetRouteKeywords =
+    [
+        "upload",
+        "file",
+        "files",
+        "attachment",
+        "attachments",
+        "media",
+        "download"
+    ];
+
+    private static readonly string[] FilePathParameterNames =
+    [
+        "fileName",
+        "filename",
+        "filePath",
+        "filepath",
+        "path"
+    ];
+
+    private static readonly string[] DownloadTraversalPayloads =
+    [
+        "../../etc/passwd",
+        @"..\..\Windows\win.ini"
+    ];
+
+    private static readonly string[] DownloadLeakSignatures =
+    [
+        "root:x:0:0",
+        "[extensions]",
+        "[fonts]"
+    ];
+
+    private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
+    private readonly IMLog<FileUploadPathTraversalProbe>? _logger;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="FileUploadPathTraversalProbe"/> class.
+    /// </summary>
+    /// <param name="options">Enterprise security audit options.</param>
+    /// <param name="logger">Optional structured Muonroi logger.</param>
+    public FileUploadPathTraversalProbe(
+        IOptions<EnterpriseSecurityAuditOptions>? options = null,
+        IMLog<FileUploadPathTraversalProbe>? logger = null)
+    {
+        _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
+        _logger = logger;
+    }
+
+    /// <inheritdoc />
+    public string Name => nameof(FileUploadPathTraversalProbe);
+
+    /// <inheritdoc />
+    public string RuleId => MSecurityRuleIds.MSEC109;
+
+    /// <inheritdoc />
+    public async Task<SecurityIastProbeResult> ProbeAsync(
+        SecurityScenarioContext context,
+        CancellationToken cancellationToken = default)
+    {
+        MGuard.NotNull(context);
+
+        EnterpriseSecurityAuditOptions cfg = _options.Value;
+        List<MSecurityFinding> findings = [];
+        int probesExecuted = 0;
+
+        foreach (MApiSecurityEndpointNode endpoint in context.Graph.Endpoints)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            bool isUploadMethod =
+                string.Equals(endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(endpoint.Transport.HttpMethod, "PUT", StringComparison.OrdinalIgnoreCase);
+            bool isGetMethod = string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase);
+
+            if (!isUploadMethod && !isGetMethod)
+            {
+                continue;
+            }
+
+            string? formFileFieldName = ResolveFormFileFieldName(endpoint);
+            bool hasFormFileParam = !string.IsNullOrWhiteSpace(formFileFieldName);
+            bool routeMatches = BusinessLogicScenarioHelper.RouteMatchesKeywords(
+                endpoint.Transport.RouteTemplate,
+                TargetRouteKeywords);
+            IReadOnlyList<string> filePathParams = FindFilePathParameters(endpoint);
+
+            if (!hasFormFileParam && !routeMatches && filePathParams.Count == 0)
+            {
+                continue;
+            }
+
+            SecurityPersonaDescriptor persona = EndpointPayloadSynthesizer.IsPublicEndpoint(endpoint)
+                ? SecurityPersonaDescriptor.Anonymous
+                : SecurityPersonaDescriptor.AuthorizedOwner;
+
+            if (isUploadMethod)
+            {
+                probesExecuted += await ProbeUploadEndpointAsync(
+                    endpoint,
+                    context,
+                    cfg,
+                    persona,
+                    formFileFieldName ?? "file",
+                    findings,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            else if (isGetMethod && (filePathParams.Count > 0 || routeMatches))
+            {
+                probesExecuted += await ProbeDownloadEndpointAsync(
+                    endpoint,
+                    context,
+                    cfg,
+                    persona,
+                    filePathParams,
+                    findings,
+                    cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        return new SecurityIastProbeResult
+        {
+            Findings = findings,
+            ProbesExecuted = probesExecuted
+        };
+    }
+
+    private async Task<int> ProbeUploadEndpointAsync(
+        MApiSecurityEndpointNode endpoint,
+        SecurityScenarioContext context,
+        EnterpriseSecurityAuditOptions cfg,
+        SecurityPersonaDescriptor persona,
+        string formFieldName,
+        List<MSecurityFinding> findings,
+        CancellationToken cancellationToken)
+    {
+        int executed = 0;
+        HttpMethod method = string.Equals(endpoint.Transport.HttpMethod, "PUT", StringComparison.OrdinalIgnoreCase)
+            ? HttpMethod.Put
+            : HttpMethod.Post;
+
+        string relativeUri = BusinessLogicScenarioHelper.BuildScenarioRequestUri(
+            endpoint,
+            context,
+            cfg,
+            fallbackEntityId: "1");
+
+        // 1. Path traversal filename upload probe.
+        (bool supported, int? traversalStatus, string traversalBody) = await SendMultipartUploadAsync(
+            context,
+            method,
+            relativeUri,
+            persona,
+            endpoint,
+            formFieldName,
+            TraversalUploadFileName,
+            TraversalUploadContent,
+            "text/plain",
+            cancellationToken).ConfigureAwait(false);
+
+        if (!supported)
+        {
+            return 0;
+        }
+
+        executed++;
+
+        bool traversalEchoedOn2xx = traversalStatus is >= 200 and < 300 && ContainsUnstrippedTraversal(traversalBody);
+        bool unhandledIoErrorOn5xx = traversalStatus is >= 500 and < 600;
+
+        if (traversalEchoedOn2xx || unhandledIoErrorOn5xx)
+        {
+            string detail = traversalEchoedOn2xx
+                ? $"accepted traversal filename '{TraversalUploadFileName}' with HTTP {traversalStatus} and preserved unstripped directory traversal sequence in response"
+                : $"crashed with HTTP {traversalStatus} when processing traversal filename '{TraversalUploadFileName}'";
+
+            findings.Add(new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC109,
+                Severity = MSecuritySeverity.Critical,
+                OwaspApiCategory = "API8:2023",
+                OwaspTop10Category = "A01:2025",
+                CweId = "CWE-22",
+                EndpointId = endpoint.EndpointId,
+                LocationType = endpoint.Transport.ControllerTypeName,
+                LocationMember = endpoint.Transport.ActionMethodName,
+                Message = $"File Upload Path Traversal on '{endpoint.EndpointId}': endpoint {detail}.",
+                Evidence = $"TargetUri={relativeUri}, FormField={formFieldName}, FileName={TraversalUploadFileName}, StatusCode={traversalStatus}, ResponseSnippet={Truncate(traversalBody)}",
+                IsRuntimeFinding = true
+            });
+        }
+
+        // 2. Dangerous executable double-extension upload probe (invoice.pdf.exe).
+        List<string> acceptedDangerousUploads = [];
+
+        (bool exeSupported, int? exeStatus, string exeBody) = await SendMultipartUploadAsync(
+            context,
+            method,
+            relativeUri,
+            persona,
+            endpoint,
+            formFieldName,
+            DangerousExecutableFileName,
+            DangerousExecutableContent,
+            "application/octet-stream",
+            cancellationToken).ConfigureAwait(false);
+
+        if (exeSupported)
+        {
+            executed++;
+            if (exeStatus is >= 200 and < 300)
+            {
+                acceptedDangerousUploads.Add($"{DangerousExecutableFileName} (HTTP {exeStatus}, Response={Truncate(exeBody)})");
+            }
+        }
+
+        // 3. Active script SVG upload probe (probe.svg).
+        (bool svgSupported, int? svgStatus, string svgBody) = await SendMultipartUploadAsync(
+            context,
+            method,
+            relativeUri,
+            persona,
+            endpoint,
+            formFieldName,
+            DangerousSvgFileName,
+            DangerousSvgContent,
+            "image/svg+xml",
+            cancellationToken).ConfigureAwait(false);
+
+        if (svgSupported)
+        {
+            executed++;
+            if (svgStatus is >= 200 and < 300)
+            {
+                acceptedDangerousUploads.Add($"{DangerousSvgFileName} (HTTP {svgStatus}, Response={Truncate(svgBody)})");
+            }
+        }
+
+        if (acceptedDangerousUploads.Count > 0)
+        {
+            findings.Add(new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC109,
+                Severity = MSecuritySeverity.High,
+                OwaspApiCategory = "API8:2023",
+                OwaspTop10Category = "A01:2025",
+                CweId = "CWE-434",
+                EndpointId = endpoint.EndpointId,
+                LocationType = endpoint.Transport.ControllerTypeName,
+                LocationMember = endpoint.Transport.ActionMethodName,
+                Message = $"Unrestricted Dangerous File Upload on '{endpoint.EndpointId}': endpoint accepted dangerous executable or active-script file(s).",
+                Evidence = $"TargetUri={relativeUri}, FormField={formFieldName}, AcceptedFiles=[{string.Join("; ", acceptedDangerousUploads)}]",
+                IsRuntimeFinding = true
+            });
+        }
+
+        return executed;
+    }
+
+    private async Task<int> ProbeDownloadEndpointAsync(
+        MApiSecurityEndpointNode endpoint,
+        SecurityScenarioContext context,
+        EnterpriseSecurityAuditOptions cfg,
+        SecurityPersonaDescriptor persona,
+        IReadOnlyList<string> filePathParams,
+        List<MSecurityFinding> findings,
+        CancellationToken cancellationToken)
+    {
+        int executed = 0;
+        IReadOnlyList<string> targetParams = filePathParams.Count > 0
+            ? filePathParams
+            : ["fileName", "path"];
+
+        foreach (string payload in DownloadTraversalPayloads)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            Dictionary<string, string> overrides = new(StringComparer.OrdinalIgnoreCase);
+            foreach (string param in targetParams)
+            {
+                overrides[param] = payload;
+            }
+
+            string? seededId = BusinessLogicScenarioHelper.ResolveSeededEntityId(endpoint, context.SeededEntityIds);
+            string effectiveId = !string.IsNullOrWhiteSpace(seededId) ? seededId : payload;
+
+            string relativeUri = EndpointPayloadSynthesizer.BuildRequestUri(
+                endpoint,
+                cfg,
+                targetEntityId: effectiveId,
+                tenantRouteOverride: context.TenantAId,
+                parameterOverrides: overrides);
+
+            HttpRequestMessage? request = await context.CreateAuthenticatedRequestAsync(
+                HttpMethod.Get,
+                relativeUri,
+                persona,
+                endpoint,
+                jsonBody: null,
+                cancellationToken).ConfigureAwait(false);
+
+            if (request is null)
+            {
+                break;
+            }
+
+            executed++;
+            (int? statusCode, string responseBody) = await SendAndReadBodyAsync(
+                context.Client,
+                request,
+                endpoint.EndpointId,
+                payload,
+                cancellationToken).ConfigureAwait(false);
+
+            if (statusCode is >= 200 and < 300 && IsDownloadTraversalLeak(responseBody))
+            {
+                findings.Add(new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC109,
+                    Severity = MSecuritySeverity.Critical,
+                    OwaspApiCategory = "API8:2023",
+                    OwaspTop10Category = "A01:2025",
+                    CweId = "CWE-22",
+                    EndpointId = endpoint.EndpointId,
+                    LocationType = endpoint.Transport.ControllerTypeName,
+                    LocationMember = endpoint.Transport.ActionMethodName,
+                    Message = $"File Download Path Traversal on '{endpoint.EndpointId}': endpoint accepted traversal payload '{payload}' and returned sensitive file contents or unvalidated traversal path.",
+                    Evidence = $"TargetUri={relativeUri}, Payload={payload}, StatusCode={statusCode}, ResponseSnippet={Truncate(responseBody)}",
+                    IsRuntimeFinding = true
+                });
+
+                break;
+            }
+        }
+
+        return executed;
+    }
+
+    private async Task<(bool Supported, int? StatusCode, string Body)> SendMultipartUploadAsync(
+        SecurityScenarioContext context,
+        HttpMethod method,
+        string relativeUri,
+        SecurityPersonaDescriptor persona,
+        MApiSecurityEndpointNode endpoint,
+        string formFieldName,
+        string fileName,
+        string fileContentText,
+        string mediaType,
+        CancellationToken cancellationToken)
+    {
+        HttpRequestMessage? request = await context.CreateAuthenticatedRequestAsync(
+            method,
+            relativeUri,
+            persona,
+            endpoint,
+            jsonBody: null,
+            cancellationToken).ConfigureAwait(false);
+
+        if (request is null)
+        {
+            return (false, null, string.Empty);
+        }
+
+        MultipartFormDataContent multipart = new();
+        ByteArrayContent filePart = new(Encoding.UTF8.GetBytes(fileContentText));
+        filePart.Headers.ContentType = new MediaTypeHeaderValue(mediaType);
+        multipart.Add(filePart, formFieldName, fileName);
+        request.Content = multipart;
+
+        (int? statusCode, string body) = await SendAndReadBodyAsync(
+            context.Client,
+            request,
+            endpoint.EndpointId,
+            fileName,
+            cancellationToken).ConfigureAwait(false);
+
+        return (true, statusCode, body);
+    }
+
+    private async Task<(int? StatusCode, string Body)> SendAndReadBodyAsync(
+        HttpClient client,
+        HttpRequestMessage request,
+        string endpointId,
+        string probeLabel,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using (request)
+            using (HttpResponseMessage response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false))
+            {
+                string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                return ((int)response.StatusCode, body);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Warn(
+                "[FileUploadPathTraversalProbe] Probe request failed on {EndpointId} for '{ProbeLabel}': {Message}",
+                endpointId,
+                probeLabel,
+                ex.Message);
+            return (null, string.Empty);
+        }
+    }
+
+    private static string? ResolveFormFileFieldName(MApiSecurityEndpointNode endpoint)
+    {
+        foreach (MApiParameterDescriptor param in endpoint.Transport.Parameters)
+        {
+            if (param.TypeName.Contains("IFormFile", StringComparison.OrdinalIgnoreCase))
+            {
+                return string.IsNullOrWhiteSpace(param.Name) ? "file" : param.Name;
+            }
+        }
+
+        Type? bodyType = EndpointPayloadSynthesizer.ResolveClrType(endpoint.Transport.RequestBodyTypeName);
+        if (bodyType is not null)
+        {
+            foreach (PropertyInfo prop in bodyType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (typeof(IFormFile).IsAssignableFrom(prop.PropertyType) ||
+                    typeof(IFormFileCollection).IsAssignableFrom(prop.PropertyType))
+                {
+                    return prop.Name;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static IReadOnlyList<string> FindFilePathParameters(MApiSecurityEndpointNode endpoint)
+    {
+        List<string> matched = [];
+        foreach (MApiParameterDescriptor param in endpoint.Transport.Parameters)
+        {
+            bool isQueryOrRoute =
+                string.Equals(param.Source, "Query", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(param.Source, "Route", StringComparison.OrdinalIgnoreCase);
+
+            if (!isQueryOrRoute)
+            {
+                continue;
+            }
+
+            if (FilePathParameterNames.Any(name => string.Equals(name, param.Name, StringComparison.OrdinalIgnoreCase)))
+            {
+                matched.Add(param.Name);
+            }
+        }
+
+        return matched;
+    }
+
+    private static bool ContainsUnstrippedTraversal(string responseBody)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        return responseBody.Contains("..", StringComparison.Ordinal) ||
+            responseBody.Contains("%2e%2e", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsDownloadTraversalLeak(string responseBody)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        foreach (string signature in DownloadLeakSignatures)
+        {
+            if (responseBody.Contains(signature, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return ContainsUnstrippedTraversal(responseBody);
+    }
+
+    private static string Truncate(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        string singleLine = value.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return singleLine.Length <= MaxEvidenceBodyLength
+            ? singleLine
+            : singleLine[..MaxEvidenceBodyLength] + "...";
+    }
+}

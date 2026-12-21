@@ -170,4 +170,26 @@ public sealed class MuonroiSecurityTestOptions
     /// Defaults to <c>250</c>.
     /// </summary>
     public int BulkAmplificationItemCount { get; set; } = 250;
+
+    /// <summary>
+    /// Gets the list of custom <see cref="ISecurityIastProbe"/> sink probes executed during Phase 7 of the audit.
+    /// </summary>
+    public IList<ISecurityIastProbe> CustomIastProbes { get; } = [];
+
+    /// <summary>
+    /// Gets or sets a value indicating whether built-in OSS IAST sink probes
+    /// (<c>DeserializationAndNestingProbe</c> / <c>MSEC111</c>,
+    /// <c>SignalRHubAuthorizationProbe</c> / <c>MSEC112</c>, and
+    /// <c>OpenRedirectAndHeadersProbe</c> / <c>MSEC113</c>) execute automatically.
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableBuiltInSinkProbes { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether <c>OpenRedirectAndHeadersProbe</c> (<c>MSEC113</c>)
+    /// enforces strict security response headers (<c>X-Content-Type-Options: nosniff</c> and
+    /// <c>X-Frame-Options</c> / <c>Content-Security-Policy</c> <c>frame-ancestors</c>).
+    /// Defaults to <see langword="false"/>.
+    /// </summary>
+    public bool EnforceStrictSecurityHeaders { get; set; }
 }

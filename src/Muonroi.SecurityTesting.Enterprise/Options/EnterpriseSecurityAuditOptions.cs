@@ -129,4 +129,12 @@ public sealed class EnterpriseSecurityAuditOptions
     /// Values below <c>2</c> are clamped to <c>2</c> at execution time. Defaults to <c>8</c>.
     /// </summary>
     public int RaceConditionBurstSize { get; set; } = 8;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the extended Enterprise IAST sink probes
+    /// (<c>MSEC108</c> expression/template injection, <c>MSEC109</c> file upload path traversal and dangerous file acceptance,
+    /// and <c>MSEC110</c> PDF/HTML rendering SSRF and local file inclusion) execute during an Enterprise audit run.
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableExtendedIastSinkProbes { get; set; } = true;
 }

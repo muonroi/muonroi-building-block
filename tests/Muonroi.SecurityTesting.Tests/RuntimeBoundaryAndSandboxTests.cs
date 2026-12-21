@@ -118,6 +118,7 @@ public sealed class RuntimeBoundaryAndSandboxTests
         protected override void ConfigureSecurityOptions(MuonroiSecurityTestOptions options)
         {
             options.EnableBoundaryValidationRunner = false;
+            options.EnableBuiltInSinkProbes = false;
             options.EnableEnterprisePluginIfRegistered = true;
         }
 

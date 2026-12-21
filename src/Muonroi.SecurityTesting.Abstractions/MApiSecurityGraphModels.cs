@@ -40,6 +40,24 @@ public static class MSecurityRuleIds
     /// <summary>Enterprise IAST Sink: Value of a <c>MTraceSensitiveAttribute</c> member leaked to HTTP response, log sink, trace store, or message bus.</summary>
     public const string MSEC107 = "MSEC107";
 
+    /// <summary>IAST Sink: Expression, template (SSTI), or rule-engine injection evaluating attacker-controlled arithmetic or code.</summary>
+    public const string MSEC108 = "MSEC108";
+
+    /// <summary>IAST Sink: File upload path traversal, Zip-Slip, dangerous double extension, or active SVG/HTML script acceptance.</summary>
+    public const string MSEC109 = "MSEC109";
+
+    /// <summary>IAST Sink: PDF or HTML rendering engine performing outbound SSRF or local file inclusion (<c>file://</c>, cloud metadata).</summary>
+    public const string MSEC110 = "MSEC110";
+
+    /// <summary>IAST Sink: Unsafe polymorphic <c>$type</c> deserialization, prototype pollution, or unhandled deep JSON nesting DoS.</summary>
+    public const string MSEC111 = "MSEC111";
+
+    /// <summary>IAST Sink: SignalR / real-time hub or hub method missing authorization or allowing unauthenticated/cross-tenant access.</summary>
+    public const string MSEC112 = "MSEC112";
+
+    /// <summary>IAST Sink: Unvalidated external open redirect (<c>3xx Location</c> to attacker host) or insecure security response headers.</summary>
+    public const string MSEC113 = "MSEC113";
+
     /// <summary>Business Logic: Concurrency race condition, double-spend, or quota bypass under simultaneous burst requests (TOCTOU).</summary>
     public const string MSEC201 = "MSEC201";
 
