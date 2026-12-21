@@ -1,0 +1,488 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Reflection;
+using System.Text;
+using FluentAssertions;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ApplicationParts;
+using Microsoft.AspNetCore.Mvc.Controllers;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Muonroi.Core.Abstractions.SecurityTesting;
+using Muonroi.SecurityTesting.Auth;
+using Muonroi.SecurityTesting.Mesh;
+using Muonroi.SecurityTesting.Options;
+using Muonroi.SecurityTesting.Simulation;
+
+namespace Muonroi.SecurityTesting.Tests;
+
+public sealed class Wave6DeepSimulationTests
+{
+    [Fact]
+    public void IlBranchSeedExtractor_UnwrapsAsyncStateMachine_And_ExtractsHiddenBranchConstants()
+    {
+        MApiSecurityEndpointNode endpoint = new()
+        {
+            EndpointId = "POST /api/v1/promo/apply",
+            Transport = new MApiTransportMetadata
+            {
+                HttpMethod = "POST",
+                RouteTemplate = "/api/v1/promo/apply",
+                ControllerTypeName = typeof(HiddenBranchPromoController).FullName,
+                ActionMethodName = nameof(HiddenBranchPromoController.ApplyAsync),
+                RequestBodyTypeName = typeof(PromoApplyRequest).FullName
+            }
+        };
+
+        IlBranchSeedExtractor extractor = new();
+        EndpointBranchSeedCorpus corpus = extractor.Extract(endpoint);
+
+        corpus.HasAnySeeds.Should().BeTrue();
+        corpus.InspectedMethodCount.Should().BeGreaterThanOrEqualTo(2);
+        corpus.StringSeeds.Should().Contain("VIP_CRASH_2026");
+        corpus.NumericSeeds.Should().Contain([9998L, 9999L, 10000L]);
+        corpus.EnumSeedsByField.Should().ContainKey(nameof(PromoApplyRequest.Tier));
+        corpus.EnumSeedsByField[nameof(PromoApplyRequest.Tier)].Should().Contain(["Standard", "Enterprise"]);
+    }
+
+    [Fact]
+    public async Task BranchGuidedFuzzSimulationModule_TriggersHiddenBranchCrash_MSEC307_And_ZeroFpWhenHardened()
+    {
+        MSecurityAuditReport vulnerableReport = await AspNetSecurityAudit.RunDeepSimulationAsync<VulnerableBranchStartup>(
+            options =>
+            {
+                options.EnvironmentName = Environments.Production;
+                options.Profile = SecurityAuditProfile.SingleTenant;
+                options.EnableBoundaryValidationRunner = false;
+                options.EnableBuiltInBusinessLogicPacks = false;
+                options.EnableBuiltInSinkProbes = false;
+                options.EnableIlBranchSeedFuzzing = true;
+                options.EnableAdaptiveRandomWalk = false;
+                options.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
+            });
+
+        vulnerableReport.Findings.Should().Contain(
+            f => f.RuleId == MSecurityRuleIds.MSEC307
+                && f.Severity == MSecuritySeverity.High
+                && f.EndpointId == "POST /api/v1/promo/apply"
+                && f.Evidence != null
+                && f.Evidence.Contains("VIP_CRASH_2026", StringComparison.Ordinal));
+
+        MSecurityAuditReport hardenedReport = await AspNetSecurityAudit.RunDeepSimulationAsync<HardenedBranchStartup>(
+            options =>
+            {
+                options.EnvironmentName = Environments.Production;
+                options.Profile = SecurityAuditProfile.SingleTenant;
+                options.EnableBoundaryValidationRunner = false;
+                options.EnableBuiltInBusinessLogicPacks = false;
+                options.EnableBuiltInSinkProbes = false;
+                options.EnableIlBranchSeedFuzzing = true;
+                options.EnableAdaptiveRandomWalk = false;
+                options.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
+            });
+
+        hardenedReport.Findings.Should().NotContain(f => f.RuleId == MSecurityRuleIds.MSEC307);
+    }
+
+    [Fact]
+    public void ResourceFlowGraphBuilder_ClassifiesRpcCompoundRoutesAndActionNames()
+    {
+        ResourceFlowGraphBuilder builder = new();
+
+        MApiSecurityEndpointNode lockNode = CreateNode("PATCH", "/api/v1/account/lock-user", "LockOrUnlockUser", "LockOrUnlockUserCommand");
+        MApiSecurityEndpointNode deleteNode = CreateNode("PATCH", "/api/v1/account/user", "DeleteUser", "DeleteUserCommand");
+        MApiSecurityEndpointNode renewPwdNode = CreateNode("POST", "/api/v1/account/renew-password", "SendDefaultPasswordResetCode", "RenewPasswordCommand");
+        MApiSecurityEndpointNode downloadNode = CreateNode("GET", "/api/v1/homepage/guides/{id:guid}/download", "Download", null);
+
+        builder.ClassifyArchetype(lockNode).Should().Be(SecurityEndpointArchetype.Transition);
+        builder.ClassifyArchetype(deleteNode).Should().Be(SecurityEndpointArchetype.Deleter);
+        builder.ClassifyArchetype(renewPwdNode).Should().Be(SecurityEndpointArchetype.PrivilegeSession);
+        builder.ClassifyArchetype(downloadNode).Should().Be(SecurityEndpointArchetype.ConsumerExporter);
+    }
+
+    [Fact]
+    public async Task CombinatorialFlowMatrixRunner_TierAAdaptiveRandomWalk_DiscoversMultiStepRpcCrash_And_Shrinks()
+    {
+        MSecurityAuditReport report = await AspNetSecurityAudit.RunDeepSimulationAsync<StatefulRpcTwoStepCrashStartup>(
+            options =>
+            {
+                options.EnvironmentName = Environments.Production;
+                options.Profile = SecurityAuditProfile.SingleTenant;
+                options.EnableBoundaryValidationRunner = false;
+                options.EnableBuiltInBusinessLogicPacks = false;
+                options.EnableBuiltInSinkProbes = false;
+                options.EnableIlBranchSeedFuzzing = false;
+                options.EnableAdaptiveRandomWalk = true;
+                options.MaxAdaptiveWalkChains = 30;
+                options.MaxFlowDepth = 4;
+                options.MaxSimulationRequests = 250;
+                options.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
+            });
+
+        report.Coverage.SimulationFlowChainsExecuted.Should().BeGreaterThanOrEqualTo(5);
+        report.Findings.Should().Contain(
+            f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.LocationMember == "TierA_AdaptiveRandomWalk"
+                && f.EndpointId == "POST /api/v1/rpc/trigger");
+    }
+
+    [Fact]
+    public async Task VirtualGrpcDownstreamVerifier_DetectsConfusedDeputy_MSEC305_And_FaultResilience_MSEC306()
+    {
+        VirtualGrpcDownstreamHandler virtualGrpc = new("grpc.backend.local");
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddHttpClient("GrpcBackend", c => c.BaseAddress = new Uri("http://grpc.backend.local"));
+        builder.Services.AddVirtualGrpcDownstream(virtualGrpc);
+
+        await using WebApplication app = builder.Build();
+
+        // Endpoint A: drops TenantId when calling downstream gRPC (Confused Deputy!) and crashes with 500 on gRPC fault
+        app.MapGet("/api/bff/broken-grpc", async (IHttpClientFactory factory) =>
+        {
+            HttpClient client = factory.CreateClient("GrpcBackend");
+            using HttpRequestMessage grpcReq = new(HttpMethod.Post, "/acme.v1.Billing/GetBalance")
+            {
+                Content = new ByteArrayContent([0, 0, 0, 0, 0])
+            };
+            grpcReq.Content.Headers.ContentType = new MediaTypeHeaderValue("application/grpc");
+
+            using HttpResponseMessage grpcRes = await client.SendAsync(grpcReq);
+            string grpcStatus = grpcRes.Headers.TryGetValues("grpc-status", out IEnumerable<string>? vals)
+                ? vals.FirstOrDefault() ?? "0"
+                : "0";
+            byte[] payload = await grpcRes.Content.ReadAsByteArrayAsync();
+            if (grpcStatus != "0" || (payload.Length >= 5 && payload[4] == 0x7F))
+            {
+                return Results.Problem(detail: "Grpc.Core.RpcException: Status(StatusCode=Unavailable)   at Acme.Client()", statusCode: 500);
+            }
+
+            return Results.Ok(new { ok = true });
+        });
+
+        // Endpoint B: propagates TenantId cleanly and degrades gracefully to 503 on gRPC faults
+        app.MapGet("/api/bff/safe-grpc", async (HttpContext http, IHttpClientFactory factory) =>
+        {
+            HttpClient client = factory.CreateClient("GrpcBackend");
+            using HttpRequestMessage grpcReq = new(HttpMethod.Post, "/acme.v1.Billing/GetBalance")
+            {
+                Content = new ByteArrayContent([0, 0, 0, 0, 0])
+            };
+            grpcReq.Content.Headers.ContentType = new MediaTypeHeaderValue("application/grpc");
+            if (http.Request.Headers.TryGetValue("TenantId", out var tenantVal))
+            {
+                grpcReq.Headers.TryAddWithoutValidation("TenantId", tenantVal.ToString());
+            }
+
+            using HttpResponseMessage grpcRes = await client.SendAsync(grpcReq);
+            string grpcStatus = grpcRes.Headers.TryGetValues("grpc-status", out IEnumerable<string>? vals)
+                ? vals.FirstOrDefault() ?? "0"
+                : "0";
+            byte[] payload = await grpcRes.Content.ReadAsByteArrayAsync();
+            if (grpcStatus != "0" || (payload.Length >= 5 && payload[4] == 0x7F))
+            {
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
+
+            return Results.Ok(new { ok = true });
+        });
+
+        await app.StartAsync();
+        try
+        {
+            using HttpClient client = app.GetTestClient();
+            VirtualGrpcDownstreamVerifier verifier = new();
+
+            IReadOnlyList<MSecurityFinding> brokenDeputy = await verifier.VerifyConfusedDeputyMetadataAsync(
+                client, virtualGrpc, HttpMethod.Get, "/api/bff/broken-grpc", "TenantId", "tenant-a");
+            brokenDeputy.Should().ContainSingle(f => f.RuleId == MSecurityRuleIds.MSEC305 && f.Severity == MSecuritySeverity.Critical);
+
+            IReadOnlyList<MSecurityFinding> safeDeputy = await verifier.VerifyConfusedDeputyMetadataAsync(
+                client, virtualGrpc, HttpMethod.Get, "/api/bff/safe-grpc", "TenantId", "tenant-a");
+            safeDeputy.Should().BeEmpty();
+
+            IReadOnlyList<MSecurityFinding> brokenResilience = await verifier.VerifyResilienceAsync(
+                client, virtualGrpc, HttpMethod.Get, "/api/bff/broken-grpc");
+            brokenResilience.Should().HaveCount(4);
+            brokenResilience.Should().OnlyContain(f => f.RuleId == MSecurityRuleIds.MSEC306 && f.Severity == MSecuritySeverity.High);
+
+            IReadOnlyList<MSecurityFinding> safeResilience = await verifier.VerifyResilienceAsync(
+                client, virtualGrpc, HttpMethod.Get, "/api/bff/safe-grpc");
+            safeResilience.Should().BeEmpty();
+        }
+        finally
+        {
+            await app.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task InsideOutDifferentialOracle_DetectsPlainText401_WhenStrictRestEnabled_And_AllowsEmpty401()
+    {
+        DelegateAuthAdapter ownerAdapter = new("TestBearer", req => new SecurityAuthEnvelope
+        {
+            Persona = req.Persona,
+            BearerToken = req.Persona == SecurityPersonaDescriptor.AuthorizedOwner ? "valid-token" : null
+        });
+
+        MSecurityAuditReport plainTextReport = await AspNetSecurityAudit.RunDeepSimulationAsync<PlainText401AuthStartup>(
+            options =>
+            {
+                options.EnvironmentName = Environments.Production;
+                options.Profile = SecurityAuditProfile.SingleTenant;
+                options.GlobalAuthMiddlewareEnabled = true;
+                options.AuthAdapter = ownerAdapter;
+                options.EnableBoundaryValidationRunner = false;
+                options.EnableBuiltInBusinessLogicPacks = false;
+                options.EnableBuiltInSinkProbes = false;
+                options.EnableIlBranchSeedFuzzing = false;
+                options.EnableAdaptiveRandomWalk = false;
+                options.EnableStrictRestContractChecks = true;
+                options.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
+            });
+
+        plainTextReport.Findings.Should().Contain(
+            f => f.RuleId == MSecurityRuleIds.MSEC304
+                && f.Evidence != null
+                && f.Evidence.Contains("AuthMiddlewareRejection", StringComparison.Ordinal)
+                && f.Evidence.Contains("text/plain", StringComparison.OrdinalIgnoreCase));
+
+        MSecurityAuditReport empty401Report = await AspNetSecurityAudit.RunDeepSimulationAsync<Empty401AuthStartup>(
+            options =>
+            {
+                options.EnvironmentName = Environments.Production;
+                options.Profile = SecurityAuditProfile.SingleTenant;
+                options.GlobalAuthMiddlewareEnabled = true;
+                options.AuthAdapter = ownerAdapter;
+                options.EnableBoundaryValidationRunner = false;
+                options.EnableBuiltInBusinessLogicPacks = false;
+                options.EnableBuiltInSinkProbes = false;
+                options.EnableIlBranchSeedFuzzing = false;
+                options.EnableAdaptiveRandomWalk = false;
+                options.EnableStrictRestContractChecks = true;
+                options.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
+            });
+
+        empty401Report.Findings.Should().NotContain(f => f.RuleId == MSecurityRuleIds.MSEC304);
+    }
+
+    private static MApiSecurityEndpointNode CreateNode(string method, string route, string action, string? bodyType)
+        => new()
+        {
+            EndpointId = $"{method} {route}",
+            Transport = new MApiTransportMetadata
+            {
+                HttpMethod = method,
+                RouteTemplate = route,
+                ActionMethodName = action,
+                RequestBodyTypeName = bodyType
+            }
+        };
+
+    public enum PromoTier
+    {
+        Standard = 0,
+        Enterprise = 1
+    }
+
+    public sealed class PromoApplyRequest
+    {
+        public string PromoCode { get; set; } = string.Empty;
+        public int Threshold { get; set; }
+        public PromoTier Tier { get; set; }
+    }
+
+    [ApiController]
+    [AllowAnonymous]
+    [Route("api/v1/promo")]
+    public sealed class HiddenBranchPromoController : ControllerBase
+    {
+        [HttpPost("apply")]
+        public async Task<IActionResult> ApplyAsync([FromBody] PromoApplyRequest request)
+        {
+            await Task.Yield();
+            if (string.Equals(request.PromoCode, "VIP_CRASH_2026", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("Unhandled secret promo branch failure.");
+            }
+
+            if (request.Threshold == 9999)
+            {
+                return Ok(new { thresholdHit = true });
+            }
+
+            return Ok(new { applied = false });
+        }
+    }
+
+    [ApiController]
+    [AllowAnonymous]
+    [Route("api/v1/promo")]
+    public sealed class HardenedBranchPromoController : ControllerBase
+    {
+        [HttpPost("apply")]
+        public async Task<IActionResult> ApplyAsync([FromBody] PromoApplyRequest request)
+        {
+            await Task.Yield();
+            if (string.Equals(request.PromoCode, "VIP_CRASH_2026", StringComparison.Ordinal))
+            {
+                return BadRequest(new { error = "promo_disabled" });
+            }
+
+            return Ok(new { applied = false });
+        }
+    }
+
+    public sealed class VulnerableBranchStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+            => ConfigureSingleController(services, typeof(HiddenBranchPromoController));
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(e => e.MapControllers());
+        }
+    }
+
+    public sealed class HardenedBranchStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+            => ConfigureSingleController(services, typeof(HardenedBranchPromoController));
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(e => e.MapControllers());
+        }
+    }
+
+    public sealed class TwoStepRpcState
+    {
+        public bool IsArmed { get; set; }
+    }
+
+    [ApiController]
+    [AllowAnonymous]
+    [Route("api/v1/rpc")]
+    public sealed class TwoStepRpcController(TwoStepRpcState state) : ControllerBase
+    {
+        [HttpPost("arm")]
+        public IActionResult Arm()
+        {
+            state.IsArmed = true;
+            return Ok(new { armed = true });
+        }
+
+        [HttpPost("trigger")]
+        public IActionResult Trigger()
+        {
+            if (state.IsArmed)
+            {
+                state.IsArmed = false;
+                return StatusCode(StatusCodes.Status500InternalServerError, new { error = "Two-step state collision" });
+            }
+
+            return Ok(new { triggered = false });
+        }
+    }
+
+    public sealed class StatefulRpcTwoStepCrashStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddSingleton<TwoStepRpcState>();
+            ConfigureSingleController(services, typeof(TwoStepRpcController));
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(e => e.MapControllers());
+        }
+    }
+
+    [ApiController]
+    [Authorize]
+    [Route("api/v1/protected-items")]
+    public sealed class ProtectedItemsController : ControllerBase
+    {
+        [HttpGet]
+        public IActionResult Get() => Ok(new { items = Array.Empty<string>() });
+    }
+
+    public sealed class PlainText401AuthStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+            => ConfigureSingleController(services, typeof(ProtectedItemsController));
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.Use(async (ctx, next) =>
+            {
+                if (!ctx.Request.Headers.ContainsKey("Authorization"))
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    ctx.Response.ContentType = "text/plain; charset=utf-8";
+                    await ctx.Response.WriteAsync("AccessToken is missing.");
+                    return;
+                }
+
+                await next();
+            });
+            app.UseEndpoints(e => e.MapControllers());
+        }
+    }
+
+    public sealed class Empty401AuthStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+            => ConfigureSingleController(services, typeof(ProtectedItemsController));
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.Use(async (ctx, next) =>
+            {
+                if (!ctx.Request.Headers.ContainsKey("Authorization"))
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    ctx.Response.Headers.WWWAuthenticate = "Bearer";
+                    return;
+                }
+
+                await next();
+            });
+            app.UseEndpoints(e => e.MapControllers());
+        }
+    }
+
+    private static void ConfigureSingleController(IServiceCollection services, Type controllerType)
+    {
+        IMvcBuilder mvc = services.AddControllers();
+        mvc.ConfigureApplicationPartManager(apm =>
+        {
+            apm.ApplicationParts.Clear();
+            apm.ApplicationParts.Add(new AssemblyPart(typeof(Wave6DeepSimulationTests).Assembly));
+
+            foreach (ControllerFeatureProvider existing in apm.FeatureProviders.OfType<ControllerFeatureProvider>().ToList())
+            {
+                apm.FeatureProviders.Remove(existing);
+            }
+
+            apm.FeatureProviders.Add(new SingleControllerFeatureProvider(controllerType));
+        });
+    }
+
+    private sealed class SingleControllerFeatureProvider(Type allowed) : ControllerFeatureProvider
+    {
+        protected override bool IsController(TypeInfo typeInfo) => typeInfo.AsType() == allowed;
+    }
+}

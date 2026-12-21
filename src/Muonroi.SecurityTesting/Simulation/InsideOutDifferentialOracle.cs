@@ -279,6 +279,65 @@ public sealed class InsideOutDifferentialOracle(
                         ex.Message);
                 }
             }
+
+            // 2c. Unauthenticated auth-middleware rejection envelope check (opt-in strict REST contract checks)
+            if (effectiveOptions.EnableStrictRestContractChecks
+                && !endpoint.EndpointAuth.HasAllowAnonymous
+                && !endpoint.EndpointAuth.HasPublicEndpointAttribute
+                && !reportedStrictRestEndpoints.Contains(endpoint.EndpointId))
+            {
+                string authProbeUrl = BuildProbeUrl(endpoint, useNonExistentId: false);
+                try
+                {
+                    using HttpRequestMessage anonRequest = new(new HttpMethod(verb), authProbeUrl);
+                    if (isBodyVerb)
+                    {
+                        anonRequest.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+                    }
+
+                    using HttpResponseMessage anonResponse = await context.Client
+                        .SendAsync(anonRequest, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    probesExecuted++;
+                    string anonBody = await anonResponse.Content
+                        .ReadAsStringAsync(cancellationToken)
+                        .ConfigureAwait(false);
+
+                    // Avoid false positives on standard ASP.NET Core empty 401 challenges (WWW-Authenticate only);
+                    // flag non-JSON payloads (e.g. text/plain or text/html) or 5xx trace leaks on auth rejection.
+                    bool hasNonEmptyBody = !string.IsNullOrWhiteSpace(anonBody);
+                    int anonStatus = (int)anonResponse.StatusCode;
+                    if (hasNonEmptyBody || anonStatus >= StatusCodes.Status500InternalServerError)
+                    {
+                        EvaluateErrorEnvelopeAndContract(
+                            endpoint,
+                            probeKind: "AuthMiddlewareRejection",
+                            authProbeUrl,
+                            anonResponse,
+                            anonBody,
+                            isDevelopment,
+                            environmentName,
+                            enableStrictRestContractChecks: true,
+                            findings,
+                            reportedStackTraceEndpoints,
+                            reportedStrictRestEndpoints);
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    effectiveLogger.LogWarning(
+                        ex,
+                        "[InsideOutDifferentialOracle] Auth-middleware rejection envelope probe failed for {EndpointId} ({ProbeUrl}): {Message}",
+                        endpoint.EndpointId,
+                        authProbeUrl,
+                        ex.Message);
+                }
+            }
         }
 
         return new SecurityDeepSimulationModuleResult
@@ -328,8 +387,12 @@ public sealed class InsideOutDifferentialOracle(
         }
 
         // Check 3: Opt-in Strict REST Contract Checks for 4xx/5xx error envelopes
+        // Allow standard empty 401/403 auth challenges (WWW-Authenticate only) to avoid false positives on JwtBearer defaults.
+        bool isEmptyAuthChallenge = (statusCode == StatusCodes.Status401Unauthorized || statusCode == StatusCodes.Status403Forbidden)
+            && string.IsNullOrWhiteSpace(responseBody);
         if (enableStrictRestContractChecks
             && statusCode is >= 400 and <= 599
+            && !isEmptyAuthChallenge
             && !HasJsonOrProblemDetailsContentType(response)
             && reportedStrictRestEndpoints.Add(endpoint.EndpointId))
         {

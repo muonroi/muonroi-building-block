@@ -1,0 +1,543 @@
+using System.Diagnostics;
+using Muonroi.SecurityTesting.Options;
+
+namespace Muonroi.SecurityTesting.Simulation;
+
+/// <summary>
+/// Deep runtime simulation module (<c>MSEC307</c>) that extracts literal constants and enum values from
+/// controller and MediatR handler IL via <see cref="IlBranchSeedExtractor"/> and drives targeted HTTP requests
+/// into internal <c>if</c>/<c>switch</c> branches to expose hidden crashes or stack-trace leaks.
+/// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
+public sealed class BranchGuidedFuzzSimulationModule(
+    MuonroiSecurityTestOptions? options = null,
+    ILogger<BranchGuidedFuzzSimulationModule>? logger = null) : ISecurityDeepSimulationModule
+{
+    private static readonly Regex RoutePlaceholderRegex = new(
+        @"\{(\*{1,2})?([^}:?*=]+)(?::([^}?=]+))?(\?)?(?:=[^}]+)?\}",
+        RegexOptions.Compiled);
+
+    private static readonly string[] StackTraceMarkers =
+    [
+        "   at ",
+        "System.NullReferenceException",
+        "System.InvalidOperationException",
+        "System.ArgumentException",
+        "System.DivideByZeroException",
+        "System.IndexOutOfRangeException",
+        "StackTrace",
+        "Microsoft.AspNetCore."
+    ];
+
+    private readonly IlBranchSeedExtractor _extractor = new();
+
+    /// <inheritdoc />
+    public string Name => nameof(BranchGuidedFuzzSimulationModule);
+
+    /// <inheritdoc />
+    public async Task<SecurityDeepSimulationModuleResult> ExecuteAsync(
+        SecurityScenarioContext context,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+
+        MuonroiSecurityTestOptions effectiveOptions = options
+            ?? context.HostContext.Services.GetService<MuonroiSecurityTestOptions>()
+            ?? new MuonroiSecurityTestOptions();
+
+        if (!effectiveOptions.EnableIlBranchSeedFuzzing)
+        {
+            return new SecurityDeepSimulationModuleResult();
+        }
+
+        ILogger effectiveLogger = logger
+            ?? context.HostContext.Services.GetService<ILogger<BranchGuidedFuzzSimulationModule>>()
+            ?? (ILogger)NullLogger<BranchGuidedFuzzSimulationModule>.Instance;
+
+        string environmentName = context.HostContext.Services.GetService<IHostEnvironment>()?.EnvironmentName
+            ?? context.Graph.Posture.EnvironmentName
+            ?? "Production";
+        bool isDevelopment = string.Equals(environmentName, "Development", StringComparison.OrdinalIgnoreCase);
+
+        int maxPerEndpoint = Math.Clamp(effectiveOptions.MaxBranchSeedProbesPerEndpoint, 1, 64);
+        int maxTotalBudget = effectiveOptions.MaxSimulationRequests > 0
+            ? Math.Max(32, effectiveOptions.MaxSimulationRequests / 3)
+            : 400;
+        TimeSpan timeBudget = effectiveOptions.SimulationTimeBudget > TimeSpan.Zero
+            ? effectiveOptions.SimulationTimeBudget
+            : TimeSpan.FromMinutes(15);
+
+        Dictionary<string, EndpointBranchSeedCorpus> corpusByEndpoint = new(StringComparer.OrdinalIgnoreCase);
+        foreach (MApiSecurityEndpointNode endpoint in context.Graph.Endpoints)
+        {
+            corpusByEndpoint[endpoint.EndpointId] = _extractor.Extract(endpoint, context.HostContext.Services);
+        }
+
+        // Share extracted branch-seed corpus so downstream flow-matrix & adaptive-walk modules can reuse it.
+        context.HostContext.Properties[IlBranchSeedExtractor.BranchSeedsPropertyKey] = corpusByEndpoint;
+
+        List<MSecurityFinding> findings = [];
+        HashSet<string> reportedEndpoints = new(StringComparer.OrdinalIgnoreCase);
+        Stopwatch stopwatch = Stopwatch.StartNew();
+        int probesExecuted = 0;
+
+        foreach (MApiSecurityEndpointNode endpoint in context.Graph.Endpoints)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (probesExecuted >= maxTotalBudget || stopwatch.Elapsed >= timeBudget)
+            {
+                break;
+            }
+
+            if (!corpusByEndpoint.TryGetValue(endpoint.EndpointId, out EndpointBranchSeedCorpus? corpus)
+                || !corpus.HasAnySeeds)
+            {
+                continue;
+            }
+
+            IReadOnlyList<BranchProbePlan> plans = BuildProbePlans(endpoint, corpus, maxPerEndpoint);
+            foreach (BranchProbePlan plan in plans)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (probesExecuted >= maxTotalBudget || stopwatch.Elapsed >= timeBudget)
+                {
+                    break;
+                }
+
+                if (reportedEndpoints.Contains(endpoint.EndpointId))
+                {
+                    break;
+                }
+
+                try
+                {
+                    using HttpRequestMessage request = await BuildRequestAsync(context, endpoint, plan, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    using HttpResponseMessage response = await context.Client
+                        .SendAsync(request, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    probesExecuted++;
+                    int statusCode = (int)response.StatusCode;
+                    string responseBody = await response.Content
+                        .ReadAsStringAsync(cancellationToken)
+                        .ConfigureAwait(false);
+
+                    bool isUnhandled5xx = statusCode >= 500;
+                    bool leaksTrace = !isDevelopment && ContainsStackTrace(responseBody);
+
+                    if (isUnhandled5xx || leaksTrace)
+                    {
+                        reportedEndpoints.Add(endpoint.EndpointId);
+                        findings.Add(new MSecurityFinding
+                        {
+                            RuleId = MSecurityRuleIds.MSEC307,
+                            Severity = MSecuritySeverity.High,
+                            OwaspApiCategory = "API8:2023",
+                            OwaspTop10Category = "A10:2025",
+                            CweId = leaksTrace ? "CWE-209" : "CWE-755",
+                            EndpointId = endpoint.EndpointId,
+                            LocationType = endpoint.Transport.ControllerTypeName ?? nameof(BranchGuidedFuzzSimulationModule),
+                            LocationMember = endpoint.Transport.ActionMethodName ?? plan.TargetField,
+                            Message =
+                                $"{endpoint.EndpointId}: IL branch-seeded payload ({plan.TargetField}='{plan.SeedValue}') reached an internal code branch that threw HTTP {statusCode}" +
+                                (leaksTrace ? " and exposed a raw stack trace." : "."),
+                            Evidence =
+                                $"ProbeUrl={plan.Url}; Field={plan.TargetField}; SeedValue={plan.SeedValue}; SeedKind={plan.SeedKind}; InspectedIlMethods={corpus.InspectedMethodCount}; Status=HTTP {statusCode}; LeakedStackTrace={leaksTrace}",
+                            IsRuntimeFinding = true,
+                            IsSuppressedByBaseline = false
+                        });
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    effectiveLogger.LogWarning(
+                        ex,
+                        "[BranchGuidedFuzzSimulationModule] Unhandled host exception on {EndpointId} for IL seed {Field}='{Seed}': {Message}",
+                        endpoint.EndpointId,
+                        plan.TargetField,
+                        plan.SeedValue,
+                        ex.Message);
+
+                    if (reportedEndpoints.Add(endpoint.EndpointId))
+                    {
+                        findings.Add(new MSecurityFinding
+                        {
+                            RuleId = MSecurityRuleIds.MSEC307,
+                            Severity = MSecuritySeverity.High,
+                            OwaspApiCategory = "API8:2023",
+                            OwaspTop10Category = "A10:2025",
+                            CweId = "CWE-755",
+                            EndpointId = endpoint.EndpointId,
+                            LocationType = endpoint.Transport.ControllerTypeName ?? nameof(BranchGuidedFuzzSimulationModule),
+                            LocationMember = endpoint.Transport.ActionMethodName ?? plan.TargetField,
+                            Message =
+                                $"{endpoint.EndpointId}: IL branch-seeded payload ({plan.TargetField}='{plan.SeedValue}') caused an unhandled server exception ({ex.GetType().Name}).",
+                            Evidence =
+                                $"ProbeUrl={plan.Url}; Field={plan.TargetField}; SeedValue={plan.SeedValue}; SeedKind={plan.SeedKind}; Exception={ex.GetType().FullName}: {ex.Message}",
+                            IsRuntimeFinding = true,
+                            IsSuppressedByBaseline = false
+                        });
+                    }
+                }
+            }
+        }
+
+        effectiveLogger.LogInformation(
+            "[BranchGuidedFuzzSimulationModule] Inspected {EndpointCount} endpoints; executed {Probes} IL branch-seeded probes; emitted {Findings} MSEC307 findings.",
+            context.Graph.Endpoints.Count,
+            probesExecuted,
+            findings.Count);
+
+        return new SecurityDeepSimulationModuleResult
+        {
+            Findings = findings,
+            ProbesExecuted = probesExecuted
+        };
+    }
+
+    private static IReadOnlyList<BranchProbePlan> BuildProbePlans(
+        MApiSecurityEndpointNode endpoint,
+        EndpointBranchSeedCorpus corpus,
+        int maxPerEndpoint)
+    {
+        List<BranchProbePlan> plans = [];
+        string baseUrl = MaterializeRoute(endpoint.Transport.RouteTemplate);
+        string verb = (endpoint.Transport.HttpMethod ?? "GET").Trim().ToUpperInvariant();
+        bool supportsBody = verb is "POST" or "PUT" or "PATCH";
+
+        // A. Query / Route parameter branch seeds
+        List<MApiParameterDescriptor> queryParams = endpoint.Transport.Parameters
+            .Where(static p => string.Equals(p.Source, "Query", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        foreach (MApiParameterDescriptor qp in queryParams)
+        {
+            if (plans.Count >= maxPerEndpoint)
+            {
+                break;
+            }
+
+            if (corpus.EnumSeedsByField.TryGetValue(qp.Name, out IReadOnlyList<string>? enumValues))
+            {
+                foreach (string ev in enumValues.Take(3))
+                {
+                    if (plans.Count >= maxPerEndpoint)
+                    {
+                        break;
+                    }
+
+                    plans.Add(new BranchProbePlan(
+                        AppendQuery(baseUrl, qp.Name, ev),
+                        null,
+                        qp.Name,
+                        ev,
+                        "EnumQuery"));
+                }
+            }
+
+            if (IsStringType(qp.TypeName))
+            {
+                foreach (string seed in corpus.StringSeeds.Take(4))
+                {
+                    if (plans.Count >= maxPerEndpoint)
+                    {
+                        break;
+                    }
+
+                    plans.Add(new BranchProbePlan(
+                        AppendQuery(baseUrl, qp.Name, seed),
+                        null,
+                        qp.Name,
+                        seed,
+                        "IlStringQuery"));
+                }
+            }
+            else if (IsIntegralType(qp.TypeName))
+            {
+                foreach (long num in corpus.NumericSeeds.Take(4))
+                {
+                    if (plans.Count >= maxPerEndpoint)
+                    {
+                        break;
+                    }
+
+                    string raw = num.ToString(CultureInfo.InvariantCulture);
+                    plans.Add(new BranchProbePlan(
+                        AppendQuery(baseUrl, qp.Name, raw),
+                        null,
+                        qp.Name,
+                        raw,
+                        "IlNumericQuery"));
+                }
+            }
+        }
+
+        // B. JSON Body DTO property branch seeds
+        if (supportsBody && !string.IsNullOrWhiteSpace(endpoint.Transport.RequestBodyTypeName))
+        {
+            Type? bodyType = IlBranchSeedExtractor.ResolveTypeByFullName(endpoint.Transport.RequestBodyTypeName);
+            if (bodyType is not null)
+            {
+                PropertyInfo[] writableProps = bodyType
+                    .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                    .Where(static p => p.CanWrite && p.GetIndexParameters().Length == 0)
+                    .ToArray();
+
+                JsonObject baseline = BuildBaselineJsonObject(writableProps, endpoint.ValidationAndStorage.FieldConstraints);
+
+                foreach (PropertyInfo prop in writableProps)
+                {
+                    if (plans.Count >= maxPerEndpoint)
+                    {
+                        break;
+                    }
+
+                    Type unwrapped = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+
+                    if (unwrapped.IsEnum && corpus.EnumSeedsByField.TryGetValue(prop.Name, out IReadOnlyList<string>? enumNames))
+                    {
+                        foreach (string ev in enumNames.Take(2))
+                        {
+                            if (plans.Count >= maxPerEndpoint)
+                            {
+                                break;
+                            }
+
+                            JsonObject mutated = CloneJsonObject(baseline);
+                            mutated[ToCamelCase(prop.Name)] = ev;
+                            plans.Add(new BranchProbePlan(baseUrl, mutated.ToJsonString(), prop.Name, ev, "EnumBody"));
+                        }
+                    }
+                    else if (unwrapped == typeof(string))
+                    {
+                        foreach (string seed in corpus.StringSeeds.Take(4))
+                        {
+                            if (plans.Count >= maxPerEndpoint)
+                            {
+                                break;
+                            }
+
+                            JsonObject mutated = CloneJsonObject(baseline);
+                            mutated[ToCamelCase(prop.Name)] = seed;
+                            plans.Add(new BranchProbePlan(baseUrl, mutated.ToJsonString(), prop.Name, seed, "IlStringBody"));
+                        }
+                    }
+                    else if (unwrapped == typeof(int) || unwrapped == typeof(long) || unwrapped == typeof(short))
+                    {
+                        foreach (long num in corpus.NumericSeeds.Take(3))
+                        {
+                            if (plans.Count >= maxPerEndpoint)
+                            {
+                                break;
+                            }
+
+                            JsonObject mutated = CloneJsonObject(baseline);
+                            mutated[ToCamelCase(prop.Name)] = num;
+                            plans.Add(new BranchProbePlan(
+                                baseUrl,
+                                mutated.ToJsonString(),
+                                prop.Name,
+                                num.ToString(CultureInfo.InvariantCulture),
+                                "IlNumericBody"));
+                        }
+                    }
+                    else if (unwrapped == typeof(decimal) || unwrapped == typeof(double) || unwrapped == typeof(float))
+                    {
+                        IEnumerable<double> candidates = corpus.DecimalSeeds
+                            .Concat(corpus.NumericSeeds.Select(static n => (double)n))
+                            .Distinct()
+                            .Take(3);
+
+                        foreach (double num in candidates)
+                        {
+                            if (plans.Count >= maxPerEndpoint)
+                            {
+                                break;
+                            }
+
+                            JsonObject mutated = CloneJsonObject(baseline);
+                            mutated[ToCamelCase(prop.Name)] = num;
+                            plans.Add(new BranchProbePlan(
+                                baseUrl,
+                                mutated.ToJsonString(),
+                                prop.Name,
+                                num.ToString(CultureInfo.InvariantCulture),
+                                "IlDecimalBody"));
+                        }
+                    }
+                }
+            }
+        }
+
+        return plans;
+    }
+
+    private static JsonObject BuildBaselineJsonObject(
+        PropertyInfo[] properties,
+        IReadOnlyList<MFieldConstraintDescriptor> constraints)
+    {
+        Dictionary<string, MFieldConstraintDescriptor> byField = constraints
+            .GroupBy(static c => c.FieldPath, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static g => g.Key, static g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        JsonObject obj = new();
+        foreach (PropertyInfo prop in properties)
+        {
+            Type unwrapped = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+            string jsonKey = ToCamelCase(prop.Name);
+
+            if (unwrapped == typeof(string))
+            {
+                if (prop.Name.Contains("Email", StringComparison.OrdinalIgnoreCase)
+                    || (byField.TryGetValue(prop.Name, out MFieldConstraintDescriptor? fc) && fc.IsEmail))
+                {
+                    obj[jsonKey] = "branchprobe@example.com";
+                }
+                else if (prop.Name.EndsWith("Id", StringComparison.OrdinalIgnoreCase))
+                {
+                    obj[jsonKey] = "11111111-1111-1111-1111-111111111111";
+                }
+                else
+                {
+                    obj[jsonKey] = "valid-sample-value";
+                }
+            }
+            else if (unwrapped == typeof(Guid))
+            {
+                obj[jsonKey] = "11111111-1111-1111-1111-111111111111";
+            }
+            else if (unwrapped == typeof(bool))
+            {
+                obj[jsonKey] = true;
+            }
+            else if (unwrapped == typeof(int) || unwrapped == typeof(long) || unwrapped == typeof(short))
+            {
+                obj[jsonKey] = 1;
+            }
+            else if (unwrapped == typeof(decimal) || unwrapped == typeof(double) || unwrapped == typeof(float))
+            {
+                obj[jsonKey] = 10.0;
+            }
+            else if (unwrapped == typeof(DateTime) || unwrapped == typeof(DateTimeOffset))
+            {
+                obj[jsonKey] = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+            }
+        }
+
+        return obj;
+    }
+
+    private static async Task<HttpRequestMessage> BuildRequestAsync(
+        SecurityScenarioContext context,
+        MApiSecurityEndpointNode endpoint,
+        BranchProbePlan plan,
+        CancellationToken cancellationToken)
+    {
+        HttpRequestMessage request = new(new HttpMethod(endpoint.Transport.HttpMethod), plan.Url);
+        if (plan.JsonBody is not null)
+        {
+            request.Content = new StringContent(plan.JsonBody, Encoding.UTF8, "application/json");
+        }
+
+        if (context.AuthAdapter is not null && context.AuthAdapter.SupportsPersona(SecurityPersonaDescriptor.AuthorizedOwner))
+        {
+            SecurityAuthEnvelope envelope = await context.AuthAdapter
+                .AuthenticateAsync(
+                    new SecurityPersonaAuthRequest
+                    {
+                        Persona = SecurityPersonaDescriptor.AuthorizedOwner,
+                        Endpoint = endpoint,
+                        HostServices = context.HostContext.Services,
+                        TenantId = "tenant-a",
+                        HeaderTenantId = "tenant-a",
+                        UserId = "user-a",
+                        HttpClient = context.Client
+                    },
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            if (envelope.IsSupported)
+            {
+                envelope.ApplyTo(request);
+            }
+        }
+
+        return request;
+    }
+
+    private static string MaterializeRoute(string? routeTemplate)
+    {
+        string template = string.IsNullOrWhiteSpace(routeTemplate) ? "/" : routeTemplate;
+        if (!template.StartsWith('/'))
+        {
+            template = "/" + template;
+        }
+
+        return RoutePlaceholderRegex.Replace(template, match =>
+        {
+            string constraint = match.Groups[3].Value;
+            if (constraint.Contains("int", StringComparison.OrdinalIgnoreCase)
+                || constraint.Contains("long", StringComparison.OrdinalIgnoreCase))
+            {
+                return "1";
+            }
+
+            return "11111111-1111-1111-1111-111111111111";
+        });
+    }
+
+    private static string AppendQuery(string baseUrl, string key, string value)
+    {
+        string separator = baseUrl.Contains('?', StringComparison.Ordinal) ? "&" : "?";
+        return $"{baseUrl}{separator}{Uri.EscapeDataString(key)}={Uri.EscapeDataString(value)}";
+    }
+
+    private static bool IsStringType(string? typeName)
+        => string.Equals(typeName, typeof(string).FullName, StringComparison.Ordinal);
+
+    private static bool IsIntegralType(string? typeName)
+        => !string.IsNullOrWhiteSpace(typeName)
+            && (typeName.Contains("System.Int32", StringComparison.Ordinal)
+                || typeName.Contains("System.Int64", StringComparison.Ordinal)
+                || typeName.Contains("System.Int16", StringComparison.Ordinal));
+
+    private static bool ContainsStackTrace(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return false;
+        }
+
+        foreach (string marker in StackTraceMarkers)
+        {
+            if (body.Contains(marker, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static JsonObject CloneJsonObject(JsonObject source)
+        => JsonNode.Parse(source.ToJsonString())?.AsObject() ?? new JsonObject();
+
+    private static string ToCamelCase(string name)
+        => string.IsNullOrEmpty(name) || char.IsLower(name[0])
+            ? name
+            : char.ToLowerInvariant(name[0]) + name[1..];
+
+    private sealed record BranchProbePlan(
+        string Url,
+        string? JsonBody,
+        string TargetField,
+        string SeedValue,
+        string SeedKind);
+}

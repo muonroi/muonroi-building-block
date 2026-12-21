@@ -114,13 +114,27 @@ public sealed class CombinatorialFlowMatrixRunner(
             maxFlowDepth,
             valuePool);
 
-        // Execute the six high-yield multi-step combinatorial flow chains with causal pruning.
+        // Pre-seed value pool from explicit SeededEntityIds and sibling Reader endpoints (supports bool-returning RPC producers).
+        await WarmupResourceValuePoolAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
+
+        // Tier S: Execute the six high-yield multi-step combinatorial flow chains with causal pruning.
         await ExecuteChainC1PostTransitionMutationAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
         await ExecuteChainC2SecondOrderCanaryAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
         await ExecuteChainC3CrossResourceReferencePivotAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
         await ExecuteChainC4UseAfterDeleteAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
         await ExecuteChainC5PostRevokeWindowAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
         await ExecuteChainC6CrossEndpointConcurrentRaceAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
+
+        // Tier A: Deterministic time-budgeted adaptive random walk exploring variable-depth chains with IL branch seeds.
+        if (effectiveOptions.EnableAdaptiveRandomWalk && effectiveOptions.MaxAdaptiveWalkChains > 0)
+        {
+            await ExecuteTierAAdaptiveRandomWalkAsync(
+                    flowGraph,
+                    state,
+                    effectiveOptions.MaxAdaptiveWalkChains,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         activeLogger.LogInformation(
             "[CombinatorialFlowMatrixRunner] Completed simulation (Seed={Seed}): FlowChains={FlowChains}, Probes={Probes}, Findings={Findings}, Transcripts={Transcripts}.",
@@ -1498,6 +1512,405 @@ public sealed class CombinatorialFlowMatrixRunner(
         }
 
         return value.Length <= maxChars ? value : value[..maxChars] + "...";
+    }
+
+    private async Task WarmupResourceValuePoolAsync(
+        ResourceFlowGraph flowGraph,
+        SimulationExecutionState state,
+        CancellationToken cancellationToken)
+    {
+        foreach ((string key, string value) in state.Context.SeededEntityIds)
+        {
+            if (string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(value))
+            {
+                continue;
+            }
+
+            string family = _graphBuilder.ExtractResourceFamily(key);
+            state.ValuePool.RecordValue(family, SecurityPersonaDescriptor.AuthorizedOwner, "id", value);
+        }
+
+        // Probe up to 1 collection Reader per family to harvest real IDs for RPC families whose Producers return bool.
+        foreach (ResourceFamilyGroup family in flowGraph.Families.Values.OrderBy(static f => f.ResourceFamily, StringComparer.OrdinalIgnoreCase))
+        {
+            if (!state.HasBudget(1))
+            {
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(state.ValuePool.GetLatestId(family.ResourceFamily, SecurityPersonaDescriptor.AuthorizedOwner)))
+            {
+                continue;
+            }
+
+            ClassifiedEndpointNode? collectionReader = family.Readers.FirstOrDefault(
+                static r => !RoutePlaceholderRegex.IsMatch(r.Endpoint.Transport.RouteTemplate ?? string.Empty));
+            if (collectionReader is null)
+            {
+                continue;
+            }
+
+            string url = MaterializeRoute(collectionReader.Endpoint, resourceId: null);
+            StepExecutionResult readResult = await SendStepAsync(
+                    state,
+                    collectionReader.Endpoint,
+                    url,
+                    SecurityPersonaDescriptor.AuthorizedOwner,
+                    jsonBody: null,
+                    stepIndex: 0,
+                    chainLabel: "PoolWarmupRead",
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            if (readResult.IsSuccess && !string.IsNullOrWhiteSpace(readResult.ResponseBody))
+            {
+                _ = ExtractResourceId(
+                    state.ValuePool,
+                    family.ResourceFamily,
+                    SecurityPersonaDescriptor.AuthorizedOwner,
+                    readResult);
+            }
+        }
+    }
+
+    private async Task ExecuteTierAAdaptiveRandomWalkAsync(
+        ResourceFlowGraph flowGraph,
+        SimulationExecutionState state,
+        int maxWalkChains,
+        CancellationToken cancellationToken)
+    {
+        if (flowGraph.Nodes.Count < 2 || state.MaxFlowDepth < 2)
+        {
+            return;
+        }
+
+        string environmentName = state.Context.HostContext.Services.GetService<IHostEnvironment>()?.EnvironmentName
+            ?? state.Context.Graph.Posture.EnvironmentName
+            ?? "Production";
+        bool isDevelopment = string.Equals(environmentName, "Development", StringComparison.OrdinalIgnoreCase);
+
+        IReadOnlyDictionary<string, EndpointBranchSeedCorpus>? branchSeeds =
+            state.Context.HostContext.Properties.TryGetValue(IlBranchSeedExtractor.BranchSeedsPropertyKey, out object? rawSeeds)
+            && rawSeeds is IReadOnlyDictionary<string, EndpointBranchSeedCorpus> typedSeeds
+                ? typedSeeds
+                : null;
+
+        List<ClassifiedEndpointNode> orderedNodes = flowGraph.Nodes
+            .OrderBy(static n => n.Endpoint.EndpointId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        // Entry points prefer state-producing or reading endpoints.
+        List<ClassifiedEndpointNode> entryNodes = orderedNodes
+            .Where(static n => n.Archetype is SecurityEndpointArchetype.Producer
+                or SecurityEndpointArchetype.Reader
+                or SecurityEndpointArchetype.PrivilegeSession
+                or SecurityEndpointArchetype.Mutator)
+            .ToList();
+        if (entryNodes.Count == 0)
+        {
+            entryNodes = orderedNodes;
+        }
+
+        ulong prng = state.Seed ^ 0x9E3779B97F4A7C15UL;
+        int cappedChains = Math.Clamp(maxWalkChains, 1, 5000);
+
+        for (int walkIndex = 0; walkIndex < cappedChains; walkIndex++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            int chainLength = 2 + (int)(NextRandom(ref prng) % (ulong)Math.Max(1, state.MaxFlowDepth - 1));
+            if (!state.HasBudget(chainLength))
+            {
+                return;
+            }
+
+            state.FlowChainsExecuted++;
+            List<SecurityFlowStepRecord> steps = [];
+            List<(ClassifiedEndpointNode Node, string Url, SecurityPersonaDescriptor Persona, string? Body)> replayPlan = [];
+
+            ClassifiedEndpointNode current = entryNodes[(int)(NextRandom(ref prng) % (ulong)entryNodes.Count)];
+            bool chainFailed = false;
+            string failureReason = string.Empty;
+            string failureEndpointId = current.Endpoint.EndpointId;
+
+            for (int stepIdx = 0; stepIdx < chainLength; stepIdx++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!state.HasBudget(1))
+                {
+                    break;
+                }
+
+                string? pooledId = state.ValuePool.GetLatestId(current.ResourceFamily, SecurityPersonaDescriptor.AuthorizedOwner)
+                    ?? state.ValuePool.GetLatestId(current.ResourceFamily);
+                string url = MaterializeRoute(current.Endpoint, pooledId);
+
+                SecurityPersonaDescriptor persona = stepIdx == 0
+                    ? SecurityPersonaDescriptor.AuthorizedOwner
+                    : PickWalkPersona(ref prng, current);
+
+                string? body = BuildWalkRequestBody(state.Logger, current.Endpoint, pooledId, branchSeeds, ref prng);
+
+                StepExecutionResult stepResult = await SendStepAsync(
+                        state,
+                        current.Endpoint,
+                        url,
+                        persona,
+                        body,
+                        stepIdx,
+                        chainLabel: $"TierA-Walk{walkIndex + 1}-Step{stepIdx + 1}",
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                steps.Add(stepResult.Record);
+                replayPlan.Add((current, url, persona, body));
+
+                if (stepResult.IsSuccess && !string.IsNullOrWhiteSpace(stepResult.ResponseBody))
+                {
+                    _ = ExtractResourceId(
+                        state.ValuePool,
+                        current.ResourceFamily,
+                        persona,
+                        stepResult);
+                }
+
+                bool isUnhandled5xx = stepResult.StatusCode >= 500;
+                bool leaksStackTrace = !isDevelopment
+                    && !string.IsNullOrWhiteSpace(stepResult.ResponseBody)
+                    && (stepResult.ResponseBody.Contains("   at ", StringComparison.Ordinal)
+                        || stepResult.ResponseBody.Contains("StackTrace", StringComparison.Ordinal));
+
+                if (isUnhandled5xx || leaksStackTrace)
+                {
+                    chainFailed = true;
+                    failureEndpointId = current.Endpoint.EndpointId;
+                    failureReason = isUnhandled5xx
+                        ? $"Adaptive walk triggered unhandled HTTP {stepResult.StatusCode} at step {stepIdx + 1} ({current.Endpoint.EndpointId})"
+                        : $"Adaptive walk exposed raw stack trace at step {stepIdx + 1} ({current.Endpoint.EndpointId})";
+                    break;
+                }
+
+                current = PickNextCausalNode(flowGraph, orderedNodes, current, ref prng);
+            }
+
+            if (chainFailed && steps.Count > 0)
+            {
+                Dictionary<int, MApiSecurityEndpointNode> endpointByStepIndex = [];
+                for (int i = 0; i < replayPlan.Count; i++)
+                {
+                    endpointByStepIndex[steps[i].StepIndex] = replayPlan[i].Node.Endpoint;
+                }
+
+                IReadOnlyList<SecurityFlowStepRecord> minimalSteps = steps.Count > 2
+                    ? await _shrinker.ShrinkAsync(
+                            steps,
+                            async (candidate, ct) => await ReplayWalkForFailureAsync(
+                                    state,
+                                    candidate,
+                                    endpointByStepIndex,
+                                    isDevelopment,
+                                    ct)
+                                .ConfigureAwait(false),
+                            cancellationToken)
+                        .ConfigureAwait(false)
+                    : steps;
+
+                string dedupKey = $"TierA|{failureEndpointId}|{minimalSteps[^1].StatusCode}";
+                state.AddFindingIfUnique(dedupKey, new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC303,
+                    Severity = MSecuritySeverity.High,
+                    OwaspApiCategory = "API8:2023",
+                    OwaspTop10Category = "A10:2025",
+                    CweId = "CWE-755",
+                    EndpointId = failureEndpointId,
+                    LocationType = nameof(CombinatorialFlowMatrixRunner),
+                    LocationMember = "TierA_AdaptiveRandomWalk",
+                    Message = $"{failureEndpointId}: {failureReason} (reproduced in {minimalSteps.Count} minimal step(s) from seed 0x{state.Seed:X16}).",
+                    Evidence = $"Seed=0x{state.Seed:X16}; OriginalSteps={steps.Count}; ShrunkSteps={minimalSteps.Count}; Chain={FormatStepChainEvidence(minimalSteps)}",
+                    IsRuntimeFinding = true,
+                    IsSuppressedByBaseline = false
+                });
+
+                state.Transcripts.Add(new SecurityFlowTranscript
+                {
+                    Seed = state.Seed,
+                    ChainName = $"TierA:AdaptiveWalk:{walkIndex + 1}:{failureEndpointId}",
+                    RuleId = MSecurityRuleIds.MSEC303,
+                    OriginalSteps = steps,
+                    MinimalShrunkSteps = minimalSteps
+                });
+            }
+        }
+    }
+
+    private async Task<bool> ReplayWalkForFailureAsync(
+        SimulationExecutionState state,
+        IReadOnlyList<SecurityFlowStepRecord> candidateSteps,
+        Dictionary<int, MApiSecurityEndpointNode> endpointByStepIndex,
+        bool isDevelopment,
+        CancellationToken cancellationToken)
+    {
+        if (candidateSteps.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (SecurityFlowStepRecord step in candidateSteps)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!state.HasBudget(1))
+            {
+                return false;
+            }
+
+            if (!endpointByStepIndex.TryGetValue(step.StepIndex, out MApiSecurityEndpointNode? ep))
+            {
+                return false;
+            }
+
+            StepExecutionResult replay = await SendStepAsync(
+                    state,
+                    ep,
+                    step.RequestUri,
+                    step.Persona,
+                    step.RequestBody,
+                    step.StepIndex,
+                    chainLabel: "ShrinkReplay",
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            bool is5xx = replay.StatusCode >= 500;
+            bool leaks = !isDevelopment
+                && !string.IsNullOrWhiteSpace(replay.ResponseBody)
+                && (replay.ResponseBody.Contains("   at ", StringComparison.Ordinal)
+                    || replay.ResponseBody.Contains("StackTrace", StringComparison.Ordinal));
+
+            if (is5xx || leaks)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static ClassifiedEndpointNode PickNextCausalNode(
+        ResourceFlowGraph flowGraph,
+        List<ClassifiedEndpointNode> allNodes,
+        ClassifiedEndpointNode current,
+        ref ulong prng)
+    {
+        // 75% bias toward causally related endpoints (same resource family or cross-resource link)
+        if ((NextRandom(ref prng) % 4UL) != 0UL)
+        {
+            List<ClassifiedEndpointNode> causalNeighbors = [];
+
+            if (flowGraph.Families.TryGetValue(current.ResourceFamily, out ResourceFamilyGroup? family))
+            {
+                causalNeighbors.AddRange(family.Endpoints.Where(n => !ReferenceEquals(n, current)));
+            }
+
+            foreach (InferredResourceLink link in flowGraph.CrossResourceLinks)
+            {
+                if (ReferenceEquals(link.Producer, current))
+                {
+                    causalNeighbors.Add(link.Consumer);
+                }
+            }
+
+            if (causalNeighbors.Count > 0)
+            {
+                return causalNeighbors[(int)(NextRandom(ref prng) % (ulong)causalNeighbors.Count)];
+            }
+        }
+
+        return allNodes[(int)(NextRandom(ref prng) % (ulong)allNodes.Count)];
+    }
+
+    private static SecurityPersonaDescriptor PickWalkPersona(ref ulong prng, ClassifiedEndpointNode node)
+    {
+        if (node.Endpoint.EndpointAuth.HasAllowAnonymous || node.Endpoint.EndpointAuth.HasPublicEndpointAttribute)
+        {
+            return SecurityPersonaDescriptor.AuthorizedOwner;
+        }
+
+        return (NextRandom(ref prng) % 5UL) switch
+        {
+            0 => SecurityPersonaDescriptor.CrossTenantAttacker,
+            1 => SecurityPersonaDescriptor.InsufficientPermissionOrRole,
+            _ => SecurityPersonaDescriptor.AuthorizedOwner
+        };
+    }
+
+    private string? BuildWalkRequestBody(
+        ILogger activeLogger,
+        MApiSecurityEndpointNode endpoint,
+        string? pooledId,
+        IReadOnlyDictionary<string, EndpointBranchSeedCorpus>? branchSeeds,
+        ref ulong prng)
+    {
+        string verb = (endpoint.Transport.HttpMethod ?? "GET").Trim().ToUpperInvariant();
+        if (verb is not ("POST" or "PUT" or "PATCH"))
+        {
+            return null;
+        }
+
+        string baseJson = BuildProducerBodyJson(endpoint) ?? "{}";
+        try
+        {
+            JsonObject obj = JsonNode.Parse(baseJson)?.AsObject() ?? new JsonObject();
+
+            // Inject pooled resource ID into any *Id body property for RPC commands (e.g. LockUser, DeleteUser).
+            if (!string.IsNullOrWhiteSpace(pooledId))
+            {
+                foreach (string key in obj.Select(static kv => kv.Key).ToList())
+                {
+                    if (string.Equals(key, "id", StringComparison.OrdinalIgnoreCase)
+                        || key.EndsWith("Id", StringComparison.OrdinalIgnoreCase))
+                    {
+                        obj[key] = pooledId;
+                    }
+                }
+            }
+
+            // Inject an IL branch seed into a matching property when available.
+            if (branchSeeds is not null
+                && branchSeeds.TryGetValue(endpoint.EndpointId, out EndpointBranchSeedCorpus? corpus)
+                && corpus.StringSeeds.Count > 0)
+            {
+                string seedVal = corpus.StringSeeds[(int)(NextRandom(ref prng) % (ulong)corpus.StringSeeds.Count)];
+                foreach (KeyValuePair<string, JsonNode?> kv in obj.ToList())
+                {
+                    if (kv.Value is JsonValue jv && jv.TryGetValue<string>(out _)
+                        && !kv.Key.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                        && !kv.Key.Contains("Email", StringComparison.OrdinalIgnoreCase))
+                    {
+                        obj[kv.Key] = seedVal;
+                        break;
+                    }
+                }
+            }
+
+            return obj.ToJsonString();
+        }
+        catch (JsonException ex)
+        {
+            activeLogger.LogDebug(
+                ex,
+                "[CombinatorialFlowMatrixRunner] BuildWalkRequestBody fell back to baseline JSON for {EndpointId}: {Message}",
+                endpoint.EndpointId,
+                ex.Message);
+            return baseJson;
+        }
+    }
+
+    private static ulong NextRandom(ref ulong state)
+    {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        return state * 0x2545F4914F6CDD1DUL;
     }
 
     private static ulong NormalizeSeed(ulong seed) => seed == 0UL ? DefaultSeed : seed;

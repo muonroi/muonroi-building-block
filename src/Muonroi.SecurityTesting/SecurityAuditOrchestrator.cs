@@ -501,6 +501,7 @@ public sealed class SecurityAuditOrchestrator
 
         AddModuleIfUnique(new DiContainerIntegrityAuditor());
         AddModuleIfUnique(new MiddlewareLifecycleProbe());
+        AddModuleIfUnique(new BranchGuidedFuzzSimulationModule(effectiveOptions));
         AddModuleIfUnique(new CombinatorialFlowMatrixRunner(effectiveOptions));
         AddModuleIfUnique(new InsideOutDifferentialOracle(effectiveOptions));
 

@@ -289,6 +289,32 @@ public sealed class MuonroiSecurityTestOptions
     public IList<ISecurityDeepSimulationModule> CustomSimulationModules { get; } = [];
 
     /// <summary>
+    /// Gets or sets a value indicating whether IL constant and branch-seed extraction (<c>MSEC307</c>) executes
+    /// during deep runtime simulation to drive inputs into internal <c>if</c>/<c>switch</c> branches.
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableIlBranchSeedFuzzing { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets the maximum number of IL branch-seeded probes executed per endpoint during deep runtime simulation.
+    /// Defaults to <c>12</c>.
+    /// </summary>
+    public int MaxBranchSeedProbesPerEndpoint { get; set; } = 12;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether Tier A deterministic time-budgeted adaptive random walk executes
+    /// after canonical C1–C6 flow templates during deep runtime simulation.
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableAdaptiveRandomWalk { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets the maximum number of Tier A adaptive random-walk multi-step chains executed during deep runtime simulation.
+    /// Defaults to <c>24</c> for fast CI runs; increase alongside <see cref="SimulationTimeBudget"/> for extended nightly fuzzing.
+    /// </summary>
+    public int MaxAdaptiveWalkChains { get; set; } = 24;
+
+    /// <summary>
     /// Gets or sets the Docker image used when auto-detected or configured for a MySQL database container.
     /// Defaults to <c>mysql:8.4</c>.
     /// </summary>

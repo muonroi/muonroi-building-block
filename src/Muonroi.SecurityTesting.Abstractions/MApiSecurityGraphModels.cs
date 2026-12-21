@@ -91,6 +91,9 @@ public static class MSecurityRuleIds
     /// <summary>Deep Runtime Simulation: Cross-service partial-failure, duplicate-event corruption, or zero-trust virtual downstream resilience failure.</summary>
     public const string MSEC306 = "MSEC306";
 
+    /// <summary>Deep Runtime Simulation: IL branch-seeded deep input fuzzing uncovered an unhandled server error or stack-trace leak inside an internal application branch.</summary>
+    public const string MSEC307 = "MSEC307";
+
     /// <summary>Deep Runtime Simulation: Second-order injection or stored taint chaining (stored cleanly at API 1, triggered at SQL/SSRF/Template/PDF sink at API 2).</summary>
     public const string MSEC308 = "MSEC308";
 

@@ -536,12 +536,25 @@ public sealed class ResourceFlowGraphBuilder
     private static readonly HashSet<string> DeleterSegments = new(StringComparer.OrdinalIgnoreCase)
     {
         "archive",
-        "delete"
+        "delete",
+        "remove"
+    };
+
+    private static readonly HashSet<string> RpcPasswordSessionTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "password",
+        "turnstile",
+        "pow",
+        "sso",
+        "otp",
+        "twofactor",
+        "2fa"
     };
 
     /// <summary>
-    /// Classifies an API endpoint into its <see cref="SecurityEndpointArchetype"/> using HTTP verb
-    /// and normalized route segment analysis.
+    /// Classifies an API endpoint into its <see cref="SecurityEndpointArchetype"/> using HTTP verb,
+    /// normalized route segments (including hyphenated/underscored RPC tokens), controller action name,
+    /// and request DTO naming conventions.
     /// </summary>
     /// <param name="endpoint">The endpoint node to classify.</param>
     /// <returns>The inferred <see cref="SecurityEndpointArchetype"/>.</returns>
@@ -551,26 +564,42 @@ public sealed class ResourceFlowGraphBuilder
 
         string verb = (endpoint.Transport.HttpMethod ?? "GET").Trim().ToUpperInvariant();
         IReadOnlyList<string> literalSegments = ExtractLiteralSegments(endpoint.Transport.RouteTemplate);
+        IReadOnlyList<string> routeTokens = ExpandCompoundTokens(literalSegments);
+        string actionName = endpoint.Transport.ActionMethodName ?? string.Empty;
+        string bodyTypeShortName = ExtractShortTypeName(endpoint.Transport.RequestBodyTypeName);
 
         bool isWriteVerb = verb is "POST" or "PUT" or "PATCH";
 
-        if (literalSegments.Any(static s => PrivilegeSessionSegments.Contains(s)))
+        if (literalSegments.Any(static s => PrivilegeSessionSegments.Contains(s))
+            || routeTokens.Any(static t => PrivilegeSessionSegments.Contains(t) || RpcPasswordSessionTokens.Contains(t)))
         {
             return SecurityEndpointArchetype.PrivilegeSession;
         }
 
-        if (isWriteVerb && literalSegments.Any(static s => TransitionSegments.Contains(s)))
-        {
-            return SecurityEndpointArchetype.Transition;
-        }
-
         if (verb == "DELETE"
-            || (isWriteVerb && literalSegments.Any(static s => DeleterSegments.Contains(s))))
+            || (isWriteVerb && (literalSegments.Any(static s => DeleterSegments.Contains(s))
+                || routeTokens.Any(static t => DeleterSegments.Contains(t))
+                || StartsWithToken(actionName, "Delete")
+                || StartsWithToken(actionName, "Remove")
+                || StartsWithToken(bodyTypeShortName, "Delete")
+                || StartsWithToken(bodyTypeShortName, "Remove"))))
         {
             return SecurityEndpointArchetype.Deleter;
         }
 
-        if (literalSegments.Any(static s => ConsumerExporterSegments.Contains(s)))
+        if (isWriteVerb && (literalSegments.Any(static s => TransitionSegments.Contains(s))
+            || routeTokens.Any(static t => TransitionSegments.Contains(t))
+            || StartsWithAnyToken(actionName, TransitionSegments)
+            || StartsWithAnyToken(bodyTypeShortName, TransitionSegments)))
+        {
+            return SecurityEndpointArchetype.Transition;
+        }
+
+        if (literalSegments.Any(static s => ConsumerExporterSegments.Contains(s))
+            || routeTokens.Any(static t => ConsumerExporterSegments.Contains(t) || string.Equals(t, "download", StringComparison.OrdinalIgnoreCase))
+            || StartsWithToken(actionName, "Export")
+            || StartsWithToken(actionName, "Download")
+            || StartsWithToken(actionName, "Render"))
         {
             return SecurityEndpointArchetype.ConsumerExporter;
         }
@@ -586,6 +615,54 @@ public sealed class ResourceFlowGraphBuilder
         }
 
         return SecurityEndpointArchetype.Reader;
+    }
+
+    private static IReadOnlyList<string> ExpandCompoundTokens(IReadOnlyList<string> segments)
+    {
+        List<string> tokens = [];
+        foreach (string seg in segments)
+        {
+            foreach (string part in seg.Split(['-', '_'], StringSplitOptions.RemoveEmptyEntries))
+            {
+                tokens.Add(part);
+            }
+        }
+
+        return tokens;
+    }
+
+    private static string ExtractShortTypeName(string? fullTypeName)
+    {
+        if (string.IsNullOrWhiteSpace(fullTypeName))
+        {
+            return string.Empty;
+        }
+
+        int dot = fullTypeName.LastIndexOf('.');
+        return dot >= 0 && dot + 1 < fullTypeName.Length ? fullTypeName[(dot + 1)..] : fullTypeName;
+    }
+
+    private static bool StartsWithToken(string identifier, string prefix)
+        => !string.IsNullOrEmpty(identifier)
+            && identifier.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            && (identifier.Length == prefix.Length || !char.IsLower(identifier[prefix.Length]));
+
+    private static bool StartsWithAnyToken(string identifier, HashSet<string> prefixes)
+    {
+        if (string.IsNullOrEmpty(identifier))
+        {
+            return false;
+        }
+
+        foreach (string prefix in prefixes)
+        {
+            if (StartsWithToken(identifier, prefix))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
