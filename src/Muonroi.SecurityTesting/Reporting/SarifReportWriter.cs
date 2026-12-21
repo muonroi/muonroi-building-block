@@ -69,7 +69,8 @@ public sealed class SarifReportWriter
                         ["boundaryMutationsExecuted"] = report.Coverage.BoundaryMutationsExecuted,
                         ["personaProbesExecuted"] = report.Coverage.PersonaProbesExecuted,
                         ["iastProbesExecuted"] = report.Coverage.IastProbesExecuted,
-                        ["businessLogicProbesExecuted"] = report.Coverage.BusinessLogicProbesExecuted
+                        ["businessLogicProbesExecuted"] = report.Coverage.BusinessLogicProbesExecuted,
+                        ["simulationFlowChainsExecuted"] = report.Coverage.SimulationFlowChainsExecuted
                     }
                 }
             ]
@@ -386,7 +387,70 @@ public sealed class SarifReportWriter
             "error",
             "API4:2023",
             "A04:2025",
-            "CWE-770")
+            "CWE-770"),
+        CreateRule(
+            MSecurityRuleIds.MSEC301,
+            "DiContainerOrStartupLifecycleDefect",
+            "DI container or startup lifecycle defect such as missing registration, captive Scoped-in-Singleton dependency, or root disposable leak.",
+            "ASP.NET Core dependency injection graphs must satisfy ValidateScopes and ValidateOnBuild so missing registrations, captive Scoped dependencies inside Singletons, and disposable leaks from the root provider are caught before deployment.",
+            "error",
+            "API8:2023",
+            "A02:2025",
+            "CWE-664"),
+        CreateRule(
+            MSecurityRuleIds.MSEC302,
+            "MiddlewarePipelineDefectOrCrossRequestStateBleed",
+            "Middleware pipeline swallowed an unhandled exception returning 200 or bled AsyncLocal, tenant, or header state across requests.",
+            "HTTP middleware pipelines must propagate or map unhandled exceptions to error responses and isolate per-request tenant, authentication, and AsyncLocal context to prevent cross-request data bleed.",
+            "error",
+            "API8:2023",
+            "A10:2025",
+            "CWE-362"),
+        CreateRule(
+            MSecurityRuleIds.MSEC303,
+            "CombinatorialMultiStepApiFlowVulnerability",
+            "Multi-step API flow permitted post-transition mutation, cross-resource BOLA pivot, use-after-delete zombie action, post-revoke replay, or cross-endpoint race.",
+            "Stateful API workflows must enforce resource lifecycle invariants, ownership and tenant boundaries across linked entities, immediate revocation invalidation, and cross-endpoint concurrency controls.",
+            "error",
+            "API6:2023",
+            "A04:2025",
+            "CWE-841"),
+        CreateRule(
+            MSecurityRuleIds.MSEC304,
+            "InsideOutDifferentialOrRestContractDefect",
+            "Safe HTTP GET mutated persistent database state, a domain exception leaked HTTP 500 or stack trace, or strict REST semantics were violated.",
+            "Safe HTTP methods (GET/HEAD) must remain read-only without database mutations, domain exceptions must map cleanly to 4xx ProblemDetails without stack trace leaks, and REST endpoints must honor status-code contracts.",
+            "error",
+            "API8:2023",
+            "A10:2025",
+            "CWE-755"),
+        CreateRule(
+            MSecurityRuleIds.MSEC305,
+            "CrossServiceMeshConfusedDeputyContextLoss",
+            "Cross-service HTTP hop dropped or mutated tenant or authorization context across a microservice boundary (Confused Deputy).",
+            "Outbound service-to-service HTTP calls must faithfully propagate caller tenant and authentication context so downstream services cannot be tricked into operating on the wrong tenant or unauthenticated identity.",
+            "error",
+            "API1:2023",
+            "A01:2025",
+            "CWE-441"),
+        CreateRule(
+            MSecurityRuleIds.MSEC306,
+            "CrossServiceDuplicateEventOrDownstreamResilienceFailure",
+            "Cross-service consumer corrupted state on duplicate event delivery or failed to degrade gracefully on downstream 503, timeout, or malformed JSON faults.",
+            "Event consumers must deduplicate duplicate deliveries by EventId for idempotency, and HTTP callers must treat downstream services as zero-trust by mapping 503, timeout, and malformed JSON failures to graceful error responses without unhandled 500 crashes.",
+            "error",
+            "API10:2023",
+            "A10:2025",
+            "CWE-755"),
+        CreateRule(
+            MSecurityRuleIds.MSEC308,
+            "SecondOrderInjectionOrStoredTaintChaining",
+            "Second-order injection or stored taint payload accepted at one API endpoint triggered a SQL, SSRF, template, or PDF sink at a downstream endpoint.",
+            "Data retrieved from persistent storage must be treated as untrusted and safely parameterized or encoded before entering SQL queries, outbound HTTP requests, template engines, or HTML/PDF renderers.",
+            "error",
+            "API8:2023",
+            "A05:2025",
+            "CWE-89")
     ];
 
     private static SarifReportingDescriptor CreateRule(

@@ -4,17 +4,19 @@ using Muonroi.SecurityTesting.Reporting;
 using Muonroi.SecurityTesting.Runtime;
 using Muonroi.SecurityTesting.Scanner;
 using Muonroi.SecurityTesting.Scenarios;
+using Muonroi.SecurityTesting.Simulation;
 using Muonroi.SecurityTesting.StaticAudit;
 
 namespace Muonroi.SecurityTesting;
 
 /// <summary>
-/// Orchestrates end-to-end OSS and optional Enterprise security auditing across seven execution phases:
+/// Orchestrates end-to-end OSS and optional Enterprise security auditing across eight execution phases:
 /// anatomy scanning, static policy evaluation, baseline suppression, 1-at-a-time boundary mutation probing,
 /// optional <see cref="ISecuritySuiteEnterprisePlugin"/> execution, business-logic attack scenarios
 /// (<c>MSEC201</c>–<c>MSEC205</c> and custom scenarios), pluggable IAST sink probes
-/// (<c>MSEC111</c>–<c>MSEC113</c>, DI-registered, and custom probes), and report/reproducer export
-/// (SARIF v2.1.0, HTML executive report, and auto-generated finding reproducers).
+/// (<c>MSEC111</c>–<c>MSEC113</c>, DI-registered, and custom probes), optional deep runtime simulation
+/// (<c>MSEC301</c>–<c>MSEC308</c>), and report/graph/reproducer export
+/// (portable <c>security-graph.json</c>, SARIF v2.1.0, HTML executive report, and auto-generated finding reproducers).
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
@@ -23,6 +25,13 @@ public sealed class SecurityAuditOrchestrator
     private const string AuditProfilePropertyKey = "Muonroi.SecurityTesting.AuditProfile";
     private const string AuthAdapterPropertyKey = "Muonroi.SecurityTesting.AuthAdapter";
     private const string SeededEntityIdsPropertyKey = "Muonroi.EnterpriseSecurity.SeededEntityIds";
+    private const string FlowTranscriptsPropertyKey = "Muonroi.SecurityTesting.FlowTranscripts";
+
+    private static readonly JsonSerializerOptions GraphJsonOptions = new()
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
 
     private static readonly Regex RoutePlaceholderRegex = new(
         @"\{(\*{1,2})?([^}:?*=]+)(?::([^}?=]+))?(\?)?(?:=[^}]+)?\}",
@@ -187,6 +196,22 @@ public sealed class SecurityAuditOrchestrator
 
         iastProbesExecuted += ossIastProbes;
 
+        // 8. Deep Runtime Simulation (DI integrity, middleware lifecycle, combinatorial flows, inside-out oracle, custom modules)
+        int simulationFlowChainsExecuted = 0;
+        if (effectiveOptions.EnableDeepRuntimeSimulation)
+        {
+            (int flowChains, int simulationProbes) = await ExecuteDeepSimulationAsync(
+                    hostContext,
+                    graph,
+                    effectiveOptions,
+                    allFindings,
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            simulationFlowChainsExecuted = flowChains;
+            businessLogicProbesExecuted += simulationProbes;
+        }
+
         MSecurityAuditReport report = new()
         {
             Graph = graph,
@@ -199,13 +224,21 @@ public sealed class SecurityAuditOrchestrator
                 UnhandledServerErrors = unhandledServerErrors,
                 PersonaProbesExecuted = personaProbesExecuted,
                 IastProbesExecuted = iastProbesExecuted,
-                BusinessLogicProbesExecuted = businessLogicProbesExecuted
+                BusinessLogicProbesExecuted = businessLogicProbesExecuted,
+                SimulationFlowChainsExecuted = simulationFlowChainsExecuted
             },
             EvidencePackFilePath = evidencePackPath,
             EvidencePackSha256 = evidencePackSha256
         };
 
-        // 8. Export SARIF v2.1.0 report if requested
+        // 9. Export portable security-graph.json mindmap if requested
+        if (!string.IsNullOrWhiteSpace(effectiveOptions.GraphOutputPath))
+        {
+            await WriteSecurityGraphAsync(report.Graph, effectiveOptions.GraphOutputPath, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        // 10. Export SARIF v2.1.0 report if requested
         if (!string.IsNullOrWhiteSpace(effectiveOptions.SarifOutputPath))
         {
             await _sarifWriter
@@ -213,7 +246,7 @@ public sealed class SecurityAuditOrchestrator
                 .ConfigureAwait(false);
         }
 
-        // 9. Export HTML executive report if requested
+        // 11. Export HTML executive report if requested
         if (!string.IsNullOrWhiteSpace(effectiveOptions.HtmlReportOutputPath))
         {
             await _htmlWriter
@@ -221,7 +254,7 @@ public sealed class SecurityAuditOrchestrator
                 .ConfigureAwait(false);
         }
 
-        // 10. Export finding reproducer bundle when blocking failures exist
+        // 12. Export finding reproducer bundle when blocking failures exist
         if (!string.IsNullOrWhiteSpace(effectiveOptions.ReproducerOutputDirectory) && report.HasBlockingFailures)
         {
             await _reproducerWriter
@@ -441,6 +474,128 @@ public sealed class SecurityAuditOrchestrator
         }
 
         return totalProbesExecuted;
+    }
+
+    private async Task<(int FlowChainsExecuted, int ProbesExecuted)> ExecuteDeepSimulationAsync(
+        ISecurityTestHostContext hostContext,
+        MApiSecurityGraph graph,
+        MuonroiSecurityTestOptions effectiveOptions,
+        List<MSecurityFinding> allFindings,
+        CancellationToken cancellationToken)
+    {
+        List<ISecurityDeepSimulationModule> modules = [];
+        HashSet<string> seenModuleNames = new(StringComparer.OrdinalIgnoreCase);
+
+        void AddModuleIfUnique(ISecurityDeepSimulationModule? module)
+        {
+            if (module is null || string.IsNullOrWhiteSpace(module.Name))
+            {
+                return;
+            }
+
+            if (seenModuleNames.Add(module.Name))
+            {
+                modules.Add(module);
+            }
+        }
+
+        AddModuleIfUnique(new DiContainerIntegrityAuditor());
+        AddModuleIfUnique(new MiddlewareLifecycleProbe());
+        AddModuleIfUnique(new CombinatorialFlowMatrixRunner(effectiveOptions));
+        AddModuleIfUnique(new InsideOutDifferentialOracle(effectiveOptions));
+
+        foreach (ISecurityDeepSimulationModule customModule in effectiveOptions.CustomSimulationModules)
+        {
+            AddModuleIfUnique(customModule);
+        }
+
+        foreach (ISecurityDeepSimulationModule registeredModule in hostContext.Services.GetServices<ISecurityDeepSimulationModule>())
+        {
+            AddModuleIfUnique(registeredModule);
+        }
+
+        IReadOnlyDictionary<string, string> seededEntityIds =
+            hostContext.Properties.TryGetValue(SeededEntityIdsPropertyKey, out object? rawSeeded)
+            && rawSeeded is IReadOnlyDictionary<string, string> typedSeeded
+                ? typedSeeded
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        ISecurityAuthAdapter? activeAuthAdapter = effectiveOptions.AuthAdapter
+            ?? hostContext.Services.GetService<ISecurityAuthAdapter>();
+
+        using HttpClient simulationClient = hostContext.CreateClient();
+        SecurityScenarioContext simulationContext = new()
+        {
+            HostContext = hostContext,
+            Graph = graph,
+            Client = simulationClient,
+            AuthAdapter = activeAuthAdapter,
+            Profile = effectiveOptions.Profile,
+            SeededEntityIds = seededEntityIds
+        };
+
+        int totalFlowChainsExecuted = 0;
+        int totalProbesExecuted = 0;
+        List<SecurityFlowTranscript> capturedTranscripts = [];
+
+        foreach (ISecurityDeepSimulationModule module in modules)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            try
+            {
+                SecurityDeepSimulationModuleResult result = await module
+                    .ExecuteAsync(simulationContext, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (result is not null)
+                {
+                    allFindings.AddRange(result.Findings);
+                    totalFlowChainsExecuted += result.FlowChainsExecuted;
+                    totalProbesExecuted += result.ProbesExecuted;
+                    if (result.Transcripts.Count > 0)
+                    {
+                        capturedTranscripts.AddRange(result.Transcripts);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "[SecurityAuditOrchestrator] Deep simulation module '{ModuleName}' failed: {Message}",
+                    module.Name,
+                    ex.Message);
+            }
+        }
+
+        hostContext.Properties[FlowTranscriptsPropertyKey] = capturedTranscripts.AsReadOnly();
+        return (totalFlowChainsExecuted, totalProbesExecuted);
+    }
+
+    private async Task WriteSecurityGraphAsync(
+        MApiSecurityGraph graph,
+        string outputPath,
+        CancellationToken cancellationToken)
+    {
+        string fullPath = Path.GetFullPath(outputPath);
+        string? directory = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrWhiteSpace(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        string json = JsonSerializer.Serialize(graph, GraphJsonOptions);
+        await File.WriteAllTextAsync(fullPath, json, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+
+        _logger.LogInformation(
+            "[SecurityAuditOrchestrator] Exported portable security graph ({EndpointCount} endpoints) to {GraphOutputPath}.",
+            graph.Endpoints.Count,
+            fullPath);
     }
 
     private async Task VerifyStaticMissingAuthBehaviorallyAsync(

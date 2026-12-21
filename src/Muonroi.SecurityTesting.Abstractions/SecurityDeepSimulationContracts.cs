@@ -1,0 +1,137 @@
+namespace Muonroi.Core.Abstractions.SecurityTesting;
+
+/// <summary>
+/// Functional endpoint archetype inferred by the Combinatorial API Flow Matrix engine.
+/// </summary>
+public enum SecurityEndpointArchetype
+{
+    /// <summary>Creates a new resource (<c>POST</c> collection endpoint).</summary>
+    Producer = 0,
+
+    /// <summary>Reads or lists resources (<c>GET</c>/<c>HEAD</c>).</summary>
+    Reader = 1,
+
+    /// <summary>Updates or mutates an existing resource (<c>PUT</c>/<c>PATCH</c>).</summary>
+    Mutator = 2,
+
+    /// <summary>Executes a workflow state transition (approve, cancel, refund, finalize, lock, pay, close, publish).</summary>
+    Transition = 3,
+
+    /// <summary>Deletes or archives a resource (<c>DELETE</c> or archive action).</summary>
+    Deleter = 4,
+
+    /// <summary>Consumes stored data to render, export, search, email, or generate PDF/reports (second-order sink candidate).</summary>
+    ConsumerExporter = 5,
+
+    /// <summary>Manages authentication, sessions, roles, permissions, or impersonation.</summary>
+    PrivilegeSession = 6
+}
+
+/// <summary>
+/// Optional explicit resource dependency hint connecting a producer response field to a consumer request field
+/// when naming conventions do not match (for FK-less microservice schemas).
+/// </summary>
+/// <param name="ProducerEndpointId">Producer endpoint identifier (for example <c>POST /api/customers</c>).</param>
+/// <param name="ProducerJsonProperty">JSON property name extracted from the producer's 2xx response (for example <c>id</c>).</param>
+/// <param name="ConsumerEndpointId">Consumer endpoint identifier (for example <c>POST /api/orders</c>).</param>
+/// <param name="ConsumerParameterOrProperty">Route parameter, query parameter, or JSON body property name on the consumer (for example <c>buyerRef</c>).</param>
+public sealed record SecurityResourceFlowLink(
+    string ProducerEndpointId,
+    string ProducerJsonProperty,
+    string ConsumerEndpointId,
+    string ConsumerParameterOrProperty);
+
+/// <summary>
+/// Immutable execution trace of a single HTTP step within a multi-step API flow chain.
+/// </summary>
+/// <param name="StepIndex">Zero-based step position in the flow.</param>
+/// <param name="Method">HTTP method executed.</param>
+/// <param name="RequestUri">Resolved relative request URI.</param>
+/// <param name="Persona">Security persona used for this step.</param>
+/// <param name="RequestBody">Serialized JSON request body, if any.</param>
+/// <param name="StatusCode">Observed HTTP status code.</param>
+/// <param name="ResponseExcerpt">Truncated response body excerpt for diagnostics.</param>
+/// <param name="ChainLabel">Optional semantic label (for example <c>Create</c>, <c>Approve</c>, <c>PostTransitionMutate</c>).</param>
+public sealed record SecurityFlowStepRecord(
+    int StepIndex,
+    string Method,
+    string RequestUri,
+    SecurityPersonaDescriptor Persona,
+    string? RequestBody,
+    int StatusCode,
+    string? ResponseExcerpt,
+    string? ChainLabel = null);
+
+/// <summary>
+/// Deterministic transcript of a multi-step flow chain that triggered a finding, including both the original
+/// sequence and the minimal delta-debugged shrunk reproducer sequence.
+/// </summary>
+public sealed class SecurityFlowTranscript
+{
+    /// <summary>Gets or sets the deterministic RNG seed that produced this flow run.</summary>
+    public ulong Seed { get; init; }
+
+    /// <summary>Gets or sets the chain identifier (for example <c>C1:PostTransitionMutate:/api/orders</c>).</summary>
+    public string ChainName { get; init; } = string.Empty;
+
+    /// <summary>Gets or sets the canonical rule ID triggered by this chain (for example <c>MSEC303</c> or <c>MSEC308</c>).</summary>
+    public string RuleId { get; init; } = MSecurityRuleIds.MSEC303;
+
+    /// <summary>Gets or sets all steps executed in the original failing flow.</summary>
+    public IReadOnlyList<SecurityFlowStepRecord> OriginalSteps { get; init; } = [];
+
+    /// <summary>Gets or sets the minimal subset of steps preserved by the delta-debugging shrinker.</summary>
+    public IReadOnlyList<SecurityFlowStepRecord> MinimalShrunkSteps { get; init; } = [];
+}
+
+/// <summary>
+/// Tracks a stored second-order canary token injected in an earlier API step so downstream consumers/sinks
+/// can attribute second-order explosions back to the exact origin endpoint and field.
+/// </summary>
+/// <param name="CanaryToken">The deterministic canary string injected.</param>
+/// <param name="Kind">Sink class (<c>Ssti</c>, <c>Sql</c>, <c>PdfSsrf</c>, <c>Xss</c>).</param>
+/// <param name="InjectedEndpointId">Endpoint that accepted and stored the canary.</param>
+/// <param name="InjectedField">JSON property or parameter name carrying the canary.</param>
+/// <param name="ResourceId">Optional resource identifier created or updated during injection.</param>
+public sealed record SecondOrderCanaryEntry(
+    string CanaryToken,
+    string Kind,
+    string InjectedEndpointId,
+    string InjectedField,
+    string? ResourceId = null);
+
+/// <summary>
+/// Execution summary returned by an <see cref="ISecurityDeepSimulationModule"/>.
+/// </summary>
+public sealed class SecurityDeepSimulationModuleResult
+{
+    /// <summary>Gets or sets findings discovered by the simulation module.</summary>
+    public IReadOnlyList<MSecurityFinding> Findings { get; init; } = [];
+
+    /// <summary>Gets or sets the number of multi-step flow chains executed.</summary>
+    public int FlowChainsExecuted { get; init; }
+
+    /// <summary>Gets or sets the number of individual HTTP/runtime probes executed.</summary>
+    public int ProbesExecuted { get; init; }
+
+    /// <summary>Gets or sets captured transcripts (original + delta-debugged shrunk steps) for failing flows.</summary>
+    public IReadOnlyList<SecurityFlowTranscript> Transcripts { get; init; } = [];
+}
+
+/// <summary>
+/// Pluggable deep runtime simulation module executed when Nỏ Thần deep simulation mode is enabled.
+/// </summary>
+public interface ISecurityDeepSimulationModule
+{
+    /// <summary>Gets the module diagnostic name.</summary>
+    string Name { get; }
+
+    /// <summary>
+    /// Executes deep runtime simulation checks against the target in-process host.
+    /// </summary>
+    /// <param name="context">Active scenario execution context.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    Task<SecurityDeepSimulationModuleResult> ExecuteAsync(
+        SecurityScenarioContext context,
+        CancellationToken cancellationToken = default);
+}

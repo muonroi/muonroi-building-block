@@ -1,7 +1,9 @@
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Muonroi.SecurityTesting.Internal;
 using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Sandbox;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Hosting;
 
@@ -21,15 +23,18 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     private const string MuonroiExtensionsAssemblyName = "Muonroi.SecurityTesting.Extensions.Muonroi";
     private const string TestcontainersAssemblyName = "Muonroi.SecurityTesting.Testcontainers";
     private const string EnterpriseAssemblyName = "Muonroi.SecurityTesting.Enterprise";
+    private const string DatabaseFallbackReasonPropertyKey = "Muonroi.SecurityTesting.DatabaseFallbackReason";
 
     private readonly SandboxOutboundHttpSpy _outboundHttpSpy = new();
     private readonly SandboxMessageRouterSpy _messageRouterSpy = new();
     private readonly SandboxBackgroundJobSpy _backgroundJobSpy = new();
+    private readonly ThreadSafeSandboxList<MiddlewareLifecycleObservation> _middlewareObservations = new();
     private readonly ConcurrentDictionary<string, object?> _properties = new(StringComparer.OrdinalIgnoreCase);
 
     private SqliteConnection? _sqliteConnection;
     private ISecurityDatabaseContainerHandle? _databaseContainer;
     private string? _containerConnectionString;
+    private string? _resolvedContainerProviderName;
     private IReadOnlyList<Type> _discoveredDbContextTypes = [];
 
     /// <summary>
@@ -59,6 +64,11 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         _properties[SandboxPropertyKeys.ScheduledJobs] = _backgroundJobSpy.ScheduledJobs;
         _properties[SandboxPropertyKeys.MessageRouterSpyInstance] = _messageRouterSpy;
         _properties[SandboxPropertyKeys.BackgroundJobSpyInstance] = _backgroundJobSpy;
+
+        if (options.EnableDeepRuntimeSimulation)
+        {
+            _properties[MiddlewareLifecycleProbe.MiddlewareObservationsPropertyKey] = _middlewareObservations;
+        }
     }
 
     /// <summary>
@@ -150,12 +160,19 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
         EnsureDatabaseInfrastructureStarted();
 
+        IConfiguration? capturedConfiguration = null;
+        builder.ConfigureServices((context, _) =>
+        {
+            capturedConfiguration = context.Configuration;
+        });
+
         if (!string.IsNullOrWhiteSpace(_containerConnectionString))
         {
             string connStr = _containerConnectionString;
-            string dbType = SecurityOptions.DatabaseProvider == SecurityDatabaseProvider.PostgreSqlTestcontainer
-                ? "PostgreSql"
-                : "SqlServer";
+            string dbType = _resolvedContainerProviderName
+                ?? (SecurityOptions.DatabaseProvider == SecurityDatabaseProvider.PostgreSqlTestcontainer
+                    ? "PostgreSql"
+                    : "SqlServer");
 
             builder.ConfigureAppConfiguration((_, configBuilder) =>
             {
@@ -164,7 +181,8 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                     ["ConnectionStrings:DefaultConnection"] = connStr,
                     ["DatabaseConfigs:DbType"] = dbType,
                     ["DatabaseConfigs:ConnectionStrings:PostgreSqlConnectionString"] = connStr,
-                    ["DatabaseConfigs:ConnectionStrings:SqlServerConnectionString"] = connStr
+                    ["DatabaseConfigs:ConnectionStrings:SqlServerConnectionString"] = connStr,
+                    ["DatabaseConfigs:ConnectionStrings:MySqlConnectionString"] = connStr
                 };
                 configBuilder.AddInMemoryCollection(overrides);
             });
@@ -172,6 +190,20 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
         builder.ConfigureTestServices(services =>
         {
+            IConfiguration? effectiveConfiguration = capturedConfiguration ?? TryResolveConfigurationFromServices(services);
+
+            if (SecurityOptions.EnableDeepRuntimeSimulation
+                && SecurityOptions.DatabaseProvider == SecurityDatabaseProvider.UseApplicationDefault
+                && !SecurityOptions.AllowNonLocalDatabase)
+            {
+                EnforceLocalDatabaseGuard(effectiveConfiguration);
+            }
+
+            if (SecurityOptions.DatabaseProvider == SecurityDatabaseProvider.AutoDetectContainer)
+            {
+                StartAutoDetectedDatabaseContainerOrFallback(services, effectiveConfiguration);
+            }
+
             RegisteredHostServiceCatalog catalog = CaptureHostServiceCatalog(services);
             _discoveredDbContextTypes = catalog.DbContextTypes;
             services.RemoveAll<RegisteredHostServiceCatalog>();
@@ -180,6 +212,15 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             ReplaceSandboxInfrastructure(services);
             ApplyHostCustomizers(services);
             ReconfigureDatabaseProviders(services, catalog.DbContextTypes);
+
+            if (SecurityOptions.EnableDeepRuntimeSimulation)
+            {
+                _properties[MiddlewareLifecycleProbe.MiddlewareObservationsPropertyKey] = _middlewareObservations;
+                services.Insert(
+                    0,
+                    ServiceDescriptor.Singleton<IStartupFilter>(
+                        new MiddlewareLifecycleStartupFilter(_middlewareObservations)));
+            }
 
             services.AddMuonroiSecurityTesting();
             services.RemoveAll<MuonroiSecurityTestOptions>();
@@ -191,6 +232,8 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             {
                 TryAutoWireEnterpriseAssembly(services);
             }
+
+            _properties[DiContainerIntegrityAuditor.ServiceDescriptorsPropertyKey] = services.ToList();
         });
     }
 
@@ -270,12 +313,7 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         switch (SecurityOptions.DatabaseProvider)
         {
             case SecurityDatabaseProvider.SqliteInMemory:
-                if (_sqliteConnection is null)
-                {
-                    _sqliteConnection = new SqliteConnection("DataSource=:memory:");
-                    _sqliteConnection.Open();
-                }
-
+                EnsureSqliteConnectionOpened();
                 break;
 
             case SecurityDatabaseProvider.PostgreSqlTestcontainer:
@@ -287,7 +325,17 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 break;
 
             case SecurityDatabaseProvider.UseApplicationDefault:
+            case SecurityDatabaseProvider.AutoDetectContainer:
                 break;
+        }
+    }
+
+    private void EnsureSqliteConnectionOpened()
+    {
+        if (_sqliteConnection is null)
+        {
+            _sqliteConnection = new SqliteConnection("DataSource=:memory:");
+            _sqliteConnection.Open();
         }
     }
 
@@ -311,8 +359,476 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 "Install package 'Muonroi.SecurityTesting.Testcontainers' or configure SecurityOptions.DatabaseContainerProvider to use Testcontainers.");
         }
 
-        _databaseContainer = provider.Start(providerName, imageName);
-        _containerConnectionString = _databaseContainer.ConnectionString;
+        try
+        {
+            _databaseContainer = provider.Start(providerName, imageName);
+            _containerConnectionString = _databaseContainer.ConnectionString;
+            _resolvedContainerProviderName = providerName;
+        }
+        catch (Exception ex) when (SecurityOptions.RequireRealDatabaseContainer)
+        {
+            NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogWarning(
+                ex,
+                "[MuonroiSecurityWebAppFactory] RequireRealDatabaseContainer failed starting '{ProviderName}' container ('{ImageName}'): {Message}",
+                providerName,
+                imageName,
+                ex.Message);
+
+            throw new InvalidOperationException(
+                $"RequireRealDatabaseContainer is enabled, but starting '{providerName}' container ('{imageName}') failed: {ex.Message}",
+                ex);
+        }
+    }
+
+    private void StartAutoDetectedDatabaseContainerOrFallback(
+        IServiceCollection services,
+        IConfiguration? configuration)
+    {
+        if (_databaseContainer is not null || _sqliteConnection is not null)
+        {
+            return;
+        }
+
+        string? detectedProvider = DetectConfiguredDatabaseProvider(services, configuration);
+        if (string.IsNullOrWhiteSpace(detectedProvider))
+        {
+            if (SecurityOptions.RequireRealDatabaseContainer)
+            {
+                throw new InvalidOperationException(
+                    "RequireRealDatabaseContainer is enabled with AutoDetectContainer, but no supported relational database provider (PostgreSql, SqlServer, or MySql) was detected in the application's services or configuration.");
+            }
+
+            EnsureSqliteConnectionOpened();
+            _properties[DatabaseFallbackReasonPropertyKey] =
+                "AutoDetectContainer found no PostgreSql, SqlServer, or MySql provider registration or connection string; fell back to SqliteInMemory.";
+            return;
+        }
+
+        string imageName = detectedProvider switch
+        {
+            "PostgreSql" => SecurityOptions.PostgreSqlContainerImage,
+            "SqlServer" => SecurityOptions.MsSqlContainerImage,
+            "MySql" => SecurityOptions.MySqlContainerImage,
+            _ => SecurityOptions.PostgreSqlContainerImage
+        };
+
+        ISecurityDatabaseContainerProvider? provider = SecurityOptions.DatabaseContainerProvider;
+        if (provider is not null && !provider.CanHandle(detectedProvider))
+        {
+            provider = null;
+        }
+
+        provider ??= TryDiscoverContainerProvider(detectedProvider);
+        if (provider is null)
+        {
+            if (SecurityOptions.RequireRealDatabaseContainer)
+            {
+                throw new InvalidOperationException(
+                    $"RequireRealDatabaseContainer is enabled and detected '{detectedProvider}', but no ISecurityDatabaseContainerProvider capable of provisioning '{detectedProvider}' is installed or configured.");
+            }
+
+            EnsureSqliteConnectionOpened();
+            _properties[DatabaseFallbackReasonPropertyKey] =
+                $"AutoDetectContainer detected '{detectedProvider}', but no ISecurityDatabaseContainerProvider was available; fell back to SqliteInMemory.";
+            return;
+        }
+
+        try
+        {
+            _databaseContainer = provider.Start(detectedProvider, imageName);
+            _containerConnectionString = _databaseContainer.ConnectionString;
+            _resolvedContainerProviderName = detectedProvider;
+        }
+        catch (Exception ex)
+        {
+            NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogWarning(
+                ex,
+                "[MuonroiSecurityWebAppFactory] AutoDetectContainer failed to start '{ProviderName}' container ('{ImageName}'): {Message}",
+                detectedProvider,
+                imageName,
+                ex.Message);
+
+            if (SecurityOptions.RequireRealDatabaseContainer)
+            {
+                throw new InvalidOperationException(
+                    $"RequireRealDatabaseContainer is enabled, but AutoDetectContainer failed to start '{detectedProvider}' container ('{imageName}'): {ex.Message}",
+                    ex);
+            }
+
+            EnsureSqliteConnectionOpened();
+            _properties[DatabaseFallbackReasonPropertyKey] =
+                $"AutoDetectContainer detected '{detectedProvider}', but starting container '{imageName}' failed ({ex.Message}); fell back to SqliteInMemory.";
+        }
+    }
+
+    /// <summary>
+    /// Inspects EF Core <see cref="DbContextOptions"/> / <c>IDbContextOptionsConfiguration&lt;&gt;</c> registrations
+    /// and <see cref="IConfiguration"/> connection strings to detect the target relational database provider
+    /// (<c>"PostgreSql"</c>, <c>"SqlServer"</c>, or <c>"MySql"</c>).
+    /// </summary>
+    /// <param name="services">Application service registrations.</param>
+    /// <param name="configuration">Optional application configuration.</param>
+    /// <returns>The normalized provider key, or <see langword="null"/> when no supported provider is detected.</returns>
+    internal static string? DetectConfiguredDatabaseProvider(
+        IServiceCollection services,
+        IConfiguration? configuration)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        foreach (ServiceDescriptor descriptor in services)
+        {
+            if (descriptor.IsKeyedService)
+            {
+                continue;
+            }
+
+            if (descriptor.ImplementationInstance is DbContextOptions dbContextOptions)
+            {
+                foreach (IDbContextOptionsExtension extension in dbContextOptions.Extensions)
+                {
+                    string? matchedExt = MatchProviderToken(extension.GetType().FullName);
+                    if (matchedExt is not null)
+                    {
+                        return matchedExt;
+                    }
+                }
+            }
+
+            string? matchedService = MatchProviderToken(descriptor.ServiceType.FullName)
+                ?? MatchProviderToken(descriptor.ImplementationType?.FullName)
+                ?? MatchProviderToken(descriptor.ImplementationInstance?.GetType().FullName)
+                ?? MatchProviderToken(descriptor.ImplementationFactory?.Method.DeclaringType?.FullName)
+                ?? MatchProviderToken(descriptor.ImplementationFactory?.Method.Name);
+
+            if (matchedService is not null)
+            {
+                return matchedService;
+            }
+
+            if (descriptor.ImplementationInstance is object instance
+                && descriptor.ServiceType.IsGenericType
+                && descriptor.ServiceType.Name.Contains("IDbContextOptionsConfiguration", StringComparison.Ordinal))
+            {
+                string? matchedConfig = InspectDbContextOptionsConfigurationInstance(instance);
+                if (matchedConfig is not null)
+                {
+                    return matchedConfig;
+                }
+            }
+        }
+
+        if (configuration is null)
+        {
+            return null;
+        }
+
+        string? fromDbType = MatchProviderToken(configuration["DatabaseConfigs:DbType"]);
+        if (fromDbType is not null)
+        {
+            return fromDbType;
+        }
+
+        List<IConfigurationSection> connectionEntries = [];
+        connectionEntries.AddRange(configuration.GetSection("ConnectionStrings").GetChildren());
+        connectionEntries.AddRange(configuration.GetSection("DatabaseConfigs:ConnectionStrings").GetChildren());
+
+        foreach (IConfigurationSection entry in connectionEntries)
+        {
+            if (string.IsNullOrWhiteSpace(entry.Value))
+            {
+                continue;
+            }
+
+            string? matchedValue = MatchProviderToken(entry.Value)
+                ?? MatchConnectionStringHeuristics(entry.Value);
+            if (matchedValue is not null)
+            {
+                return matchedValue;
+            }
+        }
+
+        foreach (IConfigurationSection entry in connectionEntries)
+        {
+            if (string.IsNullOrWhiteSpace(entry.Value))
+            {
+                continue;
+            }
+
+            string? matchedKey = MatchProviderToken(entry.Key);
+            if (matchedKey is not null)
+            {
+                return matchedKey;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Enforces the fail-closed sandbox guard when deep runtime simulation runs with
+    /// <see cref="SecurityDatabaseProvider.UseApplicationDefault"/> and <see cref="MuonroiSecurityTestOptions.AllowNonLocalDatabase"/>
+    /// is <see langword="false"/>, rejecting any configured connection string targeting a non-local remote host.
+    /// </summary>
+    /// <param name="configuration">Application configuration to inspect.</param>
+    internal static void EnforceLocalDatabaseGuard(IConfiguration? configuration)
+    {
+        if (configuration is null)
+        {
+            return;
+        }
+
+        List<IConfigurationSection> sections = [];
+        sections.AddRange(configuration.GetSection("ConnectionStrings").GetChildren());
+        sections.AddRange(configuration.GetSection("DatabaseConfigs:ConnectionStrings").GetChildren());
+
+        foreach (IConfigurationSection entry in sections)
+        {
+            if (string.IsNullOrWhiteSpace(entry.Value))
+            {
+                continue;
+            }
+
+            string host = ExtractConnectionStringHost(entry.Value);
+            if (!IsAllowedLocalHost(host))
+            {
+                throw new InvalidOperationException(
+                    $"Fail-closed deep simulation sandbox guard blocked non-local database connection string '{entry.Key}' targeting host '{host}'. " +
+                    "Use SecurityDatabaseProvider.SqliteInMemory / AutoDetectContainer, point ConnectionStrings to localhost/127.0.0.1/::1/:memory:/(localdb), " +
+                    "or explicitly opt in by setting MuonroiSecurityTestOptions.AllowNonLocalDatabase = true.");
+            }
+        }
+    }
+
+    private static string? InspectDbContextOptionsConfigurationInstance(object instance)
+    {
+        foreach (FieldInfo field in instance.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+        {
+            object? value = field.GetValue(instance);
+            if (value is null)
+            {
+                continue;
+            }
+
+            if (value is Delegate del)
+            {
+                string? matchedDelegate = MatchProviderToken(del.Method.DeclaringType?.FullName)
+                    ?? MatchProviderToken(del.Method.Name)
+                    ?? MatchProviderToken(del.Target?.GetType().FullName);
+                if (matchedDelegate is not null)
+                {
+                    return matchedDelegate;
+                }
+            }
+            else
+            {
+                string? matchedField = MatchProviderToken(value.GetType().FullName);
+                if (matchedField is not null)
+                {
+                    return matchedField;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static string? MatchProviderToken(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        if (text.Contains("Npgsql", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("Postgres", StringComparison.OrdinalIgnoreCase))
+        {
+            return "PostgreSql";
+        }
+
+        if (text.Contains("SqlServer", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("SqlClient", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("MsSql", StringComparison.OrdinalIgnoreCase))
+        {
+            return "SqlServer";
+        }
+
+        if (text.Contains("MySql", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("Pomelo", StringComparison.OrdinalIgnoreCase))
+        {
+            return "MySql";
+        }
+
+        return null;
+    }
+
+    private static string? MatchConnectionStringHeuristics(string connectionString)
+    {
+        if (connectionString.Contains(":memory:", StringComparison.OrdinalIgnoreCase)
+            || connectionString.Contains(".sqlite", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        if (connectionString.Contains("Port=5432", StringComparison.OrdinalIgnoreCase)
+            || (connectionString.Contains("Host=", StringComparison.OrdinalIgnoreCase)
+                && connectionString.Contains("Username=", StringComparison.OrdinalIgnoreCase)))
+        {
+            return "PostgreSql";
+        }
+
+        if (connectionString.Contains("Port=3306", StringComparison.OrdinalIgnoreCase)
+            || (connectionString.Contains("Server=", StringComparison.OrdinalIgnoreCase)
+                && connectionString.Contains("Uid=", StringComparison.OrdinalIgnoreCase)))
+        {
+            return "MySql";
+        }
+
+        if (connectionString.Contains("Initial Catalog=", StringComparison.OrdinalIgnoreCase)
+            || connectionString.Contains("Trusted_Connection=", StringComparison.OrdinalIgnoreCase)
+            || connectionString.Contains("TrustServerCertificate=", StringComparison.OrdinalIgnoreCase)
+            || connectionString.Contains("MultipleActiveResultSets=", StringComparison.OrdinalIgnoreCase)
+            || connectionString.Contains("(localdb)", StringComparison.OrdinalIgnoreCase))
+        {
+            return "SqlServer";
+        }
+
+        return null;
+    }
+
+    private static string ExtractConnectionStringHost(string connectionString)
+    {
+        string trimmed = connectionString.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return string.Empty;
+        }
+
+        if (trimmed.Contains("://", StringComparison.Ordinal)
+            && Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri)
+            && !string.IsNullOrWhiteSpace(uri.Host))
+        {
+            return uri.Host.Trim('[', ']');
+        }
+
+        string[] parts = trimmed.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (string part in parts)
+        {
+            int equalsIndex = part.IndexOf('=');
+            if (equalsIndex <= 0)
+            {
+                continue;
+            }
+
+            string key = part[..equalsIndex].Trim();
+            if (!key.Equals("Host", StringComparison.OrdinalIgnoreCase)
+                && !key.Equals("Server", StringComparison.OrdinalIgnoreCase)
+                && !key.Equals("Data Source", StringComparison.OrdinalIgnoreCase)
+                && !key.Equals("DataSource", StringComparison.OrdinalIgnoreCase)
+                && !key.Equals("Addr", StringComparison.OrdinalIgnoreCase)
+                && !key.Equals("Address", StringComparison.OrdinalIgnoreCase)
+                && !key.Equals("Network Address", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string value = part[(equalsIndex + 1)..].Trim().Trim('"', '\'');
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return string.Empty;
+            }
+
+            if (value.Equals(":memory:", StringComparison.OrdinalIgnoreCase))
+            {
+                return ":memory:";
+            }
+
+            if (value.StartsWith("(localdb)", StringComparison.OrdinalIgnoreCase))
+            {
+                return "(localdb)";
+            }
+
+            if (value.StartsWith("tcp:", StringComparison.OrdinalIgnoreCase)
+                || value.StartsWith("lpc:", StringComparison.OrdinalIgnoreCase))
+            {
+                value = value[4..];
+            }
+            else if (value.StartsWith("np:", StringComparison.OrdinalIgnoreCase))
+            {
+                value = value[3..];
+            }
+
+            int commaIdx = value.IndexOf(',');
+            if (commaIdx >= 0)
+            {
+                value = value[..commaIdx];
+            }
+
+            if (value.StartsWith('['))
+            {
+                int closingBracket = value.IndexOf(']');
+                if (closingBracket > 1)
+                {
+                    return value[1..closingBracket];
+                }
+            }
+
+            if (value.Equals("::1", StringComparison.Ordinal))
+            {
+                return "::1";
+            }
+
+            int firstColon = value.IndexOf(':');
+            int lastColon = value.LastIndexOf(':');
+            if (firstColon > 0 && firstColon == lastColon)
+            {
+                value = value[..firstColon];
+            }
+
+            int backslashIdx = value.IndexOf('\\');
+            if (backslashIdx > 0)
+            {
+                value = value[..backslashIdx];
+            }
+
+            return value.Trim();
+        }
+
+        return string.Empty;
+    }
+
+    private static bool IsAllowedLocalHost(string host)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return true;
+        }
+
+        return host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("127.0.0.1", StringComparison.Ordinal)
+            || host.Equals("::1", StringComparison.Ordinal)
+            || host.Equals("[::1]", StringComparison.Ordinal)
+            || host.Equals(":memory:", StringComparison.OrdinalIgnoreCase)
+            || host.StartsWith("(localdb)", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static IConfiguration? TryResolveConfigurationFromServices(IServiceCollection services)
+    {
+        for (int i = services.Count - 1; i >= 0; i--)
+        {
+            ServiceDescriptor descriptor = services[i];
+            if (descriptor.IsKeyedService)
+            {
+                continue;
+            }
+
+            if (descriptor.ServiceType == typeof(IConfiguration)
+                && descriptor.ImplementationInstance is IConfiguration config)
+            {
+                return config;
+            }
+        }
+
+        return null;
     }
 
     private static ISecurityDatabaseContainerProvider? TryDiscoverContainerProvider(string providerName)
@@ -539,25 +1055,13 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             return;
         }
 
-        if (SecurityOptions.DatabaseProvider == SecurityDatabaseProvider.SqliteInMemory && _sqliteConnection is not null)
-        {
-            MethodInfo? genericHelper = typeof(MuonroiSecurityWebAppFactory<TEntryPoint>).GetMethod(
-                nameof(ReplaceDbContextWithSqlite),
-                BindingFlags.NonPublic | BindingFlags.Static);
-
-            if (genericHelper is not null)
-            {
-                foreach (Type ctxType in dbContextTypes)
-                {
-                    genericHelper.MakeGenericMethod(ctxType).Invoke(null, [services, _sqliteConnection]);
-                }
-            }
-
-            return;
-        }
-
         if (!string.IsNullOrWhiteSpace(_containerConnectionString))
         {
+            string providerName = _resolvedContainerProviderName
+                ?? (SecurityOptions.DatabaseProvider == SecurityDatabaseProvider.PostgreSqlTestcontainer
+                    ? "PostgreSql"
+                    : "SqlServer");
+
             MethodInfo? genericContainerHelper = typeof(MuonroiSecurityWebAppFactory<TEntryPoint>).GetMethod(
                 nameof(ReplaceDbContextWithContainerProvider),
                 BindingFlags.NonPublic | BindingFlags.Static);
@@ -568,7 +1072,24 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 {
                     genericContainerHelper
                         .MakeGenericMethod(ctxType)
-                        .Invoke(null, [services, SecurityOptions.DatabaseProvider, _containerConnectionString]);
+                        .Invoke(null, [services, providerName, _containerConnectionString]);
+                }
+            }
+
+            return;
+        }
+
+        if (_sqliteConnection is not null)
+        {
+            MethodInfo? genericHelper = typeof(MuonroiSecurityWebAppFactory<TEntryPoint>).GetMethod(
+                nameof(ReplaceDbContextWithSqlite),
+                BindingFlags.NonPublic | BindingFlags.Static);
+
+            if (genericHelper is not null)
+            {
+                foreach (Type ctxType in dbContextTypes)
+                {
+                    genericHelper.MakeGenericMethod(ctxType).Invoke(null, [services, _sqliteConnection]);
                 }
             }
         }
@@ -600,11 +1121,11 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
     private static void ReplaceDbContextWithContainerProvider<TDbContext>(
         IServiceCollection services,
-        SecurityDatabaseProvider provider,
+        string providerName,
         string connectionString)
         where TDbContext : DbContext
     {
-        MethodInfo? providerExtension = FindRelationalUseExtension(provider);
+        MethodInfo? providerExtension = FindRelationalUseExtension(providerName);
         if (providerExtension is null)
         {
             return;
@@ -638,42 +1159,52 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         services.TryAddScoped<TDbContext>();
     }
 
-    private static MethodInfo? FindRelationalUseExtension(SecurityDatabaseProvider provider)
+    private static MethodInfo? FindRelationalUseExtension(string providerName)
     {
-        (string AssemblyName, string TypeName, string MethodName) target = provider switch
+        (string AssemblyName, string TypeName, string MethodName)[] candidates = providerName switch
         {
-            SecurityDatabaseProvider.PostgreSqlTestcontainer => (
-                "Npgsql.EntityFrameworkCore.PostgreSQL",
-                "Microsoft.EntityFrameworkCore.NpgsqlDbContextOptionsBuilderExtensions",
-                "UseNpgsql"),
-            SecurityDatabaseProvider.MsSqlTestcontainer => (
-                "Microsoft.EntityFrameworkCore.SqlServer",
-                "Microsoft.EntityFrameworkCore.SqlServerDbContextOptionsExtensions",
-                "UseSqlServer"),
-            _ => (string.Empty, string.Empty, string.Empty)
+            "PostgreSql" =>
+            [
+                ("Npgsql.EntityFrameworkCore.PostgreSQL", "Microsoft.EntityFrameworkCore.NpgsqlDbContextOptionsBuilderExtensions", "UseNpgsql")
+            ],
+            "SqlServer" =>
+            [
+                ("Microsoft.EntityFrameworkCore.SqlServer", "Microsoft.EntityFrameworkCore.SqlServerDbContextOptionsExtensions", "UseSqlServer")
+            ],
+            "MySql" =>
+            [
+                ("Pomelo.EntityFrameworkCore.MySql", "Microsoft.EntityFrameworkCore.MySqlDbContextOptionsBuilderExtensions", "UseMySql"),
+                ("MySql.EntityFrameworkCore", "Microsoft.EntityFrameworkCore.MySQLDbContextOptionsExtensions", "UseMySQL")
+            ],
+            _ => []
         };
 
-        if (string.IsNullOrEmpty(target.TypeName))
+        foreach ((string assemblyName, string typeName, string methodName) in candidates)
         {
-            return null;
+            Assembly? asm = AppDomain.CurrentDomain.GetAssemblies()
+                .FirstOrDefault(a => string.Equals(a.GetName().Name, assemblyName, StringComparison.OrdinalIgnoreCase));
+
+            Type? extType = asm?.GetType(typeName, throwOnError: false);
+            if (extType is null)
+            {
+                continue;
+            }
+
+            MethodInfo? match = extType.GetMethods(BindingFlags.Public | BindingFlags.Static)
+                .FirstOrDefault(m =>
+                    string.Equals(m.Name, methodName, StringComparison.Ordinal)
+                    && !m.IsGenericMethodDefinition
+                    && m.GetParameters().Length >= 2
+                    && m.GetParameters()[0].ParameterType == typeof(DbContextOptionsBuilder)
+                    && m.GetParameters()[1].ParameterType == typeof(string));
+
+            if (match is not null)
+            {
+                return match;
+            }
         }
 
-        Assembly? asm = AppDomain.CurrentDomain.GetAssemblies()
-            .FirstOrDefault(a => string.Equals(a.GetName().Name, target.AssemblyName, StringComparison.OrdinalIgnoreCase));
-
-        Type? extType = asm?.GetType(target.TypeName, throwOnError: false);
-        if (extType is null)
-        {
-            return null;
-        }
-
-        return extType.GetMethods(BindingFlags.Public | BindingFlags.Static)
-            .FirstOrDefault(m =>
-                string.Equals(m.Name, target.MethodName, StringComparison.Ordinal)
-                && !m.IsGenericMethodDefinition
-                && m.GetParameters().Length >= 2
-                && m.GetParameters()[0].ParameterType == typeof(DbContextOptionsBuilder)
-                && m.GetParameters()[1].ParameterType == typeof(string));
+        return null;
     }
 
     private static void RemoveExistingDbContextOptions<TDbContext>(IServiceCollection services)

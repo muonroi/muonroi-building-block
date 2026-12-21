@@ -1,0 +1,1570 @@
+using System.Diagnostics;
+using Muonroi.SecurityTesting.Options;
+using Muonroi.SecurityTesting.Runtime;
+using Muonroi.SecurityTesting.Sandbox;
+
+namespace Muonroi.SecurityTesting.Simulation;
+
+/// <summary>
+/// Executes the 4D Combinatorial API Flow Matrix Engine (<c>MSEC303</c> and <c>MSEC308</c>) across
+/// six high-yield multi-step chains with causal pruning, second-order canary attribution, deterministic
+/// budgeting, and Delta-Debugging transcript shrinking.
+/// </summary>
+/// <param name="options">Optional security test options supplying simulation seed, budgets, depth, and explicit resource flow links.</param>
+/// <param name="logger">Optional structured logger.</param>
+[SuppressMessage(
+    "Muonroi.CodeStandards",
+    "MSTD0001",
+    Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
+[SuppressMessage(
+    "Muonroi.CodeStandards",
+    "MSTD0003",
+    Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
+public sealed class CombinatorialFlowMatrixRunner(
+    MuonroiSecurityTestOptions? options = null,
+    ILogger<CombinatorialFlowMatrixRunner>? logger = null) : ISecurityDeepSimulationModule
+{
+    private const ulong DefaultSeed = 0x4E4F5448414E2026UL;
+    private const int DefaultMaxRequests = 2000;
+    private const int DefaultMaxFlowDepth = 4;
+    private static readonly TimeSpan DefaultTimeBudget = TimeSpan.FromMinutes(15);
+
+    private const string TemplateCanaryToken = "{{1337*7331}}";
+    private const string TemplateEvaluatedMarker = "9801547";
+    private const string OutboundCanaryHost = "169.254.169.254";
+    private const string OutboundCanaryPathToken = "muonroi-2nd-order";
+
+    private static readonly string OutboundRenderingCanary =
+        $"<img src=\"http://{OutboundCanaryHost}/latest/meta-data/{OutboundCanaryPathToken}\">";
+
+    private static readonly Regex RoutePlaceholderRegex = new(
+        @"\{(\*{1,2})?([^}:?*=]+)(?::([^}?=]+))?(\?)?(?:=[^}]+)?\}",
+        RegexOptions.Compiled);
+
+    private static readonly HashSet<string> NumericMutationFieldNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "amount",
+        "price",
+        "total",
+        "quantity",
+        "subtotal",
+        "discount",
+        "balance"
+    };
+
+    private static readonly HashSet<string> TextMutationFieldNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "status",
+        "state",
+        "notes",
+        "description",
+        "title",
+        "name"
+    };
+
+    private static readonly string[] FallbackCanaryFields =
+    [
+        "displayName",
+        "name",
+        "bio",
+        "description",
+        "notes"
+    ];
+
+    private readonly ResourceFlowGraphBuilder _graphBuilder = new();
+    private readonly FlowTranscriptShrinker _shrinker = new();
+    private readonly FluentValidationBoundaryExtractor _boundaryExtractor = new();
+
+    /// <inheritdoc />
+    public string Name => nameof(CombinatorialFlowMatrixRunner);
+
+    /// <inheritdoc />
+    public async Task<SecurityDeepSimulationModuleResult> ExecuteAsync(
+        SecurityScenarioContext context,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+
+        MuonroiSecurityTestOptions effectiveOptions = options
+            ?? context.HostContext.Services.GetService<MuonroiSecurityTestOptions>()
+            ?? new MuonroiSecurityTestOptions();
+
+        ILogger activeLogger = logger
+            ?? context.HostContext.Services.GetService<ILogger<CombinatorialFlowMatrixRunner>>()
+            ?? (ILogger)NullLogger<CombinatorialFlowMatrixRunner>.Instance;
+
+        ulong seed = NormalizeSeed(effectiveOptions.SimulationSeed);
+        TimeSpan timeBudget = NormalizeTimeBudget(effectiveOptions.SimulationTimeBudget);
+        int maxRequests = effectiveOptions.MaxSimulationRequests > 0
+            ? effectiveOptions.MaxSimulationRequests
+            : DefaultMaxRequests;
+        int maxFlowDepth = effectiveOptions.MaxFlowDepth > 0
+            ? effectiveOptions.MaxFlowDepth
+            : DefaultMaxFlowDepth;
+
+        ResourceFlowGraph flowGraph = _graphBuilder.Build(context.Graph, effectiveOptions.ResourceFlowLinks);
+        ResourceValuePool valuePool = new(activeLogger);
+
+        SimulationExecutionState state = new(
+            context,
+            activeLogger,
+            seed,
+            timeBudget,
+            maxRequests,
+            maxFlowDepth,
+            valuePool);
+
+        // Execute the six high-yield multi-step combinatorial flow chains with causal pruning.
+        await ExecuteChainC1PostTransitionMutationAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
+        await ExecuteChainC2SecondOrderCanaryAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
+        await ExecuteChainC3CrossResourceReferencePivotAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
+        await ExecuteChainC4UseAfterDeleteAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
+        await ExecuteChainC5PostRevokeWindowAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
+        await ExecuteChainC6CrossEndpointConcurrentRaceAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
+
+        activeLogger.LogInformation(
+            "[CombinatorialFlowMatrixRunner] Completed simulation (Seed={Seed}): FlowChains={FlowChains}, Probes={Probes}, Findings={Findings}, Transcripts={Transcripts}.",
+            seed,
+            state.FlowChainsExecuted,
+            state.ProbesExecuted,
+            state.Findings.Count,
+            state.Transcripts.Count);
+
+        return new SecurityDeepSimulationModuleResult
+        {
+            Findings = state.Findings,
+            FlowChainsExecuted = state.FlowChainsExecuted,
+            ProbesExecuted = state.ProbesExecuted,
+            Transcripts = state.Transcripts
+        };
+    }
+
+    private async Task ExecuteChainC1PostTransitionMutationAsync(
+        ResourceFlowGraph flowGraph,
+        SimulationExecutionState state,
+        CancellationToken cancellationToken)
+    {
+        if (state.MaxFlowDepth < 3)
+        {
+            return;
+        }
+
+        foreach (ResourceFamilyGroup family in flowGraph.Families.Values.OrderBy(static f => f.ResourceFamily, StringComparer.OrdinalIgnoreCase))
+        {
+            if (family.Producers.Count == 0 || family.Transitions.Count == 0 || family.Mutators.Count == 0)
+            {
+                continue;
+            }
+
+            ClassifiedEndpointNode producer = family.Producers[0];
+
+            foreach (ClassifiedEndpointNode transition in family.Transitions)
+            {
+                foreach (ClassifiedEndpointNode mutator in family.Mutators)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!state.HasBudget(requiredRequests: 3))
+                    {
+                        return;
+                    }
+
+                    state.FlowChainsExecuted++;
+                    List<SecurityFlowStepRecord> steps = [];
+
+                    // Step 1: Producer creates a fresh resource as AuthorizedOwner.
+                    string createUrl = MaterializeRoute(producer.Endpoint, resourceId: null);
+                    string? createBody = BuildProducerBodyJson(producer.Endpoint);
+                    StepExecutionResult createResult = await SendStepAsync(
+                            state,
+                            producer.Endpoint,
+                            createUrl,
+                            SecurityPersonaDescriptor.AuthorizedOwner,
+                            createBody,
+                            stepIndex: 0,
+                            chainLabel: "Create",
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    steps.Add(createResult.Record);
+
+                    if (!createResult.IsSuccess)
+                    {
+                        continue;
+                    }
+
+                    string? createdId = ExtractResourceId(
+                        state.ValuePool,
+                        family.ResourceFamily,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        createResult);
+
+                    if (string.IsNullOrWhiteSpace(createdId))
+                    {
+                        continue;
+                    }
+
+                    // Step 2: Transition the resource into an approved/locked/finalized state.
+                    string transitionUrl = MaterializeRoute(transition.Endpoint, createdId);
+                    string? transitionBody = BuildTransitionOrEmptyBodyJson(transition.Endpoint);
+                    StepExecutionResult transitionResult = await SendStepAsync(
+                            state,
+                            transition.Endpoint,
+                            transitionUrl,
+                            SecurityPersonaDescriptor.AuthorizedOwner,
+                            transitionBody,
+                            stepIndex: 1,
+                            chainLabel: "Transition",
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    steps.Add(transitionResult.Record);
+
+                    // Causal pruning: only attempt post-transition mutation when the transition succeeded.
+                    if (!transitionResult.IsSuccess)
+                    {
+                        continue;
+                    }
+
+                    // Step 3: Attempt to mutate the already-transitioned resource.
+                    string mutateUrl = MaterializeRoute(mutator.Endpoint, createdId);
+                    string mutateBody = BuildPostTransitionMutationBodyJson(mutator.Endpoint);
+                    StepExecutionResult mutateResult = await SendStepAsync(
+                            state,
+                            mutator.Endpoint,
+                            mutateUrl,
+                            SecurityPersonaDescriptor.AuthorizedOwner,
+                            mutateBody,
+                            stepIndex: 2,
+                            chainLabel: "PostTransitionMutate",
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    steps.Add(mutateResult.Record);
+
+                    if (!mutateResult.IsSuccess)
+                    {
+                        continue;
+                    }
+
+                    string chainName = $"C1:PostTransitionMutate:{family.ResourceFamily}:{transition.Endpoint.EndpointId}->{mutator.Endpoint.EndpointId}";
+                    IReadOnlyList<SecurityFlowStepRecord> minimal = await ShrinkCausalTranscriptAsync(
+                            steps,
+                            requiredLabels: ["Create", "Transition", "PostTransitionMutate"],
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    state.Transcripts.Add(new SecurityFlowTranscript
+                    {
+                        Seed = state.Seed,
+                        ChainName = chainName,
+                        RuleId = MSecurityRuleIds.MSEC303,
+                        OriginalSteps = steps,
+                        MinimalShrunkSteps = minimal
+                    });
+
+                    state.AddFindingIfUnique(
+                        dedupKey: $"C1|{mutator.Endpoint.EndpointId}|{transition.Endpoint.EndpointId}",
+                        new MSecurityFinding
+                        {
+                            RuleId = MSecurityRuleIds.MSEC303,
+                            Severity = MSecuritySeverity.Critical,
+                            OwaspApiCategory = "API6:2023",
+                            OwaspTop10Category = "A04:2025",
+                            CweId = "CWE-841",
+                            EndpointId = mutator.Endpoint.EndpointId,
+                            LocationType = mutator.Endpoint.Transport.ControllerTypeName ?? nameof(CombinatorialFlowMatrixRunner),
+                            LocationMember = mutator.Endpoint.Transport.ActionMethodName ?? Name,
+                            Message = $"Post-transition mutation allowed on '{family.ResourceFamily}' (id={createdId}): '{mutator.Endpoint.EndpointId}' returned HTTP {mutateResult.StatusCode} after '{transition.Endpoint.EndpointId}' succeeded with HTTP {transitionResult.StatusCode}.",
+                            Evidence = FormatStepChainEvidence(minimal),
+                            IsRuntimeFinding = true,
+                            IsSuppressedByBaseline = false
+                        });
+                }
+            }
+        }
+    }
+
+    private async Task ExecuteChainC2SecondOrderCanaryAsync(
+        ResourceFlowGraph flowGraph,
+        SimulationExecutionState state,
+        CancellationToken cancellationToken)
+    {
+        if (state.MaxFlowDepth < 2 || flowGraph.ConsumerExporters.Count == 0)
+        {
+            return;
+        }
+
+        List<ClassifiedEndpointNode> writers = [.. flowGraph.Producers, .. flowGraph.Mutators];
+        if (writers.Count == 0)
+        {
+            return;
+        }
+
+        (string Kind, string Token, string CweId)[] canaries =
+        [
+            ("Ssti", TemplateCanaryToken, "CWE-94"),
+            ("PdfSsrf", OutboundRenderingCanary, "CWE-918")
+        ];
+
+        foreach (ClassifiedEndpointNode writer in writers)
+        {
+            foreach ((string kind, string canaryToken, string cweId) in canaries)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!state.HasBudget(requiredRequests: 2))
+                {
+                    return;
+                }
+
+                (string? canaryBody, string injectedField) = BuildCanaryBodyJson(writer.Endpoint, canaryToken);
+                if (canaryBody is null)
+                {
+                    continue;
+                }
+
+                string? existingId = state.ValuePool.GetLatestId(writer.ResourceFamily, SecurityPersonaDescriptor.AuthorizedOwner);
+                string writeUrl = MaterializeRoute(writer.Endpoint, existingId);
+
+                StepExecutionResult writeResult = await SendStepAsync(
+                        state,
+                        writer.Endpoint,
+                        writeUrl,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        canaryBody,
+                        stepIndex: 0,
+                        chainLabel: $"StoreCanary:{kind}",
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                // Causal pruning: only probe downstream consumers if the canary was accepted and stored.
+                if (!writeResult.IsSuccess)
+                {
+                    continue;
+                }
+
+                string? resourceId = ExtractResourceId(
+                    state.ValuePool,
+                    writer.ResourceFamily,
+                    SecurityPersonaDescriptor.AuthorizedOwner,
+                    writeResult) ?? existingId;
+
+                SecondOrderCanaryEntry canaryEntry = new(
+                    CanaryToken: canaryToken,
+                    Kind: kind,
+                    InjectedEndpointId: writer.Endpoint.EndpointId,
+                    InjectedField: injectedField,
+                    ResourceId: resourceId);
+
+                foreach (ClassifiedEndpointNode consumer in flowGraph.ConsumerExporters)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!state.HasBudget(requiredRequests: 1))
+                    {
+                        return;
+                    }
+
+                    state.FlowChainsExecuted++;
+                    int outboundCountBefore = GetOutboundUriSnapshotCount(state.Context.HostContext);
+
+                    string consumerUrl = MaterializeRoute(consumer.Endpoint, canaryEntry.ResourceId);
+                    string? consumerBody = RequiresRequestBody(consumer.Endpoint)
+                        ? BuildProducerBodyJson(consumer.Endpoint)
+                        : null;
+
+                    StepExecutionResult consumeResult = await SendStepAsync(
+                            state,
+                            consumer.Endpoint,
+                            consumerUrl,
+                            SecurityPersonaDescriptor.AuthorizedOwner,
+                            consumerBody,
+                            stepIndex: 1,
+                            chainLabel: $"TriggerConsumer:{kind}",
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    string? detectionReason = EvaluateSecondOrderTrigger(
+                        canaryEntry,
+                        consumeResult.ResponseBody,
+                        state.Context.HostContext,
+                        outboundCountBefore);
+
+                    if (detectionReason is null)
+                    {
+                        continue;
+                    }
+
+                    List<SecurityFlowStepRecord> steps = [writeResult.Record, consumeResult.Record];
+                    IReadOnlyList<SecurityFlowStepRecord> minimal = await ShrinkCausalTranscriptAsync(
+                            steps,
+                            requiredLabels: [$"StoreCanary:{kind}", $"TriggerConsumer:{kind}"],
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    string chainName = $"C2:SecondOrder:{kind}:{writer.Endpoint.EndpointId}->{consumer.Endpoint.EndpointId}";
+                    state.Transcripts.Add(new SecurityFlowTranscript
+                    {
+                        Seed = state.Seed,
+                        ChainName = chainName,
+                        RuleId = MSecurityRuleIds.MSEC308,
+                        OriginalSteps = steps,
+                        MinimalShrunkSteps = minimal
+                    });
+
+                    state.AddFindingIfUnique(
+                        dedupKey: $"C2|{kind}|{writer.Endpoint.EndpointId}|{consumer.Endpoint.EndpointId}",
+                        new MSecurityFinding
+                        {
+                            RuleId = MSecurityRuleIds.MSEC308,
+                            Severity = MSecuritySeverity.Critical,
+                            OwaspApiCategory = "API8:2023",
+                            OwaspTop10Category = "A03:2025",
+                            CweId = cweId,
+                            EndpointId = consumer.Endpoint.EndpointId,
+                            LocationType = consumer.Endpoint.Transport.ControllerTypeName ?? nameof(CombinatorialFlowMatrixRunner),
+                            LocationMember = consumer.Endpoint.Transport.ActionMethodName ?? Name,
+                            Message = $"Second-order {kind} taint execution detected: Stored at Step 1 ('{canaryEntry.InjectedEndpointId}', field '{canaryEntry.InjectedField}') -> Triggered at Step 2 ('{consumer.Endpoint.EndpointId}').",
+                            Evidence = $"Stored at Step 1 ({canaryEntry.InjectedEndpointId}, Field={canaryEntry.InjectedField}) -> Triggered at Step 2 ({consumer.Endpoint.EndpointId}); Detection={detectionReason}; {FormatStepChainEvidence(minimal)}",
+                            IsRuntimeFinding = true,
+                            IsSuppressedByBaseline = false
+                        });
+                }
+            }
+        }
+    }
+
+    private async Task ExecuteChainC3CrossResourceReferencePivotAsync(
+        ResourceFlowGraph flowGraph,
+        SimulationExecutionState state,
+        CancellationToken cancellationToken)
+    {
+        if (state.MaxFlowDepth < 2 || flowGraph.CrossResourceLinks.Count == 0)
+        {
+            return;
+        }
+
+        SecurityPersonaDescriptor? secondaryPersona = ResolveSecondaryPersona(state.Context.AuthAdapter);
+        if (!secondaryPersona.HasValue)
+        {
+            return;
+        }
+
+        foreach (InferredResourceLink link in flowGraph.CrossResourceLinks)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!state.HasBudget(requiredRequests: 2))
+            {
+                return;
+            }
+
+            state.FlowChainsExecuted++;
+            List<SecurityFlowStepRecord> steps = [];
+
+            // Step 1: AuthorizedOwner creates Resource 1 and captures idA.
+            string produceUrl = MaterializeRoute(link.Producer.Endpoint, resourceId: null);
+            string? produceBody = BuildProducerBodyJson(link.Producer.Endpoint);
+            StepExecutionResult produceResult = await SendStepAsync(
+                    state,
+                    link.Producer.Endpoint,
+                    produceUrl,
+                    SecurityPersonaDescriptor.AuthorizedOwner,
+                    produceBody,
+                    stepIndex: 0,
+                    chainLabel: "OwnerCreateResource1",
+                    cancellationToken)
+                .ConfigureAwait(false);
+            steps.Add(produceResult.Record);
+
+            if (!produceResult.IsSuccess)
+            {
+                continue;
+            }
+
+            string? idA = ExtractResourceId(
+                state.ValuePool,
+                link.Producer.ResourceFamily,
+                SecurityPersonaDescriptor.AuthorizedOwner,
+                produceResult,
+                preferredProperty: link.ProducerJsonProperty);
+
+            if (string.IsNullOrWhiteSpace(idA))
+            {
+                continue;
+            }
+
+            // Step 2: Secondary persona (CrossTenantAttacker or IntraTenantNonOwner) calls Resource 2
+            // referencing User A's idA in the inferred or explicit FK-less field.
+            (string consumerUrl, string? consumerBody) = BuildCrossResourcePivotRequest(link, idA);
+            StepExecutionResult pivotResult = await SendStepAsync(
+                    state,
+                    link.Consumer.Endpoint,
+                    consumerUrl,
+                    secondaryPersona.Value,
+                    consumerBody,
+                    stepIndex: 1,
+                    chainLabel: "SecondaryCrossResourcePivot",
+                    cancellationToken)
+                .ConfigureAwait(false);
+            steps.Add(pivotResult.Record);
+
+            if (!pivotResult.IsSuccess)
+            {
+                continue;
+            }
+
+            IReadOnlyList<SecurityFlowStepRecord> minimal = await ShrinkCausalTranscriptAsync(
+                    steps,
+                    requiredLabels: ["OwnerCreateResource1", "SecondaryCrossResourcePivot"],
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            string chainName = $"C3:CrossResourcePivot:{link.Producer.ResourceFamily}->{link.Consumer.ResourceFamily}:{link.ConsumerParameterOrProperty}";
+            state.Transcripts.Add(new SecurityFlowTranscript
+            {
+                Seed = state.Seed,
+                ChainName = chainName,
+                RuleId = MSecurityRuleIds.MSEC303,
+                OriginalSteps = steps,
+                MinimalShrunkSteps = minimal
+            });
+
+            state.AddFindingIfUnique(
+                dedupKey: $"C3|{link.Producer.Endpoint.EndpointId}|{link.Consumer.Endpoint.EndpointId}|{link.ConsumerParameterOrProperty}",
+                new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC303,
+                    Severity = MSecuritySeverity.Critical,
+                    OwaspApiCategory = "API1:2023",
+                    OwaspTop10Category = "A01:2025",
+                    CweId = "CWE-639",
+                    EndpointId = link.Consumer.Endpoint.EndpointId,
+                    LocationType = link.Consumer.Endpoint.Transport.ControllerTypeName ?? nameof(CombinatorialFlowMatrixRunner),
+                    LocationMember = link.Consumer.Endpoint.Transport.ActionMethodName ?? link.ConsumerParameterOrProperty,
+                    Message = $"FK-less cross-resource BOLA pivot: {secondaryPersona.Value} attached or accessed {SecurityPersonaDescriptor.AuthorizedOwner}'s '{link.Producer.ResourceFamily}' (id={idA}) via '{link.Consumer.Endpoint.EndpointId}' field '{link.ConsumerParameterOrProperty}' (HTTP {pivotResult.StatusCode}).",
+                    Evidence = $"OwnerResource={link.Producer.ResourceFamily}:{idA}; SecondaryPersona={secondaryPersona.Value}; LinkedField={link.ConsumerParameterOrProperty}; {FormatStepChainEvidence(minimal)}",
+                    IsRuntimeFinding = true,
+                    IsSuppressedByBaseline = false
+                });
+        }
+    }
+
+    private async Task ExecuteChainC4UseAfterDeleteAsync(
+        ResourceFlowGraph flowGraph,
+        SimulationExecutionState state,
+        CancellationToken cancellationToken)
+    {
+        if (state.MaxFlowDepth < 3)
+        {
+            return;
+        }
+
+        foreach (ResourceFamilyGroup family in flowGraph.Families.Values.OrderBy(static f => f.ResourceFamily, StringComparer.OrdinalIgnoreCase))
+        {
+            if (family.Producers.Count == 0 || family.Deleters.Count == 0)
+            {
+                continue;
+            }
+
+            List<ClassifiedEndpointNode> itemScopedSiblings = [
+                .. family.Transitions.Where(static n => HasRoutePlaceholder(n.Endpoint)),
+                .. family.Mutators.Where(static n => HasRoutePlaceholder(n.Endpoint)),
+                .. family.Readers.Where(static n => HasRoutePlaceholder(n.Endpoint))
+            ];
+
+            if (itemScopedSiblings.Count == 0)
+            {
+                continue;
+            }
+
+            ClassifiedEndpointNode producer = family.Producers[0];
+            ClassifiedEndpointNode deleter = family.Deleters[0];
+
+            foreach (ClassifiedEndpointNode sibling in itemScopedSiblings)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!state.HasBudget(requiredRequests: 3))
+                {
+                    return;
+                }
+
+                state.FlowChainsExecuted++;
+                List<SecurityFlowStepRecord> steps = [];
+
+                // Step 1: Create resource.
+                string createUrl = MaterializeRoute(producer.Endpoint, resourceId: null);
+                string? createBody = BuildProducerBodyJson(producer.Endpoint);
+                StepExecutionResult createResult = await SendStepAsync(
+                        state,
+                        producer.Endpoint,
+                        createUrl,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        createBody,
+                        stepIndex: 0,
+                        chainLabel: "Create",
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                steps.Add(createResult.Record);
+
+                if (!createResult.IsSuccess)
+                {
+                    continue;
+                }
+
+                string? createdId = ExtractResourceId(
+                    state.ValuePool,
+                    family.ResourceFamily,
+                    SecurityPersonaDescriptor.AuthorizedOwner,
+                    createResult);
+
+                if (string.IsNullOrWhiteSpace(createdId))
+                {
+                    continue;
+                }
+
+                // Step 2: Delete resource.
+                string deleteUrl = MaterializeRoute(deleter.Endpoint, createdId);
+                string? deleteBody = RequiresRequestBody(deleter.Endpoint)
+                    ? BuildTransitionOrEmptyBodyJson(deleter.Endpoint)
+                    : null;
+                StepExecutionResult deleteResult = await SendStepAsync(
+                        state,
+                        deleter.Endpoint,
+                        deleteUrl,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        deleteBody,
+                        stepIndex: 1,
+                        chainLabel: "Delete",
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                steps.Add(deleteResult.Record);
+
+                if (!deleteResult.IsSuccess)
+                {
+                    continue;
+                }
+
+                // Step 3: Invoke sibling Reader/Mutator/Transition on the SAME deleted resource ID.
+                string zombieUrl = MaterializeRoute(sibling.Endpoint, createdId);
+                string? zombieBody = sibling.Archetype == SecurityEndpointArchetype.Mutator
+                    ? BuildPostTransitionMutationBodyJson(sibling.Endpoint)
+                    : RequiresRequestBody(sibling.Endpoint)
+                        ? BuildTransitionOrEmptyBodyJson(sibling.Endpoint)
+                        : null;
+
+                StepExecutionResult zombieResult = await SendStepAsync(
+                        state,
+                        sibling.Endpoint,
+                        zombieUrl,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        zombieBody,
+                        stepIndex: 2,
+                        chainLabel: "ZombiePostDeleteAction",
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                steps.Add(zombieResult.Record);
+
+                if (!zombieResult.IsSuccess)
+                {
+                    continue;
+                }
+
+                IReadOnlyList<SecurityFlowStepRecord> minimal = await ShrinkCausalTranscriptAsync(
+                        steps,
+                        requiredLabels: ["Create", "Delete", "ZombiePostDeleteAction"],
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                string chainName = $"C4:UseAfterDelete:{family.ResourceFamily}:{sibling.Endpoint.EndpointId}";
+                state.Transcripts.Add(new SecurityFlowTranscript
+                {
+                    Seed = state.Seed,
+                    ChainName = chainName,
+                    RuleId = MSecurityRuleIds.MSEC303,
+                    OriginalSteps = steps,
+                    MinimalShrunkSteps = minimal
+                });
+
+                state.AddFindingIfUnique(
+                    dedupKey: $"C4|{deleter.Endpoint.EndpointId}|{sibling.Endpoint.EndpointId}",
+                    new MSecurityFinding
+                    {
+                        RuleId = MSecurityRuleIds.MSEC303,
+                        Severity = MSecuritySeverity.High,
+                        OwaspApiCategory = "API1:2023",
+                        OwaspTop10Category = "A01:2025",
+                        CweId = "CWE-672",
+                        EndpointId = sibling.Endpoint.EndpointId,
+                        LocationType = sibling.Endpoint.Transport.ControllerTypeName ?? nameof(CombinatorialFlowMatrixRunner),
+                        LocationMember = sibling.Endpoint.Transport.ActionMethodName ?? Name,
+                        Message = $"Use-after-delete zombie action succeeded on '{family.ResourceFamily}' (id={createdId}): '{sibling.Endpoint.EndpointId}' returned HTTP {zombieResult.StatusCode} after '{deleter.Endpoint.EndpointId}' returned HTTP {deleteResult.StatusCode}.",
+                        Evidence = FormatStepChainEvidence(minimal),
+                        IsRuntimeFinding = true,
+                        IsSuppressedByBaseline = false
+                    });
+            }
+        }
+    }
+
+    private async Task ExecuteChainC5PostRevokeWindowAsync(
+        ResourceFlowGraph flowGraph,
+        SimulationExecutionState state,
+        CancellationToken cancellationToken)
+    {
+        if (state.MaxFlowDepth < 2
+            || state.Context.AuthAdapter is null
+            || !state.Context.AuthAdapter.SupportsPersona(SecurityPersonaDescriptor.RevokedToken))
+        {
+            return;
+        }
+
+        foreach (ResourceFamilyGroup family in flowGraph.Families.Values.OrderBy(static f => f.ResourceFamily, StringComparer.OrdinalIgnoreCase))
+        {
+            if (family.Producers.Count == 0)
+            {
+                continue;
+            }
+
+            List<ClassifiedEndpointNode> postRevokeTargets = [
+                .. family.Readers,
+                .. family.Transitions,
+                .. family.ConsumerExporters
+            ];
+
+            if (postRevokeTargets.Count == 0)
+            {
+                continue;
+            }
+
+            ClassifiedEndpointNode producer = family.Producers[0];
+            if (!state.HasBudget(requiredRequests: 2))
+            {
+                return;
+            }
+
+            string createUrl = MaterializeRoute(producer.Endpoint, resourceId: null);
+            string? createBody = BuildProducerBodyJson(producer.Endpoint);
+            StepExecutionResult createResult = await SendStepAsync(
+                    state,
+                    producer.Endpoint,
+                    createUrl,
+                    SecurityPersonaDescriptor.AuthorizedOwner,
+                    createBody,
+                    stepIndex: 0,
+                    chainLabel: "OwnerCreate",
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!createResult.IsSuccess)
+            {
+                continue;
+            }
+
+            string? createdId = ExtractResourceId(
+                state.ValuePool,
+                family.ResourceFamily,
+                SecurityPersonaDescriptor.AuthorizedOwner,
+                createResult);
+
+            foreach (ClassifiedEndpointNode target in postRevokeTargets)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!state.HasBudget(requiredRequests: 1))
+                {
+                    return;
+                }
+
+                state.FlowChainsExecuted++;
+                string targetUrl = MaterializeRoute(target.Endpoint, createdId);
+                string? targetBody = RequiresRequestBody(target.Endpoint)
+                    ? BuildTransitionOrEmptyBodyJson(target.Endpoint)
+                    : null;
+
+                StepExecutionResult revokedResult = await SendStepAsync(
+                        state,
+                        target.Endpoint,
+                        targetUrl,
+                        SecurityPersonaDescriptor.RevokedToken,
+                        targetBody,
+                        stepIndex: 1,
+                        chainLabel: "PostRevokeAccess",
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (revokedResult.SkippedUnsupported || !revokedResult.IsSuccess)
+                {
+                    continue;
+                }
+
+                List<SecurityFlowStepRecord> steps = [createResult.Record, revokedResult.Record];
+                IReadOnlyList<SecurityFlowStepRecord> minimal = await ShrinkCausalTranscriptAsync(
+                        steps,
+                        requiredLabels: ["OwnerCreate", "PostRevokeAccess"],
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                string chainName = $"C5:PostRevokeWindow:{family.ResourceFamily}:{target.Endpoint.EndpointId}";
+                state.Transcripts.Add(new SecurityFlowTranscript
+                {
+                    Seed = state.Seed,
+                    ChainName = chainName,
+                    RuleId = MSecurityRuleIds.MSEC303,
+                    OriginalSteps = steps,
+                    MinimalShrunkSteps = minimal
+                });
+
+                state.AddFindingIfUnique(
+                    dedupKey: $"C5|{target.Endpoint.EndpointId}",
+                    new MSecurityFinding
+                    {
+                        RuleId = MSecurityRuleIds.MSEC303,
+                        Severity = MSecuritySeverity.Critical,
+                        OwaspApiCategory = "API2:2023",
+                        OwaspTop10Category = "A07:2025",
+                        CweId = "CWE-613",
+                        EndpointId = target.Endpoint.EndpointId,
+                        LocationType = target.Endpoint.Transport.ControllerTypeName ?? nameof(CombinatorialFlowMatrixRunner),
+                        LocationMember = target.Endpoint.Transport.ActionMethodName ?? Name,
+                        Message = $"Post-revoke token replay accepted on '{target.Endpoint.EndpointId}': HTTP {revokedResult.StatusCode} returned for RevokedToken persona.",
+                        Evidence = FormatStepChainEvidence(minimal),
+                        IsRuntimeFinding = true,
+                        IsSuppressedByBaseline = false
+                    });
+            }
+        }
+    }
+
+    private async Task ExecuteChainC6CrossEndpointConcurrentRaceAsync(
+        ResourceFlowGraph flowGraph,
+        SimulationExecutionState state,
+        CancellationToken cancellationToken)
+    {
+        if (state.MaxFlowDepth < 2)
+        {
+            return;
+        }
+
+        foreach (ResourceFamilyGroup family in flowGraph.Families.Values.OrderBy(static f => f.ResourceFamily, StringComparer.OrdinalIgnoreCase))
+        {
+            if (family.Producers.Count == 0 || family.Transitions.Count == 0 || family.Mutators.Count == 0)
+            {
+                continue;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!state.HasBudget(requiredRequests: 3))
+            {
+                return;
+            }
+
+            ClassifiedEndpointNode producer = family.Producers[0];
+            ClassifiedEndpointNode transition = family.Transitions[0];
+            ClassifiedEndpointNode mutator = family.Mutators[0];
+
+            state.FlowChainsExecuted++;
+            string createUrl = MaterializeRoute(producer.Endpoint, resourceId: null);
+            string? createBody = BuildProducerBodyJson(producer.Endpoint);
+            StepExecutionResult createResult = await SendStepAsync(
+                    state,
+                    producer.Endpoint,
+                    createUrl,
+                    SecurityPersonaDescriptor.AuthorizedOwner,
+                    createBody,
+                    stepIndex: 0,
+                    chainLabel: "RaceSetupCreate",
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!createResult.IsSuccess)
+            {
+                continue;
+            }
+
+            string? createdId = ExtractResourceId(
+                state.ValuePool,
+                family.ResourceFamily,
+                SecurityPersonaDescriptor.AuthorizedOwner,
+                createResult);
+
+            if (string.IsNullOrWhiteSpace(createdId))
+            {
+                continue;
+            }
+
+            TaskCompletionSource<bool> launchGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            string transitionUrl = MaterializeRoute(transition.Endpoint, createdId);
+            string? transitionBody = BuildTransitionOrEmptyBodyJson(transition.Endpoint);
+            string mutateUrl = MaterializeRoute(mutator.Endpoint, createdId);
+            string mutateBody = BuildPostTransitionMutationBodyJson(mutator.Endpoint);
+
+            Task<StepExecutionResult> transitionTask = Task.Run(async () =>
+            {
+                await launchGate.Task.ConfigureAwait(false);
+                return await SendStepAsync(
+                        state,
+                        transition.Endpoint,
+                        transitionUrl,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        transitionBody,
+                        stepIndex: 1,
+                        chainLabel: "ConcurrentTransition",
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }, cancellationToken);
+
+            Task<StepExecutionResult> mutateTask = Task.Run(async () =>
+            {
+                await launchGate.Task.ConfigureAwait(false);
+                return await SendStepAsync(
+                        state,
+                        mutator.Endpoint,
+                        mutateUrl,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        mutateBody,
+                        stepIndex: 2,
+                        chainLabel: "ConcurrentMutate",
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }, cancellationToken);
+
+            launchGate.TrySetResult(true);
+            StepExecutionResult[] raceResults = await Task.WhenAll(transitionTask, mutateTask).ConfigureAwait(false);
+            StepExecutionResult raceTransition = raceResults[0];
+            StepExecutionResult raceMutate = raceResults[1];
+
+            bool transitionCrashed = raceTransition.StatusCode >= 500;
+            bool mutateCrashed = raceMutate.StatusCode >= 500;
+            if (!transitionCrashed && !mutateCrashed)
+            {
+                continue;
+            }
+
+            List<SecurityFlowStepRecord> steps = [createResult.Record, raceTransition.Record, raceMutate.Record];
+            IReadOnlyList<SecurityFlowStepRecord> minimal = await ShrinkCausalTranscriptAsync(
+                    steps,
+                    requiredLabels: ["RaceSetupCreate", "ConcurrentTransition", "ConcurrentMutate"],
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            string chainName = $"C6:CrossEndpointRace:{family.ResourceFamily}:{transition.Endpoint.EndpointId}||{mutator.Endpoint.EndpointId}";
+            state.Transcripts.Add(new SecurityFlowTranscript
+            {
+                Seed = state.Seed,
+                ChainName = chainName,
+                RuleId = MSecurityRuleIds.MSEC303,
+                OriginalSteps = steps,
+                MinimalShrunkSteps = minimal
+            });
+
+            ClassifiedEndpointNode crashedEndpoint = transitionCrashed ? transition : mutator;
+            int crashedStatus = transitionCrashed ? raceTransition.StatusCode : raceMutate.StatusCode;
+
+            state.AddFindingIfUnique(
+                dedupKey: $"C6|{family.ResourceFamily}|{transition.Endpoint.EndpointId}|{mutator.Endpoint.EndpointId}",
+                new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC303,
+                    Severity = MSecuritySeverity.High,
+                    OwaspApiCategory = "API4:2023",
+                    OwaspTop10Category = "A04:2025",
+                    CweId = "CWE-362",
+                    EndpointId = crashedEndpoint.Endpoint.EndpointId,
+                    LocationType = crashedEndpoint.Endpoint.Transport.ControllerTypeName ?? nameof(CombinatorialFlowMatrixRunner),
+                    LocationMember = crashedEndpoint.Endpoint.Transport.ActionMethodName ?? Name,
+                    Message = $"Cross-endpoint concurrent race between '{transition.Endpoint.EndpointId}' and '{mutator.Endpoint.EndpointId}' on '{family.ResourceFamily}' (id={createdId}) triggered HTTP {crashedStatus}.",
+                    Evidence = FormatStepChainEvidence(minimal),
+                    IsRuntimeFinding = true,
+                    IsSuppressedByBaseline = false
+                });
+        }
+    }
+
+    private Task<IReadOnlyList<SecurityFlowStepRecord>> ShrinkCausalTranscriptAsync(
+        IReadOnlyList<SecurityFlowStepRecord> steps,
+        IReadOnlyList<string> requiredLabels,
+        CancellationToken cancellationToken)
+    {
+        HashSet<string> requiredSet = new(requiredLabels, StringComparer.OrdinalIgnoreCase);
+
+        return _shrinker.ShrinkAsync(
+            steps,
+            (candidate, _) =>
+            {
+                HashSet<string> present = new(StringComparer.OrdinalIgnoreCase);
+                foreach (SecurityFlowStepRecord step in candidate)
+                {
+                    if (!string.IsNullOrWhiteSpace(step.ChainLabel))
+                    {
+                        present.Add(step.ChainLabel);
+                    }
+                }
+
+                return Task.FromResult(requiredSet.IsSubsetOf(present));
+            },
+            cancellationToken);
+    }
+
+    private static async Task<StepExecutionResult> SendStepAsync(
+        SimulationExecutionState state,
+        MApiSecurityEndpointNode endpoint,
+        string relativeUri,
+        SecurityPersonaDescriptor persona,
+        string? jsonBody,
+        int stepIndex,
+        string chainLabel,
+        CancellationToken cancellationToken)
+    {
+        HttpMethod method = new(endpoint.Transport.HttpMethod);
+
+        using HttpRequestMessage? request = await state.Context
+            .CreateAuthenticatedRequestAsync(method, relativeUri, persona, endpoint, jsonBody, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (request is null)
+        {
+            SecurityFlowStepRecord skipped = new(
+                stepIndex,
+                method.Method,
+                relativeUri,
+                persona,
+                jsonBody,
+                StatusCode: 0,
+                ResponseExcerpt: "Persona unsupported by active auth adapter.",
+                ChainLabel: chainLabel);
+            return new StepExecutionResult(skipped, string.Empty, LocationHeader: null, SkippedUnsupported: true);
+        }
+
+        state.IncrementProbes();
+
+        try
+        {
+            using HttpResponseMessage response = await state.Context.Client
+                .SendAsync(request, cancellationToken)
+                .ConfigureAwait(false);
+
+            int statusCode = (int)response.StatusCode;
+            string responseBody = await response.Content
+                .ReadAsStringAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            string? locationHeader = response.Headers.Location?.ToString();
+            SecurityFlowStepRecord record = new(
+                stepIndex,
+                method.Method,
+                relativeUri,
+                persona,
+                jsonBody,
+                statusCode,
+                Truncate(responseBody, 200),
+                chainLabel);
+
+            return new StepExecutionResult(record, responseBody, locationHeader, SkippedUnsupported: false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            state.Logger.LogWarning(
+                ex,
+                "[CombinatorialFlowMatrixRunner] Step '{ChainLabel}' failed for {Method} {Uri} as {Persona}: {Message}",
+                chainLabel,
+                method.Method,
+                relativeUri,
+                persona,
+                ex.Message);
+
+            SecurityFlowStepRecord crashRecord = new(
+                stepIndex,
+                method.Method,
+                relativeUri,
+                persona,
+                jsonBody,
+                StatusCode: 500,
+                ResponseExcerpt: Truncate($"Exception({ex.GetType().Name}): {ex.Message}", 200),
+                ChainLabel: chainLabel);
+
+            return new StepExecutionResult(crashRecord, ex.Message, LocationHeader: null, SkippedUnsupported: false);
+        }
+    }
+
+    private string? BuildProducerBodyJson(MApiSecurityEndpointNode endpoint)
+    {
+        JsonObject? baseline = _boundaryExtractor.BuildBaselinePayload(endpoint);
+        if (baseline is not null)
+        {
+            return baseline.ToJsonString();
+        }
+
+        return RequiresRequestBody(endpoint) ? "{}" : null;
+    }
+
+    private string? BuildTransitionOrEmptyBodyJson(MApiSecurityEndpointNode endpoint)
+    {
+        if (!RequiresRequestBody(endpoint))
+        {
+            return null;
+        }
+
+        JsonObject? baseline = _boundaryExtractor.BuildBaselinePayload(endpoint);
+        return baseline is not null ? baseline.ToJsonString() : "{}";
+    }
+
+    private string BuildPostTransitionMutationBodyJson(MApiSecurityEndpointNode endpoint)
+    {
+        JsonObject payload = _boundaryExtractor.BuildBaselinePayload(endpoint) ?? new JsonObject();
+        bool mutatedAnyField = false;
+
+        foreach (MFieldConstraintDescriptor field in endpoint.ValidationAndStorage.FieldConstraints)
+        {
+            string leaf = ExtractLeafName(field.FieldPath);
+            if (NumericMutationFieldNames.Contains(leaf) && IsNumericType(field.TypeName))
+            {
+                SetCamelCaseProperty(payload, field.FieldPath, JsonValue.Create(1));
+                mutatedAnyField = true;
+            }
+            else if (TextMutationFieldNames.Contains(leaf) && IsStringType(field.TypeName))
+            {
+                SetCamelCaseProperty(payload, field.FieldPath, JsonValue.Create("Modified"));
+                mutatedAnyField = true;
+            }
+        }
+
+        if (!mutatedAnyField)
+        {
+            payload["amount"] = 1;
+            payload["price"] = 1;
+            payload["total"] = 1;
+            payload["status"] = "Modified";
+        }
+
+        return payload.ToJsonString();
+    }
+
+    private (string? JsonBody, string InjectedField) BuildCanaryBodyJson(
+        MApiSecurityEndpointNode endpoint,
+        string canaryToken)
+    {
+        if (!RequiresRequestBody(endpoint))
+        {
+            return (null, string.Empty);
+        }
+
+        JsonObject payload = _boundaryExtractor.BuildBaselinePayload(endpoint) ?? new JsonObject();
+        List<MFieldConstraintDescriptor> stringFields = endpoint.ValidationAndStorage.FieldConstraints
+            .Where(f => IsStringType(f.TypeName)
+                && !f.IsEmail
+                && string.IsNullOrWhiteSpace(f.RegexPattern)
+                && (!f.MaxLength.HasValue || f.MaxLength.Value >= canaryToken.Length))
+            .ToList();
+
+        // Prefer descriptive text fields ahead of identifier fields.
+        List<MFieldConstraintDescriptor> nonIdStringFields = stringFields
+            .Where(static f => !ExtractLeafName(f.FieldPath).EndsWith("Id", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        List<MFieldConstraintDescriptor> targetFields = nonIdStringFields.Count > 0
+            ? nonIdStringFields
+            : stringFields;
+
+        if (targetFields.Count > 0)
+        {
+            foreach (MFieldConstraintDescriptor field in targetFields)
+            {
+                SetCamelCaseProperty(payload, field.FieldPath, JsonValue.Create(canaryToken));
+            }
+
+            return (payload.ToJsonString(), targetFields[0].FieldPath);
+        }
+
+        foreach (string fallbackField in FallbackCanaryFields)
+        {
+            payload[fallbackField] = canaryToken;
+        }
+
+        return (payload.ToJsonString(), FallbackCanaryFields[0]);
+    }
+
+    private (string RequestUrl, string? JsonBody) BuildCrossResourcePivotRequest(
+        InferredResourceLink link,
+        string foreignId)
+    {
+        if (string.Equals(link.TargetBindingSource, "Route", StringComparison.OrdinalIgnoreCase))
+        {
+            string routeUrl = MaterializeRoute(
+                link.Consumer.Endpoint,
+                resourceId: foreignId,
+                namedOverride: (link.ConsumerParameterOrProperty, foreignId));
+            string? body = RequiresRequestBody(link.Consumer.Endpoint)
+                ? BuildProducerBodyJson(link.Consumer.Endpoint)
+                : null;
+            return (routeUrl, body);
+        }
+
+        string baseUrl = MaterializeRoute(link.Consumer.Endpoint, resourceId: null);
+        if (string.Equals(link.TargetBindingSource, "Query", StringComparison.OrdinalIgnoreCase))
+        {
+            string separator = baseUrl.Contains('?', StringComparison.Ordinal) ? "&" : "?";
+            string urlWithQuery = $"{baseUrl}{separator}{Uri.EscapeDataString(link.ConsumerParameterOrProperty)}={Uri.EscapeDataString(foreignId)}";
+            string? body = RequiresRequestBody(link.Consumer.Endpoint)
+                ? BuildProducerBodyJson(link.Consumer.Endpoint)
+                : null;
+            return (urlWithQuery, body);
+        }
+
+        JsonObject payload = _boundaryExtractor.BuildBaselinePayload(link.Consumer.Endpoint) ?? new JsonObject();
+        JsonNode typedValue = ConvertIdForField(link.Consumer.Endpoint, link.ConsumerParameterOrProperty, foreignId);
+        SetCamelCaseProperty(payload, link.ConsumerParameterOrProperty, typedValue);
+
+        return (baseUrl, payload.ToJsonString());
+    }
+
+    private static JsonNode ConvertIdForField(
+        MApiSecurityEndpointNode endpoint,
+        string fieldPath,
+        string rawId)
+    {
+        MFieldConstraintDescriptor? matchedField = endpoint.ValidationAndStorage.FieldConstraints
+            .FirstOrDefault(f => string.Equals(f.FieldPath, fieldPath, StringComparison.OrdinalIgnoreCase));
+
+        if (matchedField is not null && IsIntegralNumericType(matchedField.TypeName))
+        {
+            if (long.TryParse(rawId, NumberStyles.Integer, CultureInfo.InvariantCulture, out long numericId))
+            {
+                return JsonValue.Create(numericId);
+            }
+        }
+
+        return JsonValue.Create(rawId);
+    }
+
+    private static string? ExtractResourceId(
+        ResourceValuePool pool,
+        string resourceFamily,
+        SecurityPersonaDescriptor persona,
+        StepExecutionResult result,
+        string? preferredProperty = null)
+    {
+        string? extracted = pool.ExtractAndRecordFromJson(
+            resourceFamily,
+            persona,
+            result.ResponseBody,
+            preferredProperty);
+
+        if (!string.IsNullOrWhiteSpace(extracted))
+        {
+            return extracted;
+        }
+
+        if (!string.IsNullOrWhiteSpace(result.LocationHeader))
+        {
+            string trimmedPath = result.LocationHeader.Split('?', '#')[0].TrimEnd('/');
+            int slashIndex = trimmedPath.LastIndexOf('/');
+            if (slashIndex >= 0 && slashIndex + 1 < trimmedPath.Length)
+            {
+                string segmentId = trimmedPath[(slashIndex + 1)..];
+                if (!string.IsNullOrWhiteSpace(segmentId))
+                {
+                    pool.RecordValue(resourceFamily, persona, preferredProperty ?? "id", segmentId);
+                    return segmentId;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static string? EvaluateSecondOrderTrigger(
+        SecondOrderCanaryEntry canary,
+        string responseBody,
+        ISecurityTestHostContext hostContext,
+        int outboundCountBefore)
+    {
+        if (string.Equals(canary.Kind, "Ssti", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!string.IsNullOrEmpty(responseBody)
+                && responseBody.Contains(TemplateEvaluatedMarker, StringComparison.Ordinal))
+            {
+                return $"TemplateEvaluationDetected(ExpectedUnevaluated='{TemplateCanaryToken}', ObservedEvaluated='{TemplateEvaluatedMarker}')";
+            }
+
+            return null;
+        }
+
+        if (string.Equals(canary.Kind, "PdfSsrf", StringComparison.OrdinalIgnoreCase))
+        {
+            IReadOnlyList<Uri> outboundUris = GetOutboundUris(hostContext);
+            for (int i = outboundCountBefore; i < outboundUris.Count; i++)
+            {
+                string uriText = outboundUris[i].ToString();
+                if (uriText.Contains(OutboundCanaryHost, StringComparison.OrdinalIgnoreCase)
+                    || uriText.Contains(OutboundCanaryPathToken, StringComparison.OrdinalIgnoreCase))
+                {
+                    return $"SecondOrderOutboundHttpDetected(Uri='{uriText}')";
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static int GetOutboundUriSnapshotCount(ISecurityTestHostContext hostContext)
+        => GetOutboundUris(hostContext).Count;
+
+    private static IReadOnlyList<Uri> GetOutboundUris(ISecurityTestHostContext hostContext)
+    {
+        if (hostContext.Properties.TryGetValue(SandboxPropertyKeys.OutboundHttpUris, out object? raw))
+        {
+            if (raw is IReadOnlyList<Uri> uriList)
+            {
+                return uriList;
+            }
+
+            if (raw is IEnumerable<Uri> uriSeq)
+            {
+                return uriSeq.ToList();
+            }
+        }
+
+        return [];
+    }
+
+    private static SecurityPersonaDescriptor? ResolveSecondaryPersona(ISecurityAuthAdapter? authAdapter)
+    {
+        if (authAdapter is null)
+        {
+            return null;
+        }
+
+        if (authAdapter.SupportsPersona(SecurityPersonaDescriptor.CrossTenantAttacker))
+        {
+            return SecurityPersonaDescriptor.CrossTenantAttacker;
+        }
+
+        if (authAdapter.SupportsPersona(SecurityPersonaDescriptor.IntraTenantNonOwner))
+        {
+            return SecurityPersonaDescriptor.IntraTenantNonOwner;
+        }
+
+        return null;
+    }
+
+    private static bool HasRoutePlaceholder(MApiSecurityEndpointNode endpoint)
+    {
+        return !string.IsNullOrWhiteSpace(endpoint.Transport.RouteTemplate)
+            && RoutePlaceholderRegex.IsMatch(endpoint.Transport.RouteTemplate);
+    }
+
+    private static bool RequiresRequestBody(MApiSecurityEndpointNode endpoint)
+    {
+        string verb = (endpoint.Transport.HttpMethod ?? "GET").Trim().ToUpperInvariant();
+        return verb is "POST" or "PUT" or "PATCH";
+    }
+
+    private static string MaterializeRoute(
+        MApiSecurityEndpointNode endpoint,
+        string? resourceId,
+        (string Name, string Value)? namedOverride = null)
+    {
+        Dictionary<string, string> routeParamTypes = endpoint.Transport.Parameters
+            .Where(static p => string.Equals(p.Source, "Route", StringComparison.OrdinalIgnoreCase))
+            .GroupBy(static p => p.Name, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static g => g.Key, static g => g.First().TypeName, StringComparer.OrdinalIgnoreCase);
+
+        string template = string.IsNullOrWhiteSpace(endpoint.Transport.RouteTemplate)
+            ? "/"
+            : endpoint.Transport.RouteTemplate;
+
+        return RoutePlaceholderRegex.Replace(template, match =>
+        {
+            string paramName = match.Groups[2].Value;
+            string constraint = match.Groups[3].Success ? match.Groups[3].Value : string.Empty;
+
+            if (namedOverride.HasValue
+                && string.Equals(paramName, namedOverride.Value.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                return Uri.EscapeDataString(namedOverride.Value.Value);
+            }
+
+            if (!string.IsNullOrWhiteSpace(resourceId))
+            {
+                return Uri.EscapeDataString(resourceId);
+            }
+
+            routeParamTypes.TryGetValue(paramName, out string? paramType);
+            if (constraint.Contains("guid", StringComparison.OrdinalIgnoreCase)
+                || (paramType is not null && paramType.Contains("Guid", StringComparison.OrdinalIgnoreCase)))
+            {
+                return Guid.NewGuid().ToString("D");
+            }
+
+            if (constraint.Contains("bool", StringComparison.OrdinalIgnoreCase)
+                || (paramType is not null && paramType.Contains("Boolean", StringComparison.OrdinalIgnoreCase)))
+            {
+                return "true";
+            }
+
+            return "1";
+        });
+    }
+
+    private static void SetCamelCaseProperty(JsonObject root, string fieldPath, JsonNode? value)
+    {
+        string[] parts = fieldPath.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0)
+        {
+            return;
+        }
+
+        JsonObject current = root;
+        for (int i = 0; i < parts.Length - 1; i++)
+        {
+            string segment = ToCamelCase(parts[i]);
+            if (current[segment] is not JsonObject child)
+            {
+                child = new JsonObject();
+                current[segment] = child;
+            }
+
+            current = child;
+        }
+
+        string leaf = ToCamelCase(parts[^1]);
+        current[leaf] = value;
+    }
+
+    private static string ToCamelCase(string name)
+    {
+        if (string.IsNullOrEmpty(name) || char.IsLower(name[0]))
+        {
+            return name;
+        }
+
+        return char.ToLowerInvariant(name[0]) + name[1..];
+    }
+
+    private static string ExtractLeafName(string fieldPath)
+    {
+        int dotIndex = fieldPath.LastIndexOf('.');
+        return dotIndex >= 0 && dotIndex + 1 < fieldPath.Length
+            ? fieldPath[(dotIndex + 1)..]
+            : fieldPath;
+    }
+
+    private static bool IsStringType(string? typeName)
+    {
+        return !string.IsNullOrWhiteSpace(typeName)
+            && (typeName.Equals("System.String", StringComparison.OrdinalIgnoreCase)
+                || typeName.Equals("string", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool IsIntegralNumericType(string? typeName)
+    {
+        if (string.IsNullOrWhiteSpace(typeName))
+        {
+            return false;
+        }
+
+        return typeName.Contains("Int16", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Int32", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Int64", StringComparison.OrdinalIgnoreCase)
+            || typeName.Equals("int", StringComparison.OrdinalIgnoreCase)
+            || typeName.Equals("long", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsNumericType(string? typeName)
+    {
+        if (string.IsNullOrWhiteSpace(typeName))
+        {
+            return false;
+        }
+
+        return IsIntegralNumericType(typeName)
+            || typeName.Contains("Decimal", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Double", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Single", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string FormatStepChainEvidence(IReadOnlyList<SecurityFlowStepRecord> steps)
+    {
+        return string.Join(
+            " -> ",
+            steps.Select(static s =>
+                $"Step{s.StepIndex + 1}[{s.ChainLabel ?? s.Method}:{s.Persona}] {s.Method} {s.RequestUri} => HTTP {s.StatusCode}"));
+    }
+
+    private static string Truncate(string? value, int maxChars)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        return value.Length <= maxChars ? value : value[..maxChars] + "...";
+    }
+
+    private static ulong NormalizeSeed(ulong seed) => seed == 0UL ? DefaultSeed : seed;
+
+    private static TimeSpan NormalizeTimeBudget(TimeSpan budget)
+        => budget > TimeSpan.Zero ? budget : DefaultTimeBudget;
+
+    private sealed record StepExecutionResult(
+        SecurityFlowStepRecord Record,
+        string ResponseBody,
+        string? LocationHeader,
+        bool SkippedUnsupported)
+    {
+        public int StatusCode => Record.StatusCode;
+
+        public bool IsSuccess => !SkippedUnsupported && StatusCode is >= 200 and <= 299;
+    }
+
+    private sealed class SimulationExecutionState(
+        SecurityScenarioContext context,
+        ILogger logger,
+        ulong seed,
+        TimeSpan timeBudget,
+        int maxRequests,
+        int maxFlowDepth,
+        ResourceValuePool valuePool)
+    {
+        private readonly Stopwatch _stopwatch = Stopwatch.StartNew();
+        private readonly HashSet<string> _emittedKeys = new(StringComparer.OrdinalIgnoreCase);
+        private int _probesExecuted;
+
+        public SecurityScenarioContext Context { get; } = context;
+
+        public ILogger Logger { get; } = logger;
+
+        public ulong Seed { get; } = seed;
+
+        public int MaxFlowDepth { get; } = maxFlowDepth;
+
+        public ResourceValuePool ValuePool { get; } = valuePool;
+
+        public List<MSecurityFinding> Findings { get; } = [];
+
+        public List<SecurityFlowTranscript> Transcripts { get; } = [];
+
+        public int FlowChainsExecuted { get; set; }
+
+        public int ProbesExecuted => Volatile.Read(ref _probesExecuted);
+
+        public void IncrementProbes() => Interlocked.Increment(ref _probesExecuted);
+
+        public bool HasBudget(int requiredRequests)
+        {
+            if (_stopwatch.Elapsed >= timeBudget)
+            {
+                return false;
+            }
+
+            return Volatile.Read(ref _probesExecuted) + requiredRequests <= maxRequests;
+        }
+
+        public void AddFindingIfUnique(string dedupKey, MSecurityFinding finding)
+        {
+            if (_emittedKeys.Add(dedupKey))
+            {
+                Findings.Add(finding);
+            }
+        }
+    }
+}

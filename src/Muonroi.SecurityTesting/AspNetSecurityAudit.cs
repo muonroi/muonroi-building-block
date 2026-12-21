@@ -38,6 +38,34 @@ public static class AspNetSecurityAudit
     }
 
     /// <summary>
+    /// Boots <typeparamref name="TEntryPoint"/> in-process with deep runtime simulation enabled
+    /// (<see cref="MuonroiSecurityTestOptions.EnableDeepRuntimeSimulation"/> defaulted to <see langword="true"/> and
+    /// <see cref="MuonroiSecurityTestOptions.Profile"/> defaulted to <see cref="SecurityAuditProfile.StandardAspNetCore"/>),
+    /// executes the full security and deep simulation audit, and returns the consolidated <see cref="MSecurityAuditReport"/>.
+    /// </summary>
+    /// <typeparam name="TEntryPoint">ASP.NET Core entry point or startup type (for example <c>Program</c>).</typeparam>
+    /// <param name="configure">Optional callback to customize <see cref="MuonroiSecurityTestOptions"/> after deep-simulation defaults are applied.</param>
+    /// <param name="configureTestServices">Optional callback to register or override services in the in-process test host.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The consolidated <see cref="MSecurityAuditReport"/>.</returns>
+    public static Task<MSecurityAuditReport> RunDeepSimulationAsync<TEntryPoint>(
+        Action<MuonroiSecurityTestOptions>? configure = null,
+        Action<IServiceCollection>? configureTestServices = null,
+        CancellationToken cancellationToken = default)
+        where TEntryPoint : class
+    {
+        return RunAsync<TEntryPoint>(
+            options =>
+            {
+                options.EnableDeepRuntimeSimulation = true;
+                options.Profile = SecurityAuditProfile.StandardAspNetCore;
+                configure?.Invoke(options);
+            },
+            configureTestServices,
+            cancellationToken);
+    }
+
+    /// <summary>
     /// Executes <see cref="RunAsync{TEntryPoint}"/> and throws <see cref="SecurityAuditFailedException"/>
     /// if the resulting report contains any unsuppressed blocking findings.
     /// </summary>

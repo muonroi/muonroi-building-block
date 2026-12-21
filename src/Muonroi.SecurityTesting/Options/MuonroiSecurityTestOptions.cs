@@ -23,7 +23,14 @@ public enum SecurityDatabaseProvider
     /// <summary>
     /// Retains the target application's existing database provider registrations unchanged.
     /// </summary>
-    UseApplicationDefault = 3
+    UseApplicationDefault = 3,
+
+    /// <summary>
+    /// Automatically detects the target application's configured EF Core or ADO.NET relational database provider
+    /// (<c>Npgsql</c>/<c>PostgreSql</c>, <c>SqlServer</c>, or <c>MySql</c>/<c>Pomelo</c>) and provisions the matching
+    /// ephemeral Docker container via <see cref="ISecurityDatabaseContainerProvider"/>.
+    /// </summary>
+    AutoDetectContainer = 4
 }
 
 /// <summary>
@@ -210,4 +217,80 @@ public sealed class MuonroiSecurityTestOptions
     /// Defaults to <see langword="false"/>.
     /// </summary>
     public bool EnforceStrictSecurityHeaders { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether Nỏ Thần deep runtime simulation modules
+    /// (<c>MSEC301</c>–<c>MSEC308</c>) and pipeline lifecycle instrumentation are enabled.
+    /// Defaults to <see langword="false"/>.
+    /// </summary>
+    public bool EnableDeepRuntimeSimulation { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether <see cref="SecurityDatabaseProvider.AutoDetectContainer"/>
+    /// (and container providers) must fail fast with <see cref="InvalidOperationException"/> when no matching
+    /// <see cref="ISecurityDatabaseContainerProvider"/> is available or Docker cannot start, rather than falling back to SQLite.
+    /// Defaults to <see langword="false"/>.
+    /// </summary>
+    public bool RequireRealDatabaseContainer { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether deep runtime simulation is permitted to run against a non-local
+    /// database connection string when <see cref="DatabaseProvider"/> is <see cref="SecurityDatabaseProvider.UseApplicationDefault"/>.
+    /// Defaults to <see langword="false"/> (fail-closed sandbox guard).
+    /// </summary>
+    public bool AllowNonLocalDatabase { get; set; }
+
+    /// <summary>
+    /// Gets or sets the deterministic PRNG seed governing combinatorial deep simulation flows.
+    /// Defaults to <c>0x4E4F5448414E2026UL</c>.
+    /// </summary>
+    public ulong SimulationSeed { get; set; } = 0x4E4F5448414E2026UL;
+
+    /// <summary>
+    /// Gets or sets the wall-clock execution budget for deep runtime simulation.
+    /// Defaults to 15 minutes.
+    /// </summary>
+    public TimeSpan SimulationTimeBudget { get; set; } = TimeSpan.FromMinutes(15);
+
+    /// <summary>
+    /// Gets or sets the maximum number of HTTP requests executed during deep runtime simulation.
+    /// Defaults to <c>2000</c>.
+    /// </summary>
+    public int MaxSimulationRequests { get; set; } = 2000;
+
+    /// <summary>
+    /// Gets or sets the maximum multi-step chain depth explored by combinatorial API flow simulation.
+    /// Defaults to <c>4</c>.
+    /// </summary>
+    public int MaxFlowDepth { get; set; } = 4;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether <c>InsideOutDifferentialOracle</c> (<c>MSEC304</c>)
+    /// flags <c>4xx</c>/<c>5xx</c> responses missing a JSON or ProblemDetails <c>Content-Type</c>.
+    /// Defaults to <see langword="false"/>.
+    /// </summary>
+    public bool EnableStrictRestContractChecks { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional file path where the deep simulation resource/flow graph artifact will be written.
+    /// </summary>
+    public string? GraphOutputPath { get; set; }
+
+    /// <summary>
+    /// Gets the list of explicit <see cref="SecurityResourceFlowLink"/> hints connecting producer response fields
+    /// to consumer parameters when FK-less schemas cannot be linked by naming convention.
+    /// </summary>
+    public IList<SecurityResourceFlowLink> ResourceFlowLinks { get; } = [];
+
+    /// <summary>
+    /// Gets the list of custom <see cref="ISecurityDeepSimulationModule"/> modules executed when
+    /// <see cref="EnableDeepRuntimeSimulation"/> is enabled.
+    /// </summary>
+    public IList<ISecurityDeepSimulationModule> CustomSimulationModules { get; } = [];
+
+    /// <summary>
+    /// Gets or sets the Docker image used when auto-detected or configured for a MySQL database container.
+    /// Defaults to <c>mysql:8.4</c>.
+    /// </summary>
+    public string MySqlContainerImage { get; set; } = "mysql:8.4";
 }

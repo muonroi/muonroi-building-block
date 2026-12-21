@@ -1,0 +1,886 @@
+using System.Net.Http.Headers;
+using Muonroi.SecurityTesting.Hosting;
+using Muonroi.SecurityTesting.Options;
+
+namespace Muonroi.SecurityTesting.Mesh;
+
+/// <summary>
+/// Captures a single cross-service HTTP hop routed in-process by <see cref="SecurityMeshHost"/>.
+/// </summary>
+/// <param name="SourceService">Logical name of the calling service.</param>
+/// <param name="TargetService">Logical name of the destination service.</param>
+/// <param name="Method">HTTP method executed.</param>
+/// <param name="RequestUri">Outbound request URI sent by the calling service.</param>
+/// <param name="HadAuthorizationHeader">Whether the outbound request carried an <c>Authorization</c> header.</param>
+/// <param name="TenantHeaderValue">Value of the inspected tenant header (for example <c>X-Tenant-Id</c>), if present.</param>
+/// <param name="StatusCode">HTTP status code returned by the downstream service.</param>
+public sealed record MeshHttpCallRecord(
+    string SourceService,
+    string TargetService,
+    string Method,
+    string RequestUri,
+    bool HadAuthorizationHeader,
+    string? TenantHeaderValue,
+    int StatusCode);
+
+/// <summary>
+/// Represents an integration or domain event envelope routed through <see cref="InMemoryMeshEventBridge"/>.
+/// </summary>
+/// <param name="EventId">Unique idempotency identifier of the event.</param>
+/// <param name="EventType">Logical event type name (for example <c>OrderCreated</c>).</param>
+/// <param name="SourceService">Logical name of the publishing service.</param>
+/// <param name="TenantId">Ambient tenant identifier associated with the event, if any.</param>
+/// <param name="PayloadJson">Serialized JSON event payload.</param>
+public sealed record MeshEventEnvelope(
+    string EventId,
+    string EventType,
+    string SourceService,
+    string? TenantId,
+    string PayloadJson);
+
+/// <summary>
+/// Deterministic in-memory cross-service event bridge that dispatches <see cref="MeshEventEnvelope"/> instances
+/// to registered async consumers and supports duplicate delivery testing for consumer idempotency verification.
+/// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
+public sealed class InMemoryMeshEventBridge
+{
+    private readonly object _sync = new();
+    private readonly Dictionary<string, List<Func<MeshEventEnvelope, CancellationToken, Task>>> _consumers =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<MeshEventEnvelope> _deliveredEvents = [];
+
+    /// <summary>
+    /// Gets a chronological snapshot of every event delivery executed through this bridge.
+    /// </summary>
+    public IReadOnlyList<MeshEventEnvelope> DeliveredEvents
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return [.. _deliveredEvents];
+            }
+        }
+    }
+
+    /// <summary>
+    /// Registers an asynchronous consumer callback for events matching <paramref name="eventType"/>.
+    /// </summary>
+    /// <param name="eventType">Logical event type name.</param>
+    /// <param name="consumer">Async consumer delegate.</param>
+    public void Subscribe(
+        string eventType,
+        Func<MeshEventEnvelope, CancellationToken, Task> consumer)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(eventType);
+        ArgumentNullException.ThrowIfNull(consumer);
+
+        lock (_sync)
+        {
+            if (!_consumers.TryGetValue(eventType, out List<Func<MeshEventEnvelope, CancellationToken, Task>>? list))
+            {
+                list = [];
+                _consumers[eventType] = list;
+            }
+
+            list.Add(consumer);
+        }
+    }
+
+    /// <summary>
+    /// Registers an asynchronous consumer callback (without cancellation token) for events matching <paramref name="eventType"/>.
+    /// </summary>
+    /// <param name="eventType">Logical event type name.</param>
+    /// <param name="consumer">Async consumer delegate.</param>
+    public void Subscribe(
+        string eventType,
+        Func<MeshEventEnvelope, Task> consumer)
+    {
+        ArgumentNullException.ThrowIfNull(consumer);
+        Subscribe(eventType, (envelope, _) => consumer(envelope));
+    }
+
+    /// <summary>
+    /// Publishes <paramref name="envelope"/> once to all consumers subscribed to <see cref="MeshEventEnvelope.EventType"/>.
+    /// </summary>
+    /// <param name="envelope">The event envelope to deliver.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    public async Task PublishAsync(
+        MeshEventEnvelope envelope,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+        ArgumentException.ThrowIfNullOrWhiteSpace(envelope.EventType);
+
+        List<Func<MeshEventEnvelope, CancellationToken, Task>> snapshot;
+        lock (_sync)
+        {
+            _deliveredEvents.Add(envelope);
+            snapshot = _consumers.TryGetValue(envelope.EventType, out List<Func<MeshEventEnvelope, CancellationToken, Task>>? list)
+                ? [.. list]
+                : [];
+        }
+
+        foreach (Func<MeshEventEnvelope, CancellationToken, Task> consumer in snapshot)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await consumer(envelope, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Delivers the identical <paramref name="envelope"/> (same <see cref="MeshEventEnvelope.EventId"/>) twice
+    /// sequentially to test at-least-once consumer idempotency.
+    /// </summary>
+    /// <param name="envelope">The event envelope to deliver twice.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    public Task PublishDuplicateAsync(
+        MeshEventEnvelope envelope,
+        CancellationToken cancellationToken = default)
+        => PublishDuplicateAsync(envelope, onBetweenDeliveriesAsync: null, cancellationToken);
+
+    /// <summary>
+    /// Clears the recorded <see cref="DeliveredEvents"/> history without removing subscriptions.
+    /// </summary>
+    public void ClearDeliveredEvents()
+    {
+        lock (_sync)
+        {
+            _deliveredEvents.Clear();
+        }
+    }
+
+    internal async Task PublishDuplicateAsync(
+        MeshEventEnvelope envelope,
+        Func<Task>? onBetweenDeliveriesAsync,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+
+        await PublishAsync(envelope, cancellationToken).ConfigureAwait(false);
+        if (onBetweenDeliveriesAsync is not null)
+        {
+            await onBetweenDeliveriesAsync().ConfigureAwait(false);
+        }
+
+        await PublishAsync(envelope, cancellationToken).ConfigureAwait(false);
+    }
+}
+
+/// <summary>
+/// <see cref="DelegatingHandler"/> injected into a mesh service's <see cref="IHttpClientFactory"/> pipeline
+/// to forward matching outbound HTTP requests in-memory directly to a target service's <see cref="TestServer"/>
+/// while recording every cross-service hop.
+/// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
+public sealed class MeshHttpRoutingHandler : DelegatingHandler
+{
+    private readonly string _sourceService;
+    private readonly SecurityMeshHost _meshHost;
+
+    internal MeshHttpRoutingHandler(string sourceService, SecurityMeshHost meshHost)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceService);
+        ArgumentNullException.ThrowIfNull(meshHost);
+
+        _sourceService = sourceService;
+        _meshHost = meshHost;
+    }
+
+    /// <inheritdoc />
+    protected override async Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        if (request.RequestUri is not null
+            && _meshHost.TryResolveHttpRoute(_sourceService, request.RequestUri, out string targetService))
+        {
+            return await _meshHost
+                .ForwardHttpInMemoryAsync(_sourceService, targetService, request, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (InnerHandler is not null)
+        {
+            return await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        }
+
+        return new HttpResponseMessage(HttpStatusCode.BadGateway)
+        {
+            RequestMessage = request,
+            ReasonPhrase = "Unrouted mesh request with no inner handler"
+        };
+    }
+}
+
+/// <summary>
+/// Hosts multiple isolated ASP.NET Core microservices in-process (each with its own DI container and database),
+/// routes cross-service <see cref="HttpClient"/> calls directly in RAM between <see cref="TestServer"/> instances,
+/// bridges cross-service events in memory, and verifies tenant/auth propagation (<c>MSEC305</c>) and
+/// duplicate-event idempotency (<c>MSEC306</c>).
+/// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
+public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
+{
+    private readonly object _sync = new();
+    private readonly Dictionary<string, IMeshServiceHost> _services = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<MeshHttpRouteEntry>> _routesBySource = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<MeshHttpCallRecord> _recordedCalls = [];
+    private readonly AsyncLocal<string?> _activeTenantHeaderName = new();
+    private readonly ILogger<SecurityMeshHost> _logger;
+    private bool _disposed;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SecurityMeshHost"/> class.
+    /// </summary>
+    /// <param name="logger">Optional structured logger.</param>
+    public SecurityMeshHost(ILogger<SecurityMeshHost>? logger = null)
+    {
+        _logger = logger ?? NullLogger<SecurityMeshHost>.Instance;
+    }
+
+    /// <summary>
+    /// Gets a chronological snapshot of all cross-service HTTP hops routed through this mesh.
+    /// </summary>
+    public IReadOnlyList<MeshHttpCallRecord> RecordedCrossServiceCalls
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return [.. _recordedCalls];
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gets the in-memory cross-service event bridge shared across services in this mesh.
+    /// </summary>
+    public InMemoryMeshEventBridge EventBridge { get; } = new();
+
+    /// <summary>
+    /// Adds an isolated in-process microservice backed by its own <see cref="MuonroiSecurityWebAppFactory{TEntryPoint}"/>,
+    /// DI container, and relational database.
+    /// </summary>
+    /// <typeparam name="TEntryPoint">ASP.NET Core entry point or startup type.</typeparam>
+    /// <param name="serviceName">Unique logical service identifier (for example <c>orders</c> or <c>billing</c>).</param>
+    /// <param name="configureOptions">Optional callback to customize <see cref="MuonroiSecurityTestOptions"/> for this service.</param>
+    /// <param name="configureServices">Optional callback to register or override test services in this service's DI container.</param>
+    /// <returns>This <see cref="SecurityMeshHost"/> instance for fluent chaining.</returns>
+    public SecurityMeshHost AddService<TEntryPoint>(
+        string serviceName,
+        Action<MuonroiSecurityTestOptions>? configureOptions = null,
+        Action<IServiceCollection>? configureServices = null)
+        where TEntryPoint : class
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(serviceName);
+
+        MuonroiSecurityTestOptions options = new();
+        configureOptions?.Invoke(options);
+
+        MeshHttpMessageHandlerBuilderFilter meshFilter = new(serviceName, this);
+
+        MuonroiSecurityWebAppFactory<TEntryPoint> factory = new(
+            options,
+            services =>
+            {
+                // Insert before SandboxHttpMessageHandlerBuilderFilter so matching mesh routes are handled in-memory
+                // before non-mesh external calls fall through to the outbound sandbox interceptor.
+                services.Insert(0, ServiceDescriptor.Singleton<IHttpMessageHandlerBuilderFilter>(meshFilter));
+                services.TryAddSingleton(EventBridge);
+                configureServices?.Invoke(services);
+            });
+
+        MeshServiceHost<TEntryPoint> host = new(factory);
+
+        lock (_sync)
+        {
+            if (_services.ContainsKey(serviceName))
+            {
+                host.Dispose();
+                throw new InvalidOperationException($"Service '{serviceName}' is already registered in SecurityMeshHost.");
+            }
+
+            _services[serviceName] = host;
+        }
+
+        return this;
+    }
+
+    /// <summary>
+    /// Configures in-memory HTTP routing so outbound calls from <paramref name="sourceService"/> matching
+    /// <paramref name="targetBaseUri"/> are dispatched directly to <paramref name="targetService"/>'s in-process <see cref="TestServer"/>.
+    /// </summary>
+    /// <param name="sourceService">Logical name of the calling service.</param>
+    /// <param name="targetBaseUri">Base URI prefix (for example <c>https://billing.internal</c>).</param>
+    /// <param name="targetService">Logical name of the target service.</param>
+    /// <returns>This <see cref="SecurityMeshHost"/> instance for fluent chaining.</returns>
+    public SecurityMeshHost RouteHttp(
+        string sourceService,
+        string targetBaseUri,
+        string targetService)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceService);
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetBaseUri);
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetService);
+
+        if (!Uri.TryCreate(targetBaseUri.Trim(), UriKind.Absolute, out Uri? parsedBaseUri))
+        {
+            throw new ArgumentException(
+                $"Target base URI '{targetBaseUri}' must be a valid absolute URI.",
+                nameof(targetBaseUri));
+        }
+
+        string normalizedPrefix = parsedBaseUri.AbsoluteUri.TrimEnd('/');
+
+        lock (_sync)
+        {
+            if (!_routesBySource.TryGetValue(sourceService, out List<MeshHttpRouteEntry>? routes))
+            {
+                routes = [];
+                _routesBySource[sourceService] = routes;
+            }
+
+            routes.RemoveAll(r => string.Equals(r.NormalizedBaseUri, normalizedPrefix, StringComparison.OrdinalIgnoreCase));
+            routes.Add(new MeshHttpRouteEntry(normalizedPrefix, targetService));
+        }
+
+        return this;
+    }
+
+    /// <summary>
+    /// Creates an in-process <see cref="HttpClient"/> bound to <paramref name="serviceName"/>.
+    /// </summary>
+    /// <param name="serviceName">Logical name of the registered service.</param>
+    /// <returns>An in-process <see cref="HttpClient"/> targeting the specified service.</returns>
+    public HttpClient CreateClient(string serviceName)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(serviceName);
+
+        IMeshServiceHost host = GetServiceHost(serviceName);
+        return host.CreateClient();
+    }
+
+    /// <summary>
+    /// Clears all recorded <see cref="RecordedCrossServiceCalls"/> entries.
+    /// </summary>
+    public void ClearRecordedCalls()
+    {
+        lock (_sync)
+        {
+            _recordedCalls.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Sends an authenticated tenant-scoped request to <paramref name="entryService"/> and inspects every resulting
+    /// downstream cross-service HTTP hop. Emits a <see cref="MSecuritySeverity.Critical"/> <c>MSEC305</c> Confused Deputy
+    /// finding if any hop drops <paramref name="tenantHeaderName"/>, transmits a different tenant identifier than
+    /// <paramref name="expectedTenantId"/>, or strips an expected <c>Authorization</c> header.
+    /// </summary>
+    /// <param name="entryService">Logical name of the entry microservice.</param>
+    /// <param name="method">HTTP method for the entry request.</param>
+    /// <param name="relativeUri">Relative request URI on <paramref name="entryService"/>.</param>
+    /// <param name="expectedTenantId">Expected tenant identifier that must be preserved across all downstream hops.</param>
+    /// <param name="bearerToken">Optional bearer token attached to the entry request and verified for propagation.</param>
+    /// <param name="jsonBody">Optional JSON request payload.</param>
+    /// <param name="tenantHeaderName">Tenant header name to attach and verify (defaults to <c>X-Tenant-Id</c>).</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>List of <c>MSEC305</c> findings discovered, or an empty list when all hops preserve context cleanly.</returns>
+    public async Task<IReadOnlyList<MSecurityFinding>> VerifyTenantAndAuthPropagationAsync(
+        string entryService,
+        HttpMethod method,
+        string relativeUri,
+        string expectedTenantId,
+        string? bearerToken = null,
+        string? jsonBody = null,
+        string tenantHeaderName = "X-Tenant-Id",
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(entryService);
+        ArgumentNullException.ThrowIfNull(method);
+        ArgumentException.ThrowIfNullOrWhiteSpace(relativeUri);
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedTenantId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(tenantHeaderName);
+
+        int startIndex;
+        lock (_sync)
+        {
+            startIndex = _recordedCalls.Count;
+        }
+
+        string? previousTenantHeader = _activeTenantHeaderName.Value;
+        _activeTenantHeaderName.Value = tenantHeaderName;
+
+        int entryStatusCode;
+        try
+        {
+            using HttpClient client = CreateClient(entryService);
+            using HttpRequestMessage request = new(method, relativeUri);
+            request.Headers.TryAddWithoutValidation(tenantHeaderName, expectedTenantId);
+
+            if (!string.IsNullOrWhiteSpace(bearerToken))
+            {
+                string rawToken = bearerToken.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+                    ? bearerToken["Bearer ".Length..].Trim()
+                    : bearerToken.Trim();
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+            }
+
+            if (jsonBody is not null)
+            {
+                request.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+            }
+
+            using HttpResponseMessage response = await client
+                .SendAsync(request, cancellationToken)
+                .ConfigureAwait(false);
+            entryStatusCode = (int)response.StatusCode;
+        }
+        finally
+        {
+            _activeTenantHeaderName.Value = previousTenantHeader;
+        }
+
+        List<MeshHttpCallRecord> hops;
+        lock (_sync)
+        {
+            hops = _recordedCalls.Skip(startIndex).ToList();
+        }
+
+        List<MSecurityFinding> findings = [];
+        string endpointId = $"{method.Method} {relativeUri}";
+        bool expectAuthHeader = !string.IsNullOrWhiteSpace(bearerToken);
+
+        foreach (MeshHttpCallRecord hop in hops)
+        {
+            if (string.IsNullOrWhiteSpace(hop.TenantHeaderValue))
+            {
+                findings.Add(new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC305,
+                    Severity = MSecuritySeverity.Critical,
+                    OwaspApiCategory = "API1:2023",
+                    OwaspTop10Category = "A01:2025",
+                    CweId = "CWE-441",
+                    EndpointId = endpointId,
+                    LocationType = hop.SourceService,
+                    LocationMember = $"->{hop.TargetService}",
+                    Message =
+                        $"{endpointId}: Cross-service hop '{hop.SourceService}' -> '{hop.TargetService}' ({hop.Method} {hop.RequestUri}) dropped required tenant header '{tenantHeaderName}' (expected '{expectedTenantId}'), creating a Confused Deputy tenant-isolation vulnerability.",
+                    Evidence =
+                        $"Hop={hop.SourceService}->{hop.TargetService}; Uri={hop.RequestUri}; Header={tenantHeaderName}; ExpectedTenant={expectedTenantId}; ActualTenant=<missing>; HadAuthorization={hop.HadAuthorizationHeader}; DownstreamStatus={hop.StatusCode}; EntryStatus={entryStatusCode}",
+                    IsRuntimeFinding = true
+                });
+            }
+            else if (!string.Equals(hop.TenantHeaderValue, expectedTenantId, StringComparison.OrdinalIgnoreCase))
+            {
+                findings.Add(new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC305,
+                    Severity = MSecuritySeverity.Critical,
+                    OwaspApiCategory = "API1:2023",
+                    OwaspTop10Category = "A01:2025",
+                    CweId = "CWE-441",
+                    EndpointId = endpointId,
+                    LocationType = hop.SourceService,
+                    LocationMember = $"->{hop.TargetService}",
+                    Message =
+                        $"{endpointId}: Cross-service hop '{hop.SourceService}' -> '{hop.TargetService}' ({hop.Method} {hop.RequestUri}) transmitted mismatched tenant '{hop.TenantHeaderValue}' instead of expected '{expectedTenantId}' via '{tenantHeaderName}' (Confused Deputy).",
+                    Evidence =
+                        $"Hop={hop.SourceService}->{hop.TargetService}; Uri={hop.RequestUri}; Header={tenantHeaderName}; ExpectedTenant={expectedTenantId}; ActualTenant={hop.TenantHeaderValue}; HadAuthorization={hop.HadAuthorizationHeader}; DownstreamStatus={hop.StatusCode}; EntryStatus={entryStatusCode}",
+                    IsRuntimeFinding = true
+                });
+            }
+
+            if (expectAuthHeader && !hop.HadAuthorizationHeader)
+            {
+                findings.Add(new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC305,
+                    Severity = MSecuritySeverity.Critical,
+                    OwaspApiCategory = "API1:2023",
+                    OwaspTop10Category = "A01:2025",
+                    CweId = "CWE-441",
+                    EndpointId = endpointId,
+                    LocationType = hop.SourceService,
+                    LocationMember = $"->{hop.TargetService}",
+                    Message =
+                        $"{endpointId}: Cross-service hop '{hop.SourceService}' -> '{hop.TargetService}' ({hop.Method} {hop.RequestUri}) stripped the caller's Authorization header across the service boundary (Confused Deputy).",
+                    Evidence =
+                        $"Hop={hop.SourceService}->{hop.TargetService}; Uri={hop.RequestUri}; ExpectedTenant={expectedTenantId}; ActualTenant={hop.TenantHeaderValue ?? "<missing>"}; HadAuthorization=False; DownstreamStatus={hop.StatusCode}; EntryStatus={entryStatusCode}",
+                    IsRuntimeFinding = true
+                });
+            }
+        }
+
+        _logger.LogInformation(
+            "[SecurityMeshHost] Verified tenant/auth propagation for {EntryService} {EndpointId}: {HopCount} hop(s), {FindingCount} finding(s).",
+            entryService,
+            endpointId,
+            hops.Count,
+            findings.Count);
+
+        return findings;
+    }
+
+    /// <summary>
+    /// Delivers <paramref name="envelope"/> twice with the identical <see cref="MeshEventEnvelope.EventId"/> via
+    /// <see cref="EventBridge"/> and verifies that the consumer does not produce additional side effects on duplicate delivery.
+    /// Emits a <see cref="MSecuritySeverity.High"/> <c>MSEC306</c> finding when the side-effect count increases after the second delivery.
+    /// </summary>
+    /// <param name="envelope">The event envelope to deliver twice.</param>
+    /// <param name="readSideEffectCountAsync">Delegate returning the current number of persisted side effects.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>List of <c>MSEC306</c> findings discovered, or an empty list when the consumer is idempotent.</returns>
+    public async Task<IReadOnlyList<MSecurityFinding>> VerifyEventIdempotencyAsync(
+        MeshEventEnvelope envelope,
+        Func<Task<int>> readSideEffectCountAsync,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(envelope);
+        ArgumentNullException.ThrowIfNull(readSideEffectCountAsync);
+
+        int countBefore = await readSideEffectCountAsync().ConfigureAwait(false);
+        int countAfterFirst = countBefore;
+
+        await EventBridge
+            .PublishDuplicateAsync(
+                envelope,
+                async () => countAfterFirst = await readSideEffectCountAsync().ConfigureAwait(false),
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        int countAfterSecond = await readSideEffectCountAsync().ConfigureAwait(false);
+
+        if (countAfterSecond > countAfterFirst)
+        {
+            MSecurityFinding finding = new()
+            {
+                RuleId = MSecurityRuleIds.MSEC306,
+                Severity = MSecuritySeverity.High,
+                OwaspApiCategory = "API4:2023",
+                OwaspTop10Category = "A04:2025",
+                CweId = "CWE-841",
+                EndpointId = $"EVENT {envelope.EventType}",
+                LocationType = envelope.SourceService,
+                LocationMember = envelope.EventType,
+                Message =
+                    $"Event '{envelope.EventType}' (EventId='{envelope.EventId}') produced duplicate side effects on at-least-once redelivery (count increased from {countAfterFirst} to {countAfterSecond}). Consumers must deduplicate by EventId.",
+                Evidence =
+                    $"EventId={envelope.EventId}; EventType={envelope.EventType}; SourceService={envelope.SourceService}; CountBefore={countBefore}; CountAfterFirst={countAfterFirst}; CountAfterSecond={countAfterSecond}",
+                IsRuntimeFinding = true
+            };
+
+            return [finding];
+        }
+
+        return [];
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        List<IMeshServiceHost> hosts;
+        lock (_sync)
+        {
+            hosts = [.. _services.Values];
+            _services.Clear();
+            _routesBySource.Clear();
+        }
+
+        foreach (IMeshServiceHost host in hosts)
+        {
+            host.Dispose();
+        }
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        List<IMeshServiceHost> hosts;
+        lock (_sync)
+        {
+            hosts = [.. _services.Values];
+            _services.Clear();
+            _routesBySource.Clear();
+        }
+
+        foreach (IMeshServiceHost host in hosts)
+        {
+            await host.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    internal bool TryResolveHttpRoute(string sourceService, Uri requestUri, out string targetService)
+    {
+        string candidate = requestUri.AbsoluteUri;
+        string? bestTarget = null;
+        int bestLength = -1;
+
+        lock (_sync)
+        {
+            if (_routesBySource.TryGetValue(sourceService, out List<MeshHttpRouteEntry>? routes))
+            {
+                foreach (MeshHttpRouteEntry route in routes)
+                {
+                    if (MatchesPrefix(candidate, route.NormalizedBaseUri)
+                        && route.NormalizedBaseUri.Length > bestLength)
+                    {
+                        bestLength = route.NormalizedBaseUri.Length;
+                        bestTarget = route.TargetService;
+                    }
+                }
+            }
+        }
+
+        if (bestTarget is not null)
+        {
+            targetService = bestTarget;
+            return true;
+        }
+
+        targetService = string.Empty;
+        return false;
+    }
+
+    internal async Task<HttpResponseMessage> ForwardHttpInMemoryAsync(
+        string sourceService,
+        string targetService,
+        HttpRequestMessage outboundRequest,
+        CancellationToken cancellationToken)
+    {
+        IMeshServiceHost targetHost = GetServiceHost(targetService);
+        string tenantHeaderName = _activeTenantHeaderName.Value ?? "X-Tenant-Id";
+
+        Uri originalUri = outboundRequest.RequestUri ?? new Uri("http://localhost/");
+        Uri targetUri = new(targetHost.BaseAddress, originalUri.PathAndQuery);
+
+        bool hadAuthorization = outboundRequest.Headers.Authorization is not null
+            || outboundRequest.Headers.Contains("Authorization");
+        string? tenantHeaderValue = TryExtractHeaderValue(outboundRequest, tenantHeaderName);
+
+        using HttpRequestMessage forwardedRequest = await CloneRequestAsync(
+                outboundRequest,
+                targetUri,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        using HttpClient targetClient = targetHost.CreateClient();
+        using HttpResponseMessage targetResponse = await targetClient
+            .SendAsync(forwardedRequest, cancellationToken)
+            .ConfigureAwait(false);
+
+        HttpResponseMessage bufferedResponse = await CloneResponseAsync(
+                targetResponse,
+                outboundRequest,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        MeshHttpCallRecord record = new(
+            sourceService,
+            targetService,
+            outboundRequest.Method.Method,
+            originalUri.ToString(),
+            hadAuthorization,
+            tenantHeaderValue,
+            (int)bufferedResponse.StatusCode);
+
+        lock (_sync)
+        {
+            _recordedCalls.Add(record);
+        }
+
+        return bufferedResponse;
+    }
+
+    private IMeshServiceHost GetServiceHost(string serviceName)
+    {
+        lock (_sync)
+        {
+            if (_services.TryGetValue(serviceName, out IMeshServiceHost? host))
+            {
+                return host;
+            }
+        }
+
+        throw new KeyNotFoundException($"Service '{serviceName}' is not registered in SecurityMeshHost.");
+    }
+
+    private static bool MatchesPrefix(string absoluteUri, string normalizedPrefix)
+    {
+        if (!absoluteUri.StartsWith(normalizedPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (absoluteUri.Length == normalizedPrefix.Length)
+        {
+            return true;
+        }
+
+        char boundary = absoluteUri[normalizedPrefix.Length];
+        return boundary is '/' or '?' or '#' or ':';
+    }
+
+    private static string? TryExtractHeaderValue(HttpRequestMessage request, string headerName)
+    {
+        if (request.Headers.TryGetValues(headerName, out IEnumerable<string>? values))
+        {
+            string joined = string.Join(",", values);
+            return string.IsNullOrWhiteSpace(joined) ? null : joined;
+        }
+
+        if (request.Content is not null
+            && request.Content.Headers.TryGetValues(headerName, out IEnumerable<string>? contentValues))
+        {
+            string joined = string.Join(",", contentValues);
+            return string.IsNullOrWhiteSpace(joined) ? null : joined;
+        }
+
+        return null;
+    }
+
+    private static async Task<HttpRequestMessage> CloneRequestAsync(
+        HttpRequestMessage source,
+        Uri targetUri,
+        CancellationToken cancellationToken)
+    {
+        HttpRequestMessage clone = new(source.Method, targetUri)
+        {
+            Version = source.Version,
+            VersionPolicy = source.VersionPolicy
+        };
+
+        foreach (KeyValuePair<string, IEnumerable<string>> header in source.Headers)
+        {
+            if (string.Equals(header.Key, "Host", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        }
+
+        if (source.Content is not null)
+        {
+            byte[] payload = await source.Content
+                .ReadAsByteArrayAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            ByteArrayContent clonedContent = new(payload);
+            foreach (KeyValuePair<string, IEnumerable<string>> header in source.Content.Headers)
+            {
+                if (string.Equals(header.Key, "Content-Length", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                clonedContent.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            }
+
+            clone.Content = clonedContent;
+        }
+
+        return clone;
+    }
+
+    private static async Task<HttpResponseMessage> CloneResponseAsync(
+        HttpResponseMessage source,
+        HttpRequestMessage originalRequest,
+        CancellationToken cancellationToken)
+    {
+        HttpResponseMessage clone = new(source.StatusCode)
+        {
+            ReasonPhrase = source.ReasonPhrase,
+            Version = source.Version,
+            RequestMessage = originalRequest
+        };
+
+        foreach (KeyValuePair<string, IEnumerable<string>> header in source.Headers)
+        {
+            clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        }
+
+        if (source.Content is not null)
+        {
+            byte[] payload = await source.Content
+                .ReadAsByteArrayAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            ByteArrayContent clonedContent = new(payload);
+            foreach (KeyValuePair<string, IEnumerable<string>> header in source.Content.Headers)
+            {
+                if (string.Equals(header.Key, "Content-Length", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                clonedContent.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            }
+
+            clone.Content = clonedContent;
+        }
+
+        return clone;
+    }
+
+    private sealed record MeshHttpRouteEntry(string NormalizedBaseUri, string TargetService);
+
+    private sealed class MeshHttpMessageHandlerBuilderFilter(
+        string sourceService,
+        SecurityMeshHost meshHost) : IHttpMessageHandlerBuilderFilter
+    {
+        public Action<HttpMessageHandlerBuilder> Configure(Action<HttpMessageHandlerBuilder> next)
+        {
+            ArgumentNullException.ThrowIfNull(next);
+
+            return builder =>
+            {
+                next(builder);
+                builder.AdditionalHandlers.Insert(0, new MeshHttpRoutingHandler(sourceService, meshHost));
+            };
+        }
+    }
+
+    private interface IMeshServiceHost : IAsyncDisposable, IDisposable
+    {
+        Uri BaseAddress { get; }
+
+        HttpClient CreateClient();
+    }
+
+    private sealed class MeshServiceHost<TEntryPoint>(
+        MuonroiSecurityWebAppFactory<TEntryPoint> factory) : IMeshServiceHost
+        where TEntryPoint : class
+    {
+        public Uri BaseAddress => factory.ClientOptions.BaseAddress;
+
+        public HttpClient CreateClient() => factory.CreateSecurityClient();
+
+        public void Dispose() => factory.Dispose();
+
+        public ValueTask DisposeAsync() => factory.DisposeAsync();
+    }
+}
