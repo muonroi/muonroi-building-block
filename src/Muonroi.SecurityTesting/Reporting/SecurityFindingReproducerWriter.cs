@@ -69,8 +69,58 @@ public sealed class SecurityFindingReproducerWriter
 
         foreach (MSecurityFinding finding in blockingFindings)
         {
-            ReproducerRequestSpec spec = BuildRequestSpec(finding, endpointsById, normalizedBaseUrl);
             string cwe = string.IsNullOrWhiteSpace(finding.CweId) ? "N/A" : finding.CweId;
+            SecurityFlowTranscript? transcript = FindMatchingTranscript(report, finding);
+            IReadOnlyList<SecurityFlowStepRecord> flowSteps = ResolveTranscriptSteps(transcript);
+
+            if (transcript is not null && flowSteps.Count > 0)
+            {
+                sb.Append("# =====================================================================\n");
+                sb.Append("# Multi-Step Flow Reproducer [").Append(SanitizeSingleLine(finding.RuleId)).Append("] ")
+                    .Append(finding.Severity.ToString()).Append(" | ")
+                    .Append(SanitizeSingleLine(cwe)).Append(" | ")
+                    .AppendLine(SanitizeSingleLine(finding.EndpointId));
+                sb.Append("# Chain: ").Append(SanitizeSingleLine(transcript.ChainName))
+                    .Append(" | Seed: 0x").AppendLine(transcript.Seed.ToString("X16", CultureInfo.InvariantCulture));
+
+                if (!string.IsNullOrWhiteSpace(finding.Message))
+                {
+                    sb.Append("# Message: ").AppendLine(SanitizeSingleLine(finding.Message));
+                }
+
+                sb.AppendLine();
+
+                for (int stepIdx = 0; stepIdx < flowSteps.Count; stepIdx++)
+                {
+                    SecurityFlowStepRecord step = flowSteps[stepIdx];
+                    string stepUrl = CombineBaseAndRelativeUrl(normalizedBaseUrl, step.RequestUri);
+                    string label = string.IsNullOrWhiteSpace(step.ChainLabel) ? $"Step{stepIdx + 1}" : step.ChainLabel;
+
+                    sb.Append("### [").Append(SanitizeSingleLine(finding.RuleId)).Append("] Step ")
+                        .Append(stepIdx + 1).Append('/').Append(flowSteps.Count)
+                        .Append(" (").Append(SanitizeSingleLine(label)).Append(" | Persona: ")
+                        .Append(step.Persona.ToString()).Append(" | Expected/Observed: HTTP ")
+                        .Append(step.StatusCode.ToString(CultureInfo.InvariantCulture)).AppendLine(")");
+
+                    sb.Append(SanitizeSingleLine(step.Method)).Append(' ').AppendLine(stepUrl);
+                    foreach (KeyValuePair<string, string> header in BuildStepHeaders(step))
+                    {
+                        sb.Append(header.Key).Append(": ").AppendLine(header.Value);
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(step.RequestBody))
+                    {
+                        sb.AppendLine();
+                        sb.AppendLine(step.RequestBody);
+                    }
+
+                    sb.AppendLine();
+                }
+
+                continue;
+            }
+
+            ReproducerRequestSpec spec = BuildRequestSpec(finding, endpointsById, normalizedBaseUrl);
 
             sb.Append("### [").Append(SanitizeSingleLine(finding.RuleId)).Append("] ")
                 .Append(finding.Severity.ToString()).Append(" | ")
@@ -135,8 +185,56 @@ public sealed class SecurityFindingReproducerWriter
 
         foreach (MSecurityFinding finding in blockingFindings)
         {
-            ReproducerRequestSpec spec = BuildRequestSpec(finding, endpointsById, normalizedBaseUrl);
             string cwe = string.IsNullOrWhiteSpace(finding.CweId) ? "N/A" : finding.CweId;
+            SecurityFlowTranscript? transcript = FindMatchingTranscript(report, finding);
+            IReadOnlyList<SecurityFlowStepRecord> flowSteps = ResolveTranscriptSteps(transcript);
+
+            if (transcript is not null && flowSteps.Count > 0)
+            {
+                sb.Append("# Multi-Step Flow [").Append(SanitizeSingleLine(finding.RuleId)).Append("] ")
+                    .Append(finding.Severity.ToString()).Append(" | ")
+                    .Append(SanitizeSingleLine(cwe)).Append(" | ")
+                    .Append(SanitizeSingleLine(finding.EndpointId))
+                    .Append(" | Chain: ").Append(SanitizeSingleLine(transcript.ChainName))
+                    .Append(" | Seed: 0x").Append(transcript.Seed.ToString("X16", CultureInfo.InvariantCulture)).Append('\n');
+
+                if (!string.IsNullOrWhiteSpace(finding.Message))
+                {
+                    sb.Append("# Message: ").Append(SanitizeSingleLine(finding.Message)).Append('\n');
+                }
+
+                for (int stepIdx = 0; stepIdx < flowSteps.Count; stepIdx++)
+                {
+                    SecurityFlowStepRecord step = flowSteps[stepIdx];
+                    string stepUrl = CombineBaseAndRelativeUrl(normalizedBaseUrl, step.RequestUri);
+                    string label = string.IsNullOrWhiteSpace(step.ChainLabel) ? $"Step{stepIdx + 1}" : step.ChainLabel;
+
+                    sb.Append("# Step ").Append(stepIdx + 1).Append('/').Append(flowSteps.Count)
+                        .Append(" (").Append(SanitizeSingleLine(label)).Append(" | Persona: ")
+                        .Append(step.Persona.ToString()).Append(" | HTTP ")
+                        .Append(step.StatusCode.ToString(CultureInfo.InvariantCulture)).Append(")\n");
+
+                    sb.Append("curl -i -X ").Append(SanitizeSingleLine(step.Method)).Append(' ')
+                        .Append(EscapeBashSingleQuoted(stepUrl));
+
+                    foreach (KeyValuePair<string, string> header in BuildStepHeaders(step))
+                    {
+                        sb.Append(" \\\n  -H ").Append(EscapeBashSingleQuoted($"{header.Key}: {header.Value}"));
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(step.RequestBody))
+                    {
+                        sb.Append(" \\\n  -d ").Append(EscapeBashSingleQuoted(step.RequestBody));
+                    }
+
+                    sb.Append('\n');
+                }
+
+                sb.Append('\n');
+                continue;
+            }
+
+            ReproducerRequestSpec spec = BuildRequestSpec(finding, endpointsById, normalizedBaseUrl);
 
             sb.Append("# [").Append(SanitizeSingleLine(finding.RuleId)).Append("] ")
                 .Append(finding.Severity.ToString()).Append(" | ")
@@ -232,9 +330,29 @@ public sealed class SecurityFindingReproducerWriter
             sb.AppendLine("    [Fact]");
             sb.Append("    public async Task ").Append(methodName).AppendLine("()");
             sb.AppendLine("    {");
-            sb.Append("        MSecurityAuditReport report = await AspNetSecurityAudit.RunAsync<")
-                .Append(safeEntryPoint)
-                .AppendLine(">();");
+
+            SecurityFlowTranscript? transcript = FindMatchingTranscript(report, finding);
+            if (transcript is not null)
+            {
+                IReadOnlyList<SecurityFlowStepRecord> flowSteps = ResolveTranscriptSteps(transcript);
+                sb.Append("        // Multi-step minimal flow (").Append(flowSteps.Count)
+                    .Append(" step(s), Seed=0x").Append(transcript.Seed.ToString("X16", CultureInfo.InvariantCulture))
+                    .Append("): ").AppendLine(SanitizeSingleLine(transcript.ChainName));
+                sb.Append("        MSecurityAuditReport report = await AspNetSecurityAudit.RunDeepSimulationAsync<")
+                    .Append(safeEntryPoint)
+                    .AppendLine(">(options =>");
+                sb.AppendLine("        {");
+                sb.Append("            options.SimulationSeed = 0x")
+                    .Append(transcript.Seed.ToString("X16", CultureInfo.InvariantCulture))
+                    .AppendLine("UL;");
+                sb.AppendLine("        });");
+            }
+            else
+            {
+                sb.Append("        MSecurityAuditReport report = await AspNetSecurityAudit.RunAsync<")
+                    .Append(safeEntryPoint)
+                    .AppendLine(">();");
+            }
             sb.AppendLine("        bool stillFailing = report.Findings.Any(static f =>");
             sb.AppendLine("            !f.IsSuppressedByBaseline");
             sb.AppendLine("            && !f.IsBehavioralVerified");
@@ -639,6 +757,116 @@ public sealed class SecurityFindingReproducerWriter
         }
 
         return uniqueName;
+    }
+
+    private static SecurityFlowTranscript? FindMatchingTranscript(
+        MSecurityAuditReport report,
+        MSecurityFinding finding)
+    {
+        IReadOnlyList<SecurityFlowTranscript> transcripts = report.FlowTranscripts ?? [];
+        if (transcripts.Count == 0)
+        {
+            return null;
+        }
+
+        SecurityFlowTranscript? exact = transcripts.FirstOrDefault(t =>
+            string.Equals(t.RuleId, finding.RuleId, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(t.EndpointId)
+            && string.Equals(t.EndpointId, finding.EndpointId, StringComparison.OrdinalIgnoreCase));
+        if (exact is not null)
+        {
+            return exact;
+        }
+
+        if (!string.IsNullOrWhiteSpace(finding.EndpointId))
+        {
+            SecurityFlowTranscript? byChainName = transcripts.FirstOrDefault(t =>
+                string.Equals(t.RuleId, finding.RuleId, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(t.ChainName)
+                && t.ChainName.Contains(finding.EndpointId, StringComparison.OrdinalIgnoreCase));
+            if (byChainName is not null)
+            {
+                return byChainName;
+            }
+        }
+
+        return null;
+    }
+
+    private static IReadOnlyList<SecurityFlowStepRecord> ResolveTranscriptSteps(SecurityFlowTranscript? transcript)
+    {
+        if (transcript is null)
+        {
+            return [];
+        }
+
+        return transcript.MinimalShrunkSteps.Count > 0
+            ? transcript.MinimalShrunkSteps
+            : transcript.OriginalSteps;
+    }
+
+    private static string CombineBaseAndRelativeUrl(string normalizedBaseUrl, string? relativeUri)
+    {
+        if (string.IsNullOrWhiteSpace(relativeUri))
+        {
+            return normalizedBaseUrl + "/";
+        }
+
+        if (relativeUri.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || relativeUri.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            return relativeUri;
+        }
+
+        return relativeUri.StartsWith('/')
+            ? normalizedBaseUrl + relativeUri
+            : normalizedBaseUrl + "/" + relativeUri;
+    }
+
+    private static Dictionary<string, string> BuildStepHeaders(SecurityFlowStepRecord step)
+    {
+        Dictionary<string, string> headers = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Accept"] = "application/json"
+        };
+
+        if (!string.IsNullOrWhiteSpace(step.RequestBody))
+        {
+            headers["Content-Type"] = "application/json";
+        }
+
+        switch (step.Persona)
+        {
+            case SecurityPersonaDescriptor.AuthorizedOwner:
+                headers["Authorization"] = "Bearer <OWNER_ACCESS_TOKEN>";
+                headers["X-Tenant-Id"] = "tenant-a";
+                break;
+            case SecurityPersonaDescriptor.CrossTenantAttacker:
+                headers["Authorization"] = "Bearer <TENANT_B_ACCESS_TOKEN>";
+                headers["X-Tenant-Id"] = "tenant-b";
+                break;
+            case SecurityPersonaDescriptor.IntraTenantNonOwner:
+                headers["Authorization"] = "Bearer <USER_B_TENANT_A_TOKEN>";
+                headers["X-Tenant-Id"] = "tenant-a";
+                break;
+            case SecurityPersonaDescriptor.InsufficientPermissionOrRole:
+                headers["Authorization"] = "Bearer <LOW_PRIVILEGE_TOKEN>";
+                headers["X-Tenant-Id"] = "tenant-a";
+                break;
+            case SecurityPersonaDescriptor.RevokedToken:
+                headers["Authorization"] = "Bearer <REVOKED_ACCESS_TOKEN>";
+                headers["X-Tenant-Id"] = "tenant-a";
+                break;
+            case SecurityPersonaDescriptor.ExpiredToken:
+                headers["Authorization"] = "Bearer <EXPIRED_ACCESS_TOKEN>";
+                break;
+            case SecurityPersonaDescriptor.TenantHeaderClaimMismatch:
+                headers["Authorization"] = "Bearer <TENANT_A_ACCESS_TOKEN>";
+                headers["X-Tenant-Id"] = "tenant-b";
+                break;
+        }
+
+        return headers;
     }
 
     private sealed record ReproducerRequestSpec(

@@ -33,6 +33,14 @@ public sealed class CombinatorialFlowMatrixRunner(
     private const string TemplateEvaluatedMarker = "9801547";
     private const string OutboundCanaryHost = "169.254.169.254";
     private const string OutboundCanaryPathToken = "muonroi-2nd-order";
+    private const string SqlSecondOrderCanaryToken = "__MUONROI_TAINT_SECOND_ORDER_SQL__";
+    private const string LogSecondOrderCanaryToken = "__MUONROI_SENSITIVE_SECOND_ORDER_LOG_991__";
+
+    private static readonly JsonSerializerOptions CheckpointJsonOptions = new()
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
 
     private static readonly string OutboundRenderingCanary =
         $"<img src=\"http://{OutboundCanaryHost}/latest/meta-data/{OutboundCanaryPathToken}\">";
@@ -131,18 +139,29 @@ public sealed class CombinatorialFlowMatrixRunner(
             await ExecuteTierAAdaptiveRandomWalkAsync(
                     flowGraph,
                     state,
-                    effectiveOptions.MaxAdaptiveWalkChains,
+                    effectiveOptions,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (!string.IsNullOrWhiteSpace(effectiveOptions.SimulationCheckpointOutputPath))
+        {
+            await WriteSimulationCheckpointAsync(
+                    effectiveOptions.SimulationCheckpointOutputPath,
+                    state,
+                    status: state.HaltedByMemoryWatchdog ? "HaltedByMemoryWatchdog" : "Completed",
                     cancellationToken)
                 .ConfigureAwait(false);
         }
 
         activeLogger.LogInformation(
-            "[CombinatorialFlowMatrixRunner] Completed simulation (Seed={Seed}): FlowChains={FlowChains}, Probes={Probes}, Findings={Findings}, Transcripts={Transcripts}.",
+            "[CombinatorialFlowMatrixRunner] Completed simulation (Seed={Seed}): FlowChains={FlowChains}, Probes={Probes}, Findings={Findings}, Transcripts={Transcripts}, HaltedByMemoryWatchdog={Watchdog}.",
             seed,
             state.FlowChainsExecuted,
             state.ProbesExecuted,
             state.Findings.Count,
-            state.Transcripts.Count);
+            state.Transcripts.Count,
+            state.HaltedByMemoryWatchdog);
 
         return new SecurityDeepSimulationModuleResult
         {
@@ -269,6 +288,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         Seed = state.Seed,
                         ChainName = chainName,
                         RuleId = MSecurityRuleIds.MSEC303,
+                        EndpointId = mutator.Endpoint.EndpointId,
                         OriginalSteps = steps,
                         MinimalShrunkSteps = minimal
                     });
@@ -311,11 +331,32 @@ public sealed class CombinatorialFlowMatrixRunner(
             return;
         }
 
-        (string Kind, string Token, string CweId)[] canaries =
+        List<ISecondOrderTaintSinkMonitor> registeredMonitors = state.Context.HostContext.Services
+            .GetServices<ISecondOrderTaintSinkMonitor>()
+            .ToList();
+
+        List<(string Kind, string Token, string CweId)> canaries =
         [
             ("Ssti", TemplateCanaryToken, "CWE-94"),
-            ("PdfSsrf", OutboundRenderingCanary, "CWE-918")
+            ("PdfSsrf", OutboundRenderingCanary, "CWE-918"),
+            ("Sql", SqlSecondOrderCanaryToken, "CWE-89")
         ];
+
+        if (registeredMonitors.Any(static m => string.Equals(m.SinkKind, "Log", StringComparison.OrdinalIgnoreCase)))
+        {
+            canaries.Add(("Log", LogSecondOrderCanaryToken, "CWE-532"));
+        }
+
+        foreach (ISecondOrderTaintSinkMonitor monitor in registeredMonitors)
+        {
+            foreach ((string kind, string token, string _) in canaries)
+            {
+                if (string.Equals(monitor.SinkKind, kind, StringComparison.OrdinalIgnoreCase))
+                {
+                    monitor.RegisterCanary(token);
+                }
+            }
+        }
 
         foreach (ClassifiedEndpointNode writer in writers)
         {
@@ -366,6 +407,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                     InjectedField: injectedField,
                     ResourceId: resourceId);
 
+                List<ISecondOrderTaintSinkMonitor> matchingMonitors = registeredMonitors
+                    .Where(m => string.Equals(m.SinkKind, kind, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+
                 foreach (ClassifiedEndpointNode consumer in flowGraph.ConsumerExporters)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -376,10 +421,20 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                     state.FlowChainsExecuted++;
                     int outboundCountBefore = GetOutboundUriSnapshotCount(state.Context.HostContext);
+                    int[] monitorSnapshots = new int[matchingMonitors.Count];
+                    for (int mIdx = 0; mIdx < matchingMonitors.Count; mIdx++)
+                    {
+                        monitorSnapshots[mIdx] = matchingMonitors[mIdx].CaptureSnapshotCount();
+                    }
+
+                    using ScopedEfSqlTaintListener? ossSqlListener =
+                        string.Equals(kind, "Sql", StringComparison.OrdinalIgnoreCase) && matchingMonitors.Count == 0
+                            ? new ScopedEfSqlTaintListener(canaryToken)
+                            : null;
 
                     string consumerUrl = MaterializeRoute(consumer.Endpoint, canaryEntry.ResourceId);
                     string? consumerBody = RequiresRequestBody(consumer.Endpoint)
-                        ? BuildProducerBodyJson(consumer.Endpoint)
+                        ? BuildProducerBodyJson(consumer.Endpoint, GetBranchSeeds(state))
                         : null;
 
                     StepExecutionResult consumeResult = await SendStepAsync(
@@ -397,7 +452,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                         canaryEntry,
                         consumeResult.ResponseBody,
                         state.Context.HostContext,
-                        outboundCountBefore);
+                        outboundCountBefore,
+                        matchingMonitors,
+                        monitorSnapshots,
+                        ossSqlListener);
 
                     if (detectionReason is null)
                     {
@@ -417,6 +475,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         Seed = state.Seed,
                         ChainName = chainName,
                         RuleId = MSecurityRuleIds.MSEC308,
+                        EndpointId = consumer.Endpoint.EndpointId,
                         OriginalSteps = steps,
                         MinimalShrunkSteps = minimal
                     });
@@ -534,6 +593,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 Seed = state.Seed,
                 ChainName = chainName,
                 RuleId = MSecurityRuleIds.MSEC303,
+                EndpointId = link.Consumer.Endpoint.EndpointId,
                 OriginalSteps = steps,
                 MinimalShrunkSteps = minimal
             });
@@ -690,6 +750,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     Seed = state.Seed,
                     ChainName = chainName,
                     RuleId = MSecurityRuleIds.MSEC303,
+                    EndpointId = sibling.Endpoint.EndpointId,
                     OriginalSteps = steps,
                     MinimalShrunkSteps = minimal
                 });
@@ -818,6 +879,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     Seed = state.Seed,
                     ChainName = chainName,
                     RuleId = MSecurityRuleIds.MSEC303,
+                    EndpointId = target.Endpoint.EndpointId,
                     OriginalSteps = steps,
                     MinimalShrunkSteps = minimal
                 });
@@ -956,18 +1018,19 @@ public sealed class CombinatorialFlowMatrixRunner(
                     cancellationToken)
                 .ConfigureAwait(false);
 
+            ClassifiedEndpointNode crashedEndpoint = transitionCrashed ? transition : mutator;
+            int crashedStatus = transitionCrashed ? raceTransition.StatusCode : raceMutate.StatusCode;
+
             string chainName = $"C6:CrossEndpointRace:{family.ResourceFamily}:{transition.Endpoint.EndpointId}||{mutator.Endpoint.EndpointId}";
             state.Transcripts.Add(new SecurityFlowTranscript
             {
                 Seed = state.Seed,
                 ChainName = chainName,
                 RuleId = MSecurityRuleIds.MSEC303,
+                EndpointId = crashedEndpoint.Endpoint.EndpointId,
                 OriginalSteps = steps,
                 MinimalShrunkSteps = minimal
             });
-
-            ClassifiedEndpointNode crashedEndpoint = transitionCrashed ? transition : mutator;
-            int crashedStatus = transitionCrashed ? raceTransition.StatusCode : raceMutate.StatusCode;
 
             state.AddFindingIfUnique(
                 dedupKey: $"C6|{family.ResourceFamily}|{transition.Endpoint.EndpointId}|{mutator.Endpoint.EndpointId}",
@@ -1376,7 +1439,10 @@ public sealed class CombinatorialFlowMatrixRunner(
         SecondOrderCanaryEntry canary,
         string responseBody,
         ISecurityTestHostContext hostContext,
-        int outboundCountBefore)
+        int outboundCountBefore,
+        IReadOnlyList<ISecondOrderTaintSinkMonitor> monitors,
+        int[] monitorSnapshots,
+        ScopedEfSqlTaintListener? ossSqlListener)
     {
         if (string.Equals(canary.Kind, "Ssti", StringComparison.OrdinalIgnoreCase))
         {
@@ -1401,6 +1467,23 @@ public sealed class CombinatorialFlowMatrixRunner(
                     return $"SecondOrderOutboundHttpDetected(Uri='{uriText}')";
                 }
             }
+
+            return null;
+        }
+
+        for (int i = 0; i < monitors.Count && i < monitorSnapshots.Length; i++)
+        {
+            string? evidence = monitors[i].FindTriggeredEvidenceSince(monitorSnapshots[i], canary.CanaryToken);
+            if (!string.IsNullOrWhiteSpace(evidence))
+            {
+                return evidence;
+            }
+        }
+
+        if (ossSqlListener is not null && !string.IsNullOrWhiteSpace(ossSqlListener.MatchedCommandText))
+        {
+            string excerpt = Truncate(ossSqlListener.MatchedCommandText, 200);
+            return $"SecondOrderSqlTaintDetected(Canary='{canary.CanaryToken}', CommandText='{excerpt}')";
         }
 
         return null;
@@ -1696,13 +1779,19 @@ public sealed class CombinatorialFlowMatrixRunner(
     private async Task ExecuteTierAAdaptiveRandomWalkAsync(
         ResourceFlowGraph flowGraph,
         SimulationExecutionState state,
-        int maxWalkChains,
+        MuonroiSecurityTestOptions effectiveOptions,
         CancellationToken cancellationToken)
     {
+        int maxWalkChains = effectiveOptions.MaxAdaptiveWalkChains;
         if (flowGraph.Nodes.Count < 2 || state.MaxFlowDepth < 2)
         {
             return;
         }
+
+        DatabaseStateResetter? dbResetter = effectiveOptions.EnablePerFlowDatabaseReset
+            ? new DatabaseStateResetter(state.Logger)
+            : null;
+        int checkpointInterval = Math.Max(1, effectiveOptions.SimulationCheckpointIntervalChains);
 
         string environmentName = state.Context.HostContext.Services.GetService<IHostEnvironment>()?.EnvironmentName
             ?? state.Context.Graph.Posture.EnvironmentName
@@ -1733,6 +1822,17 @@ public sealed class CombinatorialFlowMatrixRunner(
         for (int walkIndex = 0; walkIndex < cappedChains; walkIndex++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (ShouldHaltForMemoryWatchdog(effectiveOptions.MaxSimulationWorkingSetMb, state))
+            {
+                state.HaltedByMemoryWatchdog = true;
+                return;
+            }
+
+            if (dbResetter is not null && walkIndex > 0)
+            {
+                _ = await dbResetter.ResetAsync(state.Context.HostContext.Services, cancellationToken).ConfigureAwait(false);
+            }
 
             int chainLength = 2 + (int)(NextRandom(ref prng) % (ulong)Math.Max(1, state.MaxFlowDepth - 1));
             if (!state.HasBudget(chainLength))
@@ -1853,9 +1953,21 @@ public sealed class CombinatorialFlowMatrixRunner(
                     Seed = state.Seed,
                     ChainName = $"TierA:AdaptiveWalk:{walkIndex + 1}:{failureEndpointId}",
                     RuleId = MSecurityRuleIds.MSEC303,
+                    EndpointId = failureEndpointId,
                     OriginalSteps = steps,
                     MinimalShrunkSteps = minimalSteps
                 });
+            }
+
+            if (!string.IsNullOrWhiteSpace(effectiveOptions.SimulationCheckpointOutputPath)
+                && ((walkIndex + 1) % checkpointInterval) == 0)
+            {
+                await WriteSimulationCheckpointAsync(
+                        effectiveOptions.SimulationCheckpointOutputPath,
+                        state,
+                        status: "InProgress",
+                        cancellationToken)
+                    .ConfigureAwait(false);
             }
         }
     }
@@ -2100,6 +2212,8 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         public int FlowChainsExecuted { get; set; }
 
+        public bool HaltedByMemoryWatchdog { get; set; }
+
         public int ProbesExecuted => Volatile.Read(ref _probesExecuted);
 
         public void IncrementProbes() => Interlocked.Increment(ref _probesExecuted);
@@ -2119,6 +2233,152 @@ public sealed class CombinatorialFlowMatrixRunner(
             if (_emittedKeys.Add(dedupKey))
             {
                 Findings.Add(finding);
+            }
+        }
+    }
+
+    private static bool ShouldHaltForMemoryWatchdog(long maxWorkingSetMb, SimulationExecutionState state)
+    {
+        if (maxWorkingSetMb <= 0)
+        {
+            return false;
+        }
+
+        long limitBytes = maxWorkingSetMb * 1024L * 1024L;
+        long currentBytes = Process.GetCurrentProcess().WorkingSet64;
+        if (currentBytes < limitBytes)
+        {
+            return false;
+        }
+
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
+        currentBytes = Process.GetCurrentProcess().WorkingSet64;
+        if (currentBytes < limitBytes)
+        {
+            return false;
+        }
+
+        state.Logger.LogWarning(
+            "[CombinatorialFlowMatrixRunner] MemoryWatchdog triggered: WorkingSet={WorkingSetMb} MB exceeded limit {LimitMb} MB after GC after {Chains} flow chains. Halting gracefully.",
+            currentBytes / (1024L * 1024L),
+            maxWorkingSetMb,
+            state.FlowChainsExecuted);
+        return true;
+    }
+
+    private static async Task WriteSimulationCheckpointAsync(
+        string outputPath,
+        SimulationExecutionState state,
+        string status,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            string fullPath = Path.GetFullPath(outputPath);
+            string? directory = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrWhiteSpace(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            var payload = new
+            {
+                Status = status,
+                TimestampUtc = DateTimeOffset.UtcNow,
+                Seed = $"0x{state.Seed:X16}",
+                state.FlowChainsExecuted,
+                state.ProbesExecuted,
+                state.HaltedByMemoryWatchdog,
+                FindingCount = state.Findings.Count,
+                TranscriptCount = state.Transcripts.Count,
+                Findings = state.Findings,
+                Transcripts = state.Transcripts
+            };
+
+            string json = JsonSerializer.Serialize(payload, CheckpointJsonOptions);
+            string tempPath = fullPath + ".tmp";
+            await File.WriteAllTextAsync(tempPath, json, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+            File.Move(tempPath, fullPath, overwrite: true);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            state.Logger.LogWarning(
+                ex,
+                "[CombinatorialFlowMatrixRunner] Failed writing simulation checkpoint to '{OutputPath}': {Message}",
+                outputPath,
+                ex.Message);
+        }
+    }
+
+    private sealed class ScopedEfSqlTaintListener : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>, IDisposable
+    {
+        private readonly string _canaryToken;
+        private readonly IDisposable _allListenersSub;
+        private readonly List<IDisposable> _efSubs = [];
+        private readonly object _sync = new();
+
+        public ScopedEfSqlTaintListener(string canaryToken)
+        {
+            _canaryToken = canaryToken;
+            _allListenersSub = DiagnosticListener.AllListeners.Subscribe(this);
+        }
+
+        public string? MatchedCommandText { get; private set; }
+
+        public void OnNext(DiagnosticListener value)
+        {
+            if (string.Equals(value.Name, "Microsoft.EntityFrameworkCore", StringComparison.Ordinal))
+            {
+                IDisposable sub = value.Subscribe(this);
+                lock (_sync)
+                {
+                    _efSubs.Add(sub);
+                }
+            }
+        }
+
+        public void OnNext(KeyValuePair<string, object?> value)
+        {
+            if (MatchedCommandText is not null
+                || !value.Key.EndsWith(".CommandExecuting", StringComparison.Ordinal)
+                || value.Value is null)
+            {
+                return;
+            }
+
+            PropertyInfo? commandProp = value.Value.GetType().GetProperty("Command", BindingFlags.Public | BindingFlags.Instance);
+            if (commandProp?.GetValue(value.Value) is System.Data.Common.DbCommand cmd
+                && !string.IsNullOrWhiteSpace(cmd.CommandText)
+                && cmd.CommandText.Contains(_canaryToken, StringComparison.OrdinalIgnoreCase))
+            {
+                MatchedCommandText = cmd.CommandText;
+            }
+        }
+
+        public void OnError(Exception error)
+        {
+        }
+
+        public void OnCompleted()
+        {
+        }
+
+        public void Dispose()
+        {
+            _allListenersSub.Dispose();
+            lock (_sync)
+            {
+                foreach (IDisposable sub in _efSubs)
+                {
+                    sub.Dispose();
+                }
+
+                _efSubs.Clear();
             }
         }
     }

@@ -198,9 +198,10 @@ public sealed class SecurityAuditOrchestrator
 
         // 8. Deep Runtime Simulation (DI integrity, middleware lifecycle, combinatorial flows, inside-out oracle, custom modules)
         int simulationFlowChainsExecuted = 0;
+        IReadOnlyList<SecurityFlowTranscript> flowTranscripts = [];
         if (effectiveOptions.EnableDeepRuntimeSimulation)
         {
-            (int flowChains, int simulationProbes) = await ExecuteDeepSimulationAsync(
+            (int flowChains, int simulationProbes, IReadOnlyList<SecurityFlowTranscript> capturedTranscripts) = await ExecuteDeepSimulationAsync(
                     hostContext,
                     graph,
                     effectiveOptions,
@@ -210,6 +211,7 @@ public sealed class SecurityAuditOrchestrator
 
             simulationFlowChainsExecuted = flowChains;
             businessLogicProbesExecuted += simulationProbes;
+            flowTranscripts = capturedTranscripts;
         }
 
         MSecurityAuditReport report = new()
@@ -228,7 +230,8 @@ public sealed class SecurityAuditOrchestrator
                 SimulationFlowChainsExecuted = simulationFlowChainsExecuted
             },
             EvidencePackFilePath = evidencePackPath,
-            EvidencePackSha256 = evidencePackSha256
+            EvidencePackSha256 = evidencePackSha256,
+            FlowTranscripts = flowTranscripts
         };
 
         // 9. Export portable security-graph.json mindmap if requested
@@ -476,7 +479,7 @@ public sealed class SecurityAuditOrchestrator
         return totalProbesExecuted;
     }
 
-    private async Task<(int FlowChainsExecuted, int ProbesExecuted)> ExecuteDeepSimulationAsync(
+    private async Task<(int FlowChainsExecuted, int ProbesExecuted, IReadOnlyList<SecurityFlowTranscript> Transcripts)> ExecuteDeepSimulationAsync(
         ISecurityTestHostContext hostContext,
         MApiSecurityGraph graph,
         MuonroiSecurityTestOptions effectiveOptions,
@@ -574,8 +577,9 @@ public sealed class SecurityAuditOrchestrator
             }
         }
 
-        hostContext.Properties[FlowTranscriptsPropertyKey] = capturedTranscripts.AsReadOnly();
-        return (totalFlowChainsExecuted, totalProbesExecuted);
+        IReadOnlyList<SecurityFlowTranscript> readOnlyTranscripts = capturedTranscripts.AsReadOnly();
+        hostContext.Properties[FlowTranscriptsPropertyKey] = readOnlyTranscripts;
+        return (totalFlowChainsExecuted, totalProbesExecuted, readOnlyTranscripts);
     }
 
     private async Task WriteSecurityGraphAsync(

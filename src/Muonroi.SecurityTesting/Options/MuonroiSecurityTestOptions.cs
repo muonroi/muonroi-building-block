@@ -319,4 +319,30 @@ public sealed class MuonroiSecurityTestOptions
     /// Defaults to <c>mysql:8.4</c>.
     /// </summary>
     public string MySqlContainerImage { get; set; } = "mysql:8.4";
+
+    /// <summary>
+    /// Gets or sets a value indicating whether deep runtime simulation resets mutable relational database tables
+    /// between Tier A adaptive random-walk chains to prevent state pollution during long-running nightly fuzzing.
+    /// Defaults to <see langword="false"/> for fast CI runs.
+    /// </summary>
+    public bool EnablePerFlowDatabaseReset { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional working-set memory watchdog limit in megabytes for long-running nightly deep simulations.
+    /// When greater than <c>0</c>, the simulator triggers GC + transcript trimming and halts gracefully with a checkpoint
+    /// if memory usage remains above this threshold. Defaults to <c>0</c> (disabled).
+    /// </summary>
+    public long MaxSimulationWorkingSetMb { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional JSON file path where periodic deep simulation checkpoints (seed, executed chains,
+    /// findings, and shrunk transcripts) are atomically persisted during long-running fuzz sessions.
+    /// </summary>
+    public string? SimulationCheckpointOutputPath { get; set; }
+
+    /// <summary>
+    /// Gets or sets the number of executed flow chains between automatic checkpoint flushes when
+    /// <see cref="SimulationCheckpointOutputPath"/> is configured. Defaults to <c>50</c>.
+    /// </summary>
+    public int SimulationCheckpointIntervalChains { get; set; } = 50;
 }

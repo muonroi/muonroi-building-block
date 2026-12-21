@@ -1,3 +1,5 @@
+using Muonroi.SecurityTesting.Simulation;
+
 namespace Muonroi.SecurityTesting.Runtime;
 
 /// <summary>
@@ -157,8 +159,9 @@ public sealed class FluentValidationBoundaryExtractor
             .GroupBy(static c => c.PropertyName, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(static g => g.Key, static g => g.First(), StringComparer.OrdinalIgnoreCase);
 
-        // 2. 1-at-a-time JSON body field mutations
-        foreach (MFieldConstraintDescriptor field in endpoint.ValidationAndStorage.FieldConstraints)
+        // 2. 1-at-a-time JSON body field mutations (FluentValidation/DataAnnotations + unvalidated DTO properties)
+        List<MFieldConstraintDescriptor> effectiveFields = CollectEffectiveBodyFields(endpoint, queryOnlyNames);
+        foreach (MFieldConstraintDescriptor field in effectiveFields)
         {
             if (queryOnlyNames.Contains(field.FieldPath))
             {
@@ -182,6 +185,63 @@ public sealed class FluentValidationBoundaryExtractor
         }
 
         return mutations;
+    }
+
+    private static List<MFieldConstraintDescriptor> CollectEffectiveBodyFields(
+        MApiSecurityEndpointNode endpoint,
+        HashSet<string> queryOnlyNames)
+    {
+        List<MFieldConstraintDescriptor> fields = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (MFieldConstraintDescriptor existing in endpoint.ValidationAndStorage.FieldConstraints)
+        {
+            if (!queryOnlyNames.Contains(existing.FieldPath) && seen.Add(existing.FieldPath))
+            {
+                fields.Add(existing);
+            }
+        }
+
+        // Reflect public writable DTO properties that lack FluentValidation/DataAnnotations rules so
+        // single-API null, empty, special-character, injection, and numeric-boundary mutations still cover them.
+        if (!string.IsNullOrWhiteSpace(endpoint.Transport.RequestBodyTypeName))
+        {
+            Type? bodyType = IlBranchSeedExtractor.ResolveTypeByFullName(endpoint.Transport.RequestBodyTypeName);
+            if (bodyType is not null)
+            {
+                foreach (PropertyInfo prop in bodyType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (!prop.CanWrite || prop.GetIndexParameters().Length > 0)
+                    {
+                        continue;
+                    }
+
+                    if (queryOnlyNames.Contains(prop.Name) || !seen.Add(prop.Name))
+                    {
+                        continue;
+                    }
+
+                    Type unwrapped = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+                    if (unwrapped == typeof(string)
+                        || unwrapped == typeof(Guid)
+                        || unwrapped == typeof(int)
+                        || unwrapped == typeof(long)
+                        || unwrapped == typeof(short)
+                        || unwrapped == typeof(decimal)
+                        || unwrapped == typeof(double)
+                        || unwrapped == typeof(float))
+                    {
+                        fields.Add(new MFieldConstraintDescriptor
+                        {
+                            FieldPath = prop.Name,
+                            TypeName = unwrapped.FullName ?? unwrapped.Name
+                        });
+                    }
+                }
+            }
+        }
+
+        return fields;
     }
 
     private static void AppendFieldMutations(
@@ -232,6 +292,13 @@ public sealed class FluentValidationBoundaryExtractor
                 obj => RemoveNestedJsonProperty(obj, field.FieldPath),
                 $"Omit '{field.FieldPath}' from JSON payload");
         }
+        else if (isString)
+        {
+            AddBodyMutation(
+                "NullInput",
+                obj => SetNestedJsonValue(obj, field.FieldPath, null),
+                $"Set unvalidated '{field.FieldPath}' to null");
+        }
 
         if (isString)
         {
@@ -247,6 +314,23 @@ public sealed class FluentValidationBoundaryExtractor
                     obj => SetNestedJsonValue(obj, field.FieldPath, JsonValue.Create("   ")),
                     $"Set '{field.FieldPath}' to whitespace-only string");
             }
+            else
+            {
+                AddBodyMutation(
+                    "EmptyString",
+                    obj => SetNestedJsonValue(obj, field.FieldPath, JsonValue.Create(string.Empty)),
+                    $"Set unvalidated '{field.FieldPath}' to empty string");
+            }
+
+            AddBodyMutation(
+                "SpecialCharsAndSqlInjection",
+                obj => SetNestedJsonValue(obj, field.FieldPath, JsonValue.Create("' OR 1=1; -- \" \\ \0\r\n")),
+                $"Inject SQL/control special characters into '{field.FieldPath}'");
+
+            AddBodyMutation(
+                "SpecialCharsXssAndPathTraversal",
+                obj => SetNestedJsonValue(obj, field.FieldPath, JsonValue.Create("<script>alert(1)</script>\u202E../../etc/passwd")),
+                $"Inject XSS, Unicode BiDi, and path-traversal characters into '{field.FieldPath}'");
 
             if (field.MinLength is > 0)
             {
@@ -326,6 +410,16 @@ public sealed class FluentValidationBoundaryExtractor
                 "NegativeNumber",
                 obj => SetNestedJsonValue(obj, field.FieldPath, CreateNumericJsonNode(-1m, integral)),
                 $"Set numeric '{field.FieldPath}' to -1");
+
+            AddBodyMutation(
+                "ZeroNumber",
+                obj => SetNestedJsonValue(obj, field.FieldPath, CreateNumericJsonNode(0m, integral)),
+                $"Set numeric '{field.FieldPath}' to 0");
+
+            AddBodyMutation(
+                "IntMaxBoundary",
+                obj => SetNestedJsonValue(obj, field.FieldPath, CreateNumericJsonNode(int.MaxValue, integral)),
+                $"Set numeric '{field.FieldPath}' to int.MaxValue ({int.MaxValue})");
 
             AddBodyMutation(
                 "TypeMismatchNumber",

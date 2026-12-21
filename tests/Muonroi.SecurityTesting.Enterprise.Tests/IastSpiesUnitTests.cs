@@ -76,6 +76,42 @@ public sealed class IastSpiesUnitTests
         Assert.Contains(msec107, f => f.Message.Contains("IBackgroundJobScheduler", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void EnterpriseSecondOrderSinkMonitors_DetectSecondOrderSqlTaint_And_LogTaint()
+    {
+        // 1. SQL second-order monitor backed by DbCommandTaintInterceptor
+        DbCommandTaintInterceptor dbInterceptor = new();
+        EnterpriseSqlSecondOrderSinkMonitor sqlMonitor = new(dbInterceptor);
+        const string sqlCanary = "__MUONROI_TAINT_SECOND_ORDER_SQL__";
+
+        sqlMonitor.RegisterCanary(sqlCanary);
+        int sqlBefore = sqlMonitor.CaptureSnapshotCount();
+
+        using Microsoft.Data.Sqlite.SqliteConnection conn = new("DataSource=:memory:");
+        using Microsoft.Data.Sqlite.SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = $"SELECT * FROM Users WHERE Bio = '{sqlCanary}'";
+        dbInterceptor.InspectCommand(cmd, Guid.NewGuid());
+
+        string? sqlEvidence = sqlMonitor.FindTriggeredEvidenceSince(sqlBefore, sqlCanary);
+        Assert.NotNull(sqlEvidence);
+        Assert.Contains("SecondOrderSqlTaintDetected", sqlEvidence, StringComparison.Ordinal);
+        Assert.Contains(sqlCanary, sqlEvidence, StringComparison.Ordinal);
+
+        // 2. Log second-order monitor backed by SensitiveLeakLogSpy
+        SensitiveLeakLogSpy logSpy = new();
+        EnterpriseLogSecondOrderSinkMonitor logMonitor = new(logSpy);
+        const string logCanary = "__MUONROI_SENSITIVE_SECOND_ORDER_LOG_991__";
+
+        logMonitor.RegisterCanary(logCanary);
+        int logBefore = logMonitor.CaptureSnapshotCount();
+        logSpy.Write("AuditExporter", Microsoft.Extensions.Logging.LogLevel.Information, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, "Exported note: {Note}", logCanary);
+
+        string? logEvidence = logMonitor.FindTriggeredEvidenceSince(logBefore, logCanary);
+        Assert.NotNull(logEvidence);
+        Assert.Contains("SecondOrderLogLeakDetected", logEvidence, StringComparison.Ordinal);
+        Assert.Contains(logCanary, logEvidence, StringComparison.Ordinal);
+    }
+
     private sealed record CustomerExportMessage(string CustomerId, string Ssn);
 
     private interface ICustomerExportJob

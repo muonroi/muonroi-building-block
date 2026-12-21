@@ -396,18 +396,19 @@ public sealed class LifecycleAndDifferentialOracleTests
         bootFailing.Should().Throw<InvalidOperationException>()
             .WithMessage("*RequireRealDatabaseContainer*MySql*");
 
-        // Case B: No container provider supports MySql -> must also throw InvalidOperationException.
-        MuonroiSecurityTestOptions missingProviderOptions = new()
+        // Case B: No container provider supports an unknown/unsupported provider key (e.g., when custom provider rejects MySql)
+        // OR when no supported relational provider is detected at all -> must throw InvalidOperationException.
+        MuonroiSecurityTestOptions unsupportedProviderOptions = new()
         {
             DatabaseProvider = SecurityDatabaseProvider.AutoDetectContainer,
             RequireRealDatabaseContainer = true
         };
 
-        await using MuonroiSecurityWebAppFactory<MySqlConfiguredStartup> missingFactory = new(missingProviderOptions);
+        await using MuonroiSecurityWebAppFactory<CleanDiStartup> missingFactory = new(unsupportedProviderOptions);
         Action bootMissing = () => _ = missingFactory.Services;
 
         bootMissing.Should().Throw<InvalidOperationException>()
-            .WithMessage("*RequireRealDatabaseContainer*MySql*");
+            .WithMessage("*RequireRealDatabaseContainer*");
     }
 
     [Fact]
@@ -416,7 +417,8 @@ public sealed class LifecycleAndDifferentialOracleTests
         MuonroiSecurityTestOptions options = new()
         {
             DatabaseProvider = SecurityDatabaseProvider.AutoDetectContainer,
-            RequireRealDatabaseContainer = false
+            RequireRealDatabaseContainer = false,
+            DatabaseContainerProvider = new AlwaysFailingContainerProvider()
         };
 
         await using MuonroiSecurityWebAppFactory<MySqlConfiguredStartup> factory = new(options);

@@ -85,6 +85,10 @@ public static class EnterpriseSecurityServiceCollectionExtensions
         services.TryAddSingleton<RegisteredDbContextRegistry>();
         ReconcileEnterpriseSpiesAndInterceptors(services);
 
+        // 5b. Register Enterprise second-order taint sink monitors (SQLi & Log taint -> MSEC308).
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<ISecondOrderTaintSinkMonitor, EnterpriseSqlSecondOrderSinkMonitor>());
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<ISecondOrderTaintSinkMonitor, EnterpriseLogSecondOrderSinkMonitor>());
+
         // 6. Stateful CRUD attack runner, business-logic attack packs, extended IAST sink probes, compliance evidence exporter, and Enterprise plugin.
         services.TryAddSingleton<StatefulCrudAttackRunner>();
         services.TryAddSingleton<ConcurrencyRaceConditionPack>();

@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Reflection;
 using System.Text;
+using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
@@ -11,6 +12,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ApplicationParts;
 using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Muonroi.Core.Abstractions.SecurityTesting;
@@ -18,6 +20,7 @@ using Muonroi.SecurityTesting.Auth;
 using Muonroi.SecurityTesting.Mesh;
 using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Simulation;
+using Muonroi.SecurityTesting.Testcontainers;
 
 namespace Muonroi.SecurityTesting.Tests;
 
@@ -377,6 +380,238 @@ public sealed class Wave6DeepSimulationTests
             f => f.RuleId == MSecurityRuleIds.MSEC303
                 && f.EndpointId == "POST /api/v1/keys/{licenseKey}/renew",
             "warmed-up producer should generate a valid key using IL-parsed PromoTier enum and chain it into the renew endpoint");
+    }
+
+    [Fact]
+    public async Task SecurityFindingReproducerWriter_ExportsMultiStepFlowTranscripts_InHttpCurlAndXunit()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "msec-multistep-repro-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            const ulong customSeed = 0x123456789ABCDEF0UL;
+            MSecurityAuditReport report = await AspNetSecurityAudit.RunDeepSimulationAsync<StatefulRpcTwoStepCrashStartup>(
+                options =>
+                {
+                    options.EnvironmentName = Environments.Production;
+                    options.Profile = SecurityAuditProfile.SingleTenant;
+                    options.EnableBoundaryValidationRunner = false;
+                    options.EnableBuiltInBusinessLogicPacks = false;
+                    options.EnableBuiltInSinkProbes = false;
+                    options.EnableIlBranchSeedFuzzing = false;
+                    options.EnableAdaptiveRandomWalk = true;
+                    options.SimulationSeed = customSeed;
+                    options.MaxAdaptiveWalkChains = 30;
+                    options.MaxFlowDepth = 4;
+                    options.MaxSimulationRequests = 250;
+                    options.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
+                    options.ReproducerOutputDirectory = tempDir;
+                });
+
+            report.FlowTranscripts.Should().NotBeEmpty();
+            report.FlowTranscripts.Should().Contain(t =>
+                t.RuleId == MSecurityRuleIds.MSEC303
+                && t.EndpointId == "POST /api/v1/rpc/trigger"
+                && t.MinimalShrunkSteps.Count >= 1);
+
+            string httpContent = await File.ReadAllTextAsync(Path.Combine(tempDir, "reproduce.http"));
+            string curlContent = await File.ReadAllTextAsync(Path.Combine(tempDir, "reproduce.sh"));
+            string xunitContent = await File.ReadAllTextAsync(Path.Combine(tempDir, "SecurityRegressionReproducerTests.cs"));
+
+            httpContent.Should().Contain("Multi-Step Flow Reproducer [MSEC303]");
+            httpContent.Should().Contain("Seed: 0x123456789ABCDEF0");
+            httpContent.Should().Contain("Step 1/");
+
+            curlContent.Should().Contain("# Multi-Step Flow [MSEC303]");
+            curlContent.Should().Contain("Seed: 0x123456789ABCDEF0");
+            curlContent.Should().Contain("# Step 1/");
+            curlContent.Should().Contain("curl -i -X ");
+
+            xunitContent.Should().Contain("RunDeepSimulationAsync<Program>");
+            xunitContent.Should().Contain("options.SimulationSeed = 0x123456789ABCDEF0UL;");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task CombinatorialFlowMatrixRunner_ChainC2_DetectsSecondOrderSqlInjection_MSEC308_ViaEfCoreDiagnosticListener()
+    {
+        MSecurityAuditReport report = await AspNetSecurityAudit.RunDeepSimulationAsync<SecondOrderSqlStartup>(
+            options =>
+            {
+                options.EnvironmentName = Environments.Production;
+                options.Profile = SecurityAuditProfile.SingleTenant;
+                options.EnableBoundaryValidationRunner = false;
+                options.EnableBuiltInBusinessLogicPacks = false;
+                options.EnableBuiltInSinkProbes = false;
+                options.EnableIlBranchSeedFuzzing = false;
+                options.EnableAdaptiveRandomWalk = false;
+                options.DatabaseProvider = SecurityDatabaseProvider.SqliteInMemory;
+            });
+
+        report.Findings.Should().Contain(
+            f => f.RuleId == MSecurityRuleIds.MSEC308
+                && f.Severity == MSecuritySeverity.Critical
+                && f.CweId == "CWE-89"
+                && f.EndpointId == "GET /api/v1/notes/export"
+                && f.Evidence != null
+                && f.Evidence.Contains("SecondOrderSqlTaintDetected", StringComparison.Ordinal));
+
+        report.FlowTranscripts.Should().Contain(
+            t => t.RuleId == MSecurityRuleIds.MSEC308
+                && t.EndpointId == "GET /api/v1/notes/export"
+                && t.MinimalShrunkSteps.Count == 2);
+    }
+
+    [Fact]
+    public void TestcontainersSecurityDatabaseProvider_SupportsPostgreSqlSqlServerAndMySql()
+    {
+        TestcontainersSecurityDatabaseProvider provider = new();
+
+        provider.CanHandle("PostgreSql").Should().BeTrue();
+        provider.CanHandle("SqlServer").Should().BeTrue();
+        provider.CanHandle("MySql").Should().BeTrue();
+        provider.CanHandle("mysql").Should().BeTrue();
+        provider.CanHandle("Oracle").Should().BeFalse();
+        provider.CanHandle(string.Empty).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task NightlyHardening_PerFlowDatabaseReset_MemoryWatchdog_And_PeriodicCheckpointExport()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "msec-nightly-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        string checkpointPath = Path.Combine(tempDir, "checkpoint.json");
+        string watchdogCheckpointPath = Path.Combine(tempDir, "watchdog-checkpoint.json");
+
+        try
+        {
+            // 1. Per-flow DB reset + periodic checkpoint export
+            MSecurityAuditReport completedReport = await AspNetSecurityAudit.RunDeepSimulationAsync<SecondOrderSqlStartup>(
+                options =>
+                {
+                    options.EnvironmentName = Environments.Production;
+                    options.Profile = SecurityAuditProfile.SingleTenant;
+                    options.EnableBoundaryValidationRunner = false;
+                    options.EnableBuiltInBusinessLogicPacks = false;
+                    options.EnableBuiltInSinkProbes = false;
+                    options.EnableIlBranchSeedFuzzing = false;
+                    options.EnableAdaptiveRandomWalk = true;
+                    options.MaxAdaptiveWalkChains = 4;
+                    options.EnablePerFlowDatabaseReset = true;
+                    options.SimulationCheckpointOutputPath = checkpointPath;
+                    options.SimulationCheckpointIntervalChains = 2;
+                    options.DatabaseProvider = SecurityDatabaseProvider.SqliteInMemory;
+                });
+
+            File.Exists(checkpointPath).Should().BeTrue();
+            using (JsonDocument doc = JsonDocument.Parse(await File.ReadAllTextAsync(checkpointPath)))
+            {
+                doc.RootElement.GetProperty("Status").GetString().Should().Be("Completed");
+                doc.RootElement.GetProperty("FlowChainsExecuted").GetInt32().Should().BeGreaterThanOrEqualTo(4);
+                doc.RootElement.GetProperty("HaltedByMemoryWatchdog").GetBoolean().Should().BeFalse();
+            }
+
+            // 2. MemoryWatchdog graceful halt with checkpoint when threshold is exceeded
+            _ = await AspNetSecurityAudit.RunDeepSimulationAsync<SecondOrderSqlStartup>(
+                options =>
+                {
+                    options.EnvironmentName = Environments.Production;
+                    options.Profile = SecurityAuditProfile.SingleTenant;
+                    options.EnableBoundaryValidationRunner = false;
+                    options.EnableBuiltInBusinessLogicPacks = false;
+                    options.EnableBuiltInSinkProbes = false;
+                    options.EnableIlBranchSeedFuzzing = false;
+                    options.EnableAdaptiveRandomWalk = true;
+                    options.MaxAdaptiveWalkChains = 50;
+                    options.MaxSimulationWorkingSetMb = 1; // Always below active test process WorkingSet64
+                    options.SimulationCheckpointOutputPath = watchdogCheckpointPath;
+                    options.DatabaseProvider = SecurityDatabaseProvider.SqliteInMemory;
+                });
+
+            File.Exists(watchdogCheckpointPath).Should().BeTrue();
+            using (JsonDocument watchdogDoc = JsonDocument.Parse(await File.ReadAllTextAsync(watchdogCheckpointPath)))
+            {
+                watchdogDoc.RootElement.GetProperty("Status").GetString().Should().Be("HaltedByMemoryWatchdog");
+                watchdogDoc.RootElement.GetProperty("HaltedByMemoryWatchdog").GetBoolean().Should().BeTrue();
+            }
+
+            completedReport.Graph.Endpoints.Should().NotBeEmpty();
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    public sealed class NoteEntity
+    {
+        public int Id { get; set; }
+        public string Name { get; set; } = string.Empty;
+    }
+
+    public sealed class SecondOrderSqlDbContext(DbContextOptions<SecondOrderSqlDbContext> options) : DbContext(options)
+    {
+        public DbSet<NoteEntity> Notes => Set<NoteEntity>();
+    }
+
+    public sealed class CreateNoteDto
+    {
+        public string Name { get; set; } = string.Empty;
+    }
+
+    [ApiController]
+    [AllowAnonymous]
+    [Route("api/v1/notes")]
+    public sealed class SecondOrderSqlNotesController(SecondOrderSqlDbContext db) : ControllerBase
+    {
+        [HttpPost]
+        public async Task<IActionResult> Create([FromBody] CreateNoteDto request)
+        {
+            // Step 1: Parameterized EF Core write — 100% safe in single-API tests!
+            NoteEntity entity = new() { Name = request.Name ?? string.Empty };
+            db.Notes.Add(entity);
+            await db.SaveChangesAsync();
+            return Ok(new { id = entity.Id });
+        }
+
+        [HttpGet("export")]
+        public async Task<IActionResult> Export()
+        {
+            // Step 2: Vulnerable second-order raw SQL concatenation of stored database value!
+            NoteEntity? latest = await db.Notes.OrderByDescending(n => n.Id).FirstOrDefaultAsync();
+            if (latest is null)
+            {
+                return Ok(new { count = 0 });
+            }
+
+            string unsafeSql = $"SELECT * FROM \"Notes\" WHERE \"Name\" = '{latest.Name}'";
+            List<NoteEntity> matched = await db.Notes.FromSqlRaw(unsafeSql).ToListAsync();
+            return Ok(new { count = matched.Count });
+        }
+    }
+
+    public sealed class SecondOrderSqlStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddDbContext<SecondOrderSqlDbContext>(o => o.UseSqlite("DataSource=:memory:"));
+            ConfigureSingleController(services, typeof(SecondOrderSqlNotesController));
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(e => e.MapControllers());
+        }
     }
 
     private static string ReadGrpcStatus(HttpResponseMessage response)

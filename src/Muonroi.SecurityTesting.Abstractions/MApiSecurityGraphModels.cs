@@ -566,6 +566,12 @@ public sealed class MSecurityAuditReport
     public string? EvidencePackSha256 { get; set; }
 
     /// <summary>
+    /// Gets or sets deterministic multi-step flow transcripts (including delta-debugged minimal steps)
+    /// captured for failing combinatorial flows (<c>MSEC303</c> / <c>MSEC308</c>).
+    /// </summary>
+    public IReadOnlyList<SecurityFlowTranscript> FlowTranscripts { get; set; } = [];
+
+    /// <summary>
     /// Gets a value indicating whether the audit contains any unsuppressed findings that must fail a CI gate.
     /// </summary>
     public bool HasBlockingFailures => Findings.Any(static f => !f.IsSuppressedByBaseline && !f.IsBehavioralVerified);

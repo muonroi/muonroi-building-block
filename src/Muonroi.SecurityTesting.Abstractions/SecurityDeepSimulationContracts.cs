@@ -77,6 +77,9 @@ public sealed class SecurityFlowTranscript
     /// <summary>Gets or sets the canonical rule ID triggered by this chain (for example <c>MSEC303</c> or <c>MSEC308</c>).</summary>
     public string RuleId { get; init; } = MSecurityRuleIds.MSEC303;
 
+    /// <summary>Gets or sets the primary target endpoint identifier associated with the failing finding, if any.</summary>
+    public string? EndpointId { get; init; }
+
     /// <summary>Gets or sets all steps executed in the original failing flow.</summary>
     public IReadOnlyList<SecurityFlowStepRecord> OriginalSteps { get; init; } = [];
 
@@ -134,4 +137,36 @@ public interface ISecurityDeepSimulationModule
     Task<SecurityDeepSimulationModuleResult> ExecuteAsync(
         SecurityScenarioContext context,
         CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// Pluggable second-order taint sink monitor allowing Enterprise IAST spies (for example <c>DbCommandTaintInterceptor</c>
+/// for SQL injection and <c>SensitiveLeakLogSpy</c> for log/trace injection) to feed stored-taint trigger evidence into
+/// <c>CombinatorialFlowMatrixRunner</c> (<c>MSEC308</c>) without introducing a commercial reference into OSS packages.
+/// </summary>
+public interface ISecondOrderTaintSinkMonitor
+{
+    /// <summary>Gets the logical second-order sink class handled by this monitor (for example <c>"Sql"</c> or <c>"Log"</c>).</summary>
+    string SinkKind { get; }
+
+    /// <summary>
+    /// Registers a deterministic second-order canary token with the underlying spy before injection.
+    /// </summary>
+    /// <param name="canaryToken">Deterministic benign canary string.</param>
+    void RegisterCanary(string canaryToken);
+
+    /// <summary>
+    /// Captures a baseline observation count immediately before invoking a downstream consumer endpoint.
+    /// </summary>
+    /// <returns>Monotonically increasing observation count.</returns>
+    int CaptureSnapshotCount();
+
+    /// <summary>
+    /// Inspects observations recorded after <paramref name="snapshotCount"/> and returns diagnostic evidence
+    /// if <paramref name="canaryToken"/> triggered the sink; otherwise returns <see langword="null"/>.
+    /// </summary>
+    /// <param name="snapshotCount">Baseline snapshot count captured before the consumer call.</param>
+    /// <param name="canaryToken">Canary token previously stored by a producer/mutator endpoint.</param>
+    /// <returns>Trigger evidence string or <see langword="null"/>.</returns>
+    string? FindTriggeredEvidenceSince(int snapshotCount, string canaryToken);
 }
