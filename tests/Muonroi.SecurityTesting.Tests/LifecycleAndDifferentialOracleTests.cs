@@ -364,6 +364,22 @@ public sealed class LifecycleAndDifferentialOracleTests
     }
 
     [Fact]
+    public void EnforceLocalDatabaseGuard_Allows_Windows_And_Unix_Local_Sqlite_File_Paths()
+    {
+        IConfiguration localSqliteConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:WinSqlite"] = @"Data Source=C:\Users\dev\AppData\Local\Temp\test-app.db",
+                ["ConnectionStrings:UnixSqlite"] = "Data Source=/tmp/test-app.sqlite",
+                ["ConnectionStrings:RelativeSqlite"] = "Data Source=muonroi-rule-engine.db"
+            })
+            .Build();
+
+        Action act = () => MuonroiSecurityWebAppFactory<CleanDiStartup>.EnforceLocalDatabaseGuard(localSqliteConfig);
+        act.Should().NotThrow();
+    }
+
+    [Fact]
     public async Task AutoDetectContainer_With_RequireRealDatabaseContainer_True_FailsFast_Without_Silent_Sqlite_Fallback()
     {
         // Case A: Container provider exists (custom failing provider simulating Docker unavailable) -> must throw InvalidOperationException.

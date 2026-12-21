@@ -742,6 +742,13 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 return ":memory:";
             }
 
+            if ((key.Equals("Data Source", StringComparison.OrdinalIgnoreCase)
+                 || key.Equals("DataSource", StringComparison.OrdinalIgnoreCase))
+                && IsLocalDatabaseFilePath(value))
+            {
+                return ":memory:";
+            }
+
             if (value.StartsWith("(localdb)", StringComparison.OrdinalIgnoreCase))
             {
                 return "(localdb)";
@@ -794,6 +801,29 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         }
 
         return string.Empty;
+    }
+
+    private static bool IsLocalDatabaseFilePath(string value)
+    {
+        // Windows drive path (e.g., C:\temp\app.db or D:/data/app.sqlite)
+        if (value.Length >= 3
+            && char.IsLetter(value[0])
+            && value[1] == ':'
+            && (value[2] == '\\' || value[2] == '/'))
+        {
+            return true;
+        }
+
+        // Unix absolute local path (e.g., /tmp/app.db, excluding UNC //server/share)
+        if (value.StartsWith('/') && !value.StartsWith("//", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        // Relative SQLite file path (e.g., muonroi-rule-engine.db or ./data/app.sqlite)
+        return value.EndsWith(".db", StringComparison.OrdinalIgnoreCase)
+            || value.EndsWith(".sqlite", StringComparison.OrdinalIgnoreCase)
+            || value.EndsWith(".sqlite3", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsAllowedLocalHost(string host)
