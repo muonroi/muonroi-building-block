@@ -55,6 +55,24 @@ public sealed class MuonroiSecurityTestOptions
     public string? SarifOutputPath { get; set; }
 
     /// <summary>
+    /// Gets or sets the optional file path where the self-contained HTML executive security report will be written.
+    /// </summary>
+    public string? HtmlReportOutputPath { get; set; }
+
+    /// <summary>
+    /// Gets or sets the optional directory path where auto-generated finding reproducer artifacts
+    /// (<c>reproduce.http</c>, <c>reproduce.sh</c>, and <c>SecurityRegressionReproducerTests.cs</c>)
+    /// will be written when blocking failures exist.
+    /// </summary>
+    public string? ReproducerOutputDirectory { get; set; }
+
+    /// <summary>
+    /// Gets or sets the base URL used in generated <c>.http</c> and <c>curl</c> reproducer artifacts.
+    /// Defaults to <c>http://localhost:5000</c>.
+    /// </summary>
+    public string ReproducerBaseUrl { get; set; } = "http://localhost:5000";
+
+    /// <summary>
     /// Gets or sets a value indicating whether the 1-at-a-time validation boundary HTTP mutation runner executes.
     /// Defaults to <see langword="true"/>.
     /// </summary>

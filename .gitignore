@@ -383,6 +383,8 @@ coveragereport/
 _site/
 api/
 docs/
+!src/Muonroi.SecurityTesting/docs/
+!src/Muonroi.SecurityTesting/docs/**
 styles/
 public/
 Samples/

@@ -1,0 +1,649 @@
+namespace Muonroi.SecurityTesting.Reporting;
+
+/// <summary>
+/// Exports actionable, ready-to-run security finding reproducers from an <see cref="MSecurityAuditReport"/>
+/// in three developer-native formats: VS Code / JetBrains <c>.http</c>, POSIX <c>curl</c> shell script (<c>.sh</c>),
+/// and a compilable xUnit C# regression test class.
+/// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
+public sealed class SecurityFindingReproducerWriter
+{
+    private const string DefaultBaseUrl = "http://localhost:5000";
+
+    private static readonly Regex RoutePlaceholderRegex = new(
+        @"\{(\*{1,2})?([^}:?*=]+)(?::([^}?=]+))?(\?)?(?:=[^}]+)?\}",
+        RegexOptions.Compiled);
+
+    private static readonly Regex InvalidIdentifierCharRegex = new(
+        @"[^A-Za-z0-9_]+",
+        RegexOptions.Compiled);
+
+    private static readonly HashSet<string> ValidHttpMethods = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"
+    };
+
+    private static readonly HashSet<string> BodyHttpMethods = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "POST", "PUT", "PATCH"
+    };
+
+    private readonly ILogger<SecurityFindingReproducerWriter> _logger;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SecurityFindingReproducerWriter"/> class.
+    /// </summary>
+    /// <param name="logger">Optional structured logger.</param>
+    public SecurityFindingReproducerWriter(ILogger<SecurityFindingReproducerWriter>? logger = null)
+    {
+        _logger = logger ?? NullLogger<SecurityFindingReproducerWriter>.Instance;
+    }
+
+    /// <summary>
+    /// Generates a VS Code REST Client / JetBrains <c>.http</c> file with ready-to-run HTTP requests
+    /// for every unsuppressed, non-behavioral-verified blocking finding in <paramref name="report"/>.
+    /// </summary>
+    /// <param name="report">The consolidated security audit report.</param>
+    /// <param name="baseUrl">Target server base URL. Defaults to <c>http://localhost:5000</c>.</param>
+    /// <returns>The generated <c>.http</c> file content.</returns>
+    public string BuildHttpFile(MSecurityAuditReport report, string baseUrl = DefaultBaseUrl)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+
+        string normalizedBaseUrl = NormalizeBaseUrl(baseUrl);
+        List<MSecurityFinding> blockingFindings = GetBlockingFindings(report);
+        Dictionary<string, MApiSecurityEndpointNode> endpointsById = BuildEndpointLookup(report);
+
+        StringBuilder sb = new(4096);
+        sb.AppendLine("# Muonroi.SecurityTesting — Auto-Generated HTTP Reproducers");
+        sb.Append("# Application: ").AppendLine(SanitizeSingleLine(report.Graph?.ApplicationName ?? "Unnamed Application"));
+        sb.Append("# Base URL: ").AppendLine(SanitizeSingleLine(normalizedBaseUrl));
+        sb.AppendLine();
+
+        if (blockingFindings.Count == 0)
+        {
+            sb.AppendLine("# No blocking security findings require reproduction.");
+            return sb.ToString();
+        }
+
+        foreach (MSecurityFinding finding in blockingFindings)
+        {
+            ReproducerRequestSpec spec = BuildRequestSpec(finding, endpointsById, normalizedBaseUrl);
+            string cwe = string.IsNullOrWhiteSpace(finding.CweId) ? "N/A" : finding.CweId;
+
+            sb.Append("### [").Append(SanitizeSingleLine(finding.RuleId)).Append("] ")
+                .Append(finding.Severity.ToString()).Append(" | ")
+                .Append(SanitizeSingleLine(cwe)).Append(" | ")
+                .AppendLine(SanitizeSingleLine(finding.EndpointId));
+
+            if (!string.IsNullOrWhiteSpace(finding.Message))
+            {
+                sb.Append("# Message: ").AppendLine(SanitizeSingleLine(finding.Message));
+            }
+
+            if (!string.IsNullOrWhiteSpace(finding.Evidence))
+            {
+                sb.Append("# Evidence: ").AppendLine(SanitizeSingleLine(finding.Evidence));
+            }
+
+            sb.Append(spec.Method).Append(' ').AppendLine(spec.Url);
+            foreach (KeyValuePair<string, string> header in spec.Headers)
+            {
+                sb.Append(header.Key).Append(": ").AppendLine(header.Value);
+            }
+
+            if (!string.IsNullOrEmpty(spec.JsonBody))
+            {
+                sb.AppendLine();
+                sb.AppendLine(spec.JsonBody);
+            }
+
+            sb.AppendLine();
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Generates a POSIX bash script (<c>#!/usr/bin/env bash</c>) containing copy-pasteable, single-quote-escaped
+    /// <c>curl -i -X ...</c> commands for every blocking finding in <paramref name="report"/>.
+    /// </summary>
+    /// <param name="report">The consolidated security audit report.</param>
+    /// <param name="baseUrl">Target server base URL. Defaults to <c>http://localhost:5000</c>.</param>
+    /// <returns>The generated bash script content with LF line endings.</returns>
+    public string BuildCurlScript(MSecurityAuditReport report, string baseUrl = DefaultBaseUrl)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+
+        string normalizedBaseUrl = NormalizeBaseUrl(baseUrl);
+        List<MSecurityFinding> blockingFindings = GetBlockingFindings(report);
+        Dictionary<string, MApiSecurityEndpointNode> endpointsById = BuildEndpointLookup(report);
+
+        StringBuilder sb = new(4096);
+        sb.Append("#!/usr/bin/env bash\n");
+        sb.Append("set -euo pipefail\n\n");
+        sb.Append("# Muonroi.SecurityTesting — Auto-Generated curl Reproducers\n");
+        sb.Append("# Application: ").Append(SanitizeSingleLine(report.Graph?.ApplicationName ?? "Unnamed Application")).Append('\n');
+        sb.Append("# Base URL: ").Append(SanitizeSingleLine(normalizedBaseUrl)).Append("\n\n");
+
+        if (blockingFindings.Count == 0)
+        {
+            sb.Append("echo 'No blocking security findings to reproduce.'\n");
+            return sb.ToString();
+        }
+
+        foreach (MSecurityFinding finding in blockingFindings)
+        {
+            ReproducerRequestSpec spec = BuildRequestSpec(finding, endpointsById, normalizedBaseUrl);
+            string cwe = string.IsNullOrWhiteSpace(finding.CweId) ? "N/A" : finding.CweId;
+
+            sb.Append("# [").Append(SanitizeSingleLine(finding.RuleId)).Append("] ")
+                .Append(finding.Severity.ToString()).Append(" | ")
+                .Append(SanitizeSingleLine(cwe)).Append(" | ")
+                .Append(SanitizeSingleLine(finding.EndpointId)).Append('\n');
+
+            if (!string.IsNullOrWhiteSpace(finding.Message))
+            {
+                sb.Append("# Message: ").Append(SanitizeSingleLine(finding.Message)).Append('\n');
+            }
+
+            sb.Append("curl -i -X ").Append(spec.Method).Append(' ').Append(EscapeBashSingleQuoted(spec.Url));
+
+            foreach (KeyValuePair<string, string> header in spec.Headers)
+            {
+                sb.Append(" \\\n  -H ").Append(EscapeBashSingleQuoted($"{header.Key}: {header.Value}"));
+            }
+
+            if (!string.IsNullOrEmpty(spec.JsonBody))
+            {
+                sb.Append(" \\\n  -d ").Append(EscapeBashSingleQuoted(spec.JsonBody));
+            }
+
+            sb.Append("\n\n");
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Generates a compilable C# xUnit regression test class containing <c>[Fact]</c> methods backed by
+    /// <c>AspNetSecurityAudit.RunAndAssertAsync&lt;TEntryPoint&gt;()</c> and targeted assertions for each blocking finding.
+    /// </summary>
+    /// <param name="report">The consolidated security audit report.</param>
+    /// <param name="entryPointTypeName">ASP.NET Core entry point type name (for example <c>Program</c>).</param>
+    /// <param name="namespaceName">Target C# namespace for the generated test class.</param>
+    /// <returns>Compilable C# xUnit test source code.</returns>
+    public string BuildXunitRegressionClass(
+        MSecurityAuditReport report,
+        string entryPointTypeName = "Program",
+        string namespaceName = "SecurityRegressionTests")
+    {
+        ArgumentNullException.ThrowIfNull(report);
+
+        string safeEntryPoint = SanitizeTypeOrNamespaceName(entryPointTypeName, "Program");
+        string safeNamespace = SanitizeTypeOrNamespaceName(namespaceName, "SecurityRegressionTests");
+        List<MSecurityFinding> blockingFindings = GetBlockingFindings(report);
+
+        StringBuilder sb = new(4096);
+        sb.AppendLine("// <auto-generated />");
+        sb.AppendLine("// Generated by Muonroi.SecurityTesting — Security Finding Regression Reproducer");
+        sb.AppendLine("using System;");
+        sb.AppendLine("using System.Linq;");
+        sb.AppendLine("using System.Threading.Tasks;");
+        sb.AppendLine("using Muonroi.Core.Abstractions.SecurityTesting;");
+        sb.AppendLine("using Muonroi.SecurityTesting;");
+        sb.AppendLine("using Xunit;");
+        sb.AppendLine();
+        sb.Append("namespace ").Append(safeNamespace).AppendLine(";");
+        sb.AppendLine();
+        sb.AppendLine("/// <summary>");
+        sb.AppendLine("/// Auto-generated xUnit security regression tests for blocking findings detected by Muonroi.SecurityTesting.");
+        sb.AppendLine("/// </summary>");
+        sb.AppendLine("public sealed class SecurityRegressionReproducerTests");
+        sb.AppendLine("{");
+        sb.AppendLine("    /// <summary>");
+        sb.AppendLine("    /// Verifies that the overall security audit gate passes with zero unsuppressed blocking findings.");
+        sb.AppendLine("    /// </summary>");
+        sb.AppendLine("    [Fact]");
+        sb.AppendLine("    public async Task SecurityAudit_Should_Have_No_Blocking_Failures()");
+        sb.AppendLine("    {");
+        sb.Append("        MSecurityAuditReport report = await AspNetSecurityAudit.RunAndAssertAsync<")
+            .Append(safeEntryPoint)
+            .AppendLine(">();");
+        sb.AppendLine("        Assert.False(report.HasBlockingFailures);");
+        sb.AppendLine("    }");
+
+        HashSet<string> usedMethodNames = new(StringComparer.Ordinal);
+        int index = 1;
+        foreach (MSecurityFinding finding in blockingFindings)
+        {
+            string methodName = BuildUniqueMethodName(index, finding.RuleId, finding.EndpointId, usedMethodNames);
+            string escapedRuleId = EscapeCSharpStringLiteral(finding.RuleId);
+            string escapedEndpointId = EscapeCSharpStringLiteral(finding.EndpointId);
+            string cwe = string.IsNullOrWhiteSpace(finding.CweId) ? "N/A" : finding.CweId;
+            string xmlSummary = WebUtility.HtmlEncode(
+                $"Regression test for [{SanitizeSingleLine(finding.RuleId)}] ({finding.Severity} | {SanitizeSingleLine(cwe)}) on {SanitizeSingleLine(finding.EndpointId)}.");
+
+            sb.AppendLine();
+            sb.AppendLine("    /// <summary>");
+            sb.Append("    /// ").AppendLine(xmlSummary);
+            sb.AppendLine("    /// </summary>");
+            sb.AppendLine("    [Fact]");
+            sb.Append("    public async Task ").Append(methodName).AppendLine("()");
+            sb.AppendLine("    {");
+            sb.Append("        MSecurityAuditReport report = await AspNetSecurityAudit.RunAsync<")
+                .Append(safeEntryPoint)
+                .AppendLine(">();");
+            sb.AppendLine("        bool stillFailing = report.Findings.Any(static f =>");
+            sb.AppendLine("            !f.IsSuppressedByBaseline");
+            sb.AppendLine("            && !f.IsBehavioralVerified");
+            sb.Append("            && string.Equals(f.RuleId, \"").Append(escapedRuleId).AppendLine("\", StringComparison.OrdinalIgnoreCase)");
+            sb.Append("            && string.Equals(f.EndpointId, \"").Append(escapedEndpointId).AppendLine("\", StringComparison.OrdinalIgnoreCase));");
+            sb.AppendLine();
+            sb.Append("        Assert.False(stillFailing, \"Expected blocking finding [")
+                .Append(escapedRuleId)
+                .Append("] on '")
+                .Append(escapedEndpointId)
+                .AppendLine("' to be remediated.\");");
+            sb.AppendLine("    }");
+
+            index++;
+        }
+
+        sb.AppendLine("}");
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Writes <c>reproduce.http</c>, <c>reproduce.sh</c>, and <c>SecurityRegressionReproducerTests.cs</c>
+    /// into <paramref name="outputDirectory"/> (creating the directory if needed) and returns the written file paths.
+    /// </summary>
+    /// <param name="report">The consolidated security audit report.</param>
+    /// <param name="outputDirectory">Destination directory for the reproducer bundle.</param>
+    /// <param name="baseUrl">Target server base URL for HTTP and curl reproducers. Defaults to <c>http://localhost:5000</c>.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The full paths of all written reproducer files.</returns>
+    public async Task<IReadOnlyList<string>> WriteAllAsync(
+        MSecurityAuditReport report,
+        string outputDirectory,
+        string baseUrl = DefaultBaseUrl,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputDirectory);
+
+        string fullDirectory = Path.GetFullPath(outputDirectory);
+        Directory.CreateDirectory(fullDirectory);
+
+        string httpPath = Path.Combine(fullDirectory, "reproduce.http");
+        string curlPath = Path.Combine(fullDirectory, "reproduce.sh");
+        string xunitPath = Path.Combine(fullDirectory, "SecurityRegressionReproducerTests.cs");
+
+        string httpContent = BuildHttpFile(report, baseUrl);
+        string curlContent = BuildCurlScript(report, baseUrl);
+        string xunitContent = BuildXunitRegressionClass(report);
+
+        await File.WriteAllTextAsync(httpPath, httpContent, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+        await File.WriteAllTextAsync(curlPath, curlContent, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), cancellationToken).ConfigureAwait(false);
+        await File.WriteAllTextAsync(xunitPath, xunitContent, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+
+        string[] writtenPaths = [httpPath, curlPath, xunitPath];
+
+        _logger.LogInformation(
+            "[SecurityFindingReproducerWriter] Exported {ArtifactCount} reproducer artifacts for {BlockingCount} blocking finding(s) to {OutputDirectory}.",
+            writtenPaths.Length,
+            GetBlockingFindings(report).Count,
+            fullDirectory);
+
+        return writtenPaths;
+    }
+
+    private static List<MSecurityFinding> GetBlockingFindings(MSecurityAuditReport report)
+    {
+        IReadOnlyList<MSecurityFinding> findings = report.Findings ?? [];
+        return findings
+            .Where(static f => !f.IsSuppressedByBaseline && !f.IsBehavioralVerified)
+            .ToList();
+    }
+
+    private static Dictionary<string, MApiSecurityEndpointNode> BuildEndpointLookup(MSecurityAuditReport report)
+    {
+        IReadOnlyList<MApiSecurityEndpointNode> endpoints = report.Graph?.Endpoints ?? [];
+        return endpoints
+            .Where(static e => !string.IsNullOrWhiteSpace(e.EndpointId))
+            .GroupBy(static e => e.EndpointId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static g => g.Key, static g => g.First(), StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static ReproducerRequestSpec BuildRequestSpec(
+        MSecurityFinding finding,
+        Dictionary<string, MApiSecurityEndpointNode> endpointsById,
+        string normalizedBaseUrl)
+    {
+        endpointsById.TryGetValue(finding.EndpointId ?? string.Empty, out MApiSecurityEndpointNode? endpoint);
+
+        (string method, string routeTemplate) = ResolveMethodAndRoute(finding, endpoint);
+        string resolvedRoute = ResolveRoutePlaceholders(routeTemplate, endpoint);
+        if (!resolvedRoute.StartsWith('/'))
+        {
+            resolvedRoute = "/" + resolvedRoute;
+        }
+
+        string url = normalizedBaseUrl + resolvedRoute;
+
+        Dictionary<string, string> headers = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Accept"] = "application/json"
+        };
+
+        bool hasBody = BodyHttpMethods.Contains(method);
+        if (hasBody)
+        {
+            headers["Content-Type"] = "application/json";
+        }
+
+        ApplyRuleSpecificHeaders(finding, headers);
+        string? jsonBody = hasBody ? BuildSampleJsonBody(finding, endpoint) : null;
+
+        return new ReproducerRequestSpec(method, url, headers, jsonBody);
+    }
+
+    private static (string Method, string RouteTemplate) ResolveMethodAndRoute(
+        MSecurityFinding finding,
+        MApiSecurityEndpointNode? endpoint)
+    {
+        MApiTransportMetadata? transport = endpoint?.Transport;
+        if (transport is not null
+            && !string.IsNullOrWhiteSpace(transport.HttpMethod)
+            && !string.IsNullOrWhiteSpace(transport.RouteTemplate))
+        {
+            return (
+                transport.HttpMethod.ToUpperInvariant(),
+                transport.RouteTemplate);
+        }
+
+        string endpointId = (finding.EndpointId ?? string.Empty).Trim();
+        if (!string.IsNullOrWhiteSpace(endpointId))
+        {
+            int spaceIndex = endpointId.IndexOf(' ');
+            if (spaceIndex > 0)
+            {
+                string verbCandidate = endpointId[..spaceIndex].Trim();
+                string routeCandidate = endpointId[(spaceIndex + 1)..].Trim();
+                if (ValidHttpMethods.Contains(verbCandidate) && !string.IsNullOrWhiteSpace(routeCandidate))
+                {
+                    return (verbCandidate.ToUpperInvariant(), routeCandidate);
+                }
+            }
+
+            if (endpointId.StartsWith('/'))
+            {
+                return ("GET", endpointId);
+            }
+        }
+
+        return ("GET", "/");
+    }
+
+    private static string ResolveRoutePlaceholders(string template, MApiSecurityEndpointNode? endpoint)
+    {
+        IReadOnlyList<MApiParameterDescriptor>? parameters = endpoint?.Transport?.Parameters;
+        Dictionary<string, string> routeParamTypes = parameters is not null
+            ? parameters
+                .Where(static p => string.Equals(p.Source, "Route", StringComparison.OrdinalIgnoreCase))
+                .GroupBy(static p => p.Name, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(static g => g.Key, static g => g.First().TypeName, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        return RoutePlaceholderRegex.Replace(template, match =>
+        {
+            string paramName = match.Groups[2].Value;
+            string constraint = match.Groups[3].Success ? match.Groups[3].Value : string.Empty;
+            routeParamTypes.TryGetValue(paramName, out string? paramType);
+
+            if (constraint.Contains("guid", StringComparison.OrdinalIgnoreCase)
+                || (paramType is not null && paramType.Contains("Guid", StringComparison.OrdinalIgnoreCase)))
+            {
+                return "00000000-0000-0000-0000-000000000001";
+            }
+
+            if (constraint.Contains("bool", StringComparison.OrdinalIgnoreCase)
+                || (paramType is not null && paramType.Contains("Boolean", StringComparison.OrdinalIgnoreCase)))
+            {
+                return "true";
+            }
+
+            if (constraint.Contains("alpha", StringComparison.OrdinalIgnoreCase))
+            {
+                return "sample";
+            }
+
+            return "1";
+        });
+    }
+
+    private static void ApplyRuleSpecificHeaders(MSecurityFinding finding, Dictionary<string, string> headers)
+    {
+        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC004, StringComparison.OrdinalIgnoreCase)
+            && ((finding.Message ?? string.Empty).Contains("Trace", StringComparison.OrdinalIgnoreCase)
+                || (finding.Evidence ?? string.Empty).Contains("Trace", StringComparison.OrdinalIgnoreCase)))
+        {
+            headers["X-Muonroi-Trace"] = "deep";
+        }
+        else if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC102, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC103, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC104, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC202, StringComparison.OrdinalIgnoreCase))
+        {
+            headers["Authorization"] = "Bearer <replace-with-test-token>";
+            headers["X-Tenant-Id"] = "tenant-b";
+        }
+        else if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC203, StringComparison.OrdinalIgnoreCase))
+        {
+            headers["X-Webhook-Signature"] = "forged-hmac-signature";
+            headers["X-Webhook-Timestamp"] = "1577836800";
+        }
+    }
+
+    private static string BuildSampleJsonBody(MSecurityFinding finding, MApiSecurityEndpointNode? endpoint)
+    {
+        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC104, StringComparison.OrdinalIgnoreCase))
+        {
+            return "{\"tenantId\":\"tenant-attacker\",\"isDeleted\":true,\"creatorUserId\":\"attacker-user\"}";
+        }
+
+        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC111, StringComparison.OrdinalIgnoreCase))
+        {
+            return "{\"$type\":\"System.Object, System.Private.CoreLib\",\"payload\":\"probe\"}";
+        }
+
+        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC203, StringComparison.OrdinalIgnoreCase))
+        {
+            return "{\"event\":\"webhook.reproducer\",\"timestamp\":\"2020-01-01T00:00:00Z\"}";
+        }
+
+        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC205, StringComparison.OrdinalIgnoreCase))
+        {
+            return "{\"items\":[1,2,3]}";
+        }
+
+        IReadOnlyList<MFieldConstraintDescriptor>? fields = endpoint?.ValidationAndStorage?.FieldConstraints;
+        if (fields is not null && fields.Count > 0)
+        {
+            Dictionary<string, object?> samplePayload = new(StringComparer.Ordinal);
+            foreach (MFieldConstraintDescriptor field in fields)
+            {
+                if (string.IsNullOrWhiteSpace(field.FieldPath) || field.FieldPath.Contains('.', StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                string jsonName = ToCamelCase(field.FieldPath);
+                if (!samplePayload.ContainsKey(jsonName))
+                {
+                    samplePayload[jsonName] = CreateSampleFieldValue(field);
+                }
+            }
+
+            if (samplePayload.Count > 0)
+            {
+                return JsonSerializer.Serialize(samplePayload);
+            }
+        }
+
+        return "{}";
+    }
+
+    private static object CreateSampleFieldValue(MFieldConstraintDescriptor field)
+    {
+        string typeName = field.TypeName ?? string.Empty;
+        if (typeName.Contains("Int", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Decimal", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Double", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Single", StringComparison.OrdinalIgnoreCase))
+        {
+            return 1;
+        }
+
+        if (typeName.Contains("Boolean", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (typeName.Contains("Guid", StringComparison.OrdinalIgnoreCase))
+        {
+            return "00000000-0000-0000-0000-000000000001";
+        }
+
+        if (field.IsEmail)
+        {
+            return "security-test@example.invalid";
+        }
+
+        return "sample";
+    }
+
+    private static string ToCamelCase(string name)
+    {
+        if (string.IsNullOrEmpty(name) || char.IsLower(name[0]))
+        {
+            return name;
+        }
+
+        return char.ToLowerInvariant(name[0]) + name[1..];
+    }
+
+    private static string NormalizeBaseUrl(string? baseUrl)
+    {
+        if (string.IsNullOrWhiteSpace(baseUrl))
+        {
+            return DefaultBaseUrl;
+        }
+
+        return baseUrl.Trim().TrimEnd('/');
+    }
+
+    private static string EscapeBashSingleQuoted(string value)
+    {
+        return "'" + value.Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'";
+    }
+
+    private static string SanitizeSingleLine(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        return value
+            .Replace("\r\n", " ", StringComparison.Ordinal)
+            .Replace("\r", " ", StringComparison.Ordinal)
+            .Replace("\n", " ", StringComparison.Ordinal)
+            .Trim();
+    }
+
+    private static string EscapeCSharpStringLiteral(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        return value
+            .Replace("\\", "\\\\", StringComparison.Ordinal)
+            .Replace("\"", "\\\"", StringComparison.Ordinal)
+            .Replace("\r", "\\r", StringComparison.Ordinal)
+            .Replace("\n", "\\n", StringComparison.Ordinal)
+            .Replace("\t", "\\t", StringComparison.Ordinal);
+    }
+
+    private static string SanitizeTypeOrNamespaceName(string? rawName, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(rawName))
+        {
+            return fallback;
+        }
+
+        string[] segments = rawName.Split('.', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        List<string> validSegments = [];
+        foreach (string segment in segments)
+        {
+            string cleaned = InvalidIdentifierCharRegex.Replace(segment, "_").Trim('_');
+            if (string.IsNullOrEmpty(cleaned))
+            {
+                continue;
+            }
+
+            if (char.IsDigit(cleaned[0]))
+            {
+                cleaned = "_" + cleaned;
+            }
+
+            validSegments.Add(cleaned);
+        }
+
+        return validSegments.Count > 0 ? string.Join(".", validSegments) : fallback;
+    }
+
+    private static string BuildUniqueMethodName(
+        int index,
+        string? ruleId,
+        string? endpointId,
+        HashSet<string> usedNames)
+    {
+        string safeRule = InvalidIdentifierCharRegex.Replace(ruleId ?? "RULE", "_").Trim('_');
+        if (string.IsNullOrEmpty(safeRule))
+        {
+            safeRule = "RULE";
+        }
+
+        string safeEndpoint = InvalidIdentifierCharRegex.Replace(endpointId ?? "Endpoint", "_").Trim('_');
+        if (string.IsNullOrEmpty(safeEndpoint))
+        {
+            safeEndpoint = "Endpoint";
+        }
+
+        if (safeEndpoint.Length > 48)
+        {
+            safeEndpoint = safeEndpoint[..48].TrimEnd('_');
+        }
+
+        string candidate = $"Regression_{index.ToString("D2", CultureInfo.InvariantCulture)}_{safeRule}_{safeEndpoint}";
+        string uniqueName = candidate;
+        int suffix = 2;
+        while (!usedNames.Add(uniqueName))
+        {
+            uniqueName = $"{candidate}_{suffix.ToString(CultureInfo.InvariantCulture)}";
+            suffix++;
+        }
+
+        return uniqueName;
+    }
+
+    private sealed record ReproducerRequestSpec(
+        string Method,
+        string Url,
+        IReadOnlyDictionary<string, string> Headers,
+        string? JsonBody);
+}

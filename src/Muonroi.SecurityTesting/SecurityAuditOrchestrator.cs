@@ -13,7 +13,8 @@ namespace Muonroi.SecurityTesting;
 /// anatomy scanning, static policy evaluation, baseline suppression, 1-at-a-time boundary mutation probing,
 /// optional <see cref="ISecuritySuiteEnterprisePlugin"/> execution, business-logic attack scenarios
 /// (<c>MSEC201</c>–<c>MSEC205</c> and custom scenarios), pluggable IAST sink probes
-/// (<c>MSEC111</c>–<c>MSEC113</c>, DI-registered, and custom probes), and SARIF v2.1.0 report export.
+/// (<c>MSEC111</c>–<c>MSEC113</c>, DI-registered, and custom probes), and report/reproducer export
+/// (SARIF v2.1.0, HTML executive report, and auto-generated finding reproducers).
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
@@ -32,6 +33,8 @@ public sealed class SecurityAuditOrchestrator
     private readonly SecurityBaselineStore _baselineStore;
     private readonly ValidationCoverageRunner _validationRunner;
     private readonly SarifReportWriter _sarifWriter;
+    private readonly HtmlExecutiveReportWriter _htmlWriter;
+    private readonly SecurityFindingReproducerWriter _reproducerWriter;
     private readonly ILogger<SecurityAuditOrchestrator> _logger;
 
     /// <summary>
@@ -43,13 +46,17 @@ public sealed class SecurityAuditOrchestrator
     /// <param name="validationRunner">Optional boundary validation coverage runner.</param>
     /// <param name="sarifWriter">Optional SARIF v2.1.0 report writer.</param>
     /// <param name="logger">Optional structured logger.</param>
+    /// <param name="htmlWriter">Optional HTML executive report writer.</param>
+    /// <param name="reproducerWriter">Optional security finding reproducer writer.</param>
     public SecurityAuditOrchestrator(
         IApiAnatomyScanner? scanner = null,
         StaticPolicyAuditor? staticAuditor = null,
         SecurityBaselineStore? baselineStore = null,
         ValidationCoverageRunner? validationRunner = null,
         SarifReportWriter? sarifWriter = null,
-        ILogger<SecurityAuditOrchestrator>? logger = null)
+        ILogger<SecurityAuditOrchestrator>? logger = null,
+        HtmlExecutiveReportWriter? htmlWriter = null,
+        SecurityFindingReproducerWriter? reproducerWriter = null)
     {
         _scanner = scanner ?? new ApiAnatomyScanner();
         _staticAuditor = staticAuditor ?? new StaticPolicyAuditor();
@@ -57,6 +64,8 @@ public sealed class SecurityAuditOrchestrator
         _validationRunner = validationRunner ?? new ValidationCoverageRunner();
         _sarifWriter = sarifWriter ?? new SarifReportWriter();
         _logger = logger ?? NullLogger<SecurityAuditOrchestrator>.Instance;
+        _htmlWriter = htmlWriter ?? new HtmlExecutiveReportWriter();
+        _reproducerWriter = reproducerWriter ?? new SecurityFindingReproducerWriter();
     }
 
     /// <summary>
@@ -201,6 +210,26 @@ public sealed class SecurityAuditOrchestrator
         {
             await _sarifWriter
                 .WriteToFileAsync(report, effectiveOptions.SarifOutputPath, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        // 9. Export HTML executive report if requested
+        if (!string.IsNullOrWhiteSpace(effectiveOptions.HtmlReportOutputPath))
+        {
+            await _htmlWriter
+                .WriteToFileAsync(report, effectiveOptions.HtmlReportOutputPath, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        // 10. Export finding reproducer bundle when blocking failures exist
+        if (!string.IsNullOrWhiteSpace(effectiveOptions.ReproducerOutputDirectory) && report.HasBlockingFailures)
+        {
+            await _reproducerWriter
+                .WriteAllAsync(
+                    report,
+                    effectiveOptions.ReproducerOutputDirectory,
+                    effectiveOptions.ReproducerBaseUrl,
+                    cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -559,7 +588,8 @@ public static class SecurityTestingServiceCollectionExtensions
 {
     /// <summary>
     /// Registers the OSS API security anatomy scanner, static policy auditor, baseline store,
-    /// boundary coverage runner, SARIF v2.1.0 exporter, and <see cref="SecurityAuditOrchestrator"/>.
+    /// boundary coverage runner, SARIF v2.1.0 exporter, HTML executive report writer,
+    /// finding reproducer writer, and <see cref="SecurityAuditOrchestrator"/>.
     /// </summary>
     /// <param name="services">Target service collection.</param>
     /// <param name="configure">Optional callback to configure <see cref="MuonroiSecurityTestOptions"/>.</param>
@@ -580,6 +610,8 @@ public static class SecurityTestingServiceCollectionExtensions
         services.TryAddSingleton<FluentValidationBoundaryExtractor>();
         services.TryAddSingleton<ValidationCoverageRunner>();
         services.TryAddSingleton<SarifReportWriter>();
+        services.TryAddSingleton<HtmlExecutiveReportWriter>();
+        services.TryAddSingleton<SecurityFindingReproducerWriter>();
         services.TryAddSingleton<SecurityAuditOrchestrator>();
 
         return services;
