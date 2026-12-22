@@ -20,6 +20,13 @@ public sealed record OrchestratorResult(
     IReadOnlyList<string> CompensationErrors)
 {
     /// <summary>
+    /// Explanation tree for this run, populated only by traced execution paths
+    /// (e.g. <c>ExecuteWithTraceAsync</c>); null for plain execution so existing
+    /// callers pay no trace-collection cost.
+    /// </summary>
+    public DecisionTrace? Trace { get; init; }
+
+    /// <summary>
     /// Creates a successful result.
     /// </summary>
     /// <param name="executionMode">The execution mode used for the run.</param>

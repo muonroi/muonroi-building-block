@@ -15,6 +15,11 @@ public sealed class DecisionTableExecutionResult
     public TimeSpan EvaluationTime { get; init; }
     /// <summary>Identifiers of matched rows.</summary>
     public IReadOnlyList<string> MatchedRowIds { get; init; } = [];
+    /// <summary>
+    /// Explanation tree for this execution, populated only by traced execution
+    /// (<c>ExecuteWithTraceAsync</c>); null for plain execution.
+    /// </summary>
+    public DecisionTrace? Trace { get; init; }
 }
 
 /// <summary>

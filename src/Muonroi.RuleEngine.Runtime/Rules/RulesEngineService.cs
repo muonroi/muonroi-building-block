@@ -212,6 +212,102 @@ public sealed class RulesEngineService(
             new Dictionary<string, RuleResult>(StringComparer.OrdinalIgnoreCase));
     }
 
+    /// <summary>
+    /// Executes a workflow like <see cref="ExecuteWithResultAsync{TContext}(string, TContext, IReadOnlyDictionary{string, object}, CancellationToken)"/>
+    /// and additionally populates <see cref="OrchestratorResult.Trace"/> with the decision
+    /// explanation tree. Flow-graph and code-based workflows produce the full per-rule
+    /// tree from the Core orchestrator (including nested decision-table/sub-flow children);
+    /// the legacy Microsoft RulesEngine path cannot observe per-rule outcomes, so it
+    /// returns a root-only trace stating that limitation. A missing workflow returns a
+    /// skipped root node, mirroring the empty-success plain behavior.
+    /// </summary>
+    /// <typeparam name="TContext">Type of the execution context.</typeparam>
+    /// <param name="workflowName">Workflow name.</param>
+    /// <param name="context">The context carrying data for rule evaluation.</param>
+    /// <param name="initialFacts">Optional initial facts seeded into the FactBag before rule execution.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The orchestrator result with the explanation trace populated.</returns>
+    public async Task<OrchestratorResult> ExecuteWithTraceAsync<TContext>(
+        string workflowName,
+        TContext context,
+        IReadOnlyDictionary<string, object?>? initialFacts = null,
+        CancellationToken cancellationToken = default)
+    {
+        EnsureRuleEngineFeature();
+        DateTimeOffset startedAt = DateTimeOffset.UtcNow;
+        Stopwatch stopwatch = Stopwatch.StartNew();
+        (string tenantId, string? json) = await LoadWorkflowJsonAsync(workflowName, cancellationToken);
+        if (json is null)
+        {
+            stopwatch.Stop();
+            return OrchestratorResult.Success(
+                ExecutionMode.AllOrNothing,
+                new FactBag(),
+                new Dictionary<string, RuleResult>(StringComparer.OrdinalIgnoreCase)) with
+            {
+                Trace = SynthesizeTrace(workflowName, TraceOutcome.Skipped,
+                    $"Workflow '{workflowName}' not found; nothing executed.",
+                    startedAt, stopwatch.Elapsed, [])
+            };
+        }
+
+        if (_graphParser is not null && _graphParser.CanParse(json))
+        {
+            return await ExecuteFlowGraphWithResultAsync(
+                workflowName, json, context, initialFacts, cancellationToken,
+                traceSink: static _ => { });
+        }
+
+        CachedWorkflowDefinition definition = GetOrCreateWorkflowDefinition(tenantId, workflowName, json);
+        string[]? codes = definition.RuleCodes;
+        if (codes is not null)
+        {
+            return await ExecuteCodeWorkflowWithResultAsync(
+                codes, context, definition.ExecutionMode, cancellationToken,
+                traceSink: static _ => { });
+        }
+
+        Workflow[] workflows = definition.LegacyWorkflows ?? [];
+        FactBag facts = await ExecuteLegacyWorkflowAsync(workflowName, workflows, context);
+        stopwatch.Stop();
+        return OrchestratorResult.Success(
+            definition.ExecutionMode ?? ExecutionMode.AllOrNothing,
+            facts,
+            new Dictionary<string, RuleResult>(StringComparer.OrdinalIgnoreCase)) with
+        {
+            Trace = SynthesizeTrace(workflowName, TraceOutcome.Applied,
+                "Legacy Microsoft RulesEngine path: per-rule outcomes are not observable, root-only trace.",
+                startedAt, stopwatch.Elapsed,
+                DecisionTraceDiff.Compute(new Dictionary<string, object?>(), facts.AsReadOnly()))
+        };
+    }
+
+    private static DecisionTrace SynthesizeTrace(
+        string workflowName,
+        TraceOutcome outcome,
+        string reason,
+        DateTimeOffset startedAt,
+        TimeSpan duration,
+        IReadOnlyList<TraceValueChange> changes)
+    {
+        return new DecisionTrace
+        {
+            Source = "Muonroi.RuleEngine.Runtime.RulesEngineService",
+            StartedAt = startedAt,
+            Duration = duration,
+            Root = new TraceNodeBuilder
+            {
+                Code = workflowName,
+                Kind = TraceNodeKind.Execution,
+                Outcome = outcome,
+                Reason = reason,
+                StartedAt = startedAt,
+                Duration = duration,
+                Changes = changes
+            }.Build()
+        };
+    }
+
     /// <summary>Executes a workflow and returns the output facts.</summary>
     /// <typeparam name="TContext">Type of the execution context.</typeparam>
     /// <param name="workflowName">Workflow name.</param>
@@ -364,7 +460,8 @@ public sealed class RulesEngineService(
         IReadOnlyList<string> codes,
         TContext context,
         ExecutionMode? executionMode,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<DecisionTrace>? traceSink = null)
     {
         Dictionary<string, List<IRule<TContext>>> rulesByCode = ResolveRulesByCode<TContext>(codes);
         if (rulesByCode.Count == 0)
@@ -414,10 +511,24 @@ public sealed class RulesEngineService(
         IRuleExecutionTracer? tracer = _serviceProvider?.GetService<IRuleExecutionTracer>();
         Core.RuleOrchestrator<TContext> orchestrator =
             new(resolvedRules, hooks, logger, listeners, quotaTracker, tracer, _executionContext);
-        return await orchestrator.ExecuteWithResultAsync(
+        if (traceSink is null)
+        {
+            return await orchestrator.ExecuteWithResultAsync(
+                context,
+                executionMode ?? ExecutionMode.AllOrNothing,
+                cancellationToken: cancellationToken);
+        }
+
+        OrchestratorResult traced = await orchestrator.ExecuteWithTraceAsync(
             context,
             executionMode ?? ExecutionMode.AllOrNothing,
             cancellationToken: cancellationToken);
+        if (traced.Trace is not null)
+        {
+            traceSink(traced.Trace);
+        }
+
+        return traced;
     }
 
     private async Task<FactBag> ExecuteCodeWorkflowDynamicAsync(
@@ -980,7 +1091,8 @@ public sealed class RulesEngineService(
         string graphJson,
         TContext context,
         IReadOnlyDictionary<string, object?>? initialFacts = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<DecisionTrace>? traceSink = null)
     {
         _ = workflowName;
         IReadOnlyList<RuleGraphEntry> entries = _graphParser!.Parse(graphJson);
@@ -1006,11 +1118,26 @@ public sealed class RulesEngineService(
         Core.RuleOrchestrator<TContext> orchestrator =
             new(rules, hooks, logger, listeners, quotaTracker, tracer, _executionContext);
 
-        return await orchestrator.ExecuteWithResultAsync(
+        if (traceSink is null)
+        {
+            return await orchestrator.ExecuteWithResultAsync(
+                context,
+                ExecutionMode.AllOrNothing,
+                initialFacts: initialFacts,
+                cancellationToken: cancellationToken);
+        }
+
+        OrchestratorResult traced = await orchestrator.ExecuteWithTraceAsync(
             context,
             ExecutionMode.AllOrNothing,
             initialFacts: initialFacts,
             cancellationToken: cancellationToken);
+        if (traced.Trace is not null)
+        {
+            traceSink(traced.Trace);
+        }
+
+        return traced;
     }
 
     private IRule<TContext>? ResolveRuleEntry<TContext>(RuleGraphEntry entry)
@@ -1268,22 +1395,36 @@ public sealed class RulesEngineService(
             new(rules, hooks, logger, [], null, tracer, _executionContext);
 
         FactBagRuleContext ctx = new(inputFacts);
-        OrchestratorResult execution = await orchestrator.ExecuteWithResultAsync(
-            ctx, ExecutionMode.AllOrNothing, cancellationToken: ct);
+        IDecisionTraceSink? traceSink = DecisionTraceScope.Current;
+        OrchestratorResult execution = traceSink is null
+            ? await orchestrator.ExecuteWithResultAsync(
+                ctx, ExecutionMode.AllOrNothing, cancellationToken: ct)
+            : await orchestrator.ExecuteWithTraceAsync(
+                ctx, ExecutionMode.AllOrNothing, cancellationToken: ct);
+        if (traceSink is not null && execution.Trace is not null)
+        {
+            traceSink.AddChild(execution.Trace.Root with
+            {
+                Code = workflowCode,
+                Kind = TraceNodeKind.SubFlow
+            });
+        }
 
         if (!execution.IsSuccess)
         {
             return new SubFlowExecutionResult
             {
                 IsSuccess = false,
-                Errors    = execution.Errors
+                Errors    = execution.Errors,
+                Trace     = execution.Trace
             };
         }
 
         return new SubFlowExecutionResult
         {
             IsSuccess   = true,
-            OutputFacts = execution.Facts
+            OutputFacts = execution.Facts,
+            Trace       = execution.Trace
         };
     }
 

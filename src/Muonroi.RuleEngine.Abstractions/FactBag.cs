@@ -81,6 +81,15 @@ public class FactBag
         return _facts;
     }
 
+    /// <summary>
+    /// Returns an independent copy of the current facts, suitable as a
+    /// before/after snapshot for <see cref="DecisionTraceDiff"/>.
+    /// </summary>
+    public IReadOnlyDictionary<string, object?> Snapshot()
+    {
+        return new Dictionary<string, object?>(_facts, StringComparer.OrdinalIgnoreCase);
+    }
+
     /// <summary>Removes a fact from the bag.</summary>
     /// <param name="key">The fact key to remove.</param>
     /// <returns><c>true</c> when the fact existed and was removed.</returns>
