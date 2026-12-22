@@ -46,11 +46,16 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         "HistoryLog"
     ];
 
+    private static readonly long EfInFlightStaleTicks = Stopwatch.Frequency * 30;
+
     private readonly SecurityProbeCaptureContext? _captureContext;
     private readonly ConcurrentQueue<SqlCommandObservation> _observations = new();
     private readonly ConcurrentQueue<MSecurityFinding> _findings = new();
     private readonly ConcurrentDictionary<Guid, byte> _seenTaintCommandIds = new();
     private readonly ConcurrentDictionary<Guid, byte> _seenExecutedWriteCommandIds = new();
+    private readonly ConcurrentDictionary<Guid, byte> _seenAdoNetBeforeOperationIds = new();
+    private readonly ConcurrentDictionary<Guid, byte> _seenAdoNetAfterOperationIds = new();
+    private readonly ConditionalWeakTable<DbCommand, EfCommandTrackingState> _efCommandStates = new();
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DbCommandTaintInterceptor"/> class.
@@ -66,6 +71,9 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
 
     /// <summary>Gets all <c>MSEC105</c> SQL Injection taint findings recorded by this interceptor.</summary>
     public IReadOnlyCollection<MSecurityFinding> Findings => _findings;
+
+    /// <summary>Gets a value indicating whether at least one SQL command (EF Core or ADO.NET/Dapper) was observed since the last reset.</summary>
+    public bool HasObservedAnySqlCommands => !_observations.IsEmpty;
 
     internal bool ShouldProcessGlobalDiagnosticEvent =>
         _captureContext is null || _captureContext.HasAmbientFlowScope;
@@ -169,6 +177,8 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
 
         _seenTaintCommandIds.Clear();
         _seenExecutedWriteCommandIds.Clear();
+        _seenAdoNetBeforeOperationIds.Clear();
+        _seenAdoNetAfterOperationIds.Clear();
     }
 
     /// <inheritdoc />
@@ -297,6 +307,23 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         return base.ScalarExecutedAsync(command, eventData, result, cancellationToken);
     }
 
+    /// <inheritdoc />
+    public override void CommandFailed(DbCommand command, CommandErrorEventData eventData)
+    {
+        MarkEfCommandCompleted(command);
+        base.CommandFailed(command, eventData);
+    }
+
+    /// <inheritdoc />
+    public override Task CommandFailedAsync(
+        DbCommand command,
+        CommandErrorEventData eventData,
+        CancellationToken cancellationToken = default)
+    {
+        MarkEfCommandCompleted(command);
+        return base.CommandFailedAsync(command, eventData, cancellationToken);
+    }
+
     /// <summary>
     /// Inspects a <see cref="DbCommand"/> pre-execution for raw canary taint in <see cref="DbCommand.CommandText"/>
     /// versus safe <see cref="DbParameter"/> binding, deduplicating by <paramref name="commandId"/>.
@@ -327,11 +354,177 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
             return;
         }
 
+        EfCommandTrackingState state = _efCommandStates.GetOrCreateValue(command);
+        state.CommandText = sql;
+        state.ObservedTimestamp = Stopwatch.GetTimestamp();
+        state.IsInFlight = true;
+
+        InspectSqlCore(sql);
+    }
+
+    /// <summary>
+    /// Marks an EF Core <see cref="DbCommand"/> lifecycle as completed so subsequent raw ADO.NET reuse of the same command instance is not suppressed.
+    /// </summary>
+    /// <param name="command">The completed EF Core command.</param>
+    internal void MarkEfCommandCompleted(DbCommand? command)
+    {
+        if (command is not null && _efCommandStates.TryGetValue(command, out EfCommandTrackingState? state))
+        {
+            state.IsInFlight = false;
+        }
+    }
+
+    /// <summary>
+    /// Inspects a direct ADO.NET / Dapper <see cref="DbCommand"/> captured from <c>SqlClientDiagnosticListener</c> before execution,
+    /// skipping commands already tracked by EF Core so EF Core over SqlClient is never double-counted.
+    /// </summary>
+    /// <param name="command">The ADO.NET command being executed.</param>
+    /// <param name="operationId">Optional SqlClient diagnostic operation correlation ID.</param>
+    internal void InspectAdoNetCommand(DbCommand? command, Guid operationId)
+    {
+        if (command is null)
+        {
+            return;
+        }
+
+        string sql = command.CommandText ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(sql) || IsTrackedByEfCore(command, sql))
+        {
+            return;
+        }
+
+        if (operationId != Guid.Empty && !_seenAdoNetBeforeOperationIds.TryAdd(operationId, 0))
+        {
+            return;
+        }
+
+        if (_seenAdoNetBeforeOperationIds.Count > 8192)
+        {
+            _seenAdoNetBeforeOperationIds.Clear();
+        }
+
+        InspectSqlCore(sql);
+    }
+
+    /// <summary>
+    /// Records a direct ADO.NET / Dapper mutating SQL command captured from <c>SqlClientDiagnosticListener</c> after successful execution,
+    /// skipping commands already tracked by EF Core so EF Core writes are never double-counted.
+    /// </summary>
+    /// <param name="command">The executed ADO.NET command.</param>
+    /// <param name="operationId">Optional SqlClient diagnostic operation correlation ID.</param>
+    /// <param name="rowsAffected">Optional number of rows affected reported by the driver.</param>
+    internal void RecordExecutedAdoNetWriteCommand(DbCommand? command, Guid operationId, int? rowsAffected = null)
+    {
+        if (command is null)
+        {
+            return;
+        }
+
+        string sql = command.CommandText ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(sql) || IsTrackedByEfCore(command, sql))
+        {
+            return;
+        }
+
+        if (operationId != Guid.Empty && !_seenAdoNetAfterOperationIds.TryAdd(operationId, 0))
+        {
+            return;
+        }
+
+        if (_seenAdoNetAfterOperationIds.Count > 8192)
+        {
+            _seenAdoNetAfterOperationIds.Clear();
+        }
+
+        if (!ClassifyWriteSql(sql))
+        {
+            return;
+        }
+
+        SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
+        if (scope is not null)
+        {
+            scope.RecordSqlCommand(sql, isWriteCommand: true, rowsAffected: rowsAffected);
+        }
+        else
+        {
+            _captureContext?.RecordGlobalSqlObservation();
+        }
+    }
+
+    /// <summary>
+    /// Marks a failed ADO.NET / Dapper diagnostic operation so no write mutation is recorded for it.
+    /// </summary>
+    /// <param name="operationId">Optional SqlClient diagnostic operation correlation ID.</param>
+    internal void HandleAdoNetCommandError(Guid operationId)
+    {
+        if (operationId != Guid.Empty)
+        {
+            _seenAdoNetAfterOperationIds.TryAdd(operationId, 0);
+        }
+    }
+
+    /// <summary>
+    /// Records a mutating SQL command in the active <see cref="SecurityProbeCaptureScope"/> only after the database command
+    /// completed execution without throwing, deduplicating by <paramref name="commandId"/>.
+    /// </summary>
+    /// <param name="command">The executed ADO.NET command.</param>
+    /// <param name="commandId">Optional EF Core command execution correlation ID.</param>
+    /// <param name="rowsAffected">Optional number of rows affected reported by the database driver.</param>
+    internal void RecordExecutedWriteCommand(DbCommand? command, Guid commandId, int? rowsAffected = null)
+    {
+        if (command is null)
+        {
+            return;
+        }
+
+        MarkEfCommandCompleted(command);
+
+        if (commandId != Guid.Empty && !_seenExecutedWriteCommandIds.TryAdd(commandId, 0))
+        {
+            return;
+        }
+
+        if (_seenExecutedWriteCommandIds.Count > 8192)
+        {
+            _seenExecutedWriteCommandIds.Clear();
+        }
+
+        string sql = command.CommandText ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(sql) || !ClassifyWriteSql(sql))
+        {
+            return;
+        }
+
+        SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
+        if (scope is not null)
+        {
+            scope.RecordSqlCommand(sql, isWriteCommand: true, rowsAffected: rowsAffected);
+        }
+        else
+        {
+            _captureContext?.RecordGlobalSqlObservation();
+        }
+    }
+
+    private void InspectSqlCore(string sql)
+    {
         bool isWrite = ClassifyWriteSql(sql);
         SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
         if (!isWrite)
         {
-            scope?.RecordSqlCommand(sql, isWriteCommand: false);
+            if (scope is not null)
+            {
+                scope.RecordSqlCommand(sql, isWriteCommand: false);
+            }
+            else
+            {
+                _captureContext?.RecordGlobalSqlObservation();
+            }
+        }
+        else
+        {
+            _captureContext?.RecordGlobalSqlObservation();
         }
 
         // Parameterized SQL places __MUONROI_TAINT_* inside DbParameter.Value while keeping CommandText parameterized (@p0, $1, ?).
@@ -371,48 +564,98 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         scope?.RecordFinding(finding);
     }
 
-    /// <summary>
-    /// Records a mutating SQL command in the active <see cref="SecurityProbeCaptureScope"/> only after the database command
-    /// completed execution without throwing, deduplicating by <paramref name="commandId"/>.
-    /// </summary>
-    /// <param name="command">The executed ADO.NET command.</param>
-    /// <param name="commandId">Optional EF Core command execution correlation ID.</param>
-    /// <param name="rowsAffected">Optional number of rows affected reported by the database driver.</param>
-    internal void RecordExecutedWriteCommand(DbCommand? command, Guid commandId, int? rowsAffected = null)
+    private bool IsTrackedByEfCore(DbCommand command, string sql)
     {
-        if (command is null)
+        if (!_efCommandStates.TryGetValue(command, out EfCommandTrackingState? state))
         {
-            return;
+            return false;
         }
 
-        if (commandId != Guid.Empty && !_seenExecutedWriteCommandIds.TryAdd(commandId, 0))
+        if (!state.IsInFlight || !string.Equals(state.CommandText, sql, StringComparison.Ordinal))
         {
-            return;
+            return false;
         }
 
-        if (_seenExecutedWriteCommandIds.Count > 8192)
+        long elapsedTicks = Stopwatch.GetTimestamp() - state.ObservedTimestamp;
+        if (elapsedTicks > EfInFlightStaleTicks)
         {
-            _seenExecutedWriteCommandIds.Clear();
+            state.IsInFlight = false;
+            return false;
         }
 
-        string sql = command.CommandText ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(sql) || !ClassifyWriteSql(sql))
-        {
-            return;
-        }
-
-        SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
-        scope?.RecordSqlCommand(sql, isWriteCommand: true, rowsAffected: rowsAffected);
+        return true;
     }
 
     private static bool ClassifyWriteSql(string sql)
     {
-        ReadOnlySpan<char> trimmed = sql.AsSpan().TrimStart();
-        return trimmed.StartsWith("INSERT ", StringComparison.OrdinalIgnoreCase)
-            || trimmed.StartsWith("UPDATE ", StringComparison.OrdinalIgnoreCase)
-            || trimmed.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase)
-            || trimmed.StartsWith("MERGE ", StringComparison.OrdinalIgnoreCase)
-            || trimmed.StartsWith("REPLACE ", StringComparison.OrdinalIgnoreCase);
+        ReadOnlySpan<char> span = SkipLeadingCommentsAndSetStatements(sql.AsSpan());
+        return StartsWithSqlKeyword(span, "INSERT")
+            || StartsWithSqlKeyword(span, "UPDATE")
+            || StartsWithSqlKeyword(span, "DELETE")
+            || StartsWithSqlKeyword(span, "MERGE")
+            || StartsWithSqlKeyword(span, "REPLACE");
+    }
+
+    private static ReadOnlySpan<char> SkipLeadingCommentsAndSetStatements(ReadOnlySpan<char> span)
+    {
+        while (true)
+        {
+            span = span.TrimStart();
+            if (span.StartsWith("--", StringComparison.Ordinal))
+            {
+                int newline = span.IndexOf('\n');
+                if (newline < 0)
+                {
+                    return ReadOnlySpan<char>.Empty;
+                }
+
+                span = span[(newline + 1)..];
+                continue;
+            }
+
+            if (span.StartsWith("/*", StringComparison.Ordinal))
+            {
+                int endComment = span.IndexOf("*/", StringComparison.Ordinal);
+                if (endComment < 0)
+                {
+                    return ReadOnlySpan<char>.Empty;
+                }
+
+                span = span[(endComment + 2)..];
+                continue;
+            }
+
+            if (StartsWithSqlKeyword(span, "SET") || StartsWithSqlKeyword(span, "DECLARE"))
+            {
+                int semicolon = span.IndexOf(';');
+                if (semicolon < 0)
+                {
+                    return span;
+                }
+
+                span = span[(semicolon + 1)..];
+                continue;
+            }
+
+            return span;
+        }
+    }
+
+    private static bool StartsWithSqlKeyword(ReadOnlySpan<char> span, string keyword)
+    {
+        if (!span.StartsWith(keyword, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return span.Length > keyword.Length && (char.IsWhiteSpace(span[keyword.Length]) || span[keyword.Length] == '(');
+    }
+
+    private sealed class EfCommandTrackingState
+    {
+        public string? CommandText;
+        public long ObservedTimestamp;
+        public bool IsInFlight;
     }
 
     private static string ExtractCanaryToken(string text)
@@ -430,18 +673,26 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
 }
 
 /// <summary>
-/// Diagnostic listener bridge that forwards EF Core <see cref="CommandEventData"/> events to <see cref="DbCommandTaintInterceptor"/>
-/// even when a <see cref="DbContext"/> was registered after <c>AddMuonroiSecurityTestingEnterprise</c> without explicit interceptor wiring.
+/// Diagnostic listener bridge that forwards both EF Core (<c>Microsoft.EntityFrameworkCore</c>) and raw ADO.NET / Dapper
+/// (<c>SqlClientDiagnosticListener</c>) SQL command events to <see cref="DbCommandTaintInterceptor"/>
+/// even when a <see cref="DbContext"/> was registered after <c>AddMuonroiSecurityTestingEnterprise</c> or queries bypass EF Core entirely.
 /// </summary>
 internal sealed class EfDiagnosticTaintBridge : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>, IDisposable
 {
+    private const string SqlClientDiagnosticListenerName = "SqlClientDiagnosticListener";
+    private static readonly ConcurrentDictionary<Type, SqlClientPayloadAccessors> PayloadAccessorsCache = new();
+
     private readonly DbCommandTaintInterceptor _interceptor;
+    private readonly IMLog<EfDiagnosticTaintBridge>? _logger;
     private readonly ConcurrentBag<IDisposable> _subscriptions = [];
     private IDisposable? _rootSubscription;
 
-    public EfDiagnosticTaintBridge(DbCommandTaintInterceptor interceptor)
+    public EfDiagnosticTaintBridge(
+        DbCommandTaintInterceptor interceptor,
+        IMLog<EfDiagnosticTaintBridge>? logger = null)
     {
         _interceptor = MGuard.NotNull(interceptor);
+        _logger = logger;
         _rootSubscription = DiagnosticListener.AllListeners.Subscribe(this);
     }
 
@@ -455,7 +706,8 @@ internal sealed class EfDiagnosticTaintBridge : IObserver<DiagnosticListener>, I
 
     public void OnNext(DiagnosticListener value)
     {
-        if (string.Equals(value.Name, DbLoggerCategory.Name, StringComparison.Ordinal))
+        if (string.Equals(value.Name, DbLoggerCategory.Name, StringComparison.Ordinal) ||
+            string.Equals(value.Name, SqlClientDiagnosticListenerName, StringComparison.Ordinal))
         {
             _subscriptions.Add(value.Subscribe(this));
         }
@@ -476,10 +728,76 @@ internal sealed class EfDiagnosticTaintBridge : IObserver<DiagnosticListener>, I
             return;
         }
 
+        if (value.Value is CommandErrorEventData errorEventData &&
+            value.Key.EndsWith(".CommandError", StringComparison.Ordinal))
+        {
+            _interceptor.MarkEfCommandCompleted(errorEventData.Command);
+            return;
+        }
+
         if (value.Value is CommandEventData commandEventData &&
             value.Key.EndsWith(".CommandExecuting", StringComparison.Ordinal))
         {
             _interceptor.InspectCommand(commandEventData.Command, commandEventData.CommandId);
+            return;
+        }
+
+        if (value.Value is null || string.IsNullOrEmpty(value.Key))
+        {
+            return;
+        }
+
+        if (value.Key.EndsWith(".WriteCommandBefore", StringComparison.Ordinal))
+        {
+            (DbCommand? cmd, Guid opId, _) = ExtractSqlClientPayload(value.Key, value.Value);
+            _interceptor.InspectAdoNetCommand(cmd, opId);
+            return;
+        }
+
+        if (value.Key.EndsWith(".WriteCommandAfter", StringComparison.Ordinal))
+        {
+            (DbCommand? cmd, Guid opId, int? rowsAffected) = ExtractSqlClientPayload(value.Key, value.Value);
+            _interceptor.RecordExecutedAdoNetWriteCommand(cmd, opId, rowsAffected);
+            return;
+        }
+
+        if (value.Key.EndsWith(".WriteCommandError", StringComparison.Ordinal))
+        {
+            (_, Guid opId, _) = ExtractSqlClientPayload(value.Key, value.Value);
+            _interceptor.HandleAdoNetCommandError(opId);
+        }
+    }
+
+    private (DbCommand? Command, Guid OperationId, int? RowsAffected) ExtractSqlClientPayload(
+        string eventKey,
+        object payload)
+    {
+        Type payloadType = payload.GetType();
+        SqlClientPayloadAccessors accessors = PayloadAccessorsCache.GetOrAdd(payloadType, static t => new SqlClientPayloadAccessors(
+            CommandProperty: t.GetProperty("Command", BindingFlags.Public | BindingFlags.Instance),
+            OperationIdProperty: t.GetProperty("OperationId", BindingFlags.Public | BindingFlags.Instance),
+            RowsAffectedProperty: t.GetProperty("RowsAffected", BindingFlags.Public | BindingFlags.Instance)
+                ?? t.GetProperty("RecordsAffected", BindingFlags.Public | BindingFlags.Instance)));
+
+        try
+        {
+            DbCommand? command = accessors.CommandProperty?.GetValue(payload) as DbCommand;
+            Guid operationId = accessors.OperationIdProperty?.GetValue(payload) is Guid parsedId
+                ? parsedId
+                : Guid.Empty;
+            int? rowsAffected = accessors.RowsAffectedProperty?.GetValue(payload) is int affected
+                ? affected
+                : null;
+            return (command, operationId, rowsAffected);
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[EfDiagnosticTaintBridge] Failed to extract SqlClient diagnostic payload for '{EventKey}' ({PayloadType}): {Message}",
+                eventKey,
+                payloadType.Name,
+                ex.Message);
+            return (null, Guid.Empty, null);
         }
     }
 
@@ -492,4 +810,9 @@ internal sealed class EfDiagnosticTaintBridge : IObserver<DiagnosticListener>, I
             sub.Dispose();
         }
     }
+
+    private sealed record SqlClientPayloadAccessors(
+        PropertyInfo? CommandProperty,
+        PropertyInfo? OperationIdProperty,
+        PropertyInfo? RowsAffectedProperty);
 }

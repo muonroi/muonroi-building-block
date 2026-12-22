@@ -119,6 +119,9 @@ public sealed class SecurityDeepSimulationModuleResult
 
     /// <summary>Gets or sets captured transcripts (original + delta-debugged shrunk steps) for failing flows.</summary>
     public IReadOnlyList<SecurityFlowTranscript> Transcripts { get; init; } = [];
+
+    /// <summary>Gets or sets structured execution records for gRPC, event consumer, background job, and SignalR surfaces.</summary>
+    public IReadOnlyList<SecurityAsyncSurfaceRecord> SurfaceRecords { get; init; } = [];
 }
 
 /// <summary>

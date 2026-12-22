@@ -352,7 +352,66 @@ public sealed class VirtualGrpcDownstreamHttpFilter(VirtualGrpcDownstreamHandler
         {
             next(builder);
             builder.AdditionalHandlers.Insert(0, _handler.CreatePipelineAdapter());
+
+            // Grpc.Net.Client's GrpcChannel walks DelegatingHandler.InnerHandler looking for SocketsHttpHandler.
+            // When SocketsHttpHandler is visible as the primary handler (the default set by GrpcClientFactory),
+            // GrpcChannel picks SocketConnectivitySubchannelTransport and attempts a raw TCP socket connect
+            // BEFORE calling SendAsync, bypassing DelegatingHandlers and throwing StatusCode.Unavailable
+            // ("Error connecting to subchannel."). Wrapping PrimaryHandler in a non-DelegatingHandler proxy
+            // switches GrpcChannel to PassiveSubchannelTransport so outbound gRPC calls flow through SendAsync.
+            if (builder.PrimaryHandler is not null
+                && builder.PrimaryHandler is not PassivePrimaryHandlerProxy
+                && ContainsSocketsHttpHandler(builder.PrimaryHandler))
+            {
+                builder.PrimaryHandler = new PassivePrimaryHandlerProxy(builder.PrimaryHandler);
+            }
         };
+    }
+
+    private static bool ContainsSocketsHttpHandler(HttpMessageHandler? handler)
+    {
+        HttpMessageHandler? current = handler;
+        while (current is not null)
+        {
+            if (current is SocketsHttpHandler)
+            {
+                return true;
+            }
+
+            current = current is DelegatingHandler delegating ? delegating.InnerHandler : null;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Direct <see cref="HttpMessageHandler"/> proxy (deliberately not a <see cref="DelegatingHandler"/>)
+    /// that hides an inner <see cref="SocketsHttpHandler"/> from <c>Grpc.Net.Client</c>'s connectivity probe
+    /// while still forwarding non-gRPC calls transparently.
+    /// </summary>
+    private sealed class PassivePrimaryHandlerProxy(HttpMessageHandler inner) : HttpMessageHandler
+    {
+        private readonly HttpMessageInvoker _invoker = new(inner, disposeHandler: true);
+
+        protected override HttpResponseMessage Send(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+            => _invoker.Send(request, cancellationToken);
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+            => _invoker.SendAsync(request, cancellationToken);
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _invoker.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
     }
 }
 
@@ -364,7 +423,8 @@ public static class VirtualGrpcDownstreamServiceCollectionExtensions
 {
     /// <summary>
     /// Registers <paramref name="handler"/> and inserts <see cref="VirtualGrpcDownstreamHttpFilter"/> at the head
-    /// of <see cref="IHttpMessageHandlerBuilderFilter"/> registrations so outbound gRPC calls are intercepted in-process.
+    /// of <see cref="IHttpMessageHandlerBuilderFilter"/> registrations so outbound gRPC calls are intercepted in-process
+    /// ahead of sandbox, SSRF spy, and resilience handlers.
     /// </summary>
     /// <param name="services">Target test service collection.</param>
     /// <param name="handler">Configured virtual gRPC downstream handler.</param>
@@ -377,10 +437,50 @@ public static class VirtualGrpcDownstreamServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(handler);
 
         services.TryAddSingleton(handler);
+
+        // Remove any prior filter descriptor for the exact same handler so re-promoting stays idempotent.
+        for (int i = services.Count - 1; i >= 0; i--)
+        {
+            ServiceDescriptor d = services[i];
+            if (d.ServiceType == typeof(IHttpMessageHandlerBuilderFilter)
+                && d.ImplementationInstance is VirtualGrpcDownstreamHttpFilter)
+            {
+                services.RemoveAt(i);
+            }
+        }
+
         services.Insert(0, ServiceDescriptor.Singleton<IHttpMessageHandlerBuilderFilter>(
             new VirtualGrpcDownstreamHttpFilter(handler)));
 
         return services;
+    }
+
+    /// <summary>
+    /// Ensures any registered <see cref="VirtualGrpcDownstreamHttpFilter"/> stays at index 0 of
+    /// <see cref="IServiceCollection"/> so <c>DefaultHttpClientFactory</c> (which wraps filters in reverse order)
+    /// places <see cref="VirtualGrpcDownstreamHandler"/> outermost ahead of SSRF spy and resilience handlers.
+    /// </summary>
+    internal static void PromoteVirtualGrpcDownstreamFilterToHead(IServiceCollection services)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        List<ServiceDescriptor> grpcFilters = [];
+        for (int i = services.Count - 1; i >= 0; i--)
+        {
+            ServiceDescriptor d = services[i];
+            if (d.ServiceType == typeof(IHttpMessageHandlerBuilderFilter)
+                && (d.ImplementationInstance is VirtualGrpcDownstreamHttpFilter
+                    || d.ImplementationType == typeof(VirtualGrpcDownstreamHttpFilter)))
+            {
+                grpcFilters.Add(d);
+                services.RemoveAt(i);
+            }
+        }
+
+        for (int i = 0; i < grpcFilters.Count; i++)
+        {
+            services.Insert(0, grpcFilters[i]);
+        }
     }
 }
 

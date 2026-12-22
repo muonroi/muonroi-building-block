@@ -181,7 +181,9 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
             (SecurityPersonaKind)request.Persona,
             request.Endpoint,
             request.HostServices,
-            userIdOverride);
+            userIdOverride,
+            request.RequiredRoles,
+            request.RequiredPermissions);
 
         SecurityAuthEnvelope envelope = new()
         {
@@ -216,7 +218,9 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
         SecurityPersonaKind persona,
         MApiSecurityEndpointNode endpoint,
         IServiceProvider hostServices,
-        string? subjectUserIdOverride)
+        string? subjectUserIdOverride,
+        IReadOnlyList<string>? extraRequiredRoles = null,
+        IReadOnlyList<string>? extraRequiredPermissions = null)
     {
         MGuard.NotNull(endpoint);
         MGuard.NotNull(hostServices);
@@ -255,7 +259,9 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
             subjectUserId,
             claimTenantId,
             jti,
-            cfg);
+            cfg,
+            extraRequiredRoles,
+            extraRequiredPermissions);
 
         (string issuer, string audience, SigningCredentials signingCredentials) = ResolveSigningParameters(hostServices, cfg);
 
@@ -340,7 +346,9 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
         string subjectUserId,
         string claimTenantId,
         string jti,
-        EnterpriseSecurityAuditOptions cfg)
+        EnterpriseSecurityAuditOptions cfg,
+        IReadOnlyList<string>? extraRequiredRoles = null,
+        IReadOnlyList<string>? extraRequiredPermissions = null)
     {
         List<Claim> claims =
         [
@@ -381,6 +389,17 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
             }
         }
 
+        if (extraRequiredRoles is not null)
+        {
+            foreach (string role in extraRequiredRoles)
+            {
+                if (!string.IsNullOrWhiteSpace(role))
+                {
+                    requiredRoles.Add(role.Trim());
+                }
+            }
+        }
+
         List<MPermissionRequirementDescriptor> bitmaskPermissions =
             [.. endpoint.EndpointAuth.Permissions.Where(static p => p.BitmaskValue != 0)];
 
@@ -398,6 +417,22 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
             foreach (string perm in endpoint.Mediator.Permissions)
             {
                 if (!string.IsNullOrWhiteSpace(perm))
+                {
+                    stringPermissions.Add(perm.Trim());
+                }
+            }
+        }
+
+        if (extraRequiredPermissions is not null)
+        {
+            HashSet<string> bitmaskPermissionNames = bitmaskPermissions
+                .Where(static p => !string.IsNullOrWhiteSpace(p.PermissionName))
+                .Select(static p => p.PermissionName.Trim())
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            foreach (string perm in extraRequiredPermissions)
+            {
+                if (!string.IsNullOrWhiteSpace(perm) && !bitmaskPermissionNames.Contains(perm.Trim()))
                 {
                     stringPermissions.Add(perm.Trim());
                 }

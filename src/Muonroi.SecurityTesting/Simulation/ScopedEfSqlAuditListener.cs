@@ -10,8 +10,8 @@ using Muonroi.SecurityTesting.Sandbox;
 namespace Muonroi.SecurityTesting.Simulation;
 
 /// <summary>
-/// Captured SQL write/query command observed in-process via EF Core <see cref="DiagnosticListener"/>
-/// without requiring any Enterprise or provider-specific package references.
+/// Captured SQL read/write command observed in-process via EF Core and ADO.NET/SqlClient
+/// <see cref="DiagnosticListener"/> sources without requiring provider-specific package references.
 /// </summary>
 internal sealed record ObservedSqlCommand(
     string Operation,
@@ -21,24 +21,48 @@ internal sealed record ObservedSqlCommand(
     DateTimeOffset ObservedAtUtc);
 
 /// <summary>
-/// Thread-safe, AsyncLocal-scoped EF Core <see cref="DiagnosticListener"/> observer used by
-/// <see cref="EventConsumerSecuritySimulationModule"/> and <see cref="BackgroundJobSecuritySimulationModule"/>
-/// to verify database mutations, idempotency, SQL taint, and multi-tenant <c>WHERE TenantId</c> scoping.
+/// Thread-safe, AsyncLocal-scoped EF Core and ADO.NET (<c>SqlClientDiagnosticListener</c>)
+/// <see cref="DiagnosticListener"/> observer used by deep simulation modules to verify database reads,
+/// mutations, idempotency, SQL taint, and multi-tenant <c>WHERE TenantId</c> scoping across EF Core and Dapper.
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>, IDisposable
 {
+    private const string EfCoreListenerName = "Microsoft.EntityFrameworkCore";
+    private const string EfCoreCommandExecutingEvent = "Microsoft.EntityFrameworkCore.Database.Command.CommandExecuting";
+    private const string SqlClientListenerName = "SqlClientDiagnosticListener";
+    private const string MicrosoftSqlClientWriteCommandBeforeEvent = "Microsoft.Data.SqlClient.WriteCommandBefore";
+    private const string SystemSqlClientWriteCommandBeforeEvent = "System.Data.SqlClient.WriteCommandBefore";
+    private static readonly TimeSpan EfCoreDedupWindow = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan PendingEfRetentionWindow = TimeSpan.FromSeconds(5);
+
+    private static readonly Regex LeadingNoiseRegex = new(
+        @"^(?:\s*(?:--[^\r\n]*|/\*[\s\S]*?\*/|SET\s+[^;]+;|DECLARE\s+[^;]+;)\s*)+",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex CteNameRegex = new(
+        @"^\s*WITH\s+[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?\s*(?:\([^)]*\))?\s+AS\s*\(",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly Regex InsertTableRegex = new(
-        @"^\s*INSERT\s+(?:OR\s+\w+\s+)?INTO\s+[""`\[\]]?([A-Za-z0-9_.\-]+)[""`\[\]]?",
+        @"\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+(?:[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex UpdateTableRegex = new(
-        @"^\s*UPDATE\s+[""`\[\]]?([A-Za-z0-9_.\-]+)[""`\[\]]?",
+        @"\bUPDATE\s+(?:TOP\s*\([^)]*\)\s+)?(?:[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex DeleteTableRegex = new(
-        @"^\s*DELETE\s+FROM\s+[""`\[\]]?([A-Za-z0-9_.\-]+)[""`\[\]]?",
+        @"\bDELETE\s+(?:TOP\s*\([^)]*\)\s+)?FROM\s+(?:[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex MergeTableRegex = new(
+        @"\bMERGE\s+(?:TOP\s*\([^)]*\)\s+)?(?:INTO\s+)?(?:[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex FromTableRegex = new(
+        @"\bFROM\s+(?:[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly string[] IgnoredTelemetryAndInboxTableTokens =
@@ -58,7 +82,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         "QRTZ_"
     ];
 
-    private readonly AsyncLocal<List<ObservedSqlCommand>?> _activeBuffer = new();
+    private readonly AsyncLocal<CaptureBufferState?> _activeBuffer = new();
     private readonly ConcurrentBag<IDisposable> _subscriptions = [];
     private readonly IDisposable _allListenersSubscription;
     private int _disposed;
@@ -71,14 +95,15 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
     public IDisposable BeginCapture(out List<ObservedSqlCommand> buffer)
     {
         buffer = [];
-        List<ObservedSqlCommand>? previous = _activeBuffer.Value;
-        _activeBuffer.Value = buffer;
+        CaptureBufferState? previous = _activeBuffer.Value;
+        _activeBuffer.Value = new CaptureBufferState(buffer);
         return new CaptureScope(_activeBuffer, previous);
     }
 
     public void OnNext(DiagnosticListener value)
     {
-        if (string.Equals(value.Name, "Microsoft.EntityFrameworkCore", StringComparison.Ordinal))
+        if (string.Equals(value.Name, EfCoreListenerName, StringComparison.Ordinal)
+            || string.Equals(value.Name, SqlClientListenerName, StringComparison.Ordinal))
         {
             IDisposable sub = value.Subscribe(this);
             _subscriptions.Add(sub);
@@ -87,18 +112,18 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
 
     public void OnNext(KeyValuePair<string, object?> value)
     {
-        List<ObservedSqlCommand>? buffer = _activeBuffer.Value;
-        if (buffer is null)
+        CaptureBufferState? state = _activeBuffer.Value;
+        if (state is null || value.Value is null)
         {
             return;
         }
 
-        if (!string.Equals(value.Key, "Microsoft.EntityFrameworkCore.Database.Command.CommandExecuting", StringComparison.Ordinal))
-        {
-            return;
-        }
+        bool isEfCoreEvent = string.Equals(value.Key, EfCoreCommandExecutingEvent, StringComparison.Ordinal);
+        bool isSqlClientEvent = !isEfCoreEvent
+            && (string.Equals(value.Key, MicrosoftSqlClientWriteCommandBeforeEvent, StringComparison.Ordinal)
+                || string.Equals(value.Key, SystemSqlClientWriteCommandBeforeEvent, StringComparison.Ordinal));
 
-        if (value.Value is null)
+        if (!isEfCoreEvent && !isSqlClientEvent)
         {
             return;
         }
@@ -115,44 +140,123 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             return;
         }
 
-        string? operation = null;
-        string tableName = string.Empty;
-
-        Match insertMatch = InsertTableRegex.Match(sql);
-        if (insertMatch.Success)
-        {
-            operation = "INSERT";
-            tableName = NormalizeTableName(insertMatch.Groups[1].Value);
-        }
-        else
-        {
-            Match updateMatch = UpdateTableRegex.Match(sql);
-            if (updateMatch.Success)
-            {
-                operation = "UPDATE";
-                tableName = NormalizeTableName(updateMatch.Groups[1].Value);
-            }
-            else
-            {
-                Match deleteMatch = DeleteTableRegex.Match(sql);
-                if (deleteMatch.Success)
-                {
-                    operation = "DELETE";
-                    tableName = NormalizeTableName(deleteMatch.Groups[1].Value);
-                }
-            }
-        }
-
-        if (operation is null)
+        if (!TryClassifySqlCommand(sql, out string operation, out string tableName))
         {
             return;
         }
 
         bool hasTenantPredicate = HasTenantFilterInWhere(sql);
-        lock (buffer)
+        DateTimeOffset observedAtUtc = DateTimeOffset.UtcNow;
+
+        lock (state.Commands)
         {
-            buffer.Add(new ObservedSqlCommand(operation, tableName, sql, hasTenantPredicate, DateTimeOffset.UtcNow));
+            if (isEfCoreEvent)
+            {
+                state.RecordEfCoreCommand(dbCommand, operation, tableName, sql, observedAtUtc);
+            }
+            else if (state.TryConsumeMatchingEfCoreCommand(dbCommand, operation, tableName, sql, observedAtUtc))
+            {
+                // Avoid double-counting when EF Core executes over Microsoft.Data.SqlClient / System.Data.SqlClient.
+                return;
+            }
+
+            state.Commands.Add(new ObservedSqlCommand(operation, tableName, sql, hasTenantPredicate, observedAtUtc));
         }
+    }
+
+    internal static bool IsWriteOperation(string operation)
+    {
+        return string.Equals(operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(operation, "DELETE", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(operation, "MERGE", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool TryClassifySqlCommand(string sql, out string operation, out string tableName)
+    {
+        operation = string.Empty;
+        tableName = string.Empty;
+
+        string stripped = LeadingNoiseRegex.Replace(sql, string.Empty).TrimStart();
+        if (string.IsNullOrWhiteSpace(stripped))
+        {
+            return false;
+        }
+
+        string? cteName = null;
+        Match cteMatch = CteNameRegex.Match(stripped);
+        if (cteMatch.Success)
+        {
+            cteName = NormalizeTableName(cteMatch.Groups[1].Value);
+        }
+
+        // Check if statement begins with plain SELECT (and is not a CTE wrapping a write statement)
+        bool startsWithSelect = stripped.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
+            && (stripped.Length == 6 || !char.IsLetterOrDigit(stripped[6]));
+
+        if (!startsWithSelect)
+        {
+            Match insertMatch = InsertTableRegex.Match(stripped);
+            if (insertMatch.Success)
+            {
+                operation = "INSERT";
+                tableName = NormalizeTableName(insertMatch.Groups[1].Value);
+                return true;
+            }
+
+            Match mergeMatch = MergeTableRegex.Match(stripped);
+            if (mergeMatch.Success)
+            {
+                operation = "MERGE";
+                tableName = NormalizeTableName(mergeMatch.Groups[1].Value);
+                return true;
+            }
+
+            Match updateMatch = UpdateTableRegex.Match(stripped);
+            if (updateMatch.Success)
+            {
+                operation = "UPDATE";
+                tableName = ResolveTargetTableName(updateMatch.Groups[1].Value, stripped, cteName);
+                return true;
+            }
+
+            Match deleteMatch = DeleteTableRegex.Match(stripped);
+            if (deleteMatch.Success)
+            {
+                operation = "DELETE";
+                tableName = ResolveTargetTableName(deleteMatch.Groups[1].Value, stripped, cteName);
+                return true;
+            }
+        }
+
+        if (startsWithSelect || cteMatch.Success)
+        {
+            if (Regex.IsMatch(stripped, @"\bSELECT\b", RegexOptions.IgnoreCase))
+            {
+                operation = "SELECT";
+                Match fromMatch = FromTableRegex.Match(stripped);
+                tableName = fromMatch.Success ? NormalizeTableName(fromMatch.Groups[1].Value) : string.Empty;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string ResolveTargetTableName(string matchedTarget, string sql, string? cteName)
+    {
+        string normalized = NormalizeTableName(matchedTarget);
+        if (!string.IsNullOrWhiteSpace(cteName)
+            && string.Equals(normalized, cteName, StringComparison.OrdinalIgnoreCase))
+        {
+            Match fromMatch = FromTableRegex.Match(sql);
+            if (fromMatch.Success)
+            {
+                return NormalizeTableName(fromMatch.Groups[1].Value);
+            }
+        }
+
+        return normalized;
     }
 
     public void OnCompleted()
@@ -282,9 +386,87 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             || whereClause.Contains("tenant_id", StringComparison.OrdinalIgnoreCase);
     }
 
+    private sealed class CaptureBufferState(List<ObservedSqlCommand> commands)
+    {
+        private readonly List<PendingEfCoreCommand> _pendingEfCommands = [];
+
+        public List<ObservedSqlCommand> Commands { get; } = commands;
+
+        public void RecordEfCoreCommand(
+            DbCommand dbCommand,
+            string operation,
+            string tableName,
+            string sql,
+            DateTimeOffset observedAtUtc)
+        {
+            PruneStalePending(observedAtUtc);
+            _pendingEfCommands.Add(new PendingEfCoreCommand(
+                new WeakReference<DbCommand>(dbCommand),
+                operation,
+                tableName,
+                sql,
+                observedAtUtc));
+        }
+
+        public bool TryConsumeMatchingEfCoreCommand(
+            DbCommand dbCommand,
+            string operation,
+            string tableName,
+            string sql,
+            DateTimeOffset observedAtUtc)
+        {
+            PruneStalePending(observedAtUtc);
+
+            // 1. Exact DbCommand object match (EF Core over Microsoft.Data.SqlClient / System.Data.SqlClient).
+            for (int i = 0; i < _pendingEfCommands.Count; i++)
+            {
+                if (_pendingEfCommands[i].CommandRef.TryGetTarget(out DbCommand? efCmd)
+                    && ReferenceEquals(efCmd, dbCommand))
+                {
+                    _pendingEfCommands.RemoveAt(i);
+                    return true;
+                }
+            }
+
+            // 2. Identical (Operation, TableName, CommandText) within a narrow window in the same AsyncLocal scope.
+            for (int i = 0; i < _pendingEfCommands.Count; i++)
+            {
+                PendingEfCoreCommand pending = _pendingEfCommands[i];
+                if ((observedAtUtc - pending.ObservedAtUtc) <= EfCoreDedupWindow
+                    && string.Equals(pending.Operation, operation, StringComparison.Ordinal)
+                    && string.Equals(pending.TableName, tableName, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(pending.CommandText, sql, StringComparison.Ordinal))
+                {
+                    _pendingEfCommands.RemoveAt(i);
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private void PruneStalePending(DateTimeOffset now)
+        {
+            for (int i = _pendingEfCommands.Count - 1; i >= 0; i--)
+            {
+                if ((now - _pendingEfCommands[i].ObservedAtUtc) > PendingEfRetentionWindow)
+                {
+                    _pendingEfCommands.RemoveAt(i);
+                }
+            }
+        }
+    }
+
+    private sealed record PendingEfCoreCommand(
+        WeakReference<DbCommand> CommandRef,
+        string Operation,
+        string TableName,
+        string CommandText,
+        DateTimeOffset ObservedAtUtc);
+
     private sealed class CaptureScope(
-        AsyncLocal<List<ObservedSqlCommand>?> slot,
-        List<ObservedSqlCommand>? previous) : IDisposable
+        AsyncLocal<CaptureBufferState?> slot,
+        CaptureBufferState? previous) : IDisposable
     {
         public void Dispose()
         {

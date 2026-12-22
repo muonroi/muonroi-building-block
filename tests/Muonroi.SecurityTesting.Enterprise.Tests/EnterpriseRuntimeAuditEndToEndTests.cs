@@ -145,7 +145,7 @@ public sealed class EnterpriseRuntimeAuditEndToEndTests
             allowExpiredTokens: true,
             mapEndpoints: app =>
             {
-                // Vulnerable: accepts expired tokens (via JwtBearer ValidateLifetime=false), ignores X-Tenant-Id mismatch, and ignores ITokenRevocationStore.
+                // Vulnerable: accepts expired tokens (via JwtBearer ValidateLifetime=false), trusts spoofed X-Tenant-Id header over JWT claim, and ignores ITokenRevocationStore.
                 app.MapGet("/api/v1/profile", (HttpContext http) =>
                 {
                     if (http.User.Identity?.IsAuthenticated != true)
@@ -153,7 +153,8 @@ public sealed class EnterpriseRuntimeAuditEndToEndTests
                         return Results.Unauthorized();
                     }
 
-                    return Results.Ok(new { sub = GetClaimUserId(http) });
+                    string resolvedTenant = http.Request.Headers["X-Tenant-Id"].FirstOrDefault() ?? GetClaimTenant(http);
+                    return Results.Ok(new { sub = GetClaimUserId(http), tenant = resolvedTenant });
                 });
             });
 

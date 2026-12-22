@@ -36,6 +36,7 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     private ISecurityDatabaseContainerHandle? _databaseContainer;
     private string? _containerConnectionString;
     private string? _resolvedContainerProviderName;
+    private IReadOnlyList<(string DatabaseName, string ConnectionString)> _distinctContainerDatabases = [];
     private IReadOnlyList<Type> _discoveredDbContextTypes = [];
 
     /// <summary>
@@ -178,7 +179,12 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             builder.ConfigureAppConfiguration((_, configBuilder) =>
             {
                 IConfigurationRoot snapshot = configBuilder.Build();
-                Dictionary<string, string?> overrides = BuildContainerConnectionStringOverrides(snapshot, connStr, dbType);
+                Dictionary<string, string?> overrides = BuildContainerConnectionStringOverridesWithDatabases(
+                    snapshot,
+                    connStr,
+                    dbType,
+                    out List<(string DatabaseName, string ConnectionString)> distinctDatabases);
+                _distinctContainerDatabases = distinctDatabases;
                 configBuilder.AddInMemoryCollection(overrides);
             });
         }
@@ -232,15 +238,21 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
             ConfigureAdditionalTestServices?.Invoke(services);
 
-            if (SecurityOptions.AutoVirtualizeGrpcDownstreams
-                && !services.Any(static d => d.ServiceType == typeof(VirtualGrpcDownstreamHandler)))
-            {
-                services.AddVirtualGrpcDownstream(new VirtualGrpcDownstreamHandler());
-            }
-
             if (SecurityOptions.EnableEnterprisePluginIfRegistered)
             {
                 TryAutoWireEnterpriseAssembly(services);
+            }
+
+            if (SecurityOptions.AutoVirtualizeGrpcDownstreams)
+            {
+                if (!services.Any(static d => d.ServiceType == typeof(VirtualGrpcDownstreamHandler)))
+                {
+                    services.AddVirtualGrpcDownstream(new VirtualGrpcDownstreamHandler());
+                }
+                else
+                {
+                    VirtualGrpcDownstreamServiceCollectionExtensions.PromoteVirtualGrpcDownstreamFilterToHead(services);
+                }
             }
 
             _properties[DiContainerIntegrityAuditor.ServiceDescriptorsPropertyKey] = services.ToList();
@@ -273,7 +285,7 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         IHost host = base.CreateHost(builder);
 
         if (SecurityOptions.DatabaseProvider != SecurityDatabaseProvider.UseApplicationDefault
-            && _discoveredDbContextTypes.Count > 0)
+            && (_discoveredDbContextTypes.Count > 0 || _distinctContainerDatabases.Count > 0))
         {
             InitializeRelationalSchemas(host.Services);
         }
@@ -471,10 +483,12 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             _resolvedContainerProviderName = detectedProvider;
             if (configuration is not null && !string.IsNullOrWhiteSpace(_containerConnectionString))
             {
-                Dictionary<string, string?> overrides = BuildContainerConnectionStringOverrides(
+                Dictionary<string, string?> overrides = BuildContainerConnectionStringOverridesWithDatabases(
                     configuration,
                     _containerConnectionString,
-                    detectedProvider);
+                    detectedProvider,
+                    out List<(string DatabaseName, string ConnectionString)> distinctDatabases);
+                _distinctContainerDatabases = distinctDatabases;
                 foreach (KeyValuePair<string, string?> kv in overrides)
                 {
                     configuration[kv.Key] = kv.Value;
@@ -507,12 +521,30 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     /// Builds a generic configuration override dictionary redirecting canonical and discovered relational database
     /// connection strings (including multi-tenant database-per-tenant <c>*:ConnectionString</c> and named
     /// <c>ConnectionStrings:*</c> keys, while excluding non-relational broker/cache keys) to the ephemeral container.
+    /// When multiple distinct database names are configured across relational keys (Tier-3 database-per-tenant or
+    /// multi-database setups), each distinct database name is preserved on the ephemeral container server; single-DB
+    /// apps keep <paramref name="containerConnectionString"/> unchanged.
     /// </summary>
     internal static Dictionary<string, string?> BuildContainerConnectionStringOverrides(
         IConfiguration? existingConfiguration,
         string containerConnectionString,
         string dbType)
     {
+        return BuildContainerConnectionStringOverridesWithDatabases(
+            existingConfiguration,
+            containerConnectionString,
+            dbType,
+            out _);
+    }
+
+    internal static Dictionary<string, string?> BuildContainerConnectionStringOverridesWithDatabases(
+        IConfiguration? existingConfiguration,
+        string containerConnectionString,
+        string dbType,
+        out List<(string DatabaseName, string ConnectionString)> distinctDatabases)
+    {
+        distinctDatabases = [];
+
         Dictionary<string, string?> overrides = new(StringComparer.OrdinalIgnoreCase)
         {
             ["ConnectionStrings:DefaultConnection"] = containerConnectionString,
@@ -526,6 +558,9 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         {
             return overrides;
         }
+
+        List<(string Key, string Value, string? SanitizedDbName)> relationalEntries = [];
+        HashSet<string> distinctDbNames = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (KeyValuePair<string, string?> entry in existingConfiguration.AsEnumerable())
         {
@@ -543,10 +578,196 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 continue;
             }
 
-            overrides[entry.Key] = containerConnectionString;
+            string? extractedDbName = ExtractDatabaseNameFromConnectionString(entry.Value);
+            string? sanitizedDbName = SanitizeDatabaseIdentifier(extractedDbName);
+            relationalEntries.Add((entry.Key, entry.Value, sanitizedDbName));
+
+            if (!string.IsNullOrWhiteSpace(sanitizedDbName))
+            {
+                distinctDbNames.Add(sanitizedDbName);
+            }
+        }
+
+        // Preserve distinct per-tenant / per-service database names only when >= 2 distinct databases exist.
+        // Single-DB applications retain the exact containerConnectionString unchanged.
+        bool preserveDistinctDatabases = distinctDbNames.Count >= 2;
+        HashSet<string> emittedDatabases = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach ((string key, string _, string? sanitizedDbName) in relationalEntries)
+        {
+            if (preserveDistinctDatabases && !string.IsNullOrWhiteSpace(sanitizedDbName))
+            {
+                string rewritten = RewriteConnectionStringDatabase(containerConnectionString, sanitizedDbName);
+                overrides[key] = rewritten;
+                if (emittedDatabases.Add(sanitizedDbName))
+                {
+                    distinctDatabases.Add((sanitizedDbName, rewritten));
+                }
+            }
+            else
+            {
+                overrides[key] = containerConnectionString;
+            }
         }
 
         return overrides;
+    }
+
+    private static string? ExtractDatabaseNameFromConnectionString(string connectionString)
+    {
+        string trimmed = connectionString.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return null;
+        }
+
+        if (trimmed.Contains("://", StringComparison.Ordinal)
+            && Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri))
+        {
+            string pathDb = uri.AbsolutePath.Trim('/');
+            return string.IsNullOrWhiteSpace(pathDb) ? null : pathDb;
+        }
+
+        try
+        {
+            System.Data.Common.DbConnectionStringBuilder csb = new() { ConnectionString = trimmed };
+            if (csb.TryGetValue("Database", out object? dbObj) && dbObj is string dbVal && !string.IsNullOrWhiteSpace(dbVal))
+            {
+                return dbVal;
+            }
+
+            if (csb.TryGetValue("Initial Catalog", out object? catObj) && catObj is string catVal && !string.IsNullOrWhiteSpace(catVal))
+            {
+                return catVal;
+            }
+        }
+        catch (ArgumentException ex)
+        {
+            NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+                ex,
+                "[MuonroiSecurityWebAppFactory] Fallback semicolon parsing for connection string database extraction: {Message}",
+                ex.Message);
+        }
+
+        string[] parts = trimmed.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (string part in parts)
+        {
+            int eq = part.IndexOf('=');
+            if (eq <= 0)
+            {
+                continue;
+            }
+
+            string k = part[..eq].Trim();
+            if (k.Equals("Database", StringComparison.OrdinalIgnoreCase)
+                || k.Equals("Initial Catalog", StringComparison.OrdinalIgnoreCase))
+            {
+                string val = part[(eq + 1)..].Trim().Trim('"', '\'', '[', ']', '`');
+                if (!string.IsNullOrWhiteSpace(val))
+                {
+                    return val;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static string? SanitizeDatabaseIdentifier(string? rawName)
+    {
+        if (string.IsNullOrWhiteSpace(rawName))
+        {
+            return null;
+        }
+
+        string cleaned = rawName.Trim().Trim('"', '\'', '[', ']', '`');
+        if (string.IsNullOrWhiteSpace(cleaned))
+        {
+            return null;
+        }
+
+        if (cleaned.Equals("master", StringComparison.OrdinalIgnoreCase)
+            || cleaned.Equals("model", StringComparison.OrdinalIgnoreCase)
+            || cleaned.Equals("msdb", StringComparison.OrdinalIgnoreCase)
+            || cleaned.Equals("tempdb", StringComparison.OrdinalIgnoreCase)
+            || cleaned.Equals("postgres", StringComparison.OrdinalIgnoreCase)
+            || cleaned.Equals("template0", StringComparison.OrdinalIgnoreCase)
+            || cleaned.Equals("template1", StringComparison.OrdinalIgnoreCase)
+            || cleaned.Equals("mysql", StringComparison.OrdinalIgnoreCase)
+            || cleaned.Equals("information_schema", StringComparison.OrdinalIgnoreCase)
+            || cleaned.Equals("performance_schema", StringComparison.OrdinalIgnoreCase)
+            || cleaned.Equals("sys", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        StringBuilder sb = new(cleaned.Length);
+        foreach (char c in cleaned)
+        {
+            sb.Append(char.IsLetterOrDigit(c) || c == '_' ? c : '_');
+        }
+
+        string identifier = sb.ToString().Trim('_');
+        if (string.IsNullOrWhiteSpace(identifier))
+        {
+            return null;
+        }
+
+        if (char.IsDigit(identifier[0]))
+        {
+            identifier = "db_" + identifier;
+        }
+
+        return identifier.Length > 63 ? identifier[..63] : identifier;
+    }
+
+    private static string RewriteConnectionStringDatabase(string containerConnectionString, string sanitizedDatabaseName)
+    {
+        string trimmed = containerConnectionString.Trim();
+        if (trimmed.Contains("://", StringComparison.Ordinal)
+            && Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri))
+        {
+            UriBuilder ub = new(uri) { Path = "/" + sanitizedDatabaseName };
+            return ub.Uri.ToString();
+        }
+
+        try
+        {
+            System.Data.Common.DbConnectionStringBuilder csb = new() { ConnectionString = trimmed };
+            _ = csb.Remove("Initial Catalog");
+            _ = csb.Remove("Database");
+            csb["Database"] = sanitizedDatabaseName;
+            return csb.ConnectionString;
+        }
+        catch (ArgumentException ex)
+        {
+            NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+                ex,
+                "[MuonroiSecurityWebAppFactory] Fallback semicolon rewrite for database '{DatabaseName}': {Message}",
+                sanitizedDatabaseName,
+                ex.Message);
+        }
+
+        string[] parts = trimmed.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        List<string> kept = [];
+        foreach (string part in parts)
+        {
+            int eq = part.IndexOf('=');
+            if (eq > 0)
+            {
+                string k = part[..eq].Trim();
+                if (k.Equals("Database", StringComparison.OrdinalIgnoreCase)
+                    || k.Equals("Initial Catalog", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+            }
+
+            kept.Add(part);
+        }
+
+        kept.Add($"Database={sanitizedDatabaseName}");
+        return string.Join(';', kept) + ";";
     }
 
     private static bool IsNonRelationalConnectionStringKey(string key)
@@ -1194,6 +1415,19 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                     ? "PostgreSql"
                     : "SqlServer");
 
+            // When multiple distinct per-tenant / per-service databases are configured and the application already
+            // registers the matching relational provider, preserve its tenant-aware DbContextOptions<T> factories
+            // so each request resolves its distinct rewritten database connection string from IConfiguration.
+            if (_distinctContainerDatabases.Count >= 2)
+            {
+                string? registeredServiceProvider = DetectConfiguredDatabaseProvider(services, null);
+                if (string.IsNullOrWhiteSpace(registeredServiceProvider)
+                    || string.Equals(registeredServiceProvider, providerName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+            }
+
             MethodInfo? genericContainerHelper = typeof(MuonroiSecurityWebAppFactory<TEntryPoint>).GetMethod(
                 nameof(ReplaceDbContextWithContainerProvider),
                 BindingFlags.NonPublic | BindingFlags.Static);
@@ -1379,6 +1613,27 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             rootServices.GetService<ILogger<MuonroiSecurityWebAppFactory<TEntryPoint>>>()
             ?? NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance;
 
+        if (!string.IsNullOrWhiteSpace(_containerConnectionString) && _distinctContainerDatabases.Count >= 2)
+        {
+            string providerName = _resolvedContainerProviderName
+                ?? (SecurityOptions.DatabaseProvider == SecurityDatabaseProvider.PostgreSqlTestcontainer
+                    ? "PostgreSql"
+                    : "SqlServer");
+
+            EnsureDistinctContainerDatabasesCreated(
+                providerName,
+                _containerConnectionString,
+                _distinctContainerDatabases,
+                logger);
+
+            InitializeSchemasAcrossDistinctDatabases(
+                rootServices,
+                providerName,
+                _distinctContainerDatabases,
+                logger);
+            return;
+        }
+
         using IServiceScope scope = rootServices.CreateScope();
         foreach (Type ctxType in _discoveredDbContextTypes)
         {
@@ -1398,6 +1653,178 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                     ex.Message);
             }
         }
+    }
+
+    private static void EnsureDistinctContainerDatabasesCreated(
+        string providerName,
+        string adminConnectionString,
+        IReadOnlyList<(string DatabaseName, string ConnectionString)> distinctDatabases,
+        ILogger logger)
+    {
+        Type? connectionType = ResolveRelationalDbConnectionType(providerName);
+        if (connectionType is null)
+        {
+            logger.LogDebug(
+                "[MuonroiSecurityWebAppFactory] Could not resolve ADO.NET DbConnection type for provider '{ProviderName}'; deferring DB creation to EF EnsureCreated.",
+                providerName);
+            return;
+        }
+
+        try
+        {
+            using System.Data.Common.DbConnection? connection =
+                Activator.CreateInstance(connectionType, adminConnectionString) as System.Data.Common.DbConnection;
+            if (connection is null)
+            {
+                return;
+            }
+
+            connection.Open();
+            foreach ((string dbName, string _) in distinctDatabases)
+            {
+                try
+                {
+                    using System.Data.Common.DbCommand cmd = connection.CreateCommand();
+                    if (string.Equals(providerName, "SqlServer", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cmd.CommandText = $"IF DB_ID(N'{dbName}') IS NULL BEGIN CREATE DATABASE [{dbName}]; END";
+                        _ = cmd.ExecuteNonQuery();
+                    }
+                    else if (string.Equals(providerName, "PostgreSql", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cmd.CommandText = $"SELECT 1 FROM pg_database WHERE datname = '{dbName}'";
+                        object? exists = cmd.ExecuteScalar();
+                        if (exists is null or DBNull)
+                        {
+                            using System.Data.Common.DbCommand createCmd = connection.CreateCommand();
+                            createCmd.CommandText = $"CREATE DATABASE \"{dbName}\"";
+                            _ = createCmd.ExecuteNonQuery();
+                        }
+                    }
+                    else if (string.Equals(providerName, "MySql", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cmd.CommandText = $"CREATE DATABASE IF NOT EXISTS `{dbName}`;";
+                        _ = cmd.ExecuteNonQuery();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "[MuonroiSecurityWebAppFactory] Failed creating distinct container database '{DatabaseName}' on '{ProviderName}': {Message}",
+                        dbName,
+                        providerName,
+                        ex.Message);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "[MuonroiSecurityWebAppFactory] Failed opening admin connection to provision distinct '{ProviderName}' databases: {Message}",
+                providerName,
+                ex.Message);
+        }
+    }
+
+    private void InitializeSchemasAcrossDistinctDatabases(
+        IServiceProvider rootServices,
+        string providerName,
+        IReadOnlyList<(string DatabaseName, string ConnectionString)> distinctDatabases,
+        ILogger logger)
+    {
+        if (_discoveredDbContextTypes.Count == 0)
+        {
+            return;
+        }
+
+        MethodInfo? providerExtension = FindRelationalUseExtension(providerName);
+        if (providerExtension is null)
+        {
+            logger.LogWarning(
+                "[MuonroiSecurityWebAppFactory] Could not locate EF Core relational extension for '{ProviderName}' while initializing schemas across distinct databases.",
+                providerName);
+            return;
+        }
+
+        foreach ((string dbName, string dbConnectionString) in distinctDatabases)
+        {
+            using IServiceScope scope = rootServices.CreateScope();
+            foreach (Type ctxType in _discoveredDbContextTypes)
+            {
+                try
+                {
+                    Type optionsBuilderType = typeof(DbContextOptionsBuilder<>).MakeGenericType(ctxType);
+                    if (Activator.CreateInstance(optionsBuilderType) is not DbContextOptionsBuilder optionsBuilder)
+                    {
+                        continue;
+                    }
+
+                    ParameterInfo[] parameters = providerExtension.GetParameters();
+                    object?[] invokeArgs = new object?[parameters.Length];
+                    invokeArgs[0] = optionsBuilder;
+                    invokeArgs[1] = dbConnectionString;
+                    for (int i = 2; i < parameters.Length; i++)
+                    {
+                        invokeArgs[i] = parameters[i].HasDefaultValue ? parameters[i].DefaultValue : null;
+                    }
+
+                    providerExtension.Invoke(null, invokeArgs);
+
+                    if (ActivatorUtilities.CreateInstance(scope.ServiceProvider, ctxType, optionsBuilder.Options) is DbContext dbContext)
+                    {
+                        using (dbContext)
+                        {
+                            dbContext.Database.EnsureCreated();
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "[MuonroiSecurityWebAppFactory] EnsureCreated failed for DbContext {ContextType} on database '{DatabaseName}': {Message}",
+                        ctxType.FullName,
+                        dbName,
+                        ex.Message);
+                }
+            }
+        }
+    }
+
+    private static Type? ResolveRelationalDbConnectionType(string providerName)
+    {
+        (string AssemblyName, string TypeName)[] candidates = providerName switch
+        {
+            "SqlServer" =>
+            [
+                ("Microsoft.Data.SqlClient", "Microsoft.Data.SqlClient.SqlConnection"),
+                ("System.Data.SqlClient", "System.Data.SqlClient.SqlConnection")
+            ],
+            "PostgreSql" =>
+            [
+                ("Npgsql", "Npgsql.NpgsqlConnection")
+            ],
+            "MySql" =>
+            [
+                ("MySqlConnector", "MySqlConnector.MySqlConnection"),
+                ("MySql.Data", "MySql.Data.MySqlClient.MySqlConnection")
+            ],
+            _ => []
+        };
+
+        foreach ((string assemblyName, string typeName) in candidates)
+        {
+            Assembly? asm = TryLoadOptionalAssembly(assemblyName);
+            Type? connType = asm?.GetType(typeName, throwOnError: false);
+            if (connType is not null && typeof(System.Data.Common.DbConnection).IsAssignableFrom(connType))
+            {
+                return connType;
+            }
+        }
+
+        return null;
     }
 
     private static void TryAutoWireEnterpriseAssembly(IServiceCollection services)

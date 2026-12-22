@@ -229,9 +229,15 @@ public sealed class AsyncAndGrpcSecuritySimulationTests
             .BuildContainerConnectionStringOverrides(config, containerConn, "SqlServer");
 
         Assert.Equal(containerConn, overrides["ConnectionStrings:DefaultConnection"]);
-        Assert.Equal(containerConn, overrides["ConnectionStrings:OrdersDb"]);
-        Assert.Equal(containerConn, overrides["MultiTenancy:Stores:Config:Tenants:0:ConnectionString"]);
-        Assert.Equal(containerConn, overrides["MultiTenancy:Stores:Config:Tenants:1:ConnectionString"]);
+        Assert.Contains("127.0.0.1,14330", overrides["ConnectionStrings:OrdersDb"], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Database=Orders", overrides["ConnectionStrings:OrdersDb"], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("127.0.0.1,14330", overrides["MultiTenancy:Stores:Config:Tenants:0:ConnectionString"], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Database=TenantA", overrides["MultiTenancy:Stores:Config:Tenants:0:ConnectionString"], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("127.0.0.1,14330", overrides["MultiTenancy:Stores:Config:Tenants:1:ConnectionString"], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Database=TenantB", overrides["MultiTenancy:Stores:Config:Tenants:1:ConnectionString"], StringComparison.OrdinalIgnoreCase);
+        Assert.NotEqual(
+            overrides["MultiTenancy:Stores:Config:Tenants:0:ConnectionString"],
+            overrides["MultiTenancy:Stores:Config:Tenants:1:ConnectionString"]);
         Assert.False(overrides.ContainsKey("Redis:ConnectionString"));
         Assert.False(overrides.ContainsKey("Kafka:ConnectionString"));
     }

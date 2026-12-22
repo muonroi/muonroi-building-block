@@ -1004,8 +1004,12 @@ public sealed class CombinatorialFlowMatrixRunner(
             StepExecutionResult raceTransition = raceResults[0];
             StepExecutionResult raceMutate = raceResults[1];
 
-            bool transitionCrashed = raceTransition.StatusCode >= 500;
-            bool mutateCrashed = raceMutate.StatusCode >= 500;
+            bool transitionCrashed = raceTransition.StatusCode >= 500
+                && !RuntimeFailureClassifier.IsDownstreamUnavailable(raceTransition.StatusCode, raceTransition.ResponseBody, null)
+                && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(raceTransition.ResponseBody, null, out _);
+            bool mutateCrashed = raceMutate.StatusCode >= 500
+                && !RuntimeFailureClassifier.IsDownstreamUnavailable(raceMutate.StatusCode, raceMutate.ResponseBody, null)
+                && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(raceMutate.ResponseBody, null, out _);
             if (!transitionCrashed && !mutateCrashed)
             {
                 continue;
@@ -1921,6 +1925,55 @@ public sealed class CombinatorialFlowMatrixRunner(
                     && IsInfrastructureHealthRoute(current.Endpoint.Transport.RouteTemplate);
                 if ((isUnhandled5xx && !stepTriggeredOutboundBlock && !isHealthEndpoint503) || leaksStackTrace)
                 {
+                    string? stepDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(state.Context.HostContext, stepResult.ProbeId);
+                    string probeMeta = string.IsNullOrWhiteSpace(stepResult.ProbeId) ? string.Empty : $"ProbeId={stepResult.ProbeId}; ";
+                    string exceptionMeta = string.IsNullOrWhiteSpace(stepDiagnostics) ? string.Empty : $"; {stepDiagnostics}";
+
+                    if (!leaksStackTrace && RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(stepResult.ResponseBody, stepDiagnostics, out string? missingObject))
+                    {
+                        string missingLabel = string.IsNullOrWhiteSpace(missingObject) ? "unknown" : missingObject;
+                        state.AddFindingIfUnique(
+                            dedupKey: $"TierA|SchemaGap|{current.Endpoint.EndpointId}|{missingLabel}",
+                            new MSecurityFinding
+                            {
+                                RuleId = MSecurityRuleIds.MSEC303,
+                                Severity = MSecuritySeverity.Info,
+                                OwaspApiCategory = "API8:2023",
+                                OwaspTop10Category = "A10:2025",
+                                CweId = "CWE-755",
+                                EndpointId = current.Endpoint.EndpointId,
+                                LocationType = nameof(CombinatorialFlowMatrixRunner),
+                                LocationMember = "TierA_AdaptiveRandomWalk",
+                                Message = $"{current.Endpoint.EndpointId}: database schema provisioning gap — missing object '{missingLabel}' caused HTTP {stepResult.StatusCode} (environment/migration gap, not an input-validation or security defect).",
+                                Evidence = $"{probeMeta}Cause=SchemaProvisioningGap; MissingObject={missingLabel}; Status=HTTP {stepResult.StatusCode}; Seed=0x{state.Seed:X16}{exceptionMeta}",
+                                IsRuntimeFinding = true,
+                                IsSuppressedByBaseline = false
+                            });
+                        break;
+                    }
+
+                    if (!leaksStackTrace && RuntimeFailureClassifier.IsDownstreamUnavailable(stepResult.StatusCode, stepResult.ResponseBody, stepDiagnostics))
+                    {
+                        state.AddFindingIfUnique(
+                            dedupKey: $"TierA|DownstreamUnavailable|{current.Endpoint.EndpointId}",
+                            new MSecurityFinding
+                            {
+                                RuleId = MSecurityRuleIds.MSEC303,
+                                Severity = MSecuritySeverity.Info,
+                                OwaspApiCategory = "API8:2023",
+                                OwaspTop10Category = "A10:2025",
+                                CweId = "CWE-755",
+                                EndpointId = current.Endpoint.EndpointId,
+                                LocationType = nameof(CombinatorialFlowMatrixRunner),
+                                LocationMember = "TierA_AdaptiveRandomWalk",
+                                Message = $"{current.Endpoint.EndpointId}: graceful downstream dependency unavailability (HTTP {stepResult.StatusCode}) observed during adaptive walk; not an unhandled application 500.",
+                                Evidence = $"{probeMeta}Cause=DownstreamUnavailable; Status=HTTP {stepResult.StatusCode}; Response={Truncate(stepResult.ResponseBody, 180)}{exceptionMeta}",
+                                IsRuntimeFinding = true,
+                                IsSuppressedByBaseline = false
+                            });
+                        break;
+                    }
+
                     chainFailed = true;
                     failureEndpointId = current.Endpoint.EndpointId;
                     failureProbeId = stepResult.ProbeId;
@@ -2048,7 +2101,9 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             if (i == candidateSteps.Count - 1)
             {
-                bool is5xx = replay.StatusCode >= 500;
+                bool is5xx = replay.StatusCode >= 500
+                    && !RuntimeFailureClassifier.IsDownstreamUnavailable(replay.StatusCode, replay.ResponseBody, null)
+                    && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(replay.ResponseBody, null, out _);
                 bool leaks = !isDevelopment
                     && !string.IsNullOrWhiteSpace(replay.ResponseBody)
                     && (replay.ResponseBody.Contains("   at ", StringComparison.Ordinal)
@@ -2484,5 +2539,152 @@ public sealed class CombinatorialFlowMatrixRunner(
                 _efSubs.Clear();
             }
         }
+    }
+}
+
+/// <summary>
+/// Shared, framework-agnostic classifier distinguishing graceful downstream unavailability (HTTP 503 / <c>INFRA_*</c>)
+/// and database schema provisioning gaps (<c>Invalid object name</c>, <c>42P01</c>, <c>no such table</c>)
+/// from genuine unhandled application 500 errors.
+/// </summary>
+internal static class RuntimeFailureClassifier
+{
+    private static readonly Regex SqlServerMissingObjectRegex = new(
+        @"Invalid\s+(?:object|column)\s+name\s+'([^']+)'",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex PostgresMissingObjectRegex = new(
+        @"(?:relation|column)\s+""([^""]+)""\s+does\s+not\s+exist",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex SqliteMissingObjectRegex = new(
+        @"no\s+such\s+(?:table|column):\s*([^\s;,'""\)]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex MySqlMissingTableRegex = new(
+        @"Table\s+'([^']+)'\s+doesn't\s+exist",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex MySqlUnknownColumnRegex = new(
+        @"Unknown\s+column\s+'([^']+)'",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly string[] DownstreamUnavailableMarkers =
+    [
+        "INFRA_",
+        "UNAVAILABLE",
+        "Error connecting to subchannel",
+        "subchannel",
+        "ServiceUnavailable"
+    ];
+
+    internal static bool IsDownstreamUnavailable(
+        int statusCode,
+        string? responseBody,
+        string? diagnostics)
+    {
+        if (statusCode == StatusCodes.Status503ServiceUnavailable)
+        {
+            return true;
+        }
+
+        if (statusCode < 500)
+        {
+            return false;
+        }
+
+        return ContainsDownstreamMarker(responseBody) || ContainsDownstreamMarker(diagnostics);
+    }
+
+    internal static bool TryDetectSchemaProvisioningGap(
+        string? responseBody,
+        string? diagnostics,
+        out string? missingObject)
+    {
+        if (TryMatchSchemaGap(diagnostics, out missingObject)
+            || TryMatchSchemaGap(responseBody, out missingObject))
+        {
+            return true;
+        }
+
+        missingObject = null;
+        return false;
+    }
+
+    private static bool ContainsDownstreamMarker(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        foreach (string marker in DownstreamUnavailableMarkers)
+        {
+            if (text.Contains(marker, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return text.Contains("downstream", StringComparison.OrdinalIgnoreCase)
+            && (text.Contains("unreachable", StringComparison.OrdinalIgnoreCase)
+                || text.Contains("refused", StringComparison.OrdinalIgnoreCase)
+                || text.Contains("unavailable", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool TryMatchSchemaGap(string? text, out string? missingObject)
+    {
+        missingObject = null;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        Match m = SqlServerMissingObjectRegex.Match(text);
+        if (m.Success)
+        {
+            missingObject = m.Groups[1].Value;
+            return true;
+        }
+
+        m = PostgresMissingObjectRegex.Match(text);
+        if (m.Success)
+        {
+            missingObject = m.Groups[1].Value;
+            return true;
+        }
+
+        m = SqliteMissingObjectRegex.Match(text);
+        if (m.Success)
+        {
+            missingObject = m.Groups[1].Value;
+            return true;
+        }
+
+        m = MySqlMissingTableRegex.Match(text);
+        if (m.Success)
+        {
+            missingObject = m.Groups[1].Value;
+            return true;
+        }
+
+        m = MySqlUnknownColumnRegex.Match(text);
+        if (m.Success)
+        {
+            missingObject = m.Groups[1].Value;
+            return true;
+        }
+
+        if (text.Contains("Invalid object name", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("42P01", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("no such table", StringComparison.OrdinalIgnoreCase)
+            || (text.Contains("doesn't exist", StringComparison.OrdinalIgnoreCase)
+                && text.Contains("table", StringComparison.OrdinalIgnoreCase)))
+        {
+            missingObject = "unknown";
+            return true;
+        }
+
+        return false;
     }
 }

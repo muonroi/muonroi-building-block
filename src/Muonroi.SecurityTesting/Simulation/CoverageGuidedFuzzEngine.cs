@@ -221,20 +221,54 @@ public sealed class CoverageGuidedFuzzEngine(
             {
                 if (reportedCrashKeys.Add(target.Endpoint.EndpointId))
                 {
-                    bool isDownstreamSandboxFault = isCrash && triggeredSandboxOutboundBlock && !leaksStack && exceptionTypeName is null;
                     string? probeDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(context.HostContext, probeId);
                     string exceptionSegment = string.IsNullOrWhiteSpace(probeDiagnostics)
                         ? string.Empty
                         : $"; {probeDiagnostics}";
+                    string combinedDiagnostics = string.IsNullOrWhiteSpace(exceptionMessage)
+                        ? (probeDiagnostics ?? string.Empty)
+                        : $"{probeDiagnostics} {exceptionTypeName}: {exceptionMessage}";
+
+                    bool isDownstreamSandboxFault = isCrash && triggeredSandboxOutboundBlock && !leaksStack && exceptionTypeName is null;
+                    string? missingObject = null;
+                    bool isSchemaGap = !isDownstreamSandboxFault
+                        && !leaksStack
+                        && RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(responseBody, combinedDiagnostics, out missingObject);
+                    bool isDownstreamUnavailable = !isDownstreamSandboxFault
+                        && !isSchemaGap
+                        && !leaksStack
+                        && RuntimeFailureClassifier.IsDownstreamUnavailable(statusCode, responseBody, combinedDiagnostics);
+                    string? missingLabel = isSchemaGap
+                        ? (string.IsNullOrWhiteSpace(missingObject) ? "unknown" : missingObject)
+                        : null;
+
+                    string cause = isDownstreamSandboxFault
+                        ? "DownstreamHttpBlockedInSandbox"
+                        : isDownstreamUnavailable
+                            ? "DownstreamUnavailable"
+                            : isSchemaGap
+                                ? "SchemaProvisioningGap"
+                                : "ApplicationUnhandledError";
+
                     string failureDetail = exceptionTypeName is not null
                         ? $"unhandled {exceptionTypeName}: {Truncate(exceptionMessage, 220)}"
                         : $"HTTP {statusCode}";
 
-                    MSecuritySeverity severity = isDownstreamSandboxFault
+                    MSecuritySeverity severity = (isDownstreamSandboxFault || isDownstreamUnavailable || isSchemaGap)
                         ? MSecuritySeverity.Info
                         : (leaksStack || target.Endpoint.EndpointAuth.HasAllowAnonymous)
                             ? MSecuritySeverity.High
                             : MSecuritySeverity.Medium;
+
+                    string message = isDownstreamSandboxFault
+                        ? $"{target.Endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as {failureDetail} instead of 502 Bad Gateway / 503 Service Unavailable."
+                        : isDownstreamUnavailable
+                            ? $"{target.Endpoint.EndpointId}: graceful downstream dependency unavailability ({failureDetail}) observed during coverage-guided fuzzing; not an unhandled application 500."
+                            : isSchemaGap
+                                ? $"{target.Endpoint.EndpointId}: database schema provisioning gap — missing object '{missingLabel}' caused {failureDetail} (environment/migration gap, not an input-validation or security defect)."
+                                : $"{target.Endpoint.EndpointId}: Coverage-guided fuzzing (gen={mutated.Generation}, iteration={iteration + 1}) reached a failing internal branch ({failureDetail}).";
+
+                    string schemaSegment = isSchemaGap ? $"; MissingObject={missingLabel}" : string.Empty;
 
                     findings.Add(new MSecurityFinding
                     {
@@ -246,11 +280,9 @@ public sealed class CoverageGuidedFuzzEngine(
                         EndpointId = target.Endpoint.EndpointId,
                         LocationType = target.Endpoint.Transport.ControllerTypeName ?? nameof(CoverageGuidedFuzzEngine),
                         LocationMember = target.Endpoint.Transport.ActionMethodName ?? Name,
-                        Message = isDownstreamSandboxFault
-                            ? $"{target.Endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as {failureDetail} instead of 502 Bad Gateway / 503 Service Unavailable."
-                            : $"{target.Endpoint.EndpointId}: Coverage-guided fuzzing (gen={mutated.Generation}, iteration={iteration + 1}) reached a failing internal branch ({failureDetail}).",
+                        Message = message,
                         Evidence =
-                            $"ProbeId={probeId}; Cause={(isDownstreamSandboxFault ? "DownstreamHttpBlockedInSandbox" : "ApplicationUnhandledError")}; Mutation={mutated.MutationTrace}; Url={mutated.Url}; Body={Truncate(mutated.JsonBody, 260)}; Status={statusCode}; HitBranches={hitBranches.Count}; UniqueEdges={target.SeenBranchIds.Count + target.SeenBehavioralEdges.Count}; LeakedStackTrace={leaksStack}{exceptionSegment}",
+                            $"ProbeId={probeId}; Cause={cause}{schemaSegment}; Mutation={mutated.MutationTrace}; Url={mutated.Url}; Body={Truncate(mutated.JsonBody, 260)}; Status={statusCode}; HitBranches={hitBranches.Count}; UniqueEdges={target.SeenBranchIds.Count + target.SeenBehavioralEdges.Count}; LeakedStackTrace={leaksStack}{exceptionSegment}",
                         IsRuntimeFinding = true,
                         IsSuppressedByBaseline = false
                     });

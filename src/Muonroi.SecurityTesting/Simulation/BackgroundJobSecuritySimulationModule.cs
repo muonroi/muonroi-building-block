@@ -7,13 +7,16 @@ namespace Muonroi.SecurityTesting.Simulation;
 /// Deep runtime simulation module auditing background jobs (<c>BackgroundService</c>, <c>IHostedService</c> jobs,
 /// <c>Quartz.IJob</c>, <c>IBackgroundJob</c>, and periodic jobs neutralized during HTTP fuzzing) in controlled
 /// ambient-free single-cycle executions. Detects <c>HttpContext</c>/null crashes, unscoped cross-tenant
-/// <c>UPDATE</c>/<c>DELETE</c> mutations lacking <c>TenantId</c> predicates, and non-idempotent duplicate inserts
-/// across consecutive triggers (<c>MSEC313</c>).
+/// <c>UPDATE</c>/<c>DELETE</c> mutations lacking <c>TenantId</c> predicates, non-idempotent duplicate inserts
+/// across consecutive triggers (<c>MSEC313</c>), and captures warning/error log and SQL telemetry into
+/// <see cref="SecurityAsyncSurfaceRecord"/> for every discovered worker.
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulationModule
 {
+    private const string JobLogCaptureProviderPropertyKey = "Muonroi.SecurityTesting.JobLogCaptureProvider";
+
     private static readonly string[] JobClassNameTokens =
     [
         "Job",
@@ -102,10 +105,12 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
             "[BackgroundJobSecuritySimulationModule] Discovered {Count} background job(s) to audit.",
             jobs.Count);
 
+        ScopedJobLogCaptureProvider? logCapture = TryAttachLogCaptureProvider(context.HostContext);
         HashSet<string> multiTenantTables = ScopedEfSqlAuditListener.DiscoverMultiTenantTableNames(context.HostContext.Services);
         using ScopedEfSqlAuditListener sqlListener = new();
 
         List<MSecurityFinding> findings = [];
+        List<SecurityAsyncSurfaceRecord> surfaceRecords = [];
         int probesExecuted = 0;
 
         foreach (DiscoveredBackgroundJob job in jobs)
@@ -113,21 +118,75 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
             cancellationToken.ThrowIfCancellationRequested();
 
             string endpointId = $"JOB {job.ImplementationType.Name}";
+            int jobProbesRun = 0;
+            int totalSqlReads = 0;
+            int totalSqlWrites = 0;
+            int totalLogWarnings = 0;
+            int totalLogErrors = 0;
+            List<string> warningSamples = [];
+            List<string> errorSamples = [];
+            List<string> notes = [$"Invocation={job.Kind}"];
+            string? exceptionSummary = null;
+
+            void AccumulateTelemetry(JobRunResult run)
+            {
+                (int reads, int writes) = CountSqlOperations(run.SqlCommands);
+                totalSqlReads += reads;
+                totalSqlWrites += writes;
+                totalLogWarnings += run.Logs.Warnings;
+                totalLogErrors += run.Logs.Errors;
+
+                foreach (string msg in run.Logs.WarningSamples)
+                {
+                    if (warningSamples.Count < 3)
+                    {
+                        warningSamples.Add(msg);
+                    }
+                }
+
+                foreach (string msg in run.Logs.ErrorSamples)
+                {
+                    if (errorSamples.Count < 3)
+                    {
+                        errorSamples.Add(msg);
+                    }
+                }
+
+                if (run.DiResolutionException is not null)
+                {
+                    exceptionSummary ??= FormatRootException(run.DiResolutionException);
+                }
+                else if (run.UnhandledException is not null)
+                {
+                    exceptionSummary ??= FormatRootException(run.UnhandledException);
+                }
+                else if (!string.IsNullOrWhiteSpace(run.Logs.FirstExceptionSummary))
+                {
+                    exceptionSummary ??= run.Logs.FirstExceptionSummary;
+                }
+            }
 
             // Cycle 1 — Ambient-free execution (no HttpContext, empty ITenantContext)
             probesExecuted++;
+            jobProbesRun++;
             JobRunResult run1 = await ExecuteJobSingleCycleAsync(
                     context.HostContext,
                     job,
                     sqlListener,
+                    logCapture,
                     cancellationToken)
                 .ConfigureAwait(false);
+
+            AccumulateTelemetry(run1);
+
+            bool crashed = false;
 
             // 1. Check ambient-free HttpContext / null crash
             if (run1.UnhandledException is not null
                 && IsUnhandledJobCrash(run1.UnhandledException)
                 && !run1.TriggeredDownstreamHttpInSandbox)
             {
+                crashed = true;
                 findings.Add(new MSecurityFinding
                 {
                     RuleId = MSecurityRuleIds.MSEC313,
@@ -144,16 +203,17 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
                 });
             }
 
-            // 2. Check unscoped cross-tenant UPDATE/DELETE on multi-tenant tables
-            ObservedSqlCommand? unscopedMutation = run1.SqlCommands.FirstOrDefault(cmd =>
-                (string.Equals(cmd.Operation, "UPDATE", StringComparison.Ordinal)
-                 || string.Equals(cmd.Operation, "DELETE", StringComparison.Ordinal))
+            // 2. Check unscoped cross-tenant UPDATE/DELETE on multi-tenant tables vs single-tenant / Tier-3 tables
+            ObservedSqlCommand? unscopedMultiTenantMutation = run1.SqlCommands.FirstOrDefault(cmd =>
+                (string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase))
                 && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName)
                 && multiTenantTables.Contains(cmd.TableName)
                 && !cmd.HasTenantPredicate);
 
-            if (unscopedMutation is not null)
+            if (unscopedMultiTenantMutation is not null)
             {
+                notes.Add($"UnscopedMutation=MultiTenantTable({unscopedMultiTenantMutation.TableName})");
                 findings.Add(new MSecurityFinding
                 {
                     RuleId = MSecurityRuleIds.MSEC313,
@@ -165,31 +225,60 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
                     LocationType = job.ImplementationType.FullName,
                     LocationMember = job.InvokeMethod.Name,
                     IsRuntimeFinding = true,
-                    Message = $"Background job '{job.ImplementationType.Name}' executed {unscopedMutation.Operation} on multi-tenant table '{unscopedMutation.TableName}' without a TenantId predicate in an ambient-free scope.",
-                    Evidence = $"Probe=CrossTenantJobMutation; JobType={job.ImplementationType.FullName}; Table={unscopedMutation.TableName}; Sql={Truncate(unscopedMutation.CommandText, 220)}"
+                    Message = $"Background job '{job.ImplementationType.Name}' executed {unscopedMultiTenantMutation.Operation} on multi-tenant table '{unscopedMultiTenantMutation.TableName}' without a TenantId predicate in an ambient-free scope.",
+                    Evidence = $"Probe=CrossTenantJobMutation; JobType={job.ImplementationType.FullName}; Table={unscopedMultiTenantMutation.TableName}; Sql={Truncate(unscopedMultiTenantMutation.CommandText, 220)}"
                 });
+            }
+            else
+            {
+                ObservedSqlCommand? unscopedOtherTableMutation = run1.SqlCommands.FirstOrDefault(cmd =>
+                    (string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
+                     || string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase))
+                    && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName)
+                    && !cmd.HasTenantPredicate);
+
+                if (unscopedOtherTableMutation is not null)
+                {
+                    notes.Add($"UnscopedMutation=SingleTenantOrTier3Table({unscopedOtherTableMutation.TableName})");
+                }
             }
 
             // 3. Cycle 2 — Consecutive Trigger Idempotency Verification
             List<string> firstInserts = run1.SqlCommands
-                .Where(static cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.Ordinal)
+                .Where(static cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
                     && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName))
                 .Select(static cmd => cmd.TableName)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            if (run1.UnhandledException is null && firstInserts.Count > 0)
+            if (run1.DiResolutionException is not null)
+            {
+                notes.Add("Idempotency=NotEvaluated(InvalidProbeSetup)");
+            }
+            else if (run1.UnhandledException is not null)
+            {
+                notes.Add($"Idempotency=NotEvaluated(ExceptionOnRun1:{run1.UnhandledException.GetType().Name})");
+            }
+            else if (firstInserts.Count == 0)
+            {
+                notes.Add("Idempotency=NotEvaluated(NoSqlWritesOnRun1)");
+            }
+            else
             {
                 probesExecuted++;
+                jobProbesRun++;
                 JobRunResult run2 = await ExecuteJobSingleCycleAsync(
                         context.HostContext,
                         job,
                         sqlListener,
+                        logCapture,
                         cancellationToken)
                     .ConfigureAwait(false);
 
+                AccumulateTelemetry(run2);
+
                 List<string> duplicateInserts = run2.SqlCommands
-                    .Where(cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.Ordinal)
+                    .Where(cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
                         && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName)
                         && firstInserts.Contains(cmd.TableName, StringComparer.OrdinalIgnoreCase))
                     .Select(static cmd => cmd.TableName)
@@ -198,6 +287,7 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
 
                 if (run2.UnhandledException is null && duplicateInserts.Count > 0)
                 {
+                    notes.Add("Idempotency=FailedDuplicateInsert");
                     findings.Add(new MSecurityFinding
                     {
                         RuleId = MSecurityRuleIds.MSEC313,
@@ -213,14 +303,94 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
                         Evidence = $"Probe=DuplicateJobTrigger; JobType={job.ImplementationType.FullName}; Run1Inserts={firstInserts.Count}; Run2Inserts={duplicateInserts.Count}; Tables={string.Join(",", duplicateInserts)}"
                     });
                 }
+                else if (run2.UnhandledException is null && run2.DiResolutionException is null && !run2.TimedOut)
+                {
+                    notes.Add("Idempotency=Verified");
+                }
             }
+
+            if (warningSamples.Count > 0)
+            {
+                notes.Add($"WarningLogs=[{string.Join(" | ", warningSamples)}]");
+            }
+
+            if (errorSamples.Count > 0)
+            {
+                notes.Add($"ErrorLogs=[{string.Join(" | ", errorSamples)}]");
+            }
+
+            string status;
+            if (run1.DiResolutionException is not null)
+            {
+                status = "InvalidProbeSetup";
+            }
+            else if (crashed)
+            {
+                status = "Crashed";
+            }
+            else if (run1.TimedOut && job.Kind != JobInvocationKind.BoundedExecuteAsync)
+            {
+                status = "Timeout";
+            }
+            else
+            {
+                status = "Executed";
+            }
+
+            surfaceRecords.Add(new SecurityAsyncSurfaceRecord
+            {
+                SurfaceKind = "BackgroundJob",
+                ServiceName = job.ImplementationType.Name,
+                MemberName = job.InvokeMethod.Name,
+                Target = endpointId,
+                Status = status,
+                ProbesRun = jobProbesRun,
+                ObservedSqlReads = totalSqlReads,
+                ObservedSqlWrites = totalSqlWrites,
+                LogWarnings = totalLogWarnings,
+                LogErrors = totalLogErrors,
+                ExceptionSummary = exceptionSummary,
+                Notes = notes.Count > 0 ? string.Join("; ", notes) : null
+            });
         }
 
         return new SecurityDeepSimulationModuleResult
         {
             Findings = findings,
-            ProbesExecuted = probesExecuted
+            ProbesExecuted = probesExecuted,
+            SurfaceRecords = surfaceRecords
         };
+    }
+
+    private ScopedJobLogCaptureProvider? TryAttachLogCaptureProvider(ISecurityTestHostContext hostContext)
+    {
+        if (hostContext.Properties.TryGetValue(JobLogCaptureProviderPropertyKey, out object? existing)
+            && existing is ScopedJobLogCaptureProvider cached)
+        {
+            return cached;
+        }
+
+        ILoggerFactory? loggerFactory = hostContext.Services.GetService<ILoggerFactory>();
+        if (loggerFactory is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            ScopedJobLogCaptureProvider provider = new();
+            loggerFactory.AddProvider(provider);
+            hostContext.Properties[JobLogCaptureProviderPropertyKey] = provider;
+            return provider;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "[BackgroundJobSecuritySimulationModule] Could not attach in-memory log capture provider to host ILoggerFactory: {Message}",
+                ex.Message);
+            return null;
+        }
     }
 
     private static List<DiscoveredBackgroundJob> DiscoverJobs(ISecurityTestHostContext hostContext)
@@ -350,62 +520,89 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
         return null;
     }
 
-    private static async Task<JobRunResult> ExecuteJobSingleCycleAsync(
+    private async Task<JobRunResult> ExecuteJobSingleCycleAsync(
         ISecurityTestHostContext hostContext,
         DiscoveredBackgroundJob job,
         ScopedEfSqlAuditListener sqlListener,
+        ScopedJobLogCaptureProvider? logCapture,
         CancellationToken cancellationToken)
     {
         int outboundBefore = ScopedEfSqlAuditListener.GetOutboundHttpSnapshotCount(hostContext);
         List<ObservedSqlCommand> capturedSql = [];
+        CapturedJobLogs capturedLogs = new();
         Exception? unhandled = null;
+        bool timedOut = false;
 
         using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(job.Kind == JobInvocationKind.BoundedExecuteAsync
             ? TimeSpan.FromMilliseconds(1500)
             : TimeSpan.FromSeconds(3));
 
-        using IServiceScope scope = hostContext.Services.CreateScope();
-        object? instance = ResolveOrCreateJobInstance(scope.ServiceProvider, job);
-        if (instance is null)
+        await using AsyncServiceScope scope = hostContext.Services.CreateAsyncScope();
+        if (!TryResolveOrCreateJobInstance(scope.ServiceProvider, job, out object? instance, out Exception? resolutionException)
+            || instance is null)
         {
-            return new JobRunResult([], null, false);
+            return new JobRunResult(
+                SqlCommands: [],
+                Logs: capturedLogs,
+                UnhandledException: null,
+                DiResolutionException: resolutionException ?? new InvalidOperationException($"Job '{job.ImplementationType.FullName}' resolved to null."),
+                TriggeredDownstreamHttpInSandbox: false,
+                TimedOut: false);
         }
 
-        using (sqlListener.BeginCapture(out capturedSql))
+        using IDisposable sqlScope = sqlListener.BeginCapture(out capturedSql);
+        using IDisposable? logScope = logCapture?.BeginCapture(out capturedLogs);
+
+        try
         {
-            try
+            object?[] args = BuildJobArguments(job, timeoutCts.Token);
+            object? returnVal = job.InvokeMethod.Invoke(instance, args);
+            if (returnVal is Task task)
             {
-                object?[] args = BuildJobArguments(job, timeoutCts.Token);
-                object? returnVal = job.InvokeMethod.Invoke(instance, args);
-                if (returnVal is Task task)
-                {
-                    await task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
-                }
+                await task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
             }
-            catch (TargetInvocationException tie) when (tie.InnerException is not null)
+        }
+        catch (TargetInvocationException tie) when (tie.InnerException is not null)
+        {
+            if (tie.InnerException is OperationCanceledException && !cancellationToken.IsCancellationRequested)
             {
-                if (tie.InnerException is not OperationCanceledException)
-                {
-                    unhandled = tie.InnerException;
-                }
+                timedOut = true;
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            else
             {
-                // Expected cancellation of bounded infinite while-loop BackgroundService
+                unhandled = tie.InnerException;
             }
-            catch (Exception ex)
-            {
-                unhandled = ex;
-            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Expected cancellation of bounded infinite while-loop BackgroundService, or timeout of single-cycle job
+            timedOut = true;
+        }
+        catch (Exception ex)
+        {
+            unhandled = ex;
         }
 
         int outboundAfter = ScopedEfSqlAuditListener.GetOutboundHttpSnapshotCount(hostContext);
-        return new JobRunResult(capturedSql, unhandled, outboundAfter > outboundBefore);
+        return new JobRunResult(
+            SqlCommands: capturedSql,
+            Logs: capturedLogs,
+            UnhandledException: unhandled,
+            DiResolutionException: null,
+            TriggeredDownstreamHttpInSandbox: outboundAfter > outboundBefore,
+            TimedOut: timedOut);
     }
 
-    private static object? ResolveOrCreateJobInstance(IServiceProvider scopedServices, DiscoveredBackgroundJob job)
+    private bool TryResolveOrCreateJobInstance(
+        IServiceProvider scopedServices,
+        DiscoveredBackgroundJob job,
+        out object? instance,
+        out Exception? resolutionException)
     {
+        instance = null;
+        resolutionException = null;
+
         try
         {
             if (job.ServiceType is not null && job.ServiceType != typeof(IHostedService))
@@ -413,26 +610,30 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
                 object? fromDi = scopedServices.GetService(job.ServiceType);
                 if (fromDi is not null && fromDi.GetType() == job.ImplementationType)
                 {
-                    return fromDi;
+                    instance = fromDi;
+                    return true;
                 }
             }
 
             object? direct = scopedServices.GetService(job.ImplementationType);
             if (direct is not null)
             {
-                return direct;
+                instance = direct;
+                return true;
             }
 
-            return ActivatorUtilities.CreateInstance(scopedServices, job.ImplementationType);
+            instance = ActivatorUtilities.CreateInstance(scopedServices, job.ImplementationType);
+            return instance is not null;
         }
         catch (Exception ex)
         {
-            NullLogger.Instance.LogDebug(
+            resolutionException = ex;
+            _logger.LogWarning(
                 ex,
-                "[BackgroundJobSecuritySimulationModule] Could not instantiate job '{Type}': {Message}",
+                "[BackgroundJobSecuritySimulationModule] Could not instantiate job '{Type}': {RootException}",
                 job.ImplementationType.FullName,
-                ex.Message);
-            return null;
+                FormatRootException(ex));
+            return false;
         }
     }
 
@@ -451,6 +652,45 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
         }
 
         return [];
+    }
+
+    private static (int Reads, int Writes) CountSqlOperations(IReadOnlyList<ObservedSqlCommand> commands)
+    {
+        int reads = 0;
+        int writes = 0;
+        foreach (ObservedSqlCommand cmd in commands)
+        {
+            if (string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(cmd.Operation, "MERGE", StringComparison.OrdinalIgnoreCase))
+            {
+                writes++;
+            }
+            else if (string.Equals(cmd.Operation, "SELECT", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(cmd.Operation, "READ", StringComparison.OrdinalIgnoreCase))
+            {
+                reads++;
+            }
+        }
+
+        return (reads, writes);
+    }
+
+    private static string FormatRootException(Exception ex)
+    {
+        Exception root = ex;
+        while (root.InnerException is not null)
+        {
+            root = root.InnerException;
+        }
+
+        if (ReferenceEquals(root, ex))
+        {
+            return $"{ex.GetType().Name}: {Truncate(ex.Message, 220)}";
+        }
+
+        return $"{ex.GetType().Name} -> {root.GetType().Name}: {Truncate(root.Message, 200)}";
     }
 
     private static bool IsSingleCycleParameters(ParameterInfo[] parameters)
@@ -552,8 +792,133 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
 
     private sealed record JobRunResult(
         List<ObservedSqlCommand> SqlCommands,
+        CapturedJobLogs Logs,
         Exception? UnhandledException,
-        bool TriggeredDownstreamHttpInSandbox);
+        Exception? DiResolutionException,
+        bool TriggeredDownstreamHttpInSandbox,
+        bool TimedOut);
+
+    private sealed class CapturedJobLogs
+    {
+        public int Warnings { get; set; }
+
+        public int Errors { get; set; }
+
+        public List<string> WarningSamples { get; } = [];
+
+        public List<string> ErrorSamples { get; } = [];
+
+        public string? FirstExceptionSummary { get; set; }
+    }
+
+    /// <summary>
+    /// Thread-safe, <see cref="AsyncLocal{T}"/>-scoped <see cref="ILoggerProvider"/> that records
+    /// Warning/Error counts and sample messages emitted during an active background job cycle without
+    /// leaking across concurrent executions.
+    /// </summary>
+    private sealed class ScopedJobLogCaptureProvider : ILoggerProvider
+    {
+        private readonly AsyncLocal<CapturedJobLogs?> _activeBuffer = new();
+
+        public IDisposable BeginCapture(out CapturedJobLogs logs)
+        {
+            logs = new CapturedJobLogs();
+            CapturedJobLogs? previous = _activeBuffer.Value;
+            _activeBuffer.Value = logs;
+            return new LogCaptureScope(_activeBuffer, previous);
+        }
+
+        public ILogger CreateLogger(string categoryName) => new ScopedJobLogger(categoryName, _activeBuffer);
+
+        public void Dispose()
+        {
+            _activeBuffer.Value = null;
+        }
+
+        private sealed class LogCaptureScope(
+            AsyncLocal<CapturedJobLogs?> slot,
+            CapturedJobLogs? previous) : IDisposable
+        {
+            public void Dispose()
+            {
+                slot.Value = previous;
+            }
+        }
+
+        private sealed class ScopedJobLogger(
+            string categoryName,
+            AsyncLocal<CapturedJobLogs?> activeBuffer) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state)
+                where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) =>
+                logLevel >= LogLevel.Warning && activeBuffer.Value is not null;
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                if (logLevel < LogLevel.Warning)
+                {
+                    return;
+                }
+
+                CapturedJobLogs? buffer = activeBuffer.Value;
+                if (buffer is null)
+                {
+                    return;
+                }
+
+                if (categoryName.StartsWith("Muonroi.SecurityTesting.Simulation", StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                string rendered;
+                try
+                {
+                    rendered = formatter(state, exception);
+                }
+                catch (Exception ex)
+                {
+                    rendered = $"<log formatter failed: {ex.Message}>";
+                }
+
+                string sample = exception is not null
+                    ? $"{Truncate(rendered, 140)} ({exception.GetType().Name}: {Truncate(exception.Message, 80)})"
+                    : Truncate(rendered, 180);
+
+                lock (buffer)
+                {
+                    if (logLevel == LogLevel.Warning)
+                    {
+                        buffer.Warnings++;
+                        if (buffer.WarningSamples.Count < 5 && !string.IsNullOrWhiteSpace(sample))
+                        {
+                            buffer.WarningSamples.Add(sample);
+                        }
+                    }
+                    else if (logLevel is LogLevel.Error or LogLevel.Critical)
+                    {
+                        buffer.Errors++;
+                        if (buffer.ErrorSamples.Count < 5 && !string.IsNullOrWhiteSpace(sample))
+                        {
+                            buffer.ErrorSamples.Add(sample);
+                        }
+                    }
+
+                    if (exception is not null && buffer.FirstExceptionSummary is null)
+                    {
+                        buffer.FirstExceptionSummary = FormatRootException(exception);
+                    }
+                }
+            }
+        }
+    }
 
     /// <summary>
     /// Pure-BCL <see cref="DispatchProxy"/> implementing <c>Quartz.IJobExecutionContext</c>

@@ -638,7 +638,16 @@ internal static class EndpointPayloadSynthesizer
 
             if (root.ValueKind == JsonValueKind.Object)
             {
-                foreach (string wrapperKey in new[] { "data", "result", "item", "items" })
+                foreach (string statusKey in new[] { "isSuccess", "isOK", "isOk", "succeeded", "success" })
+                {
+                    if (TryGetPropertyIgnoreCase(root, statusKey, out JsonElement statusVal) &&
+                        statusVal.ValueKind == JsonValueKind.False)
+                    {
+                        return true;
+                    }
+                }
+
+                foreach (string wrapperKey in new[] { "data", "result", "value", "item", "items" })
                 {
                     if (TryGetPropertyIgnoreCase(root, wrapperKey, out JsonElement child))
                     {
@@ -647,7 +656,17 @@ internal static class EndpointPayloadSynthesizer
                             return true;
                         }
 
+                        if (child.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(child.GetString()))
+                        {
+                            return true;
+                        }
+
                         if (child.ValueKind == JsonValueKind.Array && child.GetArrayLength() == 0)
+                        {
+                            return true;
+                        }
+
+                        if (child.ValueKind == JsonValueKind.Object && !child.EnumerateObject().Any())
                         {
                             return true;
                         }

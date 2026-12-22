@@ -182,12 +182,17 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             evidencePackSha256 = exportResult.EvidencePackSha256;
         }
 
+        IReadOnlyList<string> unsupportedPersonas = summary.UnsupportedPersonas ?? [];
+        IReadOnlyList<string> skippedRoleGatedEndpoints = summary.SkippedRoleGatedEndpoints ?? [];
+
         hostContext.Properties["Muonroi.EnterpriseSecurity.PersonaProbesExecuted"] = summary.PersonaProbesExecuted;
         hostContext.Properties["Muonroi.EnterpriseSecurity.IastProbesExecuted"] = iastProbesExecuted;
         hostContext.Properties["Muonroi.EnterpriseSecurity.BusinessLogicProbesExecuted"] = businessLogicProbesExecuted;
         hostContext.Properties["Muonroi.EnterpriseSecurity.FindingCount"] = deduplicatedFindings.Count;
         hostContext.Properties["Muonroi.EnterpriseSecurity.EvidencePackFilePath"] = evidencePackPath;
         hostContext.Properties["Muonroi.EnterpriseSecurity.EvidencePackSha256"] = evidencePackSha256;
+        hostContext.Properties["Muonroi.EnterpriseSecurity.UnsupportedPersonas"] = unsupportedPersonas;
+        hostContext.Properties["Muonroi.EnterpriseSecurity.SkippedRoleGatedEndpoints"] = skippedRoleGatedEndpoints;
 
         _logger?.Info(
             "[EnterpriseSecuritySuitePlugin] Completed Enterprise audit for '{ApplicationName}': Endpoints={Endpoints}, PersonaProbes={PersonaProbes}, IastProbes={IastProbes}, BusinessLogicProbes={BusinessLogicProbes}, Findings={Findings}",
@@ -205,7 +210,9 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             IastProbesExecuted = iastProbesExecuted,
             BusinessLogicProbesExecuted = businessLogicProbesExecuted,
             EvidencePackFilePath = evidencePackPath,
-            EvidencePackSha256 = evidencePackSha256
+            EvidencePackSha256 = evidencePackSha256,
+            UnsupportedPersonas = unsupportedPersonas,
+            SkippedRoleGatedEndpoints = skippedRoleGatedEndpoints
         };
     }
 

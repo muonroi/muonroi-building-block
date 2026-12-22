@@ -170,6 +170,9 @@ public sealed class MApiSecurityGraph
 
     /// <summary>Gets or sets the discovered API endpoint nodes.</summary>
     public IReadOnlyList<MApiSecurityEndpointNode> Endpoints { get; set; } = [];
+
+    /// <summary>Gets or sets discovered non-HTTP async/RPC surfaces (gRPC methods, event consumers, background jobs, SignalR hubs).</summary>
+    public IReadOnlyList<SecurityAsyncSurfaceRecord> AsyncSurfaces { get; set; } = [];
 }
 
 /// <summary>
@@ -254,6 +257,12 @@ public sealed class MApiTransportMetadata
 
     /// <summary>Gets or sets the bound route, query, header, and body parameters.</summary>
     public IReadOnlyList<MApiParameterDescriptor> Parameters { get; set; } = [];
+
+    /// <summary>Gets or sets a value indicating whether the action invokes a record <c>with</c> (<c>&lt;Clone&gt;$</c>) expression on a <c>[FromBody]</c> parameter without an obvious null guard.</summary>
+    public bool HasUncheckedRecordWithOnBody { get; set; }
+
+    /// <summary>Gets or sets the <c>[FromBody]</c> parameter name dereferenced via record <c>with</c> without a null guard, if detected.</summary>
+    public string? UncheckedRecordWithBodyParameter { get; set; }
 }
 
 /// <summary>
@@ -569,7 +578,93 @@ public sealed class MSecurityCoverageAxisReport
 
     /// <summary>Gets or sets the number of multi-step combinatorial API flow chains executed during deep runtime simulation (<c>MSEC301</c>–<c>MSEC308</c>).</summary>
     public int SimulationFlowChainsExecuted { get; set; }
+
+    /// <summary>Gets or sets the total number of inbound gRPC methods discovered.</summary>
+    public int GrpcMethodsDiscovered { get; set; }
+
+    /// <summary>Gets or sets the number of inbound gRPC methods probed.</summary>
+    public int GrpcMethodsProbed { get; set; }
+
+    /// <summary>Gets or sets the total number of inbound event/queue consumers discovered.</summary>
+    public int EventConsumersDiscovered { get; set; }
+
+    /// <summary>Gets or sets the number of inbound event/queue consumers whose handler logic actually executed.</summary>
+    public int EventConsumersReachedHandler { get; set; }
+
+    /// <summary>Gets or sets the total number of background jobs/workers discovered.</summary>
+    public int BackgroundJobsDiscovered { get; set; }
+
+    /// <summary>Gets or sets the number of background jobs/workers executed for at least one cycle.</summary>
+    public int BackgroundJobsExecuted { get; set; }
+
+    /// <summary>Gets or sets the total number of SignalR hubs discovered.</summary>
+    public int SignalRHubsDiscovered { get; set; }
+
+    /// <summary>Gets or sets the number of SignalR hub methods probed.</summary>
+    public int SignalRHubMethodsProbed { get; set; }
+
+    /// <summary>Gets or sets the active authentication adapter or scheme name used during probing.</summary>
+    public string? AuthSchemeName { get; set; }
+
+    /// <summary>Gets or sets persona names skipped because the active authentication scheme does not support them.</summary>
+    public IReadOnlyList<string> UnsupportedPersonas { get; set; } = [];
+
+    /// <summary>Gets or sets endpoints skipped or downgraded in coverage because the baseline owner persona lacked required roles (HTTP 403).</summary>
+    public IReadOnlyList<string> SkippedRoleGatedEndpoints { get; set; } = [];
 }
+
+/// <summary>
+/// Structured execution and observability record for a non-HTTP surface (gRPC method, Kafka/Event consumer,
+/// background job/worker, or SignalR hub/method) so audit reports distinguish discovered, invoked,
+/// handler-reached, invalid-setup, and not-evaluated states explicitly.
+/// </summary>
+public sealed class SecurityAsyncSurfaceRecord
+{
+    /// <summary>Gets or sets the surface category (<c>GrpcMethod</c>, <c>EventConsumer</c>, <c>BackgroundJob</c>, <c>SignalRHub</c>).</summary>
+    public string SurfaceKind { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the declaring service, consumer, worker, or hub type name.</summary>
+    public string ServiceName { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the method, handler, or event name.</summary>
+    public string MemberName { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the canonical target identifier (for example <c>GRPC /pkg.Svc/Method</c> or <c>EVENT Handler&lt;Msg&gt;</c>).</summary>
+    public string Target { get; set; } = string.Empty;
+
+    /// <summary>Gets or sets the execution status (<c>Discovered</c>, <c>AuthRejected</c>, <c>ReachedHandler</c>, <c>Executed</c>, <c>InvalidProbeSetup</c>, <c>NotEvaluated</c>, <c>Crashed</c>).</summary>
+    public string Status { get; set; } = "Discovered";
+
+    /// <summary>Gets or sets the number of probes or cycles executed against this surface.</summary>
+    public int ProbesRun { get; set; }
+
+    /// <summary>Gets or sets the number of SQL read commands observed via EF Core or ADO.NET/Dapper listeners.</summary>
+    public int ObservedSqlReads { get; set; }
+
+    /// <summary>Gets or sets the number of SQL write commands observed via EF Core or ADO.NET/Dapper listeners.</summary>
+    public int ObservedSqlWrites { get; set; }
+
+    /// <summary>Gets or sets the count of warning logs emitted while exercising this surface.</summary>
+    public int LogWarnings { get; set; }
+
+    /// <summary>Gets or sets the count of error logs emitted while exercising this surface.</summary>
+    public int LogErrors { get; set; }
+
+    /// <summary>Gets or sets an optional summary of any exception encountered during probing.</summary>
+    public string? ExceptionSummary { get; set; }
+
+    /// <summary>Gets or sets diagnostic notes (for example idempotency evaluation status or internal-port posture).</summary>
+    public string? Notes { get; set; }
+}
+
+/// <summary>
+/// Runtime provenance record identifying an exact loaded <c>Muonroi.SecurityTesting*</c> binary.
+/// </summary>
+public sealed record SecurityRuntimeAssemblyProvenance(
+    string AssemblyName,
+    string Version,
+    string InformationalVersion,
+    string Sha256);
 
 /// <summary>
 /// Consolidated result of an OSS + optional Enterprise security and validation coverage audit run.
@@ -596,6 +691,12 @@ public sealed class MSecurityAuditReport
     /// captured for failing combinatorial flows (<c>MSEC303</c> / <c>MSEC308</c>).
     /// </summary>
     public IReadOnlyList<SecurityFlowTranscript> FlowTranscripts { get; set; } = [];
+
+    /// <summary>Gets or sets explicit execution records for discovered gRPC, event consumer, background job, and SignalR surfaces.</summary>
+    public IReadOnlyList<SecurityAsyncSurfaceRecord> AsyncSurfaceExecution { get; set; } = [];
+
+    /// <summary>Gets or sets loaded <c>Muonroi.SecurityTesting*</c> assembly versions and SHA-256 hashes for audit provenance.</summary>
+    public IReadOnlyList<SecurityRuntimeAssemblyProvenance> RuntimeProvenance { get; set; } = [];
 
     /// <summary>
     /// Gets or sets the minimum finding severity that fails the CI gate (<see cref="HasBlockingFailures"/>).
@@ -686,6 +787,12 @@ public sealed class MSecurityEnterpriseRunResult
 
     /// <summary>Gets or sets the SHA-256 hash of the written compliance evidence pack, if enabled.</summary>
     public string? EvidencePackSha256 { get; set; }
+
+    /// <summary>Gets or sets persona names reported as unsupported by the active auth adapter.</summary>
+    public IReadOnlyList<string> UnsupportedPersonas { get; set; } = [];
+
+    /// <summary>Gets or sets endpoints where the baseline owner persona lacked required roles (HTTP 403).</summary>
+    public IReadOnlyList<string> SkippedRoleGatedEndpoints { get; set; } = [];
 }
 
 /// <summary>

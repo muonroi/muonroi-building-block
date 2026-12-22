@@ -2,6 +2,7 @@ using System.Reflection.Emit;
 using Microsoft.AspNetCore.Mvc.Filters;
 using Muonroi.SecurityTesting.Internal;
 using Muonroi.SecurityTesting.Options;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Scanner;
 
@@ -1138,7 +1139,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             controllerType,
             options);
 
-        MMediatorAuthMetadata? mediatorMetadata = ExtractLayer3Mediator(
+        (MMediatorAuthMetadata? mediatorMetadata, IReadOnlyList<Type> mediatorRequestTypes) = ExtractLayer3Mediator(
             requestBodyType,
             controllerType,
             delegateMethod,
@@ -1151,6 +1152,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             unwrappedResponseType,
             controllerType,
             parameterPairs,
+            transport.Parameters,
+            mediatorRequestTypes,
             efEntities,
             logger);
 
@@ -1320,6 +1323,27 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             && IsMEntityType(unwrappedResponseType)
             && HasSensitiveMembers(unwrappedResponseType);
 
+        bool hasUncheckedRecordWith = false;
+        string? uncheckedRecordWithParam = null;
+        MethodInfo? effectiveActionMethod = cad?.MethodInfo ?? methodInfo;
+        if (effectiveActionMethod is not null
+            && (string.Equals(httpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(httpMethod, "PUT", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(httpMethod, "PATCH", StringComparison.OrdinalIgnoreCase)))
+        {
+            ParameterInfo[] bodyParamInfos = parameterPairs
+                .Where(static p => string.Equals(p.Descriptor.Source, "Body", StringComparison.OrdinalIgnoreCase))
+                .Select(static p => p.Param)
+                .ToArray();
+            if (bodyParamInfos.Length > 0)
+            {
+                hasUncheckedRecordWith = IlBranchSeedExtractor.TryDetectUncheckedRecordWithOnBodyParameter(
+                    effectiveActionMethod,
+                    bodyParamInfos,
+                    out uncheckedRecordWithParam);
+            }
+        }
+
         MApiTransportMetadata transport = new()
         {
             HttpMethod = httpMethod,
@@ -1330,7 +1354,9 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             ResponseTypeName = unwrappedResponseType?.FullName,
             BindsEntityDirectly = bindsEntityDirectly,
             ExposesSensitiveEntityDirectly = exposesSensitiveEntity,
-            Parameters = parameters
+            Parameters = parameters,
+            HasUncheckedRecordWithOnBody = hasUncheckedRecordWith,
+            UncheckedRecordWithBodyParameter = uncheckedRecordWithParam
         };
 
         return (transport, requestBodyType, unwrappedResponseType, parameterPairs);
@@ -1784,20 +1810,37 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         return $"{rawPrefix}.{operation}";
     }
 
-    private static MMediatorAuthMetadata? ExtractLayer3Mediator(
+    private static (MMediatorAuthMetadata? Metadata, IReadOnlyList<Type> DiscoveredRequestTypes) ExtractLayer3Mediator(
         Type? requestBodyType,
         Type? controllerType,
         MethodInfo? actionMethod,
         string? actionName,
         ILogger<ApiAnatomyScanner> logger)
     {
+        List<Type> discoveredRequestTypes = [];
         Type? mediatorRequestType = null;
 
-        if (requestBodyType is not null && FindClosedGenericInterfaceByName(requestBodyType, "IRequest`1") is not null)
+        if (requestBodyType is not null && IsMediatorRequestType(requestBodyType))
         {
             mediatorRequestType = requestBodyType;
+            discoveredRequestTypes.Add(requestBodyType);
         }
-        else if (controllerType is not null)
+
+        // Inspect action IL (including async MoveNext) for constructed/dispatched IRequest<T> Query/Command types
+        // across assembly boundaries (e.g. Controller in *.Api calling new SearchPortsQuery(...) in *.Application).
+        if (actionMethod is not null)
+        {
+            HashSet<Type> referencedTypes = CollectTypesReferencedByMethod(actionMethod, logger);
+            foreach (Type candidate in referencedTypes)
+            {
+                if (IsConcreteMediatorRequestType(candidate) && !discoveredRequestTypes.Contains(candidate))
+                {
+                    discoveredRequestTypes.Add(candidate);
+                }
+            }
+        }
+
+        if (mediatorRequestType is null && controllerType is not null)
         {
             mediatorRequestType = CorrelateMediatorRequestInAssembly(
                 controllerType,
@@ -1805,11 +1848,20 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 requestBodyType,
                 actionName,
                 logger);
+            if (mediatorRequestType is not null && !discoveredRequestTypes.Contains(mediatorRequestType))
+            {
+                discoveredRequestTypes.Insert(0, mediatorRequestType);
+            }
+        }
+
+        if (mediatorRequestType is null && discoveredRequestTypes.Count > 0)
+        {
+            mediatorRequestType = discoveredRequestTypes[0];
         }
 
         if (mediatorRequestType is null)
         {
-            return null;
+            return (null, discoveredRequestTypes);
         }
 
         Type? requestIface = FindClosedGenericInterfaceByName(mediatorRequestType, "IRequest`1");
@@ -1865,7 +1917,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         bool implementsTenantRequest = FindClosedGenericInterfaceByName(mediatorRequestType, "IMTenantRequest`1") is not null
             || mediatorRequestType.GetInterfaces().Any(static i => string.Equals(i.Name, "IMTenantRequest", StringComparison.Ordinal));
 
-        return new MMediatorAuthMetadata
+        MMediatorAuthMetadata metadata = new()
         {
             RequestTypeName = mediatorRequestType.FullName ?? mediatorRequestType.Name,
             ResponseTypeName = responseTypeName,
@@ -1875,6 +1927,32 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             Policy = policy,
             ImplementsTenantRequest = implementsTenantRequest
         };
+
+        return (metadata, discoveredRequestTypes);
+    }
+
+    private static bool IsMediatorRequestType(Type type)
+    {
+        if (FindClosedGenericInterfaceByName(type, "IRequest`1") is not null)
+        {
+            return true;
+        }
+
+        return type.GetInterfaces().Any(static i =>
+            string.Equals(i.Name, "IRequest", StringComparison.Ordinal)
+            || string.Equals(i.Name, "IBaseRequest", StringComparison.Ordinal)
+            || i.Name.StartsWith("IMCommand", StringComparison.Ordinal)
+            || i.Name.StartsWith("IMQuery", StringComparison.Ordinal));
+    }
+
+    private static bool IsConcreteMediatorRequestType(Type type)
+    {
+        return type.IsClass
+            && !type.IsAbstract
+            && !type.IsInterface
+            && !type.IsGenericTypeDefinition
+            && !type.IsGenericType
+            && IsMediatorRequestType(type);
     }
 
     private static Type? CorrelateMediatorRequestInAssembly(
@@ -2373,11 +2451,14 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         Type? unwrappedResponseType,
         Type? controllerType,
         List<(ParameterInfo Param, MApiParameterDescriptor Descriptor)> parameterPairs,
+        IReadOnlyList<MApiParameterDescriptor> allParameters,
+        IReadOnlyList<Type> mediatorRequestTypes,
         List<EfEntityModelEntry> efEntities,
         ILogger<ApiAnatomyScanner> logger)
     {
         Dictionary<string, MFieldConstraintDescriptor> constraintsByPath = new(StringComparer.OrdinalIgnoreCase);
         string? validatorTypeName = null;
+        Type? openValidatorInterface = null;
 
         if (requestBodyType is not null && IsComplexDtoType(requestBodyType))
         {
@@ -2385,7 +2466,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
             try
             {
-                Type? openValidatorInterface = ResolveFluentValidatorOpenGenericType(logger);
+                openValidatorInterface = ResolveFluentValidatorOpenGenericType(logger);
                 if (openValidatorInterface is not null)
                 {
                     Type validatorServiceType = openValidatorInterface.MakeGenericType(requestBodyType);
@@ -2404,6 +2485,57 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                     "[ApiAnatomyScanner] Failed resolving IValidator<{RequestType}>: {Message}",
                     requestBodyType.FullName,
                     ex.Message);
+            }
+        }
+
+        // Resolve FluentValidation IValidator<TRequest> for MediatR queries/commands constructed inside the action
+        // (supports DeferValidationToMediatorPipeline where controller binds query/body params and dispatches a Query/Command).
+        if (mediatorRequestTypes.Count > 0)
+        {
+            openValidatorInterface ??= ResolveFluentValidatorOpenGenericType(logger);
+            if (openValidatorInterface is not null)
+            {
+                HashSet<string>? allowedQueryParamNames = requestBodyType is null
+                    ? new HashSet<string>(
+                        allParameters
+                            .Where(static p => string.Equals(p.Source, "Query", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(p.Source, "Route", StringComparison.OrdinalIgnoreCase))
+                            .Select(static p => p.Name),
+                        StringComparer.OrdinalIgnoreCase)
+                    : null;
+
+                foreach (Type mediatorReqType in mediatorRequestTypes)
+                {
+                    if (mediatorReqType == requestBodyType)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        Type validatorServiceType = openValidatorInterface.MakeGenericType(mediatorReqType);
+                        object? mediatorValidator = scopedProvider.GetService(validatorServiceType);
+                        if (mediatorValidator is null)
+                        {
+                            continue;
+                        }
+
+                        validatorTypeName ??= mediatorValidator.GetType().FullName;
+                        MergeFluentValidationConstraints(
+                            mediatorValidator,
+                            mediatorReqType,
+                            constraintsByPath,
+                            allowedPropertyNames: allowedQueryParamNames);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogWarning(
+                            ex,
+                            "[ApiAnatomyScanner] Failed resolving MediatR pipeline IValidator<{RequestType}>: {Message}",
+                            mediatorReqType.FullName,
+                            ex.Message);
+                    }
+                }
             }
         }
 
@@ -2679,7 +2811,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
     private static void MergeFluentValidationConstraints(
         object validator,
         Type requestBodyType,
-        Dictionary<string, MFieldConstraintDescriptor> constraintsByPath)
+        Dictionary<string, MFieldConstraintDescriptor> constraintsByPath,
+        HashSet<string>? allowedPropertyNames = null)
     {
         MethodInfo? createDescriptorMethod = validator.GetType().GetMethod(
             "CreateDescriptor",
@@ -2720,6 +2853,13 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
             string? propertyName = GetStringPropertyValue(rule, "PropertyName");
             if (string.IsNullOrWhiteSpace(propertyName))
+            {
+                continue;
+            }
+
+            if (allowedPropertyNames is not null
+                && !allowedPropertyNames.Contains(propertyName)
+                && !PaginationParamNames.Contains(propertyName))
             {
                 continue;
             }
@@ -2880,6 +3020,26 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             || string.Equals(validatorName, "AspNetCoreCompatibleEmailValidator", StringComparison.OrdinalIgnoreCase))
         {
             field.IsEmail = true;
+        }
+
+        if (InheritsOrImplementsTypeName(validatorType, "IStringEnumValidator")
+            || InheritsOrImplementsTypeName(validatorType, "StringEnumValidator")
+            || InheritsOrImplementsTypeName(validatorType, "IEnumValidator")
+            || InheritsOrImplementsTypeName(validatorType, "EnumValidator"))
+        {
+            Type? enumType = GetPropertyValue(propValidator, "EnumType") as Type
+                ?? validatorType.GetField("_enumType", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(propValidator) as Type;
+            if (enumType is { IsEnum: true })
+            {
+                string[] names = Enum.GetNames(enumType);
+                if (names.Length > 0)
+                {
+                    int maxNameLen = names.Max(static n => n.Length);
+                    field.MaxLength = MergeUpperInt(field.MaxLength, maxNameLen);
+                    field.IsNotNull = true;
+                    field.IsNotEmpty = true;
+                }
+            }
         }
     }
 

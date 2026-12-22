@@ -665,10 +665,11 @@ public sealed class SecurityFindingReproducerWriter
         string? observedUri = ExtractEvidenceToken(evidence, "TargetUri=")
             ?? ExtractEvidenceToken(evidence, "ProbeUrl=")
             ?? ExtractEvidenceToken(evidence, "Url=");
+        string? targetEntityId = ExtractEvidenceToken(evidence, "TargetEntityId=");
 
         string resolvedRoute = !string.IsNullOrWhiteSpace(observedUri)
             ? observedUri
-            : ResolveRoutePlaceholders(routeTemplate, endpoint);
+            : ResolveRoutePlaceholders(routeTemplate, endpoint, targetEntityId);
 
         // For MSEC106 taint findings where no explicit ProbeUrl was logged, inject the exact observed taint canary
         // (including query-breakout or path-traversal probes) into matching route/query placeholders so the developer
@@ -792,7 +793,7 @@ public sealed class SecurityFindingReproducerWriter
         }
         else if (hasBody)
         {
-            body = TryExtractEvidencePayload(evidence) ?? BuildSampleJsonBody(finding, endpoint);
+            body = TryExtractEvidencePayload(finding, evidence) ?? BuildSampleJsonBody(finding, endpoint);
         }
 
         return new ReproducerRequestSpec(method, url, headers, body, personaLabel, multipartFieldName, multipartFileName);
@@ -822,40 +823,195 @@ public sealed class SecurityFindingReproducerWriter
         return string.IsNullOrWhiteSpace(value) ? null : value;
     }
 
-    private static string? TryExtractEvidencePayload(string evidence)
+    private static string? TryExtractEvidencePayload(MSecurityFinding finding, string evidence)
     {
-        if (string.IsNullOrWhiteSpace(evidence))
+        if (!string.IsNullOrWhiteSpace(evidence))
         {
-            return null;
-        }
-
-        int payloadIdx = evidence.IndexOf("Payload=", StringComparison.OrdinalIgnoreCase);
-        if (payloadIdx >= 0)
-        {
-            string candidate = evidence[(payloadIdx + "Payload=".Length)..].Trim();
-            if (candidate.StartsWith('{') || candidate.StartsWith('['))
+            int payloadIdx = evidence.IndexOf("Payload=", StringComparison.OrdinalIgnoreCase);
+            if (payloadIdx >= 0)
             {
-                return candidate;
+                string rawAfter = evidence[(payloadIdx + "Payload=".Length)..].Trim();
+                int semiIdx = FindEvidenceFieldEnd(rawAfter);
+                string candidate = (semiIdx >= 0 ? rawAfter[..semiIdx] : rawAfter).Trim();
+                if (candidate.StartsWith('{')
+                    || candidate.StartsWith('[')
+                    || string.Equals(candidate, "null", StringComparison.OrdinalIgnoreCase))
+                {
+                    return candidate;
+                }
+            }
+
+            if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC111, StringComparison.OrdinalIgnoreCase))
+            {
+                bool isUnboundNullCrash = string.Equals(finding.CweId, "CWE-476", StringComparison.OrdinalIgnoreCase)
+                    || evidence.Contains("ProbeKind=UnboundNullBodyCrash", StringComparison.OrdinalIgnoreCase);
+                if (isUnboundNullCrash)
+                {
+                    string? controlNull = ExtractEvidenceToken(evidence, "ControlNullStatus=");
+                    string? controlMalformed = ExtractEvidenceToken(evidence, "ControlMalformedStatus=");
+                    if (!string.Equals(controlNull, "500", StringComparison.Ordinal)
+                        && string.Equals(controlMalformed, "500", StringComparison.Ordinal))
+                    {
+                        return "{";
+                    }
+
+                    return "null";
+                }
+
+                if (evidence.Contains("ProbeKind=DeepJsonNesting", StringComparison.OrdinalIgnoreCase))
+                {
+                    int depth = 128;
+                    string? rawDepth = ExtractEvidenceToken(evidence, "Depth=");
+                    if (int.TryParse(rawDepth, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedDepth)
+                        && parsedDepth is > 0 and <= 512)
+                    {
+                        depth = parsedDepth;
+                    }
+
+                    return BuildDeepNestingPayload(depth);
+                }
+            }
+
+            string? field = ExtractEvidenceToken(evidence, "Field=");
+            string? seedValue = ExtractEvidenceToken(evidence, "SeedValue=");
+            if (!string.IsNullOrWhiteSpace(field) && seedValue is not null)
+            {
+                Dictionary<string, object?> dict = new(StringComparer.Ordinal)
+                {
+                    [ToCamelCase(field)] = seedValue
+                };
+                return JsonSerializer.Serialize(dict);
             }
         }
 
-        string? field = ExtractEvidenceToken(evidence, "Field=");
-        string? seedValue = ExtractEvidenceToken(evidence, "SeedValue=");
-        if (!string.IsNullOrWhiteSpace(field) && seedValue is not null)
+        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC111, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(finding.CweId, "CWE-476", StringComparison.OrdinalIgnoreCase))
         {
-            Dictionary<string, object?> dict = new(StringComparer.Ordinal)
-            {
-                [ToCamelCase(field)] = seedValue
-            };
-            return JsonSerializer.Serialize(dict);
-        }
-
-        if (evidence.Contains("ProbeKind=DeepJsonNesting", StringComparison.OrdinalIgnoreCase))
-        {
-            return "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":\"... (128 levels nested JSON) ...\"}}}}}";
+            return "null";
         }
 
         return null;
+    }
+
+    private static int FindEvidenceFieldEnd(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return -1;
+        }
+
+        int depth = 0;
+        bool inString = false;
+        bool escaped = false;
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (inString)
+            {
+                if (escaped)
+                {
+                    escaped = false;
+                }
+                else if (c == '\\')
+                {
+                    escaped = true;
+                }
+                else if (c == '"')
+                {
+                    inString = false;
+                }
+
+                continue;
+            }
+
+            if (c == '"')
+            {
+                inString = true;
+            }
+            else if (c is '{' or '[')
+            {
+                depth++;
+            }
+            else if (c is '}' or ']')
+            {
+                if (depth > 0)
+                {
+                    depth--;
+                }
+            }
+            else if (depth == 0 && c is ';' or '\r' or '\n')
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static string BuildDeepNestingPayload(int depth)
+    {
+        StringBuilder sb = new(depth * 7 + 1);
+        for (int i = 0; i < depth; i++)
+        {
+            sb.Append("{\"a\":");
+        }
+
+        sb.Append('1');
+        sb.Append('}', depth);
+        return sb.ToString();
+    }
+
+    private static Dictionary<string, string> ParseAppliedHeaders(string evidence)
+    {
+        Dictionary<string, string> parsed = new(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(evidence))
+        {
+            return parsed;
+        }
+
+        const string prefix = "AppliedHeaders=";
+        int idx = evidence.IndexOf(prefix, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            return parsed;
+        }
+
+        int start = idx + prefix.Length;
+        int end = start;
+        while (end < evidence.Length && evidence[end] != ';' && evidence[end] != '\r' && evidence[end] != '\n')
+        {
+            end++;
+        }
+
+        string raw = evidence[start..end].Trim().Trim('[', ']');
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return parsed;
+        }
+
+        string[] entries = raw.Split([',', '|'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (string entry in entries)
+        {
+            int sepIdx = entry.IndexOf(':');
+            if (sepIdx <= 0)
+            {
+                sepIdx = entry.IndexOf('=');
+            }
+
+            if (sepIdx <= 0 || sepIdx >= entry.Length - 1)
+            {
+                continue;
+            }
+
+            string key = entry[..sepIdx].Trim();
+            string value = entry[(sepIdx + 1)..].Trim();
+            if (!string.IsNullOrWhiteSpace(key) && !string.IsNullOrWhiteSpace(value))
+            {
+                parsed[key] = value;
+            }
+        }
+
+        return parsed;
     }
 
     private static string ApplyRuleSpecificHeadersAndPersona(
@@ -865,6 +1021,20 @@ public sealed class SecurityFindingReproducerWriter
         Dictionary<string, string> headers)
     {
         string? observedPersona = ExtractEvidenceToken(evidence, "Persona=");
+
+        // Honor exact AppliedHeaders captured at runtime (e.g. non-JWT DevHeader / API key / custom tenant headers)
+        // instead of fabricating dummy JWT Bearer or X-Tenant-Id headers.
+        Dictionary<string, string> appliedHeaders = ParseAppliedHeaders(evidence);
+        if (appliedHeaders.Count > 0)
+        {
+            foreach (KeyValuePair<string, string> kv in appliedHeaders)
+            {
+                headers[kv.Key] = kv.Value;
+            }
+
+            return observedPersona ?? "AppliedHeaders";
+        }
+
         if (string.Equals(observedPersona, "Anonymous", StringComparison.OrdinalIgnoreCase))
         {
             return "Anonymous (no Authorization header)";
@@ -990,7 +1160,10 @@ public sealed class SecurityFindingReproducerWriter
         return ("GET", "/");
     }
 
-    private static string ResolveRoutePlaceholders(string template, MApiSecurityEndpointNode? endpoint)
+    private static string ResolveRoutePlaceholders(
+        string template,
+        MApiSecurityEndpointNode? endpoint,
+        string? targetEntityId = null)
     {
         IReadOnlyList<MApiParameterDescriptor>? parameters = endpoint?.Transport?.Parameters;
         Dictionary<string, string> routeParamTypes = parameters is not null
@@ -999,6 +1172,8 @@ public sealed class SecurityFindingReproducerWriter
                 .GroupBy(static p => p.Name, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(static g => g.Key, static g => g.First().TypeName, StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        string? safeTargetEntityId = string.IsNullOrWhiteSpace(targetEntityId) ? null : targetEntityId;
 
         return RoutePlaceholderRegex.Replace(template, match =>
         {
@@ -1009,6 +1184,11 @@ public sealed class SecurityFindingReproducerWriter
                 || constraint.Contains("apiVersion", StringComparison.OrdinalIgnoreCase))
             {
                 return "1";
+            }
+
+            if (safeTargetEntityId is not null)
+            {
+                return Uri.EscapeDataString(safeTargetEntityId);
             }
 
             routeParamTypes.TryGetValue(paramName, out string? paramType);
@@ -1350,6 +1530,8 @@ public sealed class SecurityFindingReproducerWriter
     {
         return IsConfigSecretFinding(finding)
             || finding.EndpointId.StartsWith("GRPC ", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC309, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC310, StringComparison.OrdinalIgnoreCase)
             || finding.EndpointId.StartsWith("EVENT ", StringComparison.OrdinalIgnoreCase)
             || finding.EndpointId.StartsWith("JOB ", StringComparison.OrdinalIgnoreCase);
     }
@@ -1455,31 +1637,84 @@ public sealed class SecurityFindingReproducerWriter
             return BuildConfigSecretReproducerCard(finding);
         }
 
-        if (finding.EndpointId.StartsWith("GRPC ", StringComparison.OrdinalIgnoreCase))
+        if (finding.EndpointId.StartsWith("GRPC ", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC309, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC310, StringComparison.OrdinalIgnoreCase))
         {
-            string grpcPath = finding.EndpointId[5..].Trim();
+            string evidenceText = finding.Evidence ?? string.Empty;
+            string grpcPath = ExtractEvidenceToken(evidenceText, "GrpcPath=")
+                ?? (finding.EndpointId.StartsWith("GRPC ", StringComparison.OrdinalIgnoreCase)
+                    ? finding.EndpointId[5..].Trim()
+                    : finding.EndpointId.Trim());
             string grpcTarget = grpcPath.TrimStart('/');
+
+            string? explicitPort = ExtractEvidenceToken(evidenceText, "GrpcPort=")
+                ?? ExtractEvidenceToken(evidenceText, "InternalPort=");
             string hostPort = Uri.TryCreate(normalizedBaseUrl, UriKind.Absolute, out Uri? baseUri)
-                ? $"{baseUri.Host}:{baseUri.Port}"
-                : "localhost:5000";
-            string persona = finding.Evidence?.Contains("Persona=Anonymous", StringComparison.OrdinalIgnoreCase) == true
-                ? "Anonymous"
-                : finding.Evidence?.Contains("ForgedJwt", StringComparison.OrdinalIgnoreCase) == true
+                ? $"{baseUri.Host}:{(!string.IsNullOrWhiteSpace(explicitPort) ? explicitPort : baseUri.Port.ToString(CultureInfo.InvariantCulture))}"
+                : $"localhost:{(!string.IsNullOrWhiteSpace(explicitPort) ? explicitPort : "5000")}";
+
+            string persona = ExtractEvidenceToken(evidenceText, "Persona=")
+                ?? (evidenceText.Contains("ForgedJwt", StringComparison.OrdinalIgnoreCase)
                     ? "ForgedJwt"
-                    : "AuthorizedOwner";
+                    : "Anonymous");
 
-            string authFlag = persona == "Anonymous"
-                ? string.Empty
-                : persona == "ForgedJwt"
-                    ? " -H 'authorization: Bearer invalid.forged.token'"
-                    : " -H 'authorization: Bearer <AUTHORIZED_USER_JWT>'";
+            Dictionary<string, string> appliedHeaders = ParseAppliedHeaders(evidenceText);
+            StringBuilder headerFlags = new();
+            List<string> headerCommentLines = [];
 
-            string grpcCurl = $"grpcurl -plaintext{authFlag} -d '{{}}' {hostPort} {grpcTarget}";
-            string grpcHttp = $"GRPC {normalizedBaseUrl}{grpcPath}\nContent-Type: application/grpc\n\n{{}}";
+            if (appliedHeaders.Count > 0)
+            {
+                foreach (KeyValuePair<string, string> kv in appliedHeaders)
+                {
+                    headerFlags.Append(" -H ").Append(EscapeBashSingleQuoted($"{kv.Key}: {kv.Value}"));
+                    headerCommentLines.Add($"{kv.Key}: {kv.Value}");
+                }
+            }
+            else if (string.Equals(persona, "ForgedJwt", StringComparison.OrdinalIgnoreCase))
+            {
+                headerFlags.Append(" -H 'authorization: Bearer invalid.forged.token'");
+                headerCommentLines.Add("authorization: Bearer invalid.forged.token");
+            }
+            else if (!string.Equals(persona, "Anonymous", StringComparison.OrdinalIgnoreCase))
+            {
+                headerFlags.Append(" -H 'authorization: Bearer <AUTHORIZED_USER_JWT>'");
+                headerCommentLines.Add("authorization: Bearer <AUTHORIZED_USER_JWT>");
+            }
+
+            string grpcPayload = "{}";
+            int payloadIdx = evidenceText.IndexOf("Payload=", StringComparison.OrdinalIgnoreCase);
+            if (payloadIdx >= 0)
+            {
+                string rawAfter = evidenceText[(payloadIdx + "Payload=".Length)..].Trim();
+                int semiIdx = FindEvidenceFieldEnd(rawAfter);
+                string candidate = (semiIdx >= 0 ? rawAfter[..semiIdx] : rawAfter).Trim();
+                if (candidate.StartsWith('{'))
+                {
+                    grpcPayload = candidate;
+                }
+            }
+
+            string grpcCurl = $"grpcurl -plaintext{headerFlags} -d {EscapeBashSingleQuoted(grpcPayload)} {hostPort} {grpcTarget}";
+
+            StringBuilder grpcHttp = new();
+            grpcHttp.AppendLine("# Non-HTTP/1.1 gRPC (HTTP/2 h2c) Reproducer — execute with grpcurl (REST Client does not support protobuf framing):");
+            grpcHttp.Append("# Service/Method: ").AppendLine(SanitizeSingleLine(grpcTarget));
+            grpcHttp.Append("# Target: ").Append(SanitizeSingleLine(hostPort)).AppendLine(" (HTTP/2 plaintext)");
+            if (headerCommentLines.Count > 0)
+            {
+                grpcHttp.Append("# Headers: ").AppendLine(SanitizeSingleLine(string.Join(", ", headerCommentLines)));
+            }
+            else
+            {
+                grpcHttp.AppendLine("# Headers: (none — anonymous probe)");
+            }
+
+            grpcHttp.Append("# Command:\n#   ").Append(grpcCurl);
 
             return new ReproducerCardModel(
                 CurlCommand: grpcCurl,
-                HttpRequest: grpcHttp,
+                HttpRequest: grpcHttp.ToString(),
                 PersonaLabel: persona,
                 IsMultiStep: false);
         }

@@ -87,6 +87,12 @@ public sealed class SecurityPersonaAuthRequest
 
     /// <summary>Gets an optional in-process <see cref="HttpClient"/> that session/cookie adapters can call to sign in.</summary>
     public HttpClient? HttpClient { get; init; }
+
+    /// <summary>Gets required roles discovered on the target endpoint (for example from <c>[Authorize(Roles = "...")]</c>).</summary>
+    public IReadOnlyList<string> RequiredRoles { get; init; } = [];
+
+    /// <summary>Gets required permissions discovered on the target endpoint.</summary>
+    public IReadOnlyList<string> RequiredPermissions { get; init; } = [];
 }
 
 /// <summary>

@@ -1,4 +1,5 @@
 using Muonroi.SecurityTesting.Options;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.StaticAudit;
 
@@ -222,6 +223,7 @@ public sealed class StaticPolicyAuditor
             AuditPrivilegeManagementAuthGates(endpoint, findings);
             AuditAnonymousAccountRegistrationEndpoint(graph, endpoint, findings);
             AuditEntityBoundaryExposure(endpoint, findings);
+            AuditUncheckedRecordWithOnBody(endpoint, findings);
             AuditValidationAndPaginationDrift(endpoint, findings);
         }
 
@@ -751,9 +753,39 @@ public sealed class StaticPolicyAuditor
         }
     }
 
+    private static void AuditUncheckedRecordWithOnBody(
+        MApiSecurityEndpointNode endpoint,
+        List<MSecurityFinding> findings)
+    {
+        if (!endpoint.Transport.HasUncheckedRecordWithOnBody)
+        {
+            return;
+        }
+
+        string paramName = string.IsNullOrWhiteSpace(endpoint.Transport.UncheckedRecordWithBodyParameter)
+            ? "body"
+            : endpoint.Transport.UncheckedRecordWithBodyParameter;
+
+        findings.Add(new MSecurityFinding
+        {
+            RuleId = MSecurityRuleIds.MSEC111,
+            Severity = MSecuritySeverity.Medium,
+            OwaspApiCategory = "API8:2023",
+            OwaspTop10Category = "A10:2025",
+            CweId = "CWE-476",
+            EndpointId = endpoint.EndpointId,
+            LocationType = endpoint.Transport.ControllerTypeName,
+            LocationMember = endpoint.Transport.ActionMethodName ?? paramName,
+            Message = $"Action dereferences [FromBody] record parameter '{paramName}' with a 'with' expression (<Clone>$) without a null guard; null or unbound JSON bodies will throw NullReferenceException (HTTP 500).",
+            Evidence = $"ProbeKind=UnboundNullBodyCrash; StaticIlRecordWith=True; BodyParameter={paramName}; RequestBodyType={endpoint.Transport.RequestBodyTypeName ?? "unknown"}",
+            IsRuntimeFinding = false
+        });
+    }
+
     private static void AuditValidationAndPaginationDrift(MApiSecurityEndpointNode endpoint, List<MSecurityFinding> findings)
     {
         MValidationAndStorageMetadata storage = endpoint.ValidationAndStorage;
+        IlBranchSeedExtractor ilAnalyzer = new();
 
         if (storage.DbColumnConstraints.Count > 0 && storage.FieldConstraints.Count > 0)
         {
@@ -770,44 +802,80 @@ public sealed class StaticPolicyAuditor
                     continue;
                 }
 
-                // 1. Finite DB MaxLength vs missing or larger DTO MaxLength
-                if (dbCol.MaxLength is > 0
-                    && (!dtoField.MaxLength.HasValue || dtoField.MaxLength.Value > dbCol.MaxLength.Value))
-                {
-                    string dtoMaxDisplay = dtoField.MaxLength.HasValue
-                        ? dtoField.MaxLength.Value.ToString(CultureInfo.InvariantCulture)
-                        : "unbounded";
+                bool hasMaxLengthDrift = dbCol.MaxLength is > 0
+                    && (!dtoField.MaxLength.HasValue || dtoField.MaxLength.Value > dbCol.MaxLength.Value);
 
-                    findings.Add(new MSecurityFinding
-                    {
-                        RuleId = MSecurityRuleIds.MSEC003,
-                        Severity = MSecuritySeverity.Medium,
-                        OwaspApiCategory = "API4:2023",
-                        OwaspTop10Category = "A10:2025",
-                        CweId = "CWE-20",
-                        EndpointId = endpoint.EndpointId,
-                        LocationType = endpoint.Transport.RequestBodyTypeName ?? endpoint.Transport.ControllerTypeName,
-                        LocationMember = dtoField.FieldPath,
-                        Message = $"Validation drift on '{dtoField.FieldPath}': DTO MaxLength is {dtoMaxDisplay}, but database column '{dbCol.ColumnName}' enforces MaxLength({dbCol.MaxLength.Value}).",
-                        Evidence = $"DtoMaxLength={dtoMaxDisplay}; DbColumn={dbCol.ColumnName}; DbMaxLength={dbCol.MaxLength.Value}",
-                        IsRuntimeFinding = false
-                    });
-                }
-
-                // 2. Non-nullable non-PK DB string column vs DTO missing NotNull/NotEmpty
-                // On PUT/PATCH partial-update DTOs, only skip fields explicitly typed as nullable (string?);
-                // non-nullable string properties on PUT/PATCH remain audited.
                 bool isOptionalPartialUpdateField =
                     (string.Equals(endpoint.Transport.HttpMethod, "PUT", StringComparison.OrdinalIgnoreCase)
                      || string.Equals(endpoint.Transport.HttpMethod, "PATCH", StringComparison.OrdinalIgnoreCase))
                     && dtoField.IsNullable;
-                if (!isOptionalPartialUpdateField
+                bool hasNotNullDrift = !isOptionalPartialUpdateField
                     && !dbCol.IsNullable
                     && !dbCol.IsPrimaryKey
                     && string.Equals(dtoField.TypeName, typeof(string).FullName, StringComparison.Ordinal)
                     && !dtoField.IsNotEmpty
                     && !dtoField.IsNotNull
-                    && !(dtoField.MinLength > 0))
+                    && !(dtoField.MinLength > 0);
+
+                if (!hasMaxLengthDrift && !hasNotNullDrift)
+                {
+                    continue;
+                }
+
+                IlBranchSeedExtractor.FieldHandlingAnalysis handling = ilAnalyzer.AnalyzeFieldNormalizationAndFallback(
+                    endpoint,
+                    leafName,
+                    dbCol.ColumnName);
+
+                // 1. Finite DB MaxLength vs missing or larger DTO MaxLength
+                if (hasMaxLengthDrift && dbCol.MaxLength is int dbMaxLength)
+                {
+                    bool suppressedByAllowlist = !dtoField.MaxLength.HasValue && handling.HasAllowlistValidation;
+                    if (!suppressedByAllowlist)
+                    {
+                        string dtoMaxDisplay = dtoField.MaxLength.HasValue
+                            ? dtoField.MaxLength.Value.ToString(CultureInfo.InvariantCulture)
+                            : "unbounded";
+
+                        if (handling.HasExplicitTruncation)
+                        {
+                            findings.Add(new MSecurityFinding
+                            {
+                                RuleId = MSecurityRuleIds.MSEC003,
+                                Severity = MSecuritySeverity.Low,
+                                OwaspApiCategory = "API4:2023",
+                                OwaspTop10Category = "A10:2025",
+                                CweId = "CWE-20",
+                                EndpointId = endpoint.EndpointId,
+                                LocationType = endpoint.Transport.RequestBodyTypeName ?? endpoint.Transport.ControllerTypeName,
+                                LocationMember = dtoField.FieldPath,
+                                Message = $"Silent data truncation risk on '{dtoField.FieldPath}': DTO MaxLength is {dtoMaxDisplay}, database column '{dbCol.ColumnName}' enforces MaxLength({dbMaxLength}) (domain normalizer truncates value before persistence).",
+                                Evidence = $"DtoMaxLength={dtoMaxDisplay}; DbColumn={dbCol.ColumnName}; DbMaxLength={dbMaxLength}; DomainTruncationDetected=True",
+                                IsRuntimeFinding = false
+                            });
+                        }
+                        else
+                        {
+                            findings.Add(new MSecurityFinding
+                            {
+                                RuleId = MSecurityRuleIds.MSEC003,
+                                Severity = MSecuritySeverity.Medium,
+                                OwaspApiCategory = "API4:2023",
+                                OwaspTop10Category = "A10:2025",
+                                CweId = "CWE-20",
+                                EndpointId = endpoint.EndpointId,
+                                LocationType = endpoint.Transport.RequestBodyTypeName ?? endpoint.Transport.ControllerTypeName,
+                                LocationMember = dtoField.FieldPath,
+                                Message = $"Validation drift on '{dtoField.FieldPath}': DTO MaxLength is {dtoMaxDisplay}, but database column '{dbCol.ColumnName}' enforces MaxLength({dbMaxLength}).",
+                                Evidence = $"DtoMaxLength={dtoMaxDisplay}; DbColumn={dbCol.ColumnName}; DbMaxLength={dbMaxLength}",
+                                IsRuntimeFinding = false
+                            });
+                        }
+                    }
+                }
+
+                // 2. Non-nullable non-PK DB string column vs DTO missing NotNull/NotEmpty
+                if (hasNotNullDrift && !handling.HasNullFallback && !handling.HasAllowlistValidation)
                 {
                     findings.Add(new MSecurityFinding
                     {

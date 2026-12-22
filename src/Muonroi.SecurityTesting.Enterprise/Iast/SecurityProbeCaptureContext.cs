@@ -9,6 +9,7 @@ namespace Muonroi.SecurityTesting.Enterprise.Iast;
 public sealed class SecurityProbeCaptureScope : IDisposable
 {
     private readonly Action<SecurityProbeCaptureScope> _onDispose;
+    private readonly Action? _onSqlObserved;
     private readonly ConcurrentQueue<string> _executedSqlCommands = new();
     private readonly ConcurrentQueue<string> _executedWriteSqlCommands = new();
     private readonly ConcurrentQueue<MSecurityFinding> _iastFindings = new();
@@ -29,11 +30,22 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         MApiSecurityEndpointNode endpoint,
         SecurityPersonaKind persona,
         Action<SecurityProbeCaptureScope> onDispose)
+        : this(probeId, endpoint, persona, onDispose, onSqlObserved: null)
+    {
+    }
+
+    internal SecurityProbeCaptureScope(
+        string probeId,
+        MApiSecurityEndpointNode endpoint,
+        SecurityPersonaKind persona,
+        Action<SecurityProbeCaptureScope> onDispose,
+        Action? onSqlObserved)
     {
         ProbeId = MGuard.NotEmpty(probeId);
         Endpoint = MGuard.NotNull(endpoint);
         Persona = persona;
         _onDispose = MGuard.NotNull(onDispose);
+        _onSqlObserved = onSqlObserved;
     }
 
     /// <summary>Gets the unique correlation identifier for this probe execution.</summary>
@@ -47,6 +59,9 @@ public sealed class SecurityProbeCaptureScope : IDisposable
 
     /// <summary>Gets all SQL commands observed during this probe.</summary>
     public IReadOnlyCollection<string> ExecutedSqlCommands => _executedSqlCommands;
+
+    /// <summary>Gets a value indicating whether at least one SQL command was observed during this probe.</summary>
+    public bool HasObservedSqlCommand => !_executedSqlCommands.IsEmpty;
 
     /// <summary>Gets all mutating SQL commands (<c>INSERT</c>, <c>UPDATE</c>, <c>DELETE</c>, <c>MERGE</c>) observed during this probe.</summary>
     public IReadOnlyCollection<string> ExecutedWriteSqlCommands => _executedWriteSqlCommands;
@@ -97,6 +112,7 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         }
 
         _executedSqlCommands.Enqueue(commandText);
+        _onSqlObserved?.Invoke();
         if (isWriteCommand && !IsPassiveObservabilityAuditInsert(commandText))
         {
             _executedWriteSqlCommands.Enqueue(commandText);
@@ -188,6 +204,7 @@ public sealed class SecurityProbeCaptureContext
 {
     private readonly AsyncLocal<SecurityProbeCaptureScope?> _ambientScope = new();
     private SecurityProbeCaptureScope? _activeFallbackScope;
+    private int _totalObservedSqlCommands;
 
     /// <summary>
     /// Gets the currently active <see cref="SecurityProbeCaptureScope"/>, resolving first from <see cref="AsyncLocal{T}"/>
@@ -195,6 +212,26 @@ public sealed class SecurityProbeCaptureContext
     /// </summary>
     public SecurityProbeCaptureScope? CurrentScope =>
         _ambientScope.Value ?? Volatile.Read(ref _activeFallbackScope);
+
+    /// <summary>
+    /// Gets the cumulative number of SQL commands observed across all scopes on this capture context since the last reset.
+    /// </summary>
+    public int TotalObservedSqlCommands => Volatile.Read(ref _totalObservedSqlCommands);
+
+    /// <summary>
+    /// Gets a value indicating whether at least one SQL command has been observed across this host context since the last reset.
+    /// </summary>
+    public bool HasObservedAnySqlCommands => TotalObservedSqlCommands > 0;
+
+    /// <summary>
+    /// Records a host-wide SQL command observation even when no specific per-probe scope is active.
+    /// </summary>
+    public void RecordGlobalSqlObservation() => Interlocked.Increment(ref _totalObservedSqlCommands);
+
+    /// <summary>
+    /// Resets cumulative host-wide telemetry counters at the start of a new audit run.
+    /// </summary>
+    public void ResetTelemetry() => Interlocked.Exchange(ref _totalObservedSqlCommands, 0);
 
     /// <summary>
     /// Gets a value indicating whether the current asynchronous execution flow belongs to an active probe on this host instance.
@@ -225,7 +262,8 @@ public sealed class SecurityProbeCaptureContext
                 }
 
                 _ = Interlocked.CompareExchange(ref _activeFallbackScope, null, disposedScope);
-            });
+            },
+            onSqlObserved: RecordGlobalSqlObservation);
 
         _ambientScope.Value = scope;
         Volatile.Write(ref _activeFallbackScope, scope);
