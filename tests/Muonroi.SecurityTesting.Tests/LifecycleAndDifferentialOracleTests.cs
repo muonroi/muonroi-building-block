@@ -210,6 +210,10 @@ public sealed class LifecycleAndDifferentialOracleTests
 
         sideEffectFindings.Should().Contain(static f => f.EndpointId == "GET /api/oracle/mutating-insert");
         sideEffectFindings.Should().Contain(static f => f.EndpointId == "GET /api/oracle/mutating-update");
+
+        // Wave 15: a GET that only appends passive log/audit journal rows (SystemLogs/AuditLogs)
+        // is not a safe-method side effect and must not raise MSEC304.
+        sideEffectFindings.Should().NotContain(static f => f.EndpointId == "GET /api/oracle/audit-only");
     }
 
     [Fact]
@@ -830,11 +834,20 @@ public sealed class LifecycleAndDifferentialOracleTests
         public string Action { get; set; } = string.Empty;
     }
 
+    public sealed class OracleSystemLogEntity
+    {
+        public int Id { get; set; }
+
+        public string Message { get; set; } = string.Empty;
+    }
+
     public sealed class OracleTestDbContext(DbContextOptions<OracleTestDbContext> options) : DbContext(options)
     {
         public DbSet<OracleItemEntity> Items => Set<OracleItemEntity>();
 
         public DbSet<OracleAuditLogEntity> AuditLogs => Set<OracleAuditLogEntity>();
+
+        public DbSet<OracleSystemLogEntity> SystemLogs => Set<OracleSystemLogEntity>();
     }
 
     [ApiController]
@@ -842,10 +855,20 @@ public sealed class LifecycleAndDifferentialOracleTests
     public sealed class MutatingGetController(OracleTestDbContext db) : ControllerBase
     {
         [HttpGet("mutating-insert")]
-        [MPublicEndpoint("Unsafe GET endpoint that inserts an audit row")]
+        [MPublicEndpoint("Unsafe GET endpoint that inserts a business row")]
         public async Task<IActionResult> MutatingInsertAsync()
         {
-            db.AuditLogs.Add(new OracleAuditLogEntity { Action = "read-triggered-write" });
+            db.Items.Add(new OracleItemEntity { Name = "read-triggered-write", ViewCount = 1 });
+            await db.SaveChangesAsync().ConfigureAwait(false);
+            return Ok(new { ok = true });
+        }
+
+        [HttpGet("audit-only")]
+        [MPublicEndpoint("Safe GET endpoint that only appends passive log/audit journal rows")]
+        public async Task<IActionResult> AuditOnlyAsync()
+        {
+            db.SystemLogs.Add(new OracleSystemLogEntity { Message = "GET /api/oracle/audit-only 200" });
+            db.AuditLogs.Add(new OracleAuditLogEntity { Action = "read-journaled" });
             await db.SaveChangesAsync().ConfigureAwait(false);
             return Ok(new { ok = true });
         }

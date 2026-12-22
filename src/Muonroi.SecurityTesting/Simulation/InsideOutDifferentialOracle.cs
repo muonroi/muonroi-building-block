@@ -102,7 +102,7 @@ public sealed class InsideOutDifferentialOracle(
             {
                 string probeUrl = BuildProbeUrl(endpoint, useNonExistentId: false);
                 Dictionary<string, EntityTableSnapshot> beforeSnapshot = dbContextTypes.Count > 0
-                    ? CaptureDbSnapshot(context.HostContext.Services, dbContextTypes, effectiveLogger)
+                    ? CaptureDbSnapshot(context.HostContext.Services, dbContextTypes, effectiveLogger, effectiveOptions)
                     : [];
 
                 try
@@ -130,7 +130,8 @@ public sealed class InsideOutDifferentialOracle(
                         Dictionary<string, EntityTableSnapshot> afterSnapshot = CaptureDbSnapshot(
                             context.HostContext.Services,
                             dbContextTypes,
-                            effectiveLogger);
+                            effectiveLogger,
+                            effectiveOptions);
 
                         List<string> dbChanges = DiffSnapshots(beforeSnapshot, afterSnapshot);
                         if (dbChanges.Count > 0)
@@ -502,7 +503,8 @@ public sealed class InsideOutDifferentialOracle(
     private static Dictionary<string, EntityTableSnapshot> CaptureDbSnapshot(
         IServiceProvider rootServices,
         IReadOnlyList<Type> dbContextTypes,
-        ILogger effectiveLogger)
+        ILogger effectiveLogger,
+        MuonroiSecurityTestOptions effectiveOptions)
     {
         Dictionary<string, EntityTableSnapshot> snapshot = new(StringComparer.Ordinal);
         if (DbContextSetGenericMethod is null)
@@ -541,7 +543,7 @@ public sealed class InsideOutDifferentialOracle(
                     || clrType.IsValueType
                     || entityType.IsOwned()
                     || typeof(IDictionary<string, object>).IsAssignableFrom(clrType)
-                    || IsPassiveObservabilityEntity(clrType.Name, entityType.GetTableName()))
+                    || IsPassiveObservabilityEntity(clrType.Name, entityType.GetTableName(), effectiveOptions))
                 {
                     continue;
                 }
@@ -778,31 +780,34 @@ public sealed class InsideOutDifferentialOracle(
             || normalized.EndsWith("/negotiate", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsPassiveObservabilityEntity(string clrTypeName, string? tableName)
+    internal static bool IsPassiveObservabilityEntity(
+        string clrTypeName,
+        string? tableName,
+        MuonroiSecurityTestOptions effectiveOptions)
     {
-        return MatchesObservabilityName(clrTypeName)
-            || (!string.IsNullOrWhiteSpace(tableName) && MatchesObservabilityName(tableName));
-    }
+        // Wave 15: a GET that only appends to a durable log/audit journal (SystemLogs,
+        // AuditLogs, Journal*, RequestLog*, ...) is not a safe-method side effect. Use the
+        // shared classifier on both the CLR entity name and the mapped table name instead of
+        // the previous exact-name observability list, which missed SystemLogs entirely.
+        // QA wave15 C3: a SubstantiveWriteTableNames override naming EITHER the CLR type or
+        // the mapped table wins over a passive-pattern match on the other name (CLR
+        // JournalEntry -> table JournalEntries, override ["JournalEntries"] = substantive).
+        if (PassiveWriteTableClassifier.IsForcedSubstantive(
+                clrTypeName, effectiveOptions.SubstantiveWriteTableNames)
+            || PassiveWriteTableClassifier.IsForcedSubstantive(
+                tableName, effectiveOptions.SubstantiveWriteTableNames))
+        {
+            return false;
+        }
 
-    private static bool MatchesObservabilityName(string name)
-    {
-        return name.Equals("ObservabilityEntity", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("ObservabilityLog", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("ObservabilityLogs", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("ApiLog", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("ApiLogs", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("ApiLogEntity", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("RequestLog", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("RequestLogs", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("RequestLogEntity", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("HttpLog", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("HttpLogs", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("GatewayLog", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("GatewayLogs", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("AccessLog", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("AccessLogs", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("TelemetryLog", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("TelemetryLogs", StringComparison.OrdinalIgnoreCase);
+        return PassiveWriteTableClassifier.IsPassiveTable(
+                clrTypeName,
+                effectiveOptions.AdditionalPassiveWriteTablePatterns,
+                effectiveOptions.SubstantiveWriteTableNames)
+            || PassiveWriteTableClassifier.IsPassiveTable(
+                tableName,
+                effectiveOptions.AdditionalPassiveWriteTablePatterns,
+                effectiveOptions.SubstantiveWriteTableNames);
     }
 
     private static string Truncate(string value, int maxLength)

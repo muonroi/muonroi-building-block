@@ -321,7 +321,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 ObservedSqlCommand? unscopedTenantMutation = delivery1.SqlCommands.FirstOrDefault(cmd =>
                     (string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
                      || string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase))
-                    && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName)
+                    && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames)
                     && multiTenantTables.Contains(cmd.TableName)
                     && !cmd.HasTenantPredicate);
 
@@ -346,8 +346,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
             // 3. MSEC312 — Replay / Duplicate Delivery Idempotency Verification with Explicit Status (T21)
             List<string> firstBusinessInserts = delivery1.SqlCommands
-                .Where(static cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
-                    && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName))
+                .Where(cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+                    && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames))
                 .Select(static cmd => cmd.TableName)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
@@ -393,7 +393,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
                 List<string> duplicateBusinessInserts = delivery2.SqlCommands
                     .Where(cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
-                        && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName)
+                        && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames)
                         && firstBusinessInserts.Contains(cmd.TableName, StringComparer.OrdinalIgnoreCase))
                     .Select(static cmd => cmd.TableName)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -465,7 +465,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     ObservedSqlCommand? crossUnscopedMutation = crossTenantRun.SqlCommands.FirstOrDefault(cmd =>
                         (string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
                          || string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase))
-                        && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName)
+                        && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames)
                         && multiTenantTables.Contains(cmd.TableName)
                         && !cmd.HasTenantPredicate);
 
@@ -1535,16 +1535,17 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         return targetType.IsValueType ? Activator.CreateInstance(targetType) : null;
     }
 
-    private static (int Reads, int Writes) CountSqlOperations(IReadOnlyList<ObservedSqlCommand> commands)
+    private (int Reads, int Writes) CountSqlOperations(IReadOnlyList<ObservedSqlCommand> commands)
     {
         int reads = 0;
         int writes = 0;
         foreach (ObservedSqlCommand cmd in commands)
         {
-            if (string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(cmd.Operation, "MERGE", StringComparison.OrdinalIgnoreCase))
+            // Wave 15: passive log/audit/telemetry writes do not count as DbWrites.
+            if (ScopedEfSqlAuditListener.IsSubstantiveWrite(
+                    cmd,
+                    _options.AdditionalPassiveWriteTablePatterns,
+                    _options.SubstantiveWriteTableNames))
             {
                 writes++;
             }

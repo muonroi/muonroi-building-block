@@ -1,5 +1,5 @@
-using System.Text.RegularExpressions;
 using Muonroi.SecurityTesting.Enterprise.Auth;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Iast;
 
@@ -12,6 +12,9 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     private readonly Action? _onSqlObserved;
     private readonly ConcurrentQueue<string> _executedSqlCommands = new();
     private readonly ConcurrentQueue<string> _executedWriteSqlCommands = new();
+    private readonly ConcurrentQueue<string> _executedPassiveWriteSqlCommands = new();
+    private readonly IReadOnlyList<string> _additionalPassiveWriteTablePatterns;
+    private readonly IReadOnlyList<string> _substantiveWriteTableNames;
     private readonly ConcurrentQueue<MSecurityFinding> _iastFindings = new();
     private readonly ConcurrentQueue<string> _publishedMessages = new();
     private readonly ConcurrentQueue<string> _scheduledJobs = new();
@@ -39,13 +42,17 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         MApiSecurityEndpointNode endpoint,
         SecurityPersonaKind persona,
         Action<SecurityProbeCaptureScope> onDispose,
-        Action? onSqlObserved)
+        Action? onSqlObserved,
+        IReadOnlyList<string>? additionalPassiveWriteTablePatterns = null,
+        IReadOnlyList<string>? substantiveWriteTableNames = null)
     {
         ProbeId = MGuard.NotEmpty(probeId);
         Endpoint = MGuard.NotNull(endpoint);
         Persona = persona;
         _onDispose = MGuard.NotNull(onDispose);
         _onSqlObserved = onSqlObserved;
+        _additionalPassiveWriteTablePatterns = additionalPassiveWriteTablePatterns ?? [];
+        _substantiveWriteTableNames = substantiveWriteTableNames ?? [];
     }
 
     /// <summary>Gets the unique correlation identifier for this probe execution.</summary>
@@ -63,8 +70,22 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     /// <summary>Gets a value indicating whether at least one SQL command was observed during this probe.</summary>
     public bool HasObservedSqlCommand => !_executedSqlCommands.IsEmpty;
 
-    /// <summary>Gets all mutating SQL commands (<c>INSERT</c>, <c>UPDATE</c>, <c>DELETE</c>, <c>MERGE</c>) observed during this probe.</summary>
+    /// <summary>
+    /// Gets all substantive mutating SQL commands (<c>INSERT</c>, <c>UPDATE</c>, <c>DELETE</c>,
+    /// <c>MERGE</c>, <c>REPLACE</c> against domain tables) observed during this probe. Wave 15:
+    /// writes that touch only passive log/audit/telemetry tables (for example a durable
+    /// <c>SystemLogs</c> request journal appended even for correctly rejected 401/403/404
+    /// probes) are excluded here and reported via <see cref="ExecutedPassiveWriteSqlCommands"/>;
+    /// a batched command that also mutates a domain table still counts.
+    /// </summary>
     public IReadOnlyCollection<string> ExecutedWriteSqlCommands => _executedWriteSqlCommands;
+
+    /// <summary>
+    /// Gets mutating SQL commands observed during this probe that touched only passive
+    /// log/audit/telemetry/infrastructure tables (Wave 15). Kept for evidence
+    /// (for example <c>AuditOnlyTables</c>) but never counted as a mutation leak.
+    /// </summary>
+    public IReadOnlyCollection<string> ExecutedPassiveWriteSqlCommands => _executedPassiveWriteSqlCommands;
 
     /// <summary>Gets all IAST sink findings (<c>MSEC105</c>–<c>MSEC107</c>) recorded during this probe.</summary>
     public IReadOnlyCollection<MSecurityFinding> IastFindings => _iastFindings;
@@ -85,10 +106,6 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         !_executedWriteSqlCommands.IsEmpty ||
         !_publishedMessages.IsEmpty ||
         !_scheduledJobs.IsEmpty;
-
-    private static readonly Regex ObservabilityAuditInsertRegex = new(
-        @"^\s*INSERT\s+INTO\s+[""`\[\s]*(?:[A-Za-z0-9_]+[""`\]\s]*\.\s*[""`\[\s]*)?(?:ApiLogs?|RequestLogs?|HttpLogs?|ObservabilityLogs?|ObservabilityEntit(?:y|ies)|GatewayLogs?|AccessLogs?|TelemetryLogs?)[""`\]\s]*\b",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     /// <summary>
     /// Records an executed SQL statement and classifies whether it mutates database state.
@@ -113,19 +130,29 @@ public sealed class SecurityProbeCaptureScope : IDisposable
 
         _executedSqlCommands.Enqueue(commandText);
         _onSqlObserved?.Invoke();
-        if (isWriteCommand && !IsPassiveObservabilityAuditInsert(commandText))
+        if (!isWriteCommand)
         {
-            _executedWriteSqlCommands.Enqueue(commandText);
-            if (rowsAffected is > 0)
-            {
-                Interlocked.Add(ref _reportedRowsAffected, rowsAffected.Value);
-            }
+            return;
         }
-    }
 
-    private static bool IsPassiveObservabilityAuditInsert(string commandText)
-    {
-        return ObservabilityAuditInsertRegex.IsMatch(commandText);
+        // Wave 15: classify every write verb (INSERT/UPDATE/DELETE/MERGE/REPLACE), not only
+        // observability INSERTs, through the shared passive-table classifier. A durable log
+        // append such as INSERT INTO SystemLogs on a correctly rejected probe is journaling,
+        // not a mutation leak; a batch that also writes a domain table stays substantive.
+        if (PassiveWriteTableClassifier.IsPassiveWriteSql(
+                commandText,
+                _additionalPassiveWriteTablePatterns,
+                _substantiveWriteTableNames))
+        {
+            _executedPassiveWriteSqlCommands.Enqueue(commandText);
+            return;
+        }
+
+        _executedWriteSqlCommands.Enqueue(commandText);
+        if (rowsAffected is > 0)
+        {
+            Interlocked.Add(ref _reportedRowsAffected, rowsAffected.Value);
+        }
     }
 
     /// <summary>
@@ -202,9 +229,35 @@ public sealed class SecurityProbeCaptureScope : IDisposable
 /// </summary>
 public sealed class SecurityProbeCaptureContext
 {
+    private readonly IReadOnlyList<string> _additionalPassiveWriteTablePatterns;
+    private readonly IReadOnlyList<string> _substantiveWriteTableNames;
     private readonly AsyncLocal<SecurityProbeCaptureScope?> _ambientScope = new();
     private SecurityProbeCaptureScope? _activeFallbackScope;
     private int _totalObservedSqlCommands;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SecurityProbeCaptureContext"/> class.
+    /// </summary>
+    /// <param name="additionalPassiveWriteTablePatterns">
+    /// Optional extra passive log/audit/telemetry table-name patterns from security test options
+    /// (Wave 15), merged on top of the built-in patterns.
+    /// </param>
+    /// <param name="substantiveWriteTableNames">
+    /// Optional exact table names forced substantive even when they match a passive pattern.
+    /// </param>
+    public SecurityProbeCaptureContext(
+        IEnumerable<string>? additionalPassiveWriteTablePatterns = null,
+        IEnumerable<string>? substantiveWriteTableNames = null)
+    {
+        _additionalPassiveWriteTablePatterns = additionalPassiveWriteTablePatterns?.ToArray() ?? [];
+        _substantiveWriteTableNames = substantiveWriteTableNames?.ToArray() ?? [];
+    }
+
+    /// <summary>Gets extra passive-table patterns configured for this capture context (Wave 15).</summary>
+    internal IReadOnlyList<string> AdditionalPassiveWriteTablePatterns => _additionalPassiveWriteTablePatterns;
+
+    /// <summary>Gets table names forced substantive for this capture context (Wave 15).</summary>
+    internal IReadOnlyList<string> SubstantiveWriteTableNames => _substantiveWriteTableNames;
 
     /// <summary>
     /// Gets the currently active <see cref="SecurityProbeCaptureScope"/>, resolving first from <see cref="AsyncLocal{T}"/>
@@ -263,7 +316,9 @@ public sealed class SecurityProbeCaptureContext
 
                 _ = Interlocked.CompareExchange(ref _activeFallbackScope, null, disposedScope);
             },
-            onSqlObserved: RecordGlobalSqlObservation);
+            onSqlObserved: RecordGlobalSqlObservation,
+            additionalPassiveWriteTablePatterns: _additionalPassiveWriteTablePatterns,
+            substantiveWriteTableNames: _substantiveWriteTableNames);
 
         _ambientScope.Value = scope;
         Volatile.Write(ref _activeFallbackScope, scope);

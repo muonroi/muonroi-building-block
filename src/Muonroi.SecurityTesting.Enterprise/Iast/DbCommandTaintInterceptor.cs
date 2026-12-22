@@ -1,4 +1,4 @@
-using System.Text.RegularExpressions;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Iast;
 
@@ -27,24 +27,6 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     /// Benign canary prefix injected into string inputs during <c>MSEC105</c> taint verification.
     /// </summary>
     public const string TaintPrefix = "__MUONROI_TAINT_";
-
-    private static readonly Regex MutatedTableNameRegex = new(
-        @"(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|MERGE\s+INTO|REPLACE\s+INTO)\s+(?:[""`\[]?[A-Za-z0-9_]+[""`\]]?\s*\.\s*)?[""`\[]?([A-Za-z0-9_]+)[""`\]]?",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly string[] PassiveAuditOrTelemetryTableFragments =
-    [
-        "AuditLog",
-        "AuditTrail",
-        "ApiLog",
-        "RequestLog",
-        "AccessLog",
-        "Observability",
-        "Telemetry",
-        "UsageMetric",
-        "ActivityLog",
-        "HistoryLog"
-    ];
 
     private static readonly long EfInFlightStaleTicks = Stopwatch.Frequency * 30;
 
@@ -102,15 +84,8 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     /// <returns>The unquoted table name, or <see langword="null"/> if no mutated table name could be parsed.</returns>
     internal static string? ExtractMutatedTableName(string sql)
     {
-        if (string.IsNullOrWhiteSpace(sql))
-        {
-            return null;
-        }
-
-        Match match = MutatedTableNameRegex.Match(sql);
-        return match.Success && match.Groups.Count > 1 && !string.IsNullOrWhiteSpace(match.Groups[1].Value)
-            ? match.Groups[1].Value
-            : null;
+        IReadOnlyList<string> tables = ExtractMutatedTableNames(sql);
+        return tables.Count > 0 ? tables[0] : null;
     }
 
     /// <summary>
@@ -121,21 +96,8 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     /// <returns>All extracted unquoted table names in statement order.</returns>
     internal static IReadOnlyList<string> ExtractMutatedTableNames(string sql)
     {
-        if (string.IsNullOrWhiteSpace(sql))
-        {
-            return [];
-        }
-
-        List<string> tables = [];
-        foreach (Match match in MutatedTableNameRegex.Matches(sql))
-        {
-            if (match.Success && match.Groups.Count > 1 && !string.IsNullOrWhiteSpace(match.Groups[1].Value))
-            {
-                tables.Add(match.Groups[1].Value);
-            }
-        }
-
-        return tables;
+        // Wave 15: shared extractor/classifier with the OSS simulation oracles.
+        return PassiveWriteTableClassifier.ExtractMutatedTableNames(sql);
     }
 
     /// <summary>
@@ -143,23 +105,20 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     /// rather than a substantive domain state table.
     /// </summary>
     /// <param name="tableName">The extracted SQL table name.</param>
+    /// <param name="additionalPassivePatterns">Optional extra passive substring patterns from security test options.</param>
+    /// <param name="substantiveTableNames">Optional exact table names forced substantive; these always win.</param>
     /// <returns><see langword="true"/> if the table name matches passive audit/telemetry patterns; otherwise <see langword="false"/>.</returns>
-    internal static bool IsPassiveAuditOrTelemetryTable(string? tableName)
+    internal static bool IsPassiveAuditOrTelemetryTable(
+        string? tableName,
+        IEnumerable<string>? additionalPassivePatterns = null,
+        IEnumerable<string>? substantiveTableNames = null)
     {
-        if (string.IsNullOrWhiteSpace(tableName))
-        {
-            return false;
-        }
-
-        foreach (string fragment in PassiveAuditOrTelemetryTableFragments)
-        {
-            if (tableName.Contains(fragment, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
+        // Wave 15: shared classifier (SystemLogs/AuditLogs/Journal*/RequestLog*/... included);
+        // previously this fragment list missed durable request journals such as SystemLogs.
+        return PassiveWriteTableClassifier.IsPassiveTable(
+            tableName,
+            additionalPassivePatterns,
+            substantiveTableNames);
     }
 
     /// <summary>

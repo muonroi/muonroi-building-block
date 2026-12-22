@@ -410,8 +410,15 @@ public sealed class CausalChainLayerOracle
             evidence.Append($", CausalLayer={originLayer.Value}, CausalError={originErrorCode}");
         }
 
-        evidence.Append($", DbReads={scope.ExecutedSqlCommands.Count - scope.ExecutedWriteSqlCommands.Count}");
+        // Wave 15: DbWrites counts substantive mutations only; passive log/audit/telemetry
+        // journaling (for example INSERT INTO SystemLogs on a rejected probe) is reported
+        // separately and is neither a read nor a mutation leak.
+        evidence.Append($", DbReads={scope.ExecutedSqlCommands.Count - scope.ExecutedWriteSqlCommands.Count - scope.ExecutedPassiveWriteSqlCommands.Count}");
         evidence.Append($", DbWrites={scope.ExecutedWriteSqlCommands.Count}");
+        if (scope.ExecutedPassiveWriteSqlCommands.Count > 0)
+        {
+            evidence.Append($", PassiveDbWrites={scope.ExecutedPassiveWriteSqlCommands.Count}");
+        }
         evidence.Append($", MessagesPublished={scope.PublishedMessages.Count}");
         evidence.Append($", JobsScheduled={scope.ScheduledJobs.Count}");
 
