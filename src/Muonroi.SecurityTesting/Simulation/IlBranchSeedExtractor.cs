@@ -106,6 +106,35 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
     private readonly ILogger _logger = logger ?? (ILogger)NullLogger<IlBranchSeedExtractor>.Instance;
 
     /// <summary>
+    /// Extracts IL branch seeds directly from a single <see cref="MethodInfo"/> (for example an inbound gRPC handler method).
+    /// </summary>
+    /// <param name="method">Target method to inspect.</param>
+    /// <param name="endpointId">Optional diagnostic endpoint identifier.</param>
+    /// <returns>The extracted <see cref="EndpointBranchSeedCorpus"/>.</returns>
+    public EndpointBranchSeedCorpus ExtractFromMethod(MethodInfo method, string? endpointId = null)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+
+        HashSet<string> stringSeeds = new(StringComparer.Ordinal);
+        HashSet<long> numericSeeds = [];
+        HashSet<double> decimalSeeds = [];
+        Dictionary<string, IReadOnlyList<string>> parsedEnumTypes = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<MethodBase> visitedMethods = [];
+
+        InspectMethodGraph(method, depth: 0, visitedMethods, stringSeeds, numericSeeds, decimalSeeds, parsedEnumTypes);
+
+        return new EndpointBranchSeedCorpus
+        {
+            EndpointId = string.IsNullOrWhiteSpace(endpointId) ? $"{method.DeclaringType?.Name}.{method.Name}" : endpointId,
+            StringSeeds = stringSeeds.OrderBy(static s => s, StringComparer.Ordinal).Take(MaxStringSeedsPerEndpoint).ToList(),
+            NumericSeeds = ExpandThresholdNeighbors(numericSeeds).Take(MaxNumericSeedsPerEndpoint).ToList(),
+            DecimalSeeds = decimalSeeds.OrderBy(static d => d).Take(MaxDecimalSeedsPerEndpoint).ToList(),
+            ParsedEnumTypes = parsedEnumTypes,
+            InspectedMethodCount = visitedMethods.Count
+        };
+    }
+
+    /// <summary>
     /// Extracts IL branch seeds for <paramref name="endpoint"/> by inspecting its controller action,
     /// any registered MediatR handler matching <see cref="MMediatorAuthMetadata.RequestTypeName"/>,
     /// async state machines, and request DTO enum declarations.

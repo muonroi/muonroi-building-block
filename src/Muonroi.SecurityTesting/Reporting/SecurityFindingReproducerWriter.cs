@@ -120,6 +120,25 @@ public sealed class SecurityFindingReproducerWriter
                 continue;
             }
 
+            if (finding.EndpointId.StartsWith("GRPC ", StringComparison.OrdinalIgnoreCase)
+                || finding.EndpointId.StartsWith("EVENT ", StringComparison.OrdinalIgnoreCase)
+                || finding.EndpointId.StartsWith("JOB ", StringComparison.OrdinalIgnoreCase))
+            {
+                ReproducerCardModel asyncCard = BuildNonHttpReproducerCard(finding, normalizedBaseUrl);
+                sb.Append("### [").Append(SanitizeSingleLine(finding.RuleId)).Append("] ")
+                    .Append(finding.Severity.ToString()).Append(" | ")
+                    .Append(SanitizeSingleLine(cwe)).Append(" | ")
+                    .AppendLine(SanitizeSingleLine(finding.EndpointId));
+                if (!string.IsNullOrWhiteSpace(finding.Message))
+                {
+                    sb.Append("# Message: ").AppendLine(SanitizeSingleLine(finding.Message));
+                }
+
+                sb.AppendLine(asyncCard.HttpRequest);
+                sb.AppendLine();
+                continue;
+            }
+
             ReproducerRequestSpec spec = BuildRequestSpec(finding, endpointsById, normalizedBaseUrl);
 
             sb.Append("### [").Append(SanitizeSingleLine(finding.RuleId)).Append("] ")
@@ -231,6 +250,24 @@ public sealed class SecurityFindingReproducerWriter
                 }
 
                 sb.Append('\n');
+                continue;
+            }
+
+            if (finding.EndpointId.StartsWith("GRPC ", StringComparison.OrdinalIgnoreCase)
+                || finding.EndpointId.StartsWith("EVENT ", StringComparison.OrdinalIgnoreCase)
+                || finding.EndpointId.StartsWith("JOB ", StringComparison.OrdinalIgnoreCase))
+            {
+                ReproducerCardModel asyncCard = BuildNonHttpReproducerCard(finding, normalizedBaseUrl);
+                sb.Append("# [").Append(SanitizeSingleLine(finding.RuleId)).Append("] ")
+                    .Append(finding.Severity.ToString()).Append(" | ")
+                    .Append(SanitizeSingleLine(cwe)).Append(" | ")
+                    .Append(SanitizeSingleLine(finding.EndpointId)).Append('\n');
+                if (!string.IsNullOrWhiteSpace(finding.Message))
+                {
+                    sb.Append("# Message: ").Append(SanitizeSingleLine(finding.Message)).Append('\n');
+                }
+
+                sb.Append(asyncCard.CurlCommand).Append("\n\n");
                 continue;
             }
 
@@ -513,6 +550,13 @@ public sealed class SecurityFindingReproducerWriter
                 HttpRequest: httpSb.ToString().TrimEnd(),
                 PersonaLabel: personas,
                 IsMultiStep: true);
+        }
+
+        if (finding.EndpointId.StartsWith("GRPC ", StringComparison.OrdinalIgnoreCase)
+            || finding.EndpointId.StartsWith("EVENT ", StringComparison.OrdinalIgnoreCase)
+            || finding.EndpointId.StartsWith("JOB ", StringComparison.OrdinalIgnoreCase))
+        {
+            return BuildNonHttpReproducerCard(finding, normalizedBaseUrl);
         }
 
         ReproducerRequestSpec spec = BuildRequestSpec(finding, endpointsById, normalizedBaseUrl);
@@ -1174,6 +1218,48 @@ public sealed class SecurityFindingReproducerWriter
         }
 
         return headers;
+    }
+
+    private static ReproducerCardModel BuildNonHttpReproducerCard(MSecurityFinding finding, string normalizedBaseUrl)
+    {
+        if (finding.EndpointId.StartsWith("GRPC ", StringComparison.OrdinalIgnoreCase))
+        {
+            string grpcPath = finding.EndpointId[5..].Trim();
+            string grpcTarget = grpcPath.TrimStart('/');
+            string hostPort = Uri.TryCreate(normalizedBaseUrl, UriKind.Absolute, out Uri? baseUri)
+                ? $"{baseUri.Host}:{baseUri.Port}"
+                : "localhost:5000";
+            string persona = finding.Evidence?.Contains("Persona=Anonymous", StringComparison.OrdinalIgnoreCase) == true
+                ? "Anonymous"
+                : finding.Evidence?.Contains("ForgedJwt", StringComparison.OrdinalIgnoreCase) == true
+                    ? "ForgedJwt"
+                    : "AuthorizedOwner";
+
+            string authFlag = persona == "Anonymous"
+                ? string.Empty
+                : persona == "ForgedJwt"
+                    ? " -H 'authorization: Bearer invalid.forged.token'"
+                    : " -H 'authorization: Bearer <AUTHORIZED_USER_JWT>'";
+
+            string grpcCurl = $"grpcurl -plaintext{authFlag} -d '{{}}' {hostPort} {grpcTarget}";
+            string grpcHttp = $"GRPC {normalizedBaseUrl}{grpcPath}\nContent-Type: application/grpc\n\n{{}}";
+
+            return new ReproducerCardModel(
+                CurlCommand: grpcCurl,
+                HttpRequest: grpcHttp,
+                PersonaLabel: persona,
+                IsMultiStep: false);
+        }
+
+        string target = SanitizeSingleLine(finding.EndpointId);
+        string evidence = SanitizeSingleLine(finding.Evidence ?? string.Empty);
+        string snippet = $"# In-Process Async Audit Reproducer ({target})\n# Rule: {SanitizeSingleLine(finding.RuleId)}\n# Evidence: {evidence}\ndotnet test --filter FullyQualifiedName~Security";
+
+        return new ReproducerCardModel(
+            CurlCommand: snippet,
+            HttpRequest: snippet,
+            PersonaLabel: "AmbientFreeWorkerScope",
+            IsMultiStep: false);
     }
 
     private static string EscapeSingleQuotes(string value)

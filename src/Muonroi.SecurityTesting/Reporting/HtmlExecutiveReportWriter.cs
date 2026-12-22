@@ -986,6 +986,24 @@ public sealed class HtmlExecutiveReportWriter
             "MSEC307" => (
                 "IL branch-seeded or coverage-guided fuzz input reached an internal branch that threw an unhandled HTTP 500 or excessive latency.",
                 "Replay the exact seed payload above, add defensive input validation (400 BadRequest) and null/downstream exception handling (502/503 instead of 500)."),
+            "MSEC308" => (
+                "Second-order injection: tainted data stored by an earlier endpoint reached a dangerous SQL, SSRF, template, or PDF sink on a downstream endpoint.",
+                "Treat database-persisted strings as untrusted input; use parameterized queries, Uri.EscapeDataString, and strict allowlists before downstream sinks."),
+            "MSEC309" => (
+                "Inbound gRPC server method accepted unauthenticated, forged-token, or spoofed-tenant metadata calls without returning UNAUTHENTICATED (16) or PERMISSION_DENIED (7).",
+                "Decorate the gRPC service/method with [Authorize] (or enforce a server-side auth/tenant interceptor) and derive TenantId strictly from verified JWT claims."),
+            "MSEC310" => (
+                "Inbound gRPC server method threw an unhandled INTERNAL (13) / HTTP 500 error or leaked internal exception details on fuzzed Protobuf input or malformed frames.",
+                "Validate all Protobuf message fields at entry, throw RpcException(StatusCode.InvalidArgument) for invalid inputs, and disable detailed server exception messages in production."),
+            "MSEC311" => (
+                "Inbound event/queue consumer crashed on a poison-pill payload (risking Kafka/RabbitMQ partition stall or DLQ storm) or operated without tenant isolation in an ambient-free scope.",
+                "Add defensive null/schema validation at consumer entry, never depend on HttpContext in async handlers, and explicitly bind/verify TenantId before querying or writing multi-tenant entities."),
+            "MSEC312" => (
+                "Inbound event/queue consumer is NOT idempotent: delivering the exact same event twice caused duplicate database inserts (risking double-charge or duplicate records under at-least-once delivery).",
+                "Persist processed EventId/MessageId values in an inbox/idempotency table inside the same DB transaction (or enforce a unique constraint) so redelivered events become safe no-ops."),
+            "MSEC313" => (
+                "Background job crashed without HttpContext, executed an unscoped multi-tenant DB mutation without TenantId filtering, or duplicated business inserts when triggered twice.",
+                "Resolve scoped services from IServiceScopeFactory without HttpContext, scope all multi-tenant DB mutations explicitly by TenantId, and make job cycles idempotent across retries."),
             _ => (
                 "Automated security probe detected unexpected behavior violating OWASP API security invariants.",
                 "Replay the exact test case below against your local server, inspect the handler at Location, and enforce strict validation/authorization.")

@@ -410,7 +410,7 @@ public sealed class InsideOutDifferentialOracle(
             findings.Add(new MSecurityFinding
             {
                 RuleId = MSecurityRuleIds.MSEC304,
-                Severity = MSecuritySeverity.Low,
+                Severity = MSecuritySeverity.Info,
                 OwaspApiCategory = "API8:2023",
                 OwaspTop10Category = "A05:2025",
                 CweId = "CWE-755",

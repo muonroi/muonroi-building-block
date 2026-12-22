@@ -1933,6 +1933,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     endpointByStepIndex[steps[i].StepIndex] = replayPlan[i].Node.Endpoint;
                 }
 
+                int originalFailingStepIndex = steps[^1].StepIndex;
                 IReadOnlyList<SecurityFlowStepRecord> minimalSteps = steps.Count > 2
                     ? await _shrinker.ShrinkAsync(
                             steps,
@@ -1940,6 +1941,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                                     state,
                                     candidate,
                                     endpointByStepIndex,
+                                    originalFailingStepIndex,
                                     isDevelopment,
                                     ct)
                                 .ConfigureAwait(false),
@@ -1992,16 +1994,19 @@ public sealed class CombinatorialFlowMatrixRunner(
         SimulationExecutionState state,
         IReadOnlyList<SecurityFlowStepRecord> candidateSteps,
         Dictionary<int, MApiSecurityEndpointNode> endpointByStepIndex,
+        int targetFailingStepIndex,
         bool isDevelopment,
         CancellationToken cancellationToken)
     {
-        if (candidateSteps.Count == 0)
+        // Shrunk chain MUST preserve the exact original failing endpoint as its terminal step.
+        if (candidateSteps.Count == 0 || candidateSteps[^1].StepIndex != targetFailingStepIndex)
         {
             return false;
         }
 
-        foreach (SecurityFlowStepRecord step in candidateSteps)
+        for (int i = 0; i < candidateSteps.Count; i++)
         {
+            SecurityFlowStepRecord step = candidateSteps[i];
             cancellationToken.ThrowIfCancellationRequested();
             if (!state.HasBudget(1))
             {
@@ -2013,6 +2018,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 return false;
             }
 
+            int outboundBefore = GetOutboundHttpCount(state.Context.HostContext);
             StepExecutionResult replay = await SendStepAsync(
                     state,
                     ep,
@@ -2023,16 +2029,17 @@ public sealed class CombinatorialFlowMatrixRunner(
                     chainLabel: "ShrinkReplay",
                     cancellationToken)
                 .ConfigureAwait(false);
+            bool triggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
 
-            bool is5xx = replay.StatusCode >= 500;
-            bool leaks = !isDevelopment
-                && !string.IsNullOrWhiteSpace(replay.ResponseBody)
-                && (replay.ResponseBody.Contains("   at ", StringComparison.Ordinal)
-                    || replay.ResponseBody.Contains("StackTrace", StringComparison.Ordinal));
-
-            if (is5xx || leaks)
+            if (i == candidateSteps.Count - 1)
             {
-                return true;
+                bool is5xx = replay.StatusCode >= 500;
+                bool leaks = !isDevelopment
+                    && !string.IsNullOrWhiteSpace(replay.ResponseBody)
+                    && (replay.ResponseBody.Contains("   at ", StringComparison.Ordinal)
+                        || replay.ResponseBody.Contains("StackTrace", StringComparison.Ordinal));
+
+                return (is5xx && !triggeredOutboundBlock) || leaks;
             }
         }
 

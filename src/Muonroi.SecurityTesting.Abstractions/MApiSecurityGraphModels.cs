@@ -97,6 +97,21 @@ public static class MSecurityRuleIds
     /// <summary>Deep Runtime Simulation: Second-order injection or stored taint chaining (stored cleanly at API 1, triggered at SQL/SSRF/Template/PDF sink at API 2).</summary>
     public const string MSEC308 = "MSEC308";
 
+    /// <summary>Deep Runtime Simulation: Inbound gRPC server method accepted unauthenticated, forged-token, or cross-tenant spoofed metadata calls.</summary>
+    public const string MSEC309 = "MSEC309";
+
+    /// <summary>Deep Runtime Simulation: Inbound gRPC server method crashed with unhandled INTERNAL error, stack-trace leak, or malformed-frame failure under Protobuf fuzzing.</summary>
+    public const string MSEC310 = "MSEC310";
+
+    /// <summary>Deep Runtime Simulation: Inbound event/queue consumer crashed on poison-pill payload or leaked/violated tenant isolation in an ambient-free scope.</summary>
+    public const string MSEC311 = "MSEC311";
+
+    /// <summary>Deep Runtime Simulation: Inbound event/queue consumer lacked idempotency and duplicated persistent mutations on replay/redelivery of the same event.</summary>
+    public const string MSEC312 = "MSEC312";
+
+    /// <summary>Deep Runtime Simulation: Background job crashed without HttpContext, mutated multi-tenant data without tenant scoping, or duplicated mutations on repeated execution.</summary>
+    public const string MSEC313 = "MSEC313";
+
     /// <summary>
     /// Determines whether a finding with the specified rule ID and runtime classification is eligible
     /// for temporary suppression in <c>security-baseline.json</c>.

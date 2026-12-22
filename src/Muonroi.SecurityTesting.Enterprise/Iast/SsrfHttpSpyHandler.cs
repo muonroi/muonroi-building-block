@@ -83,7 +83,7 @@ public sealed class SsrfHttpSpyStore
         string rawUri = uri?.OriginalString ?? string.Empty;
         SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
 
-        bool isVulnerable = TryClassifySsrfTarget(uri, rawUri, out string? reason);
+        bool isVulnerable = TryClassifySsrfTarget(uri, rawUri, out string? reason, out MSecuritySeverity severity);
         SsrfSinkHit hit = new(
             Method: request.Method.Method,
             RequestUri: rawUri,
@@ -101,7 +101,7 @@ public sealed class SsrfHttpSpyStore
         MSecurityFinding finding = new()
         {
             RuleId = MSecurityRuleIds.MSEC106,
-            Severity = MSecuritySeverity.Critical,
+            Severity = severity,
             OwaspApiCategory = "API7:2023",
             OwaspTop10Category = "A01:2025",
             CweId = "CWE-918",
@@ -117,8 +117,9 @@ public sealed class SsrfHttpSpyStore
         scope?.RecordFinding(finding);
     }
 
-    private bool TryClassifySsrfTarget(Uri? uri, string rawUri, out string? reason)
+    private bool TryClassifySsrfTarget(Uri? uri, string rawUri, out string? reason, out MSecuritySeverity severity)
     {
+        severity = MSecuritySeverity.Critical;
         bool hasTaint = rawUri.Contains(DbCommandTaintInterceptor.TaintPrefix, StringComparison.OrdinalIgnoreCase);
 
         if (uri is null || !uri.IsAbsoluteUri)
@@ -148,23 +149,26 @@ public sealed class SsrfHttpSpyStore
 
         // Configured downstream microservice BaseUrls (e.g. LlmApiConfigs:BaseUrl) legitimately receive
         // forwarded parameters when properly encoded via Uri.EscapeDataString.
-        // Require EXPLOIT-PROOF evidence on configured downstream authorities to eliminate false positives:
-        //   (1) Delimiter breakout: '?__msec_inj=1' escaped out of a path segment into uri.Query (proves missing Uri.EscapeDataString).
-        //   (2) Unescaped path traversal: raw '../' or '..\\' reached the outbound path without encoding.
+        // Require EXPLOIT-PROOF evidence on configured downstream authorities and calibrate severity by blast radius:
+        //   (1) Unescaped '../' path traversal on configured host -> High (can hit arbitrary internal routes on same host).
+        //   (2) Delimiter breakout '?__msec_inj=1' into uri.Query on configured host -> Medium (query-parameter injection, host unchanged).
+        //   (3) Cross-host / cloud metadata / arbitrary external URL SSRF -> Critical.
         if (_configuredDownstreamAuthorities.Contains(uri.Authority))
         {
-            if (uri.Query.Contains(SsrfHttpSpyHandler.PathEscapeQueryMarker, StringComparison.OrdinalIgnoreCase))
-            {
-                reason = "Downstream path/query injection PROVEN: unescaped delimiter ('?') broke out of path segment into outbound query string (missing Uri.EscapeDataString)";
-                return true;
-            }
-
             if (hasTaint && (rawUri.Contains("/../", StringComparison.Ordinal)
                 || rawUri.Contains("/..\\", StringComparison.Ordinal)
                 || rawUri.EndsWith("/..", StringComparison.Ordinal)
                 || rawUri.Contains("/..?", StringComparison.Ordinal)))
             {
-                reason = "Downstream path traversal PROVEN: unescaped '../' or '..' dot-segment reached internal service URL path";
+                severity = MSecuritySeverity.High;
+                reason = "Downstream path traversal PROVEN on configured host: unescaped '../' dot-segment reached internal service URL path";
+                return true;
+            }
+
+            if (uri.Query.Contains(SsrfHttpSpyHandler.PathEscapeQueryMarker, StringComparison.OrdinalIgnoreCase))
+            {
+                severity = MSecuritySeverity.Medium;
+                reason = "Downstream query injection PROVEN on configured host: unescaped delimiter ('?') broke out of path segment into outbound query string (missing Uri.EscapeDataString)";
                 return true;
             }
 

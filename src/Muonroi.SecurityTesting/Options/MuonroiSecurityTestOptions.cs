@@ -412,4 +412,25 @@ public sealed class MuonroiSecurityTestOptions
     /// <c>AspNetSecurityAudit.RunDeepSimulationAsync</c>.
     /// </summary>
     public bool AutoVirtualizeGrpcDownstreams { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether inbound gRPC server security auditing
+    /// (<c>GrpcServerSecuritySimulationModule</c>, <c>MSEC309</c>–<c>MSEC310</c>) executes during deep runtime simulation.
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableGrpcServerSimulation { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether inbound event/queue consumer security auditing
+    /// (<c>EventConsumerSecuritySimulationModule</c>, <c>MSEC311</c>–<c>MSEC312</c>) executes during deep runtime simulation.
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableEventConsumerSimulation { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether background job execution security auditing
+    /// (<c>BackgroundJobSecuritySimulationModule</c>, <c>MSEC313</c>) executes during deep runtime simulation.
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableBackgroundJobSimulation { get; set; } = true;
 }

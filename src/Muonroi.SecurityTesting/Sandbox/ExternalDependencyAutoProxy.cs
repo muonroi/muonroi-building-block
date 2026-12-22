@@ -329,6 +329,7 @@ public class ExternalDependencyAutoProxy : DispatchProxy
 internal static class ExternalDependencyAutoVirtualizer
 {
     public const string ExternalProxyCallsPropertyKey = "Muonroi.SecurityTesting.ExternalProxyCalls";
+    public const string NeutralizedHostedServiceTypesPropertyKey = "Muonroi.SecurityTesting.NeutralizedHostedServiceTypes";
 
     private static readonly string[] ExternalHostedServiceTokens =
     [
@@ -376,6 +377,8 @@ internal static class ExternalDependencyAutoVirtualizer
 
         ConcurrentQueue<ExternalProxyCallRecord> callLog = new();
         hostProperties[ExternalProxyCallsPropertyKey] = callLog;
+        List<Type> neutralizedHostedServiceTypes = [];
+        hostProperties[NeutralizedHostedServiceTypesPropertyKey] = neutralizedHostedServiceTypes;
 
         int virtualizedCount = 0;
 
@@ -388,12 +391,17 @@ internal static class ExternalDependencyAutoVirtualizer
                 continue;
             }
 
-            string? implName = desc.ImplementationType?.FullName
-                ?? desc.ImplementationInstance?.GetType().FullName
+            Type? implType = desc.ImplementationType ?? desc.ImplementationInstance?.GetType();
+            string? implName = implType?.FullName
                 ?? desc.ImplementationFactory?.Method.DeclaringType?.FullName;
 
             if (IsExternalHostedService(implName))
             {
+                if (implType is not null && !neutralizedHostedServiceTypes.Contains(implType))
+                {
+                    neutralizedHostedServiceTypes.Add(implType);
+                }
+
                 services.RemoveAt(i);
                 virtualizedCount++;
             }

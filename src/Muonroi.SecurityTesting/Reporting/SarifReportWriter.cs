@@ -443,6 +443,15 @@ public sealed class SarifReportWriter
             "A10:2025",
             "CWE-755"),
         CreateRule(
+            MSecurityRuleIds.MSEC307,
+            "BranchGuidedOrCoverageFuzzUnhandledServerError",
+            "IL branch-seeded or coverage-guided fuzz input reached an internal branch that threw an unhandled HTTP 500 or excessive latency.",
+            "Validate boundary, null, negative, and extreme inputs explicitly before invoking domain or database operations, and map downstream faults to 502/503 instead of 500.",
+            "error",
+            "API8:2023",
+            "A10:2025",
+            "CWE-755"),
+        CreateRule(
             MSecurityRuleIds.MSEC308,
             "SecondOrderInjectionOrStoredTaintChaining",
             "Second-order injection or stored taint payload accepted at one API endpoint triggered a SQL, SSRF, template, or PDF sink at a downstream endpoint.",
@@ -450,7 +459,52 @@ public sealed class SarifReportWriter
             "error",
             "API8:2023",
             "A05:2025",
-            "CWE-89")
+            "CWE-89"),
+        CreateRule(
+            MSecurityRuleIds.MSEC309,
+            "GrpcServerBrokenAuthenticationOrTenantIsolation",
+            "Inbound gRPC server method accepted unauthenticated, forged-token, or cross-tenant spoofed metadata requests.",
+            "Protect all non-public gRPC services and methods with [Authorize] or a server-side authentication/authorization interceptor and validate tenant identity from verified credentials rather than untrusted request metadata.",
+            "error",
+            "API1:2023",
+            "A01:2025",
+            "CWE-306"),
+        CreateRule(
+            MSecurityRuleIds.MSEC310,
+            "GrpcServerProtobufFuzzCrashOrStackTraceLeak",
+            "Inbound gRPC server method returned unhandled INTERNAL (13) / HTTP 500 or leaked internal exception details under Protobuf fuzzing or malformed gRPC frames.",
+            "Validate Protobuf request fields explicitly and return StatusCode.InvalidArgument (3) or FailedPrecondition (9) rather than letting unhandled exceptions surface as INTERNAL (13) with internal details.",
+            "error",
+            "API8:2023",
+            "A10:2025",
+            "CWE-755"),
+        CreateRule(
+            MSecurityRuleIds.MSEC311,
+            "EventConsumerPoisonPillCrashOrTenantContextViolation",
+            "Inbound event or queue consumer crashed with an unhandled runtime exception on poison-pill payloads or violated tenant isolation in an ambient-free scope.",
+            "Validate deserialized event payloads defensively to prevent poison-pill partition stalls, avoid relying on HttpContext inside async consumers, and explicitly establish and verify tenant scope before mutating persistent state.",
+            "error",
+            "API8:2023",
+            "A01:2025",
+            "CWE-755"),
+        CreateRule(
+            MSecurityRuleIds.MSEC312,
+            "EventConsumerMissingIdempotencyOnRedelivery",
+            "Inbound event or queue consumer executed duplicate persistent inserts when the same event message was redelivered.",
+            "Implement an idempotent inbox or deduplication store keyed by EventId/MessageId (or unique natural key constraints) so at-least-once broker redeliveries never duplicate business mutations.",
+            "error",
+            "API10:2023",
+            "A04:2025",
+            "CWE-841"),
+        CreateRule(
+            MSecurityRuleIds.MSEC313,
+            "BackgroundJobTenantIsolationOrIdempotencyDefect",
+            "Background job crashed without HttpContext, mutated multi-tenant data without tenant filtering, or duplicated business inserts across consecutive executions.",
+            "Design background jobs to run cleanly without HttpContext, iterate or filter explicitly per tenant when touching multi-tenant entities, catch transient downstream errors cleanly, and ensure idempotency across overlapping or repeated triggers.",
+            "error",
+            "API8:2023",
+            "A01:2025",
+            "CWE-664")
     ];
 
     private static SarifReportingDescriptor CreateRule(

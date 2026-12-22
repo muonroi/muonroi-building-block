@@ -215,6 +215,20 @@ public sealed class SecurityAuditOrchestrator
             flowTranscripts = capturedTranscripts;
         }
 
+        // Count unhandled application 5xx crashes observed across deep simulation modules as well as boundary probes
+        // so Coverage.UnhandledServerErrors stays consistent with reported runtime crash findings.
+        int simulationUnhandled5xx = allFindings.Count(static f =>
+            f.IsRuntimeFinding
+            && !f.IsSuppressedByBaseline
+            && (f.Severity is MSecuritySeverity.High or MSecuritySeverity.Critical)
+            && ((string.Equals(f.RuleId, MSecurityRuleIds.MSEC307, StringComparison.OrdinalIgnoreCase)
+                 && (f.Evidence?.Contains("Cause=ApplicationUnhandledError", StringComparison.OrdinalIgnoreCase) ?? false))
+                || (string.Equals(f.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                    && (f.Message?.Contains("HTTP 5", StringComparison.OrdinalIgnoreCase) ?? false))
+                || (string.Equals(f.RuleId, MSecurityRuleIds.MSEC310, StringComparison.OrdinalIgnoreCase)
+                    && (f.Evidence?.Contains("Cause=ApplicationUnhandledError", StringComparison.OrdinalIgnoreCase) ?? false))));
+        unhandledServerErrors += simulationUnhandled5xx;
+
         MSecurityAuditReport report = new()
         {
             Graph = graph,
@@ -509,6 +523,9 @@ public sealed class SecurityAuditOrchestrator
         AddModuleIfUnique(new CoverageGuidedFuzzEngine(effectiveOptions));
         AddModuleIfUnique(new CombinatorialFlowMatrixRunner(effectiveOptions));
         AddModuleIfUnique(new InsideOutDifferentialOracle(effectiveOptions));
+        AddModuleIfUnique(new GrpcServerSecuritySimulationModule(effectiveOptions));
+        AddModuleIfUnique(new EventConsumerSecuritySimulationModule(effectiveOptions));
+        AddModuleIfUnique(new BackgroundJobSecuritySimulationModule(effectiveOptions));
 
         foreach (ISecurityDeepSimulationModule customModule in effectiveOptions.CustomSimulationModules)
         {
