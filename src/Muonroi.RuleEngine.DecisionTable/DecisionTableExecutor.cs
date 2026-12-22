@@ -15,10 +15,16 @@ namespace Muonroi.RuleEngine.DecisionTable;
 /// supplied, <see cref="RuleExecutionLimits.Default"/> applies.
 /// </param>
 /// <param name="options">Optional engine options carrying configured limits.</param>
+/// <param name="idempotencyStore">
+/// Optional idempotency store for the unified options overload. DI registers
+/// a singleton so keys dedupe across requests; a manually constructed
+/// executor dedupes within its own lifetime.
+/// </param>
 public sealed class DecisionTableExecutor(
     IFeelCellEvaluator? feelEvaluator = null,
     RuleExecutionLimits? limits = null,
-    IOptions<DecisionTableEngineOptions>? options = null)
+    IOptions<DecisionTableEngineOptions>? options = null,
+    IRuleIdempotencyStore? idempotencyStore = null)
     : IDecisionTableExecutor, IDecisionExecutor<DecisionTableExecutionRequest>
 {
     private readonly IFeelCellEvaluator _feelEvaluator =
@@ -26,6 +32,9 @@ public sealed class DecisionTableExecutor(
 
     private readonly RuleExecutionLimits _limits =
         limits ?? options?.Value.ExecutionLimits ?? RuleExecutionLimits.Default;
+
+    private readonly IRuleIdempotencyStore _idempotencyStore =
+        idempotencyStore ?? new InMemoryDecisionIdempotencyStore();
 
     /// <inheritdoc/>
     public string Source => "Muonroi.RuleEngine.DecisionTable.DecisionTableExecutor";
@@ -50,11 +59,12 @@ public sealed class DecisionTableExecutor(
         IReadOnlyDictionary<string, object?> inputFacts,
         CancellationToken cancellationToken = default)
     {
-        return Task.FromResult(ExecuteCore(table, inputFacts, collectTrace: false, cancellationToken));
+        return Task.FromResult(ExecuteCore(
+            table, inputFacts, collectTrace: false, _limits, returnErrorsAsResult: false, cancellationToken));
     }
 
     /// <summary>
-    /// Evaluates the decision table like <see cref="ExecuteAsync"/> and additionally
+    /// Evaluates the decision table like <see cref="ExecuteAsync(DecisionTableModel, IReadOnlyDictionary{string, object?}, CancellationToken)"/> and additionally
     /// populates <see cref="DecisionTableExecutionResult.Trace"/>: one node per row
     /// (applied / not-applied with the first failing condition / skipped when disabled
     /// or matched-but-not-selected by the hit policy), condition children per evaluated
@@ -71,7 +81,97 @@ public sealed class DecisionTableExecutor(
         IReadOnlyDictionary<string, object?> inputFacts,
         CancellationToken cancellationToken = default)
     {
-        return Task.FromResult(ExecuteCore(table, inputFacts, collectTrace: true, cancellationToken));
+        return Task.FromResult(ExecuteCore(
+            table, inputFacts, collectTrace: true, _limits, returnErrorsAsResult: false, cancellationToken));
+    }
+
+    /// <inheritdoc/>
+    public async Task<DecisionTableExecutionResult> ExecuteWithTraceAsync(
+        DecisionTableModel table,
+        IReadOnlyDictionary<string, object?> inputFacts,
+        DecisionExecutionOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        MGuard.NotNull(table);
+        MGuard.NotNull(inputFacts);
+        MGuard.NotNull(options);
+        options.Limits?.Validate();
+        RuleExecutionLimits limits = options.Limits ?? _limits;
+
+        DecisionTableExecutionResult RunOnce(CancellationToken token) => ExecuteCore(
+            table, inputFacts, collectTrace: true, limits, returnErrorsAsResult: true, token);
+
+        if (string.IsNullOrWhiteSpace(options.IdempotencyKey))
+        {
+            return RunOnce(cancellationToken);
+        }
+
+        string scopedKey =
+            $"exec-trace-table|{Source}|{table.Id}|{table.Version}|{options.IdempotencyKey}";
+        try
+        {
+            RuleIdempotencyOutcome<DecisionTableExecutionResult> outcome =
+                await _idempotencyStore.ExecuteOnceAsync(
+                    scopedKey,
+                    token =>
+                    {
+                        DecisionTableExecutionResult result = RunOnce(token);
+                        if (result.Trace?.Root.Metadata.ContainsKey(
+                                IdempotentDecisionExecution.ErrorKindMetadataKey) == true)
+                        {
+                            // Error/limit results are returned to every
+                            // waiting caller but never stored: retry re-runs.
+                            throw new NonCacheableTableResultException(result);
+                        }
+
+                        return Task.FromResult(result);
+                    },
+                    clone: CloneResult,
+                    cancellationToken).ConfigureAwait(false);
+            return WithReplayed(outcome.Result, outcome.WasReplayed);
+        }
+        catch (NonCacheableTableResultException failed)
+        {
+            return WithReplayed(CloneResult(failed.Result), wasReplayed: false);
+        }
+    }
+
+    private static DecisionTableExecutionResult WithReplayed(
+        DecisionTableExecutionResult result, bool wasReplayed) => new()
+    {
+        Matched = result.Matched,
+        Outputs = result.Outputs,
+        HitPolicy = result.HitPolicy,
+        EvaluationTime = result.EvaluationTime,
+        MatchedRowIds = result.MatchedRowIds,
+        Trace = result.Trace,
+        WasReplayed = wasReplayed
+    };
+
+    private static DecisionTableExecutionResult CloneResult(DecisionTableExecutionResult result) => new()
+    {
+        Matched = result.Matched,
+        Outputs = [.. result.Outputs.Select(row => new DecisionTableOutputRow
+        {
+            RowId = row.RowId,
+            Outputs = new Dictionary<string, object?>(row.Outputs, StringComparer.OrdinalIgnoreCase)
+        })],
+        HitPolicy = result.HitPolicy,
+        EvaluationTime = result.EvaluationTime,
+        MatchedRowIds = [.. result.MatchedRowIds],
+        Trace = result.Trace?.DeepCopy(),
+        WasReplayed = result.WasReplayed
+    };
+
+    /// <summary>Carries a non-cacheable table result out of the idempotency store without storing it.</summary>
+    private sealed class NonCacheableTableResultException(DecisionTableExecutionResult result)
+        : MException(
+            "RuleEngine:DecisionExecutionFailed",
+            result.Trace?.Root.Reason ?? "Decision table execution failed.",
+            MExceptionCategory.Infrastructure,
+            500)
+    {
+        public DecisionTableExecutionResult Result { get; } = result;
     }
 
     /// <inheritdoc/>
@@ -108,80 +208,199 @@ public sealed class DecisionTableExecutor(
         return new DecisionExecutionResult(true, facts, MGuard.NotNull(result.Trace), []);
     }
 
+    /// <inheritdoc/>
+    public async Task<DecisionExecutionResult> ExecuteAsync(
+        DecisionTableExecutionRequest context,
+        DecisionExecutionOptions options,
+        IReadOnlyDictionary<string, object?>? initialFacts = null,
+        CancellationToken cancellationToken = default)
+    {
+        MGuard.NotNull(context);
+        MGuard.NotNull(options);
+        Dictionary<string, object?> inputs = new(context.InputFacts, StringComparer.OrdinalIgnoreCase);
+        if (initialFacts is not null)
+        {
+            foreach ((string key, object? value) in initialFacts)
+            {
+                inputs[key] = value;
+            }
+        }
+
+        string scopedKey =
+            $"exec-trace-table-decision|{Source}|{context.Table.Id}|{context.Table.Version}|{options.IdempotencyKey}";
+        return await IdempotentDecisionExecution.ExecuteAsync(
+            _idempotencyStore,
+            scopedKey,
+            options,
+            async token =>
+            {
+                // Inner run carries limits but no key: the helper owns
+                // idempotency for this entry point's scope.
+                DecisionTableExecutionResult result = await ExecuteWithTraceAsync(
+                    context.Table, inputs,
+                    new DecisionExecutionOptions { Limits = options.Limits }, token)
+                    .ConfigureAwait(false);
+                FactBag facts = new();
+                foreach ((string key, object? value) in inputs)
+                {
+                    facts.Set<object?>(key, value);
+                }
+
+                foreach (DecisionTableOutputRow outputRow in result.Outputs)
+                {
+                    foreach ((string key, object? value) in outputRow.Outputs)
+                    {
+                        facts.Set<object?>(key, value);
+                    }
+                }
+
+                bool errored = result.Trace?.Root.Metadata.ContainsKey(
+                    IdempotentDecisionExecution.ErrorKindMetadataKey) == true;
+                return new DecisionExecutionResult(
+                    !errored,
+                    facts,
+                    MGuard.NotNull(result.Trace),
+                    errored ? [MGuard.NotNull(result.Trace).Root.Reason ?? "Decision table execution failed."] : []);
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
     private DecisionTableExecutionResult ExecuteCore(
         DecisionTableModel table,
         IReadOnlyDictionary<string, object?> inputFacts,
         bool collectTrace,
+        RuleExecutionLimits limits,
+        bool returnErrorsAsResult,
         CancellationToken cancellationToken)
     {
         MGuard.NotNull(table);
         MGuard.NotNull(inputFacts);
-        cancellationToken.ThrowIfCancellationRequested();
-        _limits.Validate();
-
-        if (_limits.MaxFacts is { } maxFacts && inputFacts.Count > maxFacts)
-        {
-            throw new RuleExecutionLimitExceededException(
-                RuleExecutionLimitKind.MaxFacts, maxFacts.ToString(CultureInfo.InvariantCulture),
-                inputFacts.Count.ToString(CultureInfo.InvariantCulture));
-        }
-
         DateTimeOffset startedAt = DateTimeOffset.UtcNow;
         Stopwatch stopwatch = Stopwatch.StartNew();
         List<RowEvaluation> evaluations = [];
-        StepCounter steps = new(_limits, stopwatch);
-        List<(DecisionTableRow Row, IReadOnlyDictionary<string, object?> Outputs)> matchedRows = [];
-
-        foreach (DecisionTableRow row in table.Rows.OrderBy(x => x.Order))
+        List<DecisionTableRow> orderedRows = [.. table.Rows.OrderBy(x => x.Order)];
+        int nextRowIndex = 0;
+        DecisionTableRow? currentRow = null;
+        List<ConditionEvaluation> currentConditions = [];
+        DateTimeOffset currentRowStartedAt = startedAt;
+        try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            steps.CheckTimeout();
-            if (!row.IsEnabled)
+            limits.Validate();
+
+            if (limits.MaxFacts is { } maxFacts && inputFacts.Count > maxFacts)
             {
-                if (collectTrace)
+                throw new RuleExecutionLimitExceededException(
+                    RuleExecutionLimitKind.MaxFacts, maxFacts.ToString(CultureInfo.InvariantCulture),
+                    inputFacts.Count.ToString(CultureInfo.InvariantCulture));
+            }
+
+            StepCounter steps = new(limits, stopwatch);
+            List<(DecisionTableRow Row, IReadOnlyDictionary<string, object?> Outputs)> matchedRows = [];
+
+            for (int rowIndex = 0; rowIndex < orderedRows.Count; rowIndex++)
+            {
+                nextRowIndex = rowIndex;
+                DecisionTableRow row = orderedRows[rowIndex];
+                cancellationToken.ThrowIfCancellationRequested();
+                steps.CheckTimeout();
+                if (!row.IsEnabled)
                 {
-                    evaluations.Add(new RowEvaluation(row, Matched: false, Outputs: null, Conditions: [],
-                        DateTimeOffset.UtcNow, TimeSpan.Zero, Disabled: true));
+                    if (collectTrace)
+                    {
+                        evaluations.Add(new RowEvaluation(row, Matched: false, Outputs: null, Conditions: [],
+                            DateTimeOffset.UtcNow, TimeSpan.Zero, Disabled: true));
+                    }
+
+                    nextRowIndex = rowIndex + 1;
+                    continue;
                 }
 
-                continue;
+                DateTimeOffset rowStartedAt = DateTimeOffset.UtcNow;
+                currentRow = row;
+                currentRowStartedAt = rowStartedAt;
+                Stopwatch rowStopwatch = Stopwatch.StartNew();
+                List<ConditionEvaluation> conditions = [];
+                currentConditions = conditions;
+                bool matched = IsMatch(table, row, inputFacts, steps, collectTrace ? conditions : null);
+                IReadOnlyDictionary<string, object?>? outputs =
+                    matched ? BuildOutputs(table, row, inputFacts, steps) : null;
+                rowStopwatch.Stop();
+                if (matched)
+                {
+                    matchedRows.Add((row, MGuard.NotNull(outputs)));
+                }
+
+                if (collectTrace)
+                {
+                    evaluations.Add(new RowEvaluation(row, matched, outputs, conditions,
+                        rowStartedAt, rowStopwatch.Elapsed, Disabled: false));
+                }
+
+                nextRowIndex = rowIndex + 1;
+                currentRow = null;
             }
 
-            DateTimeOffset rowStartedAt = DateTimeOffset.UtcNow;
-            Stopwatch rowStopwatch = Stopwatch.StartNew();
-            List<ConditionEvaluation> conditions = [];
-            bool matched = IsMatch(table, row, inputFacts, steps, collectTrace ? conditions : null);
-            IReadOnlyDictionary<string, object?>? outputs =
-                matched ? BuildOutputs(table, row, inputFacts, steps) : null;
-            rowStopwatch.Stop();
-            if (matched)
-            {
-                matchedRows.Add((row, MGuard.NotNull(outputs)));
-            }
+            (IReadOnlyList<string> matchedRowIds, IReadOnlyList<DecisionTableOutputRow> selectedOutputs) =
+                SelectByHitPolicy(table, matchedRows);
 
-            if (collectTrace)
+            stopwatch.Stop();
+
+            return new DecisionTableExecutionResult
             {
-                evaluations.Add(new RowEvaluation(row, matched, outputs, conditions,
-                    rowStartedAt, rowStopwatch.Elapsed, Disabled: false));
-            }
+                Matched = matchedRowIds.Count > 0,
+                HitPolicy = table.HitPolicy,
+                EvaluationTime = stopwatch.Elapsed,
+                MatchedRowIds = matchedRowIds,
+                Outputs = selectedOutputs,
+                Trace = collectTrace
+                    ? BuildTrace(table, inputFacts, evaluations, matchedRowIds, selectedOutputs, startedAt, stopwatch.Elapsed)
+                    : null
+            };
         }
-
-        (IReadOnlyList<string> matchedRowIds, IReadOnlyList<DecisionTableOutputRow> selectedOutputs) =
-            SelectByHitPolicy(table, matchedRows);
-
-        stopwatch.Stop();
-
-        return new DecisionTableExecutionResult
+        catch (Exception ex) when (returnErrorsAsResult && collectTrace
+                                   && !cancellationToken.IsCancellationRequested)
         {
-            Matched = matchedRowIds.Count > 0,
-            HitPolicy = table.HitPolicy,
-            EvaluationTime = stopwatch.Elapsed,
-            MatchedRowIds = matchedRowIds,
-            Outputs = selectedOutputs,
-            Trace = collectTrace
-                ? BuildTrace(table, inputFacts, evaluations, matchedRowIds, selectedOutputs, startedAt, stopwatch.Elapsed)
-                : null
-        };
+            // Unified path: error/limit/timeout (incl. hit-policy violations)
+            // returns a non-matched result whose trace shows rows evaluated
+            // so far, the rest skipped, and an Error root with errorKind;
+            // the caller layer does not cache it, so a retry re-runs.
+            stopwatch.Stop();
+            string errorKind = ex is RuleExecutionLimitExceededException limit
+                ? (limit.Kind == RuleExecutionLimitKind.Timeout
+                    ? IdempotentDecisionExecution.TimeoutErrorKind
+                    : IdempotentDecisionExecution.LimitExceededErrorKind)
+                : IdempotentDecisionExecution.ExecutionErrorKind;
+            int firstSkippedIndex = nextRowIndex;
+            if (currentRow is not null && evaluations.All(e => e.Row.Id != currentRow.Id))
+            {
+                // Aborted mid-row (e.g. step limit): keep the conditions that
+                // were evaluated so the trace shows how far the row got.
+                evaluations.Add(new RowEvaluation(currentRow, Matched: false, Outputs: null,
+                    currentConditions, currentRowStartedAt, stopwatch.Elapsed, Disabled: false,
+                    SkipReason: $"Execution aborted while evaluating this row: {ex.Message}"));
+                firstSkippedIndex = nextRowIndex + 1;
+            }
+
+            for (int i = firstSkippedIndex; i < orderedRows.Count; i++)
+            {
+                evaluations.Add(new RowEvaluation(orderedRows[i], Matched: false, Outputs: null,
+                    Conditions: [], DateTimeOffset.UtcNow, TimeSpan.Zero, Disabled: false,
+                    SkipReason: $"Execution aborted before this row was evaluated: {ex.Message}"));
+            }
+
+            return new DecisionTableExecutionResult
+            {
+                Matched = false,
+                HitPolicy = table.HitPolicy,
+                EvaluationTime = stopwatch.Elapsed,
+                MatchedRowIds = [],
+                Outputs = [],
+                Trace = BuildTrace(
+                    table, inputFacts, evaluations, [], [], startedAt, stopwatch.Elapsed,
+                    errorKind, ex.Message)
+            };
+        }
     }
 
     private DecisionTrace BuildTrace(
@@ -191,7 +410,9 @@ public sealed class DecisionTableExecutor(
         IReadOnlyList<string> matchedRowIds,
         IReadOnlyList<DecisionTableOutputRow> selectedOutputs,
         DateTimeOffset startedAt,
-        TimeSpan duration)
+        TimeSpan duration,
+        string? errorKind = null,
+        string? errorMessage = null)
     {
         // Aggregation hit policies return one synthetic output row while
         // MatchedRowIds lists every contributing row; a row node is
@@ -213,15 +434,23 @@ public sealed class DecisionTableExecutor(
             Code = table.Id,
             Name = table.Name,
             Kind = TraceNodeKind.DecisionTable,
-            Outcome = matchedRowIds.Count > 0 ? TraceOutcome.Applied : TraceOutcome.NotApplied,
-            Reason = matchedRowIds.Count > 0
-                ? $"Hit policy {table.HitPolicy} selected row(s): {string.Join(", ", matchedRowIds)}."
-                : "No row matched.",
+            Outcome = errorKind is not null
+                ? TraceOutcome.Error
+                : matchedRowIds.Count > 0 ? TraceOutcome.Applied : TraceOutcome.NotApplied,
+            Reason = errorKind is not null
+                ? errorMessage
+                : matchedRowIds.Count > 0
+                    ? $"Hit policy {table.HitPolicy} selected row(s): {string.Join(", ", matchedRowIds)}."
+                    : "No row matched.",
             StartedAt = startedAt,
             Duration = duration,
             Changes = DecisionTraceDiff.Compute(inputFacts, merged)
         };
         root.SetMetadata("hitPolicy", table.HitPolicy.ToString());
+        if (errorKind is not null)
+        {
+            root.SetMetadata(IdempotentDecisionExecution.ErrorKindMetadataKey, errorKind);
+        }
         root.SetMetadata("version", table.Version.ToString(CultureInfo.InvariantCulture));
 
         foreach (RowEvaluation evaluation in evaluations)
@@ -247,7 +476,12 @@ public sealed class DecisionTableExecutor(
         TraceOutcome outcome;
         string reason;
         IReadOnlyList<TraceValueChange> changes = [];
-        if (evaluation.Disabled)
+        if (evaluation.SkipReason is not null)
+        {
+            outcome = TraceOutcome.Skipped;
+            reason = evaluation.SkipReason;
+        }
+        else if (evaluation.Disabled)
         {
             outcome = TraceOutcome.Skipped;
             reason = "Row is disabled.";
@@ -577,5 +811,6 @@ public sealed class DecisionTableExecutor(
         List<ConditionEvaluation> Conditions,
         DateTimeOffset StartedAt,
         TimeSpan Duration,
-        bool Disabled);
+        bool Disabled,
+        string? SkipReason = null);
 }

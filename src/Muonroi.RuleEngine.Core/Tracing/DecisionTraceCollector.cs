@@ -18,6 +18,20 @@ internal sealed class DecisionTraceCollector(string source, string rootCode)
     /// <summary>Optional root-level reason (e.g. quota rejection before any rule ran).</summary>
     public string? RootReason { get; set; }
 
+    /// <summary>
+    /// Optional root outcome override (e.g. <see cref="TraceOutcome.Error"/>
+    /// when a limit/timeout aborted the run). Defaults to applied/failed
+    /// from the result's success flag.
+    /// </summary>
+    public TraceOutcome? RootOutcome { get; set; }
+
+    private readonly Dictionary<string, string> _rootMetadata = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Stamps a metadata entry on the root node (e.g. <c>errorKind</c>).</summary>
+    /// <param name="key">Metadata key.</param>
+    /// <param name="value">Metadata value.</param>
+    public void SetRootMetadata(string key, string value) => _rootMetadata[key] = value;
+
     /// <summary>Records the facts the run started from, for root-level before/after changes.</summary>
     /// <param name="initialFacts">Snapshot of seeded facts.</param>
     public void Begin(IReadOnlyDictionary<string, object?> initialFacts) => _initialFacts = initialFacts;
@@ -40,13 +54,17 @@ internal sealed class DecisionTraceCollector(string source, string rootCode)
         {
             Code = rootCode,
             Kind = TraceNodeKind.Execution,
-            Outcome = result.IsSuccess ? TraceOutcome.Applied : TraceOutcome.Failed,
+            Outcome = RootOutcome ?? (result.IsSuccess ? TraceOutcome.Applied : TraceOutcome.Failed),
             Reason = RootReason ?? (result.IsSuccess ? null : string.Join("; ", result.Errors)),
             StartedAt = StartedAt,
             Duration = _stopwatch.Elapsed,
             Changes = DecisionTraceDiff.Compute(_initialFacts, result.Facts.AsReadOnly())
         };
         root.SetMetadata("executionMode", result.ExecutionMode.ToString());
+        foreach ((string key, string value) in _rootMetadata)
+        {
+            root.SetMetadata(key, value);
+        }
         foreach (TraceNode node in _nodes)
         {
             root.AddChild(node);

@@ -20,7 +20,7 @@ public sealed record RuleIdempotencyOutcome<T>(T Result, bool WasReplayed);
 /// </summary>
 /// <remarks>
 /// The bundled in-memory implementation
-/// (<c>Muonroi.RuleEngine.Core.Execution.InMemoryRuleIdempotencyStore</c>)
+/// (<see cref="InMemoryDecisionIdempotencyStore"/>)
 /// covers single-process hosts. Multi-instance hosts should register a
 /// shared-store implementation (database/Redis) behind this interface; the
 /// orchestrator only depends on the interface.

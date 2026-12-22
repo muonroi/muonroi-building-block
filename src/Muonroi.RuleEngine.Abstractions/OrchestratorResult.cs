@@ -27,6 +27,14 @@ public sealed record OrchestratorResult(
     public DecisionTrace? Trace { get; init; }
 
     /// <summary>
+    /// <c>true</c> when this result was replayed from the idempotency store
+    /// instead of being executed by this call. Only set by traced/idempotent
+    /// execution paths that report replay; plain execution reports
+    /// <c>false</c>.
+    /// </summary>
+    public bool WasReplayed { get; init; }
+
+    /// <summary>
     /// Creates a successful result.
     /// </summary>
     /// <param name="executionMode">The execution mode used for the run.</param>

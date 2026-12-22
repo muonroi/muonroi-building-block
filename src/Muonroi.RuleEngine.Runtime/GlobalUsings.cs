@@ -71,3 +71,4 @@ global using Muonroi.RuleEngine.Abstractions.Rules;
 global using Muonroi.RuleEngine.Abstractions.Models;
 global using Muonroi.Core.Abstractions.Diagnostics;
 global using Microsoft.AspNetCore.Mvc;
+global using Muonroi.RuleEngine.Abstractions.Execution;

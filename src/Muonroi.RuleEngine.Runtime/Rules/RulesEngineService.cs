@@ -16,8 +16,14 @@ public sealed class RulesEngineService(
     ISystemExecutionContextAccessor? executionContextAccessor = null,
     RuleGraphParser? graphParser = null,
     IMLog<RulesEngineService>? log = null,
-    MRuleContextJsonRegistry? contextRegistry = null)
+    MRuleContextJsonRegistry? contextRegistry = null,
+    IRuleIdempotencyStore? idempotencyStore = null)
 {
+    private readonly IRuleIdempotencyStore _idempotencyStore =
+        idempotencyStore
+        ?? serviceProvider?.GetService<IRuleIdempotencyStore>()
+        ?? new InMemoryDecisionIdempotencyStore();
+
     private readonly ReSettings _settings = settings ?? new ReSettings();
     private readonly ILicenseGuard? _licenseGuard = licenseGuard;
     private readonly IRuleSetRuntimeCache? _runtimeCache = runtimeCache;
@@ -217,9 +223,14 @@ public sealed class RulesEngineService(
     /// and additionally populates <see cref="OrchestratorResult.Trace"/> with the decision
     /// explanation tree. Flow-graph and code-based workflows produce the full per-rule
     /// tree from the Core orchestrator (including nested decision-table/sub-flow children);
-    /// the legacy Microsoft RulesEngine path cannot observe per-rule outcomes, so it
-    /// returns a root-only trace stating that limitation. A missing workflow returns a
-    /// skipped root node, mirroring the empty-success plain behavior.
+    /// the legacy Microsoft RulesEngine path produces one node per rule (applied /
+    /// not-applied with the deciding expression / skipped when disabled / error with the
+    /// exception message, nested operator children, action-output fact changes) from the
+    /// engine's per-rule results — only per-rule timing is unobservable there, so legacy
+    /// rule nodes carry zero duration and the root carries the total. Legacy rule errors
+    /// are reported in the result instead of thrown on this traced path (plain execution
+    /// keeps throwing). A missing workflow returns a skipped root node, mirroring the
+    /// empty-success plain behavior.
     /// </summary>
     /// <typeparam name="TContext">Type of the execution context.</typeparam>
     /// <param name="workflowName">Workflow name.</param>
@@ -227,11 +238,131 @@ public sealed class RulesEngineService(
     /// <param name="initialFacts">Optional initial facts seeded into the FactBag before rule execution.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The orchestrator result with the explanation trace populated.</returns>
-    public async Task<OrchestratorResult> ExecuteWithTraceAsync<TContext>(
+    public Task<OrchestratorResult> ExecuteWithTraceAsync<TContext>(
         string workflowName,
         TContext context,
         IReadOnlyDictionary<string, object?>? initialFacts = null,
         CancellationToken cancellationToken = default)
+        => ExecuteWithTraceCoreAsync(workflowName, context, initialFacts, limits: null, cancellationToken);
+
+    /// <summary>
+    /// Unified traced execution in one call: idempotency key and resource-limit
+    /// overrides from <paramref name="options"/>, plus the
+    /// <see cref="OrchestratorResult.Trace"/> explanation tree. With an
+    /// idempotency key, concurrent duplicates execute exactly once and later
+    /// duplicates replay an isolated copy of the stored result (same trace id,
+    /// <see cref="OrchestratorResult.WasReplayed"/> set) without re-running
+    /// the workflow. Executions that error or breach a limit (including
+    /// timeout) are returned as a failed result whose trace root is
+    /// <see cref="TraceOutcome.Error"/> with the reason and an
+    /// <c>errorKind</c> metadata entry, and are not stored, so a retry with
+    /// the same key re-runs. Caller cancellation still throws.
+    /// </summary>
+    /// <typeparam name="TContext">Type of the execution context.</typeparam>
+    /// <param name="workflowName">Workflow name.</param>
+    /// <param name="context">The context carrying data for rule evaluation.</param>
+    /// <param name="initialFacts">Optional initial facts seeded into the FactBag before rule execution.</param>
+    /// <param name="options">Idempotency key and resource-limit overrides for this call.</param>
+    /// <param name="cancellationToken">Cancellation token (cancels this caller's wait).</param>
+    /// <returns>The orchestrator result with trace and replay metadata populated.</returns>
+    public async Task<OrchestratorResult> ExecuteWithTraceAsync<TContext>(
+        string workflowName,
+        TContext context,
+        IReadOnlyDictionary<string, object?>? initialFacts,
+        DecisionExecutionOptions options,
+        CancellationToken cancellationToken = default)
+    {
+        DecisionExecutionResult result = await ExecuteAsync(
+            workflowName, context, options, initialFacts, cancellationToken).ConfigureAwait(false);
+        ExecutionMode mode = result.Trace.Root.Metadata.TryGetValue("executionMode", out string? modeName)
+                             && Enum.TryParse(modeName, out ExecutionMode parsed)
+            ? parsed
+            : ExecutionMode.AllOrNothing;
+        return new OrchestratorResult(
+            result.IsSuccess,
+            mode,
+            result.Facts,
+            result.RuleResults ?? new Dictionary<string, RuleResult>(StringComparer.OrdinalIgnoreCase),
+            result.Errors,
+            result.CompensationErrors ?? [])
+        {
+            Trace = result.Trace,
+            WasReplayed = result.WasReplayed
+        };
+    }
+
+    /// <summary>
+    /// Unified execution returning the cross-engine
+    /// <see cref="DecisionExecutionResult"/> shape; see
+    /// <see cref="ExecuteWithTraceAsync{TContext}(string, TContext, IReadOnlyDictionary{string, object?}?, DecisionExecutionOptions, CancellationToken)"/>
+    /// for the idempotency/limit/error semantics.
+    /// </summary>
+    /// <typeparam name="TContext">Type of the execution context.</typeparam>
+    /// <param name="workflowName">Workflow name.</param>
+    /// <param name="context">The context carrying data for rule evaluation.</param>
+    /// <param name="options">Idempotency key and resource-limit overrides for this call.</param>
+    /// <param name="initialFacts">Optional initial facts seeded into the FactBag before rule execution.</param>
+    /// <param name="cancellationToken">Cancellation token (cancels this caller's wait).</param>
+    /// <returns>Unified execution result including the trace and replay metadata.</returns>
+    public async Task<DecisionExecutionResult> ExecuteAsync<TContext>(
+        string workflowName,
+        TContext context,
+        DecisionExecutionOptions options,
+        IReadOnlyDictionary<string, object?>? initialFacts = null,
+        CancellationToken cancellationToken = default)
+    {
+        MGuard.NotNull(options);
+        string scopedKey =
+            $"exec-trace-workflow|{LegacyWorkflowTraceBuilder.Source}|{ResolveTenantId()}|{workflowName}|{typeof(TContext).FullName}|{options.IdempotencyKey}";
+        return await IdempotentDecisionExecution.ExecuteAsync(
+            _idempotencyStore,
+            scopedKey,
+            options,
+            async token =>
+            {
+                DateTimeOffset startedAt = DateTimeOffset.UtcNow;
+                Stopwatch stopwatch = Stopwatch.StartNew();
+                try
+                {
+                    OrchestratorResult result = await ExecuteWithTraceCoreAsync(
+                        workflowName, context, initialFacts, options.Limits, token)
+                        .ConfigureAwait(false);
+                    return new DecisionExecutionResult(
+                        result.IsSuccess,
+                        result.Facts,
+                        MGuard.NotNull(result.Trace),
+                        result.Errors,
+                        result.RuleResults,
+                        result.CompensationErrors);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    // Rejected before a trace could be built (license, store
+                    // load, invalid definition): still return an error trace.
+                    stopwatch.Stop();
+                    string errorKind = ex is RuleExecutionLimitExceededException limit
+                        ? (limit.Kind == RuleExecutionLimitKind.Timeout
+                            ? IdempotentDecisionExecution.TimeoutErrorKind
+                            : IdempotentDecisionExecution.LimitExceededErrorKind)
+                        : IdempotentDecisionExecution.ExecutionErrorKind;
+                    return IdempotentDecisionExecution.FailureResult(
+                        LegacyWorkflowTraceBuilder.Source, workflowName, errorKind, ex.Message,
+                        startedAt: startedAt, duration: stopwatch.Elapsed);
+                }
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<OrchestratorResult> ExecuteWithTraceCoreAsync<TContext>(
+        string workflowName,
+        TContext context,
+        IReadOnlyDictionary<string, object?>? initialFacts,
+        RuleExecutionLimits? limits,
+        CancellationToken cancellationToken)
     {
         EnsureRuleEngineFeature();
         DateTimeOffset startedAt = DateTimeOffset.UtcNow;
@@ -255,7 +386,7 @@ public sealed class RulesEngineService(
         {
             return await ExecuteFlowGraphWithResultAsync(
                 workflowName, json, context, initialFacts, cancellationToken,
-                traceSink: static _ => { });
+                traceSink: static _ => { }, limits: limits);
         }
 
         CachedWorkflowDefinition definition = GetOrCreateWorkflowDefinition(tenantId, workflowName, json);
@@ -264,22 +395,114 @@ public sealed class RulesEngineService(
         {
             return await ExecuteCodeWorkflowWithResultAsync(
                 codes, context, definition.ExecutionMode, cancellationToken,
-                traceSink: static _ => { });
+                traceSink: static _ => { }, initialFacts: initialFacts, limits: limits);
         }
 
         Workflow[] workflows = definition.LegacyWorkflows ?? [];
-        FactBag facts = await ExecuteLegacyWorkflowAsync(workflowName, workflows, context);
-        stopwatch.Stop();
-        return OrchestratorResult.Success(
+        return await ExecuteLegacyWorkflowWithTraceAsync(
+            workflowName, workflows, context,
             definition.ExecutionMode ?? ExecutionMode.AllOrNothing,
-            facts,
-            new Dictionary<string, RuleResult>(StringComparer.OrdinalIgnoreCase)) with
+            initialFacts, limits, startedAt, stopwatch, cancellationToken);
+    }
+
+    // Legacy Microsoft RulesEngine execution with the full per-rule trace.
+    // Limits are enforced around the engine call: step/expression/fact limits
+    // are pre-checked against the declared workflow, the timeout bounds the
+    // wait (the engine itself takes no cancellation token, so a timed-out
+    // execution may finish in the background — its result is discarded).
+    private async Task<OrchestratorResult> ExecuteLegacyWorkflowWithTraceAsync<TContext>(
+        string workflowName,
+        Workflow[] workflows,
+        TContext context,
+        ExecutionMode executionMode,
+        IReadOnlyDictionary<string, object?>? initialFacts,
+        RuleExecutionLimits? limits,
+        DateTimeOffset startedAt,
+        Stopwatch stopwatch,
+        CancellationToken cancellationToken)
+    {
+        RuleExecutionLimits effectiveLimits = limits ?? RuleExecutionLimits.Default;
+        try
         {
-            Trace = SynthesizeTrace(workflowName, TraceOutcome.Applied,
-                "Legacy Microsoft RulesEngine path: per-rule outcomes are not observable, root-only trace.",
-                startedAt, stopwatch.Elapsed,
-                DecisionTraceDiff.Compute(new Dictionary<string, object?>(), facts.AsReadOnly()))
-        };
+            effectiveLimits.Validate();
+            if (effectiveLimits.MaxFacts is { } maxFacts && (initialFacts?.Count ?? 0) > maxFacts)
+            {
+                throw new RuleExecutionLimitExceededException(
+                    RuleExecutionLimitKind.MaxFacts,
+                    maxFacts.ToString(CultureInfo.InvariantCulture),
+                    (initialFacts?.Count ?? 0).ToString(CultureInfo.InvariantCulture));
+            }
+
+            int ruleCount = LegacyWorkflowTraceBuilder.CountRules(workflows, workflowName);
+            if (effectiveLimits.MaxSteps is { } maxSteps && ruleCount > maxSteps)
+            {
+                throw new RuleExecutionLimitExceededException(
+                    RuleExecutionLimitKind.MaxSteps,
+                    maxSteps.ToString(CultureInfo.InvariantCulture),
+                    ruleCount.ToString(CultureInfo.InvariantCulture));
+            }
+
+            int maxExpression = LegacyWorkflowTraceBuilder.MaxExpressionLength(workflows, workflowName);
+            if (effectiveLimits.MaxExpressionLength is { } maxExpressionLength
+                && maxExpression > maxExpressionLength)
+            {
+                throw new RuleExecutionLimitExceededException(
+                    RuleExecutionLimitKind.MaxExpressionLength,
+                    maxExpressionLength.ToString(CultureInfo.InvariantCulture),
+                    maxExpression.ToString(CultureInfo.InvariantCulture));
+            }
+
+            ReSettings execSettings = new()
+            {
+                CustomTypes = _settings.CustomTypes?.ToArray()
+            };
+            RulesEngine.RulesEngine engine = new(workflows, execSettings);
+            dynamic[] inputs = [new { value = context }];
+            Task<List<RuleResultTree>> execution = engine.ExecuteAllRulesAsync(workflowName, inputs).AsTask();
+            List<RuleResultTree> results;
+            if (effectiveLimits.Timeout is { } timeout)
+            {
+                using CancellationTokenSource timeoutCts =
+                    CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeoutCts.CancelAfter(timeout);
+                try
+                {
+                    results = await execution.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new RuleExecutionLimitExceededException(
+                        RuleExecutionLimitKind.Timeout,
+                        timeout.ToString(),
+                        stopwatch.Elapsed.ToString());
+                }
+            }
+            else
+            {
+                results = await execution.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            stopwatch.Stop();
+            return LegacyWorkflowTraceBuilder.Build(
+                workflowName, executionMode, initialFacts, workflows, results,
+                startedAt, stopwatch.Elapsed, NormalizeJsonOutput);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            stopwatch.Stop();
+            string errorKind = ex is RuleExecutionLimitExceededException limit
+                ? (limit.Kind == RuleExecutionLimitKind.Timeout
+                    ? IdempotentDecisionExecution.TimeoutErrorKind
+                    : IdempotentDecisionExecution.LimitExceededErrorKind)
+                : IdempotentDecisionExecution.ExecutionErrorKind;
+            return LegacyWorkflowTraceBuilder.Failure(
+                workflowName, executionMode, initialFacts, workflows,
+                errorKind, ex.Message, startedAt, stopwatch.Elapsed);
+        }
     }
 
     private static DecisionTrace SynthesizeTrace(
@@ -461,7 +684,9 @@ public sealed class RulesEngineService(
         TContext context,
         ExecutionMode? executionMode,
         CancellationToken cancellationToken,
-        Action<DecisionTrace>? traceSink = null)
+        Action<DecisionTrace>? traceSink = null,
+        IReadOnlyDictionary<string, object?>? initialFacts = null,
+        RuleExecutionLimits? limits = null)
     {
         Dictionary<string, List<IRule<TContext>>> rulesByCode = ResolveRulesByCode<TContext>(codes);
         if (rulesByCode.Count == 0)
@@ -509,20 +734,24 @@ public sealed class RulesEngineService(
             _serviceProvider?.GetService<IMLog<Core.RuleOrchestrator<TContext>>>();
         ITenantQuotaTracker? quotaTracker = _serviceProvider?.GetService<ITenantQuotaTracker>();
         IRuleExecutionTracer? tracer = _serviceProvider?.GetService<IRuleExecutionTracer>();
-        Core.RuleOrchestrator<TContext> orchestrator =
-            new(resolvedRules, hooks, logger, listeners, quotaTracker, tracer, _executionContext);
+        Core.RuleOrchestrator<TContext> orchestrator = new(
+            resolvedRules, hooks, logger, listeners: listeners, quotaTracker: quotaTracker,
+            tracer: tracer, contextAccessor: _executionContext, idempotencyStore: _idempotencyStore);
         if (traceSink is null)
         {
             return await orchestrator.ExecuteWithResultAsync(
                 context,
                 executionMode ?? ExecutionMode.AllOrNothing,
+                initialFacts: initialFacts,
                 cancellationToken: cancellationToken);
         }
 
         OrchestratorResult traced = await orchestrator.ExecuteWithTraceAsync(
             context,
+            new RuleExecutionRequest { Limits = limits },
             executionMode ?? ExecutionMode.AllOrNothing,
-            cancellationToken: cancellationToken);
+            initialFacts,
+            cancellationToken);
         if (traced.Trace is not null)
         {
             traceSink(traced.Trace);
@@ -1092,7 +1321,8 @@ public sealed class RulesEngineService(
         TContext context,
         IReadOnlyDictionary<string, object?>? initialFacts = null,
         CancellationToken cancellationToken = default,
-        Action<DecisionTrace>? traceSink = null)
+        Action<DecisionTrace>? traceSink = null,
+        RuleExecutionLimits? limits = null)
     {
         _ = workflowName;
         IReadOnlyList<RuleGraphEntry> entries = _graphParser!.Parse(graphJson);
@@ -1115,8 +1345,9 @@ public sealed class RulesEngineService(
         ITenantQuotaTracker? quotaTracker = _serviceProvider?.GetService<ITenantQuotaTracker>();
         IRuleExecutionTracer? tracer = _serviceProvider?.GetService<IRuleExecutionTracer>();
 
-        Core.RuleOrchestrator<TContext> orchestrator =
-            new(rules, hooks, logger, listeners, quotaTracker, tracer, _executionContext);
+        Core.RuleOrchestrator<TContext> orchestrator = new(
+            rules, hooks, logger, listeners: listeners, quotaTracker: quotaTracker,
+            tracer: tracer, contextAccessor: _executionContext, idempotencyStore: _idempotencyStore);
 
         if (traceSink is null)
         {
@@ -1129,9 +1360,10 @@ public sealed class RulesEngineService(
 
         OrchestratorResult traced = await orchestrator.ExecuteWithTraceAsync(
             context,
+            new RuleExecutionRequest { Limits = limits },
             ExecutionMode.AllOrNothing,
-            initialFacts: initialFacts,
-            cancellationToken: cancellationToken);
+            initialFacts,
+            cancellationToken);
         if (traced.Trace is not null)
         {
             traceSink(traced.Trace);

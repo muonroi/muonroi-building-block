@@ -33,4 +33,12 @@ public sealed class RulesEngineDecisionExecutor<TContext>(
             result.RuleResults,
             result.CompensationErrors);
     }
+
+    /// <inheritdoc/>
+    public Task<DecisionExecutionResult> ExecuteAsync(
+        TContext context,
+        DecisionExecutionOptions options,
+        IReadOnlyDictionary<string, object?>? initialFacts = null,
+        CancellationToken cancellationToken = default)
+        => service.ExecuteAsync(workflowName, context, options, initialFacts, cancellationToken);
 }

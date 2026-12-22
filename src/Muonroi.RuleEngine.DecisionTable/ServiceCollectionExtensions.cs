@@ -1,3 +1,5 @@
+using Muonroi.RuleEngine.Abstractions.Execution;
+
 using System.Reflection;
 
 namespace Muonroi.RuleEngine.DecisionTable;
@@ -79,6 +81,9 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<DecisionTableStaticAnalyzer>();
         services.AddSingleton<IRuleStaticAnalyzer>(
             sp => sp.GetRequiredService<DecisionTableStaticAnalyzer>());
+        // Singleton so idempotency keys dedupe across requests/scopes.
+        // TryAdd: a host-registered shared store (DB/Redis) wins.
+        services.TryAddSingleton<IRuleIdempotencyStore, InMemoryDecisionIdempotencyStore>();
         services.AddSingleton<IDecisionTableExecutor, DecisionTableExecutor>();
         services.AddSingleton<DecisionTableDiffer>();
         services.AddSingleton<IDecisionTableConverter, DecisionTableToJsonConverter>();

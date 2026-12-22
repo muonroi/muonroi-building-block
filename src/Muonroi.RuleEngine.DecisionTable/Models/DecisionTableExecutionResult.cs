@@ -30,6 +30,12 @@ public sealed class DecisionTableExecutionResult
     /// (<c>ExecuteWithTraceAsync</c>); null for plain execution.
     /// </summary>
     public DecisionTrace? Trace { get; init; }
+    /// <summary>
+    /// <c>true</c> when this result was replayed from the idempotency store
+    /// instead of being executed by this call. Only set by the unified
+    /// options overload; plain/traced execution reports <c>false</c>.
+    /// </summary>
+    public bool WasReplayed { get; init; }
 }
 
 /// <summary>
