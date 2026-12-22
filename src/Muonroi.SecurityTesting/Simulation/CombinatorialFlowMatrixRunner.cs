@@ -1789,8 +1789,13 @@ public sealed class CombinatorialFlowMatrixRunner(
         }
 
         DatabaseStateResetter? dbResetter = effectiveOptions.EnablePerFlowDatabaseReset
-            ? new DatabaseStateResetter(state.Logger)
+            ? new DatabaseStateResetter(effectiveOptions, state.Logger)
             : null;
+        if (dbResetter is not null)
+        {
+            await dbResetter.PrepareSnapshotsAsync(state.Context.HostContext.Services, cancellationToken).ConfigureAwait(false);
+        }
+
         int checkpointInterval = Math.Max(1, effectiveOptions.SimulationCheckpointIntervalChains);
 
         string environmentName = state.Context.HostContext.Services.GetService<IHostEnvironment>()?.EnvironmentName

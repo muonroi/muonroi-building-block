@@ -58,6 +58,8 @@ public static class AspNetSecurityAudit
             options =>
             {
                 options.EnableDeepRuntimeSimulation = true;
+                options.AutoVirtualizeExternalDependencies = true;
+                options.AutoVirtualizeGrpcDownstreams = true;
                 options.Profile = SecurityAuditProfile.StandardAspNetCore;
                 configure?.Invoke(options);
             },

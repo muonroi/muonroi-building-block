@@ -355,6 +355,21 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
+    /// Configures in-memory HTTP/2 gRPC routing so outbound <c>Grpc.Net.Client</c> (<c>application/grpc</c>) calls
+    /// from <paramref name="sourceService"/> matching <paramref name="targetBaseUri"/> are dispatched directly to
+    /// <paramref name="targetService"/>'s in-process <see cref="TestServer"/> preserving HTTP/2 version and gRPC trailers.
+    /// </summary>
+    /// <param name="sourceService">Logical name of the calling BFF/service.</param>
+    /// <param name="targetBaseUri">gRPC downstream base URI prefix (for example <c>http://127.0.0.1:5101</c>).</param>
+    /// <param name="targetService">Logical name of the target gRPC service registered in this mesh.</param>
+    /// <returns>This <see cref="SecurityMeshHost"/> instance for fluent chaining.</returns>
+    public SecurityMeshHost RouteGrpc(
+        string sourceService,
+        string targetBaseUri,
+        string targetService)
+        => RouteHttp(sourceService, targetBaseUri, targetService);
+
+    /// <summary>
     /// Creates an in-process <see cref="HttpClient"/> bound to <paramref name="serviceName"/>.
     /// </summary>
     /// <param name="serviceName">Logical name of the registered service.</param>
@@ -811,10 +826,15 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         HttpRequestMessage originalRequest,
         CancellationToken cancellationToken)
     {
+        bool isGrpcResponse = source.Content?.Headers.ContentType?.MediaType?
+            .StartsWith("application/grpc", StringComparison.OrdinalIgnoreCase) == true
+            || originalRequest.Content?.Headers.ContentType?.MediaType?
+                .StartsWith("application/grpc", StringComparison.OrdinalIgnoreCase) == true;
+
         HttpResponseMessage clone = new(source.StatusCode)
         {
             ReasonPhrase = source.ReasonPhrase,
-            Version = source.Version,
+            Version = isGrpcResponse ? HttpVersion.Version20 : source.Version,
             RequestMessage = originalRequest
         };
 
@@ -841,6 +861,12 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
             }
 
             clone.Content = clonedContent;
+        }
+
+        // Preserve HTTP/2 trailing headers (such as grpc-status and grpc-message) across in-process TestServer hops.
+        foreach (KeyValuePair<string, IEnumerable<string>> trailer in source.TrailingHeaders)
+        {
+            clone.TrailingHeaders.TryAddWithoutValidation(trailer.Key, trailer.Value);
         }
 
         return clone;

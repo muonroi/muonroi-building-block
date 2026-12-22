@@ -1,3 +1,4 @@
+using Muonroi.SecurityTesting.Mesh;
 using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Probes;
 using Muonroi.SecurityTesting.Reporting;
@@ -505,6 +506,7 @@ public sealed class SecurityAuditOrchestrator
         AddModuleIfUnique(new DiContainerIntegrityAuditor());
         AddModuleIfUnique(new MiddlewareLifecycleProbe());
         AddModuleIfUnique(new BranchGuidedFuzzSimulationModule(effectiveOptions));
+        AddModuleIfUnique(new CoverageGuidedFuzzEngine(effectiveOptions));
         AddModuleIfUnique(new CombinatorialFlowMatrixRunner(effectiveOptions));
         AddModuleIfUnique(new InsideOutDifferentialOracle(effectiveOptions));
 
@@ -577,9 +579,125 @@ public sealed class SecurityAuditOrchestrator
             }
         }
 
+        // Auto-verify HTTP-to-gRPC Confused Deputy (MSEC305) & Chaos Resilience (MSEC306) when a VirtualGrpcDownstreamHandler is registered.
+        if (effectiveOptions.EnableAutoGrpcDownstreamVerification)
+        {
+            VirtualGrpcDownstreamHandler? virtualGrpc = hostContext.Services.GetService<VirtualGrpcDownstreamHandler>();
+            if (virtualGrpc is not null)
+            {
+                totalProbesExecuted += await ExecuteAutoGrpcDownstreamVerificationAsync(
+                        simulationContext,
+                        virtualGrpc,
+                        allFindings,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
         IReadOnlyList<SecurityFlowTranscript> readOnlyTranscripts = capturedTranscripts.AsReadOnly();
         hostContext.Properties[FlowTranscriptsPropertyKey] = readOnlyTranscripts;
         return (totalFlowChainsExecuted, totalProbesExecuted, readOnlyTranscripts);
+    }
+
+    private async Task<int> ExecuteAutoGrpcDownstreamVerificationAsync(
+        SecurityScenarioContext context,
+        VirtualGrpcDownstreamHandler virtualGrpc,
+        List<MSecurityFinding> allFindings,
+        CancellationToken cancellationToken)
+    {
+        VirtualGrpcDownstreamVerifier verifier = new();
+        int probes = 0;
+
+        // Probe up to 6 representative GET endpoints to verify outbound gRPC metadata propagation and chaos degradation.
+        List<MApiSecurityEndpointNode> candidates = context.Graph.Endpoints
+            .Where(static e => string.Equals(e.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
+            .Take(6)
+            .ToList();
+
+        foreach (MApiSecurityEndpointNode endpoint in candidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string relativeUri = BuildAnonymousProbeUrl(endpoint);
+
+            SecurityAuthEnvelope? ownerEnvelope = null;
+            if (context.AuthAdapter is not null && context.AuthAdapter.SupportsPersona(SecurityPersonaDescriptor.AuthorizedOwner))
+            {
+                ownerEnvelope = await context.AuthAdapter
+                    .AuthenticateAsync(
+                        new SecurityPersonaAuthRequest
+                        {
+                            Persona = SecurityPersonaDescriptor.AuthorizedOwner,
+                            Endpoint = endpoint,
+                            HostServices = context.HostContext.Services,
+                            TenantId = context.TenantAId,
+                            HeaderTenantId = context.TenantAId,
+                            UserId = context.UserAId,
+                            HttpClient = context.Client
+                        },
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            string tenantHeader = !string.IsNullOrWhiteSpace(ownerEnvelope?.TenantHeaderName)
+                ? ownerEnvelope.TenantHeaderName
+                : "X-Tenant-Id";
+            string tenantValue = !string.IsNullOrWhiteSpace(ownerEnvelope?.TenantHeaderValue)
+                ? ownerEnvelope.TenantHeaderValue
+                : context.TenantAId;
+
+            try
+            {
+                probes++;
+                IReadOnlyList<MSecurityFinding> deputyFindings = await verifier
+                    .VerifyConfusedDeputyMetadataAsync(
+                        context.Client,
+                        virtualGrpc,
+                        HttpMethod.Get,
+                        relativeUri,
+                        tenantHeader,
+                        tenantValue,
+                        req => ownerEnvelope?.ApplyTo(req),
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                allFindings.AddRange(deputyFindings);
+
+                // Only run 4 chaos faults on endpoints that actually triggered at least one outbound gRPC call.
+                if (virtualGrpc.CapturedCalls.Count > 0)
+                {
+                    probes += 4;
+                    IReadOnlyList<MSecurityFinding> resilienceFindings = await verifier
+                        .VerifyResilienceAsync(
+                            context.Client,
+                            virtualGrpc,
+                            HttpMethod.Get,
+                            relativeUri,
+                            req =>
+                            {
+                                req.Headers.TryAddWithoutValidation(tenantHeader, tenantValue);
+                                ownerEnvelope?.ApplyTo(req);
+                            },
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    allFindings.AddRange(resilienceFindings);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "[SecurityAuditOrchestrator] Auto gRPC downstream verification skipped for '{EndpointId}': {Message}",
+                    endpoint.EndpointId,
+                    ex.Message);
+            }
+        }
+
+        return probes;
     }
 
     private async Task WriteSecurityGraphAsync(

@@ -345,4 +345,71 @@ public sealed class MuonroiSecurityTestOptions
     /// <see cref="SimulationCheckpointOutputPath"/> is configured. Defaults to <c>50</c>.
     /// </summary>
     public int SimulationCheckpointIntervalChains { get; set; } = 50;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the continuous coverage-guided fuzz engine
+    /// (<c>CoverageGuidedFuzzEngine</c>, <c>MSEC307</c>) runs after static IL branch-seed extraction,
+    /// evolving a corpus of inputs that discover new execution/branch signatures until the iteration or time budget expires.
+    /// Defaults to <see langword="true"/> when deep runtime simulation is enabled.
+    /// </summary>
+    public bool EnableCoverageGuidedFuzzing { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets the maximum number of continuous coverage-guided fuzz iterations executed across endpoints.
+    /// Defaults to <c>64</c> for fast CI runs; raise to <c>50_000+</c> with a multi-hour <see cref="SimulationTimeBudget"/>
+    /// for extended nightly fuzz campaigns.
+    /// </summary>
+    public int MaxCoverageFuzzIterations { get; set; } = 64;
+
+    /// <summary>
+    /// Gets or sets an optional latency anomaly threshold in milliseconds during coverage-guided fuzzing
+    /// to flag algorithmic complexity / CPU or delay DoS vectors (<c>CWE-400</c>). Defaults to <c>0</c> (disabled).
+    /// </summary>
+    public int MaxLatencyAnomalyMilliseconds { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether single-API boundary mutation extraction also synthesizes
+    /// 2-way pairwise multi-field combinations (e.g., inverted date/numeric ranges) and non-pagination query/route fuzzing.
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnablePairwiseMultiFieldMutations { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether <c>SecurityAuditOrchestrator</c> automatically runs
+    /// <c>VirtualGrpcDownstreamVerifier</c> (<c>MSEC305</c>/<c>MSEC306</c>) during deep runtime simulation whenever
+    /// a <c>VirtualGrpcDownstreamHandler</c> is registered in DI. Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableAutoGrpcDownstreamVerification { get; set; } = true;
+
+    /// <summary>
+    /// Gets the list of table names (case-insensitive) preserved when <see cref="EnablePerFlowDatabaseReset"/> clears
+    /// mutable database tables between flows (for example startup-seeded master tables such as <c>"SigningKeys"</c>).
+    /// </summary>
+    public IList<string> PreservedTablesOnReset { get; } = [];
+
+    /// <summary>
+    /// Gets or sets a value indicating whether PostgreSQL per-flow database reset uses a snapshot template database
+    /// (<c>CREATE DATABASE ... TEMPLATE</c>) captured after startup seeding instead of <c>TRUNCATE TABLE</c>.
+    /// Defaults to <see langword="false"/>.
+    /// </summary>
+    public bool UsePostgreSqlTemplateReset { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether <c>MuonroiSecurityWebAppFactory</c> automatically neutralizes
+    /// external network-bound hosted services and virtualizes external infrastructure interfaces
+    /// (Redis, Kafka, RabbitMQ, MinIO, S3, Dapper cache providers, session/runtime-config providers, backplanes)
+    /// using pure-BCL <c>DispatchProxy</c> doubles so enterprise apps boot with zero manual test stubs.
+    /// Defaults to <see langword="false"/> for standard <c>RunAsync</c> and <see langword="true"/> for
+    /// <c>AspNetSecurityAudit.RunDeepSimulationAsync</c>.
+    /// </summary>
+    public bool AutoVirtualizeExternalDependencies { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether <c>MuonroiSecurityWebAppFactory</c> automatically attaches a
+    /// <c>VirtualGrpcDownstreamHandler</c> when none is explicitly registered, intercepting outbound HTTP/2
+    /// <c>Grpc.Net.ClientFactory</c> calls in-process and enabling automatic <c>MSEC305</c>/<c>MSEC306</c> auditing.
+    /// Defaults to <see langword="false"/> for standard <c>RunAsync</c> and <see langword="true"/> for
+    /// <c>AspNetSecurityAudit.RunDeepSimulationAsync</c>.
+    /// </summary>
+    public bool AutoVirtualizeGrpcDownstreams { get; set; }
 }

@@ -72,7 +72,10 @@ public sealed class ValidationCoverageRunner
 
         foreach (MApiSecurityEndpointNode endpoint in graph.Endpoints)
         {
-            IReadOnlyList<BoundaryMutationCase> cases = _extractor.ExtractMutations(endpoint, maxMutations);
+            IReadOnlyList<BoundaryMutationCase> cases = _extractor.ExtractMutations(
+                endpoint,
+                maxMutations,
+                effectiveOptions.EnablePairwiseMultiFieldMutations);
             foreach (BoundaryMutationCase mutation in cases)
             {
                 cancellationToken.ThrowIfCancellationRequested();

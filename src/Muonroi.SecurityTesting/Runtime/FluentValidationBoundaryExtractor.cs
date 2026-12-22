@@ -85,10 +85,12 @@ public sealed class FluentValidationBoundaryExtractor
     /// </summary>
     /// <param name="endpoint">The target endpoint security node.</param>
     /// <param name="maxMutationsPerEndpoint">Maximum mutations to emit for this endpoint.</param>
+    /// <param name="includePairwiseAndQueryMutations">Whether to also generate 2-way pairwise multi-field combinations and non-pagination query/route mutations.</param>
     /// <returns>An ordered read-only list of <see cref="BoundaryMutationCase"/> probes.</returns>
     public IReadOnlyList<BoundaryMutationCase> ExtractMutations(
         MApiSecurityEndpointNode endpoint,
-        int maxMutationsPerEndpoint = 30)
+        int maxMutationsPerEndpoint = 30,
+        bool includePairwiseAndQueryMutations = false)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxMutationsPerEndpoint, 1);
@@ -100,7 +102,7 @@ public sealed class FluentValidationBoundaryExtractor
         JsonObject? baselineBody = BuildBaselinePayload(endpoint);
         string? baselineBodyJson = baselineBody?.ToJsonString();
 
-        // 1. Pagination query parameter boundary mutations
+        // 1a. Pagination query parameter boundary mutations (highest priority for pagination caps)
         foreach (MApiParameterDescriptor param in endpoint.Transport.Parameters)
         {
             if (!param.IsPaginationParameter)
@@ -143,6 +145,45 @@ public sealed class FluentValidationBoundaryExtractor
             }
         }
 
+        // 1b. Non-pagination query and route parameter mutations
+        if (includePairwiseAndQueryMutations)
+        {
+            foreach (MApiParameterDescriptor param in endpoint.Transport.Parameters)
+            {
+                if (param.IsPaginationParameter)
+                {
+                    continue;
+                }
+
+                if (string.Equals(param.Source, "Query", StringComparison.OrdinalIgnoreCase))
+                {
+                    AppendNonPaginationQueryMutations(
+                        endpoint,
+                        basePath,
+                        baselineQuery,
+                        baselineBodyJson,
+                        param,
+                        maxMutationsPerEndpoint,
+                        mutations);
+                }
+                else if (string.Equals(param.Source, "Route", StringComparison.OrdinalIgnoreCase))
+                {
+                    AppendRouteParameterMutations(
+                        endpoint,
+                        baselineQuery,
+                        baselineBodyJson,
+                        param,
+                        maxMutationsPerEndpoint,
+                        mutations);
+                }
+
+                if (mutations.Count >= maxMutationsPerEndpoint)
+                {
+                    return mutations;
+                }
+            }
+        }
+
         if (baselineBody is null)
         {
             return mutations;
@@ -161,6 +202,19 @@ public sealed class FluentValidationBoundaryExtractor
 
         // 2. 1-at-a-time JSON body field mutations (FluentValidation/DataAnnotations + unvalidated DTO properties)
         List<MFieldConstraintDescriptor> effectiveFields = CollectEffectiveBodyFields(endpoint, queryOnlyNames);
+
+        // 2a. 2-way Pairwise cross-field mutations (inverted ranges, discount > total, combined extremes)
+        if (includePairwiseAndQueryMutations && effectiveFields.Count >= 2 && mutations.Count < maxMutationsPerEndpoint)
+        {
+            AppendPairwiseMultiFieldMutations(
+                endpoint,
+                defaultUrlWithQuery,
+                baselineBody,
+                effectiveFields,
+                maxMutationsPerEndpoint,
+                mutations);
+        }
+
         foreach (MFieldConstraintDescriptor field in effectiveFields)
         {
             if (queryOnlyNames.Contains(field.FieldPath))
@@ -186,6 +240,261 @@ public sealed class FluentValidationBoundaryExtractor
 
         return mutations;
     }
+
+    private static void AppendNonPaginationQueryMutations(
+        MApiSecurityEndpointNode endpoint,
+        string basePath,
+        Dictionary<string, string> baselineQuery,
+        string? baselineBodyJson,
+        MApiParameterDescriptor param,
+        int maxMutations,
+        List<BoundaryMutationCase> sink)
+    {
+        (string Value, string Kind)[] probes;
+        if (IsNumericType(param.TypeName))
+        {
+            probes =
+            [
+                ("-1", "NegativeQueryNumber"),
+                ("0", "ZeroQueryNumber"),
+                (int.MaxValue.ToString(CultureInfo.InvariantCulture), "IntMaxQueryNumber"),
+                ("not-a-number", "TypeMismatchQueryNumber")
+            ];
+        }
+        else if (IsGuidType(param.TypeName))
+        {
+            probes =
+            [
+                ("not-a-guid", "MalformedGuidQuery"),
+                (Guid.Empty.ToString(), "EmptyGuidQuery")
+            ];
+        }
+        else if (IsDateTimeType(param.TypeName))
+        {
+            probes =
+            [
+                ("not-a-date", "MalformedDateQuery"),
+                ("0001-01-01T00:00:00Z", "MinDateQuery")
+            ];
+        }
+        else
+        {
+            probes =
+            [
+                (string.Empty, "EmptyQueryString"),
+                ("' OR 1=1; -- \" \\ \0", "SpecialCharsQueryInjection"),
+                ("<script>alert(1)</script>../../etc/passwd", "XssAndTraversalQuery")
+            ];
+        }
+
+        foreach ((string val, string kind) in probes)
+        {
+            if (sink.Count >= maxMutations)
+            {
+                return;
+            }
+
+            Dictionary<string, string> mutated = new(baselineQuery, StringComparer.OrdinalIgnoreCase)
+            {
+                [param.Name] = val
+            };
+
+            sink.Add(new BoundaryMutationCase
+            {
+                EndpointId = endpoint.EndpointId,
+                HttpMethod = endpoint.Transport.HttpMethod,
+                RequestPathAndQuery = AppendQueryString(basePath, mutated),
+                MutationKind = kind,
+                TargetField = param.Name,
+                TargetSource = "Query",
+                JsonPayload = baselineBodyJson,
+                Description = $"Non-pagination query mutation '{param.Name}' ({kind})"
+            });
+        }
+    }
+
+    private static void AppendRouteParameterMutations(
+        MApiSecurityEndpointNode endpoint,
+        Dictionary<string, string> baselineQuery,
+        string? baselineBodyJson,
+        MApiParameterDescriptor param,
+        int maxMutations,
+        List<BoundaryMutationCase> sink)
+    {
+        string rawTemplate = endpoint.Transport.RouteTemplate ?? "/";
+        if (!rawTemplate.Contains($"{{{param.Name}", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        (string Value, string Kind)[] probes = IsNumericType(param.TypeName)
+            ? [("-1", "NegativeRouteId"), ("0", "ZeroRouteId"), (int.MaxValue.ToString(CultureInfo.InvariantCulture), "IntMaxRouteId")]
+            : IsGuidType(param.TypeName)
+                ? [("not-a-guid", "MalformedRouteGuid"), (Guid.Empty.ToString(), "EmptyRouteGuid")]
+                : [("' OR 1=1--", "SpecialCharsRouteInjection"), ("..%2F..%2Fetc%2Fpasswd", "PathTraversalRoute")];
+
+        foreach ((string val, string kind) in probes)
+        {
+            if (sink.Count >= maxMutations)
+            {
+                return;
+            }
+
+            string mutatedRoute = RouteTokenRegex.Replace(rawTemplate, match =>
+            {
+                string raw = match.Groups[1].Value;
+                int sepIdx = raw.IndexOfAny([':', '?', '=']);
+                string tokenName = (sepIdx >= 0 ? raw[..sepIdx] : raw).TrimStart('*');
+                if (string.Equals(tokenName, param.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    return Uri.EscapeDataString(val);
+                }
+
+                return "1";
+            });
+
+            if (!mutatedRoute.StartsWith('/'))
+            {
+                mutatedRoute = "/" + mutatedRoute;
+            }
+
+            sink.Add(new BoundaryMutationCase
+            {
+                EndpointId = endpoint.EndpointId,
+                HttpMethod = endpoint.Transport.HttpMethod,
+                RequestPathAndQuery = AppendQueryString(mutatedRoute, baselineQuery),
+                MutationKind = kind,
+                TargetField = param.Name,
+                TargetSource = "Route",
+                JsonPayload = baselineBodyJson,
+                Description = $"Route parameter mutation '{param.Name}' ({kind})"
+            });
+        }
+    }
+
+    private static void AppendPairwiseMultiFieldMutations(
+        MApiSecurityEndpointNode endpoint,
+        string requestUrl,
+        JsonObject baselineBody,
+        List<MFieldConstraintDescriptor> fields,
+        int maxMutations,
+        List<BoundaryMutationCase> sink)
+    {
+        int pairwiseCap = Math.Min(4, Math.Max(1, maxMutations - sink.Count));
+        int added = 0;
+
+        void TryAddPair(string kind, string fieldA, string fieldB, Action<JsonObject> mutator, string desc)
+        {
+            if (added >= pairwiseCap || sink.Count >= maxMutations)
+            {
+                return;
+            }
+
+            JsonObject clone = CloneJsonObject(baselineBody);
+            mutator(clone);
+            sink.Add(new BoundaryMutationCase
+            {
+                EndpointId = endpoint.EndpointId,
+                HttpMethod = endpoint.Transport.HttpMethod,
+                RequestPathAndQuery = requestUrl,
+                MutationKind = kind,
+                TargetField = $"{fieldA}+{fieldB}",
+                TargetSource = "Body",
+                JsonPayload = clone.ToJsonString(),
+                Description = desc
+            });
+            added++;
+        }
+
+        // 1. Detect inverted DateTime pairs (From*/Start* > To*/End*)
+        List<MFieldConstraintDescriptor> dateFields = fields.Where(static f => IsDateTimeType(f.TypeName)).ToList();
+        MFieldConstraintDescriptor? startDate = dateFields.FirstOrDefault(static f =>
+            f.FieldPath.Contains("From", StringComparison.OrdinalIgnoreCase)
+            || f.FieldPath.Contains("Start", StringComparison.OrdinalIgnoreCase));
+        MFieldConstraintDescriptor? endDate = dateFields.FirstOrDefault(static f =>
+            f.FieldPath.Contains("To", StringComparison.OrdinalIgnoreCase)
+            || f.FieldPath.Contains("End", StringComparison.OrdinalIgnoreCase));
+        if (startDate is not null && endDate is not null && !ReferenceEquals(startDate, endDate))
+        {
+            TryAddPair(
+                "PairwiseInvertedDateRange",
+                startDate.FieldPath,
+                endDate.FieldPath,
+                obj =>
+                {
+                    SetNestedJsonValue(obj, startDate.FieldPath, JsonValue.Create("2030-12-31T00:00:00Z"));
+                    SetNestedJsonValue(obj, endDate.FieldPath, JsonValue.Create("2020-01-01T00:00:00Z"));
+                },
+                $"Pairwise inverted date range: '{startDate.FieldPath}' > '{endDate.FieldPath}'");
+        }
+
+        // 2. Detect inverted numeric pairs (Min* > Max* or Discount > Amount/Total/Price)
+        List<MFieldConstraintDescriptor> numericFields = fields.Where(static f => IsNumericType(f.TypeName)).ToList();
+        if (numericFields.Count >= 2)
+        {
+            MFieldConstraintDescriptor? minField = numericFields.FirstOrDefault(static f =>
+                f.FieldPath.Contains("Min", StringComparison.OrdinalIgnoreCase)
+                || f.FieldPath.Contains("Discount", StringComparison.OrdinalIgnoreCase)
+                || f.FieldPath.Contains("From", StringComparison.OrdinalIgnoreCase));
+            MFieldConstraintDescriptor? maxField = numericFields.FirstOrDefault(f =>
+                !ReferenceEquals(f, minField)
+                && (f.FieldPath.Contains("Max", StringComparison.OrdinalIgnoreCase)
+                    || f.FieldPath.Contains("Total", StringComparison.OrdinalIgnoreCase)
+                    || f.FieldPath.Contains("Amount", StringComparison.OrdinalIgnoreCase)
+                    || f.FieldPath.Contains("Price", StringComparison.OrdinalIgnoreCase)
+                    || f.FieldPath.Contains("To", StringComparison.OrdinalIgnoreCase)));
+
+            if (minField is not null && maxField is not null)
+            {
+                TryAddPair(
+                    "PairwiseInvertedNumericRange",
+                    minField.FieldPath,
+                    maxField.FieldPath,
+                    obj =>
+                    {
+                        SetNestedJsonValue(obj, minField.FieldPath, CreateNumericJsonNode(999999m, IsIntegralNumericType(minField.TypeName)));
+                        SetNestedJsonValue(obj, maxField.FieldPath, CreateNumericJsonNode(1m, IsIntegralNumericType(maxField.TypeName)));
+                    },
+                    $"Pairwise inverted numeric range: '{minField.FieldPath}' (999999) > '{maxField.FieldPath}' (1)");
+            }
+            else
+            {
+                MFieldConstraintDescriptor n1 = numericFields[0];
+                MFieldConstraintDescriptor n2 = numericFields[1];
+                TryAddPair(
+                    "PairwiseNumericExtremeCombo",
+                    n1.FieldPath,
+                    n2.FieldPath,
+                    obj =>
+                    {
+                        SetNestedJsonValue(obj, n1.FieldPath, CreateNumericJsonNode(-1m, IsIntegralNumericType(n1.TypeName)));
+                        SetNestedJsonValue(obj, n2.FieldPath, CreateNumericJsonNode(int.MaxValue, IsIntegralNumericType(n2.TypeName)));
+                    },
+                    $"Pairwise numeric extremes: '{n1.FieldPath}'=-1 and '{n2.FieldPath}'={int.MaxValue}");
+            }
+        }
+
+        // 3. Cross-field string + numeric extreme combo (validates interaction between string and numeric gates)
+        MFieldConstraintDescriptor? firstString = fields.FirstOrDefault(static f => IsStringType(f.TypeName));
+        MFieldConstraintDescriptor? firstNumeric = numericFields.FirstOrDefault();
+        if (firstString is not null && firstNumeric is not null)
+        {
+            TryAddPair(
+                "PairwiseStringAndNumericExtreme",
+                firstString.FieldPath,
+                firstNumeric.FieldPath,
+                obj =>
+                {
+                    SetNestedJsonValue(obj, firstString.FieldPath, JsonValue.Create("' OR 1=1; -- \0"));
+                    SetNestedJsonValue(obj, firstNumeric.FieldPath, CreateNumericJsonNode(int.MaxValue, IsIntegralNumericType(firstNumeric.TypeName)));
+                },
+                $"Pairwise string injection + numeric max: '{firstString.FieldPath}' + '{firstNumeric.FieldPath}'");
+        }
+    }
+
+    private static bool IsDateTimeType(string? typeName)
+        => !string.IsNullOrWhiteSpace(typeName)
+            && typeName.Contains("DateTime", StringComparison.OrdinalIgnoreCase);
 
     private static List<MFieldConstraintDescriptor> CollectEffectiveBodyFields(
         MApiSecurityEndpointNode endpoint,

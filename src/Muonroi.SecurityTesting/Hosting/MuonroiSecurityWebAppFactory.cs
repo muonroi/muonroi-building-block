@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Muonroi.SecurityTesting.Internal;
+using Muonroi.SecurityTesting.Mesh;
 using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Sandbox;
 using Muonroi.SecurityTesting.Simulation;
@@ -211,6 +212,11 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
             ReplaceSandboxInfrastructure(services);
             ApplyHostCustomizers(services);
+            if (SecurityOptions.AutoVirtualizeExternalDependencies)
+            {
+                _ = ExternalDependencyAutoVirtualizer.VirtualizeExternalDependencies(services, _properties);
+            }
+
             ReconfigureDatabaseProviders(services, catalog.DbContextTypes);
 
             if (SecurityOptions.EnableDeepRuntimeSimulation)
@@ -227,6 +233,12 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             services.AddSingleton(SecurityOptions);
 
             ConfigureAdditionalTestServices?.Invoke(services);
+
+            if (SecurityOptions.AutoVirtualizeGrpcDownstreams
+                && !services.Any(static d => d.ServiceType == typeof(VirtualGrpcDownstreamHandler)))
+            {
+                services.AddVirtualGrpcDownstream(new VirtualGrpcDownstreamHandler());
+            }
 
             if (SecurityOptions.EnableEnterprisePluginIfRegistered)
             {
@@ -277,14 +289,25 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         base.Dispose(disposing);
         if (disposing)
         {
-            _sqliteConnection?.Dispose();
-            _sqliteConnection = null;
-
-            if (_databaseContainer is not null)
+            SqliteConnection? sqlite = Interlocked.Exchange(ref _sqliteConnection, null);
+            if (sqlite is not null)
             {
-                _databaseContainer.Dispose();
-                _databaseContainer = null;
+                try
+                {
+                    sqlite.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    // Guard against native handle already released during forced GC watchdog cleanup.
+                    NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+                        ex,
+                        "[MuonroiSecurityWebAppFactory] Ignoring SQLite dispose exception during teardown: {Message}",
+                        ex.Message);
+                }
             }
+
+            ISecurityDatabaseContainerHandle? container = Interlocked.Exchange(ref _databaseContainer, null);
+            container?.Dispose();
         }
     }
 
@@ -293,16 +316,26 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     {
         await base.DisposeAsync().ConfigureAwait(false);
 
-        if (_sqliteConnection is not null)
+        SqliteConnection? sqlite = Interlocked.Exchange(ref _sqliteConnection, null);
+        if (sqlite is not null)
         {
-            await _sqliteConnection.DisposeAsync().ConfigureAwait(false);
-            _sqliteConnection = null;
+            try
+            {
+                await sqlite.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+                    ex,
+                    "[MuonroiSecurityWebAppFactory] Ignoring SQLite async dispose exception during teardown: {Message}",
+                    ex.Message);
+            }
         }
 
-        if (_databaseContainer is not null)
+        ISecurityDatabaseContainerHandle? container = Interlocked.Exchange(ref _databaseContainer, null);
+        if (container is not null)
         {
-            await _databaseContainer.DisposeAsync().ConfigureAwait(false);
-            _databaseContainer = null;
+            await container.DisposeAsync().ConfigureAwait(false);
         }
 
         GC.SuppressFinalize(this);
