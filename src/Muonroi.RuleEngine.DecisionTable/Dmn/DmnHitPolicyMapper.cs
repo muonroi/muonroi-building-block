@@ -27,6 +27,8 @@ public static class DmnHitPolicyMapper
             HitPolicy.CollectMin   => ("COLLECT",      "MIN"),
             HitPolicy.CollectMax   => ("COLLECT",      "MAX"),
             HitPolicy.CollectCount => ("COLLECT",      "COUNT"),
+            HitPolicy.Any          => ("ANY",          null),
+            HitPolicy.RuleOrder    => ("RULE ORDER",   null),
             _                      => ("UNIQUE",       null)   // fallback — DMN spec default
         };
 
@@ -48,6 +50,8 @@ public static class DmnHitPolicyMapper
         return policy switch
         {
             "FIRST"        => HitPolicy.First,
+            "ANY"          => HitPolicy.Any,
+            "RULE ORDER"   => HitPolicy.RuleOrder,
             "PRIORITY"     => HitPolicy.Priority,
             "OUTPUT ORDER" => HitPolicy.OutputOrder,
             "COLLECT" => agg switch

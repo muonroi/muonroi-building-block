@@ -13,4 +13,10 @@ public sealed class SubFlowExecutionResult
 
     /// <summary>Gets the output facts from the sub-flow.</summary>
     public FactBag OutputFacts { get; init; } = new();
+
+    /// <summary>
+    /// Explanation tree for the sub-flow, populated when it ran inside an enclosing
+    /// traced execution; null otherwise.
+    /// </summary>
+    public DecisionTrace? Trace { get; init; }
 }

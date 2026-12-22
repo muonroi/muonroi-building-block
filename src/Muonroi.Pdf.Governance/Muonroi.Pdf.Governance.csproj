@@ -19,8 +19,10 @@
   <ItemGroup>
     <ProjectReference Include="..\Muonroi.Pdf.Abstractions\Muonroi.Pdf.Abstractions.csproj" />
   </ItemGroup>
-  <!-- Required by cascade tests to access internal cascade & DOM types -->
+  <!-- Required by cascade tests to access internal cascade & DOM types;
+       Muonroi.Pdf reuses the owned DOM for Excel/Word export from the same model. -->
   <ItemGroup>
     <InternalsVisibleTo Include="Muonroi.Pdf.Tests" />
+    <InternalsVisibleTo Include="Muonroi.Pdf" />
   </ItemGroup>
 </Project>

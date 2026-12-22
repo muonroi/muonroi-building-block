@@ -31,3 +31,6 @@ global using Muonroi.Core.Abstractions.Ecosystem;
 global using Muonroi.RuleEngine.Core.Workflow;
 global using Microsoft.Extensions.DependencyInjection.Extensions;
 global using Muonroi.RuleEngine.Core.Contributors;
+global using Muonroi.RuleEngine.Abstractions.Execution;
+global using Muonroi.RuleEngine.Abstractions.Exceptions;
+global using Muonroi.RuleEngine.Core.Execution;

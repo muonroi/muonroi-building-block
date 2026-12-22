@@ -55,7 +55,8 @@ internal sealed class LayoutEngine
         IResourceResolver? imageResolver,
         IImageDecoder imageDecoder,
         CancellationToken ct,
-        RunningContentSpec? running = null)
+        RunningContentSpec? running = null,
+        IReadOnlySet<int>? additionalCodepoints = null)
     {
         TrueTypeTextMetrics? realMetrics = null;
         IReadOnlyDictionary<string, ReadOnlyMemory<byte>> fontBytesMap = new Dictionary<string, ReadOnlyMemory<byte>>();
@@ -102,6 +103,22 @@ internal sealed class LayoutEngine
         {
             var collector = new GlyphCollector();
             IReadOnlyDictionary<string, IReadOnlySet<int>> usedCodepoints = collector.Collect(pass2, fontCollection);
+
+            // AcroForm appearance text (field default values / drop-down options) is
+            // not part of the laid-out document, so its glyphs would be missing from
+            // every subset and the writer would fall back to Helvetica/WinAnsi
+            // (Vietnamese defaults rendered as '?'). Union them into each family.
+            if (additionalCodepoints is { Count: > 0 })
+            {
+                var merged = new Dictionary<string, IReadOnlySet<int>>(StringComparer.Ordinal);
+                foreach (KeyValuePair<string, IReadOnlySet<int>> kv in usedCodepoints)
+                {
+                    var set = new HashSet<int>(kv.Value);
+                    set.UnionWith(additionalCodepoints);
+                    merged[kv.Key] = set;
+                }
+                usedCodepoints = merged;
+            }
 
             foreach (KeyValuePair<string, ReadOnlyMemory<byte>> kvp in fontBytesMap)
             {

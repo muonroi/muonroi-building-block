@@ -64,6 +64,8 @@ public static class PdfServiceCollectionExtensions
         services.TryAddSingleton<IResourceResolver, ThrowingResourceResolver>();
         services.TryAddSingleton<IPdfWriter, OwnedPdfWriter>();
         services.TryAddSingleton<IMPdfService, MPdfService>();
+        services.TryAddSingleton<Export.IDocumentExporter>(
+            _ => new Internal.Export.HtmlDocumentExporter());
     }
 
     private static bool ValidateLimits(PdfConfigs cfg) =>

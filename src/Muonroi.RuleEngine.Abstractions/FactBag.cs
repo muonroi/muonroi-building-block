@@ -81,6 +81,15 @@ public class FactBag
         return _facts;
     }
 
+    /// <summary>
+    /// Returns an independent copy of the current facts, suitable as a
+    /// before/after snapshot for <see cref="DecisionTraceDiff"/>.
+    /// </summary>
+    public IReadOnlyDictionary<string, object?> Snapshot()
+    {
+        return new Dictionary<string, object?>(_facts, StringComparer.OrdinalIgnoreCase);
+    }
+
     /// <summary>Removes a fact from the bag.</summary>
     /// <param name="key">The fact key to remove.</param>
     /// <returns><c>true</c> when the fact existed and was removed.</returns>
@@ -93,4 +102,26 @@ public class FactBag
     /// Gets a collection of keys present in the fact bag.
     /// </summary>
     public IEnumerable<string> Keys => _facts.Keys;
+
+    /// <summary>Gets the number of facts currently stored.</summary>
+    public int Count => _facts.Count;
+
+    /// <summary>
+    /// Creates a shallow copy of this bag. Values themselves are shared, so
+    /// mutating a mutable fact value is visible through both bags; adding,
+    /// replacing or removing entries is not.
+    /// </summary>
+    /// <returns>An independent bag holding the same fact values.</returns>
+    public FactBag Clone()
+    {
+        FactBag copy = new();
+        foreach ((string key, object? value) in _facts)
+        {
+#pragma warning disable MSTD0002 // Same nullable-dict contract as the indexer setter: null fact values are legitimate entries.
+            copy._facts[key] = value!;
+#pragma warning restore MSTD0002
+        }
+
+        return copy;
+    }
 }

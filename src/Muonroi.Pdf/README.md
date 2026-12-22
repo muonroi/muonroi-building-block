@@ -141,6 +141,52 @@ Defines layout boundaries and enterprise output options.
 - `WriterMode`: `Buffered` (default), `Streaming`, or `CompressedObjectStreams` (`/ObjStm` + `/XRef`).
 - `Metadata`: Optional `PdfDocumentMetadata` (`/Info` + XMP).
 - `Signature`: Optional `PdfSignatureOptions` for PAdES-B/T/LT or PKCS#7 RSA/ECDSA signing, visible `/AP` stamp, RFC 3161 TSA, and `/DSS` LTV.
+- `FormFields`: Optional fillable AcroForm fields (`PdfFormField.Text/CheckBox/Radio/DropDown`) with default values, read-only/required flags and generated appearances; composes with `Signature` in one `/AcroForm`.
+
+### Master-Detail Reports (`PdfReportBuilder<T>`)
+Grouped detail rows with subtotals and a grand total, computed in the core model and rendered through the normal pipeline (repeating column header, running page header/footer, group/subtotal rows kept with their neighbours across page breaks):
+
+```csharp
+PdfReportDocument report = new PdfReportBuilder<OrderLine>("Báo cáo bán hàng")
+    .MasterField("Khách hàng", order.CustomerName)
+    .Column("Sản phẩm", x => x.Name)
+    .Column("SL", x => x.Quantity, PdfReportAlign.Right, PdfAggregateFunction.Sum, "N0")
+    .Column("Thành tiền", x => x.Amount, PdfReportAlign.Right, PdfAggregateFunction.Sum, "N0")
+    .GroupBy(x => x.Category)
+    .Culture("vi-VN")
+    .Rows(lines)
+    .Build();
+(byte[] pdf, _) = await MPdf.RenderReportToBytesAsync(report); // or service.RenderReportAsync(...)
+```
+
+### Fillable Forms (AcroForm)
+
+```csharp
+var options = new PdfRenderOptions
+{
+    FormFields = new[]
+    {
+        PdfFormField.Text("customer_name", pageIndex: 0, x: 36, y: 120, width: 220, required: true),
+        PdfFormField.CheckBox("agree", 0, 36, 160, isChecked: true),
+        PdfFormField.Radio("payment", "cash", 0, 36, 190, selectedExportValue: "card"),
+        PdfFormField.Radio("payment", "card", 0, 70, 190),
+        PdfFormField.DropDown("province", new[] { "Ha Noi", "Da Nang" }, 0, 36, 220, defaultValue: "Da Nang"),
+    },
+};
+```
+
+### Excel / Word export (`Muonroi.Pdf.Export`)
+The same HTML template can also be exported to Excel (.xlsx) or Word (.docx) — pure BCL OpenXML (`ZipArchive` + `XmlWriter`), still zero third-party dependencies. Headings, paragraphs, lists and tables (header/data/total rows, merged cells) are preserved; CSS layout is not reproduced — Office formats reflow natively (automatic wrap and page breaks, repeating table headers). Vietnamese/invariant numbers, percentages and currency amounts become typed Excel cells, and `tfoot` totals become live `SUM` formulas.
+
+```csharp
+using Muonroi.Pdf.Export;
+
+(byte[] xlsx, DocumentExportResult meta) = await MDocumentExport.ExportToExcelAsync(html);
+(byte[] docx, _) = await MDocumentExport.ExportToWordAsync(html,
+    new DocumentExportOptions { Title = "Hóa đơn bán hàng" });
+```
+
+With DI, `services.AddPdf(...)` also registers `IDocumentExporter`.
 
 ## Ecosystem Combinations
 

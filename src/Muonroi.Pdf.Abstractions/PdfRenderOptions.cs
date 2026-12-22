@@ -79,4 +79,13 @@ public sealed record PdfRenderOptions
 
     /// <summary>Optional PAdES-B/T/LT or PKCS#7 digital signature settings.</summary>
     public PdfSignatureOptions? Signature { get; init; }
+
+    /// <summary>
+    /// Optional fillable AcroForm fields (text / check box / radio group / drop-down)
+    /// placed at absolute page positions. Emitted as widget annotations plus a catalog
+    /// <c>/AcroForm</c> dictionary; composes with <see cref="Signature"/> (the signature
+    /// field joins the same <c>/Fields</c> array). Empty/null = no form fields and the
+    /// output is byte-identical to renders without this option.
+    /// </summary>
+    public IReadOnlyList<PdfFormField>? FormFields { get; init; }
 }

@@ -11,8 +11,11 @@ public sealed class RuleEngine<T>(
     IMLog<RuleEngine<T>>? logger = null,
     IRuleActivationStrategy<T>? activation = null,
     ILicenseGuard? licenseGuard = null,
-    ISystemExecutionContextAccessor? executionContextAccessor = null)
+    ISystemExecutionContextAccessor? executionContextAccessor = null) : IDecisionExecutor<T>
 {
+    /// <inheritdoc/>
+    public string Source => "Muonroi.RuleEngine.Runtime.RuleEngine";
+
     private readonly List<(IRule<T> Rule, RuleDescriptor Descriptor)> _rules = [];
     private readonly ConcurrentDictionary<string, CachedExecutionPlan> _executionPlanCache =
         new(StringComparer.OrdinalIgnoreCase);
@@ -196,7 +199,7 @@ public sealed class RuleEngine<T>(
             await using IDbContextTransaction? tx = await transactional.BeginTransactionAsync().ConfigureAwait(false);
             try
             {
-                await ExecuteRulesAsync(context, selectedRuleCodes, ruleTypes, cancellationToken).ConfigureAwait(false);
+                await ExecuteRulesAsync(context, selectedRuleCodes, ruleTypes, cancellationToken: cancellationToken).ConfigureAwait(false);
                 if (tx is not null)
                 {
                     await transactional.CommitTransactionAsync(tx).ConfigureAwait(false);
@@ -211,10 +214,135 @@ public sealed class RuleEngine<T>(
             return;
         }
 
-        await ExecuteRulesAsync(context, selectedRuleCodes, ruleTypes, cancellationToken).ConfigureAwait(false);
+        await ExecuteRulesAsync(context, selectedRuleCodes, ruleTypes, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
+    /// <inheritdoc/>
+    public Task<DecisionExecutionResult> ExecuteWithTraceAsync(
+        T context,
+        IReadOnlyDictionary<string, object?>? initialFacts = null,
+        CancellationToken cancellationToken = default)
+    {
+        return ExecuteWithTraceAsync(context, null, initialFacts, cancellationToken);
+    }
+
+    /// <summary>
+    /// Executes rules like <see cref="ExecuteAsync(T, IEnumerable{string}, CancellationToken, RuleType[])"/>
+    /// but returns final facts plus the <see cref="DecisionTrace"/> explanation tree
+    /// (applied / error / skipped per registered rule, timing, and before/after fact
+    /// changes when the context carries a <see cref="FactBag"/> — a
+    /// <see cref="FactBagRuleContext"/> or a <see cref="FactBag"/> itself).
+    /// Unlike <c>ExecuteAsync</c>, a rule failure is reported in the result instead
+    /// of thrown, so the trace is always available. This engine only invokes
+    /// <see cref="IRule{T}.ExecuteAsync"/>, so it cannot observe a rule's
+    /// evaluated-but-not-applied outcome; successful rules count as applied.
+    /// </summary>
+    /// <param name="context">The rule execution context.</param>
+    /// <param name="selectedRuleCodes">Optional explicit rule codes to execute.</param>
+    /// <param name="initialFacts">Optional facts seeded into the context fact bag before execution.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="ruleTypes">Optional rule types to filter by.</param>
+    /// <returns>Unified execution result including the trace.</returns>
+    public async Task<DecisionExecutionResult> ExecuteWithTraceAsync(
+        T context,
+        IEnumerable<string>? selectedRuleCodes,
+        IReadOnlyDictionary<string, object?>? initialFacts,
+        CancellationToken cancellationToken,
+        params RuleType[] ruleTypes)
+    {
+        FactBag? contextFacts = ResolveFactBag(context);
+        if (contextFacts is not null && initialFacts is not null)
+        {
+            foreach ((string key, object? value) in initialFacts)
+            {
+                contextFacts.Set<object?>(key, value);
+            }
+        }
+
+        IReadOnlyDictionary<string, object?> initialSnapshot =
+            contextFacts?.Snapshot() ?? new Dictionary<string, object?>();
+        List<TraceNode> nodes = [];
+        DateTimeOffset startedAt = DateTimeOffset.UtcNow;
+        Stopwatch stopwatch = Stopwatch.StartNew();
+        List<string> errors = [];
+        try
+        {
+            if (context is ITransactionalRuleContext { HasActiveTransaction: false } transactional)
+            {
+                await using IDbContextTransaction? tx = await transactional.BeginTransactionAsync().ConfigureAwait(false);
+                try
+                {
+                    await ExecuteRulesAsync(context, selectedRuleCodes, ruleTypes, nodes, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (tx is not null)
+                    {
+                        await transactional.CommitTransactionAsync(tx).ConfigureAwait(false);
+                    }
+                }
+                catch
+                {
+                    transactional.RollbackTransaction();
+                    throw;
+                }
+            }
+            else
+            {
+                await ExecuteRulesAsync(context, selectedRuleCodes, ruleTypes, nodes, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            errors.Add(ex.Message);
+            if (nodes.Count == 0)
+            {
+                // Rejected before the execution plan ran (license, cross-tenant, cycle):
+                // every registered rule is skipped.
+                AddSkippedNodes(nodes, _rules, new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                    "Execution rejected before any rule ran.");
+            }
+        }
+
+        stopwatch.Stop();
+        FactBag facts = contextFacts ?? new FactBag();
+        TraceNodeBuilder root = new()
+        {
+            Code = typeof(T).Name,
+            Kind = TraceNodeKind.Execution,
+            Outcome = errors.Count == 0 ? TraceOutcome.Applied : TraceOutcome.Failed,
+            Reason = errors.Count == 0 ? null : string.Join("; ", errors),
+            StartedAt = startedAt,
+            Duration = stopwatch.Elapsed,
+            Changes = DecisionTraceDiff.Compute(initialSnapshot, facts.AsReadOnly())
+        };
+        foreach (TraceNode node in nodes)
+        {
+            root.AddChild(node);
+        }
+
+        DecisionTrace trace = new()
+        {
+            Source = Source,
+            StartedAt = startedAt,
+            Duration = stopwatch.Elapsed,
+            Root = root.Build()
+        };
+        return new DecisionExecutionResult(errors.Count == 0, facts, trace, errors);
+    }
+
+    private static FactBag? ResolveFactBag(T context) => context switch
+    {
+        FactBagRuleContext factBagContext => factBagContext.Facts,
+        FactBag factBag => factBag,
+        _ => null
+    };
+
     private async Task ExecuteRulesAsync(T context, IEnumerable<string>? selectedRuleCodes, RuleType[] ruleTypes,
+        List<TraceNode>? traceNodes = null,
         CancellationToken cancellationToken = default)
     {
         licenseGuard?.EnsureFeature(FreeTierFeatures.Premium.RuleEngine);
@@ -235,10 +363,21 @@ public sealed class RuleEngine<T>(
             GetRulesToRun(context, selectedRuleCodes, ruleTypes);
 
         HashSet<string> executed = new(StringComparer.OrdinalIgnoreCase);
-        foreach ((IRule<T> rule, RuleDescriptor descriptor) in GetOrderedPlan(rulesToRun))
+        HashSet<string> attempted = new(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyList<(IRule<T> Rule, RuleDescriptor Descriptor)> plan = GetOrderedPlan(rulesToRun);
+        foreach ((IRule<T> rule, RuleDescriptor descriptor) in plan)
         {
             Stopwatch sw = Stopwatch.StartNew();
             string? tenantId = _executionContext.Get().TenantId;
+            DateTimeOffset ruleStartedAt = DateTimeOffset.UtcNow;
+            FactBag? contextFacts = traceNodes is null ? null : ResolveFactBag(context);
+            IReadOnlyDictionary<string, object?> beforeFacts =
+                contextFacts?.Snapshot() ?? new Dictionary<string, object?>();
+            List<TraceNode> childNodes = [];
+            using IDisposable? traceScope = traceNodes is null
+                ? null
+                : DecisionTraceScope.Push(new ListTraceSink(childNodes));
+            attempted.Add(descriptor.Code);
             try
             {
                 await rule.ExecuteAsync(context, cancellationToken).ConfigureAwait(false);
@@ -250,6 +389,8 @@ public sealed class RuleEngine<T>(
                     new KeyValuePair<string, object?>("rule_code", descriptor.Code),
                     new KeyValuePair<string, object?>("result", "pass"),
                     new KeyValuePair<string, object?>("tenant_id", tenantId));
+                traceNodes?.Add(BuildRuleNode(descriptor, TraceOutcome.Applied, null,
+                    ruleStartedAt, sw.Elapsed, beforeFacts, contextFacts, childNodes));
             }
             catch (Exception ex)
             {
@@ -264,10 +405,26 @@ public sealed class RuleEngine<T>(
                     new KeyValuePair<string, object?>("rule_code", descriptor.Code),
                     new KeyValuePair<string, object?>("result", "fail"),
                     new KeyValuePair<string, object?>("tenant_id", tenantId));
+                if (traceNodes is not null)
+                {
+                    traceNodes.Add(BuildRuleNode(descriptor, TraceOutcome.Error, ex.Message,
+                        ruleStartedAt, sw.Elapsed, beforeFacts, contextFacts, childNodes));
+                    AddSkippedNodes(traceNodes, plan, attempted,
+                        "Execution stopped after a rule failure.");
+                    AddSkippedNodes(traceNodes, _rules, attempted,
+                        "Not selected by rule type/code filter, toggle, or activation strategy.");
+                }
+
                 throw;
             }
 
             executed.Add(descriptor.Code);
+        }
+
+        if (traceNodes is not null)
+        {
+            AddSkippedNodes(traceNodes, _rules, attempted,
+                "Not selected by rule type/code filter, toggle, or activation strategy.");
         }
 
         string[] unused = [.. _rules.Select(r => r.Descriptor.Code).Except(executed, StringComparer.OrdinalIgnoreCase)];
@@ -275,6 +432,63 @@ public sealed class RuleEngine<T>(
         {
             logger?.Warn("Registered rules not executed: {Rules}", string.Join(", ", unused));
         }
+    }
+
+    private static TraceNode BuildRuleNode(
+        RuleDescriptor descriptor,
+        TraceOutcome outcome,
+        string? reason,
+        DateTimeOffset startedAt,
+        TimeSpan duration,
+        IReadOnlyDictionary<string, object?> beforeFacts,
+        FactBag? contextFacts,
+        List<TraceNode> childNodes)
+    {
+        TraceNodeBuilder builder = new()
+        {
+            Code = descriptor.Code,
+            Name = descriptor.Name,
+            Kind = TraceNodeKind.Rule,
+            Outcome = outcome,
+            Reason = reason,
+            StartedAt = startedAt,
+            Duration = duration,
+            Changes = contextFacts is null
+                ? []
+                : DecisionTraceDiff.Compute(beforeFacts, contextFacts.AsReadOnly())
+        };
+        builder.SetMetadata("ruleType", descriptor.HookPoint.ToString());
+        builder.SetMetadata("order", descriptor.Order.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        foreach (TraceNode child in childNodes)
+        {
+            builder.AddChild(child);
+        }
+
+        return builder.Build();
+    }
+
+    private static void AddSkippedNodes(
+        List<TraceNode> traceNodes,
+        IEnumerable<(IRule<T> Rule, RuleDescriptor Descriptor)> candidates,
+        HashSet<string> attempted,
+        string reason)
+    {
+        foreach ((_, RuleDescriptor descriptor) in candidates)
+        {
+            if (!attempted.Add(descriptor.Code))
+            {
+                continue;
+            }
+
+            traceNodes.Add(BuildRuleNode(descriptor, TraceOutcome.Skipped, reason,
+                DateTimeOffset.UtcNow, TimeSpan.Zero,
+                new Dictionary<string, object?>(), null, []));
+        }
+    }
+
+    private sealed class ListTraceSink(List<TraceNode> children) : IDecisionTraceSink
+    {
+        public void AddChild(TraceNode node) => children.Add(node);
     }
 
     private IEnumerable<(IRule<T> Rule, RuleDescriptor Descriptor)> GetRulesToRun(

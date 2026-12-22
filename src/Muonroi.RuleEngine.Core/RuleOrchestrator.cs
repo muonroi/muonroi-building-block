@@ -15,8 +15,13 @@ public sealed class RuleOrchestrator<TContext>(
     IRuleExecutionTracer? tracer = null,
     ISystemExecutionContextAccessor? contextAccessor = null,
     IMTraceContext? traceContext = null,
-    ILicenseGuard? licenseGuard = null)
+    ILicenseGuard? licenseGuard = null,
+    IOptions<MRuleEngineOptions>? engineOptions = null,
+    IRuleIdempotencyStore? idempotencyStore = null) : IDecisionExecutor<TContext>
 {
+    /// <inheritdoc/>
+    public string Source => "Muonroi.RuleEngine.Core.RuleOrchestrator";
+
 
     /// <summary>
     /// Initializes a new instance of the <see cref="RuleOrchestrator{TContext}"/> class.
@@ -44,6 +49,13 @@ public sealed class RuleOrchestrator<TContext>(
 
     private readonly IReadOnlyList<IRule<TContext>> _rules = [.. Order(rules)];
     private readonly ILicenseGuard? _licenseGuard = licenseGuard;
+    private readonly RuleExecutionLimits _configuredLimits =
+        engineOptions?.Value.ExecutionLimits ?? RuleExecutionLimits.Default;
+
+    // DI registers a singleton store so keys dedupe across requests; a
+    // manually constructed orchestrator dedupes within its own lifetime.
+    private readonly IRuleIdempotencyStore _idempotencyStore =
+        idempotencyStore ?? new InMemoryRuleIdempotencyStore();
 
     private readonly IEnumerable<IRuleEventListener<TContext>> _listeners = listeners ?? [];
     private readonly IMJsonSerializeService _jsonSerializeService =
@@ -60,9 +72,51 @@ public sealed class RuleOrchestrator<TContext>(
     /// <param name="filterPoint">Optional hook point filter.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>A <see cref="Task{FactBag}"/> representing the asynchronous operation.</returns>
-    public async Task<FactBag> ExecuteAsync(TContext context, HookPoint? filterPoint = null, CancellationToken cancellationToken = default)
+    public Task<FactBag> ExecuteAsync(TContext context, HookPoint? filterPoint = null, CancellationToken cancellationToken = default)
+        => ExecuteAsync(context, new RuleExecutionRequest { FilterPoint = filterPoint }, cancellationToken);
+
+    /// <summary>
+    /// Executes the orchestration pipeline with per-call controls: an
+    /// optional idempotency key (duplicate submissions replay the first
+    /// result instead of re-running rules) and optional resource-limit
+    /// overrides (timeout / max steps / max facts).
+    /// </summary>
+    /// <param name="context">The execution context.</param>
+    /// <param name="request">Idempotency key, limit overrides and hook-point filter.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>The fact bag produced by the execution (a private copy when replayed).</returns>
+    /// <exception cref="RuleExecutionLimitExceededException">A resource limit was exceeded.</exception>
+    public async Task<FactBag> ExecuteAsync(
+        TContext context, RuleExecutionRequest request, CancellationToken cancellationToken = default)
     {
+        MGuard.NotNull(request);
         _licenseGuard?.EnsureFeature(FreeTierFeatures.Premium.RuleEngine);
+        RuleExecutionLimits limits = ResolveLimits(request);
+
+        if (string.IsNullOrWhiteSpace(request.IdempotencyKey))
+        {
+            return await RunGuardedAsync(
+                limits,
+                guard => ExecuteCoreAsync(context, request.FilterPoint, guard, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        string scopedKey = ScopeKey("exec", context, request.FilterPoint, request.IdempotencyKey);
+        RuleIdempotencyOutcome<FactBag> outcome = await _idempotencyStore.ExecuteOnceAsync(
+            scopedKey,
+            token => RunGuardedAsync(
+                limits,
+                guard => ExecuteCoreAsync(context, request.FilterPoint, guard, token),
+                token),
+            clone: facts => facts.Clone(),
+            cancellationToken).ConfigureAwait(false);
+        return outcome.Result;
+    }
+
+    private async Task<FactBag> ExecuteCoreAsync(
+        TContext context, HookPoint? filterPoint, RuleExecutionGuard guard, CancellationToken cancellationToken)
+    {
+        cancellationToken = guard.Token;
         FactBag facts = new();
         bool hasFilter = filterPoint.HasValue;
         string? tenantId = ResolveTenantId(context);
@@ -93,6 +147,9 @@ public sealed class RuleOrchestrator<TContext>(
                 {
                     continue;
                 }
+
+                guard.Step();
+                guard.CheckFacts(facts.Count);
 
                 if (_quotaTracker is not null && !string.IsNullOrWhiteSpace(tenantId))
                 {
@@ -238,6 +295,9 @@ public sealed class RuleOrchestrator<TContext>(
                     RuleEngineTelemetry.RulesFired.Add(1, tags);
                     await NotifyFired(rule, result, facts, changes, context, sw.Elapsed, cancellationToken);
                 }
+
+                guard.CheckFacts(facts.Count);
+                guard.CheckTimeout();
             }
 
             if (_quotaTracker is not null && !string.IsNullOrWhiteSpace(tenantId) && executedRuleCount > 0)
@@ -273,14 +333,139 @@ public sealed class RuleOrchestrator<TContext>(
     /// <param name="initialFacts">Optional facts</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Detailed execution outcome with per-rule results, errors, and compensation errors.</returns>
-    public async Task<OrchestratorResult> ExecuteWithResultAsync(
+    public Task<OrchestratorResult> ExecuteWithResultAsync(
         TContext context,
         ExecutionMode executionMode = ExecutionMode.AllOrNothing,
         HookPoint? filterPoint = null,
         IReadOnlyDictionary<string, object?>? initialFacts = null,
         CancellationToken cancellationToken = default)
+        => ExecuteWithResultAsync(
+            context, executionMode,
+            new RuleExecutionRequest { FilterPoint = filterPoint },
+            initialFacts, cancellationToken);
+
+    /// <summary>
+    /// Executes rules and returns a structured result, with per-call
+    /// idempotency and resource-limit controls. A completed run — including
+    /// one whose result reports rule failures — is stored under the
+    /// idempotency key and replayed for duplicates; a run that throws
+    /// (including a limit breach) is not stored and may be retried.
+    /// </summary>
+    /// <param name="context">Execution context.</param>
+    /// <param name="executionMode">Failure-handling strategy for orchestration.</param>
+    /// <param name="request">Idempotency key, limit overrides and hook-point filter.</param>
+    /// <param name="initialFacts">Optional facts seeded before execution.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>Detailed execution outcome with per-rule results, errors, and compensation errors.</returns>
+    /// <exception cref="RuleExecutionLimitExceededException">A resource limit was exceeded.</exception>
+    public async Task<OrchestratorResult> ExecuteWithResultAsync(
+        TContext context,
+        ExecutionMode executionMode,
+        RuleExecutionRequest request,
+        IReadOnlyDictionary<string, object?>? initialFacts = null,
+        CancellationToken cancellationToken = default)
     {
+        return await ExecuteWithResultGuardedAsync(
+            context, executionMode, request, initialFacts, traceCollector: null, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Executes rules like <see cref="ExecuteWithResultAsync(TContext, ExecutionMode, HookPoint?, IReadOnlyDictionary{string, object?}?, CancellationToken)"/> and additionally
+    /// populates <see cref="OrchestratorResult.Trace"/> with the decision explanation
+    /// tree: every rule as applied / not-applied / skipped / failed / error, with
+    /// reason, timing, before/after fact changes, and nested-execution children
+    /// (e.g. a decision table invoked from a rule). Plain execution paths collect
+    /// no trace and are unchanged.
+    /// </summary>
+    /// <param name="context">Execution context.</param>
+    /// <param name="executionMode">Failure-handling strategy for orchestration.</param>
+    /// <param name="filterPoint">Optional hook point filter.</param>
+    /// <param name="initialFacts">Optional facts seeded before execution.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>Detailed execution outcome with the explanation trace populated.</returns>
+    public async Task<OrchestratorResult> ExecuteWithTraceAsync(
+        TContext context,
+        ExecutionMode executionMode,
+        HookPoint? filterPoint = null,
+        IReadOnlyDictionary<string, object?>? initialFacts = null,
+        CancellationToken cancellationToken = default)
+    {
+        DecisionTraceCollector collector = new(Source, typeof(TContext).Name);
+        OrchestratorResult result = await ExecuteWithResultGuardedAsync(
+            context, executionMode, new RuleExecutionRequest { FilterPoint = filterPoint },
+            initialFacts, collector, cancellationToken);
+        return result with { Trace = collector.Complete(result) };
+    }
+
+    /// <inheritdoc/>
+    public async Task<DecisionExecutionResult> ExecuteWithTraceAsync(
+        TContext context,
+        IReadOnlyDictionary<string, object?>? initialFacts = null,
+        CancellationToken cancellationToken = default)
+    {
+        OrchestratorResult result = await ExecuteWithTraceAsync(
+            context, ExecutionMode.AllOrNothing, null, initialFacts, cancellationToken);
+        return new DecisionExecutionResult(
+            result.IsSuccess,
+            result.Facts,
+            result.Trace!,
+            result.Errors,
+            result.RuleResults,
+            result.CompensationErrors);
+    }
+
+    // Single guarded entry point shared by the plain, idempotent and traced
+    // paths: limits/idempotency from the request always apply, and when a
+    // trace collector is supplied the same run also builds the explanation
+    // tree. The traced path passes no idempotency key, so a stored replay
+    // never has to reconstruct a trace.
+    private async Task<OrchestratorResult> ExecuteWithResultGuardedAsync(
+        TContext context,
+        ExecutionMode executionMode,
+        RuleExecutionRequest request,
+        IReadOnlyDictionary<string, object?>? initialFacts,
+        DecisionTraceCollector? traceCollector,
+        CancellationToken cancellationToken)
+    {
+        MGuard.NotNull(request);
         _licenseGuard?.EnsureFeature(FreeTierFeatures.Premium.RuleEngine);
+        RuleExecutionLimits limits = ResolveLimits(request);
+
+        if (string.IsNullOrWhiteSpace(request.IdempotencyKey))
+        {
+            return await RunGuardedAsync(
+                limits,
+                guard => ExecuteWithResultCoreAsync(
+                    context, executionMode, request.FilterPoint, initialFacts, guard, traceCollector,
+                    cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        string scopedKey = ScopeKey(
+            $"exec-result:{executionMode}", context, request.FilterPoint, request.IdempotencyKey);
+        RuleIdempotencyOutcome<OrchestratorResult> outcome = await _idempotencyStore.ExecuteOnceAsync(
+            scopedKey,
+            token => RunGuardedAsync(
+                limits,
+                guard => ExecuteWithResultCoreAsync(
+                    context, executionMode, request.FilterPoint, initialFacts, guard, traceCollector, token),
+                token),
+            clone: CloneResult,
+            cancellationToken).ConfigureAwait(false);
+        return outcome.Result;
+    }
+
+    private async Task<OrchestratorResult> ExecuteWithResultCoreAsync(
+        TContext context,
+        ExecutionMode executionMode,
+        HookPoint? filterPoint,
+        IReadOnlyDictionary<string, object?>? initialFacts,
+        RuleExecutionGuard guard,
+        DecisionTraceCollector? traceCollector,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken = guard.Token;
         FactBag facts = new();
         if (initialFacts is not null)
         {
@@ -289,6 +474,8 @@ public sealed class RuleOrchestrator<TContext>(
                 facts.Set(key, value!);
             }
         }
+        guard.CheckFacts(facts.Count);
+        traceCollector?.Begin(facts.Snapshot());
         Dictionary<string, RuleResult> ruleResults = [];
         List<string> errors = [];
         List<string> compensationErrors = [];
@@ -310,6 +497,12 @@ public sealed class RuleOrchestrator<TContext>(
             {
                 string message = $"Concurrent execution quota exceeded for tenant '{tenantId}'.";
                 errors.Add(message);
+                if (traceCollector is not null)
+                {
+                    traceCollector.RootReason = message;
+                    RuleTraceNodeFactory.AddSkipped(traceCollector, _rules, 0, filterPoint, "Execution rejected before any rule ran.");
+                }
+
                 return OrchestratorResult.Failure(executionMode, facts, ruleResults, errors, compensationErrors);
             }
 
@@ -319,12 +512,20 @@ public sealed class RuleOrchestrator<TContext>(
 
         try
         {
-            foreach (IRule<TContext> rule in _rules)
+            for (int ruleIndex = 0; ruleIndex < _rules.Count; ruleIndex++)
             {
+                IRule<TContext> rule = _rules[ruleIndex];
                 if (hasFilter && rule.HookPoint != filterPoint!.Value)
                 {
+                    traceCollector?.Add(RuleTraceNodeFactory.Build(
+                        rule, TraceOutcome.Skipped,
+                        $"Filtered out: rule hook point is {rule.HookPoint}, filter is {filterPoint!.Value}.",
+                        DateTimeOffset.UtcNow, TimeSpan.Zero, [], []));
                     continue;
                 }
+
+                guard.Step();
+                guard.CheckFacts(facts.Count);
 
                 if (_quotaTracker is not null && !string.IsNullOrWhiteSpace(tenantId))
                 {
@@ -339,14 +540,23 @@ public sealed class RuleOrchestrator<TContext>(
                         RuleResult quotaFailure = RuleResult.Failure(message);
                         ruleResults[rule.Code] = quotaFailure;
                         errors.Add(message);
+                        traceCollector?.Add(RuleTraceNodeFactory.Build(
+                            rule, TraceOutcome.Failed, message,
+                            DateTimeOffset.UtcNow, TimeSpan.Zero, [], []));
                         if (executionMode == ExecutionMode.CompensateOnFailure)
                         {
                             await CompensateAsync(executedCompensatableRules, context, facts, compensationErrors,
-                                cancellationToken);
+                                traceCollector, cancellationToken);
                         }
 
                         if (executionMode != ExecutionMode.BestEffort)
                         {
+                            if (traceCollector is not null)
+                            {
+                                RuleTraceNodeFactory.AddSkipped(traceCollector, _rules, ruleIndex + 1, filterPoint,
+                                    "Execution stopped after a rule failure.");
+                            }
+
                             break;
                         }
 
@@ -399,6 +609,10 @@ public sealed class RuleOrchestrator<TContext>(
                 Stopwatch sw = Stopwatch.StartNew();
                 RuleResult result = RuleResult.Passed();
                 bool stopExecution = false;
+                DateTimeOffset ruleStartedAt = DateTimeOffset.UtcNow;
+                string? ruleExceptionMessage = null;
+                DecisionTraceCollector.ChildSink? childSink = traceCollector?.CreateChildSink();
+                using IDisposable? traceScope = childSink is null ? null : DecisionTraceScope.Push(childSink);
 
                 try
                 {
@@ -471,9 +685,14 @@ public sealed class RuleOrchestrator<TContext>(
                 {
                     throw;
                 }
+                catch (RuleExecutionLimitExceededException)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     sw.Stop();
+                    ruleExceptionMessage = ex.Message;
                     result = RuleResult.Failure(ex.Message);
                     await RunHooks(HookPoint.Error, rule, result, facts, context, sw.Elapsed, cancellationToken);
                     logger?.Error(ex, "Rule {Rule} failed after {Elapsed} ms", rule.Name, sw.ElapsedMilliseconds);
@@ -504,17 +723,40 @@ public sealed class RuleOrchestrator<TContext>(
                     }
 
                     ruleResults[rule.Code] = result;
+                    if (traceCollector is not null && childSink is not null)
+                    {
+                        TraceOutcome outcome = ruleExceptionMessage is not null
+                            ? TraceOutcome.Error
+                            : result.Outcome ??
+                              (result.IsSuccess ? TraceOutcome.Applied : TraceOutcome.Failed);
+                        string? reason = ruleExceptionMessage ?? result.Reason ??
+                            (result.IsSuccess ? null : BuildRuleFailureMessage(rule, result));
+                        traceCollector.Add(RuleTraceNodeFactory.Build(
+                            rule, outcome, reason, ruleStartedAt, sw.Elapsed,
+                            DecisionTraceDiff.Compute(beforeFacts, facts.AsReadOnly()),
+                            childSink.Children));
+                    }
+
                     RuleEngineTelemetry.RuleEvalDuration.Record(sw.Elapsed.TotalMilliseconds, tags);
                     RuleEngineTelemetry.RulesFired.Add(1, tags);
                     await NotifyFired(rule, result, facts, changes, context, sw.Elapsed, cancellationToken);
                 }
+
+                guard.CheckFacts(facts.Count);
+                guard.CheckTimeout();
 
                 if (stopExecution)
                 {
                     if (executionMode == ExecutionMode.CompensateOnFailure)
                     {
                         await CompensateAsync(executedCompensatableRules, context, facts, compensationErrors,
-                            cancellationToken);
+                            traceCollector, cancellationToken);
+                    }
+
+                    if (traceCollector is not null)
+                    {
+                        RuleTraceNodeFactory.AddSkipped(traceCollector, _rules, ruleIndex + 1, filterPoint,
+                            "Execution stopped after a rule failure.");
                     }
 
                     break;
@@ -550,19 +792,74 @@ public sealed class RuleOrchestrator<TContext>(
         }
     }
 
+    private RuleExecutionLimits ResolveLimits(RuleExecutionRequest request)
+    {
+        RuleExecutionLimits limits = request.Limits ?? _configuredLimits;
+        limits.Validate();
+        return limits;
+    }
+
+    private string ScopeKey(string operation, TContext context, HookPoint? filterPoint, string key)
+        => $"{operation}|{typeof(TContext).FullName}|{ResolveTenantId(context) ?? "-"}|{filterPoint}|{key}";
+
+    private static OrchestratorResult CloneResult(OrchestratorResult result) => result with
+    {
+        Facts = result.Facts.Clone(),
+        RuleResults = new Dictionary<string, RuleResult>(result.RuleResults),
+        Errors = [.. result.Errors],
+        CompensationErrors = [.. result.CompensationErrors]
+    };
+
+    private static async Task<T> RunGuardedAsync<T>(
+        RuleExecutionLimits limits,
+        Func<RuleExecutionGuard, Task<T>> run,
+        CancellationToken cancellationToken)
+    {
+        using RuleExecutionGuard guard = new(limits, cancellationToken);
+        try
+        {
+            return await run(guard).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex)
+        {
+            throw guard.TranslateCancellation(ex, cancellationToken);
+        }
+    }
+
     private async Task CompensateAsync(
         IReadOnlyList<ICompensatableRule<TContext>> executedCompensatableRules,
         TContext context,
         FactBag facts,
         List<string> compensationErrors,
+        DecisionTraceCollector? traceCollector,
         CancellationToken cancellationToken)
     {
         for (int idx = executedCompensatableRules.Count - 1; idx >= 0; idx--)
         {
             ICompensatableRule<TContext> rule = executedCompensatableRules[idx];
+            DateTimeOffset compensateStartedAt = DateTimeOffset.UtcNow;
+            IReadOnlyDictionary<string, object?> beforeCompensate = facts.Snapshot();
+            Stopwatch compensateSw = Stopwatch.StartNew();
             try
             {
                 await rule.CompensateAsync(context, facts, cancellationToken);
+                compensateSw.Stop();
+                if (traceCollector is not null)
+                {
+                    TraceNodeBuilder node = new()
+                    {
+                        Code = rule.Code,
+                        Name = rule.Name,
+                        Kind = TraceNodeKind.Rule,
+                        Outcome = TraceOutcome.Applied,
+                        Reason = "Compensation executed.",
+                        StartedAt = compensateStartedAt,
+                        Duration = compensateSw.Elapsed,
+                        Changes = DecisionTraceDiff.Compute(beforeCompensate, facts.AsReadOnly())
+                    };
+                    node.SetMetadata("phase", "compensate");
+                    traceCollector.Add(node.Build());
+                }
             }
             catch (OperationCanceledException)
             {
@@ -570,7 +867,24 @@ public sealed class RuleOrchestrator<TContext>(
             }
             catch (Exception ex)
             {
+                compensateSw.Stop();
                 string message = $"Compensation failed for rule {rule.Code}: {ex.Message}";
+                if (traceCollector is not null)
+                {
+                    TraceNodeBuilder node = new()
+                    {
+                        Code = rule.Code,
+                        Name = rule.Name,
+                        Kind = TraceNodeKind.Rule,
+                        Outcome = TraceOutcome.Error,
+                        Reason = message,
+                        StartedAt = compensateStartedAt,
+                        Duration = compensateSw.Elapsed,
+                        Changes = DecisionTraceDiff.Compute(beforeCompensate, facts.AsReadOnly())
+                    };
+                    node.SetMetadata("phase", "compensate");
+                    traceCollector.Add(node.Build());
+                }
                 await TraceRuleAsync(
                     rule,
                     context,
