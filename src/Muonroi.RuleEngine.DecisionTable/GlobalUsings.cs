@@ -41,3 +41,4 @@ global using Muonroi.Data.EntityFrameworkCore.Entity;
 global using Muonroi.Data.EntityFrameworkCore.Entity.EFConfig;
 global using Muonroi.Governance.License;
 global using Muonroi.Mediator.Mediator.Interfaces;
+global using Muonroi.RuleEngine.DecisionTable.Analysis;

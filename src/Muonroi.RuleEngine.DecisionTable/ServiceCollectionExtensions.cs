@@ -76,6 +76,9 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<MultiColumnOverlapDetector>();
         services.AddSingleton<RedundancyDetector>();
         services.AddSingleton<GapDetector>();
+        services.AddSingleton<DecisionTableStaticAnalyzer>();
+        services.AddSingleton<IRuleStaticAnalyzer>(
+            sp => sp.GetRequiredService<DecisionTableStaticAnalyzer>());
         services.AddSingleton<IDecisionTableExecutor, DecisionTableExecutor>();
         services.AddSingleton<DecisionTableDiffer>();
         services.AddSingleton<IDecisionTableConverter, DecisionTableToJsonConverter>();
