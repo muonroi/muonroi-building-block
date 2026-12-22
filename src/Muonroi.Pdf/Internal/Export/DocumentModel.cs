@@ -36,7 +36,11 @@ internal sealed record DocumentCell(
     IReadOnlyList<DocumentRun> Runs,
     int ColSpan = 1,
     int RowSpan = 1,
-    string? Align = null)
+    string? Align = null,
+    // Report row kind from data-mr-row ("detail" | "group" | "subtotal" |
+    // "grand"); null for ordinary HTML tables. Lets the Excel exporter sum
+    // detail rows only instead of double-counting group subtotals.
+    string? RowKind = null)
 {
     internal string Text => string.Concat(Runs.Select(r => r.Text));
 }

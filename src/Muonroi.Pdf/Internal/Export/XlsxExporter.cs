@@ -134,18 +134,51 @@ internal static class XlsxExporter
         int dataCount = table.DataRows.Count;
         int firstRow = cursor;
 
-        // Numeric columns among data rows, for SUM total formulas.
+        // Report tables mark row kinds (data-mr-row): group/subtotal rows are
+        // already aggregates, so the grand-total SUM must cover detail rows
+        // only — summing the whole body would double-count every subtotal
+        // (and triple-count nested ones). Ordinary tables keep the legacy
+        // whole-body SUM.
+        bool hasRowKinds = table.DataRows.Any(row => row.Any(c => c.RowKind is not null));
+        bool IsDetailRow(int dataIndex) =>
+            !hasRowKinds || table.DataRows[dataIndex].Any(c => c.RowKind == "detail");
+
+        // Numeric columns among (detail) data rows, for SUM total formulas.
         var numericColumns = new HashSet<int>();
         if (options.DetectNumbers)
         {
             for (int r = headerCount; r < headerCount + dataCount; r++)
             {
+                if (!IsDetailRow(r - headerCount)) continue;
                 foreach (PlacedCell placed in grid.Rows[r])
                 {
                     if (CellValueParser.TryParse(placed.Cell.Text, out _))
                         numericColumns.Add(placed.Column);
                 }
             }
+        }
+
+        // SUM over the contiguous detail-row ranges of one column.
+        string DetailSumFormula(int column)
+        {
+            string letter = ColumnLetter(column);
+            var ranges = new List<string>();
+            int runStart = -1;
+            for (int d = 0; d <= dataCount; d++)
+            {
+                bool detail = d < dataCount && IsDetailRow(d);
+                if (detail && runStart < 0) runStart = d;
+                if (!detail && runStart >= 0)
+                {
+                    int from = firstRow + headerCount + runStart;
+                    int to = firstRow + headerCount + d - 1;
+                    ranges.Add(from == to ? $"{letter}{from}" : $"{letter}{from}:{letter}{to}");
+                    runStart = -1;
+                }
+            }
+            return ranges.Count == 0
+                ? $"SUM({letter}{firstRow + headerCount}:{letter}{firstRow + headerCount + dataCount - 1})"
+                : $"SUM({string.Join(",", ranges)})";
         }
 
         for (int r = 0; r < allRows.Count; r++)
@@ -175,8 +208,7 @@ internal static class XlsxExporter
                     if (isFooter && options.TotalsAsFormulas && dataCount > 0 &&
                         cell.ColSpan == 1 && numericColumns.Contains(placed.Column))
                     {
-                        string letter = ColumnLetter(placed.Column);
-                        formula = $"SUM({letter}{firstRow + headerCount}:{letter}{firstRow + headerCount + dataCount - 1})";
+                        formula = DetailSumFormula(placed.Column);
                     }
                 }
 

@@ -274,7 +274,8 @@ internal sealed class LayoutEngine
             pageHeightPt,
             totalPages,
             rc,
-            context.TableHeaders);
+            context.TableHeaders,
+            context.RepeatRows);
     }
 
     // Phase 13: lay out each header/footer column fragment with the SAME text metrics as the body,

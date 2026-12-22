@@ -31,7 +31,9 @@ internal sealed class InlineLayoutEngine
         float totalHeight = 0f;
 
         // A word token: the text to render, its measured width, and the box it belongs to.
-        var pendingWords = new List<(InlineBox Box, string Word, float Width)>();
+        // Height > 0 marks a sized token (data-mr-field placeholder): it takes
+        // part in line layout like a replaced element instead of a text word.
+        var pendingWords = new List<(InlineBox Box, string Word, float Width, float Height)>();
         float lineX = 0f;
 
         void CommitLine(bool isLastLine)
@@ -42,10 +44,10 @@ internal sealed class InlineLayoutEngine
             float lineHeight = 0f;
             InlineBox? dominantBox = null;
             float dominantFontSize = 0f;
-            foreach (var (box, _, _) in pendingWords)
+            foreach (var (box, _, _, tokenHeight) in pendingWords)
             {
                 float asc = metrics.GetAscender(box.FontFamily, box.FontSize);
-                float lh = metrics.GetLineHeight(box.FontFamily, box.FontSize);
+                float lh = MathF.Max(metrics.GetLineHeight(box.FontFamily, box.FontSize), tokenHeight);
                 if (asc > lineAscender) lineAscender = asc;
                 if (lh > lineHeight) lineHeight = lh;
                 if (box.FontSize > dominantFontSize)
@@ -64,7 +66,7 @@ internal sealed class InlineLayoutEngine
             int wordCount = pendingWords.Count;
             for (int wi = 0; wi < wordCount; wi++)
             {
-                var (box, _, wordWidth) = pendingWords[wi];
+                var (box, _, wordWidth, _) = pendingWords[wi];
                 totalLineWidth += wordWidth;
                 if (wi < wordCount - 1)
                 {
@@ -91,7 +93,7 @@ internal sealed class InlineLayoutEngine
                 float totalSpaceWidth = 0f;
                 for (int wi = 0; wi < wordCount - 1; wi++)
                 {
-                    var (box, _, _) = pendingWords[wi];
+                    var (box, _, _, _) = pendingWords[wi];
                     totalSpaceWidth += metrics.GetCharWidth(' ', box.FontFamily, box.FontSize, box.Bold, box.Italic);
                 }
                 float extraSpace = availWidth - totalLineWidth;
@@ -101,17 +103,21 @@ internal sealed class InlineLayoutEngine
             float currentX = wordOffsetX;
             for (int wi = 0; wi < wordCount; wi++)
             {
-                var (box, word, wordWidth) = pendingWords[wi];
-                float boxHeight = metrics.GetLineHeight(box.FontFamily, box.FontSize);
+                var (box, word, wordWidth, tokenHeight) = pendingWords[wi];
+                float boxHeight = tokenHeight > 0f
+                    ? tokenHeight
+                    : metrics.GetLineHeight(box.FontFamily, box.FontSize);
                 float boxAscender = metrics.GetAscender(box.FontFamily, box.FontSize);
 
-                float yOffset = box.VerticalAlign switch
-                {
-                    "top" => 0f,
-                    "middle" => (lineHeight - boxHeight) / 2f,
-                    "bottom" => lineHeight - boxHeight,
-                    _ => lineAscender - boxAscender // "baseline" default
-                };
+                float yOffset = tokenHeight > 0f
+                    ? 0f // sized placeholder token: top-aligned in the line box
+                    : box.VerticalAlign switch
+                    {
+                        "top" => 0f,
+                        "middle" => (lineHeight - boxHeight) / 2f,
+                        "bottom" => lineHeight - boxHeight,
+                        _ => lineAscender - boxAscender // "baseline" default
+                    };
 
                 float wordX = startX + currentX;
                 float wordY = lineY + yOffset;
@@ -156,6 +162,36 @@ internal sealed class InlineLayoutEngine
                 // LineBreakBox may also appear inside flattened inline stream
                 if (box is null) continue;
 
+                // AcroForm placeholder element (<span data-mr-field="key">):
+                // lay out as a sized empty token so the field anchor resolver
+                // can read its exact page/rectangle after pagination. Any text
+                // inside the placeholder is not rendered.
+                if (!string.IsNullOrEmpty(box.Source?.GetAttribute("data-mr-field")))
+                {
+                    float tokenWidth = box.Width > 0f
+                        ? box.Width
+                        : box.WidthRaw is { } raw && raw.TrimEnd().EndsWith('%') &&
+                          float.TryParse(raw.TrimEnd().TrimEnd('%'),
+                              System.Globalization.NumberStyles.Float,
+                              System.Globalization.CultureInfo.InvariantCulture, out float pct)
+                            ? availWidth * pct / 100f
+                            : 120f;
+                    float tokenHeight = box.Height > 0f
+                        ? box.Height
+                        : metrics.GetLineHeight(box.FontFamily, box.FontSize);
+                    float needed = lineX == 0f
+                        ? tokenWidth
+                        : lineX + metrics.GetCharWidth(' ', box.FontFamily, box.FontSize, box.Bold, box.Italic) + tokenWidth;
+                    if (needed > availWidth && lineX > 0f)
+                    {
+                        CommitLine(isLastLine: false);
+                        needed = tokenWidth;
+                    }
+                    pendingWords.Add((box, string.Empty, tokenWidth, tokenHeight));
+                    lineX = needed;
+                    continue;
+                }
+
                 string rawText = box.Text ?? string.Empty;
 
                 // text-transform: uppercase applied at measurement time (Pitfall 5 — width must match render)
@@ -175,7 +211,7 @@ internal sealed class InlineLayoutEngine
                         CommitLine(isLastLine: false);
                         nobrNeeded = nobrWidth;
                     }
-                    pendingWords.Add((box, text, nobrWidth));
+                    pendingWords.Add((box, text, nobrWidth, 0f));
                     lineX = nobrNeeded;
                     continue;
                 }
@@ -205,7 +241,7 @@ internal sealed class InlineLayoutEngine
                                 CommitLine(isLastLine: false);
                                 lwNeeded = lwWidth;
                             }
-                            pendingWords.Add((box, lw, lwWidth));
+                            pendingWords.Add((box, lw, lwWidth, 0f));
                             lineX = lwNeeded;
                         }
                         // Each '\n' in the source forces a CommitLine (except after the last segment)
@@ -260,7 +296,7 @@ internal sealed class InlineLayoutEngine
                             {
                                 if (chunkChars.Length > 0)
                                 {
-                                    pendingWords.Add((box, chunkChars.ToString(), chunkWidth));
+                                    pendingWords.Add((box, chunkChars.ToString(), chunkWidth, 0f));
                                     lineX = lineX == 0f ? chunkWidth : lineX + spaceWidth + chunkWidth;
                                     chunkChars.Clear();
                                     chunkWidth = 0f;
@@ -272,14 +308,14 @@ internal sealed class InlineLayoutEngine
                         }
                         if (chunkChars.Length > 0)
                         {
-                            pendingWords.Add((box, chunkChars.ToString(), chunkWidth));
+                            pendingWords.Add((box, chunkChars.ToString(), chunkWidth, 0f));
                             lineX = lineX == 0f ? chunkWidth : lineX + spaceWidth + chunkWidth;
                         }
                         continue;
                     }
 
                     // Force-break after a word that is wider than the full line (prevents infinite loop)
-                    pendingWords.Add((box, word, wordWidth));
+                    pendingWords.Add((box, word, wordWidth, 0f));
                     lineX = neededWidth;
 
                     if (lineX >= availWidth && pendingWords.Count > 0)

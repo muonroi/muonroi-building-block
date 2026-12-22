@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace Muonroi.Pdf.Abstractions;
 
 /// <summary>
@@ -20,6 +22,70 @@ public enum PdfFormFieldType
 
     /// <summary>Drop-down choice field (<c>/FT /Ch</c> with the combo flag, non-editable).</summary>
     DropDown = 3,
+}
+
+/// <summary>
+/// Anchors a <see cref="PdfFormField"/> to a placeholder in the HTML template
+/// instead of absolute page coordinates. After layout + pagination the engine
+/// finds the placeholder and computes the widget's page and rectangle from
+/// where it actually landed — so the field follows the template when content
+/// above it grows, wraps, or pushes it to another page.
+/// </summary>
+/// <remarks>
+/// Two placeholder forms are recognised (use either, or both):
+/// <list type="bullet">
+/// <item>an element carrying <c>data-mr-field="key"</c>, typically an empty
+/// inline placeholder sized like the field:
+/// <c>&lt;span data-mr-field="customer_name" style="display:inline-block;width:220pt;height:20pt"&gt;&lt;/span&gt;</c>
+/// (block elements and table cells work too — the field takes the element's
+/// position, and its size when <see cref="MatchPlaceholderSize"/> is set);</item>
+/// <item>a text token <c>{{key}}</c> written as its own word in the template:
+/// the field is placed at the token's position and the token text is hidden
+/// in the rendered PDF.</item>
+/// </list>
+/// A placeholder that cannot be found fails the render with
+/// <c>FORM-ANCHOR-NOT-FOUND</c> instead of silently misplacing the field.
+/// When the same text token repeats (e.g. inside a repeating table header)
+/// the first occurrence in document order wins; duplicate
+/// <c>data-mr-field</c> elements are an error (<c>FORM-ANCHOR-DUPLICATE</c>).
+/// Radio choices each anchor to their own placeholder key
+/// (e.g. <c>payment_cash</c>, <c>payment_card</c>).
+/// </remarks>
+public sealed record PdfFormFieldAnchor
+{
+    /// <summary>
+    /// Placeholder key: matches <c>data-mr-field="key"</c> or the text token
+    /// <c>{{key}}</c>. Braces are optional — <c>"customer_name"</c> and
+    /// <c>"{{customer_name}}"</c> are equivalent.
+    /// </summary>
+    public string Placeholder { get; init; } = string.Empty;
+
+    /// <summary>Horizontal offset in points from the placeholder's left edge. Default 0.</summary>
+    public float OffsetX { get; init; }
+
+    /// <summary>Vertical offset in points from the placeholder's top edge. Default 0.</summary>
+    public float OffsetY { get; init; }
+
+    /// <summary>
+    /// Take the widget width/height from the placeholder element's laid-out
+    /// size instead of <see cref="PdfFormField.Width"/>/<see cref="PdfFormField.Height"/>.
+    /// Only meaningful for <c>data-mr-field</c> element placeholders (a text
+    /// token's width is the token text width). Default false.
+    /// </summary>
+    public bool MatchPlaceholderSize { get; init; }
+
+    /// <summary>The placeholder key with any surrounding <c>{{ }}</c> removed.</summary>
+    public string Key
+    {
+        get
+        {
+            string key = Placeholder.Trim();
+            if (key.StartsWith("{{", StringComparison.Ordinal) &&
+                key.EndsWith("}}", StringComparison.Ordinal) && key.Length > 4)
+                key = key.Substring(2, key.Length - 4).Trim();
+            return key;
+        }
+    }
 }
 
 /// <summary>
@@ -97,6 +163,46 @@ public sealed record PdfFormField
 
     /// <summary>Alternate field name / tooltip (<c>/TU</c>), shown by viewers and screen readers.</summary>
     public string? Tooltip { get; init; }
+
+    /// <summary>
+    /// Placeholder anchor. When set, <see cref="PageIndex"/>, <see cref="X"/>
+    /// and <see cref="Y"/> are ignored — the engine resolves them from the
+    /// placeholder's laid-out position (and the size too, when
+    /// <see cref="PdfFormFieldAnchor.MatchPlaceholderSize"/> is set).
+    /// Null (default) keeps the historic absolute-coordinate placement.
+    /// </summary>
+    public PdfFormFieldAnchor? Anchor { get; init; }
+
+    /// <summary>
+    /// Returns a copy of this field anchored to the template placeholder
+    /// <paramref name="placeholder"/> (<c>data-mr-field="key"</c> element or
+    /// <c>{{key}}</c> text token; braces optional). The page/coordinate
+    /// arguments of the factory that created the field become irrelevant —
+    /// pass 0s. Example:
+    /// <code>
+    /// PdfFormField.Text("customer_name", 0, 0, 0, width: 220, height: 20, required: true)
+    ///     .AnchoredTo("customer_name")
+    /// </code>
+    /// </summary>
+    [SuppressMessage("Muonroi.CodeStandards", "MSTD0001",
+        Justification = "Standalone OSS package — idiomatic .NET ArgumentException for builder misuse.")]
+    public PdfFormField AnchoredTo(
+        string placeholder, float offsetX = 0f, float offsetY = 0f,
+        bool matchPlaceholderSize = false)
+    {
+        if (string.IsNullOrWhiteSpace(placeholder))
+            throw new ArgumentException("Placeholder must be non-empty.", nameof(placeholder));
+        return this with
+        {
+            Anchor = new PdfFormFieldAnchor
+            {
+                Placeholder = placeholder,
+                OffsetX = offsetX,
+                OffsetY = offsetY,
+                MatchPlaceholderSize = matchPlaceholderSize,
+            },
+        };
+    }
 
     /// <summary>Creates a free-text field.</summary>
     public static PdfFormField Text(

@@ -152,12 +152,15 @@ PdfReportDocument report = new PdfReportBuilder<OrderLine>("Báo cáo bán hàng
     .Column("Sản phẩm", x => x.Name)
     .Column("SL", x => x.Quantity, PdfReportAlign.Right, PdfAggregateFunction.Sum, "N0")
     .Column("Thành tiền", x => x.Amount, PdfReportAlign.Right, PdfAggregateFunction.Sum, "N0")
-    .GroupBy(x => x.Category)
+    .GroupBy(x => x.Region)     // call GroupBy repeatedly for nested
+    .GroupBy(x => x.Category)   // grouping (outermost → innermost)
     .Culture("vi-VN")
     .Rows(lines)
     .Build();
 (byte[] pdf, _) = await MPdf.RenderReportToBytesAsync(report); // or service.RenderReportAsync(...)
 ```
+
+Each grouping level gets its own header row and subtotal (aggregated over all descendant rows); active group headers repeat under the column header on continuation pages, and header/subtotal chains never orphan at page breaks. The same report HTML exports to Excel/Word — the Excel grand-total `SUM` covers detail rows only, so nested subtotals are never double-counted.
 
 ### Fillable Forms (AcroForm)
 
@@ -174,6 +177,22 @@ var options = new PdfRenderOptions
     },
 };
 ```
+
+Fields can also anchor to placeholders in the HTML template instead of absolute coordinates — the widget page/rectangle is computed from where the placeholder lands after layout and pagination, so template edits never misalign the form:
+
+```html
+<p>Họ và tên: <span data-mr-field="customer_name" style="display:inline-block;width:240pt;height:20pt"></span></p>
+<p>Ghi chú: {{note}}</p>
+```
+
+```csharp
+PdfFormField.Text("customer_name", 0, 0, 0, required: true)
+    .AnchoredTo("customer_name", matchPlaceholderSize: true),
+PdfFormField.Text("note", 0, 0, 0, width: 300, multiline: true)
+    .AnchoredTo("note"), // {{note}} text token; the token text is hidden
+```
+
+A missing placeholder fails the render (`FORM-ANCHOR-NOT-FOUND`) instead of silently misplacing the field. Anchored and absolute fields compose in one render.
 
 ### Excel / Word export (`Muonroi.Pdf.Export`)
 The same HTML template can also be exported to Excel (.xlsx) or Word (.docx) — pure BCL OpenXML (`ZipArchive` + `XmlWriter`), still zero third-party dependencies. Headings, paragraphs, lists and tables (header/data/total rows, merged cells) are preserved; CSS layout is not reproduced — Office formats reflow natively (automatic wrap and page breaks, repeating table headers). Vietnamese/invariant numbers, percentages and currency amounts become typed Excel cells, and `tfoot` totals become live `SUM` formulas.
