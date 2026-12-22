@@ -53,4 +53,24 @@ public static class MPdf
         Action<PdfConfigs>? configure = null,
         CancellationToken cancellationToken = default) =>
         Create(configure).RenderToBytesAsync(html, options ?? new PdfRenderOptions(), cancellationToken);
+
+    /// <summary>
+    /// Renders a master-detail report (see <see cref="PdfReportBuilder{T}"/>) directly
+    /// to a stream with zero DI setup.
+    /// </summary>
+    public static Task<PdfRenderResult> RenderReportAsync(
+        PdfReportDocument report,
+        Stream destination,
+        PdfRenderOptions? options = null,
+        Action<PdfConfigs>? configure = null,
+        CancellationToken cancellationToken = default) =>
+        Create(configure).RenderReportAsync(report, destination, options, cancellationToken);
+
+    /// <summary>Renders a master-detail report directly to a byte array with zero DI setup.</summary>
+    public static Task<(byte[] Bytes, PdfRenderResult Metadata)> RenderReportToBytesAsync(
+        PdfReportDocument report,
+        PdfRenderOptions? options = null,
+        Action<PdfConfigs>? configure = null,
+        CancellationToken cancellationToken = default) =>
+        Create(configure).RenderReportToBytesAsync(report, options, cancellationToken);
 }
