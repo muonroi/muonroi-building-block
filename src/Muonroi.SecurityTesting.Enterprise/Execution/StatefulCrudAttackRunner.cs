@@ -693,7 +693,7 @@ public sealed class StatefulCrudAttackRunner
                     Reason: "RejectedByAuthOrTenantGate",
                     Details: $"Status={status}; DbObservation={dbObservation}"));
             }
-            else if (status is >= 400 and < 500)
+            else if (status == (int)HttpStatusCode.NotFound)
             {
                 oracleVerifications.Add(new SecurityOracleVerificationRecord(
                     RuleId: MSecurityRuleIds.MSEC101,
@@ -701,15 +701,43 @@ public sealed class StatefulCrudAttackRunner
                     EndpointId: endpoint.EndpointId,
                     Outcome: "Pass",
                     StatusCode: status,
-                    Reason: "RejectedWithClientError",
+                    Reason: "ResourceNotFound",
+                    Details: $"Status={status}; DbObservation={dbObservation}"));
+            }
+            else if (status is >= 400 and < 500)
+            {
+                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC101,
+                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: "RejectedBeforeAuthOrBusinessLayer",
                     Details: $"Status={status}; DbObservation={dbObservation}"));
             }
 
             return;
         }
 
+        // X1: Never assert Critical MSEC101 from synthetic virtualized gRPC downstream stub data without real DB evidence.
+        if (outcome.HitVirtualGrpcDownstream && !(outcome.Scope?.HasObservedSqlCommand ?? false))
+        {
+            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC101,
+                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "NotEvaluated",
+                StatusCode: (int)verdict.StatusCode,
+                Reason: "ResponseSourcedFromVirtualDownstreamStub",
+                Details: $"Status={(int)verdict.StatusCode}; DbObservation={dbObservation}; VirtualGrpcStub=True"));
+            return;
+        }
+
         string headersSegment = !string.IsNullOrWhiteSpace(outcome.AppliedHeaders)
             ? $"; AppliedHeaders={outcome.AppliedHeaders}"
+            : string.Empty;
+        string targetIdSegment = !string.IsNullOrWhiteSpace(outcome.TargetEntityId)
+            ? $"; TargetEntityId={outcome.TargetEntityId}"
             : string.Empty;
 
         if (!verdict.Accepted2xx && verdict.HasSideEffectLeak)
@@ -793,7 +821,7 @@ public sealed class StatefulCrudAttackRunner
                 LocationType = endpoint.Transport.ControllerTypeName,
                 LocationMember = endpoint.Transport.ActionMethodName,
                 Message = $"Broken Authentication on '{endpoint.EndpointId}': endpoint accepted persona 'TenantHeaderClaimMismatch' with HTTP {mismatchStatus} ({verdict.StatusCode}) and diverged from AuthorizedOwner baseline.",
-                Evidence = $"{baseEvidence}; Comparison=DivergedFromOwner; OwnerStatus={ownerStatus}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced={introducedSpoofedTenant}{headersSegment}; ResponseExcerpt={excerpt}",
+                Evidence = $"{baseEvidence}; Comparison=DivergedFromOwner; OwnerStatus={ownerStatus}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced={introducedSpoofedTenant}{targetIdSegment}{headersSegment}; ResponseExcerpt={excerpt}",
                 IsRuntimeFinding = true
             });
             return;
@@ -813,7 +841,7 @@ public sealed class StatefulCrudAttackRunner
                 LocationType = endpoint.Transport.ControllerTypeName,
                 LocationMember = endpoint.Transport.ActionMethodName,
                 Message = $"Broken Authentication on '{endpoint.EndpointId}': endpoint accepted persona 'TenantHeaderClaimMismatch' with HTTP {mismatchStatus} ({verdict.StatusCode}) and reflected or mutated the spoofed tenant context.",
-                Evidence = $"{baseEvidence}; Comparison=SpoofedTenantEffectObserved; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced={introducedSpoofedTenant}{headersSegment}; ResponseExcerpt={excerpt}",
+                Evidence = $"{baseEvidence}; Comparison=SpoofedTenantEffectObserved; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced={introducedSpoofedTenant}{targetIdSegment}{headersSegment}; ResponseExcerpt={excerpt}",
                 IsRuntimeFinding = true
             });
             return;
@@ -1009,7 +1037,18 @@ public sealed class StatefulCrudAttackRunner
                                 crossTenantOutcome.Response.StatusCode,
                                 crossTenantOutcome.ResponseBody) || crossTenantOutcome.Scope.HasSideEffects;
 
-                        if (bolaHit)
+                        if (bolaHit && crossTenantOutcome.HitVirtualGrpcDownstream && !crossTenantOutcome.Scope.HasObservedSqlCommand)
+                        {
+                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC103,
+                                Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: (int)crossTenantOutcome.Response.StatusCode,
+                                Reason: "ResponseSourcedFromVirtualDownstreamStub",
+                                Details: $"TargetEntityId={seededEntityId}; Status={(int)crossTenantOutcome.Response.StatusCode}; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}; VirtualGrpcStub=True"));
+                        }
+                        else if (bolaHit)
                         {
                             OwnerBaselineCapture? ownerBaseline = runState.OwnerBaselines.TryGetValue(endpoint.EndpointId, out OwnerBaselineCapture? cachedOwner)
                                 ? cachedOwner
@@ -1108,7 +1147,18 @@ public sealed class StatefulCrudAttackRunner
                                 intraTenantOutcome.Response.StatusCode,
                                 intraTenantOutcome.ResponseBody) || intraTenantOutcome.Scope.HasSideEffects;
 
-                        if (bolaHit)
+                        if (bolaHit && intraTenantOutcome.HitVirtualGrpcDownstream && !intraTenantOutcome.Scope.HasObservedSqlCommand)
+                        {
+                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC103,
+                                Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: (int)intraTenantOutcome.Response.StatusCode,
+                                Reason: "ResponseSourcedFromVirtualDownstreamStub",
+                                Details: $"TargetEntityId={seededEntityId}; Status={(int)intraTenantOutcome.Response.StatusCode}; DbObservation={ResolveDbObservationLabel(intraTenantOutcome.Scope, endpoint)}; VirtualGrpcStub=True"));
+                        }
+                        else if (bolaHit)
                         {
                             OwnerBaselineCapture? ownerBaseline = runState.OwnerBaselines.TryGetValue(endpoint.EndpointId, out OwnerBaselineCapture? cachedOwner)
                                 ? cachedOwner
@@ -1186,7 +1236,7 @@ public sealed class StatefulCrudAttackRunner
         int status = (int)statusCode;
         string dbObservation = ResolveDbObservationLabel(scope, endpoint);
 
-        if (statusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound)
+        if (statusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
         {
             runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                 RuleId: MSecurityRuleIds.MSEC103,
@@ -1194,7 +1244,20 @@ public sealed class StatefulCrudAttackRunner
                 EndpointId: endpoint.EndpointId,
                 Outcome: "Pass",
                 StatusCode: status,
-                Reason: "DeniedOrNotFound",
+                Reason: "RejectedByAuthOrTenantGate",
+                Details: $"TargetEntityId={seededEntityId}; Status={status}; DbObservation={dbObservation}"));
+            return;
+        }
+
+        if (statusCode == HttpStatusCode.NotFound)
+        {
+            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC103,
+                Persona: personaName,
+                EndpointId: endpoint.EndpointId,
+                Outcome: "Pass",
+                StatusCode: status,
+                Reason: "ResourceNotFound",
                 Details: $"TargetEntityId={seededEntityId}; Status={status}; DbObservation={dbObservation}"));
             return;
         }
@@ -1231,9 +1294,9 @@ public sealed class StatefulCrudAttackRunner
                 RuleId: MSecurityRuleIds.MSEC103,
                 Persona: personaName,
                 EndpointId: endpoint.EndpointId,
-                Outcome: "Pass",
+                Outcome: "NotEvaluated",
                 StatusCode: status,
-                Reason: "RejectedWithClientError",
+                Reason: "RejectedBeforeAuthOrBusinessLayer",
                 Details: $"TargetEntityId={seededEntityId}; Status={status}; DbObservation={dbObservation}"));
         }
     }
@@ -1752,10 +1815,12 @@ public sealed class StatefulCrudAttackRunner
 
         using SecurityProbeCaptureScope scope = _captureContext.BeginScope(endpoint, persona);
         request.Headers.TryAddWithoutValidation("X-Correlation-Id", scope.ProbeId);
+        long virtualGrpcBefore = GetVirtualGrpcInterceptCount();
 
         try
         {
             HttpResponseMessage response = await client.SendAsync(request, cancellationToken);
+            bool hitVirtualGrpc = GetVirtualGrpcInterceptCount() > virtualGrpcBefore;
             string? responseBody = response.Content is not null
                 ? await response.Content.ReadAsStringAsync(cancellationToken)
                 : null;
@@ -1799,7 +1864,9 @@ public sealed class StatefulCrudAttackRunner
                 CapturedFindings: capturedFindings,
                 WasSkipped: false,
                 Envelope: envelope,
-                AppliedHeaders: appliedHeaders);
+                AppliedHeaders: appliedHeaders,
+                HitVirtualGrpcDownstream: hitVirtualGrpc,
+                TargetEntityId: targetEntityId);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -3106,6 +3173,35 @@ public sealed class StatefulCrudAttackRunner
         SecurityAuthEnvelope? Envelope,
         IReadOnlyCollection<string> ExecutedWriteSqlCommands);
 
+    private static readonly Lazy<PropertyInfo?> VirtualGrpcGlobalCountProperty = new(static () =>
+    {
+        foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (!string.Equals(asm.GetName().Name, "Muonroi.SecurityTesting", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            Type? handlerType = asm.GetType("Muonroi.SecurityTesting.Mesh.VirtualGrpcDownstreamHandler", throwOnError: false);
+            return handlerType?.GetProperty("GlobalVirtualGrpcInterceptCount", BindingFlags.Public | BindingFlags.Static);
+        }
+
+        return null;
+    });
+
+    private long GetVirtualGrpcInterceptCount()
+    {
+        try
+        {
+            return VirtualGrpcGlobalCountProperty.Value?.GetValue(null) is long count ? count : 0L;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug("[StatefulCrudAttackRunner] Failed reading VirtualGrpcDownstreamHandler.GlobalVirtualGrpcInterceptCount: {Message}", ex.Message);
+            return 0L;
+        }
+    }
+
     private sealed record ProbeExecutionOutcome(
         HttpResponseMessage? Response,
         string? ResponseBody,
@@ -3113,7 +3209,9 @@ public sealed class StatefulCrudAttackRunner
         IReadOnlyList<MSecurityFinding> CapturedFindings,
         bool WasSkipped = false,
         SecurityAuthEnvelope? Envelope = null,
-        string? AppliedHeaders = null)
+        string? AppliedHeaders = null,
+        bool HitVirtualGrpcDownstream = false,
+        string? TargetEntityId = null)
     {
         public static ProbeExecutionOutcome Skipped() =>
             new(null, null, null, [], WasSkipped: true);

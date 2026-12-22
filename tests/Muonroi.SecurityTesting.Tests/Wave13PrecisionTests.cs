@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using FluentValidation;
 using System.Net;
 using System.Reflection;
 using System.Security.Claims;
@@ -428,6 +429,90 @@ public sealed class Wave13PrecisionTests
         Assert.Contains("X-Dev-User-Id: <DEV_USER_ID>", fallbackHttp, StringComparison.Ordinal);
         Assert.Contains("X-Dev-Tenant-Id: <DEV_TENANT_ID>", fallbackHttp, StringComparison.Ordinal);
         Assert.DoesNotContain("Authorization: Bearer", fallbackHttp, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void X2_GetReadQueryFilterSkipped_AndMustIsValidMethodGroupRecognized()
+    {
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "X2ValidationApp",
+            Endpoints =
+            [
+                // GET query filter should NOT emit MSEC003 write-column drift
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/orders",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "GET",
+                        RouteTemplate = "/api/v1/orders"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true },
+                    ValidationAndStorage = new MValidationAndStorageMetadata
+                    {
+                        FieldConstraints =
+                        [
+                            new MFieldConstraintDescriptor { FieldPath = "Status", TypeName = "System.String", IsNullable = true }
+                        ],
+                        DbColumnConstraints =
+                        [
+                            new MDbColumnConstraintDescriptor { PropertyName = "Status", ColumnName = "Status", IsNullable = false, MaxLength = 20 }
+                        ]
+                    }
+                },
+                // PATCH with .Must(X2OrderStatus.IsValid) allowlist should NOT emit MSEC003 drift
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PATCH /api/v1/orders/{id}",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "PATCH",
+                        RouteTemplate = "/api/v1/orders/{id}"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true },
+                    ValidationAndStorage = new MValidationAndStorageMetadata
+                    {
+                        ValidatorTypeName = typeof(X2PatchOrderValidator).FullName,
+                        FieldConstraints =
+                        [
+                            new MFieldConstraintDescriptor { FieldPath = "Status", TypeName = "System.String", IsNullable = true }
+                        ],
+                        DbColumnConstraints =
+                        [
+                            new MDbColumnConstraintDescriptor { PropertyName = "Status", ColumnName = "Status", IsNullable = false, MaxLength = 20 }
+                        ]
+                    }
+                }
+            ]
+        };
+
+        StaticPolicyAuditor auditor = new();
+        IReadOnlyList<MSecurityFinding> findings = auditor.Audit(graph, new MuonroiSecurityTestOptions
+        {
+            Profile = SecurityAuditProfile.StandardAspNetCore
+        });
+
+        Assert.DoesNotContain(findings, f => f.RuleId == MSecurityRuleIds.MSEC003);
+    }
+
+    public static class X2OrderStatus
+    {
+        private static readonly string[] Allowed = ["Draft", "Active", "Closed"];
+        public static bool IsValid(string? code) => !string.IsNullOrWhiteSpace(code) && Allowed.Contains(code, StringComparer.OrdinalIgnoreCase);
+    }
+
+    public sealed class X2PatchOrderRequest
+    {
+        public string? Status { get; set; }
+    }
+
+    public sealed class X2PatchOrderValidator : FluentValidation.AbstractValidator<X2PatchOrderRequest>
+    {
+        public X2PatchOrderValidator()
+        {
+            RuleFor(x => x.Status).Must(X2OrderStatus.IsValid);
+        }
     }
 
     // =========================================================================

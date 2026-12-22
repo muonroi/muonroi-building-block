@@ -23,6 +23,7 @@ using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Tests;
 
+[Collection("SqlDiagnosticListenerSequential")]
 public sealed class Wave13AsyncAndGrpcTests
 {
     // =========================================================================
@@ -70,7 +71,7 @@ public sealed class Wave13AsyncAndGrpcTests
         Assert.True(Guid.TryParse(reply.VesselOperatorId, out Guid parsedOpId) && parsedOpId != Guid.Empty);
         Assert.Equal("2026-12-01", reply.ScheduleDate);
         Assert.Equal("Pending", reply.Status);
-        Assert.Equal("PORT-A", reply.SiteCode);
+        Assert.Equal("STUB", reply.SiteCode);
         Assert.Equal("STUB", reply.RouteCode);
         Assert.Equal("virtual-stub", reply.Notes);
         Assert.NotNull(reply.Nested);
@@ -178,7 +179,7 @@ public sealed class Wave13AsyncAndGrpcTests
         using DiagnosticListener sqlDiagnostic = new("SqlClientDiagnosticListener");
 
         List<ObservedSqlCommand> captured;
-        using (listener.BeginCapture(out captured))
+        using (listener.BeginCapture(out captured, allowFallbackAcrossThreads: true))
         {
             // Simulate ASP.NET Core TestServer / gRPC handler running on a thread where ExecutionContext/AsyncLocal did not flow.
             Task workerTask;
@@ -200,10 +201,17 @@ public sealed class Wave13AsyncAndGrpcTests
             sqlDiagnostic.Write("Microsoft.Data.SqlClient.WriteCommandBefore", new { Command = outsideCmd });
         }
 
-        captured.Should().ContainSingle();
-        captured[0].Operation.Should().Be("SELECT");
-        captured[0].TableName.Should().Be("Vessels");
-        captured[0].HasTenantPredicate.Should().BeTrue();
+        // Filter to the unique table used by this test so concurrent xUnit tests executing EF Core queries
+        // on unrelated tables do not interfere when allowFallbackAcrossThreads is enabled.
+        List<ObservedSqlCommand> vesselCommands = captured
+            .Where(c => string.Equals(c.TableName, "Vessels", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        vesselCommands.Should().ContainSingle();
+        vesselCommands[0].Operation.Should().Be("SELECT");
+        vesselCommands[0].TableName.Should().Be("Vessels");
+        vesselCommands[0].HasTenantPredicate.Should().BeTrue();
+        vesselCommands[0].CommandText.Should().Contain("TenantId = @tid");
     }
 
     // =========================================================================

@@ -82,6 +82,8 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         "QRTZ_"
     ];
 
+    private static int s_activeCaptureCount;
+
     private readonly AsyncLocal<CaptureBufferState?> _activeBuffer = new();
     private readonly ConcurrentBag<IDisposable> _subscriptions = [];
     private readonly IDisposable _allListenersSubscription;
@@ -93,15 +95,20 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         _allListenersSubscription = DiagnosticListener.AllListeners.Subscribe(this);
     }
 
-    public IDisposable BeginCapture(out List<ObservedSqlCommand> buffer)
+    public IDisposable BeginCapture(out List<ObservedSqlCommand> buffer, bool allowFallbackAcrossThreads = false)
     {
         buffer = [];
         CaptureBufferState? previous = _activeBuffer.Value;
         CaptureBufferState? previousFallback = Volatile.Read(ref _fallbackActiveBuffer);
         CaptureBufferState next = new(buffer);
         _activeBuffer.Value = next;
-        Volatile.Write(ref _fallbackActiveBuffer, next);
-        return new CaptureScope(this, previous, previousFallback, next);
+        if (allowFallbackAcrossThreads)
+        {
+            Volatile.Write(ref _fallbackActiveBuffer, next);
+            Interlocked.Increment(ref s_activeCaptureCount);
+        }
+
+        return new CaptureScope(this, previous, previousFallback, next, allowFallbackAcrossThreads);
     }
 
     public void OnNext(DiagnosticListener value)
@@ -116,7 +123,8 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
 
     public void OnNext(KeyValuePair<string, object?> value)
     {
-        CaptureBufferState? state = _activeBuffer.Value ?? Volatile.Read(ref _fallbackActiveBuffer);
+        CaptureBufferState? state = _activeBuffer.Value
+            ?? (Volatile.Read(ref s_activeCaptureCount) == 1 ? Volatile.Read(ref _fallbackActiveBuffer) : null);
         if (state is null || value.Value is null)
         {
             return;
@@ -473,7 +481,8 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         ScopedEfSqlAuditListener owner,
         CaptureBufferState? previous,
         CaptureBufferState? previousFallback,
-        CaptureBufferState expected) : IDisposable
+        CaptureBufferState expected,
+        bool usedFallback) : IDisposable
     {
         private int _disposed;
 
@@ -485,7 +494,11 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             }
 
             owner._activeBuffer.Value = previous;
-            Interlocked.CompareExchange(ref owner._fallbackActiveBuffer, previousFallback, expected);
+            if (usedFallback)
+            {
+                Interlocked.CompareExchange(ref owner._fallbackActiveBuffer, previousFallback, expected);
+                Interlocked.Decrement(ref s_activeCaptureCount);
+            }
         }
     }
 }

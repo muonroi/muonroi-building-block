@@ -687,15 +687,9 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
 
         if (propertyName.Contains("Code", StringComparison.OrdinalIgnoreCase))
         {
-            if (!string.IsNullOrWhiteSpace(headerTenantCode)
-                && (propertyName.Contains("Site", StringComparison.OrdinalIgnoreCase)
-                    || propertyName.Contains("Tenant", StringComparison.OrdinalIgnoreCase)
-                    || propertyName.Contains("Terminal", StringComparison.OrdinalIgnoreCase)
-                    || propertyName.Contains("Port", StringComparison.OrdinalIgnoreCase)))
-            {
-                return headerTenantCode;
-            }
-
+            // Keep synthetic stub codes deterministic and tenant-neutral so security oracles never mistake
+            // echoed request headers on a virtualized downstream for real cross-tenant data leakage.
+            _ = headerTenantCode;
             return "STUB";
         }
 

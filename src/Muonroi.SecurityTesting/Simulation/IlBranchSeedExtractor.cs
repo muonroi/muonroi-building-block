@@ -1003,9 +1003,19 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
 
     private static bool DelegateCallsAllowlistCheck(Delegate del, int depth)
     {
-        if (depth > 2)
+        if (depth > 3)
         {
             return false;
+        }
+
+        string directMethodName = del.Method.Name;
+        if (directMethodName.Contains("IsValid", StringComparison.OrdinalIgnoreCase)
+            || directMethodName.Contains("FromCode", StringComparison.OrdinalIgnoreCase)
+            || directMethodName.Contains("TryFrom", StringComparison.OrdinalIgnoreCase)
+            || directMethodName.Contains("IsAllowed", StringComparison.OrdinalIgnoreCase)
+            || directMethodName.Contains("IsSupported", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
         }
 
         List<DecodedIlOp>? ops = DecodeIlInstructions(del.Method);
@@ -1033,7 +1043,10 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
                     || name.Contains("TryFrom", StringComparison.OrdinalIgnoreCase)
                     || (callee.DeclaringType == typeof(Enum) && (name is "TryParse" or "Parse" or "IsDefined"))
                     || string.Equals(name, "Contains", StringComparison.Ordinal)
-                    || name.Contains("IsValid", StringComparison.OrdinalIgnoreCase))
+                    || string.Equals(name, "Any", StringComparison.Ordinal)
+                    || name.Contains("IsValid", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("IsAllowed", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("IsSupported", StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }
@@ -1042,7 +1055,7 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
 
         // FluentValidation wraps `Func<TProperty, bool>` inside a closure holding the inner delegate as a field
         object? target = del.Target;
-        if (target is not null && depth < 2)
+        if (target is not null && depth < 3)
         {
             foreach (FieldInfo field in target.GetType().GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
             {

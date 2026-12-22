@@ -17,6 +17,7 @@ using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Tests;
 
+[Collection("SqlDiagnosticListenerSequential")]
 public sealed class Wave12AsyncSurfaceTests
 {
     [Fact]

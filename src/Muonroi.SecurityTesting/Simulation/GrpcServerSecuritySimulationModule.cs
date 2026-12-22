@@ -119,7 +119,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 methodProbesRun++;
                 GrpcProbeOutcome bareAnonOutcome;
                 List<ObservedSqlCommand> bareAnonSql;
-                using (sqlListener.BeginCapture(out bareAnonSql))
+                using (sqlListener.BeginCapture(out bareAnonSql, allowFallbackAcrossThreads: true))
                 {
                     bareAnonOutcome = await SendGrpcProbeAsync(
                             anonymousClient,
@@ -142,7 +142,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                     methodProbesRun++;
                     GrpcProbeOutcome tenantHeaderAnonOutcome;
                     List<ObservedSqlCommand> tenantAnonSql;
-                    using (sqlListener.BeginCapture(out tenantAnonSql))
+                    using (sqlListener.BeginCapture(out tenantAnonSql, allowFallbackAcrossThreads: true))
                     {
                         tenantHeaderAnonOutcome = await SendGrpcProbeAsync(
                                 anonymousClient,
@@ -185,7 +185,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 methodProbesRun++;
                 GrpcProbeOutcome forgedOutcome;
                 List<ObservedSqlCommand> forgedSql;
-                using (sqlListener.BeginCapture(out forgedSql))
+                using (sqlListener.BeginCapture(out forgedSql, allowFallbackAcrossThreads: true))
                 {
                     forgedOutcome = await SendGrpcProbeAsync(
                             anonymousClient,
@@ -243,7 +243,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
 
                 List<ObservedSqlCommand> spoofSql;
                 GrpcProbeOutcome spoofOutcome;
-                using (sqlListener.BeginCapture(out spoofSql))
+                using (sqlListener.BeginCapture(out spoofSql, allowFallbackAcrossThreads: true))
                 {
                     spoofOutcome = await SendGrpcProbeAsync(
                             anonymousClient,
@@ -299,7 +299,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
 
                 List<ObservedSqlCommand> fuzzSql;
                 GrpcProbeOutcome fuzzOutcome;
-                using (sqlListener.BeginCapture(out fuzzSql))
+                using (sqlListener.BeginCapture(out fuzzSql, allowFallbackAcrossThreads: true))
                 {
                     fuzzOutcome = await SendGrpcProbeAsync(
                             anonymousClient,

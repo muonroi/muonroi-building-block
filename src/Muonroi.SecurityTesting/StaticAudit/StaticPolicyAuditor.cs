@@ -787,7 +787,12 @@ public sealed class StaticPolicyAuditor
         MValidationAndStorageMetadata storage = endpoint.ValidationAndStorage;
         IlBranchSeedExtractor ilAnalyzer = new();
 
-        if (storage.DbColumnConstraints.Count > 0 && storage.FieldConstraints.Count > 0)
+        bool isMutatingMethod =
+            string.Equals(endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(endpoint.Transport.HttpMethod, "PUT", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(endpoint.Transport.HttpMethod, "PATCH", StringComparison.OrdinalIgnoreCase);
+
+        if (isMutatingMethod && storage.DbColumnConstraints.Count > 0 && storage.FieldConstraints.Count > 0)
         {
             Dictionary<string, MDbColumnConstraintDescriptor> dbColsByProp = storage.DbColumnConstraints
                 .Where(static c => !ServerManagedEntityColumns.Contains(c.PropertyName))

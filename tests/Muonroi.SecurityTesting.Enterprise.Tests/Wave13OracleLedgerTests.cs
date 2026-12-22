@@ -385,7 +385,7 @@ public sealed class Wave13OracleLedgerTests
                  && r.EndpointId == "GET /api/v1/workspaces/{id}");
         Assert.Equal("Pass", notFoundRecord.Outcome);
         Assert.Equal(404, notFoundRecord.StatusCode);
-        Assert.Equal("DeniedOrNotFound", notFoundRecord.Reason);
+        Assert.Equal("ResourceNotFound", notFoundRecord.Reason);
         Assert.NotNull(notFoundRecord.Details);
         Assert.Contains("TargetEntityId=ws-ctl-1", notFoundRecord.Details, StringComparison.Ordinal);
         Assert.Contains("Status=404", notFoundRecord.Details, StringComparison.Ordinal);
@@ -397,10 +397,95 @@ public sealed class Wave13OracleLedgerTests
                  && r.EndpointId == "GET /api/v1/workspaces/{id}");
         Assert.Equal("Pass", intraForbiddenRecord.Outcome);
         Assert.Equal(403, intraForbiddenRecord.StatusCode);
-        Assert.Equal("DeniedOrNotFound", intraForbiddenRecord.Reason);
+        Assert.Equal("RejectedByAuthOrTenantGate", intraForbiddenRecord.Reason);
         Assert.NotNull(intraForbiddenRecord.Details);
         Assert.Contains("TargetEntityId=ws-ctl-1", intraForbiddenRecord.Details, StringComparison.Ordinal);
         Assert.Contains("Status=403", intraForbiddenRecord.Details, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task X1_VirtualGrpcStubResponse_RecordsNotEvaluated_WithoutFalseCriticalMsec101OrMsec103()
+    {
+        DevHeaderCustomAdapter adapter = new(ownerTenant: "CTL", attackerTenant: "TCTT", ownerUser: "u-ctl", attackerUser: "u-tctt");
+        EnterpriseSecurityAuditOptions options = new()
+        {
+            AuthAdapter = adapter,
+            TenantAId = "CTL",
+            TenantBId = "TCTT",
+            UserAId = "u-ctl",
+            UserBId = "u-tctt",
+            TenantHeaderName = "X-Site-Code",
+            ExportComplianceEvidencePack = false
+        };
+
+        StatefulCrudAttackRunner runner = CreateRunner(options: options);
+        using Muonroi.SecurityTesting.Mesh.VirtualGrpcDownstreamHandler virtualGrpc = new();
+        ServiceCollection sc = new();
+        sc.AddSingleton<ISecurityDataSeeder>(new StaticEntitySeeder("/api/v1/visits", "visit-ctl-1"));
+        await using ServiceProvider sp = sc.BuildServiceProvider();
+
+        StubHostContext hostCtx = new(sp, () => new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            if (!req.Headers.TryGetValues("X-Dev-Tenant-Id", out _))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            // Simulate the endpoint forwarding to a virtualized gRPC downstream stub
+            using HttpClient grpcClient = new(virtualGrpc, disposeHandler: false);
+            using HttpRequestMessage grpcReq = new(HttpMethod.Post, "http://127.0.0.1:8081/demo.v1.Visits/GetVisit")
+            {
+                Content = new ByteArrayContent([0, 0, 0, 0, 0])
+            };
+            grpcReq.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/grpc");
+            using HttpResponseMessage grpcResp = await grpcClient.SendAsync(grpcReq, ct);
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    "{\"isSuccess\":true,\"data\":{\"id\":\"11111111-1111-4111-8111-111111111111\",\"code\":\"STUB\"}}",
+                    Encoding.UTF8,
+                    "application/json")
+            };
+        }))
+        {
+            BaseAddress = new Uri("http://localhost")
+        });
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "VirtualGrpcBackedApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/visits/{id}",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "GET",
+                        RouteTemplate = "/api/v1/visits/{id}"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata
+                    {
+                        HasAuthorizeAttribute = true,
+                        RequiresTenantIsolation = true
+                    }
+                }
+            ]
+        };
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(hostCtx, graph);
+
+        Assert.DoesNotContain(summary.Findings, f => f.RuleId is MSecurityRuleIds.MSEC101 or MSecurityRuleIds.MSEC103);
+        Assert.NotNull(summary.OracleVerifications);
+        Assert.Contains(summary.OracleVerifications, r =>
+            r.RuleId == MSecurityRuleIds.MSEC101
+            && r.Outcome == "NotEvaluated"
+            && r.Reason == "ResponseSourcedFromVirtualDownstreamStub");
+        Assert.Contains(summary.OracleVerifications, r =>
+            r.RuleId == MSecurityRuleIds.MSEC103
+            && r.Outcome == "NotEvaluated"
+            && r.Reason == "ResponseSourcedFromVirtualDownstreamStub");
     }
 
     [Fact]
