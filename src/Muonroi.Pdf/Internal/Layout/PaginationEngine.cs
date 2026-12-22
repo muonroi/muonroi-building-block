@@ -28,7 +28,8 @@ internal sealed class PaginationEngine
         float pageHeight,
         int totalPages,
         RenderedRunningContent? running,
-        IReadOnlyList<TableHeaderRepeatGroup>? tableHeaders = null)
+        IReadOnlyList<TableHeaderRepeatGroup>? tableHeaders = null,
+        IReadOnlyList<RepeatRowBand>? repeatRows = null)
     {
         var result = new PositionedPageList();
 
@@ -38,7 +39,8 @@ internal sealed class PaginationEngine
         }
         else
         {
-            PaginateBody(elements, pageBodyHeight, pageTopMarginPt, pageWidth, result, tableHeaders);
+            PaginateBody(elements, pageBodyHeight, pageTopMarginPt, pageWidth, result,
+                tableHeaders, repeatRows);
         }
 
         CollectLinkAnnotations(result);
@@ -54,7 +56,8 @@ internal sealed class PaginationEngine
         float pageTopMarginPt,
         float pageWidth,
         PositionedPageList result,
-        IReadOnlyList<TableHeaderRepeatGroup>? tableHeaders)
+        IReadOnlyList<TableHeaderRepeatGroup>? tableHeaders,
+        IReadOnlyList<RepeatRowBand>? repeatRows)
     {
         _ = pageWidth;
 
@@ -77,6 +80,10 @@ internal sealed class PaginationEngine
         var placed = new List<(PositionedElement Element, float ContY)>();
         float bandStartY = float.NaN;
         bool bandBreakAfterAvoid = false;
+        // Every row band placed on the current page, for orphan walk-back:
+        // nested group headers form a chain of break-after:avoid bands and a
+        // subtotal chain must move with its last detail row, not strand alone.
+        var bands = new List<(float StartY, bool BreakAfterAvoid, string? Kind)>();
 
         // Starts a new page whose body begins at continuous Y `bodyStartY`, stamping
         // the repeating <thead> when the page begins inside a multi-page table body.
@@ -88,9 +95,11 @@ internal sealed class PaginationEngine
             currentPage = new PositionedPage { PageIndex = pageIndex };
             result.Pages.Add(currentPage);
             placed.Clear();
+            bands.Clear();
             bandStartY = float.NaN;
             bandBreakAfterAvoid = false;
 
+            float stampY = pageTopMarginPt;
             if (tableHeaders is { Count: > 0 })
             {
                 foreach (TableHeaderRepeatGroup group in tableHeaders)
@@ -101,7 +110,7 @@ internal sealed class PaginationEngine
                     {
                         foreach (PositionedElement he in group.HeaderElements)
                         {
-                            float hLocalY = (he.Position.Y - group.HeaderStartY) + pageTopMarginPt;
+                            float hLocalY = (he.Position.Y - group.HeaderStartY) + stampY;
                             currentPage.Elements.Add(new PositionedElement
                             {
                                 Position = new Rect(he.Position.X, hLocalY, he.Position.Width, he.Position.Height),
@@ -111,9 +120,37 @@ internal sealed class PaginationEngine
                             });
                         }
                         activeHeaderShiftY = group.HeaderHeight;
+                        stampY += group.HeaderHeight;
                         break;
                     }
                 }
+            }
+
+            // Repeat the active group headers (outermost first) under the
+            // column header, so a group spanning pages stays identified at
+            // every nesting level. Skipped when the stamped block would eat
+            // half the page (pathological header heights).
+            List<RepeatRowBand> activeBands = ActiveBandsAt(bodyStartY, repeatRows);
+            float bandsHeight = activeBands.Sum(b => b.Height);
+            if (activeBands.Count > 0 &&
+                activeHeaderShiftY + bandsHeight < pageBodyHeight * 0.5f)
+            {
+                foreach (RepeatRowBand band in activeBands)
+                {
+                    foreach (PositionedElement be in band.Elements)
+                    {
+                        float bLocalY = (be.Position.Y - band.StartY) + stampY;
+                        currentPage.Elements.Add(new PositionedElement
+                        {
+                            Position = new Rect(be.Position.X, bLocalY, be.Position.Width, be.Position.Height),
+                            Source = be.Source,
+                            RenderedText = be.RenderedText,
+                            PageIndex = pageIndex
+                        });
+                    }
+                    stampY += band.Height;
+                }
+                activeHeaderShiftY += bandsHeight;
             }
         }
 
@@ -140,19 +177,47 @@ internal sealed class PaginationEngine
                 bool keepWithPrevious = !forceBreak &&
                     (bandBreakAfterAvoid ||
                      string.Equals(src.PageBreakBefore, "avoid", StringComparison.OrdinalIgnoreCase));
-                float headerShift = HeaderShiftFor(
-                    float.IsNaN(bandStartY) ? el.Position.Y : bandStartY, tableHeaders, pageBodyHeight);
-                bool bandCanMove = keepWithPrevious &&
-                    !float.IsNaN(bandStartY) &&
-                    placed.Any(p => p.ContY < bandStartY - 0.5f) && // band is not the page's first content
-                    (elBottom - bandStartY + headerShift) <= pageBodyHeight;
 
-                if (bandCanMove)
+                // Orphan walk-back: the move starts at the earliest band of the
+                // keep-together chain — consecutive break-after:avoid bands
+                // (nested group headers + first detail row), extended through
+                // subtotal bands when this row itself is break-before:avoid
+                // (detail + inner subtotal + outer subtotal move together).
+                // If the full chain cannot fit on one page, fall back to
+                // moving just the last band; if that cannot move either, break
+                // plainly (the repeated group headers still identify the row).
+                float moveStartY = float.NaN;
+                if (keepWithPrevious && bands.Count > 0)
                 {
-                    var band = placed.Where(p => p.ContY >= bandStartY - 0.5f).ToList();
+                    int startBand = bands.Count - 1;
+                    while (startBand > 0 &&
+                           (bands[startBand - 1].BreakAfterAvoid ||
+                            (string.Equals(src.PageBreakBefore, "avoid", StringComparison.OrdinalIgnoreCase) &&
+                             bands[startBand].Kind == "subtotal")))
+                        startBand--;
+
+                    for (int candidate = startBand; candidate < bands.Count; candidate++)
+                    {
+                        float candidateY = bands[candidate].StartY;
+                        float headerShift = HeaderShiftFor(
+                            candidateY, tableHeaders, repeatRows, pageBodyHeight);
+                        bool canMove =
+                            placed.Any(p => p.ContY < candidateY - 0.5f) && // not the page's first content
+                            (elBottom - candidateY + headerShift) <= pageBodyHeight;
+                        if (canMove)
+                        {
+                            moveStartY = candidateY;
+                            break;
+                        }
+                    }
+                }
+
+                if (!float.IsNaN(moveStartY))
+                {
+                    var band = placed.Where(p => p.ContY >= moveStartY - 0.5f).ToList();
                     foreach ((PositionedElement bandElement, _) in band)
                         currentPage.Elements.Remove(bandElement);
-                    StartNewPage(bandStartY);
+                    StartNewPage(moveStartY);
                     foreach ((PositionedElement bandElement, float contY) in band)
                     {
                         bandElement.Position = new Rect(
@@ -163,7 +228,7 @@ internal sealed class PaginationEngine
                         bandElement.PageIndex = pageIndex;
                         currentPage.Elements.Add(bandElement);
                         placed.Add((bandElement, contY));
-                        TrackBand(bandElement.Source, contY, ref bandStartY, ref bandBreakAfterAvoid);
+                        TrackBand(bandElement.Source, contY, ref bandStartY, ref bandBreakAfterAvoid, bands);
                     }
                 }
                 else
@@ -184,39 +249,69 @@ internal sealed class PaginationEngine
             };
             currentPage.Elements.Add(placedElement);
             placed.Add((placedElement, el.Position.Y));
-            TrackBand(src, el.Position.Y, ref bandStartY, ref bandBreakAfterAvoid);
+            TrackBand(src, el.Position.Y, ref bandStartY, ref bandBreakAfterAvoid, bands);
         }
     }
 
     // A new row band starts at each table-cell Y greater than the current band's;
     // any cell in the band may request break-after:avoid (keep with next row).
     private static void TrackBand(
-        BoxNode src, float contY, ref float bandStartY, ref bool bandBreakAfterAvoid)
+        BoxNode src, float contY, ref float bandStartY, ref bool bandBreakAfterAvoid,
+        List<(float StartY, bool BreakAfterAvoid, string? Kind)> bands)
     {
         if (src is not TableCellBox) return;
         if (float.IsNaN(bandStartY) || contY > bandStartY + 0.5f)
         {
             bandStartY = contY;
             bandBreakAfterAvoid = false;
+            bands.Add((contY, false, src.Source?.GetAttribute("data-mr-row")));
         }
         if (string.Equals(src.PageBreakAfter, "avoid", StringComparison.OrdinalIgnoreCase))
+        {
             bandBreakAfterAvoid = true;
+            if (bands.Count > 0)
+                bands[^1] = (bands[^1].StartY, true, bands[^1].Kind);
+        }
+    }
+
+    // Group-header bands active at a page starting at continuous Y
+    // `bodyStartY`: one per level (the latest opened), outermost first.
+    private static List<RepeatRowBand> ActiveBandsAt(
+        float bodyStartY, IReadOnlyList<RepeatRowBand>? repeatRows)
+    {
+        if (repeatRows is not { Count: > 0 }) return new List<RepeatRowBand>();
+        return repeatRows
+            .Where(b => b.IsActiveAt(bodyStartY))
+            .GroupBy(b => b.Level)
+            .Select(g => g.OrderByDescending(b => b.StartY).First())
+            .OrderBy(b => b.Level)
+            .ToList();
     }
 
     // Height of the repeating <thead> that would be stamped on a page starting at
     // continuous Y `bodyStartY` (0 when the page does not begin inside a table body).
     private static float HeaderShiftFor(
-        float bodyStartY, IReadOnlyList<TableHeaderRepeatGroup>? tableHeaders, float pageBodyHeight)
+        float bodyStartY, IReadOnlyList<TableHeaderRepeatGroup>? tableHeaders,
+        IReadOnlyList<RepeatRowBand>? repeatRows, float pageBodyHeight)
     {
-        if (tableHeaders is not { Count: > 0 }) return 0f;
-        foreach (TableHeaderRepeatGroup group in tableHeaders)
+        float shift = 0f;
+        if (tableHeaders is { Count: > 0 })
         {
-            if (bodyStartY >= group.HeaderStartY + group.HeaderHeight - 0.5f &&
-                bodyStartY < group.TableEndY &&
-                group.HeaderHeight < pageBodyHeight * 0.5f)
-                return group.HeaderHeight;
+            foreach (TableHeaderRepeatGroup group in tableHeaders)
+            {
+                if (bodyStartY >= group.HeaderStartY + group.HeaderHeight - 0.5f &&
+                    bodyStartY < group.TableEndY &&
+                    group.HeaderHeight < pageBodyHeight * 0.5f)
+                {
+                    shift = group.HeaderHeight;
+                    break;
+                }
+            }
         }
-        return 0f;
+        float bandsHeight = ActiveBandsAt(bodyStartY, repeatRows).Sum(b => b.Height);
+        if (shift + bandsHeight < pageBodyHeight * 0.5f)
+            shift += bandsHeight;
+        return shift;
     }
 
     // Collect link annotations: scan positioned elements for InlineBox.LinkHref.

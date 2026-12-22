@@ -77,6 +77,9 @@ public sealed record PdfReportRow(IReadOnlyList<object?> Cells);
 /// One group of detail rows sharing a group key, with its computed subtotals
 /// (one entry per column; null where the column has no aggregate or no numeric data).
 /// An ungrouped report has a single group with a null <see cref="Key"/>.
+/// Groups nest: a group with <see cref="Children"/> is an intermediate level
+/// (its <see cref="Rows"/> is empty and its subtotals aggregate every descendant
+/// detail row); a leaf group carries the detail <see cref="Rows"/> directly.
 /// </summary>
 public sealed record PdfReportGroup
 {
@@ -86,11 +89,32 @@ public sealed record PdfReportGroup
     /// <summary>Group header label shown above the group's rows; null hides the header row.</summary>
     public string? Label { get; init; }
 
-    /// <summary>Detail rows in input order.</summary>
+    /// <summary>Zero-based nesting level (0 = outermost group; ungrouped = 0).</summary>
+    public int Level { get; init; }
+
+    /// <summary>
+    /// Detail rows in input order. Only leaf groups carry rows; intermediate
+    /// groups aggregate through <see cref="Children"/> instead.
+    /// </summary>
     public IReadOnlyList<PdfReportRow> Rows { get; init; } = Array.Empty<PdfReportRow>();
 
-    /// <summary>Computed subtotal per column (see <see cref="PdfAggregateFunction"/>).</summary>
+    /// <summary>Nested sub-groups (next grouping level), in first-appearance order.</summary>
+    public IReadOnlyList<PdfReportGroup> Children { get; init; } = Array.Empty<PdfReportGroup>();
+
+    /// <summary>
+    /// Computed subtotal per column over every descendant detail row
+    /// (see <see cref="PdfAggregateFunction"/>).
+    /// </summary>
     public IReadOnlyList<decimal?> Subtotals { get; init; } = Array.Empty<decimal?>();
+
+    /// <summary>True when this group has nested sub-groups instead of direct rows.</summary>
+    public bool IsIntermediate => Children.Count > 0;
+
+    /// <summary>Total detail rows in this group including all descendants.</summary>
+    public int RowCount => Rows.Count + Children.Sum(c => c.RowCount);
+
+    /// <summary>Depth of this subtree: 1 for a leaf group, +1 per nesting level below.</summary>
+    public int Depth => Children.Count == 0 ? 1 : 1 + Children.Max(c => c.Depth);
 }
 
 /// <summary>
@@ -147,8 +171,26 @@ public sealed record PdfReportDocument
     /// <summary>Label of the grand-total row. Default "Tổng cộng".</summary>
     public string GrandTotalLabel { get; init; } = "Tổng cộng";
 
-    /// <summary>Start each group (except the first) on a new page. Default false.</summary>
+    /// <summary>
+    /// Start each outermost group (except the first) on a new page. Default false.
+    /// Nested sub-groups never force a page break by themselves.
+    /// </summary>
     public bool GroupPageBreakBefore { get; init; }
+
+    /// <summary>
+    /// Repeat the active group header rows (every nesting level) under the column
+    /// header at the top of continuation pages, so a group spanning pages stays
+    /// identified. Default true. The header row itself is never duplicated when
+    /// the page break lands exactly on it.
+    /// </summary>
+    public bool RepeatGroupHeaders { get; init; } = true;
+
+    /// <summary>
+    /// Number of grouping levels (0 = ungrouped, 1 = single-level grouping,
+    /// 2–3 = nested groups).
+    /// </summary>
+    public int GroupDepth =>
+        Groups.Any(g => g.Key is not null) ? Groups.Max(g => g.Depth) : 0;
 
     /// <summary>Repeat the column header row at the top of continuation pages. Default true.</summary>
     public bool RepeatColumnHeader { get; init; } = true;
@@ -210,39 +252,9 @@ public sealed record PdfReportDocument
             sb.Append("<tbody>");
             if (!RepeatColumnHeader && firstGroup)
                 AppendColumnHeaderRow(sb);
-            if (group.Label is not null)
-            {
-                string breakStyle = GroupPageBreakBefore && !firstGroup
-                    ? " style=\"break-before:page;break-after:avoid;\""
-                    : " style=\"break-after:avoid;\"";
-                sb.Append("<tr class=\"mr-group\"><td colspan=\"")
-                  .Append(Columns.Count.ToString(CultureInfo.InvariantCulture))
-                  .Append('"').Append(breakStyle).Append('>')
-                  .Append(Escape(group.Label)).Append("</td></tr>");
-            }
-
-            if (group.Rows.Count == 0 && RowCount == 0)
-            {
-                sb.Append("<tr class=\"mr-empty\"><td colspan=\"")
-                  .Append(Columns.Count.ToString(CultureInfo.InvariantCulture))
-                  .Append("\">").Append(Escape(EmptyText)).Append("</td></tr>");
-            }
-
-            foreach (PdfReportRow row in group.Rows)
-            {
-                sb.Append("<tr class=\"mr-row\">");
-                for (int c = 0; c < Columns.Count; c++)
-                {
-                    object? value = c < row.Cells.Count ? row.Cells[c] : null;
-                    sb.Append("<td class=\"").Append(AlignClass(Columns[c].Align)).Append("\">")
-                      .Append(Escape(FormatValue(value, Columns[c], culture))).Append("</td>");
-                }
-                sb.Append("</tr>");
-            }
-
-            if (grouped && ShowSubtotals && group.Rows.Count > 0)
-                AppendTotalRow(sb, "mr-subtotal", SubtotalLabelFor(group), group.Subtotals, culture);
-
+            AppendGroup(sb, group, grouped, culture,
+                pageBreakBefore: GroupPageBreakBefore && !firstGroup,
+                keyPath: Array.Empty<string>());
             sb.Append("</tbody>");
             firstGroup = false;
         }
@@ -258,8 +270,84 @@ public sealed record PdfReportDocument
         return sb.ToString();
     }
 
-    private string SubtotalLabelFor(PdfReportGroup group) =>
-        group.Key is null ? SubtotalLabel : SubtotalLabel + " — " + group.Key;
+    // Depth-first group rendering: header row, then children (or detail rows),
+    // then this level's subtotal — so subtotals close innermost-first and the
+    // outermost subtotal is the last row of the group. The data-mr-* attributes
+    // are the contract with the layout/pagination/export layers:
+    //   data-mr-row="group|detail|subtotal" + data-mr-level="N"
+    // lets the paginator repeat active group headers on continuation pages,
+    // keep header/subtotal bands from orphaning, and lets the Excel exporter
+    // sum detail rows only (never double-counting nested subtotals).
+    private void AppendGroup(
+        StringBuilder sb, PdfReportGroup group, bool grouped, CultureInfo culture,
+        bool pageBreakBefore, IReadOnlyList<string> keyPath)
+    {
+        string level = group.Level.ToString(CultureInfo.InvariantCulture);
+        IReadOnlyList<string> path = group.Key is null
+            ? keyPath
+            : keyPath.Concat(new[] { group.Key }).ToArray();
+
+        if (group.Label is not null)
+        {
+            // break-after:avoid keeps the header with the next row (sub-group
+            // header or first detail row); the paginator walks the whole chain
+            // of consecutive avoid-bands so nested headers never orphan.
+            string breakStyle = pageBreakBefore
+                ? "break-before:page;break-after:avoid;"
+                : "break-after:avoid;";
+            string indent = group.Level > 0
+                ? "padding-left:" + (6 + group.Level * 14).ToString(CultureInfo.InvariantCulture) + "px;"
+                : string.Empty;
+            string repeatAttr = RepeatGroupHeaders ? " data-mr-repeat-group=\"1\"" : string.Empty;
+            sb.Append("<tr class=\"mr-group mr-group-l").Append(level)
+              .Append("\" data-mr-row=\"group\" data-mr-level=\"").Append(level).Append('"')
+              .Append(repeatAttr)
+              .Append("><td colspan=\"")
+              .Append(Columns.Count.ToString(CultureInfo.InvariantCulture))
+              .Append("\" data-mr-row=\"group\" data-mr-level=\"").Append(level).Append('"')
+              .Append(repeatAttr)
+              .Append(" style=\"").Append(breakStyle).Append(indent).Append("\">")
+              .Append(Escape(group.Label)).Append("</td></tr>");
+        }
+
+        if (group.RowCount == 0 && RowCount == 0)
+        {
+            sb.Append("<tr class=\"mr-empty\"><td colspan=\"")
+              .Append(Columns.Count.ToString(CultureInfo.InvariantCulture))
+              .Append("\">").Append(Escape(EmptyText)).Append("</td></tr>");
+        }
+
+        foreach (PdfReportGroup child in group.Children)
+            AppendGroup(sb, child, grouped, culture, pageBreakBefore: false, path);
+
+        foreach (PdfReportRow row in group.Rows)
+        {
+            sb.Append("<tr class=\"mr-row\" data-mr-row=\"detail\">");
+            for (int c = 0; c < Columns.Count; c++)
+            {
+                object? value = c < row.Cells.Count ? row.Cells[c] : null;
+                sb.Append("<td class=\"").Append(AlignClass(Columns[c].Align))
+                  .Append("\" data-mr-row=\"detail\">")
+                  .Append(Escape(FormatValue(value, Columns[c], culture))).Append("</td>");
+            }
+            sb.Append("</tr>");
+        }
+
+        if (grouped && ShowSubtotals && group.RowCount > 0)
+        {
+            AppendTotalRow(sb, "mr-subtotal mr-subtotal-l" + level,
+                SubtotalLabelFor(path), group.Subtotals, culture,
+                rowKind: "subtotal", level: group.Level);
+        }
+    }
+
+    // Single-level reports keep the historic "Tổng phụ — <key>" label; nested
+    // subtotals carry the full key path ("Tổng phụ — Điện tử / Laptop") so a
+    // sub-group key repeated under different parents stays unambiguous.
+    private string SubtotalLabelFor(IReadOnlyList<string> keyPath) =>
+        keyPath.Count == 0
+            ? SubtotalLabel
+            : SubtotalLabel + " — " + string.Join(" / ", keyPath);
 
     private void AppendColumnHeader(StringBuilder sb, bool inHead)
     {
@@ -289,7 +377,8 @@ public sealed record PdfReportDocument
     // so put a text column first if the first column itself is aggregated.
     private void AppendTotalRow(
         StringBuilder sb, string cssClass, string label,
-        IReadOnlyList<decimal?> totals, CultureInfo culture)
+        IReadOnlyList<decimal?> totals, CultureInfo culture,
+        string rowKind = "grand", int level = -1)
     {
         int firstAggregate = Columns.Count;
         for (int c = 0; c < Columns.Count; c++)
@@ -297,16 +386,23 @@ public sealed record PdfReportDocument
             if (Columns[c].Aggregate != PdfAggregateFunction.None) { firstAggregate = c; break; }
         }
         int labelSpan = Math.Max(1, firstAggregate);
+        string levelAttr = level >= 0
+            ? " data-mr-level=\"" + level.ToString(CultureInfo.InvariantCulture) + "\""
+            : string.Empty;
 
-        sb.Append("<tr class=\"").Append(cssClass).Append("\">");
-        sb.Append("<td class=\"mr-total-label\" style=\"break-before:avoid;\" colspan=\"")
+        sb.Append("<tr class=\"").Append(cssClass)
+          .Append("\" data-mr-row=\"").Append(rowKind).Append('"').Append(levelAttr).Append('>');
+        sb.Append("<td class=\"mr-total-label\" data-mr-row=\"").Append(rowKind).Append('"')
+          .Append(levelAttr)
+          .Append(" style=\"break-before:avoid;\" colspan=\"")
           .Append(labelSpan.ToString(CultureInfo.InvariantCulture)).Append("\">")
           .Append(Escape(label)).Append("</td>");
         for (int c = labelSpan; c < Columns.Count; c++)
         {
             decimal? total = c < totals.Count ? totals[c] : null;
             sb.Append("<td class=\"").Append(AlignClass(Columns[c].Align))
-              .Append("\" style=\"break-before:avoid;\">");
+              .Append("\" data-mr-row=\"").Append(rowKind).Append('"').Append(levelAttr)
+              .Append(" style=\"break-before:avoid;\">");
             if (total is { } value)
                 sb.Append(Escape(FormatAggregate(value, Columns[c], culture)));
             sb.Append("</td>");
@@ -376,7 +472,11 @@ public sealed record PdfReportDocument
         ".mr-detail{width:100%;border-collapse:separate;border-spacing:0;table-layout:fixed;}" +
         ".mr-detail th,.mr-detail td{border-bottom:1px solid #cccccc;padding:4px 6px;}" +
         ".mr-head th{background-color:#eeeeee;border-bottom:2px solid #888888;font-weight:bold;}" +
-        ".mr-group td{background-color:#f5f5f5;font-weight:bold;break-after:avoid;}" +
+        ".mr-group td{background-color:#e8e8e8;font-weight:bold;break-after:avoid;}" +
+        ".mr-group-l1 td{background-color:#f2f2f2;font-size:11px;}" +
+        ".mr-group-l2 td{background-color:#f8f8f8;font-size:11px;font-weight:normal;font-style:italic;}" +
+        ".mr-subtotal-l1 td{border-top:1px dashed #aaaaaa;font-weight:normal;}" +
+        ".mr-subtotal-l2 td{border-top:1px dotted #bbbbbb;font-weight:normal;font-style:italic;}" +
         ".mr-row td{break-inside:avoid;}" +
         ".mr-subtotal td{font-weight:bold;border-top:1px solid #888888;break-before:avoid;}" +
         ".mr-grand td{font-weight:bold;border-top:2px solid #333333;break-before:avoid;}" +

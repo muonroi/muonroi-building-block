@@ -88,7 +88,13 @@ internal sealed class MPdfService(
                 FormFieldCodepoints(options))
                 .ConfigureAwait(false);
 
-            long byteCount = await _writer.WriteAsync(pages, options, destination, cts.Token).ConfigureAwait(false);
+            // Placeholder-anchored form fields resolve against the final
+            // pagination; absolute fields pass through unchanged.
+            PdfRenderOptions effectiveOptions = pages is PositionedPageList positioned
+                ? FormFieldAnchorResolver.Resolve(options, positioned)
+                : options;
+
+            long byteCount = await _writer.WriteAsync(pages, effectiveOptions, destination, cts.Token).ConfigureAwait(false);
             sw.Stop();
 
             int pageCount = (pages as PositionedPageList)?.PageCount ?? 0;
@@ -300,7 +306,8 @@ internal sealed class MPdfService(
         activity?.SetTag(PdfTelemetryNames.TemplateIdTag, options.TemplateId ?? string.Empty);
         activity?.SetTag(PdfTelemetryNames.TenantIdTag, tenantId);
 
-        long byteCount = await _writer.WriteAsync(allPages, options, destination, cancellationToken).ConfigureAwait(false);
+        PdfRenderOptions effectiveOptions = FormFieldAnchorResolver.Resolve(options, allPages);
+        long byteCount = await _writer.WriteAsync(allPages, effectiveOptions, destination, cancellationToken).ConfigureAwait(false);
 
         PdfMetrics.OperationCounter.Add(
             1, new TagList { { PdfTelemetryNames.TenantIdTag, tenantId }, { "pdf.status", "ok" } });
