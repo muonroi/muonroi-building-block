@@ -331,7 +331,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 continue;
             }
 
-            // Pattern 2: Concrete/self-registered consumer class implementing a known consumer interface
+            // Pattern 2: Concrete/self-registered consumer class implementing a known generic consumer interface
             foreach (Type iface in implType.GetInterfaces())
             {
                 if (!iface.IsGenericType
@@ -344,7 +344,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 MethodInfo? method = FindConsumerInvokeMethod(implType, iface, eventType, out bool isConsumeContext);
                 if (method is not null)
                 {
-                    string key = $"{implType.FullName}|{eventType.FullName}";
+                    string key = $"{implType.FullName}|{eventType.FullName}|{method.Name}";
                     if (seenKeys.Add(key))
                     {
                         discovered.Add(new DiscoveredEventConsumer(
@@ -354,6 +354,58 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                             InvokeMethod: method,
                             UsesMassTransitConsumeContext: isConsumeContext));
                     }
+                }
+            }
+
+            // Pattern 3: Attribute-decorated event/topic subscriber methods (DotNetCore.CAP [CapSubscribe],
+            // Dapr [Topic], Kafka/EventBus [EventSubscribe], etc.) on DI-registered services.
+            foreach (MethodInfo method in implType.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+            {
+                if (method.IsSpecialName || method.IsGenericMethod)
+                {
+                    continue;
+                }
+
+                bool hasSubscribeAttribute = method
+                    .GetCustomAttributes(inherit: true)
+                    .Any(static attr =>
+                    {
+                        string attrName = attr.GetType().Name;
+                        return attrName.Contains("Subscribe", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(attrName, "TopicAttribute", StringComparison.OrdinalIgnoreCase);
+                    });
+
+                if (!hasSubscribeAttribute)
+                {
+                    continue;
+                }
+
+                ParameterInfo[] ps = method.GetParameters();
+                if (ps.Length is < 1 or > 2)
+                {
+                    continue;
+                }
+
+                if (ps.Length == 2 && ps[1].ParameterType != typeof(CancellationToken))
+                {
+                    continue;
+                }
+
+                Type eventType = ps[0].ParameterType;
+                if (eventType.IsPrimitive || eventType == typeof(string) || eventType == typeof(CancellationToken))
+                {
+                    continue;
+                }
+
+                string key = $"{implType.FullName}|{eventType.FullName}|{method.Name}";
+                if (seenKeys.Add(key))
+                {
+                    discovered.Add(new DiscoveredEventConsumer(
+                        ServiceType: desc.ServiceType,
+                        ImplementationType: implType,
+                        EventType: eventType,
+                        InvokeMethod: method,
+                        UsesMassTransitConsumeContext: false));
                 }
             }
         }

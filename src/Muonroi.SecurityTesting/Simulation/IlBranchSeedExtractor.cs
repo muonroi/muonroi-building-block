@@ -106,6 +106,226 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
     private readonly ILogger _logger = logger ?? (ILogger)NullLogger<IlBranchSeedExtractor>.Instance;
 
     /// <summary>
+    /// Inspects the IL call graph of <paramref name="endpoint"/> (controller action, MediatR handler, and 1-hop
+    /// DI-resolved service methods) to determine whether pagination/numeric parameters are explicitly clamped via
+    /// <see cref="Math.Clamp(int, int, int)"/>, <see cref="Math.Max(int, int)"/>, or <see cref="Math.Min(int, int)"/>.
+    /// </summary>
+    internal bool HasNumericClampingInHandler(
+        MApiSecurityEndpointNode endpoint,
+        IServiceProvider? serviceProvider)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+
+        HashSet<MethodBase> visited = [];
+        List<MethodInfo> roots = [];
+
+        MethodInfo? actionMethod = ResolveControllerActionMethod(endpoint)
+            ?? ResolveMinimalApiMethod(endpoint, serviceProvider);
+        if (actionMethod is not null)
+        {
+            roots.Add(actionMethod);
+        }
+
+        if (!string.IsNullOrWhiteSpace(endpoint.Mediator?.RequestTypeName))
+        {
+            roots.AddRange(ResolveMediatorHandlerMethods(endpoint.Mediator.RequestTypeName, serviceProvider));
+        }
+
+        foreach (MethodInfo root in roots)
+        {
+            if (InspectMethodForMathClamping(root, depth: 0, visited, serviceProvider))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool InspectMethodForMathClamping(
+        MethodBase method,
+        int depth,
+        HashSet<MethodBase> visited,
+        IServiceProvider? serviceProvider)
+    {
+        if (depth > 2 || !visited.Add(method))
+        {
+            return false;
+        }
+
+        AsyncStateMachineAttribute? asyncAttr = method.GetCustomAttribute<AsyncStateMachineAttribute>();
+        if (asyncAttr?.StateMachineType is not null)
+        {
+            MethodInfo? moveNext = asyncAttr.StateMachineType.GetMethod(
+                "MoveNext",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            if (moveNext is not null && InspectMethodForMathClamping(moveNext, depth, visited, serviceProvider))
+            {
+                return true;
+            }
+        }
+
+        byte[]? il;
+        try
+        {
+            il = method.GetMethodBody()?.GetILAsByteArray();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "[IlBranchSeedExtractor] Unable to inspect IL body for clamping in {Type}.{Method}: {Message}",
+                method.DeclaringType?.FullName,
+                method.Name,
+                ex.Message);
+            return false;
+        }
+
+        if (il is null || il.Length == 0)
+        {
+            return false;
+        }
+
+        Module module = method.Module;
+        Type[] genericTypeArgs = method.DeclaringType is { IsGenericType: true } dt ? dt.GetGenericArguments() : [];
+        Type[] genericMethodArgs = method is MethodInfo mi && mi.IsGenericMethod ? mi.GetGenericArguments() : [];
+        Type? rootOwner = ResolveEnclosingNonStateMachineType(method.DeclaringType);
+
+        int offset = 0;
+        while (offset < il.Length)
+        {
+            byte op = il[offset++];
+            if (op == 0xFE)
+            {
+                if (offset >= il.Length)
+                {
+                    break;
+                }
+
+                byte second = il[offset++];
+                int extSize = GetTwoByteOperandSize(second);
+                if (extSize < 0 || offset + extSize > il.Length)
+                {
+                    break;
+                }
+
+                offset += extSize;
+                continue;
+            }
+
+            if (op is 0x28 or 0x6F) // call / callvirt
+            {
+                if (offset + 4 > il.Length)
+                {
+                    break;
+                }
+
+                int token = BinaryPrimitives.ReadInt32LittleEndian(il.AsSpan(offset, 4));
+                offset += 4;
+
+                MethodBase? callee = null;
+                try
+                {
+                    callee = module.ResolveMethod(token, genericTypeArgs, genericMethodArgs);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(
+                        ex,
+                        "[IlBranchSeedExtractor] Unable to resolve method token 0x{Token:X8} in {Type}.{Method}: {Message}",
+                        token,
+                        method.DeclaringType?.FullName,
+                        method.Name,
+                        ex.Message);
+                    continue;
+                }
+
+                if (callee is null)
+                {
+                    continue;
+                }
+
+                if (callee.DeclaringType == typeof(Math)
+                    && (string.Equals(callee.Name, nameof(Math.Clamp), StringComparison.Ordinal)
+                        || string.Equals(callee.Name, nameof(Math.Max), StringComparison.Ordinal)
+                        || string.Equals(callee.Name, nameof(Math.Min), StringComparison.Ordinal)))
+                {
+                    return true;
+                }
+
+                if (depth < 2)
+                {
+                    Type? calleeType = callee.DeclaringType;
+                    if (calleeType is not null && calleeType == rootOwner)
+                    {
+                        if (InspectMethodForMathClamping(callee, depth + 1, visited, serviceProvider))
+                        {
+                            return true;
+                        }
+                    }
+                    else if (calleeType is { IsInterface: true } && serviceProvider is not null && callee is MethodInfo ifaceMethod)
+                    {
+                        try
+                        {
+                            using IServiceScope scope = serviceProvider.CreateScope();
+                            object? impl = scope.ServiceProvider.GetService(calleeType);
+                            if (impl is not null)
+                            {
+                                InterfaceMapping map = impl.GetType().GetInterfaceMap(calleeType);
+                                for (int i = 0; i < map.InterfaceMethods.Length; i++)
+                                {
+                                    if (map.InterfaceMethods[i] == ifaceMethod)
+                                    {
+                                        if (InspectMethodForMathClamping(map.TargetMethods[i], depth + 1, visited, serviceProvider))
+                                        {
+                                            return true;
+                                        }
+
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            // Best-effort DI resolution for pagination clamping inspection
+                            _logger.LogDebug(
+                                ex,
+                                "[IlBranchSeedExtractor] Skipped DI interface clamping inspection for {Interface}: {Message}",
+                                calleeType.FullName,
+                                ex.Message);
+                        }
+                    }
+                }
+
+                continue;
+            }
+
+            if (op == 0x45) // switch
+            {
+                if (offset + 4 > il.Length)
+                {
+                    break;
+                }
+
+                uint count = BinaryPrimitives.ReadUInt32LittleEndian(il.AsSpan(offset, 4));
+                offset += 4 + (int)(count * 4);
+                continue;
+            }
+
+            int operandSize = GetSingleByteOperandSize(op);
+            if (operandSize < 0 || offset + operandSize > il.Length)
+            {
+                break;
+            }
+
+            offset += operandSize;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Extracts IL branch seeds directly from a single <see cref="MethodInfo"/> (for example an inbound gRPC handler method).
     /// </summary>
     /// <param name="method">Target method to inspect.</param>

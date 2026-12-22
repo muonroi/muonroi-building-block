@@ -17,6 +17,7 @@ namespace Muonroi.SecurityTesting.Simulation;
 /// <param name="ExceptionSwallowedToOk">Whether a downstream exception was swallowed by an outer middleware and converted to HTTP <c>200 OK</c>.</param>
 /// <param name="ResponseHeaders">Snapshot of final HTTP response headers.</param>
 /// <param name="ObservedAtUtc">UTC timestamp when the request completed.</param>
+/// <param name="ProbeId">Optional correlation identifier stamped via <c>X-Muonroi-Probe-Id</c> or <c>HttpContext.TraceIdentifier</c>.</param>
 public sealed record MiddlewareLifecycleObservation(
     string Method,
     string Path,
@@ -26,7 +27,8 @@ public sealed record MiddlewareLifecycleObservation(
     bool ExceptionEscaped,
     bool ExceptionSwallowedToOk,
     IReadOnlyDictionary<string, string> ResponseHeaders,
-    DateTimeOffset ObservedAtUtc);
+    DateTimeOffset ObservedAtUtc,
+    string? ProbeId = null);
 
 /// <summary>
 /// <see cref="IStartupFilter"/> registered when <c>MuonroiSecurityTestOptions.EnableDeepRuntimeSimulation</c> is enabled.
@@ -55,6 +57,10 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
             {
                 MiddlewareRequestObservationTracker tracker = new();
                 httpContext.Items[MiddlewareRequestObservationTracker.ItemKey] = tracker;
+                string? probeId = httpContext.Request.Headers.TryGetValue(MiddlewareLifecycleProbe.ProbeIdHeaderName, out Microsoft.Extensions.Primitives.StringValues rawProbeId)
+                    && !string.IsNullOrWhiteSpace(rawProbeId.ToString())
+                        ? rawProbeId.ToString().Trim()
+                        : httpContext.TraceIdentifier;
 
                 try
                 {
@@ -88,7 +94,8 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                         tracker.ExceptionEscaped,
                         swallowedToOk,
                         headers,
-                        DateTimeOffset.UtcNow));
+                        DateTimeOffset.UtcNow,
+                        probeId));
                 }
             });
 
@@ -112,7 +119,13 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
             if (string.IsNullOrEmpty(DownstreamExceptionType))
             {
                 DownstreamExceptionType = exception.GetType().FullName ?? exception.GetType().Name;
-                DownstreamExceptionMessage = exception.Message;
+                string msg = exception.Message ?? string.Empty;
+                if (exception.InnerException is not null)
+                {
+                    msg = $"{msg} [Inner: {exception.InnerException.GetType().Name}: {exception.InnerException.Message}]";
+                }
+
+                DownstreamExceptionMessage = msg.Length <= 280 ? msg : msg[..280] + "...";
             }
         }
 
@@ -181,6 +194,45 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
     /// <see cref="IReadOnlyList{T}"/> of <see cref="MiddlewareLifecycleObservation"/> entries.
     /// </summary>
     public const string MiddlewareObservationsPropertyKey = "Muonroi.SecurityTesting.MiddlewareObservations";
+
+    /// <summary>
+    /// Correlation HTTP request header stamped on deep-simulation probes so each finding maps 1-to-1
+    /// to its server-side exception observation and application log entry.
+    /// </summary>
+    public const string ProbeIdHeaderName = "X-Muonroi-Probe-Id";
+
+    internal static string CreateProbeId() => $"msec-{Guid.NewGuid():N}"[..13];
+
+    internal static string? TryFindProbeException(ISecurityTestHostContext hostContext, string? probeId)
+    {
+        if (string.IsNullOrWhiteSpace(probeId)
+            || !hostContext.Properties.TryGetValue(MiddlewareObservationsPropertyKey, out object? raw)
+            || raw is not IReadOnlyList<MiddlewareLifecycleObservation> observations)
+        {
+            return null;
+        }
+
+        for (int i = observations.Count - 1; i >= 0; i--)
+        {
+            MiddlewareLifecycleObservation obs = observations[i];
+            if (string.Equals(obs.ProbeId, probeId, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrWhiteSpace(obs.DownstreamExceptionType))
+                {
+                    string shortType = obs.DownstreamExceptionType.Contains('.')
+                        ? obs.DownstreamExceptionType[(obs.DownstreamExceptionType.LastIndexOf('.') + 1)..]
+                        : obs.DownstreamExceptionType;
+                    return string.IsNullOrWhiteSpace(obs.DownstreamExceptionMessage)
+                        ? shortType
+                        : $"{shortType}: {obs.DownstreamExceptionMessage}";
+                }
+
+                return null;
+            }
+        }
+
+        return null;
+    }
 
     private const int MaxConcurrentBleedEndpoints = 3;
     private const int ConcurrentBleedRoundsPerEndpoint = 4;

@@ -141,6 +141,7 @@ public sealed class CoverageGuidedFuzzEngine(
             probesExecuted++;
             Stopwatch reqSw = Stopwatch.StartNew();
             int outboundBefore = GetOutboundHttpCount(context.HostContext);
+            string probeId = MiddlewareLifecycleProbe.CreateProbeId();
             int statusCode = 0;
             string responseBody = string.Empty;
             string? exceptionTypeName = null;
@@ -157,6 +158,7 @@ public sealed class CoverageGuidedFuzzEngine(
                             mutated,
                             cancellationToken)
                         .ConfigureAwait(false);
+                    request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
 
                     using HttpResponseMessage response = await context.Client
                         .SendAsync(request, cancellationToken)
@@ -220,6 +222,10 @@ public sealed class CoverageGuidedFuzzEngine(
                 if (reportedCrashKeys.Add(target.Endpoint.EndpointId))
                 {
                     bool isDownstreamSandboxFault = isCrash && triggeredSandboxOutboundBlock && !leaksStack && exceptionTypeName is null;
+                    string? serverException = MiddlewareLifecycleProbe.TryFindProbeException(context.HostContext, probeId);
+                    string exceptionSegment = string.IsNullOrWhiteSpace(serverException)
+                        ? string.Empty
+                        : $"; ServerException={serverException}";
                     string failureDetail = exceptionTypeName is not null
                         ? $"unhandled {exceptionTypeName}: {Truncate(exceptionMessage, 220)}"
                         : $"HTTP {statusCode}";
@@ -238,7 +244,7 @@ public sealed class CoverageGuidedFuzzEngine(
                             ? $"{target.Endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as {failureDetail} instead of 502 Bad Gateway / 503 Service Unavailable."
                             : $"{target.Endpoint.EndpointId}: Coverage-guided fuzzing (gen={mutated.Generation}, iteration={iteration + 1}) reached a failing internal branch ({failureDetail}).",
                         Evidence =
-                            $"Cause={(isDownstreamSandboxFault ? "DownstreamHttpBlockedInSandbox" : "ApplicationUnhandledError")}; Mutation={mutated.MutationTrace}; Url={mutated.Url}; Body={Truncate(mutated.JsonBody, 260)}; Status={statusCode}; HitBranches={hitBranches.Count}; UniqueEdges={target.SeenBranchIds.Count + target.SeenBehavioralEdges.Count}; LeakedStackTrace={leaksStack}",
+                            $"ProbeId={probeId}; Cause={(isDownstreamSandboxFault ? "DownstreamHttpBlockedInSandbox" : "ApplicationUnhandledError")}; Mutation={mutated.MutationTrace}; Url={mutated.Url}; Body={Truncate(mutated.JsonBody, 260)}; Status={statusCode}; HitBranches={hitBranches.Count}; UniqueEdges={target.SeenBranchIds.Count + target.SeenBehavioralEdges.Count}; LeakedStackTrace={leaksStack}{exceptionSegment}",
                         IsRuntimeFinding = true,
                         IsSuppressedByBaseline = false
                     });

@@ -1108,6 +1108,8 @@ public sealed class CombinatorialFlowMatrixRunner(
         }
 
         state.IncrementProbes();
+        string probeId = MiddlewareLifecycleProbe.CreateProbeId();
+        request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
 
         try
         {
@@ -1131,7 +1133,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 Truncate(responseBody, 200),
                 chainLabel);
 
-            return new StepExecutionResult(record, responseBody, locationHeader, SkippedUnsupported: false);
+            return new StepExecutionResult(record, responseBody, locationHeader, SkippedUnsupported: false, ProbeId: probeId);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1860,6 +1862,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             bool chainFailed = false;
             string failureReason = string.Empty;
             string failureEndpointId = current.Endpoint.EndpointId;
+            string? failureProbeId = null;
 
             for (int stepIdx = 0; stepIdx < chainLength; stepIdx++)
             {
@@ -1916,6 +1919,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 {
                     chainFailed = true;
                     failureEndpointId = current.Endpoint.EndpointId;
+                    failureProbeId = stepResult.ProbeId;
                     failureReason = isUnhandled5xx
                         ? $"Adaptive walk triggered unhandled HTTP {stepResult.StatusCode} at step {stepIdx + 1} ({current.Endpoint.EndpointId})"
                         : $"Adaptive walk exposed raw stack trace at step {stepIdx + 1} ({current.Endpoint.EndpointId})";
@@ -1950,6 +1954,9 @@ public sealed class CombinatorialFlowMatrixRunner(
                     : steps;
 
                 string dedupKey = $"TierA|{failureEndpointId}|{minimalSteps[^1].StatusCode}";
+                string? serverException = MiddlewareLifecycleProbe.TryFindProbeException(state.Context.HostContext, failureProbeId);
+                string probeMeta = string.IsNullOrWhiteSpace(failureProbeId) ? string.Empty : $"ProbeId={failureProbeId}; ";
+                string exceptionMeta = string.IsNullOrWhiteSpace(serverException) ? string.Empty : $"; ServerException={serverException}";
                 state.AddFindingIfUnique(dedupKey, new MSecurityFinding
                 {
                     RuleId = MSecurityRuleIds.MSEC303,
@@ -1961,7 +1968,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     LocationType = nameof(CombinatorialFlowMatrixRunner),
                     LocationMember = "TierA_AdaptiveRandomWalk",
                     Message = $"{failureEndpointId}: {failureReason} (reproduced in {minimalSteps.Count} minimal step(s) from seed 0x{state.Seed:X16}).",
-                    Evidence = $"Seed=0x{state.Seed:X16}; OriginalSteps={steps.Count}; ShrunkSteps={minimalSteps.Count}; Chain={FormatStepChainEvidence(minimalSteps)}",
+                    Evidence = $"{probeMeta}Seed=0x{state.Seed:X16}; OriginalSteps={steps.Count}; ShrunkSteps={minimalSteps.Count}; Chain={FormatStepChainEvidence(minimalSteps)}{exceptionMeta}",
                     IsRuntimeFinding = true,
                     IsSuppressedByBaseline = false
                 });
@@ -2199,7 +2206,8 @@ public sealed class CombinatorialFlowMatrixRunner(
         SecurityFlowStepRecord Record,
         string ResponseBody,
         string? LocationHeader,
-        bool SkippedUnsupported)
+        bool SkippedUnsupported,
+        string? ProbeId = null)
     {
         public int StatusCode => Record.StatusCode;
 

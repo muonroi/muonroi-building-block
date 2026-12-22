@@ -587,9 +587,20 @@ public sealed class MSecurityAuditReport
     public IReadOnlyList<SecurityFlowTranscript> FlowTranscripts { get; set; } = [];
 
     /// <summary>
-    /// Gets a value indicating whether the audit contains any unsuppressed findings that must fail a CI gate.
+    /// Gets or sets the minimum finding severity that fails the CI gate (<see cref="HasBlockingFailures"/>).
+    /// Defaults to <see cref="MSecuritySeverity.Low"/> so informational findings (<see cref="MSecuritySeverity.Info"/>)
+    /// never block releases.
     /// </summary>
-    public bool HasBlockingFailures => Findings.Any(static f => !f.IsSuppressedByBaseline && !f.IsBehavioralVerified);
+    public MSecuritySeverity MinimumBlockingSeverity { get; set; } = MSecuritySeverity.Low;
+
+    /// <summary>
+    /// Gets a value indicating whether the audit contains any unsuppressed findings at or above
+    /// <see cref="MinimumBlockingSeverity"/> that must fail a CI gate.
+    /// </summary>
+    public bool HasBlockingFailures => Findings.Any(
+        f => !f.IsSuppressedByBaseline
+            && !f.IsBehavioralVerified
+            && f.Severity >= MinimumBlockingSeverity);
 }
 
 /// <summary>

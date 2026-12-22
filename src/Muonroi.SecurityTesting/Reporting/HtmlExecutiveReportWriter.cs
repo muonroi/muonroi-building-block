@@ -46,7 +46,7 @@ public sealed class HtmlExecutiveReportWriter
             : posture.EnvironmentName;
 
         bool hasBlockingFailures = report.HasBlockingFailures;
-        int blockingCount = findings.Count(static f => !f.IsSuppressedByBaseline && !f.IsBehavioralVerified);
+        int blockingCount = findings.Count(f => !f.IsSuppressedByBaseline && !f.IsBehavioralVerified && f.Severity >= report.MinimumBlockingSeverity);
         int criticalCount = findings.Count(static f => f.Severity == MSecuritySeverity.Critical);
         int highCount = findings.Count(static f => f.Severity == MSecuritySeverity.High);
         int mediumCount = findings.Count(static f => f.Severity == MSecuritySeverity.Medium);
@@ -76,7 +76,7 @@ public sealed class HtmlExecutiveReportWriter
         foreach (MApiSecurityEndpointNode endpoint in endpoints)
         {
             if (!findingsByEndpoint.TryGetValue(endpoint.EndpointId, out List<MSecurityFinding>? epFindings)
-                || !epFindings.Any(static f => !f.IsSuppressedByBaseline && !f.IsBehavioralVerified))
+                || !epFindings.Any(f => !f.IsSuppressedByBaseline && !f.IsBehavioralVerified && f.Severity >= report.MinimumBlockingSeverity))
             {
                 cleanEndpointCount++;
             }
@@ -100,7 +100,7 @@ public sealed class HtmlExecutiveReportWriter
             {
                 RuleId = g.Key,
                 MaxSeverity = g.Max(static f => f.Severity),
-                BlockingCount = g.Count(static f => !f.IsSuppressedByBaseline && !f.IsBehavioralVerified),
+                BlockingCount = g.Count(f => !f.IsSuppressedByBaseline && !f.IsBehavioralVerified && f.Severity >= report.MinimumBlockingSeverity),
                 Items = g.ToList(),
                 Taxonomy = FormatTaxonomy(g.First())
             })

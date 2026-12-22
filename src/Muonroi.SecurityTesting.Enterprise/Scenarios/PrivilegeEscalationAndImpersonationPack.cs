@@ -205,8 +205,8 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     EndpointId = endpoint.EndpointId,
                     LocationType = endpoint.Transport.ControllerTypeName,
                     LocationMember = endpoint.Transport.ActionMethodName,
-                    Message = $"Authorization Bypass on privilege endpoint '{endpoint.EndpointId}': unprivileged persona(s) bypassed HTTP 403 and executed handler logic ({string.Join(", ", authBypassEnvelopeErrorDetails)}).",
-                    Evidence = $"TargetUri={relativeUri}, Verification=AuthBypassLogicalErrorEnvelope, Accepted=[{string.Join(", ", authBypassEnvelopeErrorDetails)}], Payload={payloadJson}",
+                    Message = $"Suspected missing authorization policy on privilege endpoint '{endpoint.EndpointId}': unprivileged persona(s) reached handler logic without HTTP 403 and received a logical error envelope ({string.Join(", ", authBypassEnvelopeErrorDetails)}; privilege change NOT confirmed).",
+                    Evidence = $"TargetUri={relativeUri}, Verification=SuspectedMissingAuthPolicyLogicalError, Accepted=[{string.Join(", ", authBypassEnvelopeErrorDetails)}], Payload={payloadJson}",
                     IsRuntimeFinding = true
                 });
             }

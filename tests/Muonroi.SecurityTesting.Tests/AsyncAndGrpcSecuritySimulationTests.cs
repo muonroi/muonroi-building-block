@@ -109,6 +109,11 @@ public sealed class AsyncAndGrpcSecuritySimulationTests
             && f.Evidence != null
             && f.Evidence.Contains("TenantIsolation", StringComparison.Ordinal));
 
+        // 3b. Attribute-decorated CAP/EventBus subscriber ([EventSubscribe]) duplicating INSERT -> MSEC312 High
+        Assert.Contains(report.Findings, f =>
+            f.RuleId == MSecurityRuleIds.MSEC312
+            && f.EndpointId.Contains(nameof(AttributeTopicSubscriber), StringComparison.Ordinal));
+
         // 4. Hardened idempotent consumer must produce 0 MSEC311/MSEC312 findings
         Assert.DoesNotContain(report.Findings, f =>
             (f.RuleId == MSecurityRuleIds.MSEC311 || f.RuleId == MSecurityRuleIds.MSEC312)
@@ -162,6 +167,46 @@ public sealed class AsyncAndGrpcSecuritySimulationTests
         Assert.DoesNotContain(report.Findings, f =>
             f.RuleId == MSecurityRuleIds.MSEC313
             && f.EndpointId == $"JOB {nameof(HardenedScopedRetentionJob)}");
+    }
+
+    [Fact]
+    public void HasBlockingFailures_DoesNotBlockOnInfoOnlyFindings_AndRespectsMinimumBlockingSeverity()
+    {
+        MSecurityAuditReport infoOnlyReport = new()
+        {
+            Findings =
+            [
+                new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC304,
+                    Severity = MSecuritySeverity.Info,
+                    EndpointId = "GET /api/demo",
+                    Message = "Informational REST contract advisory."
+                }
+            ]
+        };
+
+        Assert.False(infoOnlyReport.HasBlockingFailures);
+
+        MSecurityAuditReport lowReport = new()
+        {
+            MinimumBlockingSeverity = MSecuritySeverity.High,
+            Findings =
+            [
+                new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC307,
+                    Severity = MSecuritySeverity.Low,
+                    EndpointId = "GET /api/demo",
+                    Message = "Downstream sandbox advisory."
+                }
+            ]
+        };
+
+        Assert.False(lowReport.HasBlockingFailures);
+
+        lowReport.MinimumBlockingSeverity = MSecuritySeverity.Low;
+        Assert.True(lowReport.HasBlockingFailures);
     }
 
     // =========================================================================
@@ -404,6 +449,39 @@ public sealed class AsyncAndGrpcSecuritySimulationTests
         }
     }
 
+    [AttributeUsage(AttributeTargets.Method)]
+    public sealed class EventSubscribeAttribute(string topic) : Attribute
+    {
+        public string Topic { get; } = topic;
+    }
+
+    public sealed class TopicShipmentEvent
+    {
+        public Guid EventId { get; set; }
+        public string TenantId { get; set; } = string.Empty;
+        public string ShipmentCode { get; set; } = string.Empty;
+    }
+
+    public sealed class AttributeTopicSubscriber(AsyncAuditDbContext db)
+    {
+        [EventSubscribe("shipping.created")]
+        public async Task HandleShipmentCreatedAsync(TopicShipmentEvent e, CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(e.TenantId) || e.EventId == Guid.Empty)
+            {
+                return;
+            }
+
+            db.LedgerEntries.Add(new LedgerEntryEntity
+            {
+                TenantId = e.TenantId,
+                Reference = e.ShipmentCode,
+                Amount = 25m
+            });
+            await db.SaveChangesAsync(cancellationToken);
+        }
+    }
+
     public sealed class EventConsumerFixtureStartup
     {
         public void ConfigureServices(IServiceCollection services)
@@ -414,6 +492,7 @@ public sealed class AsyncAndGrpcSecuritySimulationTests
             services.AddScoped<IConsumer<BillingChargedEvent>, DuplicateInsertConsumer>();
             services.AddScoped<IConsumer<TenantResetEvent>, UnscopedTenantEventConsumer>();
             services.AddScoped<INotificationHandler<HardenedOrderEvent>, HardenedIdempotentOrderHandler>();
+            services.AddScoped<AttributeTopicSubscriber>();
         }
 
         public void Configure(IApplicationBuilder app)

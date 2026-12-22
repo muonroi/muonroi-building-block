@@ -110,6 +110,9 @@ public sealed class SecurityAuditOrchestrator
         // 2. Run OSS static OWASP policy gate (MSEC001 - MSEC004)
         List<MSecurityFinding> allFindings = [.. _staticAuditor.Audit(graph, effectiveOptions)];
 
+        // 2a. Verify handler-level Math.Clamp/Math.Max pagination clamping in IL to eliminate static MSEC003 FPs
+        VerifyStaticPaginationClamping(hostContext.Services, graph, allFindings);
+
         // 2b. Behavioral Auth Verification for static MSEC001 findings (excluding [AllowAnonymous] endpoints)
         if (effectiveOptions.EnableBehavioralAuthVerification)
         {
@@ -233,6 +236,7 @@ public sealed class SecurityAuditOrchestrator
         {
             Graph = graph,
             Findings = allFindings,
+            MinimumBlockingSeverity = effectiveOptions.MinimumBlockingSeverity,
             Coverage = new MSecurityCoverageAxisReport
             {
                 TotalEndpoints = graph.Endpoints.Count,
@@ -736,6 +740,52 @@ public sealed class SecurityAuditOrchestrator
             "[SecurityAuditOrchestrator] Exported portable security graph ({EndpointCount} endpoints) to {GraphOutputPath}.",
             graph.Endpoints.Count,
             fullPath);
+    }
+
+    private static void VerifyStaticPaginationClamping(
+        IServiceProvider serviceProvider,
+        MApiSecurityGraph graph,
+        List<MSecurityFinding> findings)
+    {
+        Dictionary<string, MApiSecurityEndpointNode> endpointsById = graph.Endpoints
+            .GroupBy(static e => e.EndpointId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static g => g.Key, static g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        IlBranchSeedExtractor extractor = new();
+        Dictionary<string, bool> clampCache = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (MSecurityFinding finding in findings)
+        {
+            if (!string.Equals(finding.RuleId, MSecurityRuleIds.MSEC003, StringComparison.OrdinalIgnoreCase)
+                || finding.IsRuntimeFinding
+                || finding.IsSuppressedByBaseline
+                || finding.IsBehavioralVerified
+                || !(finding.Message?.StartsWith("Pagination query parameter", StringComparison.OrdinalIgnoreCase) ?? false))
+            {
+                continue;
+            }
+
+            if (!endpointsById.TryGetValue(finding.EndpointId, out MApiSecurityEndpointNode? endpoint))
+            {
+                continue;
+            }
+
+            if (!clampCache.TryGetValue(endpoint.EndpointId, out bool isClamped))
+            {
+                isClamped = extractor.HasNumericClampingInHandler(endpoint, serviceProvider);
+                clampCache[endpoint.EndpointId] = isClamped;
+            }
+
+            if (isClamped)
+            {
+                finding.Severity = MSecuritySeverity.Info;
+                finding.IsBehavioralVerified = true;
+                finding.Message = $"{finding.Message} (Verified clamped in handler/service IL via Math.Clamp/Math.Max/Math.Min.)";
+                finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                    ? "HandlerClampingDetected=True"
+                    : $"{finding.Evidence}; HandlerClampingDetected=True";
+            }
+        }
     }
 
     private async Task VerifyStaticMissingAuthBehaviorallyAsync(

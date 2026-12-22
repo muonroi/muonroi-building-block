@@ -113,8 +113,10 @@ public sealed class BranchGuidedFuzzSimulationModule(
                 try
                 {
                     int outboundBefore = GetOutboundHttpCount(context.HostContext);
+                    string probeId = MiddlewareLifecycleProbe.CreateProbeId();
                     using HttpRequestMessage request = await BuildRequestAsync(context, endpoint, plan, cancellationToken)
                         .ConfigureAwait(false);
+                    request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
 
                     using HttpResponseMessage response = await context.Client
                         .SendAsync(request, cancellationToken)
@@ -134,6 +136,10 @@ public sealed class BranchGuidedFuzzSimulationModule(
                     {
                         reportedEndpoints.Add(endpoint.EndpointId);
                         bool isDownstreamSandboxFault = isUnhandled5xx && triggeredSandboxOutboundBlock && !leaksTrace;
+                        string? serverException = MiddlewareLifecycleProbe.TryFindProbeException(context.HostContext, probeId);
+                        string exceptionSegment = string.IsNullOrWhiteSpace(serverException)
+                            ? string.Empty
+                            : $"; ServerException={serverException}";
                         findings.Add(new MSecurityFinding
                         {
                             RuleId = MSecurityRuleIds.MSEC307,
@@ -149,7 +155,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
                                 : $"{endpoint.EndpointId}: IL branch-seeded payload ({plan.TargetField}='{plan.SeedValue}') reached an internal code branch that threw HTTP {statusCode}" +
                                   (leaksTrace ? " and exposed a raw stack trace." : "."),
                             Evidence =
-                                $"ProbeUrl={plan.Url}; Cause={(isDownstreamSandboxFault ? "DownstreamHttpBlockedInSandbox" : "ApplicationUnhandledError")}; Field={plan.TargetField}; SeedValue={plan.SeedValue}; SeedKind={plan.SeedKind}; InspectedIlMethods={corpus.InspectedMethodCount}; Status=HTTP {statusCode}; LeakedStackTrace={leaksTrace}",
+                                $"ProbeId={probeId}; ProbeUrl={plan.Url}; Cause={(isDownstreamSandboxFault ? "DownstreamHttpBlockedInSandbox" : "ApplicationUnhandledError")}; Field={plan.TargetField}; SeedValue={plan.SeedValue}; SeedKind={plan.SeedKind}; InspectedIlMethods={corpus.InspectedMethodCount}; Status=HTTP {statusCode}; LeakedStackTrace={leaksTrace}{exceptionSegment}",
                             IsRuntimeFinding = true,
                             IsSuppressedByBaseline = false
                         });

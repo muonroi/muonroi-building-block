@@ -433,4 +433,10 @@ public sealed class MuonroiSecurityTestOptions
     /// Defaults to <see langword="true"/>.
     /// </summary>
     public bool EnableBackgroundJobSimulation { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets the minimum severity required for an unsuppressed finding to fail <see cref="MSecurityAuditReport.HasBlockingFailures"/>.
+    /// Defaults to <see cref="MSecuritySeverity.Low"/> so <see cref="MSecuritySeverity.Info"/> advisories never block releases.
+    /// </summary>
+    public MSecuritySeverity MinimumBlockingSeverity { get; set; } = MSecuritySeverity.Low;
 }

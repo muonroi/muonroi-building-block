@@ -98,17 +98,30 @@ public sealed class SsrfHttpSpyStore
             return;
         }
 
+        string cweId = severity switch
+        {
+            MSecuritySeverity.Medium => "CWE-88",
+            MSecuritySeverity.High => "CWE-22",
+            _ => "CWE-918"
+        };
+        string messagePrefix = severity switch
+        {
+            MSecuritySeverity.Medium => "Downstream URL Query Injection (configured host unchanged, full SSRF NOT confirmed)",
+            MSecuritySeverity.High => "Downstream URL Path Traversal (configured host unchanged)",
+            _ => "Server-Side Request Forgery (SSRF) sink hit"
+        };
+
         MSecurityFinding finding = new()
         {
             RuleId = MSecurityRuleIds.MSEC106,
             Severity = severity,
             OwaspApiCategory = "API7:2023",
             OwaspTop10Category = "A01:2025",
-            CweId = "CWE-918",
+            CweId = cweId,
             EndpointId = scope?.Endpoint.EndpointId ?? "outbound-http-sink",
             LocationType = scope?.Endpoint.Transport.ControllerTypeName,
             LocationMember = scope?.Endpoint.Transport.ActionMethodName,
-            Message = $"Server-Side Request Forgery (SSRF) sink hit: outbound {request.Method.Method} request reached '{rawUri}' ({reason}).",
+            Message = $"{messagePrefix}: outbound {request.Method.Method} request reached '{rawUri}' ({reason}).",
             Evidence = $"Blocked outbound HTTP {request.Method.Method} {rawUri} ({reason})",
             IsRuntimeFinding = true
         };

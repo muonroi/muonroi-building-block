@@ -216,10 +216,11 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
         {
             // The endpoint did NOT crash locally on filesystem traversal — it sanitized/forwarded the upload to an
             // outbound downstream HTTP service (blocked in-memory by the security sandbox) and propagated the
-            // downstream failure as HTTP 500 instead of 502/503. Classify as Low CWE-755 (not Path Traversal CWE-22).
+            // downstream failure as HTTP 500 instead of 502/503. Route under MSEC306 (Downstream Resilience, CWE-755)
+            // so SARIF MSEC109 rule descriptions remain strictly scoped to proven upload path traversal.
             findings.Add(new MSecurityFinding
             {
-                RuleId = MSecurityRuleIds.MSEC109,
+                RuleId = MSecurityRuleIds.MSEC306,
                 Severity = MSecuritySeverity.Low,
                 OwaspApiCategory = "API10:2023",
                 OwaspTop10Category = "A10:2025",

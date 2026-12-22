@@ -458,7 +458,9 @@ public sealed class SecurityFindingReproducerWriter
     {
         IReadOnlyList<MSecurityFinding> findings = report.Findings ?? [];
         return findings
-            .Where(static f => !f.IsSuppressedByBaseline && !f.IsBehavioralVerified)
+            .Where(f => !f.IsSuppressedByBaseline
+                && !f.IsBehavioralVerified
+                && f.Severity >= report.MinimumBlockingSeverity)
             .ToList();
     }
 
