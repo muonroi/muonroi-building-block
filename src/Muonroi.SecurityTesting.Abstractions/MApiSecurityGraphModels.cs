@@ -668,9 +668,18 @@ public sealed record SecurityRuntimeAssemblyProvenance(
 
 /// <summary>
 /// Explicit verification ledger entry proving that a security oracle actively evaluated an endpoint
-/// and confirmed a PASS outcome (for example <c>MSEC101</c> authoritative-claim parity or
-/// <c>MSEC103</c> empty/null/404 cross-tenant denial) so review audits can verify why no finding was emitted.
+/// and recorded a <c>Pass</c> or <c>NotEvaluated</c> outcome (for example <c>MSEC101</c> authoritative-claim
+/// parity or <c>MSEC103</c> owner-verified empty/null/404 cross-tenant denial) so review audits can verify
+/// why no finding was emitted.
 /// </summary>
+/// <param name="RuleId">The canonical rule identifier evaluated (for example <c>MSEC101</c> or <c>MSEC103</c>).</param>
+/// <param name="Persona">The security persona evaluated (for example <c>CrossTenantAttacker</c> or <c>TenantHeaderClaimMismatch</c>).</param>
+/// <param name="EndpointId">The evaluated endpoint identifier (for example <c>GET /api/v1/workspaces/{id}</c>).</param>
+/// <param name="Outcome">The oracle verification outcome (<c>Pass</c> or <c>NotEvaluated</c>).</param>
+/// <param name="StatusCode">The HTTP status code returned to the probed persona, or <c>0</c> when no probe request could be dispatched.</param>
+/// <param name="Reason">The machine-readable reason code explaining the verification outcome.</param>
+/// <param name="Details">Optional diagnostic details (for example <c>OwnerStatus</c>, <c>TargetEntityId</c>, <c>EntitySeedSource</c>, and <c>DbObservation</c>).</param>
+/// <param name="OwnerStatusCode">Optional HTTP status code observed for the <c>AuthorizedOwner</c> baseline on the same resource and target entity, when captured.</param>
 public sealed record SecurityOracleVerificationRecord(
     string RuleId,
     string Persona,
@@ -678,7 +687,8 @@ public sealed record SecurityOracleVerificationRecord(
     string Outcome,
     int StatusCode,
     string Reason,
-    string? Details = null);
+    string? Details = null,
+    int? OwnerStatusCode = null);
 
 /// <summary>
 /// Consolidated result of an OSS + optional Enterprise security and validation coverage audit run.

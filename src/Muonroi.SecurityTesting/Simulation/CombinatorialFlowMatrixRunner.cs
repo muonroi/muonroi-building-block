@@ -1009,15 +1009,18 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             string? transitionDiag = MiddlewareLifecycleProbe.TryFindProbeException(state.Context.HostContext, raceTransition.ProbeId);
             string? mutateDiag = MiddlewareLifecycleProbe.TryFindProbeException(state.Context.HostContext, raceMutate.ProbeId);
+            IConfiguration? configuration = state.Context.HostContext.Services.GetService<IConfiguration>();
 
             bool transitionCrashed = raceTransition.StatusCode >= 500
                 && !RuntimeFailureClassifier.IsDownstreamUnavailable(raceTransition.StatusCode, raceTransition.ResponseBody, transitionDiag)
                 && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(raceTransition.ResponseBody, transitionDiag, out _)
-                && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(hitVirtualGrpcInRace, raceTransition.StatusCode, raceTransition.ResponseBody, transitionDiag);
+                && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(hitVirtualGrpcInRace, raceTransition.StatusCode, raceTransition.ResponseBody, transitionDiag)
+                && !RuntimeFailureClassifier.TryDetectServiceRegistrationGap(raceTransition.ResponseBody, transitionDiag, configuration, out _, out _);
             bool mutateCrashed = raceMutate.StatusCode >= 500
                 && !RuntimeFailureClassifier.IsDownstreamUnavailable(raceMutate.StatusCode, raceMutate.ResponseBody, mutateDiag)
                 && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(raceMutate.ResponseBody, mutateDiag, out _)
-                && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(hitVirtualGrpcInRace, raceMutate.StatusCode, raceMutate.ResponseBody, mutateDiag);
+                && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(hitVirtualGrpcInRace, raceMutate.StatusCode, raceMutate.ResponseBody, mutateDiag)
+                && !RuntimeFailureClassifier.TryDetectServiceRegistrationGap(raceMutate.ResponseBody, mutateDiag, configuration, out _, out _);
             if (!transitionCrashed && !mutateCrashed)
             {
                 continue;
@@ -2006,6 +2009,41 @@ public sealed class CombinatorialFlowMatrixRunner(
                         break;
                     }
 
+                    IConfiguration? walkConfiguration = state.Context.HostContext.Services.GetService<IConfiguration>();
+                    if (!leaksStackTrace && RuntimeFailureClassifier.TryDetectServiceRegistrationGap(
+                        stepResult.ResponseBody,
+                        stepDiagnostics,
+                        walkConfiguration,
+                        out string? missingService,
+                        out string? disabledConfigFlags))
+                    {
+                        string missingServiceLabel = string.IsNullOrWhiteSpace(missingService) ? "unknown" : missingService;
+                        string flagsSegment = string.IsNullOrWhiteSpace(disabledConfigFlags)
+                            ? string.Empty
+                            : $"; DisabledConfigFlags={disabledConfigFlags}";
+                        string flagsClause = string.IsNullOrWhiteSpace(disabledConfigFlags)
+                            ? string.Empty
+                            : $" (disabled config flags: {disabledConfigFlags})";
+                        state.AddFindingIfUnique(
+                            dedupKey: $"TierA|ServiceRegistrationGap|{current.Endpoint.EndpointId}|{missingServiceLabel}",
+                            new MSecurityFinding
+                            {
+                                RuleId = MSecurityRuleIds.MSEC303,
+                                Severity = MSecuritySeverity.Low,
+                                OwaspApiCategory = "API8:2023",
+                                OwaspTop10Category = "A10:2025",
+                                CweId = "CWE-755",
+                                EndpointId = current.Endpoint.EndpointId,
+                                LocationType = nameof(CombinatorialFlowMatrixRunner),
+                                LocationMember = "TierA_AdaptiveRandomWalk",
+                                Message = $"{current.Endpoint.EndpointId}: DI/module service registration gap — missing service '{missingServiceLabel}'{flagsClause} caused HTTP {stepResult.StatusCode} during adaptive walk (configuration/module-mode defect, not an input-validation crash).",
+                                Evidence = $"{probeMeta}Cause=ServiceRegistrationGap; MissingService={missingServiceLabel}{flagsSegment}; Status=HTTP {stepResult.StatusCode}; Seed=0x{state.Seed:X16}{exceptionMeta}",
+                                IsRuntimeFinding = true,
+                                IsSuppressedByBaseline = false
+                            });
+                        break;
+                    }
+
                     chainFailed = true;
                     failureEndpointId = current.Endpoint.EndpointId;
                     failureProbeId = stepResult.ProbeId;
@@ -2136,10 +2174,12 @@ public sealed class CombinatorialFlowMatrixRunner(
             if (i == candidateSteps.Count - 1)
             {
                 string? replayDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(state.Context.HostContext, replay.ProbeId);
+                IConfiguration? replayConfiguration = state.Context.HostContext.Services.GetService<IConfiguration>();
                 bool is5xx = replay.StatusCode >= 500
                     && !RuntimeFailureClassifier.IsDownstreamUnavailable(replay.StatusCode, replay.ResponseBody, replayDiagnostics)
                     && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(replay.ResponseBody, replayDiagnostics, out _)
-                    && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(replayHitVirtualGrpc, replay.StatusCode, replay.ResponseBody, replayDiagnostics);
+                    && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(replayHitVirtualGrpc, replay.StatusCode, replay.ResponseBody, replayDiagnostics)
+                    && !RuntimeFailureClassifier.TryDetectServiceRegistrationGap(replay.ResponseBody, replayDiagnostics, replayConfiguration, out _, out _);
                 bool leaks = !isDevelopment
                     && !string.IsNullOrWhiteSpace(replay.ResponseBody)
                     && (replay.ResponseBody.Contains("   at ", StringComparison.Ordinal)
@@ -2575,192 +2615,5 @@ public sealed class CombinatorialFlowMatrixRunner(
                 _efSubs.Clear();
             }
         }
-    }
-}
-
-/// <summary>
-/// Shared, framework-agnostic classifier distinguishing graceful downstream unavailability (HTTP 503 / <c>INFRA_*</c>)
-/// and database schema provisioning gaps (<c>Invalid object name</c>, <c>42P01</c>, <c>no such table</c>)
-/// from genuine unhandled application 500 errors.
-/// </summary>
-internal static class RuntimeFailureClassifier
-{
-    private static readonly Regex SqlServerMissingObjectRegex = new(
-        @"Invalid\s+(?:object|column)\s+name\s+'([^']+)'",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly Regex PostgresMissingObjectRegex = new(
-        @"(?:relation|column)\s+""([^""]+)""\s+does\s+not\s+exist",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly Regex SqliteMissingObjectRegex = new(
-        @"no\s+such\s+(?:table|column):\s*([^\s;,'""\)]+)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly Regex MySqlMissingTableRegex = new(
-        @"Table\s+'([^']+)'\s+doesn't\s+exist",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly Regex MySqlUnknownColumnRegex = new(
-        @"Unknown\s+column\s+'([^']+)'",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly string[] DownstreamUnavailableMarkers =
-    [
-        "INFRA_",
-        "UNAVAILABLE",
-        "Error connecting to subchannel",
-        "subchannel",
-        "ServiceUnavailable"
-    ];
-
-    private static readonly string[] VirtualDownstreamContractArtifactMarkers =
-    [
-        "FormatException",
-        "Unrecognized Guid format",
-        "ArgumentException",
-        "ArgumentNullException",
-        "ArgumentOutOfRangeException",
-        "InvalidProtocolBufferException",
-        "NullReferenceException"
-    ];
-
-    internal static long GetVirtualGrpcInterceptCount(ISecurityTestHostContext hostContext)
-    {
-        VirtualGrpcDownstreamHandler? handler = hostContext.Services.GetService<VirtualGrpcDownstreamHandler>();
-        return handler is not null ? handler.TotalInterceptedCalls : 0L;
-    }
-
-    internal static bool IsVirtualDownstreamContractArtifact(
-        bool hitVirtualGrpcDownstream,
-        int statusCode,
-        string? responseBody,
-        string? diagnostics)
-    {
-        if (!hitVirtualGrpcDownstream || statusCode < 500)
-        {
-            return false;
-        }
-
-        foreach (string marker in VirtualDownstreamContractArtifactMarkers)
-        {
-            if ((!string.IsNullOrWhiteSpace(diagnostics) && diagnostics.Contains(marker, StringComparison.OrdinalIgnoreCase))
-                || (!string.IsNullOrWhiteSpace(responseBody) && responseBody.Contains(marker, StringComparison.OrdinalIgnoreCase)))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    internal static bool IsDownstreamUnavailable(
-        int statusCode,
-        string? responseBody,
-        string? diagnostics)
-    {
-        if (statusCode == StatusCodes.Status503ServiceUnavailable)
-        {
-            return true;
-        }
-
-        if (statusCode < 500)
-        {
-            return false;
-        }
-
-        return ContainsDownstreamMarker(responseBody) || ContainsDownstreamMarker(diagnostics);
-    }
-
-    internal static bool TryDetectSchemaProvisioningGap(
-        string? responseBody,
-        string? diagnostics,
-        out string? missingObject)
-    {
-        if (TryMatchSchemaGap(diagnostics, out missingObject)
-            || TryMatchSchemaGap(responseBody, out missingObject))
-        {
-            return true;
-        }
-
-        missingObject = null;
-        return false;
-    }
-
-    private static bool ContainsDownstreamMarker(string? text)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return false;
-        }
-
-        foreach (string marker in DownstreamUnavailableMarkers)
-        {
-            if (text.Contains(marker, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return text.Contains("downstream", StringComparison.OrdinalIgnoreCase)
-            && (text.Contains("unreachable", StringComparison.OrdinalIgnoreCase)
-                || text.Contains("refused", StringComparison.OrdinalIgnoreCase)
-                || text.Contains("unavailable", StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static bool TryMatchSchemaGap(string? text, out string? missingObject)
-    {
-        missingObject = null;
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return false;
-        }
-
-        Match m = SqlServerMissingObjectRegex.Match(text);
-        if (m.Success)
-        {
-            missingObject = m.Groups[1].Value;
-            return true;
-        }
-
-        m = PostgresMissingObjectRegex.Match(text);
-        if (m.Success)
-        {
-            missingObject = m.Groups[1].Value;
-            return true;
-        }
-
-        m = SqliteMissingObjectRegex.Match(text);
-        if (m.Success)
-        {
-            missingObject = m.Groups[1].Value;
-            return true;
-        }
-
-        m = MySqlMissingTableRegex.Match(text);
-        if (m.Success)
-        {
-            missingObject = m.Groups[1].Value;
-            return true;
-        }
-
-        m = MySqlUnknownColumnRegex.Match(text);
-        if (m.Success)
-        {
-            missingObject = m.Groups[1].Value;
-            return true;
-        }
-
-        if (text.Contains("Invalid object name", StringComparison.OrdinalIgnoreCase)
-            || text.Contains("42P01", StringComparison.OrdinalIgnoreCase)
-            || text.Contains("no such table", StringComparison.OrdinalIgnoreCase)
-            || (text.Contains("doesn't exist", StringComparison.OrdinalIgnoreCase)
-                && text.Contains("table", StringComparison.OrdinalIgnoreCase)))
-        {
-            missingObject = "unknown";
-            return true;
-        }
-
-        return false;
     }
 }

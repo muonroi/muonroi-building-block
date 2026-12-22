@@ -134,7 +134,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 if (run.DiResolutionException is not null)
                 {
                     anyDiResolutionFailure = true;
-                    string formatted = $"{phaseLabel}: {FormatRootException(run.DiResolutionException)}";
+                    string formatted = FormatPhaseException(phaseLabel, run.DiResolutionException, config);
                     if (isBootstrappedValidPhase || firstExceptionSummary is null)
                     {
                         firstExceptionSummary = formatted;
@@ -150,7 +150,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 }
                 else if (run.UnhandledException is not null)
                 {
-                    string formatted = $"{phaseLabel}: {FormatRootException(run.UnhandledException)}";
+                    string formatted = FormatPhaseException(phaseLabel, run.UnhandledException, config);
                     if (isBootstrappedValidPhase || firstExceptionSummary is null)
                     {
                         firstExceptionSummary = formatted;
@@ -579,7 +579,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 || msg.Contains("tenant 'Unknown'", StringComparison.OrdinalIgnoreCase)
                 || msg.Contains("Unable to resolve service for type", StringComparison.OrdinalIgnoreCase)
                 || msg.Contains("NO_MESSAGE", StringComparison.OrdinalIgnoreCase)
-                || RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(null, msg, out _))
+                || RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(null, msg, out _)
+                || RuntimeFailureClassifier.TryDetectServiceRegistrationGap(null, $"{current.GetType().FullName}: {msg}", null, out _, out _))
             {
                 return true;
             }
@@ -2921,15 +2922,27 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         return current;
     }
 
-    private static string FormatRootException(Exception ex)
+    private static string FormatPhaseException(string phaseLabel, Exception ex, IConfiguration? configuration)
     {
-        Exception root = GetRootException(ex);
-        if (ReferenceEquals(root, ex))
+        string summary = FormatRootException(ex, configuration);
+        if (summary.StartsWith("ServiceRegistrationGap(", StringComparison.Ordinal))
         {
-            return $"{ex.GetType().Name}: {Truncate(ex.Message, 220)}";
+            const string separator = " — ";
+            int sepIdx = summary.IndexOf(separator, StringComparison.Ordinal);
+            if (sepIdx >= 0)
+            {
+                return $"{summary[..sepIdx]}{separator}[{phaseLabel}] {summary[(sepIdx + separator.Length)..]}";
+            }
+
+            return $"{summary} [{phaseLabel}]";
         }
 
-        return $"{ex.GetType().Name} -> {root.GetType().Name}: {Truncate(root.Message, 200)}";
+        return $"{phaseLabel}: {summary}";
+    }
+
+    private static string FormatRootException(Exception ex, IConfiguration? configuration = null)
+    {
+        return RuntimeFailureClassifier.FormatUntruncatedDiSummary(ex, configuration);
     }
 
     private static bool IsUnhandledPoisonPillCrash(Exception ex)

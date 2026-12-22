@@ -128,6 +128,7 @@ public sealed class Wave13OracleLedgerTests
 
         Assert.Equal("Pass", passRecord.Outcome);
         Assert.Equal(200, passRecord.StatusCode);
+        Assert.Equal(200, passRecord.OwnerStatusCode);
         Assert.Equal("MatchedAuthorizedOwnerBaseline", passRecord.Reason);
         Assert.NotNull(passRecord.Details);
         Assert.Contains("OwnerStatus=200", passRecord.Details, StringComparison.Ordinal);
@@ -372,10 +373,12 @@ public sealed class Wave13OracleLedgerTests
                  && r.EndpointId == "GET /api/v1/workspaces/{id}/pending");
         Assert.Equal("Pass", emptyEnvelopeRecord.Outcome);
         Assert.Equal(200, emptyEnvelopeRecord.StatusCode);
+        Assert.Equal(200, emptyEnvelopeRecord.OwnerStatusCode);
         Assert.Equal("EmptyOrNullDataEnvelope", emptyEnvelopeRecord.Reason);
         Assert.NotNull(emptyEnvelopeRecord.Details);
         Assert.Contains("TargetEntityId=ws-ctl-1", emptyEnvelopeRecord.Details, StringComparison.Ordinal);
         Assert.Contains("ResponseDataState=EmptyOrNull", emptyEnvelopeRecord.Details, StringComparison.Ordinal);
+        Assert.Contains("OwnerStatus=200", emptyEnvelopeRecord.Details, StringComparison.Ordinal);
         Assert.Contains("DbObservation=", emptyEnvelopeRecord.Details, StringComparison.Ordinal);
 
         SecurityOracleVerificationRecord notFoundRecord = Assert.Single(
@@ -385,10 +388,12 @@ public sealed class Wave13OracleLedgerTests
                  && r.EndpointId == "GET /api/v1/workspaces/{id}");
         Assert.Equal("Pass", notFoundRecord.Outcome);
         Assert.Equal(404, notFoundRecord.StatusCode);
+        Assert.Equal(200, notFoundRecord.OwnerStatusCode);
         Assert.Equal("ResourceNotFound", notFoundRecord.Reason);
         Assert.NotNull(notFoundRecord.Details);
         Assert.Contains("TargetEntityId=ws-ctl-1", notFoundRecord.Details, StringComparison.Ordinal);
         Assert.Contains("Status=404", notFoundRecord.Details, StringComparison.Ordinal);
+        Assert.Contains("OwnerStatus=200", notFoundRecord.Details, StringComparison.Ordinal);
 
         SecurityOracleVerificationRecord intraForbiddenRecord = Assert.Single(
             summary.OracleVerifications,
@@ -397,6 +402,7 @@ public sealed class Wave13OracleLedgerTests
                  && r.EndpointId == "GET /api/v1/workspaces/{id}");
         Assert.Equal("Pass", intraForbiddenRecord.Outcome);
         Assert.Equal(403, intraForbiddenRecord.StatusCode);
+        Assert.Equal(200, intraForbiddenRecord.OwnerStatusCode);
         Assert.Equal("RejectedByAuthOrTenantGate", intraForbiddenRecord.Reason);
         Assert.NotNull(intraForbiddenRecord.Details);
         Assert.Contains("TargetEntityId=ws-ctl-1", intraForbiddenRecord.Details, StringComparison.Ordinal);

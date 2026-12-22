@@ -59,6 +59,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
             ?? context.Graph.Posture.EnvironmentName
             ?? "Production";
         bool isDevelopment = string.Equals(environmentName, "Development", StringComparison.OrdinalIgnoreCase);
+        IConfiguration? configuration = context.HostContext.Services.GetService<IConfiguration>();
 
         int maxPerEndpoint = Math.Clamp(effectiveOptions.MaxBranchSeedProbesPerEndpoint, 1, 64);
         int maxTotalBudget = effectiveOptions.MaxSimulationRequests > 0
@@ -155,9 +156,28 @@ public sealed class BranchGuidedFuzzSimulationModule(
                             && !isSchemaGap
                             && !leaksTrace
                             && RuntimeFailureClassifier.IsDownstreamUnavailable(statusCode, responseBody, probeDiagnostics);
+                        string? missingService = null;
+                        string? disabledConfigFlags = null;
+                        bool isServiceRegistrationGap = !isDownstreamSandboxFault
+                            && !isVirtualDownstreamArtifact
+                            && !isSchemaGap
+                            && !isDownstreamUnavailable
+                            && !leaksTrace
+                            && RuntimeFailureClassifier.TryDetectServiceRegistrationGap(
+                                responseBody,
+                                probeDiagnostics,
+                                configuration,
+                                out missingService,
+                                out disabledConfigFlags);
                         string? missingLabel = isSchemaGap
                             ? (string.IsNullOrWhiteSpace(missingObject) ? "unknown" : missingObject)
                             : null;
+                        string? missingServiceLabel = isServiceRegistrationGap
+                            ? (string.IsNullOrWhiteSpace(missingService) ? "unknown" : missingService)
+                            : null;
+                        string disabledFlagsClause = isServiceRegistrationGap && !string.IsNullOrWhiteSpace(disabledConfigFlags)
+                            ? $" (disabled config flags: {disabledConfigFlags})"
+                            : string.Empty;
 
                         string cause = isDownstreamSandboxFault
                             ? "DownstreamHttpBlockedInSandbox"
@@ -167,13 +187,17 @@ public sealed class BranchGuidedFuzzSimulationModule(
                                     ? "DownstreamUnavailable"
                                     : isSchemaGap
                                         ? "SchemaProvisioningGap"
-                                        : "ApplicationUnhandledError";
+                                        : isServiceRegistrationGap
+                                            ? "ServiceRegistrationGap"
+                                            : "ApplicationUnhandledError";
 
                         MSecuritySeverity severity = (isDownstreamSandboxFault || isVirtualDownstreamArtifact || isDownstreamUnavailable || isSchemaGap)
                             ? MSecuritySeverity.Info
-                            : (leaksTrace || endpoint.EndpointAuth.HasAllowAnonymous)
-                                ? MSecuritySeverity.High
-                                : MSecuritySeverity.Medium;
+                            : isServiceRegistrationGap
+                                ? MSecuritySeverity.Low
+                                : (leaksTrace || endpoint.EndpointAuth.HasAllowAnonymous)
+                                    ? MSecuritySeverity.High
+                                    : MSecuritySeverity.Medium;
 
                         string message = isDownstreamSandboxFault
                             ? $"{endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as HTTP {statusCode} instead of 502 Bad Gateway / 503 Service Unavailable (seed {plan.TargetField}='{plan.SeedValue}')."
@@ -183,10 +207,15 @@ public sealed class BranchGuidedFuzzSimulationModule(
                                     ? $"{endpoint.EndpointId}: graceful downstream dependency unavailability (HTTP {statusCode}) observed on IL branch-seeded probe; not an unhandled application 500."
                                     : isSchemaGap
                                         ? $"{endpoint.EndpointId}: database schema provisioning gap — missing object '{missingLabel}' caused HTTP {statusCode} (environment/migration gap, not an input-validation or security defect)."
-                                        : $"{endpoint.EndpointId}: IL branch-seeded payload ({plan.TargetField}='{plan.SeedValue}') reached an internal code branch that threw HTTP {statusCode}" +
-                                          (leaksTrace ? " and exposed a raw stack trace." : ".");
+                                        : isServiceRegistrationGap
+                                            ? $"{endpoint.EndpointId}: DI/module service registration gap — missing service '{missingServiceLabel}'{disabledFlagsClause} caused HTTP {statusCode} (configuration/module-mode defect, not an input-validation crash)."
+                                            : $"{endpoint.EndpointId}: IL branch-seeded payload ({plan.TargetField}='{plan.SeedValue}') reached an internal code branch that threw HTTP {statusCode}" +
+                                              (leaksTrace ? " and exposed a raw stack trace." : ".");
 
                         string schemaSegment = isSchemaGap ? $"; MissingObject={missingLabel}" : string.Empty;
+                        string diGapSegment = isServiceRegistrationGap
+                            ? $"; MissingService={missingServiceLabel}{(string.IsNullOrWhiteSpace(disabledConfigFlags) ? string.Empty : $"; DisabledConfigFlags={disabledConfigFlags}")}"
+                            : string.Empty;
 
                         findings.Add(new MSecurityFinding
                         {
@@ -200,7 +229,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
                             LocationMember = endpoint.Transport.ActionMethodName ?? plan.TargetField,
                             Message = message,
                             Evidence =
-                                $"ProbeId={probeId}; ProbeUrl={plan.Url}; Cause={cause}{schemaSegment}; Field={plan.TargetField}; SeedValue={plan.SeedValue}; SeedKind={plan.SeedKind}; InspectedIlMethods={corpus.InspectedMethodCount}; Status=HTTP {statusCode}; LeakedStackTrace={leaksTrace}{exceptionSegment}",
+                                $"ProbeId={probeId}; ProbeUrl={plan.Url}; Cause={cause}{schemaSegment}{diGapSegment}; Field={plan.TargetField}; SeedValue={plan.SeedValue}; SeedKind={plan.SeedKind}; InspectedIlMethods={corpus.InspectedMethodCount}; Status=HTTP {statusCode}; LeakedStackTrace={leaksTrace}{exceptionSegment}",
                             IsRuntimeFinding = true,
                             IsSuppressedByBaseline = false
                         });
@@ -223,7 +252,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
                     if (reportedEndpoints.Add(endpoint.EndpointId))
                     {
                         bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext) > virtualGrpcBefore;
-                        string exText = $"{ex.GetType().FullName}: {ex.Message} {ex.InnerException?.Message}";
+                        string exText = RuntimeFailureClassifier.CollectExceptionChainText(ex);
                         bool isVirtualDownstreamArtifact = RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(hitVirtualGrpc, 500, null, exText);
                         bool isDownstreamUnavailable = !isVirtualDownstreamArtifact
                             && RuntimeFailureClassifier.IsDownstreamUnavailable(500, null, exText);
@@ -231,25 +260,49 @@ public sealed class BranchGuidedFuzzSimulationModule(
                         bool isSchemaGap = !isVirtualDownstreamArtifact
                             && !isDownstreamUnavailable
                             && RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(null, exText, out missingObject);
+                        string? missingService = null;
+                        string? disabledConfigFlags = null;
+                        bool isServiceRegistrationGap = !isVirtualDownstreamArtifact
+                            && !isDownstreamUnavailable
+                            && !isSchemaGap
+                            && RuntimeFailureClassifier.TryDetectServiceRegistrationGap(
+                                null,
+                                exText,
+                                configuration,
+                                out missingService,
+                                out disabledConfigFlags);
                         string? missingLabel = isSchemaGap
                             ? (string.IsNullOrWhiteSpace(missingObject) ? "unknown" : missingObject)
                             : null;
+                        string? missingServiceLabel = isServiceRegistrationGap
+                            ? (string.IsNullOrWhiteSpace(missingService) ? "unknown" : missingService)
+                            : null;
+                        string disabledFlagsClause = isServiceRegistrationGap && !string.IsNullOrWhiteSpace(disabledConfigFlags)
+                            ? $" (disabled config flags: {disabledConfigFlags})"
+                            : string.Empty;
+                        string diGapSegment = isServiceRegistrationGap
+                            ? $"; MissingService={missingServiceLabel}{(string.IsNullOrWhiteSpace(disabledConfigFlags) ? string.Empty : $"; DisabledConfigFlags={disabledConfigFlags}")}"
+                            : string.Empty;
                         string cause = isVirtualDownstreamArtifact
                             ? "VirtualDownstreamContractArtifact"
                             : isDownstreamUnavailable
                                 ? "DownstreamUnavailable"
                                 : isSchemaGap
                                     ? "SchemaProvisioningGap"
-                                    : "ApplicationUnhandledError";
+                                    : isServiceRegistrationGap
+                                        ? "ServiceRegistrationGap"
+                                        : "ApplicationUnhandledError";
 
                         findings.Add(new MSecurityFinding
                         {
                             RuleId = MSecurityRuleIds.MSEC307,
                             Severity = (isVirtualDownstreamArtifact || isDownstreamUnavailable || isSchemaGap)
                                 ? MSecuritySeverity.Info
-                                : endpoint.EndpointAuth.HasAllowAnonymous
-                                    ? MSecuritySeverity.High
-                                    : MSecuritySeverity.Medium,
+                                : isServiceRegistrationGap
+                                    ? MSecuritySeverity.Low
+                                    : endpoint.EndpointAuth.HasAllowAnonymous
+                                        ? MSecuritySeverity.High
+                                        : MSecuritySeverity.Medium,
                             OwaspApiCategory = "API8:2023",
                             OwaspTop10Category = "A10:2025",
                             CweId = "CWE-755",
@@ -262,9 +315,11 @@ public sealed class BranchGuidedFuzzSimulationModule(
                                     ? $"{endpoint.EndpointId}: downstream dependency unavailable ({ex.GetType().Name}) during IL branch-seeded probe."
                                     : isSchemaGap
                                         ? $"{endpoint.EndpointId}: database schema provisioning gap — missing object '{missingLabel}' ({ex.GetType().Name})."
-                                        : $"{endpoint.EndpointId}: IL branch-seeded payload ({plan.TargetField}='{plan.SeedValue}') caused an unhandled server exception ({ex.GetType().Name}).",
+                                        : isServiceRegistrationGap
+                                            ? $"{endpoint.EndpointId}: DI/module service registration gap — missing service '{missingServiceLabel}'{disabledFlagsClause} ({ex.GetType().Name}; configuration/module-mode defect, not an input-validation crash)."
+                                            : $"{endpoint.EndpointId}: IL branch-seeded payload ({plan.TargetField}='{plan.SeedValue}') caused an unhandled server exception ({ex.GetType().Name}).",
                             Evidence =
-                                $"ProbeUrl={plan.Url}; Cause={cause}{(isSchemaGap ? $"; MissingObject={missingLabel}" : string.Empty)}; Field={plan.TargetField}; SeedValue={plan.SeedValue}; SeedKind={plan.SeedKind}; Exception={ex.GetType().FullName}: {ex.Message}",
+                                $"ProbeUrl={plan.Url}; Cause={cause}{(isSchemaGap ? $"; MissingObject={missingLabel}" : string.Empty)}{diGapSegment}; Field={plan.TargetField}; SeedValue={plan.SeedValue}; SeedKind={plan.SeedKind}; Exception={ex.GetType().FullName}: {ex.Message}",
                             IsRuntimeFinding = true,
                             IsSuppressedByBaseline = false
                         });

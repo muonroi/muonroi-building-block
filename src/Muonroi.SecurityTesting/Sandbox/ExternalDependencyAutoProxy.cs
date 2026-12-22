@@ -23,6 +23,25 @@ public sealed record ExternalProxyCallRecord(
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 public class ExternalDependencyAutoProxy : DispatchProxy
 {
+    private static readonly HashSet<string> BlockingListenerMethodNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ListeningAsync",
+        "ListenAsync",
+        "StartListeningAsync",
+        "PollAsync",
+        "ReceiveLoopAsync",
+        "Listening",
+        "Listen"
+    };
+
+    private static readonly string[] StaticSuccessSingletonNames =
+    [
+        "Success",
+        "Succeeded",
+        "Ok",
+        "Empty"
+    ];
+
     private readonly ConcurrentDictionary<string, object?> _kvStore = new(StringComparer.Ordinal);
     private string _interfaceName = string.Empty;
     private ConcurrentQueue<ExternalProxyCallRecord>? _callLog;
@@ -77,6 +96,12 @@ public class ExternalDependencyAutoProxy : DispatchProxy
         // Handle Task (non-generic)
         if (returnType == typeof(Task))
         {
+            if (BlockingListenerMethodNames.Contains(methodName)
+                && TryExtractCancellationToken(safeArgs, out CancellationToken listenerCt))
+            {
+                return ParkUntilCancelledAsync(listenerCt);
+            }
+
             TryRecordKeyValueMutation(methodName, safeArgs);
             return Task.CompletedTask;
         }
@@ -84,6 +109,12 @@ public class ExternalDependencyAutoProxy : DispatchProxy
         // Handle ValueTask (non-generic)
         if (returnType == typeof(ValueTask))
         {
+            if (BlockingListenerMethodNames.Contains(methodName)
+                && TryExtractCancellationToken(safeArgs, out CancellationToken listenerCt))
+            {
+                return new ValueTask(ParkUntilCancelledAsync(listenerCt));
+            }
+
             TryRecordKeyValueMutation(methodName, safeArgs);
             return ValueTask.CompletedTask;
         }
@@ -210,14 +241,43 @@ public class ExternalDependencyAutoProxy : DispatchProxy
         return CreateSafeDefaultValue(targetType);
     }
 
-    private static object? CreateSafeDefaultValue(Type targetType)
+    private static bool TryExtractCancellationToken(object?[] args, out CancellationToken cancellationToken)
+    {
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] is CancellationToken ct && ct.CanBeCanceled)
+            {
+                cancellationToken = ct;
+                return true;
+            }
+        }
+
+        cancellationToken = CancellationToken.None;
+        return false;
+    }
+
+    private static async Task ParkUntilCancelledAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex)
+        {
+            NullLogger<ExternalDependencyAutoProxy>.Instance.LogDebug(
+                ex,
+                "[ExternalDependencyAutoProxy] Parked listener loop exited cleanly on cancellation.");
+        }
+    }
+
+    private object? CreateSafeDefaultValue(Type targetType)
     {
         if (targetType == typeof(string))
         {
             return null;
         }
 
-        if (targetType.IsValueType)
+        if (IsScalarValueType(targetType))
         {
             return Activator.CreateInstance(targetType);
         }
@@ -251,58 +311,313 @@ public class ExternalDependencyAutoProxy : DispatchProxy
             }
         }
 
-        // Handle wrapper types like CacheValue<TResult>(default!, false) that lack a parameterless ctor
-        ConstructorInfo? paramless = targetType.GetConstructor(Type.EmptyTypes);
-        if (paramless is not null)
+        // Resolve static success/ok/empty singletons (e.g., OperateResult.Success, Result.Ok)
+        if (TryGetStaticSuccessSingleton(targetType, out object? singletonValue))
         {
-            try
-            {
-                return Activator.CreateInstance(targetType);
-            }
-            catch (Exception ex)
-            {
-                NullLogger<ExternalDependencyAutoProxy>.Instance.LogDebug(
-                    ex,
-                    "[ExternalDependencyAutoProxy] Could not instantiate '{TypeName}' via parameterless ctor: {Message}",
-                    targetType.FullName,
-                    ex.Message);
-            }
+            return singletonValue;
         }
 
-        // For CacheValue<T>-style wrapper structs/classes, pick the shortest public constructor with default args
-        if (targetType.Name.Contains("CacheValue", StringComparison.OrdinalIgnoreCase))
+        // Recursively proxy public domain/transport interfaces (e.g., IConsumerClientFactory.CreateAsync -> IConsumerClient)
+        if (targetType.IsInterface)
         {
-            ConstructorInfo? ctor = targetType
-                .GetConstructors(BindingFlags.Public | BindingFlags.Instance)
-                .OrderBy(static c => c.GetParameters().Length)
-                .FirstOrDefault();
-            if (ctor is not null)
+            if (CanCreateRecursiveInterfaceProxy(targetType))
             {
-                ParameterInfo[] ps = ctor.GetParameters();
-                object?[] ctorArgs = new object?[ps.Length];
-                for (int i = 0; i < ps.Length; i++)
-                {
-                    ctorArgs[i] = ps[i].ParameterType.IsValueType
-                        ? Activator.CreateInstance(ps[i].ParameterType)
-                        : null;
-                }
-
                 try
                 {
-                    return ctor.Invoke(ctorArgs);
+                    return CreateForInterface(targetType, _callLog ?? new ConcurrentQueue<ExternalProxyCallRecord>());
                 }
                 catch (Exception ex)
                 {
                     NullLogger<ExternalDependencyAutoProxy>.Instance.LogDebug(
                         ex,
-                        "[ExternalDependencyAutoProxy] Could not instantiate wrapper '{TypeName}': {Message}",
+                        "[ExternalDependencyAutoProxy] Could not create recursive interface proxy for '{TypeName}': {Message}",
                         targetType.FullName,
+                        ex.Message);
+                }
+            }
+
+            return null;
+        }
+
+        if (!targetType.IsAbstract && !typeof(Delegate).IsAssignableFrom(targetType))
+        {
+            ConstructorInfo? paramless = targetType.GetConstructor(Type.EmptyTypes);
+            if (paramless is not null)
+            {
+                try
+                {
+                    return Activator.CreateInstance(targetType);
+                }
+                catch (Exception ex)
+                {
+                    NullLogger<ExternalDependencyAutoProxy>.Instance.LogDebug(
+                        ex,
+                        "[ExternalDependencyAutoProxy] Could not instantiate '{TypeName}' via parameterless ctor: {Message}",
+                        targetType.FullName,
+                        ex.Message);
+                }
+            }
+
+            // For CacheValue<T>-style wrapper structs/classes, pick the shortest public constructor with default args
+            if (targetType.Name.Contains("CacheValue", StringComparison.OrdinalIgnoreCase))
+            {
+                ConstructorInfo? ctor = targetType
+                    .GetConstructors(BindingFlags.Public | BindingFlags.Instance)
+                    .OrderBy(static c => c.GetParameters().Length)
+                    .FirstOrDefault();
+                if (ctor is not null)
+                {
+                    ParameterInfo[] ps = ctor.GetParameters();
+                    object?[] ctorArgs = new object?[ps.Length];
+                    for (int i = 0; i < ps.Length; i++)
+                    {
+                        ctorArgs[i] = ps[i].ParameterType.IsValueType
+                            ? Activator.CreateInstance(ps[i].ParameterType)
+                            : null;
+                    }
+
+                    try
+                    {
+                        return ctor.Invoke(ctorArgs);
+                    }
+                    catch (Exception ex)
+                    {
+                        NullLogger<ExternalDependencyAutoProxy>.Instance.LogDebug(
+                            ex,
+                            "[ExternalDependencyAutoProxy] Could not instantiate wrapper '{TypeName}': {Message}",
+                            targetType.FullName,
+                            ex.Message);
+                    }
+                }
+            }
+
+            // Instantiate immutable value-object structs/classes lacking a parameterless ctor
+            // (e.g., BrokerAddress(string name, string endpoint)) using safe non-null primitives/strings/URIs
+            if (TryInstantiateValueObject(targetType, out object? valueObject))
+            {
+                return valueObject;
+            }
+        }
+
+        if (targetType.IsValueType)
+        {
+            return Activator.CreateInstance(targetType);
+        }
+
+        return null;
+    }
+
+    private static bool IsScalarValueType(Type targetType)
+    {
+        if (!targetType.IsValueType)
+        {
+            return false;
+        }
+
+        return targetType.IsPrimitive
+            || targetType.IsEnum
+            || targetType == typeof(decimal)
+            || targetType == typeof(DateTime)
+            || targetType == typeof(DateTimeOffset)
+            || targetType == typeof(TimeSpan)
+            || targetType == typeof(Guid)
+            || targetType == typeof(DateOnly)
+            || targetType == typeof(TimeOnly)
+            || targetType == typeof(CancellationToken)
+            || Nullable.GetUnderlyingType(targetType) is not null;
+    }
+
+    private static bool TryGetStaticSuccessSingleton(Type targetType, out object? singletonValue)
+    {
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.Static;
+
+        foreach (string memberName in StaticSuccessSingletonNames)
+        {
+            PropertyInfo? prop = targetType.GetProperty(memberName, flags);
+            if (prop is not null
+                && prop.CanRead
+                && prop.GetIndexParameters().Length == 0
+                && targetType.IsAssignableFrom(prop.PropertyType))
+            {
+                try
+                {
+                    object? val = prop.GetValue(null);
+                    if (val is not null)
+                    {
+                        singletonValue = val;
+                        return true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    NullLogger<ExternalDependencyAutoProxy>.Instance.LogDebug(
+                        ex,
+                        "[ExternalDependencyAutoProxy] Failed reading static property '{TypeName}.{Member}': {Message}",
+                        targetType.FullName,
+                        memberName,
+                        ex.Message);
+                }
+            }
+
+            FieldInfo? field = targetType.GetField(memberName, flags);
+            if (field is not null && targetType.IsAssignableFrom(field.FieldType))
+            {
+                try
+                {
+                    object? val = field.GetValue(null);
+                    if (val is not null)
+                    {
+                        singletonValue = val;
+                        return true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    NullLogger<ExternalDependencyAutoProxy>.Instance.LogDebug(
+                        ex,
+                        "[ExternalDependencyAutoProxy] Failed reading static field '{TypeName}.{Member}': {Message}",
+                        targetType.FullName,
+                        memberName,
                         ex.Message);
                 }
             }
         }
 
-        return null;
+        singletonValue = null;
+        return false;
+    }
+
+    private static bool CanCreateRecursiveInterfaceProxy(Type targetType)
+    {
+        if (!targetType.IsInterface
+            || targetType.IsGenericTypeDefinition
+            || !IsPubliclyAccessible(targetType))
+        {
+            return false;
+        }
+
+        if (targetType == typeof(IDisposable)
+            || targetType == typeof(IAsyncDisposable)
+            || targetType == typeof(System.Collections.IEnumerable)
+            || targetType == typeof(System.Collections.ICollection)
+            || targetType == typeof(System.Collections.IList)
+            || targetType == typeof(System.Collections.IDictionary)
+            || targetType == typeof(IServiceProvider))
+        {
+            return false;
+        }
+
+        string? ns = targetType.Namespace;
+        if (!string.IsNullOrWhiteSpace(ns)
+            && (string.Equals(ns, "System", StringComparison.Ordinal)
+                || ns.StartsWith("System.", StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsPubliclyAccessible(Type type)
+    {
+        if (type.IsPublic)
+        {
+            return true;
+        }
+
+        return type.IsNestedPublic
+            && type.DeclaringType is not null
+            && IsPubliclyAccessible(type.DeclaringType);
+    }
+
+    private static bool TryInstantiateValueObject(Type targetType, out object? instance)
+    {
+        ConstructorInfo[] constructors = targetType
+            .GetConstructors(BindingFlags.Public | BindingFlags.Instance)
+            .Where(static c => c.GetParameters().Length > 0)
+            .OrderBy(static c => c.GetParameters().Length)
+            .ToArray();
+
+        foreach (ConstructorInfo ctor in constructors)
+        {
+            ParameterInfo[] parameters = ctor.GetParameters();
+            object?[] ctorArgs = new object?[parameters.Length];
+            bool allSupported = true;
+
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                if (!TryCreateValueObjectCtorArgument(parameters[i], out object? argValue))
+                {
+                    allSupported = false;
+                    break;
+                }
+
+                ctorArgs[i] = argValue;
+            }
+
+            if (!allSupported)
+            {
+                continue;
+            }
+
+            try
+            {
+                instance = ctor.Invoke(ctorArgs);
+                if (instance is not null)
+                {
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                NullLogger<ExternalDependencyAutoProxy>.Instance.LogDebug(
+                    ex,
+                    "[ExternalDependencyAutoProxy] Could not instantiate value object '{TypeName}': {Message}",
+                    targetType.FullName,
+                    ex.Message);
+            }
+        }
+
+        instance = null;
+        return false;
+    }
+
+    private static bool TryCreateValueObjectCtorArgument(ParameterInfo parameter, out object? value)
+    {
+        Type paramType = parameter.ParameterType;
+
+        if (paramType == typeof(string))
+        {
+            value = parameter.HasDefaultValue && parameter.DefaultValue is string defaultStr && !string.IsNullOrEmpty(defaultStr)
+                ? defaultStr
+                : "in-memory";
+            return true;
+        }
+
+        if (paramType == typeof(Uri))
+        {
+            value = parameter.HasDefaultValue && parameter.DefaultValue is Uri defaultUri
+                ? defaultUri
+                : new Uri("http://in-memory.local");
+            return true;
+        }
+
+        if (paramType == typeof(TimeSpan))
+        {
+            value = parameter.HasDefaultValue && parameter.DefaultValue is TimeSpan defaultTs
+                ? defaultTs
+                : TimeSpan.Zero;
+            return true;
+        }
+
+        if (paramType.IsValueType)
+        {
+            value = parameter.HasDefaultValue ? parameter.DefaultValue : Activator.CreateInstance(paramType);
+            return true;
+        }
+
+        value = null;
+        return false;
     }
 
     private static object? WrapInCompletedTask(Type resultType, object? value)
@@ -427,7 +742,8 @@ internal static class ExternalDependencyAutoVirtualizer
                 continue;
             }
 
-            if (IsProtectedFrameworkOrSecurityType(serviceType))
+            if (IsProtectedFrameworkOrSecurityType(serviceType)
+                || IsPreservedSqlStorageInterface(serviceType))
             {
                 continue;
             }
@@ -469,7 +785,16 @@ internal static class ExternalDependencyAutoVirtualizer
         }
 
         if (typeName.StartsWith("Microsoft.", StringComparison.Ordinal)
-            || typeName.StartsWith("Muonroi.SecurityTesting.", StringComparison.Ordinal))
+            || (typeName.StartsWith("Muonroi.SecurityTesting.", StringComparison.Ordinal)
+                && !typeName.StartsWith("Muonroi.SecurityTesting.Tests", StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
+        // Preserve SQL outbox/inbox schema bootstrappers and storage initializers while still neutralizing
+        // direct broker consumer/backplane hosted services (Kafka, RabbitMQ, Redis, etc.).
+        if (typeName.Contains("Bootstrapper", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("StorageInitializer", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
@@ -500,6 +825,23 @@ internal static class ExternalDependencyAutoVirtualizer
                 && !ns.StartsWith("Muonroi.SecurityTesting.Tests", StringComparison.Ordinal))
             || ns.StartsWith("Muonroi.Governance", StringComparison.Ordinal)
             || ns.StartsWith("Muonroi.Core.Abstractions", StringComparison.Ordinal);
+    }
+
+    private static bool IsPreservedSqlStorageInterface(Type serviceType)
+    {
+        string name = serviceType.Name;
+        if (name.Contains("Blob", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Minio", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("S3", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return name.Contains("Inbox", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Outbox", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Storage", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("UnitOfWork", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("DbContext", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool MatchesExternalInterfaceToken(string? fullName)

@@ -19,6 +19,14 @@ public sealed class SecurityFindingReproducerWriter
         @"[^A-Za-z0-9_]+",
         RegexOptions.Compiled);
 
+    private static readonly Regex QuotedPropertyOrFieldRegex = new(
+        @"(?:property|field)\s+'([A-Za-z0-9_.]+)'",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex QuotedDriftOnFieldRegex = new(
+        @"(?:drift|risk)\s+on\s+'([A-Za-z0-9_.]+)'",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly HashSet<string> ValidHttpMethods = new(StringComparer.OrdinalIgnoreCase)
     {
         "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"
@@ -1397,6 +1405,7 @@ public sealed class SecurityFindingReproducerWriter
             return "{\"items\":[1,2,3]}";
         }
 
+        string baseJson = "{}";
         IReadOnlyList<MFieldConstraintDescriptor>? fields = endpoint?.ValidationAndStorage?.FieldConstraints;
         if (fields is not null && fields.Count > 0)
         {
@@ -1417,11 +1426,162 @@ public sealed class SecurityFindingReproducerWriter
 
             if (samplePayload.Count > 0)
             {
-                return JsonSerializer.Serialize(samplePayload);
+                baseJson = JsonSerializer.Serialize(samplePayload);
             }
         }
 
-        return "{}";
+        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC003, StringComparison.OrdinalIgnoreCase))
+        {
+            return ApplyMsec003DriftPayload(finding, endpoint, baseJson);
+        }
+
+        return baseJson;
+    }
+
+    private static string ApplyMsec003DriftPayload(
+        MSecurityFinding finding,
+        MApiSecurityEndpointNode? endpoint,
+        string baseJson)
+    {
+        string evidence = finding.Evidence ?? string.Empty;
+
+        string? rawDbMaxLength = ExtractEvidenceToken(evidence, "DbMaxLength=");
+        if (int.TryParse(rawDbMaxLength, NumberStyles.Integer, CultureInfo.InvariantCulture, out int dbMaxLength)
+            && dbMaxLength > 0)
+        {
+            int overflowLength = dbMaxLength + 1;
+            string? rawDtoMaxLength = ExtractEvidenceToken(evidence, "DtoMaxLength=");
+            if (int.TryParse(rawDtoMaxLength, NumberStyles.Integer, CultureInfo.InvariantCulture, out int dtoMaxLength)
+                && dtoMaxLength > dbMaxLength)
+            {
+                overflowLength = Math.Min(dtoMaxLength, dbMaxLength + 1);
+            }
+
+            overflowLength = Math.Min(overflowLength, 4096);
+
+            string? propName = ResolveMsec003PropertyName(finding, endpoint, evidence);
+            if (!string.IsNullOrWhiteSpace(propName))
+            {
+                return UpsertJsonObjectProperty(baseJson, propName, JsonValue.Create(new string('A', overflowLength)));
+            }
+        }
+
+        bool hasDbColumn = !string.IsNullOrWhiteSpace(ExtractEvidenceToken(evidence, "DbColumn="));
+        bool isNullabilityDrift = hasDbColumn
+            && (evidence.Contains("DbIsNullable=false", StringComparison.OrdinalIgnoreCase)
+                || evidence.Contains("DtoAllowsNull", StringComparison.OrdinalIgnoreCase)
+                || evidence.Contains("NOT NULL", StringComparison.OrdinalIgnoreCase)
+                || evidence.Contains("Nullability", StringComparison.OrdinalIgnoreCase)
+                || (finding.Message?.Contains("NOT NULL", StringComparison.OrdinalIgnoreCase) ?? false));
+
+        if (isNullabilityDrift)
+        {
+            string? propName = ResolveMsec003PropertyName(finding, endpoint, evidence);
+            if (!string.IsNullOrWhiteSpace(propName))
+            {
+                return UpsertJsonObjectProperty(baseJson, propName, null);
+            }
+        }
+
+        return baseJson;
+    }
+
+    private static string? ResolveMsec003PropertyName(
+        MSecurityFinding finding,
+        MApiSecurityEndpointNode? endpoint,
+        string evidence)
+    {
+        if (!string.IsNullOrWhiteSpace(finding.Message))
+        {
+            Match propMatch = QuotedPropertyOrFieldRegex.Match(finding.Message);
+            if (propMatch.Success)
+            {
+                return ExtractLeafPropertyName(propMatch.Groups[1].Value);
+            }
+
+            Match driftMatch = QuotedDriftOnFieldRegex.Match(finding.Message);
+            if (driftMatch.Success)
+            {
+                return ExtractLeafPropertyName(driftMatch.Groups[1].Value);
+            }
+        }
+
+        string? explicitDtoProp = ExtractEvidenceToken(evidence, "DtoProperty=")
+            ?? ExtractEvidenceToken(evidence, "Field=");
+        if (!string.IsNullOrWhiteSpace(explicitDtoProp))
+        {
+            return ExtractLeafPropertyName(explicitDtoProp);
+        }
+
+        string? dbColumn = ExtractEvidenceToken(evidence, "DbColumn=");
+        IReadOnlyList<MFieldConstraintDescriptor>? constraints = endpoint?.ValidationAndStorage?.FieldConstraints;
+        if (constraints is { Count: > 0 })
+        {
+            if (!string.IsNullOrWhiteSpace(finding.LocationMember))
+            {
+                string memberLeaf = ExtractLeafPropertyName(finding.LocationMember);
+                MFieldConstraintDescriptor? memberMatch = constraints.FirstOrDefault(f =>
+                    string.Equals(f.FieldPath, finding.LocationMember, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(ExtractLeafPropertyName(f.FieldPath), memberLeaf, StringComparison.OrdinalIgnoreCase));
+                if (memberMatch is not null)
+                {
+                    return ExtractLeafPropertyName(memberMatch.FieldPath);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(dbColumn))
+            {
+                MFieldConstraintDescriptor? columnMatch = constraints.FirstOrDefault(f =>
+                    string.Equals(f.FieldPath, dbColumn, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(ExtractLeafPropertyName(f.FieldPath), dbColumn, StringComparison.OrdinalIgnoreCase));
+                if (columnMatch is not null)
+                {
+                    return ExtractLeafPropertyName(columnMatch.FieldPath);
+                }
+            }
+        }
+
+        return !string.IsNullOrWhiteSpace(dbColumn) ? ExtractLeafPropertyName(dbColumn) : null;
+    }
+
+    private static string ExtractLeafPropertyName(string propertyPath)
+    {
+        string trimmed = propertyPath.Trim();
+        int lastDot = trimmed.LastIndexOf('.');
+        return lastDot >= 0 && lastDot + 1 < trimmed.Length
+            ? trimmed[(lastDot + 1)..]
+            : trimmed;
+    }
+
+    private static string UpsertJsonObjectProperty(string baseJson, string propertyName, JsonNode? value)
+    {
+        JsonObject jsonObj;
+        try
+        {
+            jsonObj = JsonNode.Parse(baseJson) as JsonObject ?? new JsonObject();
+        }
+        catch (JsonException ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[SecurityFindingReproducerWriter] Failed parsing baseline sample JSON for MSEC003 property '{PropertyName}'; using empty JSON object.",
+                propertyName);
+            jsonObj = new JsonObject();
+        }
+
+        string? existingKey = null;
+        foreach (KeyValuePair<string, JsonNode?> kv in jsonObj)
+        {
+            if (string.Equals(kv.Key, propertyName, StringComparison.OrdinalIgnoreCase))
+            {
+                existingKey = kv.Key;
+                break;
+            }
+        }
+
+        string targetKey = existingKey ?? ToCamelCase(propertyName);
+        jsonObj[targetKey] = value;
+        return jsonObj.ToJsonString();
     }
 
     private static object CreateSampleFieldValue(MFieldConstraintDescriptor field)

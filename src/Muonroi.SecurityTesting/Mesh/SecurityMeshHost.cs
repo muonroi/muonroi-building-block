@@ -290,8 +290,8 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
             services =>
             {
                 // Insert before SandboxHttpMessageHandlerBuilderFilter so matching mesh routes are handled in-memory
-                // before non-mesh external calls fall through to the outbound sandbox interceptor.
-                services.Insert(0, ServiceDescriptor.Singleton<IHttpMessageHandlerBuilderFilter>(meshFilter));
+                // before non-mesh external calls fall through to virtual gRPC or the outbound sandbox interceptor.
+                RegisterMeshFilterAtHead(services, meshFilter);
                 services.TryAddSingleton(EventBridge);
                 configureServices?.Invoke(services);
             });
@@ -381,6 +381,63 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
 
         IMeshServiceHost host = GetServiceHost(serviceName);
         return host.CreateClient();
+    }
+
+    /// <summary>
+    /// Gets the root <see cref="IServiceProvider"/> of the in-process microservice registered under <paramref name="serviceName"/>
+    /// (for example to seed peer data or inspect peer database state).
+    /// </summary>
+    /// <param name="serviceName">Logical name of the registered service.</param>
+    /// <returns>The service's root <see cref="IServiceProvider"/>.</returns>
+    public IServiceProvider GetServiceProvider(string serviceName)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(serviceName);
+
+        IMeshServiceHost host = GetServiceHost(serviceName);
+        return host.Services;
+    }
+
+    /// <summary>
+    /// Creates an <see cref="IServiceCollection"/> configurator that registers in-memory mesh HTTP and HTTP/2 gRPC
+    /// routing for outbound calls originating from <paramref name="sourceService"/>, enabling standalone
+    /// <see cref="AspNetSecurityAudit.RunDeepSimulationAsync{TEntryPoint}"/> runs to call real peer services hosted
+    /// in this <see cref="SecurityMeshHost"/>.
+    /// </summary>
+    /// <param name="sourceService">Logical source service name matching <see cref="RouteHttp"/> / <see cref="RouteGrpc"/> rules.</param>
+    /// <returns>A service-collection configurator callback suitable for <c>configureTestServices</c>.</returns>
+    public Action<IServiceCollection> CreateRoutingServicesConfigurator(string sourceService)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceService);
+
+        MeshHttpMessageHandlerBuilderFilter meshFilter = new(sourceService, this);
+        return services =>
+        {
+            ArgumentNullException.ThrowIfNull(services);
+            RegisterMeshFilterAtHead(services, meshFilter);
+            services.TryAddSingleton(EventBridge);
+        };
+    }
+
+    /// <summary>
+    /// Runs a full <see cref="SecurityAuditOrchestrator"/> deep security audit directly against the already-hosted
+    /// <see cref="MuonroiSecurityWebAppFactory{TEntryPoint}"/> of <paramref name="serviceName"/> inside this mesh,
+    /// routing matched HTTP/gRPC endpoints to real in-process peer services while unrouted external gRPC endpoints
+    /// continue to be virtualized by <see cref="VirtualGrpcDownstreamHandler"/>.
+    /// </summary>
+    /// <param name="serviceName">Logical name of the registered service to audit.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The consolidated <see cref="MSecurityAuditReport"/>.</returns>
+    public Task<MSecurityAuditReport> RunDeepAuditAsync(
+        string serviceName,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(serviceName);
+
+        IMeshServiceHost host = GetServiceHost(serviceName);
+        return host.RunDeepAuditAsync(cancellationToken);
     }
 
     /// <summary>
@@ -782,9 +839,14 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         Uri targetUri,
         CancellationToken cancellationToken)
     {
+        bool isGrpcRequest = source.Content?.Headers.ContentType?.MediaType?
+            .StartsWith("application/grpc", StringComparison.OrdinalIgnoreCase) == true;
+
         HttpRequestMessage clone = new(source.Method, targetUri)
         {
-            Version = source.Version,
+            Version = isGrpcRequest && source.Version < HttpVersion.Version20
+                ? HttpVersion.Version20
+                : source.Version,
             VersionPolicy = source.VersionPolicy
         };
 
@@ -872,12 +934,58 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         return clone;
     }
 
+    internal static void PromoteMeshFiltersToHead(IServiceCollection services)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        List<ServiceDescriptor> meshFilters = [];
+        for (int i = services.Count - 1; i >= 0; i--)
+        {
+            ServiceDescriptor descriptor = services[i];
+            if (descriptor.ServiceType == typeof(IHttpMessageHandlerBuilderFilter)
+                && (descriptor.ImplementationInstance is MeshHttpMessageHandlerBuilderFilter
+                    || descriptor.ImplementationType == typeof(MeshHttpMessageHandlerBuilderFilter)))
+            {
+                meshFilters.Add(descriptor);
+                services.RemoveAt(i);
+            }
+        }
+
+        for (int i = 0; i < meshFilters.Count; i++)
+        {
+            services.Insert(0, meshFilters[i]);
+        }
+    }
+
+    private static void RegisterMeshFilterAtHead(
+        IServiceCollection services,
+        MeshHttpMessageHandlerBuilderFilter meshFilter)
+    {
+        for (int i = services.Count - 1; i >= 0; i--)
+        {
+            ServiceDescriptor descriptor = services[i];
+            if (descriptor.ServiceType == typeof(IHttpMessageHandlerBuilderFilter)
+                && descriptor.ImplementationInstance is MeshHttpMessageHandlerBuilderFilter existing
+                && ReferenceEquals(existing.MeshHost, meshFilter.MeshHost)
+                && string.Equals(existing.SourceService, meshFilter.SourceService, StringComparison.OrdinalIgnoreCase))
+            {
+                services.RemoveAt(i);
+            }
+        }
+
+        services.Insert(0, ServiceDescriptor.Singleton<IHttpMessageHandlerBuilderFilter>(meshFilter));
+    }
+
     private sealed record MeshHttpRouteEntry(string NormalizedBaseUri, string TargetService);
 
     private sealed class MeshHttpMessageHandlerBuilderFilter(
         string sourceService,
         SecurityMeshHost meshHost) : IHttpMessageHandlerBuilderFilter
     {
+        internal string SourceService => sourceService;
+
+        internal SecurityMeshHost MeshHost => meshHost;
+
         public Action<HttpMessageHandlerBuilder> Configure(Action<HttpMessageHandlerBuilder> next)
         {
             ArgumentNullException.ThrowIfNull(next);
@@ -886,7 +994,73 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
             {
                 next(builder);
                 builder.AdditionalHandlers.Insert(0, new MeshHttpRoutingHandler(sourceService, meshHost));
+
+                // Wrap PrimaryHandler in a non-DelegatingHandler proxy so Grpc.Net.Client's GrpcChannel cannot
+                // discover an inner SocketsHttpHandler and attempt raw TCP socket connects (forcing
+                // PassiveSubchannelTransport), and so direct PrimaryHandler calls also route matched mesh URIs.
+                if (builder.PrimaryHandler is not null
+                    && builder.PrimaryHandler is not MeshPrimaryHandlerProxy)
+                {
+                    builder.PrimaryHandler = new MeshPrimaryHandlerProxy(sourceService, meshHost, builder.PrimaryHandler);
+                }
             };
+        }
+    }
+
+    /// <summary>
+    /// Direct <see cref="HttpMessageHandler"/> proxy (deliberately not a <see cref="DelegatingHandler"/>)
+    /// that hides an inner <see cref="SocketsHttpHandler"/> from <c>Grpc.Net.Client</c>'s connectivity probe,
+    /// routes matched mesh HTTP/gRPC requests directly to in-process peer <see cref="TestServer"/> instances,
+    /// and forwards unmatched external requests to the inner primary handler.
+    /// </summary>
+    private sealed class MeshPrimaryHandlerProxy(
+        string sourceService,
+        SecurityMeshHost meshHost,
+        HttpMessageHandler inner) : HttpMessageHandler
+    {
+        private readonly HttpMessageInvoker _invoker = new(inner, disposeHandler: true);
+
+        protected override HttpResponseMessage Send(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            ArgumentNullException.ThrowIfNull(request);
+
+            if (request.RequestUri is not null
+                && meshHost.TryResolveHttpRoute(sourceService, request.RequestUri, out string targetService))
+            {
+                return meshHost
+                    .ForwardHttpInMemoryAsync(sourceService, targetService, request, cancellationToken)
+                    .GetAwaiter()
+                    .GetResult();
+            }
+
+            return _invoker.Send(request, cancellationToken);
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            ArgumentNullException.ThrowIfNull(request);
+
+            if (request.RequestUri is not null
+                && meshHost.TryResolveHttpRoute(sourceService, request.RequestUri, out string targetService))
+            {
+                return meshHost.ForwardHttpInMemoryAsync(sourceService, targetService, request, cancellationToken);
+            }
+
+            return _invoker.SendAsync(request, cancellationToken);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _invoker.Dispose();
+            }
+
+            base.Dispose(disposing);
         }
     }
 
@@ -894,7 +1068,11 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
     {
         Uri BaseAddress { get; }
 
+        IServiceProvider Services { get; }
+
         HttpClient CreateClient();
+
+        Task<MSecurityAuditReport> RunDeepAuditAsync(CancellationToken cancellationToken);
     }
 
     private sealed class MeshServiceHost<TEntryPoint>(
@@ -903,7 +1081,21 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
     {
         public Uri BaseAddress => factory.ClientOptions.BaseAddress;
 
+        public IServiceProvider Services => factory.Services;
+
         public HttpClient CreateClient() => factory.CreateSecurityClient();
+
+        public Task<MSecurityAuditReport> RunDeepAuditAsync(CancellationToken cancellationToken)
+        {
+            factory.SecurityOptions.EnableDeepRuntimeSimulation = true;
+            factory.SecurityOptions.AutoVirtualizeExternalDependencies = true;
+            factory.SecurityOptions.AutoVirtualizeGrpcDownstreams = true;
+
+            SecurityAuditOrchestrator orchestrator = factory.Services.GetService<SecurityAuditOrchestrator>()
+                ?? new SecurityAuditOrchestrator();
+
+            return orchestrator.RunAuditAsync(factory, factory.SecurityOptions, cancellationToken);
+        }
 
         public void Dispose() => factory.Dispose();
 

@@ -279,13 +279,36 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     {
         ArgumentNullException.ThrowIfNull(builder);
 
+        EnsureDatabaseInfrastructureStarted();
+
+        Dictionary<string, string?>? earlyContainerOverrides = null;
+        if (!string.IsNullOrWhiteSpace(_containerConnectionString))
+        {
+            string dbType = _resolvedContainerProviderName
+                ?? (SecurityOptions.DatabaseProvider == SecurityDatabaseProvider.PostgreSqlTestcontainer
+                    ? "PostgreSql"
+                    : "SqlServer");
+            IConfiguration? overrideConfig = SecurityOptions.HostConfigurationOverrides is { Count: > 0 }
+                ? new ConfigurationBuilder().AddInMemoryCollection(SecurityOptions.HostConfigurationOverrides).Build()
+                : null;
+            earlyContainerOverrides = BuildContainerConnectionStringOverridesWithDatabases(
+                overrideConfig,
+                _containerConnectionString,
+                dbType,
+                out _);
+        }
+
         if (SecurityOptions.HostConfigurationOverrides is { Count: > 0 })
         {
             foreach (KeyValuePair<string, string?> kv in SecurityOptions.HostConfigurationOverrides)
             {
                 if (!string.IsNullOrWhiteSpace(kv.Key))
                 {
-                    builder.UseSetting(kv.Key, kv.Value);
+                    string? effectiveValue = earlyContainerOverrides is not null
+                        && earlyContainerOverrides.TryGetValue(kv.Key, out string? rewritten)
+                        ? rewritten
+                        : kv.Value;
+                    builder.UseSetting(kv.Key, effectiveValue);
                 }
             }
         }
@@ -300,8 +323,6 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         {
             builder.UseEnvironment(SecurityOptions.EnvironmentName);
         }
-
-        EnsureDatabaseInfrastructureStarted();
 
         IConfiguration? capturedConfiguration = null;
         builder.ConfigureServices((context, _) =>
@@ -420,6 +441,10 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                     VirtualGrpcDownstreamServiceCollectionExtensions.PromoteVirtualGrpcDownstreamFilterToHead(services);
                 }
             }
+
+            // Ensure SecurityMeshHost routing filters remain outermost ahead of VirtualGrpcDownstreamHandler,
+            // sandbox, and SSRF filters so mesh-routed HTTP/gRPC calls hit real in-process peer TestServers.
+            SecurityMeshHost.PromoteMeshFiltersToHead(services);
 
             SecurityHostServiceDescriptorSnapshot descriptorSnapshot = new();
             services.RemoveAll<SecurityHostServiceDescriptorSnapshot>();
@@ -763,24 +788,46 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
         List<(string Key, string Value, string? SanitizedDbName, bool IsMultiTenantKey)> relationalEntries = [];
         HashSet<string> distinctMultiTenantDbNames = new(StringComparer.OrdinalIgnoreCase);
+        List<KeyValuePair<string, string?>> configEntries = [.. existingConfiguration.AsEnumerable()];
 
-        foreach (KeyValuePair<string, string?> entry in existingConfiguration.AsEnumerable())
+        foreach (KeyValuePair<string, string?> entry in configEntries)
         {
-            if (string.IsNullOrWhiteSpace(entry.Key) || string.IsNullOrWhiteSpace(entry.Value))
+            if (string.IsNullOrWhiteSpace(entry.Key))
             {
                 continue;
             }
 
-            bool isConnectionStringKey =
-                entry.Key.StartsWith("ConnectionStrings:", StringComparison.OrdinalIgnoreCase)
-                || entry.Key.EndsWith(":ConnectionString", StringComparison.OrdinalIgnoreCase);
+            bool isNamedConnectionStringKey =
+                entry.Key.StartsWith("ConnectionStrings:", StringComparison.OrdinalIgnoreCase);
+            bool isSuffixedConnectionStringKey =
+                entry.Key.EndsWith(":ConnectionString", StringComparison.OrdinalIgnoreCase);
 
-            if (!isConnectionStringKey || IsNonRelationalConnectionStringKey(entry.Key))
+            if ((!isNamedConnectionStringKey && !isSuffixedConnectionStringKey)
+                || IsNonRelationalConnectionStringKey(entry.Key))
             {
                 continue;
             }
 
             bool isMultiTenantKey = IsMultiTenantConnectionStringKey(entry.Key);
+
+            if (string.IsNullOrWhiteSpace(entry.Value))
+            {
+                // Redirect empty relational ConnectionStrings:* entries (such as EventBus/Outbox/Inbox SQL DBs
+                // left blank in appsettings.json) to the container's live database while ignoring parent sections.
+                if (!isNamedConnectionStringKey)
+                {
+                    continue;
+                }
+
+                if (entry.Value is null && HasChildConfigurationKey(configEntries, entry.Key))
+                {
+                    continue;
+                }
+
+                relationalEntries.Add((entry.Key, string.Empty, null, isMultiTenantKey));
+                continue;
+            }
+
             string? extractedDbName = ExtractDatabaseNameFromConnectionString(entry.Value);
             string? sanitizedDbName = SanitizeDatabaseIdentifier(extractedDbName);
             relationalEntries.Add((entry.Key, entry.Value, sanitizedDbName, isMultiTenantKey));
@@ -822,6 +869,23 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     {
         return key.Contains("Tenants:", StringComparison.OrdinalIgnoreCase)
             || key.Contains("MultiTenancy:", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool HasChildConfigurationKey(
+        List<KeyValuePair<string, string?>> entries,
+        string parentKey)
+    {
+        string prefix = parentKey + ":";
+        foreach (KeyValuePair<string, string?> candidate in entries)
+        {
+            if (!string.IsNullOrWhiteSpace(candidate.Key)
+                && candidate.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static string? ExtractDatabaseNameFromConnectionString(string connectionString)
