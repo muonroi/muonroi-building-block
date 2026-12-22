@@ -332,11 +332,14 @@ public sealed class RealTemplateBaselineTests(ITestOutputHelper output)
         // Phase 12 G8 fix (CurrentY=0): top margin no longer double-counted, so the form fits one
         // page again — HBND_F and HBCX_F dropped from a spurious 2 (blank page 1) to 1.
         ["HBND_F"] = 1,
-        ["GTHA_F"] = 4,
-        ["GTND_F"] = 4,
+        // Commit 182ab6fa (PaginationEngine oversized-container fix): wrapper tables/blocks taller
+        // than a single page no longer force spurious breaks before themselves, eliminating 2 empty
+        // breaks on GTHA_F, GTND_F, and CHNG_F (visually verified complete 2-page PDFs).
+        ["GTHA_F"] = 2,
+        ["GTND_F"] = 2,
 
-        // Multi-page due to table overflow (G14 fix).
-        ["CHNG_F"] = 4,
+        // Multi-page due to table overflow (G14 fix + 182ab6fa oversized-container fix: 4 -> 2).
+        ["CHNG_F"] = 2,
         ["HBCX_F"] = 1,
 
         // Single-page templates (no table overflow with G14 fix).
