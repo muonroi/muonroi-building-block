@@ -142,6 +142,19 @@ Defines layout boundaries and enterprise output options.
 - `Metadata`: Optional `PdfDocumentMetadata` (`/Info` + XMP).
 - `Signature`: Optional `PdfSignatureOptions` for PAdES-B/T/LT or PKCS#7 RSA/ECDSA signing, visible `/AP` stamp, RFC 3161 TSA, and `/DSS` LTV.
 
+### Excel / Word export (`Muonroi.Pdf.Export`)
+The same HTML template can also be exported to Excel (.xlsx) or Word (.docx) — pure BCL OpenXML (`ZipArchive` + `XmlWriter`), still zero third-party dependencies. Headings, paragraphs, lists and tables (header/data/total rows, merged cells) are preserved; CSS layout is not reproduced — Office formats reflow natively (automatic wrap and page breaks, repeating table headers). Vietnamese/invariant numbers, percentages and currency amounts become typed Excel cells, and `tfoot` totals become live `SUM` formulas.
+
+```csharp
+using Muonroi.Pdf.Export;
+
+(byte[] xlsx, DocumentExportResult meta) = await MDocumentExport.ExportToExcelAsync(html);
+(byte[] docx, _) = await MDocumentExport.ExportToWordAsync(html,
+    new DocumentExportOptions { Title = "Hóa đơn bán hàng" });
+```
+
+With DI, `services.AddPdf(...)` also registers `IDocumentExporter`.
+
 ## Ecosystem Combinations
 
 ### + Muonroi.Pdf.Extensions.Muonroi -> Muonroi Platform Integration
