@@ -184,6 +184,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
 
         IReadOnlyList<string> unsupportedPersonas = summary.UnsupportedPersonas ?? [];
         IReadOnlyList<string> skippedRoleGatedEndpoints = summary.SkippedRoleGatedEndpoints ?? [];
+        IReadOnlyList<SecurityOracleVerificationRecord> oracleVerifications = summary.OracleVerifications ?? [];
 
         hostContext.Properties["Muonroi.EnterpriseSecurity.PersonaProbesExecuted"] = summary.PersonaProbesExecuted;
         hostContext.Properties["Muonroi.EnterpriseSecurity.IastProbesExecuted"] = iastProbesExecuted;
@@ -193,6 +194,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         hostContext.Properties["Muonroi.EnterpriseSecurity.EvidencePackSha256"] = evidencePackSha256;
         hostContext.Properties["Muonroi.EnterpriseSecurity.UnsupportedPersonas"] = unsupportedPersonas;
         hostContext.Properties["Muonroi.EnterpriseSecurity.SkippedRoleGatedEndpoints"] = skippedRoleGatedEndpoints;
+        hostContext.Properties["Muonroi.EnterpriseSecurity.OracleVerifications"] = oracleVerifications;
 
         _logger?.Info(
             "[EnterpriseSecuritySuitePlugin] Completed Enterprise audit for '{ApplicationName}': Endpoints={Endpoints}, PersonaProbes={PersonaProbes}, IastProbes={IastProbes}, BusinessLogicProbes={BusinessLogicProbes}, Findings={Findings}",
@@ -212,7 +214,8 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             EvidencePackFilePath = evidencePackPath,
             EvidencePackSha256 = evidencePackSha256,
             UnsupportedPersonas = unsupportedPersonas,
-            SkippedRoleGatedEndpoints = skippedRoleGatedEndpoints
+            SkippedRoleGatedEndpoints = skippedRoleGatedEndpoints,
+            OracleVerifications = oracleVerifications
         };
     }
 

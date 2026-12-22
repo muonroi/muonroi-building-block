@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Muonroi.SecurityTesting.Internal;
@@ -7,6 +8,135 @@ using Muonroi.SecurityTesting.Sandbox;
 using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Hosting;
+
+/// <summary>
+/// Captures ephemeral database container metadata (provider name, admin/default connection string,
+/// and any distinct per-tenant databases) so scanners and simulation modules can inspect EF Core models cleanly.
+/// </summary>
+internal sealed record SecurityContainerDatabaseMetadata(
+    string ProviderName,
+    string ConnectionString,
+    IReadOnlyList<(string DatabaseName, string ConnectionString)> DistinctDatabases);
+
+/// <summary>
+/// Captures a read-only snapshot of the host's <see cref="ServiceDescriptor"/> collection registered in DI
+/// so <c>ApiAnatomyScanner</c> can bootstrap multi-tenant scopes when resolving tenant-dependent <see cref="DbContext"/> types.
+/// </summary>
+internal sealed class SecurityHostServiceDescriptorSnapshot
+{
+    public IReadOnlyList<ServiceDescriptor> Descriptors { get; internal set; } = [];
+}
+
+/// <summary>
+/// Non-generic helper exposing relational EF Core provider <c>Use*</c> extension discovery for both
+/// <see cref="MuonroiSecurityWebAppFactory{TEntryPoint}"/> and <c>ApiAnatomyScanner</c>.
+/// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
+internal static class SecurityDatabaseProviderHelper
+{
+    internal const string ContainerDatabaseMetadataPropertyKey = "Muonroi.SecurityTesting.ContainerDatabaseMetadata";
+
+    internal static MethodInfo? FindRelationalUseExtension(string providerName)
+    {
+        (string AssemblyName, string TypeName, string MethodName)[] candidates = providerName switch
+        {
+            "PostgreSql" =>
+            [
+                ("Npgsql.EntityFrameworkCore.PostgreSQL", "Microsoft.EntityFrameworkCore.NpgsqlDbContextOptionsBuilderExtensions", "UseNpgsql")
+            ],
+            "SqlServer" =>
+            [
+                ("Microsoft.EntityFrameworkCore.SqlServer", "Microsoft.EntityFrameworkCore.SqlServerDbContextOptionsExtensions", "UseSqlServer")
+            ],
+            "MySql" =>
+            [
+                ("Pomelo.EntityFrameworkCore.MySql", "Microsoft.EntityFrameworkCore.MySqlDbContextOptionsBuilderExtensions", "UseMySql"),
+                ("MySql.EntityFrameworkCore", "Microsoft.EntityFrameworkCore.MySQLDbContextOptionsExtensions", "UseMySQL")
+            ],
+            _ => []
+        };
+
+        foreach ((string assemblyName, string typeName, string methodName) in candidates)
+        {
+            Assembly? asm = TryLoadOptionalAssembly(assemblyName);
+
+            Type? extType = asm?.GetType(typeName, throwOnError: false);
+            if (extType is null)
+            {
+                continue;
+            }
+
+            MethodInfo? match = extType.GetMethods(BindingFlags.Public | BindingFlags.Static)
+                .FirstOrDefault(m =>
+                    string.Equals(m.Name, methodName, StringComparison.Ordinal)
+                    && !m.IsGenericMethodDefinition
+                    && m.GetParameters().Length >= 2
+                    && m.GetParameters()[0].ParameterType == typeof(DbContextOptionsBuilder)
+                    && m.GetParameters()[1].ParameterType == typeof(string));
+
+            if (match is not null)
+            {
+                return match;
+            }
+        }
+
+        return null;
+    }
+
+    internal static Assembly? TryLoadOptionalAssembly(string assemblyName)
+    {
+        Assembly? existing = AppDomain.CurrentDomain.GetAssemblies()
+            .FirstOrDefault(a =>
+                !a.IsDynamic
+                && string.Equals(a.GetName().Name, assemblyName, StringComparison.OrdinalIgnoreCase));
+
+        if (existing is not null)
+        {
+            return existing;
+        }
+
+        try
+        {
+            return Assembly.Load(assemblyName);
+        }
+        catch (FileNotFoundException ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[SecurityDatabaseProviderHelper] Optional assembly '{AssemblyName}' is not present.",
+                assemblyName);
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[SecurityDatabaseProviderHelper] Could not load optional assembly '{AssemblyName}': {Message}",
+                assemblyName,
+                ex.Message);
+        }
+
+        string candidateDll = Path.Combine(AppContext.BaseDirectory, assemblyName + ".dll");
+        if (File.Exists(candidateDll))
+        {
+            try
+            {
+                return Assembly.LoadFrom(candidateDll);
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[SecurityDatabaseProviderHelper] Could not load {Assembly} from {Path}: {Message}",
+                    assemblyName,
+                    candidateDll,
+                    ex.Message);
+            }
+        }
+
+        return null;
+    }
+}
 
 /// <summary>
 /// Deterministic in-process <see cref="WebApplicationFactory{TEntryPoint}"/> for ASP.NET Core API security and validation testing.
@@ -149,6 +279,17 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     {
         ArgumentNullException.ThrowIfNull(builder);
 
+        if (SecurityOptions.HostConfigurationOverrides is { Count: > 0 })
+        {
+            foreach (KeyValuePair<string, string?> kv in SecurityOptions.HostConfigurationOverrides)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key))
+                {
+                    builder.UseSetting(kv.Key, kv.Value);
+                }
+            }
+        }
+
         string? webContentRoot = builder.GetSetting(WebHostDefaults.ContentRootKey);
         if (string.IsNullOrWhiteSpace(webContentRoot) || !Directory.Exists(webContentRoot))
         {
@@ -223,6 +364,31 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
             ReconfigureDatabaseProviders(services, catalog.DbContextTypes);
 
+            if (!string.IsNullOrWhiteSpace(_containerConnectionString))
+            {
+                string effectiveProvider = _resolvedContainerProviderName
+                    ?? (SecurityOptions.DatabaseProvider == SecurityDatabaseProvider.PostgreSqlTestcontainer
+                        ? "PostgreSql"
+                        : "SqlServer");
+                SecurityContainerDatabaseMetadata dbMetadata = new(
+                    effectiveProvider,
+                    _containerConnectionString,
+                    _distinctContainerDatabases);
+                services.RemoveAll<SecurityContainerDatabaseMetadata>();
+                services.AddSingleton(dbMetadata);
+                _properties[SecurityDatabaseProviderHelper.ContainerDatabaseMetadataPropertyKey] = dbMetadata;
+            }
+            else if (_sqliteConnection is not null)
+            {
+                SecurityContainerDatabaseMetadata dbMetadata = new(
+                    "Sqlite",
+                    _sqliteConnection.ConnectionString,
+                    []);
+                services.RemoveAll<SecurityContainerDatabaseMetadata>();
+                services.AddSingleton(dbMetadata);
+                _properties[SecurityDatabaseProviderHelper.ContainerDatabaseMetadataPropertyKey] = dbMetadata;
+            }
+
             if (SecurityOptions.EnableDeepRuntimeSimulation)
             {
                 _properties[MiddlewareLifecycleProbe.MiddlewareObservationsPropertyKey] = _middlewareObservations;
@@ -255,8 +421,22 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 }
             }
 
-            _properties[DiContainerIntegrityAuditor.ServiceDescriptorsPropertyKey] = services.ToList();
+            SecurityHostServiceDescriptorSnapshot descriptorSnapshot = new();
+            services.RemoveAll<SecurityHostServiceDescriptorSnapshot>();
+            services.AddSingleton(descriptorSnapshot);
+
+            List<ServiceDescriptor> capturedDescriptors = services.ToList();
+            descriptorSnapshot.Descriptors = capturedDescriptors;
+            _properties[DiContainerIntegrityAuditor.ServiceDescriptorsPropertyKey] = capturedDescriptors;
         });
+    }
+
+    /// <inheritdoc />
+    protected override TestServer CreateServer(IWebHostBuilder builder)
+    {
+        TestServer server = base.CreateServer(builder);
+        server.PreserveExecutionContext = true;
+        return server;
     }
 
     /// <inheritdoc />
@@ -269,7 +449,7 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             builder.UseEnvironment(SecurityOptions.EnvironmentName);
         }
 
-        builder.ConfigureHostConfiguration(static configBuilder =>
+        builder.ConfigureHostConfiguration(configBuilder =>
         {
             IConfigurationRoot snapshot = configBuilder.Build();
             string? configuredRoot = snapshot[HostDefaults.ContentRootKey];
@@ -280,9 +460,31 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                     [HostDefaults.ContentRootKey] = AppContext.BaseDirectory
                 });
             }
+
+            if (SecurityOptions.HostConfigurationOverrides is { Count: > 0 })
+            {
+                Dictionary<string, string?> hostOverrides = new(StringComparer.OrdinalIgnoreCase);
+                foreach (KeyValuePair<string, string?> kv in SecurityOptions.HostConfigurationOverrides)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key))
+                    {
+                        hostOverrides[kv.Key] = kv.Value;
+                    }
+                }
+
+                if (hostOverrides.Count > 0)
+                {
+                    configBuilder.AddInMemoryCollection(hostOverrides);
+                }
+            }
         });
 
         IHost host = base.CreateHost(builder);
+
+        if (host.Services.GetService<IServer>() is TestServer testServer)
+        {
+            testServer.PreserveExecutionContext = true;
+        }
 
         if (SecurityOptions.DatabaseProvider != SecurityDatabaseProvider.UseApplicationDefault
             && (_discoveredDbContextTypes.Count > 0 || _distinctContainerDatabases.Count > 0))
@@ -559,8 +761,8 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             return overrides;
         }
 
-        List<(string Key, string Value, string? SanitizedDbName)> relationalEntries = [];
-        HashSet<string> distinctDbNames = new(StringComparer.OrdinalIgnoreCase);
+        List<(string Key, string Value, string? SanitizedDbName, bool IsMultiTenantKey)> relationalEntries = [];
+        HashSet<string> distinctMultiTenantDbNames = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (KeyValuePair<string, string?> entry in existingConfiguration.AsEnumerable())
         {
@@ -578,22 +780,25 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 continue;
             }
 
+            bool isMultiTenantKey = IsMultiTenantConnectionStringKey(entry.Key);
             string? extractedDbName = ExtractDatabaseNameFromConnectionString(entry.Value);
             string? sanitizedDbName = SanitizeDatabaseIdentifier(extractedDbName);
-            relationalEntries.Add((entry.Key, entry.Value, sanitizedDbName));
+            relationalEntries.Add((entry.Key, entry.Value, sanitizedDbName, isMultiTenantKey));
 
-            if (!string.IsNullOrWhiteSpace(sanitizedDbName))
+            if (isMultiTenantKey && !string.IsNullOrWhiteSpace(sanitizedDbName))
             {
-                distinctDbNames.Add(sanitizedDbName);
+                distinctMultiTenantDbNames.Add(sanitizedDbName);
             }
         }
 
-        // Preserve distinct per-tenant / per-service database names only when >= 2 distinct databases exist.
-        // Single-DB applications retain the exact containerConnectionString unchanged.
-        bool preserveDistinctDatabases = distinctDbNames.Count >= 2;
+        // Preserve distinct per-tenant database names ONLY when >= 2 distinct databases originate from
+        // multi-tenant configuration keys (Tier-3 database-per-tenant). Single-tenant apps that merely have
+        // multiple config keys (e.g., Persistence:ConnectionString + ConfigurationStore:ConnectionString)
+        // unify cleanly to containerConnectionString so EF Core provider rebinding stays active.
+        bool preserveDistinctDatabases = distinctMultiTenantDbNames.Count >= 2;
         HashSet<string> emittedDatabases = new(StringComparer.OrdinalIgnoreCase);
 
-        foreach ((string key, string _, string? sanitizedDbName) in relationalEntries)
+        foreach ((string key, string _, string? sanitizedDbName, bool _) in relationalEntries)
         {
             if (preserveDistinctDatabases && !string.IsNullOrWhiteSpace(sanitizedDbName))
             {
@@ -611,6 +816,12 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         }
 
         return overrides;
+    }
+
+    private static bool IsMultiTenantConnectionStringKey(string key)
+    {
+        return key.Contains("Tenants:", StringComparison.OrdinalIgnoreCase)
+            || key.Contains("MultiTenancy:", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string? ExtractDatabaseNameFromConnectionString(string connectionString)
@@ -1539,51 +1750,7 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     }
 
     internal static MethodInfo? FindRelationalUseExtension(string providerName)
-    {
-        (string AssemblyName, string TypeName, string MethodName)[] candidates = providerName switch
-        {
-            "PostgreSql" =>
-            [
-                ("Npgsql.EntityFrameworkCore.PostgreSQL", "Microsoft.EntityFrameworkCore.NpgsqlDbContextOptionsBuilderExtensions", "UseNpgsql")
-            ],
-            "SqlServer" =>
-            [
-                ("Microsoft.EntityFrameworkCore.SqlServer", "Microsoft.EntityFrameworkCore.SqlServerDbContextOptionsExtensions", "UseSqlServer")
-            ],
-            "MySql" =>
-            [
-                ("Pomelo.EntityFrameworkCore.MySql", "Microsoft.EntityFrameworkCore.MySqlDbContextOptionsBuilderExtensions", "UseMySql"),
-                ("MySql.EntityFrameworkCore", "Microsoft.EntityFrameworkCore.MySQLDbContextOptionsExtensions", "UseMySQL")
-            ],
-            _ => []
-        };
-
-        foreach ((string assemblyName, string typeName, string methodName) in candidates)
-        {
-            Assembly? asm = TryLoadOptionalAssembly(assemblyName);
-
-            Type? extType = asm?.GetType(typeName, throwOnError: false);
-            if (extType is null)
-            {
-                continue;
-            }
-
-            MethodInfo? match = extType.GetMethods(BindingFlags.Public | BindingFlags.Static)
-                .FirstOrDefault(m =>
-                    string.Equals(m.Name, methodName, StringComparison.Ordinal)
-                    && !m.IsGenericMethodDefinition
-                    && m.GetParameters().Length >= 2
-                    && m.GetParameters()[0].ParameterType == typeof(DbContextOptionsBuilder)
-                    && m.GetParameters()[1].ParameterType == typeof(string));
-
-            if (match is not null)
-            {
-                return match;
-            }
-        }
-
-        return null;
-    }
+        => SecurityDatabaseProviderHelper.FindRelationalUseExtension(providerName);
 
     private static void RemoveExistingDbContextOptions<TDbContext>(IServiceCollection services)
         where TDbContext : DbContext

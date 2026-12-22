@@ -251,6 +251,12 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
+            int run1Inserts = firstInserts.Count;
+            int run1Updates = run1.SqlCommands.Count(static cmd =>
+                string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase));
+            int run1Deletes = run1.SqlCommands.Count(static cmd =>
+                string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase));
+
             if (run1.DiResolutionException is not null)
             {
                 notes.Add("Idempotency=NotEvaluated(InvalidProbeSetup)");
@@ -259,9 +265,9 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
             {
                 notes.Add($"Idempotency=NotEvaluated(ExceptionOnRun1:{run1.UnhandledException.GetType().Name})");
             }
-            else if (firstInserts.Count == 0)
+            else if (run1Inserts == 0)
             {
-                notes.Add("Idempotency=NotEvaluated(NoSqlWritesOnRun1)");
+                notes.Add($"Idempotency=NotEvaluated(NoSqlInsertsOnRun1; Updates={run1Updates}, Deletes={run1Deletes})");
             }
             else
             {

@@ -141,6 +141,7 @@ public sealed class CoverageGuidedFuzzEngine(
             probesExecuted++;
             Stopwatch reqSw = Stopwatch.StartNew();
             int outboundBefore = GetOutboundHttpCount(context.HostContext);
+            long virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
             string probeId = MiddlewareLifecycleProbe.CreateProbeId();
             int statusCode = 0;
             string responseBody = string.Empty;
@@ -212,6 +213,7 @@ public sealed class CoverageGuidedFuzzEngine(
             }
 
             bool triggeredSandboxOutboundBlock = GetOutboundHttpCount(context.HostContext) > outboundBefore;
+            bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext) > virtualGrpcBefore;
             bool isCrash = statusCode >= 500 || exceptionTypeName is not null;
             bool leaksStack = !isDevelopment && ContainsStackTrace(responseBody);
             bool isLatencyAnomaly = effectiveOptions.MaxLatencyAnomalyMilliseconds > 0
@@ -230,11 +232,16 @@ public sealed class CoverageGuidedFuzzEngine(
                         : $"{probeDiagnostics} {exceptionTypeName}: {exceptionMessage}";
 
                     bool isDownstreamSandboxFault = isCrash && triggeredSandboxOutboundBlock && !leaksStack && exceptionTypeName is null;
+                    bool isVirtualDownstreamArtifact = !isDownstreamSandboxFault
+                        && !leaksStack
+                        && RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(hitVirtualGrpc, statusCode, responseBody, combinedDiagnostics);
                     string? missingObject = null;
                     bool isSchemaGap = !isDownstreamSandboxFault
+                        && !isVirtualDownstreamArtifact
                         && !leaksStack
                         && RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(responseBody, combinedDiagnostics, out missingObject);
                     bool isDownstreamUnavailable = !isDownstreamSandboxFault
+                        && !isVirtualDownstreamArtifact
                         && !isSchemaGap
                         && !leaksStack
                         && RuntimeFailureClassifier.IsDownstreamUnavailable(statusCode, responseBody, combinedDiagnostics);
@@ -244,17 +251,19 @@ public sealed class CoverageGuidedFuzzEngine(
 
                     string cause = isDownstreamSandboxFault
                         ? "DownstreamHttpBlockedInSandbox"
-                        : isDownstreamUnavailable
-                            ? "DownstreamUnavailable"
-                            : isSchemaGap
-                                ? "SchemaProvisioningGap"
-                                : "ApplicationUnhandledError";
+                        : isVirtualDownstreamArtifact
+                            ? "VirtualDownstreamContractArtifact"
+                            : isDownstreamUnavailable
+                                ? "DownstreamUnavailable"
+                                : isSchemaGap
+                                    ? "SchemaProvisioningGap"
+                                    : "ApplicationUnhandledError";
 
                     string failureDetail = exceptionTypeName is not null
                         ? $"unhandled {exceptionTypeName}: {Truncate(exceptionMessage, 220)}"
                         : $"HTTP {statusCode}";
 
-                    MSecuritySeverity severity = (isDownstreamSandboxFault || isDownstreamUnavailable || isSchemaGap)
+                    MSecuritySeverity severity = (isDownstreamSandboxFault || isVirtualDownstreamArtifact || isDownstreamUnavailable || isSchemaGap)
                         ? MSecuritySeverity.Info
                         : (leaksStack || target.Endpoint.EndpointAuth.HasAllowAnonymous)
                             ? MSecuritySeverity.High
@@ -262,11 +271,13 @@ public sealed class CoverageGuidedFuzzEngine(
 
                     string message = isDownstreamSandboxFault
                         ? $"{target.Endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as {failureDetail} instead of 502 Bad Gateway / 503 Service Unavailable."
-                        : isDownstreamUnavailable
-                            ? $"{target.Endpoint.EndpointId}: graceful downstream dependency unavailability ({failureDetail}) observed during coverage-guided fuzzing; not an unhandled application 500."
-                            : isSchemaGap
-                                ? $"{target.Endpoint.EndpointId}: database schema provisioning gap — missing object '{missingLabel}' caused {failureDetail} (environment/migration gap, not an input-validation or security defect)."
-                                : $"{target.Endpoint.EndpointId}: Coverage-guided fuzzing (gen={mutated.Generation}, iteration={iteration + 1}) reached a failing internal branch ({failureDetail}).";
+                        : isVirtualDownstreamArtifact
+                            ? $"{target.Endpoint.EndpointId}: virtual gRPC downstream stub reply triggered a contract-parsing exception ({failureDetail}) during coverage-guided fuzzing; artifact of synthetic downstream payload."
+                            : isDownstreamUnavailable
+                                ? $"{target.Endpoint.EndpointId}: graceful downstream dependency unavailability ({failureDetail}) observed during coverage-guided fuzzing; not an unhandled application 500."
+                                : isSchemaGap
+                                    ? $"{target.Endpoint.EndpointId}: database schema provisioning gap — missing object '{missingLabel}' caused {failureDetail} (environment/migration gap, not an input-validation or security defect)."
+                                    : $"{target.Endpoint.EndpointId}: Coverage-guided fuzzing (gen={mutated.Generation}, iteration={iteration + 1}) reached a failing internal branch ({failureDetail}).";
 
                     string schemaSegment = isSchemaGap ? $"; MissingObject={missingLabel}" : string.Empty;
 

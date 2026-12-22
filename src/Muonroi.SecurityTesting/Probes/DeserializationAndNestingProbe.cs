@@ -116,13 +116,17 @@ public sealed class DeserializationAndNestingProbe : ISecurityIastProbe
         }
 
         string? bodyTypeName = endpoint.Transport.RequestBodyTypeName;
-        if (string.IsNullOrWhiteSpace(bodyTypeName))
+        bool hasBodyParameter = !string.IsNullOrWhiteSpace(bodyTypeName)
+            || endpoint.Transport.Parameters.Any(static p =>
+                string.Equals(p.Source, "Body", StringComparison.OrdinalIgnoreCase));
+        if (!hasBodyParameter)
         {
             return false;
         }
 
-        if (bodyTypeName.Contains("IFormFile", StringComparison.OrdinalIgnoreCase)
-            || bodyTypeName.Contains("IFormCollection", StringComparison.OrdinalIgnoreCase))
+        if (!string.IsNullOrWhiteSpace(bodyTypeName)
+            && (bodyTypeName.Contains("IFormFile", StringComparison.OrdinalIgnoreCase)
+                || bodyTypeName.Contains("IFormCollection", StringComparison.OrdinalIgnoreCase)))
         {
             return false;
         }
@@ -259,7 +263,7 @@ public sealed class DeserializationAndNestingProbe : ISecurityIastProbe
         CancellationToken cancellationToken)
     {
         string nestingProbeId = MiddlewareLifecycleProbe.CreateProbeId();
-        using HttpRequestMessage? request = await CreateProbeRequestAsync(
+        (HttpRequestMessage? request, string? appliedHeadersEvidence) = await CreateProbeRequestWithEvidenceAsync(
                 context,
                 method,
                 probeUrl,
@@ -273,192 +277,401 @@ public sealed class DeserializationAndNestingProbe : ISecurityIastProbe
             return 0;
         }
 
-        request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, nestingProbeId);
-
-        try
+        using (request)
         {
-            using HttpResponseMessage response = await context.Client
-                .SendAsync(request, cancellationToken)
-                .ConfigureAwait(false);
+            request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, nestingProbeId);
 
-            int statusCode = (int)response.StatusCode;
-            if (statusCode >= 500)
+            try
             {
-                // Baseline check: verify a minimal valid JSON payload "{}" does NOT also return HTTP 500
-                // (e.g., from an authorization/permission filter throwing before JSON deserialization).
-                using HttpRequestMessage? baselineRequest = await CreateProbeRequestAsync(
-                        context,
-                        method,
-                        probeUrl,
-                        endpoint,
-                        "{}",
-                        cancellationToken)
+                using HttpResponseMessage response = await context.Client
+                    .SendAsync(request, cancellationToken)
                     .ConfigureAwait(false);
 
-                if (baselineRequest is not null)
+                int statusCode = (int)response.StatusCode;
+                if (statusCode >= 500)
                 {
-                    using HttpResponseMessage baselineResponse = await context.Client
-                        .SendAsync(baselineRequest, cancellationToken)
+                    string body = await response.Content
+                        .ReadAsStringAsync(cancellationToken)
                         .ConfigureAwait(false);
-                    if ((int)baselineResponse.StatusCode >= 500)
+                    string snippet = TruncateBody(body);
+                    string? nestingDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(context.HostContext, nestingProbeId);
+
+                    // Baseline check: verify a minimal valid JSON payload "{}" (or a populated minimal JSON body
+                    // when C# 11 'required' properties cause "{}" itself to fail deserialization and trigger CWE-476)
+                    // does NOT crash in pre-deserialization auth/infra middleware.
+                    bool hasCleanBaseline = await HasCleanNonCrashingBaselineAsync(
+                            context,
+                            method,
+                            probeUrl,
+                            endpoint,
+                            nestingDiagnostics,
+                            logger,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (!hasCleanBaseline)
                     {
                         return 1;
                     }
-                }
 
-                string body = await response.Content
-                    .ReadAsStringAsync(cancellationToken)
-                    .ConfigureAwait(false);
-                string snippet = TruncateBody(body);
-                string? nestingDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(context.HostContext, nestingProbeId);
+                    // Control probe differential: send minimal "null" and malformed "{" bodies to distinguish
+                    // unbound/null-body NullReferenceException (CWE-476 Medium) from true deep JSON nesting DoS (CWE-502 High).
+                    (int controlNullStatus, string? controlNullDiag) = await SendControlProbeAsync(
+                            context,
+                            method,
+                            probeUrl,
+                            endpoint,
+                            "null",
+                            logger,
+                            cancellationToken)
+                        .ConfigureAwait(false);
 
-                // Control probe differential: send minimal "null" and malformed "{" bodies to distinguish
-                // unbound/null-body NullReferenceException (CWE-476 Medium) from true deep JSON nesting DoS (CWE-502 High).
-                (int controlNullStatus, string? controlNullDiag) = await SendControlProbeAsync(
-                        context,
-                        method,
-                        probeUrl,
-                        endpoint,
-                        "null",
-                        logger,
-                        cancellationToken)
-                    .ConfigureAwait(false);
+                    (int controlMalformedStatus, string? controlMalformedDiag) = await SendControlProbeAsync(
+                            context,
+                            method,
+                            probeUrl,
+                            endpoint,
+                            "{",
+                            logger,
+                            cancellationToken)
+                        .ConfigureAwait(false);
 
-                (int controlMalformedStatus, string? controlMalformedDiag) = await SendControlProbeAsync(
-                        context,
-                        method,
-                        probeUrl,
-                        endpoint,
-                        "{",
-                        logger,
-                        cancellationToken)
-                    .ConfigureAwait(false);
+                    string appliedHeadersSuffix = string.IsNullOrWhiteSpace(appliedHeadersEvidence)
+                        ? string.Empty
+                        : $"; AppliedHeaders=[{appliedHeadersEvidence}]";
 
-                if (controlNullStatus >= 500 || controlMalformedStatus >= 500)
-                {
-                    string serverException = ResolveServerExceptionLabel(
-                        nestingDiagnostics,
-                        controlNullDiag,
-                        controlMalformedDiag,
-                        snippet);
-
-                    findings.Add(new MSecurityFinding
+                    if (controlNullStatus >= 500 || controlMalformedStatus >= 500)
                     {
-                        RuleId = MSecurityRuleIds.MSEC111,
-                        Severity = MSecuritySeverity.Medium,
-                        OwaspApiCategory = "API8:2023",
-                        OwaspTop10Category = "A10:2025",
-                        CweId = "CWE-476",
-                        EndpointId = endpoint.EndpointId,
-                        LocationType = endpoint.Transport.ControllerTypeName ?? nameof(DeserializationAndNestingProbe),
-                        LocationMember = endpoint.Transport.ActionMethodName ?? Name,
-                        Message = $"Endpoint '{endpoint.EndpointId}' crashed with HTTP {statusCode} on null/malformed request body (NullReferenceException / unbound model body), NOT deep JSON nesting DoS.",
-                        Evidence = $"ProbeKind=UnboundNullBodyCrash; ControlNullStatus={controlNullStatus}; ControlMalformedStatus={controlMalformedStatus}; NestingStatus={statusCode}; ProbeUrl={probeUrl}; Status=HTTP {statusCode} ({response.StatusCode}); ServerException={serverException}; Body={snippet}",
-                        IsRuntimeFinding = true,
-                        IsSuppressedByBaseline = false
-                    });
-                }
-                else if (controlNullStatus is >= 400 and <= 499 && controlMalformedStatus is >= 400 and <= 499
-                    || (controlNullStatus < 500 && controlMalformedStatus is >= 400 and <= 499))
-                {
-                    findings.Add(new MSecurityFinding
+                        string serverException = ResolveServerExceptionLabel(
+                            nestingDiagnostics,
+                            controlNullDiag,
+                            controlMalformedDiag,
+                            snippet);
+
+                        findings.Add(new MSecurityFinding
+                        {
+                            RuleId = MSecurityRuleIds.MSEC111,
+                            Severity = MSecuritySeverity.Medium,
+                            OwaspApiCategory = "API8:2023",
+                            OwaspTop10Category = "A10:2025",
+                            CweId = "CWE-476",
+                            EndpointId = endpoint.EndpointId,
+                            LocationType = endpoint.Transport.ControllerTypeName ?? nameof(DeserializationAndNestingProbe),
+                            LocationMember = endpoint.Transport.ActionMethodName ?? Name,
+                            Message = $"Endpoint '{endpoint.EndpointId}' crashed with HTTP {statusCode} on null/malformed request body (NullReferenceException / unbound model body), NOT deep JSON nesting DoS.",
+                            Evidence = $"ProbeKind=UnboundNullBodyCrash; ControlNullStatus={controlNullStatus}; ControlMalformedStatus={controlMalformedStatus}; NestingStatus={statusCode}; ProbeUrl={probeUrl}; Status=HTTP {statusCode} ({response.StatusCode}); ServerException={serverException}; Body={snippet}{appliedHeadersSuffix}",
+                            IsRuntimeFinding = true,
+                            IsSuppressedByBaseline = false
+                        });
+                    }
+                    else if (controlNullStatus is >= 400 and <= 499 && controlMalformedStatus is >= 400 and <= 499
+                        || (controlNullStatus < 500 && controlMalformedStatus is >= 400 and <= 499))
                     {
-                        RuleId = MSecurityRuleIds.MSEC111,
-                        Severity = MSecuritySeverity.High,
-                        OwaspApiCategory = "API8:2023",
-                        OwaspTop10Category = "A08:2025",
-                        CweId = "CWE-502",
-                        EndpointId = endpoint.EndpointId,
-                        LocationType = endpoint.Transport.ControllerTypeName ?? nameof(DeserializationAndNestingProbe),
-                        LocationMember = endpoint.Transport.ActionMethodName ?? Name,
-                        Message = $"Endpoint '{endpoint.EndpointId}' crashed with HTTP {statusCode} ({response.StatusCode}) on a {DeepNestingDepth}-level deeply nested JSON payload instead of rejecting safely with HTTP 400.",
-                        Evidence = $"ProbeKind=DeepJsonNesting; Depth={DeepNestingDepth}; ControlNullStatus={controlNullStatus}; ControlMalformedStatus={controlMalformedStatus}; ProbeUrl={probeUrl}; Status=HTTP {statusCode} ({response.StatusCode}); Body={snippet}",
-                        IsRuntimeFinding = true,
-                        IsSuppressedByBaseline = false
-                    });
+                        findings.Add(new MSecurityFinding
+                        {
+                            RuleId = MSecurityRuleIds.MSEC111,
+                            Severity = MSecuritySeverity.High,
+                            OwaspApiCategory = "API8:2023",
+                            OwaspTop10Category = "A08:2025",
+                            CweId = "CWE-502",
+                            EndpointId = endpoint.EndpointId,
+                            LocationType = endpoint.Transport.ControllerTypeName ?? nameof(DeserializationAndNestingProbe),
+                            LocationMember = endpoint.Transport.ActionMethodName ?? Name,
+                            Message = $"Endpoint '{endpoint.EndpointId}' crashed with HTTP {statusCode} ({response.StatusCode}) on a {DeepNestingDepth}-level deeply nested JSON payload instead of rejecting safely with HTTP 400.",
+                            Evidence = $"ProbeKind=DeepJsonNesting; Depth={DeepNestingDepth}; ControlNullStatus={controlNullStatus}; ControlMalformedStatus={controlMalformedStatus}; ProbeUrl={probeUrl}; Status=HTTP {statusCode} ({response.StatusCode}); Body={snippet}{appliedHeadersSuffix}",
+                            IsRuntimeFinding = true,
+                            IsSuppressedByBaseline = false
+                        });
+                    }
+                }
+                else if (endpoint.Transport.HasUncheckedRecordWithOnBody)
+                {
+                    // Even when deep JSON nesting returned < 500 (e.g., rejected early by custom STJ depth settings),
+                    // directly confirm static IL 'record with' null-dereference endpoints with "null" and "{" probes.
+                    (int controlNullStatus, string? controlNullDiag) = await SendControlProbeAsync(
+                            context,
+                            method,
+                            probeUrl,
+                            endpoint,
+                            "null",
+                            logger,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    (int controlMalformedStatus, string? controlMalformedDiag) = await SendControlProbeAsync(
+                            context,
+                            method,
+                            probeUrl,
+                            endpoint,
+                            "{",
+                            logger,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (controlNullStatus >= 500 || controlMalformedStatus >= 500)
+                    {
+                        bool hasCleanBaseline = await HasCleanNonCrashingBaselineAsync(
+                                context,
+                                method,
+                                probeUrl,
+                                endpoint,
+                                controlNullDiag ?? controlMalformedDiag,
+                                logger,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+
+                        if (hasCleanBaseline)
+                        {
+                            int crashStatus = controlNullStatus >= 500 ? controlNullStatus : controlMalformedStatus;
+                            string serverException = ResolveServerExceptionLabel(
+                                null,
+                                controlNullDiag,
+                                controlMalformedDiag,
+                                string.Empty);
+                            string appliedHeadersSuffix = string.IsNullOrWhiteSpace(appliedHeadersEvidence)
+                                ? string.Empty
+                                : $"; AppliedHeaders=[{appliedHeadersEvidence}]";
+
+                            findings.Add(new MSecurityFinding
+                            {
+                                RuleId = MSecurityRuleIds.MSEC111,
+                                Severity = MSecuritySeverity.Medium,
+                                OwaspApiCategory = "API8:2023",
+                                OwaspTop10Category = "A10:2025",
+                                CweId = "CWE-476",
+                                EndpointId = endpoint.EndpointId,
+                                LocationType = endpoint.Transport.ControllerTypeName ?? nameof(DeserializationAndNestingProbe),
+                                LocationMember = endpoint.Transport.ActionMethodName ?? Name,
+                                Message = $"Endpoint '{endpoint.EndpointId}' crashed with HTTP {crashStatus} on null/malformed request body (NullReferenceException / unbound model body), NOT deep JSON nesting DoS.",
+                                Evidence = $"ProbeKind=UnboundNullBodyCrash; ControlNullStatus={controlNullStatus}; ControlMalformedStatus={controlMalformedStatus}; NestingStatus={statusCode}; ProbeUrl={probeUrl}; Status=HTTP {crashStatus} (InternalServerError); ServerException={serverException}{appliedHeadersSuffix}",
+                                IsRuntimeFinding = true,
+                                IsSuppressedByBaseline = false
+                            });
+                        }
+                    }
                 }
             }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(
-                ex,
-                "[DeserializationAndNestingProbe] Deep JSON nesting probe threw {ExceptionType} for {EndpointId} ({ProbeUrl}): {Message}",
-                ex.GetType().Name,
-                endpoint.EndpointId,
-                probeUrl,
-                ex.Message);
-
-            bool isNullRef = ex is NullReferenceException || ex.InnerException is NullReferenceException;
-            if (isNullRef || IsServerNestingCrashException(ex))
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                (int controlNullStatus, string? controlNullDiag) = await SendControlProbeAsync(
-                        context,
-                        method,
-                        probeUrl,
-                        endpoint,
-                        "null",
-                        logger,
-                        cancellationToken)
-                    .ConfigureAwait(false);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(
+                    ex,
+                    "[DeserializationAndNestingProbe] Deep JSON nesting probe threw {ExceptionType} for {EndpointId} ({ProbeUrl}): {Message}",
+                    ex.GetType().Name,
+                    endpoint.EndpointId,
+                    probeUrl,
+                    ex.Message);
 
-                (int controlMalformedStatus, string? controlMalformedDiag) = await SendControlProbeAsync(
-                        context,
-                        method,
-                        probeUrl,
-                        endpoint,
-                        "{",
-                        logger,
-                        cancellationToken)
-                    .ConfigureAwait(false);
+                bool isNullRef = ex is NullReferenceException || ex.InnerException is NullReferenceException;
+                if (isNullRef || IsServerNestingCrashException(ex))
+                {
+                    (int controlNullStatus, string? controlNullDiag) = await SendControlProbeAsync(
+                            context,
+                            method,
+                            probeUrl,
+                            endpoint,
+                            "null",
+                            logger,
+                            cancellationToken)
+                        .ConfigureAwait(false);
 
-                if (isNullRef || controlNullStatus >= 500 || controlMalformedStatus >= 500)
-                {
-                    string serverException = $"{ex.GetType().Name}: {ex.Message}";
-                    findings.Add(new MSecurityFinding
+                    (int controlMalformedStatus, string? controlMalformedDiag) = await SendControlProbeAsync(
+                            context,
+                            method,
+                            probeUrl,
+                            endpoint,
+                            "{",
+                            logger,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    string appliedHeadersSuffix = string.IsNullOrWhiteSpace(appliedHeadersEvidence)
+                        ? string.Empty
+                        : $"; AppliedHeaders=[{appliedHeadersEvidence}]";
+
+                    if (isNullRef || controlNullStatus >= 500 || controlMalformedStatus >= 500)
                     {
-                        RuleId = MSecurityRuleIds.MSEC111,
-                        Severity = MSecuritySeverity.Medium,
-                        OwaspApiCategory = "API8:2023",
-                        OwaspTop10Category = "A10:2025",
-                        CweId = "CWE-476",
-                        EndpointId = endpoint.EndpointId,
-                        LocationType = endpoint.Transport.ControllerTypeName ?? nameof(DeserializationAndNestingProbe),
-                        LocationMember = endpoint.Transport.ActionMethodName ?? Name,
-                        Message = $"Endpoint '{endpoint.EndpointId}' crashed with HTTP 500 on null/malformed request body (NullReferenceException / unbound model body), NOT deep JSON nesting DoS.",
-                        Evidence = $"ProbeKind=UnboundNullBodyCrash; ControlNullStatus={controlNullStatus}; ControlMalformedStatus={controlMalformedStatus}; NestingStatus=500; ProbeUrl={probeUrl}; ServerException={serverException}"
-                            + (string.IsNullOrWhiteSpace(controlNullDiag) ? string.Empty : $"; ControlNullDiag={controlNullDiag}")
-                            + (string.IsNullOrWhiteSpace(controlMalformedDiag) ? string.Empty : $"; ControlMalformedDiag={controlMalformedDiag}"),
-                        IsRuntimeFinding = true,
-                        IsSuppressedByBaseline = false
-                    });
-                }
-                else if (controlNullStatus < 500 && controlMalformedStatus is >= 400 and <= 499)
-                {
-                    findings.Add(new MSecurityFinding
+                        string serverException = $"{ex.GetType().Name}: {ex.Message}";
+                        findings.Add(new MSecurityFinding
+                        {
+                            RuleId = MSecurityRuleIds.MSEC111,
+                            Severity = MSecuritySeverity.Medium,
+                            OwaspApiCategory = "API8:2023",
+                            OwaspTop10Category = "A10:2025",
+                            CweId = "CWE-476",
+                            EndpointId = endpoint.EndpointId,
+                            LocationType = endpoint.Transport.ControllerTypeName ?? nameof(DeserializationAndNestingProbe),
+                            LocationMember = endpoint.Transport.ActionMethodName ?? Name,
+                            Message = $"Endpoint '{endpoint.EndpointId}' crashed with HTTP 500 on null/malformed request body (NullReferenceException / unbound model body), NOT deep JSON nesting DoS.",
+                            Evidence = $"ProbeKind=UnboundNullBodyCrash; ControlNullStatus={controlNullStatus}; ControlMalformedStatus={controlMalformedStatus}; NestingStatus=500; ProbeUrl={probeUrl}; ServerException={serverException}"
+                                + (string.IsNullOrWhiteSpace(controlNullDiag) ? string.Empty : $"; ControlNullDiag={controlNullDiag}")
+                                + (string.IsNullOrWhiteSpace(controlMalformedDiag) ? string.Empty : $"; ControlMalformedDiag={controlMalformedDiag}")
+                                + appliedHeadersSuffix,
+                            IsRuntimeFinding = true,
+                            IsSuppressedByBaseline = false
+                        });
+                    }
+                    else if (controlNullStatus < 500 && controlMalformedStatus is >= 400 and <= 499)
                     {
-                        RuleId = MSecurityRuleIds.MSEC111,
-                        Severity = MSecuritySeverity.High,
-                        OwaspApiCategory = "API8:2023",
-                        OwaspTop10Category = "A08:2025",
-                        CweId = "CWE-502",
-                        EndpointId = endpoint.EndpointId,
-                        LocationType = endpoint.Transport.ControllerTypeName ?? nameof(DeserializationAndNestingProbe),
-                        LocationMember = endpoint.Transport.ActionMethodName ?? Name,
-                        Message = $"Endpoint '{endpoint.EndpointId}' threw unhandled {ex.GetType().Name} on a {DeepNestingDepth}-level deeply nested JSON payload instead of rejecting safely with HTTP 400.",
-                        Evidence = $"ProbeKind=DeepJsonNesting; Depth={DeepNestingDepth}; ControlNullStatus={controlNullStatus}; ControlMalformedStatus={controlMalformedStatus}; ProbeUrl={probeUrl}; Exception={ex.GetType().Name}: {ex.Message}",
-                        IsRuntimeFinding = true,
-                        IsSuppressedByBaseline = false
-                    });
+                        findings.Add(new MSecurityFinding
+                        {
+                            RuleId = MSecurityRuleIds.MSEC111,
+                            Severity = MSecuritySeverity.High,
+                            OwaspApiCategory = "API8:2023",
+                            OwaspTop10Category = "A08:2025",
+                            CweId = "CWE-502",
+                            EndpointId = endpoint.EndpointId,
+                            LocationType = endpoint.Transport.ControllerTypeName ?? nameof(DeserializationAndNestingProbe),
+                            LocationMember = endpoint.Transport.ActionMethodName ?? Name,
+                            Message = $"Endpoint '{endpoint.EndpointId}' threw unhandled {ex.GetType().Name} on a {DeepNestingDepth}-level deeply nested JSON payload instead of rejecting safely with HTTP 400.",
+                            Evidence = $"ProbeKind=DeepJsonNesting; Depth={DeepNestingDepth}; ControlNullStatus={controlNullStatus}; ControlMalformedStatus={controlMalformedStatus}; ProbeUrl={probeUrl}; Exception={ex.GetType().Name}: {ex.Message}{appliedHeadersSuffix}",
+                            IsRuntimeFinding = true,
+                            IsSuppressedByBaseline = false
+                        });
+                    }
                 }
             }
         }
 
         return 1;
+    }
+
+    private static async Task<bool> HasCleanNonCrashingBaselineAsync(
+        SecurityScenarioContext context,
+        HttpMethod method,
+        string probeUrl,
+        MApiSecurityEndpointNode endpoint,
+        string? primaryDiagnostics,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        (int emptyObjectStatus, string? emptyObjectDiag) = await SendControlProbeAsync(
+                context,
+                method,
+                probeUrl,
+                endpoint,
+                "{}",
+                logger,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        // Any HTTP < 500 response (200/204/400/404/422, etc.) proves the middleware/auth pipeline succeeded
+        // and the endpoint handles valid JSON cleanly without crashing.
+        if (emptyObjectStatus is > 0 and < 500)
+        {
+            return true;
+        }
+
+        // If "{}" returned 500, check whether a populated minimal JSON body (satisfying C# 11 'required'
+        // properties) returns < 500. When a record/DTO has a 'required' property, System.Text.Json fails
+        // deserializing "{}", leaving the [FromBody] parameter null and triggering the exact CWE-476 NRE!
+        string? populatedJson = BuildMinimalValidBaselineJson(endpoint);
+        if (!string.IsNullOrWhiteSpace(populatedJson)
+            && !string.Equals(populatedJson, "{}", StringComparison.Ordinal))
+        {
+            (int populatedStatus, _) = await SendControlProbeAsync(
+                    context,
+                    method,
+                    probeUrl,
+                    endpoint,
+                    populatedJson,
+                    logger,
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            if (populatedStatus is > 0 and < 500)
+            {
+                return true;
+            }
+        }
+
+        // If static IL already proved an unchecked 'record with' dereference on the [FromBody] parameter
+        // AND runtime diagnostics explicitly captured NullReferenceException, confirm rather than discarding.
+        bool isConfirmedNullRef =
+            (!string.IsNullOrWhiteSpace(emptyObjectDiag)
+                && emptyObjectDiag.Contains("NullReferenceException", StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrWhiteSpace(primaryDiagnostics)
+                && primaryDiagnostics.Contains("NullReferenceException", StringComparison.OrdinalIgnoreCase));
+
+        return endpoint.Transport.HasUncheckedRecordWithOnBody && isConfirmedNullRef;
+    }
+
+    private static string? BuildMinimalValidBaselineJson(MApiSecurityEndpointNode endpoint)
+    {
+        IReadOnlyList<MFieldConstraintDescriptor>? fields = endpoint.ValidationAndStorage?.FieldConstraints;
+        if (fields is null || fields.Count == 0)
+        {
+            return null;
+        }
+
+        Dictionary<string, object?> sample = new(StringComparer.Ordinal);
+        foreach (MFieldConstraintDescriptor field in fields)
+        {
+            if (string.IsNullOrWhiteSpace(field.FieldPath) || field.FieldPath.Contains('.', StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            string jsonName = char.IsLower(field.FieldPath[0])
+                ? field.FieldPath
+                : char.ToLowerInvariant(field.FieldPath[0]) + field.FieldPath[1..];
+
+            if (!sample.ContainsKey(jsonName))
+            {
+                sample[jsonName] = CreateMinimalFieldSampleValue(field);
+            }
+        }
+
+        return sample.Count == 0 ? null : JsonSerializer.Serialize(sample);
+    }
+
+    private static object CreateMinimalFieldSampleValue(MFieldConstraintDescriptor field)
+    {
+        string typeName = field.TypeName ?? string.Empty;
+        if (typeName.Contains("IReadOnlyList", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("IReadOnlyCollection", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("IList", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("ICollection", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("IEnumerable", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("List`1", StringComparison.OrdinalIgnoreCase)
+            || typeName.EndsWith("[]", StringComparison.Ordinal))
+        {
+            return Array.Empty<object>();
+        }
+
+        if (typeName.Contains("Guid", StringComparison.OrdinalIgnoreCase))
+        {
+            return "00000000-0000-0000-0000-000000000001";
+        }
+
+        if (typeName.Contains("Boolean", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (typeName.Contains("Int", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Decimal", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Double", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Single", StringComparison.OrdinalIgnoreCase))
+        {
+            return 1;
+        }
+
+        if (typeName.Contains("DateTime", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("DateOnly", StringComparison.OrdinalIgnoreCase))
+        {
+            return "2026-01-01T00:00:00Z";
+        }
+
+        if (field.IsEmail)
+        {
+            return "probe@example.invalid";
+        }
+
+        return "sample";
     }
 
     private static async Task<(int StatusCode, string? Diagnostics)> SendControlProbeAsync(
@@ -557,6 +770,65 @@ public sealed class DeserializationAndNestingProbe : ISecurityIastProbe
         string payload,
         CancellationToken cancellationToken)
     {
+        (HttpRequestMessage? request, _) = await CreateProbeRequestWithEvidenceAsync(
+                context,
+                method,
+                probeUrl,
+                endpoint,
+                payload,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        return request;
+    }
+
+    private static async Task<(HttpRequestMessage? Request, string? AppliedHeadersEvidence)> CreateProbeRequestWithEvidenceAsync(
+        SecurityScenarioContext context,
+        HttpMethod method,
+        string probeUrl,
+        MApiSecurityEndpointNode endpoint,
+        string payload,
+        CancellationToken cancellationToken)
+    {
+        if (context.AuthAdapter is not null
+            && context.AuthAdapter.SupportsPersona(SecurityPersonaDescriptor.AuthorizedOwner))
+        {
+            IReadOnlyList<string> requiredRoles = MergeUniqueValues(
+                endpoint.EndpointAuth.Roles,
+                endpoint.Mediator?.Roles);
+            IReadOnlyList<string> requiredPermissions = MergeUniqueValues(
+                endpoint.EndpointAuth.Permissions.Select(static p => p.PermissionName).ToList(),
+                endpoint.Mediator?.Permissions);
+
+            SecurityPersonaAuthRequest authRequest = new()
+            {
+                Persona = SecurityPersonaDescriptor.AuthorizedOwner,
+                Endpoint = endpoint,
+                HostServices = context.HostContext.Services,
+                TenantId = context.TenantAId,
+                HeaderTenantId = context.TenantAId,
+                UserId = context.UserAId,
+                HttpClient = context.Client,
+                RequiredRoles = requiredRoles,
+                RequiredPermissions = requiredPermissions
+            };
+
+            SecurityAuthEnvelope envelope = await context.AuthAdapter
+                .AuthenticateAsync(authRequest, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (envelope.IsSupported)
+            {
+                HttpRequestMessage authedRequest = new(method, probeUrl)
+                {
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
+                };
+                envelope.ApplyTo(authedRequest);
+                string? appliedEvidence = FormatNonSecretAppliedHeaders(envelope);
+                return (authedRequest, appliedEvidence);
+            }
+        }
+
         HttpRequestMessage? request = await context
             .CreateAuthenticatedRequestAsync(
                 method,
@@ -569,13 +841,95 @@ public sealed class DeserializationAndNestingProbe : ISecurityIastProbe
 
         if (request is not null)
         {
-            return request;
+            return (request, null);
         }
 
-        return new HttpRequestMessage(method, probeUrl)
+        return (new HttpRequestMessage(method, probeUrl)
         {
             Content = new StringContent(payload, Encoding.UTF8, "application/json")
-        };
+        }, null);
+    }
+
+    private static IReadOnlyList<string> MergeUniqueValues(
+        IReadOnlyList<string>? primary,
+        IReadOnlyList<string>? secondary)
+    {
+        if ((primary is null || primary.Count == 0) && (secondary is null || secondary.Count == 0))
+        {
+            return [];
+        }
+
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        List<string> merged = [];
+
+        if (primary is not null)
+        {
+            foreach (string value in primary)
+            {
+                if (!string.IsNullOrWhiteSpace(value) && seen.Add(value.Trim()))
+                {
+                    merged.Add(value.Trim());
+                }
+            }
+        }
+
+        if (secondary is not null)
+        {
+            foreach (string value in secondary)
+            {
+                if (!string.IsNullOrWhiteSpace(value) && seen.Add(value.Trim()))
+                {
+                    merged.Add(value.Trim());
+                }
+            }
+        }
+
+        return merged;
+    }
+
+    private static string? FormatNonSecretAppliedHeaders(SecurityAuthEnvelope envelope)
+    {
+        // Emit non-JWT custom/dev/tenant headers into evidence so reproducers reflect the real auth scheme.
+        if (!string.IsNullOrWhiteSpace(envelope.BearerToken) && envelope.Headers.Count == 0)
+        {
+            return null;
+        }
+
+        Dictionary<string, string> entries = new(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(envelope.TenantHeaderName)
+            && !string.IsNullOrWhiteSpace(envelope.TenantHeaderValue))
+        {
+            entries[envelope.TenantHeaderName] = envelope.TenantHeaderValue;
+        }
+
+        foreach (KeyValuePair<string, string> kv in envelope.Headers)
+        {
+            if (string.IsNullOrWhiteSpace(kv.Key) || string.IsNullOrWhiteSpace(kv.Value))
+            {
+                continue;
+            }
+
+            string value = IsSensitiveAuthHeaderName(kv.Key) ? $"<{kv.Key.ToUpperInvariant().Replace('-', '_')}>" : kv.Value;
+            entries[kv.Key] = value;
+        }
+
+        if (entries.Count == 0)
+        {
+            return null;
+        }
+
+        return string.Join(", ", entries.Select(static kv => $"{kv.Key}:{kv.Value}"));
+    }
+
+    private static bool IsSensitiveAuthHeaderName(string headerName)
+    {
+        return headerName.Contains("Authorization", StringComparison.OrdinalIgnoreCase)
+            || headerName.Contains("Secret", StringComparison.OrdinalIgnoreCase)
+            || headerName.Contains("Password", StringComparison.OrdinalIgnoreCase)
+            || headerName.Contains("Api-Key", StringComparison.OrdinalIgnoreCase)
+            || headerName.Contains("ApiKey", StringComparison.OrdinalIgnoreCase)
+            || headerName.Contains("Token", StringComparison.OrdinalIgnoreCase)
+            || headerName.Contains("Cookie", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool ContainsPolymorphicErrorMarker(string body)

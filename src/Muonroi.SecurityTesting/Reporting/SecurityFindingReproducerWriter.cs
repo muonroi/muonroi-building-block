@@ -54,15 +54,27 @@ public sealed class SecurityFindingReproducerWriter
         string normalizedBaseUrl = NormalizeBaseUrl(baseUrl);
         List<MSecurityFinding> blockingFindings = GetBlockingFindings(report);
         Dictionary<string, MApiSecurityEndpointNode> endpointsById = BuildEndpointLookup(report);
+        string? authSchemeName = report.Coverage?.AuthSchemeName;
+        IReadOnlyDictionary<string, string>? harvestedNonJwtHeaders = HarvestNonJwtAuthHeaders(report);
 
         StringBuilder sb = new(4096);
         sb.AppendLine("# Muonroi.SecurityTesting — Auto-Generated HTTP Reproducers");
         sb.Append("# Application: ").AppendLine(SanitizeSingleLine(report.Graph?.ApplicationName ?? "Unnamed Application"));
         sb.Append("# Base URL: ").AppendLine(SanitizeSingleLine(normalizedBaseUrl));
-        sb.AppendLine("# Token setup: Replace <AUTHORIZED_USER_JWT>, <LOW_PRIVILEGE_USER_JWT>, or <replace-with-test-token>");
-        sb.AppendLine("#   with valid JWTs from your auth login endpoint (or set @token = <your-jwt> in REST Client).");
-        sb.AppendLine("#   Anonymous requests omit the Authorization header and require no token.");
-        sb.AppendLine("#   Expired, revoked, and alg:none placeholders intentionally test invalid token handling.");
+        if (IsNonJwtAuthScheme(authSchemeName))
+        {
+            sb.Append("# Token setup: Active auth scheme is '").Append(SanitizeSingleLine(authSchemeName))
+                .AppendLine("' (non-JWT) — use the scheme headers below instead of Bearer JWT tokens.");
+            sb.AppendLine("#   Anonymous requests omit auth headers and require no credentials.");
+        }
+        else
+        {
+            sb.AppendLine("# Token setup: Replace <AUTHORIZED_USER_JWT>, <LOW_PRIVILEGE_USER_JWT>, or <replace-with-test-token>");
+            sb.AppendLine("#   with valid JWTs from your auth login endpoint (or set @token = <your-jwt> in REST Client).");
+            sb.AppendLine("#   Anonymous requests omit the Authorization header and require no token.");
+            sb.AppendLine("#   Expired, revoked, and alg:none placeholders intentionally test invalid token handling.");
+        }
+
         sb.AppendLine();
 
         if (blockingFindings.Count == 0)
@@ -107,7 +119,7 @@ public sealed class SecurityFindingReproducerWriter
                         .Append(step.StatusCode.ToString(CultureInfo.InvariantCulture)).AppendLine(")");
 
                     sb.Append(SanitizeSingleLine(step.Method)).Append(' ').AppendLine(stepUrl);
-                    foreach (KeyValuePair<string, string> header in BuildStepHeaders(step))
+                    foreach (KeyValuePair<string, string> header in BuildStepHeaders(step, authSchemeName, harvestedNonJwtHeaders))
                     {
                         sb.Append(header.Key).Append(": ").AppendLine(header.Value);
                     }
@@ -141,7 +153,12 @@ public sealed class SecurityFindingReproducerWriter
                 continue;
             }
 
-            ReproducerRequestSpec spec = BuildRequestSpec(finding, endpointsById, normalizedBaseUrl);
+            ReproducerRequestSpec spec = BuildRequestSpec(
+                finding,
+                endpointsById,
+                normalizedBaseUrl,
+                authSchemeName,
+                harvestedNonJwtHeaders);
 
             sb.Append("### [").Append(SanitizeSingleLine(finding.RuleId)).Append("] ")
                 .Append(finding.Severity.ToString()).Append(" | ")
@@ -190,6 +207,8 @@ public sealed class SecurityFindingReproducerWriter
         string normalizedBaseUrl = NormalizeBaseUrl(baseUrl);
         List<MSecurityFinding> blockingFindings = GetBlockingFindings(report);
         Dictionary<string, MApiSecurityEndpointNode> endpointsById = BuildEndpointLookup(report);
+        string? authSchemeName = report.Coverage?.AuthSchemeName;
+        IReadOnlyDictionary<string, string>? harvestedNonJwtHeaders = HarvestNonJwtAuthHeaders(report);
 
         StringBuilder sb = new(4096);
         sb.Append("#!/usr/bin/env bash\n");
@@ -197,7 +216,15 @@ public sealed class SecurityFindingReproducerWriter
         sb.Append("# Muonroi.SecurityTesting — Auto-Generated curl Reproducers\n");
         sb.Append("# Application: ").Append(SanitizeSingleLine(report.Graph?.ApplicationName ?? "Unnamed Application")).Append('\n');
         sb.Append("# Base URL: ").Append(SanitizeSingleLine(normalizedBaseUrl)).Append('\n');
-        sb.Append("# Token setup: Replace <AUTHORIZED_USER_JWT> / <LOW_PRIVILEGE_USER_JWT> / <replace-with-test-token> with real tokens for authenticated requests; anonymous probes work as-is.\n\n");
+        if (IsNonJwtAuthScheme(authSchemeName))
+        {
+            sb.Append("# Token setup: Active auth scheme is '").Append(SanitizeSingleLine(authSchemeName))
+                .Append("' (non-JWT) — use the scheme headers below instead of Bearer JWT tokens.\n\n");
+        }
+        else
+        {
+            sb.Append("# Token setup: Replace <AUTHORIZED_USER_JWT> / <LOW_PRIVILEGE_USER_JWT> / <replace-with-test-token> with real tokens for authenticated requests; anonymous probes work as-is.\n\n");
+        }
 
         if (blockingFindings.Count == 0)
         {
@@ -239,7 +266,7 @@ public sealed class SecurityFindingReproducerWriter
                     sb.Append("curl -i -X ").Append(SanitizeSingleLine(step.Method)).Append(' ')
                         .Append(EscapeBashSingleQuoted(stepUrl));
 
-                    foreach (KeyValuePair<string, string> header in BuildStepHeaders(step))
+                    foreach (KeyValuePair<string, string> header in BuildStepHeaders(step, authSchemeName, harvestedNonJwtHeaders))
                     {
                         sb.Append(" \\\n  -H ").Append(EscapeBashSingleQuoted($"{header.Key}: {header.Value}"));
                     }
@@ -272,7 +299,12 @@ public sealed class SecurityFindingReproducerWriter
                 continue;
             }
 
-            ReproducerRequestSpec spec = BuildRequestSpec(finding, endpointsById, normalizedBaseUrl);
+            ReproducerRequestSpec spec = BuildRequestSpec(
+                finding,
+                endpointsById,
+                normalizedBaseUrl,
+                authSchemeName,
+                harvestedNonJwtHeaders);
 
             sb.Append("# [").Append(SanitizeSingleLine(finding.RuleId)).Append("] ")
                 .Append(finding.Severity.ToString()).Append(" | ")
@@ -528,6 +560,8 @@ public sealed class SecurityFindingReproducerWriter
         ArgumentNullException.ThrowIfNull(finding);
 
         string normalizedBaseUrl = NormalizeBaseUrl(baseUrl);
+        string? authSchemeName = report.Coverage?.AuthSchemeName;
+        IReadOnlyDictionary<string, string>? harvestedNonJwtHeaders = HarvestNonJwtAuthHeaders(report);
         SecurityFlowTranscript? transcript = FindMatchingTranscript(report, finding);
         IReadOnlyList<SecurityFlowStepRecord> flowSteps = ResolveTranscriptSteps(transcript);
 
@@ -545,7 +579,7 @@ public sealed class SecurityFindingReproducerWriter
                 SecurityFlowStepRecord step = flowSteps[i];
                 string stepUrl = CombineBaseAndRelativeUrl(normalizedBaseUrl, step.RequestUri);
                 string label = string.IsNullOrWhiteSpace(step.ChainLabel) ? $"Step{i + 1}" : step.ChainLabel;
-                Dictionary<string, string> stepHeaders = BuildStepHeaders(step);
+                Dictionary<string, string> stepHeaders = BuildStepHeaders(step, authSchemeName, harvestedNonJwtHeaders);
 
                 httpSb.Append("### Step ").Append(i + 1).Append('/').Append(flowSteps.Count)
                     .Append(" [").Append(SanitizeSingleLine(label)).Append(" | Persona: ")
@@ -600,7 +634,12 @@ public sealed class SecurityFindingReproducerWriter
             return BuildNonHttpReproducerCard(finding, normalizedBaseUrl);
         }
 
-        ReproducerRequestSpec spec = BuildRequestSpec(finding, endpointsById, normalizedBaseUrl);
+        ReproducerRequestSpec spec = BuildRequestSpec(
+            finding,
+            endpointsById,
+            normalizedBaseUrl,
+            authSchemeName,
+            harvestedNonJwtHeaders);
         StringBuilder singleHttp = new();
         singleHttp.Append(spec.Method).Append(' ').AppendLine(spec.Url);
         foreach (KeyValuePair<string, string> h in spec.Headers)
@@ -655,7 +694,9 @@ public sealed class SecurityFindingReproducerWriter
     private static ReproducerRequestSpec BuildRequestSpec(
         MSecurityFinding finding,
         Dictionary<string, MApiSecurityEndpointNode> endpointsById,
-        string normalizedBaseUrl)
+        string normalizedBaseUrl,
+        string? authSchemeName = null,
+        IReadOnlyDictionary<string, string>? harvestedNonJwtHeaders = null)
     {
         endpointsById.TryGetValue(finding.EndpointId ?? string.Empty, out MApiSecurityEndpointNode? endpoint);
 
@@ -783,7 +824,13 @@ public sealed class SecurityFindingReproducerWriter
             headers["Content-Type"] = "multipart/form-data; boundary=----MuonroiProbeBoundary";
         }
 
-        string personaLabel = ApplyRuleSpecificHeadersAndPersona(finding, endpoint, evidence, headers);
+        string personaLabel = ApplyRuleSpecificHeadersAndPersona(
+            finding,
+            endpoint,
+            evidence,
+            headers,
+            authSchemeName,
+            harvestedNonJwtHeaders);
 
         string? body = null;
         if (isMultipart)
@@ -1018,7 +1065,9 @@ public sealed class SecurityFindingReproducerWriter
         MSecurityFinding finding,
         MApiSecurityEndpointNode? endpoint,
         string evidence,
-        Dictionary<string, string> headers)
+        Dictionary<string, string> headers,
+        string? authSchemeName = null,
+        IReadOnlyDictionary<string, string>? harvestedNonJwtHeaders = null)
     {
         string? observedPersona = ExtractEvidenceToken(evidence, "Persona=");
 
@@ -1103,6 +1152,25 @@ public sealed class SecurityFindingReproducerWriter
             return "Anonymous (no Authorization header)";
         }
 
+        // When the audited host uses a non-JWT authentication scheme (e.g., DevHeader, ApiKey, CookieSession),
+        // reuse harvested non-JWT headers from other findings in the same report (or emit a scheme-appropriate
+        // header template) rather than fabricating an inapplicable Bearer JWT header.
+        if (IsNonJwtAuthScheme(authSchemeName) && authSchemeName is not null)
+        {
+            if (harvestedNonJwtHeaders is { Count: > 0 })
+            {
+                foreach (KeyValuePair<string, string> kv in harvestedNonJwtHeaders)
+                {
+                    headers[kv.Key] = kv.Value;
+                }
+
+                return observedPersona ?? $"{authSchemeName} (AppliedHeaders)";
+            }
+
+            ApplyNonJwtSchemeTemplateHeaders(authSchemeName, headers);
+            return observedPersona ?? authSchemeName;
+        }
+
         if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC202, StringComparison.OrdinalIgnoreCase))
         {
             headers["Authorization"] = "Bearer <LOW_PRIVILEGE_USER_JWT>";
@@ -1121,6 +1189,99 @@ public sealed class SecurityFindingReproducerWriter
 
         headers["Authorization"] = "Bearer <AUTHORIZED_USER_JWT>";
         return observedPersona ?? "AuthorizedOwner";
+    }
+
+    private static bool IsNonJwtAuthScheme(string? authSchemeName)
+    {
+        if (string.IsNullOrWhiteSpace(authSchemeName))
+        {
+            return false;
+        }
+
+        string trimmed = authSchemeName.Trim();
+        return !string.Equals(trimmed, "Default", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(trimmed, "PersonaTokenMinter", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(trimmed, "JwtBearer", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(trimmed, "Bearer", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(trimmed, "Jwt", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(trimmed, "Oidc", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(trimmed, "OpenIdConnect", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static IReadOnlyDictionary<string, string>? HarvestNonJwtAuthHeaders(MSecurityAuditReport report)
+    {
+        if (!IsNonJwtAuthScheme(report.Coverage?.AuthSchemeName))
+        {
+            return null;
+        }
+
+        Dictionary<string, string>? preferredOwnerHeaders = null;
+        Dictionary<string, string>? fallbackHttpHeaders = null;
+
+        foreach (MSecurityFinding finding in report.Findings ?? [])
+        {
+            if (IsNonHttpFinding(finding) || string.IsNullOrWhiteSpace(finding.Evidence))
+            {
+                continue;
+            }
+
+            Dictionary<string, string> parsed = ParseAppliedHeaders(finding.Evidence);
+            if (parsed.Count == 0)
+            {
+                continue;
+            }
+
+            string? persona = ExtractEvidenceToken(finding.Evidence, "Persona=");
+            bool isAdversarialPersona =
+                string.Equals(persona, "CrossTenantAttacker", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(persona, "TenantHeaderClaimMismatch", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(persona, "InsufficientPermissionOrRole", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(persona, "IntraTenantNonOwner", StringComparison.OrdinalIgnoreCase);
+
+            if (!isAdversarialPersona && preferredOwnerHeaders is null)
+            {
+                preferredOwnerHeaders = parsed;
+                break;
+            }
+
+            fallbackHttpHeaders ??= parsed;
+        }
+
+        return preferredOwnerHeaders ?? fallbackHttpHeaders;
+    }
+
+    private static void ApplyNonJwtSchemeTemplateHeaders(string authSchemeName, Dictionary<string, string> headers)
+    {
+        if (authSchemeName.Contains("ApiKey", StringComparison.OrdinalIgnoreCase))
+        {
+            headers["X-Api-Key"] = "<API_KEY>";
+            return;
+        }
+
+        if (authSchemeName.Contains("Cookie", StringComparison.OrdinalIgnoreCase)
+            || authSchemeName.Contains("Session", StringComparison.OrdinalIgnoreCase))
+        {
+            headers["Cookie"] = "<SESSION_COOKIE>";
+            return;
+        }
+
+        if (authSchemeName.Contains("Basic", StringComparison.OrdinalIgnoreCase))
+        {
+            headers["Authorization"] = "Basic <BASE64_CREDENTIALS>";
+            return;
+        }
+
+        if (authSchemeName.Contains("Dev", StringComparison.OrdinalIgnoreCase)
+            || authSchemeName.Contains("Header", StringComparison.OrdinalIgnoreCase))
+        {
+            headers["X-Dev-User-Id"] = "<DEV_USER_ID>";
+            headers["X-Dev-Tenant-Id"] = "<DEV_TENANT_ID>";
+            headers["X-Dev-Roles"] = "<DEV_ROLES>";
+            return;
+        }
+
+        string tokenName = InvalidIdentifierCharRegex.Replace(authSchemeName.ToUpperInvariant(), "_").Trim('_');
+        headers["X-Auth-Credentials"] = $"<{(string.IsNullOrEmpty(tokenName) ? "AUTH" : tokenName)}_CREDENTIALS>";
     }
 
     private static (string Method, string RouteTemplate) ResolveMethodAndRoute(
@@ -1473,7 +1634,10 @@ public sealed class SecurityFindingReproducerWriter
             : normalizedBaseUrl + "/" + relativeUri;
     }
 
-    private static Dictionary<string, string> BuildStepHeaders(SecurityFlowStepRecord step)
+    private static Dictionary<string, string> BuildStepHeaders(
+        SecurityFlowStepRecord step,
+        string? authSchemeName = null,
+        IReadOnlyDictionary<string, string>? harvestedNonJwtHeaders = null)
     {
         Dictionary<string, string> headers = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -1483,6 +1647,23 @@ public sealed class SecurityFindingReproducerWriter
         if (!string.IsNullOrWhiteSpace(step.RequestBody))
         {
             headers["Content-Type"] = "application/json";
+        }
+
+        if (step.Persona != SecurityPersonaDescriptor.Anonymous && IsNonJwtAuthScheme(authSchemeName) && authSchemeName is not null)
+        {
+            if (harvestedNonJwtHeaders is { Count: > 0 })
+            {
+                foreach (KeyValuePair<string, string> kv in harvestedNonJwtHeaders)
+                {
+                    headers[kv.Key] = kv.Value;
+                }
+            }
+            else
+            {
+                ApplyNonJwtSchemeTemplateHeaders(authSchemeName, headers);
+            }
+
+            return headers;
         }
 
         switch (step.Persona)
@@ -1648,11 +1829,14 @@ public sealed class SecurityFindingReproducerWriter
                     : finding.EndpointId.Trim());
             string grpcTarget = grpcPath.TrimStart('/');
 
-            string? explicitPort = ExtractEvidenceToken(evidenceText, "GrpcPort=")
-                ?? ExtractEvidenceToken(evidenceText, "InternalPort=");
-            string hostPort = Uri.TryCreate(normalizedBaseUrl, UriKind.Absolute, out Uri? baseUri)
-                ? $"{baseUri.Host}:{(!string.IsNullOrWhiteSpace(explicitPort) ? explicitPort : baseUri.Port.ToString(CultureInfo.InvariantCulture))}"
-                : $"localhost:{(!string.IsNullOrWhiteSpace(explicitPort) ? explicitPort : "5000")}";
+            // Resolve concrete RPC method when EndpointId is service-grouped (e.g., "pkg.Svc/*")
+            IReadOnlyList<string> affectedMethods = ExtractBracketedEvidenceList(evidenceText, "AffectedMethods=");
+            if (grpcTarget.EndsWith("/*", StringComparison.Ordinal) && affectedMethods.Count > 0)
+            {
+                grpcTarget = grpcTarget[..^1] + affectedMethods[0];
+            }
+
+            string hostPort = ResolveGrpcHostPort(evidenceText, normalizedBaseUrl);
 
             string persona = ExtractEvidenceToken(evidenceText, "Persona=")
                 ?? (evidenceText.Contains("ForgedJwt", StringComparison.OrdinalIgnoreCase)
@@ -1660,6 +1844,14 @@ public sealed class SecurityFindingReproducerWriter
                     : "Anonymous");
 
             Dictionary<string, string> appliedHeaders = ParseAppliedHeaders(evidenceText);
+
+            // Merge TenantHeaderUsed=HeaderName=HeaderValue (when present and not "none") into gRPC headers
+            (string HeaderName, string HeaderValue)? tenantHeader = ParseTenantHeaderUsed(evidenceText);
+            if (tenantHeader.HasValue && !appliedHeaders.ContainsKey(tenantHeader.Value.HeaderName))
+            {
+                appliedHeaders[tenantHeader.Value.HeaderName] = tenantHeader.Value.HeaderValue;
+            }
+
             StringBuilder headerFlags = new();
             List<string> headerCommentLines = [];
 
@@ -1695,11 +1887,29 @@ public sealed class SecurityFindingReproducerWriter
                 }
             }
 
-            string grpcCurl = $"grpcurl -plaintext{headerFlags} -d {EscapeBashSingleQuoted(grpcPayload)} {hostPort} {grpcTarget}";
+            string grpcCommandLine = $"grpcurl -plaintext{headerFlags} -d {EscapeBashSingleQuoted(grpcPayload)} {hostPort} {grpcTarget}";
+            const string protoReflectionNote =
+                "# Note: If gRPC Server Reflection is disabled on this service, add: -import-path <proto-dir> -proto <service>.proto";
+
+            StringBuilder grpcCurlSb = new();
+            if (affectedMethods.Count > 1)
+            {
+                grpcCurlSb.Append("# Affected methods (").Append(affectedMethods.Count.ToString(CultureInfo.InvariantCulture))
+                    .Append("): ").Append(SanitizeSingleLine(string.Join(", ", affectedMethods))).Append('\n');
+            }
+
+            grpcCurlSb.Append(protoReflectionNote).Append('\n');
+            grpcCurlSb.Append(grpcCommandLine);
 
             StringBuilder grpcHttp = new();
             grpcHttp.AppendLine("# Non-HTTP/1.1 gRPC (HTTP/2 h2c) Reproducer — execute with grpcurl (REST Client does not support protobuf framing):");
             grpcHttp.Append("# Service/Method: ").AppendLine(SanitizeSingleLine(grpcTarget));
+            if (affectedMethods.Count > 1)
+            {
+                grpcHttp.Append("# Affected Methods (").Append(affectedMethods.Count.ToString(CultureInfo.InvariantCulture))
+                    .Append("): ").AppendLine(SanitizeSingleLine(string.Join(", ", affectedMethods)));
+            }
+
             grpcHttp.Append("# Target: ").Append(SanitizeSingleLine(hostPort)).AppendLine(" (HTTP/2 plaintext)");
             if (headerCommentLines.Count > 0)
             {
@@ -1710,10 +1920,11 @@ public sealed class SecurityFindingReproducerWriter
                 grpcHttp.AppendLine("# Headers: (none — anonymous probe)");
             }
 
-            grpcHttp.Append("# Command:\n#   ").Append(grpcCurl);
+            grpcHttp.AppendLine(protoReflectionNote);
+            grpcHttp.Append("# Command:\n#   ").Append(grpcCommandLine);
 
             return new ReproducerCardModel(
-                CurlCommand: grpcCurl,
+                CurlCommand: grpcCurlSb.ToString(),
                 HttpRequest: grpcHttp.ToString(),
                 PersonaLabel: persona,
                 IsMultiStep: false);
@@ -1728,6 +1939,127 @@ public sealed class SecurityFindingReproducerWriter
             HttpRequest: snippet,
             PersonaLabel: "AmbientFreeWorkerScope",
             IsMultiStep: false);
+    }
+
+    private static string ResolveGrpcHostPort(string evidenceText, string normalizedBaseUrl)
+    {
+        string fallbackHost = Uri.TryCreate(normalizedBaseUrl, UriKind.Absolute, out Uri? baseUri)
+            ? baseUri.Host
+            : "localhost";
+        string fallbackPort = baseUri is not null
+            ? baseUri.Port.ToString(CultureInfo.InvariantCulture)
+            : "5000";
+
+        string? explicitPort = ExtractEvidenceToken(evidenceText, "GrpcPort=")
+            ?? ExtractEvidenceToken(evidenceText, "InternalPort=");
+        if (!string.IsNullOrWhiteSpace(explicitPort))
+        {
+            return $"{fallbackHost}:{explicitPort}";
+        }
+
+        string? postureSource = ExtractEvidenceToken(evidenceText, "PostureSource=");
+        if (!string.IsNullOrWhiteSpace(postureSource))
+        {
+            int lastEq = postureSource.LastIndexOf('=');
+            string rawEndpoint = lastEq >= 0 && lastEq + 1 < postureSource.Length
+                ? postureSource[(lastEq + 1)..].Trim()
+                : postureSource.Trim();
+
+            if (int.TryParse(rawEndpoint, NumberStyles.Integer, CultureInfo.InvariantCulture, out int numericPort)
+                && numericPort is >= 1 and <= 65535)
+            {
+                return $"{fallbackHost}:{numericPort.ToString(CultureInfo.InvariantCulture)}";
+            }
+
+            // Normalize Kestrel wildcard bind addresses (http://+:8081, http://*:8081, http://0.0.0.0:8081)
+            string sanitizedUrl = rawEndpoint
+                .Replace("://+:", "://127.0.0.1:", StringComparison.Ordinal)
+                .Replace("://*:", "://127.0.0.1:", StringComparison.Ordinal)
+                .Replace("://0.0.0.0:", "://127.0.0.1:", StringComparison.Ordinal)
+                .Replace("://[::]:", "://127.0.0.1:", StringComparison.Ordinal);
+
+            if (Uri.TryCreate(sanitizedUrl, UriKind.Absolute, out Uri? parsedUri) && parsedUri.Port > 0)
+            {
+                string host = string.IsNullOrWhiteSpace(parsedUri.Host) ? "127.0.0.1" : parsedUri.Host;
+                return $"{host}:{parsedUri.Port.ToString(CultureInfo.InvariantCulture)}";
+            }
+        }
+
+        return $"{fallbackHost}:{fallbackPort}";
+    }
+
+    private static IReadOnlyList<string> ExtractBracketedEvidenceList(string evidence, string keyPrefix)
+    {
+        if (string.IsNullOrWhiteSpace(evidence))
+        {
+            return [];
+        }
+
+        int idx = evidence.IndexOf(keyPrefix, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            return [];
+        }
+
+        int start = idx + keyPrefix.Length;
+        while (start < evidence.Length && char.IsWhiteSpace(evidence[start]))
+        {
+            start++;
+        }
+
+        if (start >= evidence.Length)
+        {
+            return [];
+        }
+
+        string raw;
+        if (evidence[start] == '[')
+        {
+            int closeIdx = evidence.IndexOf(']', start + 1);
+            if (closeIdx <= start + 1)
+            {
+                return [];
+            }
+
+            raw = evidence[(start + 1)..closeIdx];
+        }
+        else
+        {
+            int endIdx = evidence.IndexOfAny([';', '\r', '\n'], start);
+            raw = endIdx >= 0 ? evidence[start..endIdx] : evidence[start..];
+        }
+
+        return raw
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(static s => !string.IsNullOrWhiteSpace(s))
+            .ToList();
+    }
+
+    private static (string HeaderName, string HeaderValue)? ParseTenantHeaderUsed(string evidence)
+    {
+        string? raw = ExtractEvidenceToken(evidence, "TenantHeaderUsed=");
+        if (string.IsNullOrWhiteSpace(raw)
+            || string.Equals(raw, "none", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        int sepIdx = raw.IndexOf('=');
+        if (sepIdx <= 0)
+        {
+            sepIdx = raw.IndexOf(':');
+        }
+
+        if (sepIdx <= 0 || sepIdx >= raw.Length - 1)
+        {
+            return null;
+        }
+
+        string name = raw[..sepIdx].Trim();
+        string value = raw[(sepIdx + 1)..].Trim();
+        return !string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(value)
+            ? (name, value)
+            : null;
     }
 
     private static string EscapeSingleQuotes(string value)

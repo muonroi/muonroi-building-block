@@ -36,6 +36,13 @@ public sealed class SecurityAuditOrchestrator
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
+    private static readonly JsonSerializerOptions CanonicalGraphJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        WriteIndented = false
+    };
+
     private static readonly Regex RoutePlaceholderRegex = new(
         @"\{(\*{1,2})?([^}:?*=]+)(?::([^}?=]+))?(\?)?(?:=[^}]+)?\}",
         RegexOptions.Compiled);
@@ -160,6 +167,7 @@ public sealed class SecurityAuditOrchestrator
         bool enterpriseActive = false;
         List<string> unsupportedPersonas = [];
         List<string> skippedRoleGatedEndpoints = [];
+        List<SecurityOracleVerificationRecord> oracleVerifications = [];
 
         if (effectiveOptions.EnableEnterprisePluginIfRegistered)
         {
@@ -189,6 +197,11 @@ public sealed class SecurityAuditOrchestrator
                 if (enterpriseResult.SkippedRoleGatedEndpoints.Count > 0)
                 {
                     skippedRoleGatedEndpoints.AddRange(enterpriseResult.SkippedRoleGatedEndpoints);
+                }
+
+                if (enterpriseResult.OracleVerifications.Count > 0)
+                {
+                    oracleVerifications.AddRange(enterpriseResult.OracleVerifications);
                 }
             }
         }
@@ -251,6 +264,7 @@ public sealed class SecurityAuditOrchestrator
         }
 
         graph.AsyncSurfaces = asyncSurfaceRecords;
+        string finalGraphSha256 = ComputeCanonicalGraphSha256(graph);
 
         // Deduplicate static+runtime MSEC202/MSEC111, deduplicate SchemaProvisioningGap across MSEC303+MSEC307,
         // and collapse repeated sandbox-blocked / DownstreamUnavailable Info findings.
@@ -307,7 +321,9 @@ public sealed class SecurityAuditOrchestrator
             EvidencePackSha256 = evidencePackSha256,
             FlowTranscripts = flowTranscripts,
             AsyncSurfaceExecution = asyncSurfaceRecords,
-            RuntimeProvenance = runtimeProvenance
+            RuntimeProvenance = runtimeProvenance,
+            OracleVerifications = oracleVerifications.AsReadOnly(),
+            FinalGraphSha256 = finalGraphSha256
         };
 
         // 9. Export portable security-graph.json mindmap if requested
@@ -808,6 +824,14 @@ public sealed class SecurityAuditOrchestrator
             "[SecurityAuditOrchestrator] Exported portable security graph ({EndpointCount} endpoints) to {GraphOutputPath}.",
             graph.Endpoints.Count,
             fullPath);
+    }
+
+    internal static string ComputeCanonicalGraphSha256(MApiSecurityGraph graph)
+    {
+        ArgumentNullException.ThrowIfNull(graph);
+        string canonicalJson = JsonSerializer.Serialize(graph, CanonicalGraphJsonOptions);
+        byte[] bytes = Encoding.UTF8.GetBytes(canonicalJson);
+        return Convert.ToHexString(SHA256.HashData(bytes));
     }
 
     private static void VerifyStaticPaginationClamping(

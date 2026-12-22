@@ -53,15 +53,21 @@ public sealed record CapturedGrpcCallRecord(
 /// or gRPC chaos faults (<see cref="VirtualGrpcFaultMode"/> for <c>MSEC306</c>).
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
 {
+    private const string DeterministicStubGuid = "11111111-1111-4111-8111-111111111111";
     private static readonly byte[] EmptyGrpcProtobufFrame = [0x00, 0x00, 0x00, 0x00, 0x00];
     private static readonly byte[] CorruptedGrpcFrame = [0x00, 0x00, 0x00, 0x00, 0x7F, 0xFF, 0xFE];
+    private static readonly ConcurrentDictionary<string, Type?> ResponseTypeCache = new(StringComparer.OrdinalIgnoreCase);
+    private static long _globalVirtualGrpcInterceptCount;
+    private static int _cachedAssemblyCount;
 
     private readonly object _sync = new();
     private readonly List<CapturedGrpcCallRecord> _capturedCalls = [];
     private readonly string? _targetHostOrPrefix;
     private readonly bool _isUriPrefix;
+    private long _totalInterceptedCalls;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="VirtualGrpcDownstreamHandler"/> class.
@@ -95,6 +101,12 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
     /// </summary>
     public Func<CapturedGrpcCallRecord, byte[]?>? CustomProtobufResponder { get; set; }
 
+    /// <summary>Gets the process-wide monotonic count of outbound gRPC calls intercepted by any <see cref="VirtualGrpcDownstreamHandler"/>.</summary>
+    public static long GlobalVirtualGrpcInterceptCount => Volatile.Read(ref _globalVirtualGrpcInterceptCount);
+
+    /// <summary>Gets the thread-safe total number of outbound gRPC calls intercepted by this handler instance.</summary>
+    public long TotalInterceptedCalls => Volatile.Read(ref _totalInterceptedCalls);
+
     /// <summary>Gets a chronological snapshot of every intercepted outbound gRPC call and its metadata headers.</summary>
     public IReadOnlyList<CapturedGrpcCallRecord> CapturedCalls
     {
@@ -106,6 +118,9 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
             }
         }
     }
+
+    /// <summary>Alias for <see cref="CapturedCalls"/> exposing observed outbound gRPC requests for probe snapshotting.</summary>
+    public IReadOnlyList<CapturedGrpcCallRecord> ObservedRequests => CapturedCalls;
 
     /// <summary>Clears all recorded <see cref="CapturedCalls"/>.</summary>
     public void ResetCapturedCalls()
@@ -198,6 +213,9 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
             _capturedCalls.Add(record);
         }
 
+        Interlocked.Increment(ref _totalInterceptedCalls);
+        Interlocked.Increment(ref _globalVirtualGrpcInterceptCount);
+
         return Mode switch
         {
             VirtualGrpcFaultMode.HealthyEmptyProtobuf => CreateHealthyResponse(request, record),
@@ -214,7 +232,8 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
     private HttpResponseMessage CreateHealthyResponse(HttpRequestMessage request, CapturedGrpcCallRecord record)
     {
         byte[]? customMessage = CustomProtobufResponder?.Invoke(record);
-        byte[] frame = customMessage is null ? EmptyGrpcProtobufFrame : WrapGrpcLengthPrefixedFrame(customMessage);
+        byte[]? payload = customMessage ?? TrySynthesizeSchemaValidProtobufPayload(record);
+        byte[] frame = payload is null ? EmptyGrpcProtobufFrame : WrapGrpcLengthPrefixedFrame(payload);
 
         HttpResponseMessage response = new(HttpStatusCode.OK)
         {
@@ -228,6 +247,561 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
         // otherwise Grpc.Net.Client treats the response as Trailers-Only and skips reading the body.
         response.TrailingHeaders.TryAddWithoutValidation("grpc-status", "0");
         return response;
+    }
+
+    /// <summary>
+    /// Attempts pure-BCL reflection discovery and synthesis of a schema-valid Protobuf response message
+    /// for <paramref name="record"/> so callers parsing GUIDs, dates, codes, or timestamps from virtualized
+    /// gRPC replies do not crash with synthetic empty-string parsing failures.
+    /// </summary>
+    internal static byte[]? TrySynthesizeSchemaValidProtobufPayload(CapturedGrpcCallRecord record)
+    {
+        if (string.IsNullOrWhiteSpace(record.GrpcPath))
+        {
+            return null;
+        }
+
+        try
+        {
+            Type? responseType = ResolveResponseMessageType(record.GrpcPath);
+            if (responseType is null)
+            {
+                return null;
+            }
+
+            object? instance = Activator.CreateInstance(responseType);
+            if (instance is null)
+            {
+                return null;
+            }
+
+            string? headerTenantCode = ExtractHeaderTenantCode(record.Headers);
+            PopulateStubProtobufMessage(instance, headerTenantCode, depth: 0);
+            return TrySerializeProtobufMessage(instance);
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[VirtualGrpcDownstreamHandler] Falling back to empty protobuf frame for '{GrpcPath}': {Message}",
+                record.GrpcPath,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private static Type? ResolveResponseMessageType(string grpcPath)
+    {
+        Assembly[] loadedAssemblies = AppDomain.CurrentDomain.GetAssemblies();
+        int assemblyCount = loadedAssemblies.Length;
+        if (Volatile.Read(ref _cachedAssemblyCount) != assemblyCount)
+        {
+            ResponseTypeCache.Clear();
+            Volatile.Write(ref _cachedAssemblyCount, assemblyCount);
+        }
+
+        return ResponseTypeCache.GetOrAdd(grpcPath, path => FindResponseMessageTypeUncached(path, loadedAssemblies));
+    }
+
+    private static Type? FindResponseMessageTypeUncached(string grpcPath, Assembly[] loadedAssemblies)
+    {
+        string[] segments = grpcPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length < 2)
+        {
+            return null;
+        }
+
+        string serviceFullName = segments[^2].Trim();
+        string methodName = segments[^1].Trim();
+        if (string.IsNullOrWhiteSpace(serviceFullName) || string.IsNullOrWhiteSpace(methodName))
+        {
+            return null;
+        }
+
+        int lastDot = serviceFullName.LastIndexOf('.');
+        string serviceShortName = lastDot >= 0 && lastDot + 1 < serviceFullName.Length
+            ? serviceFullName[(lastDot + 1)..]
+            : serviceFullName;
+        string[] serviceTokens = serviceFullName
+            .Split('.', StringSplitOptions.RemoveEmptyEntries)
+            .Where(static tok => tok.Length > 1 && !tok.StartsWith('v'))
+            .ToArray();
+
+        List<Assembly> candidateAssemblies = [];
+        foreach (Assembly asm in loadedAssemblies)
+        {
+            if (asm.IsDynamic)
+            {
+                continue;
+            }
+
+            string? asmName = asm.GetName().Name;
+            if (string.IsNullOrWhiteSpace(asmName) || IsExcludedSystemAssembly(asmName))
+            {
+                continue;
+            }
+
+            candidateAssemblies.Add(asm);
+        }
+
+        // Pass 1: Exact Grpc.Core.Method<TRequest, TResponse> (or Method`2) static descriptor field lookup
+        foreach (Assembly asm in candidateAssemblies)
+        {
+            foreach (Type type in GetLoadableTypes(asm))
+            {
+                if (type.IsGenericTypeDefinition)
+                {
+                    continue;
+                }
+
+                FieldInfo[] staticFields;
+                try
+                {
+                    staticFields = type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                }
+                catch (Exception ex)
+                {
+                    NullLogger.Instance.LogDebug(
+                        ex,
+                        "[VirtualGrpcDownstreamHandler] Skipped inspecting static fields on '{Type}': {Message}",
+                        type.FullName,
+                        ex.Message);
+                    continue;
+                }
+
+                foreach (FieldInfo field in staticFields)
+                {
+                    Type fieldType = field.FieldType;
+                    if (!fieldType.IsGenericType
+                        || fieldType.GetGenericArguments().Length != 2
+                        || !string.Equals(fieldType.Name, "Method`2", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        object? methodDescriptor = field.GetValue(null);
+                        if (methodDescriptor is null)
+                        {
+                            continue;
+                        }
+
+                        string? descriptorService = fieldType.GetProperty("ServiceName", BindingFlags.Public | BindingFlags.Instance)
+                            ?.GetValue(methodDescriptor) as string;
+                        string? descriptorMethod = fieldType.GetProperty("Name", BindingFlags.Public | BindingFlags.Instance)
+                            ?.GetValue(methodDescriptor) as string;
+
+                        if (string.Equals(descriptorService, serviceFullName, StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(descriptorMethod, methodName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            Type responseCandidate = fieldType.GetGenericArguments()[1];
+                            if (IsProtobufMessageType(responseCandidate))
+                            {
+                                return responseCandidate;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        NullLogger.Instance.LogDebug(
+                            ex,
+                            "[VirtualGrpcDownstreamHandler] Could not inspect gRPC method field '{Type}.{Field}': {Message}",
+                            type.FullName,
+                            field.Name,
+                            ex.Message);
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Generated client/service class method return type (*Client / *Base / exact service short name)
+        foreach (Assembly asm in candidateAssemblies)
+        {
+            foreach (Type type in GetLoadableTypes(asm))
+            {
+                if (type.IsGenericTypeDefinition)
+                {
+                    continue;
+                }
+
+                string typeName = type.Name;
+                bool nameMatchesService = string.Equals(typeName, serviceShortName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(typeName, $"{serviceShortName}Client", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(typeName, $"{serviceShortName}Base", StringComparison.OrdinalIgnoreCase);
+                if (!nameMatchesService)
+                {
+                    continue;
+                }
+
+                MethodInfo[] methods;
+                try
+                {
+                    methods = type.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+                }
+                catch (Exception ex)
+                {
+                    NullLogger.Instance.LogDebug(
+                        ex,
+                        "[VirtualGrpcDownstreamHandler] Skipped inspecting methods on '{Type}': {Message}",
+                        type.FullName,
+                        ex.Message);
+                    continue;
+                }
+
+                foreach (MethodInfo method in methods)
+                {
+                    if (!string.Equals(method.Name, methodName, StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(method.Name, $"{methodName}Async", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    Type? candidate = UnwrapAsyncReturnType(method.ReturnType);
+                    if (candidate is not null && IsProtobufMessageType(candidate))
+                    {
+                        return candidate;
+                    }
+                }
+            }
+        }
+
+        // Pass 3: Name-based Protobuf message match (*Reply / *Response / *Snapshot)
+        string strippedMethod = StripMethodPrefix(methodName);
+        HashSet<string> candidateTypeNames = new(StringComparer.OrdinalIgnoreCase)
+        {
+            $"{methodName}Reply",
+            $"{methodName}Response",
+            $"{methodName}Snapshot",
+            $"{strippedMethod}Reply",
+            $"{strippedMethod}Response",
+            $"{strippedMethod}Snapshot"
+        };
+
+        Type? bestMatch = null;
+        int bestScore = -1;
+        foreach (Assembly asm in candidateAssemblies)
+        {
+            foreach (Type type in GetLoadableTypes(asm))
+            {
+                if (!candidateTypeNames.Contains(type.Name) || !IsProtobufMessageType(type))
+                {
+                    continue;
+                }
+
+                int score = 0;
+                string ns = type.Namespace ?? string.Empty;
+                foreach (string token in serviceTokens)
+                {
+                    if (ns.Contains(token, StringComparison.OrdinalIgnoreCase))
+                    {
+                        score += 2;
+                    }
+                }
+
+                if (type.Name.StartsWith(methodName, StringComparison.OrdinalIgnoreCase))
+                {
+                    score += 1;
+                }
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestMatch = type;
+                }
+            }
+        }
+
+        return bestMatch;
+    }
+
+    private static Type? UnwrapAsyncReturnType(Type returnType)
+    {
+        if (!returnType.IsGenericType)
+        {
+            return returnType;
+        }
+
+        string genericName = returnType.GetGenericTypeDefinition().Name;
+        if (string.Equals(genericName, "Task`1", StringComparison.Ordinal)
+            || string.Equals(genericName, "ValueTask`1", StringComparison.Ordinal)
+            || string.Equals(genericName, "AsyncUnaryCall`1", StringComparison.Ordinal))
+        {
+            return returnType.GetGenericArguments()[0];
+        }
+
+        return returnType;
+    }
+
+    private static string StripMethodPrefix(string methodName)
+    {
+        string[] prefixes = ["Get", "List", "Find", "Fetch", "Query", "Load"];
+        foreach (string prefix in prefixes)
+        {
+            if (methodName.Length > prefix.Length
+                && methodName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return methodName[prefix.Length..];
+            }
+        }
+
+        return methodName;
+    }
+
+    private static bool IsProtobufMessageType(Type type)
+    {
+        if (type.IsAbstract || type.IsInterface || type.IsGenericTypeDefinition || type.IsPrimitive || type == typeof(string))
+        {
+            return false;
+        }
+
+        if (type.GetConstructor(Type.EmptyTypes) is null)
+        {
+            return false;
+        }
+
+        if (type.GetInterface("Google.Protobuf.IMessage") is not null)
+        {
+            return true;
+        }
+
+        MethodInfo? toByteArray = type.GetMethod("ToByteArray", BindingFlags.Public | BindingFlags.Instance, Type.EmptyTypes);
+        return toByteArray is not null && toByteArray.ReturnType == typeof(byte[]);
+    }
+
+    private static void PopulateStubProtobufMessage(object instance, string? headerTenantCode, int depth)
+    {
+        if (depth > 2)
+        {
+            return;
+        }
+
+        Type messageType = instance.GetType();
+        foreach (PropertyInfo prop in messageType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (!prop.CanWrite || prop.SetMethod?.IsPublic != true || prop.GetIndexParameters().Length > 0)
+            {
+                continue;
+            }
+
+            if (string.Equals(prop.Name, "Descriptor", StringComparison.Ordinal)
+                || string.Equals(prop.Name, "Parser", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            Type propType = prop.PropertyType;
+            try
+            {
+                if (propType == typeof(string))
+                {
+                    prop.SetValue(instance, SynthesizeStubString(prop.Name, headerTenantCode));
+                }
+                else if (string.Equals(propType.FullName, "Google.Protobuf.WellKnownTypes.Timestamp", StringComparison.Ordinal))
+                {
+                    MethodInfo? fromDateTime = propType.GetMethod(
+                        "FromDateTime",
+                        BindingFlags.Public | BindingFlags.Static,
+                        [typeof(DateTime)]);
+                    if (fromDateTime is not null)
+                    {
+                        object? ts = fromDateTime.Invoke(null, [DateTime.UtcNow]);
+                        if (ts is not null)
+                        {
+                            prop.SetValue(instance, ts);
+                        }
+                    }
+                }
+                else if (propType == typeof(int))
+                {
+                    prop.SetValue(instance, 1);
+                }
+                else if (propType == typeof(long))
+                {
+                    prop.SetValue(instance, 1L);
+                }
+                else if (propType == typeof(uint))
+                {
+                    prop.SetValue(instance, 1U);
+                }
+                else if (propType == typeof(ulong))
+                {
+                    prop.SetValue(instance, 1UL);
+                }
+                else if (propType == typeof(double))
+                {
+                    prop.SetValue(instance, 1.0);
+                }
+                else if (propType == typeof(float))
+                {
+                    prop.SetValue(instance, 1.0f);
+                }
+                else if (propType == typeof(bool))
+                {
+                    prop.SetValue(instance, true);
+                }
+                else if (propType.IsEnum)
+                {
+                    Array values = Enum.GetValues(propType);
+                    if (values.Length > 0)
+                    {
+                        prop.SetValue(instance, values.GetValue(values.Length > 1 ? 1 : 0));
+                    }
+                }
+                else if (depth < 2 && IsProtobufMessageType(propType))
+                {
+                    object? nested = Activator.CreateInstance(propType);
+                    if (nested is not null)
+                    {
+                        PopulateStubProtobufMessage(nested, headerTenantCode, depth + 1);
+                        prop.SetValue(instance, nested);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[VirtualGrpcDownstreamHandler] Skipped stub property '{Prop}' on '{Type}': {Message}",
+                    prop.Name,
+                    messageType.Name,
+                    ex.Message);
+            }
+        }
+    }
+
+    private static string SynthesizeStubString(string propertyName, string? headerTenantCode)
+    {
+        if (propertyName.Contains("Id", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Guid", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Uuid", StringComparison.OrdinalIgnoreCase))
+        {
+            return DeterministicStubGuid;
+        }
+
+        if (propertyName.Contains("Month", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Date", StringComparison.OrdinalIgnoreCase))
+        {
+            return "2026-12-01";
+        }
+
+        if (propertyName.Contains("Code", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!string.IsNullOrWhiteSpace(headerTenantCode)
+                && (propertyName.Contains("Site", StringComparison.OrdinalIgnoreCase)
+                    || propertyName.Contains("Tenant", StringComparison.OrdinalIgnoreCase)
+                    || propertyName.Contains("Terminal", StringComparison.OrdinalIgnoreCase)
+                    || propertyName.Contains("Port", StringComparison.OrdinalIgnoreCase)))
+            {
+                return headerTenantCode;
+            }
+
+            return "STUB";
+        }
+
+        if (propertyName.Contains("Status", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Pending";
+        }
+
+        return "virtual-stub";
+    }
+
+    private static string? ExtractHeaderTenantCode(IReadOnlyDictionary<string, string> headers)
+    {
+        foreach (string key in new[] { "x-site-code", "x-tenant-id", "tenant-id", "site-code" })
+        {
+            if (headers.TryGetValue(key, out string? val) && !string.IsNullOrWhiteSpace(val))
+            {
+                return val.Trim();
+            }
+        }
+
+        return null;
+    }
+
+    private static byte[]? TrySerializeProtobufMessage(object message)
+    {
+        Type messageType = message.GetType();
+        Type? iMessageInterface = messageType.GetInterface("Google.Protobuf.IMessage");
+        if (iMessageInterface is not null)
+        {
+            Type? extensionsType = iMessageInterface.Assembly.GetType("Google.Protobuf.MessageExtensions");
+            MethodInfo? toByteArray = extensionsType?.GetMethod(
+                "ToByteArray",
+                BindingFlags.Public | BindingFlags.Static,
+                [iMessageInterface]);
+
+            if (toByteArray is not null)
+            {
+                return toByteArray.Invoke(null, [message]) as byte[];
+            }
+
+            Type? codedOutputType = iMessageInterface.Assembly.GetType("Google.Protobuf.CodedOutputStream");
+            MethodInfo? writeTo = messageType.GetMethod(
+                "WriteTo",
+                BindingFlags.Public | BindingFlags.Instance,
+                codedOutputType is null ? Type.EmptyTypes : [codedOutputType]);
+            if (codedOutputType is not null && writeTo is not null)
+            {
+                ConstructorInfo? streamCtor = codedOutputType.GetConstructor([typeof(Stream)]);
+                if (streamCtor is not null)
+                {
+                    using MemoryStream ms = new();
+                    object codedOut = streamCtor.Invoke([ms]);
+                    writeTo.Invoke(message, [codedOut]);
+                    codedOutputType.GetMethod("Flush", BindingFlags.Public | BindingFlags.Instance, Type.EmptyTypes)
+                        ?.Invoke(codedOut, null);
+                    return ms.ToArray();
+                }
+            }
+        }
+
+        MethodInfo? instanceToByteArray = messageType.GetMethod(
+            "ToByteArray",
+            BindingFlags.Public | BindingFlags.Instance,
+            Type.EmptyTypes);
+        if (instanceToByteArray is not null && instanceToByteArray.ReturnType == typeof(byte[]))
+        {
+            return instanceToByteArray.Invoke(message, null) as byte[];
+        }
+
+        return null;
+    }
+
+    private static IEnumerable<Type> GetLoadableTypes(Assembly assembly)
+    {
+        try
+        {
+            return assembly.GetTypes();
+        }
+        catch (ReflectionTypeLoadException rtle)
+        {
+            return rtle.Types.OfType<Type>();
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[VirtualGrpcDownstreamHandler] Could not enumerate types in assembly '{Assembly}': {Message}",
+                assembly.GetName().Name,
+                ex.Message);
+            return [];
+        }
+    }
+
+    private static bool IsExcludedSystemAssembly(string assemblyName)
+    {
+        return assemblyName.StartsWith("System.", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(assemblyName, "System", StringComparison.OrdinalIgnoreCase)
+            || assemblyName.StartsWith("Microsoft.", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(assemblyName, "mscorlib", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(assemblyName, "netstandard", StringComparison.OrdinalIgnoreCase)
+            || assemblyName.StartsWith("xunit", StringComparison.OrdinalIgnoreCase)
+            || assemblyName.StartsWith("testhost", StringComparison.OrdinalIgnoreCase)
+            || assemblyName.StartsWith("Newtonsoft.", StringComparison.OrdinalIgnoreCase)
+            || assemblyName.StartsWith("Google.Protobuf", StringComparison.OrdinalIgnoreCase)
+            || assemblyName.StartsWith("Grpc.", StringComparison.OrdinalIgnoreCase);
     }
 
     private static HttpResponseMessage CreateGrpcErrorResponse(

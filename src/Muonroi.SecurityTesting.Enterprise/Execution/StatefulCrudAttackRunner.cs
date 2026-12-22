@@ -23,13 +23,15 @@ internal enum ResponseDataState
 /// <param name="SeededEntityIds">Optional map of seeded entity identifiers collected during baseline seeding.</param>
 /// <param name="UnsupportedPersonas">Optional deduplicated sorted list of personas skipped as unsupported by the active auth adapter.</param>
 /// <param name="SkippedRoleGatedEndpoints">Optional deduplicated sorted list of endpoints where <c>AuthorizedOwner</c> received HTTP 403 Forbidden.</param>
+/// <param name="OracleVerifications">Optional explicit oracle PASS verification records collected during <c>MSEC101</c> and <c>MSEC103</c> probing.</param>
 public sealed record StatefulCrudAttackRunSummary(
     IReadOnlyList<MSecurityFinding> Findings,
     int PersonaProbesExecuted,
     int IastProbesExecuted,
     IReadOnlyDictionary<string, string>? SeededEntityIds = null,
     IReadOnlyList<string>? UnsupportedPersonas = null,
-    IReadOnlyList<string>? SkippedRoleGatedEndpoints = null);
+    IReadOnlyList<string>? SkippedRoleGatedEndpoints = null,
+    IReadOnlyList<SecurityOracleVerificationRecord>? OracleVerifications = null);
 
 /// <summary>
 /// Orchestrates stateful <see cref="ISecurityDataSeeder"/> and producer <c>POST</c> seeding followed by the complete
@@ -407,7 +409,8 @@ public sealed class StatefulCrudAttackRunner
             iastProbes,
             seededIds,
             unsupportedPersonas,
-            skippedRoleGatedEndpoints);
+            skippedRoleGatedEndpoints,
+            runState.OracleVerifications.AsReadOnly());
     }
 
     private async Task<Dictionary<string, string>> SeedBaselineEntitiesAsync(
@@ -613,6 +616,7 @@ public sealed class StatefulCrudAttackRunner
 
                 if (persona == SecurityPersonaKind.TenantHeaderClaimMismatch)
                 {
+                    string dbObservation = ResolveDbObservationLabel(outcome.Scope, endpoint);
                     EvaluateTenantHeaderClaimMismatch(
                         endpoint,
                         cfg,
@@ -620,6 +624,8 @@ public sealed class StatefulCrudAttackRunner
                         outcome,
                         verdict,
                         baseEvidence,
+                        dbObservation,
+                        runState.OracleVerifications,
                         findings);
                     continue;
                 }
@@ -669,10 +675,36 @@ public sealed class StatefulCrudAttackRunner
         ProbeExecutionOutcome outcome,
         LayerOracleVerdict verdict,
         string baseEvidence,
+        string dbObservation,
+        List<SecurityOracleVerificationRecord> oracleVerifications,
         List<MSecurityFinding> findings)
     {
         if (!verdict.Accepted2xx && !verdict.HasSideEffectLeak)
         {
+            int status = (int)verdict.StatusCode;
+            if (verdict.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            {
+                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC101,
+                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "Pass",
+                    StatusCode: status,
+                    Reason: "RejectedByAuthOrTenantGate",
+                    Details: $"Status={status}; DbObservation={dbObservation}"));
+            }
+            else if (status is >= 400 and < 500)
+            {
+                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC101,
+                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "Pass",
+                    StatusCode: status,
+                    Reason: "RejectedWithClientError",
+                    Details: $"Status={status}; DbObservation={dbObservation}"));
+            }
+
             return;
         }
 
@@ -738,6 +770,14 @@ public sealed class StatefulCrudAttackRunner
                 if (normalizedMatchesOwner && !introducedSpoofedTenant && !writeTargetedSpoofedTenant)
                 {
                     // Authoritative claim strategy: spoofed tenant header was ignored and response matched AuthorizedOwner identically.
+                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC101,
+                        Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "Pass",
+                        StatusCode: mismatchStatus,
+                        Reason: "MatchedAuthorizedOwnerBaseline",
+                        Details: $"OwnerStatus={ownerStatus}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}"));
                     return;
                 }
             }
@@ -776,7 +816,17 @@ public sealed class StatefulCrudAttackRunner
                 Evidence = $"{baseEvidence}; Comparison=SpoofedTenantEffectObserved; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced={introducedSpoofedTenant}{headersSegment}; ResponseExcerpt={excerpt}",
                 IsRuntimeFinding = true
             });
+            return;
         }
+
+        oracleVerifications.Add(new SecurityOracleVerificationRecord(
+            RuleId: MSecurityRuleIds.MSEC101,
+            Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+            EndpointId: endpoint.EndpointId,
+            Outcome: "Pass",
+            StatusCode: mismatchStatus,
+            Reason: "NoSpoofedTenantEffectObserved",
+            Details: $"MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}"));
     }
 
     private async Task<OwnerBaselineCapture?> EnsureOwnerBaselineAsync(
@@ -1005,6 +1055,18 @@ public sealed class StatefulCrudAttackRunner
                                 IsRuntimeFinding = true
                             });
                         }
+                        else
+                        {
+                            RecordBolaPassVerification(
+                                endpoint,
+                                nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                seededEntityId,
+                                isReadMethod,
+                                crossTenantOutcome.Response.StatusCode,
+                                dataState,
+                                crossTenantOutcome.Scope,
+                                runState);
+                        }
                     }
                 }
             }
@@ -1091,12 +1153,89 @@ public sealed class StatefulCrudAttackRunner
                                 IsRuntimeFinding = true
                             });
                         }
+                        else
+                        {
+                            RecordBolaPassVerification(
+                                endpoint,
+                                nameof(SecurityPersonaKind.IntraTenantNonOwner),
+                                seededEntityId,
+                                isReadMethod,
+                                intraTenantOutcome.Response.StatusCode,
+                                dataState,
+                                intraTenantOutcome.Scope,
+                                runState);
+                        }
                     }
                 }
             }
         }
 
         return executed;
+    }
+
+    private void RecordBolaPassVerification(
+        MApiSecurityEndpointNode endpoint,
+        string personaName,
+        string seededEntityId,
+        bool isReadMethod,
+        HttpStatusCode statusCode,
+        ResponseDataState dataState,
+        SecurityProbeCaptureScope scope,
+        RunTrackingState runState)
+    {
+        int status = (int)statusCode;
+        string dbObservation = ResolveDbObservationLabel(scope, endpoint);
+
+        if (statusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound)
+        {
+            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC103,
+                Persona: personaName,
+                EndpointId: endpoint.EndpointId,
+                Outcome: "Pass",
+                StatusCode: status,
+                Reason: "DeniedOrNotFound",
+                Details: $"TargetEntityId={seededEntityId}; Status={status}; DbObservation={dbObservation}"));
+            return;
+        }
+
+        if (isReadMethod && status is >= 200 and < 300 && dataState == ResponseDataState.EmptyOrNull)
+        {
+            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC103,
+                Persona: personaName,
+                EndpointId: endpoint.EndpointId,
+                Outcome: "Pass",
+                StatusCode: status,
+                Reason: "EmptyOrNullDataEnvelope",
+                Details: $"TargetEntityId={seededEntityId}; ResponseDataState=EmptyOrNull; DbObservation={dbObservation}"));
+            return;
+        }
+
+        if (!isReadMethod && status is >= 200 and < 300)
+        {
+            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC103,
+                Persona: personaName,
+                EndpointId: endpoint.EndpointId,
+                Outcome: "Pass",
+                StatusCode: status,
+                Reason: "EmptyOrNullDataEnvelope",
+                Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; DbObservation={dbObservation}"));
+            return;
+        }
+
+        if (status is >= 400 and < 500)
+        {
+            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC103,
+                Persona: personaName,
+                EndpointId: endpoint.EndpointId,
+                Outcome: "Pass",
+                StatusCode: status,
+                Reason: "RejectedWithClientError",
+                Details: $"TargetEntityId={seededEntityId}; Status={status}; DbObservation={dbObservation}"));
+        }
     }
 
     private async Task<int> ExecuteMassAssignmentProbeAsync(
@@ -2118,6 +2257,21 @@ public sealed class StatefulCrudAttackRunner
         return diagnosticEvidence;
     }
 
+    private string ResolveDbObservationLabel(
+        SecurityProbeCaptureScope scope,
+        MApiSecurityEndpointNode endpoint)
+    {
+        if (scope.HasObservedSqlCommand)
+        {
+            return "Observed";
+        }
+
+        bool anySqlObservedInRun = _dbInterceptor.HasObservedAnySqlCommands || _captureContext.HasObservedAnySqlCommands;
+        return (!anySqlObservedInRun || IsDataBackedEndpoint(endpoint))
+            ? "Unavailable"
+            : "NotApplicable";
+    }
+
     private static bool IsDataBackedEndpoint(MApiSecurityEndpointNode endpoint) =>
         !string.IsNullOrWhiteSpace(endpoint.ValidationAndStorage.MappedEntityTypeName)
         || endpoint.ValidationAndStorage.DbColumnConstraints.Count > 0
@@ -2941,6 +3095,8 @@ public sealed class StatefulCrudAttackRunner
         public HashSet<string> UnsupportedPersonas { get; } = new(StringComparer.Ordinal);
 
         public HashSet<string> SkippedRoleGatedEndpoints { get; } = new(StringComparer.Ordinal);
+
+        public List<SecurityOracleVerificationRecord> OracleVerifications { get; } = [];
     }
 
     private sealed record OwnerBaselineCapture(

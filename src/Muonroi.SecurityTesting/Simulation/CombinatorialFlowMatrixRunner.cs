@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Muonroi.SecurityTesting.Mesh;
 using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Runtime;
 using Muonroi.SecurityTesting.Sandbox;
@@ -999,17 +1000,24 @@ public sealed class CombinatorialFlowMatrixRunner(
                     .ConfigureAwait(false);
             }, cancellationToken);
 
+            long grpcBeforeRace = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext);
             launchGate.TrySetResult(true);
             StepExecutionResult[] raceResults = await Task.WhenAll(transitionTask, mutateTask).ConfigureAwait(false);
+            bool hitVirtualGrpcInRace = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext) > grpcBeforeRace;
             StepExecutionResult raceTransition = raceResults[0];
             StepExecutionResult raceMutate = raceResults[1];
 
+            string? transitionDiag = MiddlewareLifecycleProbe.TryFindProbeException(state.Context.HostContext, raceTransition.ProbeId);
+            string? mutateDiag = MiddlewareLifecycleProbe.TryFindProbeException(state.Context.HostContext, raceMutate.ProbeId);
+
             bool transitionCrashed = raceTransition.StatusCode >= 500
-                && !RuntimeFailureClassifier.IsDownstreamUnavailable(raceTransition.StatusCode, raceTransition.ResponseBody, null)
-                && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(raceTransition.ResponseBody, null, out _);
+                && !RuntimeFailureClassifier.IsDownstreamUnavailable(raceTransition.StatusCode, raceTransition.ResponseBody, transitionDiag)
+                && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(raceTransition.ResponseBody, transitionDiag, out _)
+                && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(hitVirtualGrpcInRace, raceTransition.StatusCode, raceTransition.ResponseBody, transitionDiag);
             bool mutateCrashed = raceMutate.StatusCode >= 500
-                && !RuntimeFailureClassifier.IsDownstreamUnavailable(raceMutate.StatusCode, raceMutate.ResponseBody, null)
-                && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(raceMutate.ResponseBody, null, out _);
+                && !RuntimeFailureClassifier.IsDownstreamUnavailable(raceMutate.StatusCode, raceMutate.ResponseBody, mutateDiag)
+                && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(raceMutate.ResponseBody, mutateDiag, out _)
+                && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(hitVirtualGrpcInRace, raceMutate.StatusCode, raceMutate.ResponseBody, mutateDiag);
             if (!transitionCrashed && !mutateCrashed)
             {
                 continue;
@@ -1889,6 +1897,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 string? body = BuildWalkRequestBody(state.Logger, current.Endpoint, pooledId, branchSeeds, ref prng);
 
                 int outboundBeforeStep = GetOutboundHttpCount(state.Context.HostContext);
+                long virtualGrpcBeforeStep = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext);
                 StepExecutionResult stepResult = await SendStepAsync(
                         state,
                         current.Endpoint,
@@ -1900,6 +1909,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         cancellationToken)
                     .ConfigureAwait(false);
                 bool stepTriggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBeforeStep;
+                bool stepHitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext) > virtualGrpcBeforeStep;
 
                 steps.Add(stepResult.Record);
                 replayPlan.Add((current, url, persona, body));
@@ -1928,6 +1938,28 @@ public sealed class CombinatorialFlowMatrixRunner(
                     string? stepDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(state.Context.HostContext, stepResult.ProbeId);
                     string probeMeta = string.IsNullOrWhiteSpace(stepResult.ProbeId) ? string.Empty : $"ProbeId={stepResult.ProbeId}; ";
                     string exceptionMeta = string.IsNullOrWhiteSpace(stepDiagnostics) ? string.Empty : $"; {stepDiagnostics}";
+
+                    if (!leaksStackTrace && RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(stepHitVirtualGrpc, stepResult.StatusCode, stepResult.ResponseBody, stepDiagnostics))
+                    {
+                        state.AddFindingIfUnique(
+                            dedupKey: $"TierA|VirtualDownstreamContractArtifact|{current.Endpoint.EndpointId}",
+                            new MSecurityFinding
+                            {
+                                RuleId = MSecurityRuleIds.MSEC303,
+                                Severity = MSecuritySeverity.Info,
+                                OwaspApiCategory = "API8:2023",
+                                OwaspTop10Category = "A10:2025",
+                                CweId = "CWE-755",
+                                EndpointId = current.Endpoint.EndpointId,
+                                LocationType = nameof(CombinatorialFlowMatrixRunner),
+                                LocationMember = "TierA_AdaptiveRandomWalk",
+                                Message = $"{current.Endpoint.EndpointId}: virtual gRPC downstream stub reply triggered a contract-parsing exception (HTTP {stepResult.StatusCode}) during adaptive walk; artifact of synthetic downstream payload rather than a confirmed unhandled application defect.",
+                                Evidence = $"{probeMeta}Cause=VirtualDownstreamContractArtifact; Status=HTTP {stepResult.StatusCode}; Seed=0x{state.Seed:X16}{exceptionMeta}",
+                                IsRuntimeFinding = true,
+                                IsSuppressedByBaseline = false
+                            });
+                        break;
+                    }
 
                     if (!leaksStackTrace && RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(stepResult.ResponseBody, stepDiagnostics, out string? missingObject))
                     {
@@ -2087,6 +2119,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
 
             int outboundBefore = GetOutboundHttpCount(state.Context.HostContext);
+            long virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext);
             StepExecutionResult replay = await SendStepAsync(
                     state,
                     ep,
@@ -2098,12 +2131,15 @@ public sealed class CombinatorialFlowMatrixRunner(
                     cancellationToken)
                 .ConfigureAwait(false);
             bool triggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
+            bool replayHitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext) > virtualGrpcBefore;
 
             if (i == candidateSteps.Count - 1)
             {
+                string? replayDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(state.Context.HostContext, replay.ProbeId);
                 bool is5xx = replay.StatusCode >= 500
-                    && !RuntimeFailureClassifier.IsDownstreamUnavailable(replay.StatusCode, replay.ResponseBody, null)
-                    && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(replay.ResponseBody, null, out _);
+                    && !RuntimeFailureClassifier.IsDownstreamUnavailable(replay.StatusCode, replay.ResponseBody, replayDiagnostics)
+                    && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(replay.ResponseBody, replayDiagnostics, out _)
+                    && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(replayHitVirtualGrpc, replay.StatusCode, replay.ResponseBody, replayDiagnostics);
                 bool leaks = !isDevelopment
                     && !string.IsNullOrWhiteSpace(replay.ResponseBody)
                     && (replay.ResponseBody.Contains("   at ", StringComparison.Ordinal)
@@ -2577,6 +2613,46 @@ internal static class RuntimeFailureClassifier
         "subchannel",
         "ServiceUnavailable"
     ];
+
+    private static readonly string[] VirtualDownstreamContractArtifactMarkers =
+    [
+        "FormatException",
+        "Unrecognized Guid format",
+        "ArgumentException",
+        "ArgumentNullException",
+        "ArgumentOutOfRangeException",
+        "InvalidProtocolBufferException",
+        "NullReferenceException"
+    ];
+
+    internal static long GetVirtualGrpcInterceptCount(ISecurityTestHostContext hostContext)
+    {
+        VirtualGrpcDownstreamHandler? handler = hostContext.Services.GetService<VirtualGrpcDownstreamHandler>();
+        return handler is not null ? handler.TotalInterceptedCalls : 0L;
+    }
+
+    internal static bool IsVirtualDownstreamContractArtifact(
+        bool hitVirtualGrpcDownstream,
+        int statusCode,
+        string? responseBody,
+        string? diagnostics)
+    {
+        if (!hitVirtualGrpcDownstream || statusCode < 500)
+        {
+            return false;
+        }
+
+        foreach (string marker in VirtualDownstreamContractArtifactMarkers)
+        {
+            if ((!string.IsNullOrWhiteSpace(diagnostics) && diagnostics.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrWhiteSpace(responseBody) && responseBody.Contains(marker, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     internal static bool IsDownstreamUnavailable(
         int statusCode,

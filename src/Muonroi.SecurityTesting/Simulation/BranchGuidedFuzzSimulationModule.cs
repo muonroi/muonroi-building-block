@@ -110,6 +110,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
                     break;
                 }
 
+                long virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
                 try
                 {
                     int outboundBefore = GetOutboundHttpCount(context.HostContext);
@@ -122,6 +123,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
                         .SendAsync(request, cancellationToken)
                         .ConfigureAwait(false);
                     bool triggeredSandboxOutboundBlock = GetOutboundHttpCount(context.HostContext) > outboundBefore;
+                    bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext) > virtualGrpcBefore;
 
                     probesExecuted++;
                     int statusCode = (int)response.StatusCode;
@@ -140,11 +142,16 @@ public sealed class BranchGuidedFuzzSimulationModule(
                             ? string.Empty
                             : $"; {probeDiagnostics}";
                         bool isDownstreamSandboxFault = isUnhandled5xx && triggeredSandboxOutboundBlock && !leaksTrace;
+                        bool isVirtualDownstreamArtifact = !isDownstreamSandboxFault
+                            && !leaksTrace
+                            && RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(hitVirtualGrpc, statusCode, responseBody, probeDiagnostics);
                         string? missingObject = null;
                         bool isSchemaGap = !isDownstreamSandboxFault
+                            && !isVirtualDownstreamArtifact
                             && !leaksTrace
                             && RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(responseBody, probeDiagnostics, out missingObject);
                         bool isDownstreamUnavailable = !isDownstreamSandboxFault
+                            && !isVirtualDownstreamArtifact
                             && !isSchemaGap
                             && !leaksTrace
                             && RuntimeFailureClassifier.IsDownstreamUnavailable(statusCode, responseBody, probeDiagnostics);
@@ -154,13 +161,15 @@ public sealed class BranchGuidedFuzzSimulationModule(
 
                         string cause = isDownstreamSandboxFault
                             ? "DownstreamHttpBlockedInSandbox"
-                            : isDownstreamUnavailable
-                                ? "DownstreamUnavailable"
-                                : isSchemaGap
-                                    ? "SchemaProvisioningGap"
-                                    : "ApplicationUnhandledError";
+                            : isVirtualDownstreamArtifact
+                                ? "VirtualDownstreamContractArtifact"
+                                : isDownstreamUnavailable
+                                    ? "DownstreamUnavailable"
+                                    : isSchemaGap
+                                        ? "SchemaProvisioningGap"
+                                        : "ApplicationUnhandledError";
 
-                        MSecuritySeverity severity = (isDownstreamSandboxFault || isDownstreamUnavailable || isSchemaGap)
+                        MSecuritySeverity severity = (isDownstreamSandboxFault || isVirtualDownstreamArtifact || isDownstreamUnavailable || isSchemaGap)
                             ? MSecuritySeverity.Info
                             : (leaksTrace || endpoint.EndpointAuth.HasAllowAnonymous)
                                 ? MSecuritySeverity.High
@@ -168,12 +177,14 @@ public sealed class BranchGuidedFuzzSimulationModule(
 
                         string message = isDownstreamSandboxFault
                             ? $"{endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as HTTP {statusCode} instead of 502 Bad Gateway / 503 Service Unavailable (seed {plan.TargetField}='{plan.SeedValue}')."
-                            : isDownstreamUnavailable
-                                ? $"{endpoint.EndpointId}: graceful downstream dependency unavailability (HTTP {statusCode}) observed on IL branch-seeded probe; not an unhandled application 500."
-                                : isSchemaGap
-                                    ? $"{endpoint.EndpointId}: database schema provisioning gap — missing object '{missingLabel}' caused HTTP {statusCode} (environment/migration gap, not an input-validation or security defect)."
-                                    : $"{endpoint.EndpointId}: IL branch-seeded payload ({plan.TargetField}='{plan.SeedValue}') reached an internal code branch that threw HTTP {statusCode}" +
-                                      (leaksTrace ? " and exposed a raw stack trace." : ".");
+                            : isVirtualDownstreamArtifact
+                                ? $"{endpoint.EndpointId}: virtual gRPC downstream stub reply triggered a contract-parsing exception (HTTP {statusCode}) on IL branch-seeded probe; artifact of synthetic downstream payload."
+                                : isDownstreamUnavailable
+                                    ? $"{endpoint.EndpointId}: graceful downstream dependency unavailability (HTTP {statusCode}) observed on IL branch-seeded probe; not an unhandled application 500."
+                                    : isSchemaGap
+                                        ? $"{endpoint.EndpointId}: database schema provisioning gap — missing object '{missingLabel}' caused HTTP {statusCode} (environment/migration gap, not an input-validation or security defect)."
+                                        : $"{endpoint.EndpointId}: IL branch-seeded payload ({plan.TargetField}='{plan.SeedValue}') reached an internal code branch that threw HTTP {statusCode}" +
+                                          (leaksTrace ? " and exposed a raw stack trace." : ".");
 
                         string schemaSegment = isSchemaGap ? $"; MissingObject={missingLabel}" : string.Empty;
 
@@ -211,24 +222,30 @@ public sealed class BranchGuidedFuzzSimulationModule(
 
                     if (reportedEndpoints.Add(endpoint.EndpointId))
                     {
+                        bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext) > virtualGrpcBefore;
                         string exText = $"{ex.GetType().FullName}: {ex.Message} {ex.InnerException?.Message}";
-                        bool isDownstreamUnavailable = RuntimeFailureClassifier.IsDownstreamUnavailable(500, null, exText);
+                        bool isVirtualDownstreamArtifact = RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(hitVirtualGrpc, 500, null, exText);
+                        bool isDownstreamUnavailable = !isVirtualDownstreamArtifact
+                            && RuntimeFailureClassifier.IsDownstreamUnavailable(500, null, exText);
                         string? missingObject = null;
-                        bool isSchemaGap = !isDownstreamUnavailable
+                        bool isSchemaGap = !isVirtualDownstreamArtifact
+                            && !isDownstreamUnavailable
                             && RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(null, exText, out missingObject);
                         string? missingLabel = isSchemaGap
                             ? (string.IsNullOrWhiteSpace(missingObject) ? "unknown" : missingObject)
                             : null;
-                        string cause = isDownstreamUnavailable
-                            ? "DownstreamUnavailable"
-                            : isSchemaGap
-                                ? "SchemaProvisioningGap"
-                                : "ApplicationUnhandledError";
+                        string cause = isVirtualDownstreamArtifact
+                            ? "VirtualDownstreamContractArtifact"
+                            : isDownstreamUnavailable
+                                ? "DownstreamUnavailable"
+                                : isSchemaGap
+                                    ? "SchemaProvisioningGap"
+                                    : "ApplicationUnhandledError";
 
                         findings.Add(new MSecurityFinding
                         {
                             RuleId = MSecurityRuleIds.MSEC307,
-                            Severity = (isDownstreamUnavailable || isSchemaGap)
+                            Severity = (isVirtualDownstreamArtifact || isDownstreamUnavailable || isSchemaGap)
                                 ? MSecuritySeverity.Info
                                 : endpoint.EndpointAuth.HasAllowAnonymous
                                     ? MSecuritySeverity.High
@@ -239,11 +256,13 @@ public sealed class BranchGuidedFuzzSimulationModule(
                             EndpointId = endpoint.EndpointId,
                             LocationType = endpoint.Transport.ControllerTypeName ?? nameof(BranchGuidedFuzzSimulationModule),
                             LocationMember = endpoint.Transport.ActionMethodName ?? plan.TargetField,
-                            Message = isDownstreamUnavailable
-                                ? $"{endpoint.EndpointId}: downstream dependency unavailable ({ex.GetType().Name}) during IL branch-seeded probe."
-                                : isSchemaGap
-                                    ? $"{endpoint.EndpointId}: database schema provisioning gap — missing object '{missingLabel}' ({ex.GetType().Name})."
-                                    : $"{endpoint.EndpointId}: IL branch-seeded payload ({plan.TargetField}='{plan.SeedValue}') caused an unhandled server exception ({ex.GetType().Name}).",
+                            Message = isVirtualDownstreamArtifact
+                                ? $"{endpoint.EndpointId}: virtual gRPC downstream stub reply triggered a contract-parsing exception ({ex.GetType().Name}) on IL branch-seeded probe; artifact of synthetic downstream payload."
+                                : isDownstreamUnavailable
+                                    ? $"{endpoint.EndpointId}: downstream dependency unavailable ({ex.GetType().Name}) during IL branch-seeded probe."
+                                    : isSchemaGap
+                                        ? $"{endpoint.EndpointId}: database schema provisioning gap — missing object '{missingLabel}' ({ex.GetType().Name})."
+                                        : $"{endpoint.EndpointId}: IL branch-seeded payload ({plan.TargetField}='{plan.SeedValue}') caused an unhandled server exception ({ex.GetType().Name}).",
                             Evidence =
                                 $"ProbeUrl={plan.Url}; Cause={cause}{(isSchemaGap ? $"; MissingObject={missingLabel}" : string.Empty)}; Field={plan.TargetField}; SeedValue={plan.SeedValue}; SeedKind={plan.SeedKind}; Exception={ex.GetType().FullName}: {ex.Message}",
                             IsRuntimeFinding = true,

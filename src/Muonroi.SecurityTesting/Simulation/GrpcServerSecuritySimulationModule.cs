@@ -220,8 +220,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                         LocationType = method.ServiceType.FullName,
                         LocationMember = method.MethodName,
                         IsRuntimeFinding = true,
-                        Message = $"Inbound gRPC method '{method.FullName}' accepted a forged Bearer JWT token and reached the handler (grpc-status={forgedOutcome.GrpcStatus}) instead of returning UNAUTHENTICATED (16).",
-                        Evidence = $"Persona=ForgedJwt; GrpcPath={method.FullName}; HttpStatus={forgedOutcome.HttpStatusCode}; GrpcStatus={forgedOutcome.GrpcStatus}; InternalPortPosture={hasInternalPortPosture}; PayloadJson={{}}"
+                        Message = $"Inbound gRPC method '{method.FullName}' allowed a forged Bearer JWT token to reach handler logic ({FormatGrpcStatusName(forgedOutcome.GrpcStatus)}({forgedOutcome.GrpcStatus})) instead of returning UNAUTHENTICATED (16).",
+                        Evidence = $"Persona=ForgedJwt; GrpcPath={method.FullName}; HttpStatus={forgedOutcome.HttpStatusCode}; GrpcStatus={forgedOutcome.GrpcStatus}; GrpcStatusName={FormatGrpcStatusName(forgedOutcome.GrpcStatus)}; ReachedHandlerCount=1/1; StatusBreakdown=[{FormatGrpcStatusName(forgedOutcome.GrpcStatus)}=1]; InternalPortPosture={hasInternalPortPosture}; PayloadJson={{}}"
                     });
                 }
             }
@@ -482,9 +482,14 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                     .FirstOrDefault(static h => !string.IsNullOrWhiteSpace(h));
 
                 string affectedMethodsCsv = string.Join(", ", hits.Select(static h => h.Method.MethodName));
+                string statusBreakdownCsv = string.Join(
+                    ", ",
+                    hits.GroupBy(static h => h.Outcome.GrpcStatus)
+                        .OrderBy(static g => g.Key ?? int.MaxValue)
+                        .Select(static g => $"{FormatGrpcStatusName(g.Key)}={g.Count()}"));
                 string methodOutcomesCsv = string.Join(
                     ", ",
-                    hits.Select(static h => $"{h.Method.MethodName}(grpc-status={h.Outcome.GrpcStatus},http={h.Outcome.HttpStatusCode})"));
+                    hits.Select(static h => $"{h.Method.MethodName}({FormatGrpcStatusName(h.Outcome.GrpcStatus)}={h.Outcome.GrpcStatus},http={h.Outcome.HttpStatusCode})"));
 
                 findings.Add(new MSecurityFinding
                 {
@@ -498,13 +503,14 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                     LocationMember = "*",
                     IsRuntimeFinding = true,
                     Message =
-                        $"Internal-port gRPC service '/{serviceName}' accepted unauthenticated calls on {hits.Count}/{totalNonPublicInService} method(s) without [Authorize]/[AllowAnonymous] " +
+                        $"Internal-port gRPC service '/{serviceName}' allowed unauthenticated calls to reach handler logic on {hits.Count}/{totalNonPublicInService} method(s) ({statusBreakdownCsv}) without [Authorize]/[AllowAnonymous] " +
                         $"(defense-in-depth; relies on network-layer isolation of the internal gRPC port" +
                         (anyTenantHeaderRoutable ? $" and allows caller-selected tenant routing via '{tenantHeaderUsed}'" : string.Empty) +
                         ").",
                     Evidence =
                         $"Persona=Anonymous; InternalPortPosture=True; PostureSource={postureSource ?? "Detected"}; " +
-                        $"ExploitationCondition=IfInternalGrpcPortExposed; AffectedCount={hits.Count}/{totalNonPublicInService}; " +
+                        $"ExploitationCondition=IfInternalGrpcPortExposed; ReachedHandlerCount={hits.Count}/{totalNonPublicInService}; " +
+                        $"StatusBreakdown=[{statusBreakdownCsv}]; AffectedCount={hits.Count}/{totalNonPublicInService}; " +
                         $"AffectedMethods=[{affectedMethodsCsv}]; MethodOutcomes=[{methodOutcomesCsv}]; " +
                         $"TenantHeaderRoutable={anyTenantHeaderRoutable}; TenantHeaderUsed={tenantHeaderUsed ?? "none"}"
                 });
@@ -516,9 +522,10 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         // Publicly exposed gRPC posture (main HTTP port) -> Critical (CWE-306) for each affected method.
         foreach (UnauthenticatedGrpcMethodHit hit in unauthenticatedHits)
         {
-            string statusLabel = hit.Outcome.GrpcStatus == 0
-                ? "grpc-status=0"
-                : $"reached handler with grpc-status={hit.Outcome.GrpcStatus}";
+            string statusName = FormatGrpcStatusName(hit.Outcome.GrpcStatus);
+            string statusPhrase = hit.Outcome.GrpcStatus == 0
+                ? $"returned {statusName}(0)"
+                : $"reached handler logic ({statusName}={hit.Outcome.GrpcStatus})";
 
             findings.Add(new MSecurityFinding
             {
@@ -531,14 +538,41 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 LocationType = hit.Method.ServiceType.FullName,
                 LocationMember = hit.Method.MethodName,
                 IsRuntimeFinding = true,
-                Message = $"Inbound gRPC method '{hit.Method.FullName}' accepted an unauthenticated anonymous call ({statusLabel}) without [AllowAnonymous]/[MPublicEndpoint].",
+                Message = $"Inbound gRPC method '{hit.Method.FullName}' allowed an unauthenticated anonymous call and {statusPhrase} without [AllowAnonymous]/[MPublicEndpoint].",
                 Evidence =
                     $"Persona=Anonymous; GrpcPath={hit.Method.FullName}; HttpStatus={hit.Outcome.HttpStatusCode}; " +
-                    $"GrpcStatus={hit.Outcome.GrpcStatus}; HasAuthorizeMetadata={hit.Method.HasAuthorizeMetadata}; " +
+                    $"GrpcStatus={hit.Outcome.GrpcStatus}; GrpcStatusName={statusName}; ReachedHandlerCount=1/1; " +
+                    $"StatusBreakdown=[{statusName}=1]; HasAuthorizeMetadata={hit.Method.HasAuthorizeMetadata}; " +
                     $"InternalPortPosture=False; TenantHeaderRoutable={hit.TenantHeaderRoutable}; " +
                     $"TenantHeaderUsed={hit.TenantHeaderUsed ?? "none"}; PayloadJson={{}}"
             });
         }
+    }
+
+    internal static string FormatGrpcStatusName(int? grpcStatus)
+    {
+        return grpcStatus switch
+        {
+            0 => "OK",
+            1 => "Cancelled",
+            2 => "Unknown",
+            3 => "InvalidArgument",
+            4 => "DeadlineExceeded",
+            5 => "NotFound",
+            6 => "AlreadyExists",
+            7 => "PermissionDenied",
+            8 => "ResourceExhausted",
+            9 => "FailedPrecondition",
+            10 => "Aborted",
+            11 => "OutOfRange",
+            12 => "Unimplemented",
+            13 => "Internal",
+            14 => "Unavailable",
+            15 => "DataLoss",
+            16 => "Unauthenticated",
+            null => "None",
+            int other => $"Status{other}"
+        };
     }
 
     internal static (bool HasInternalPortPosture, string? PostureSource) DetectInternalGrpcPortPosture(

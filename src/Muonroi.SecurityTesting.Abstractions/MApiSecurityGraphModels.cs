@@ -667,6 +667,20 @@ public sealed record SecurityRuntimeAssemblyProvenance(
     string Sha256);
 
 /// <summary>
+/// Explicit verification ledger entry proving that a security oracle actively evaluated an endpoint
+/// and confirmed a PASS outcome (for example <c>MSEC101</c> authoritative-claim parity or
+/// <c>MSEC103</c> empty/null/404 cross-tenant denial) so review audits can verify why no finding was emitted.
+/// </summary>
+public sealed record SecurityOracleVerificationRecord(
+    string RuleId,
+    string Persona,
+    string EndpointId,
+    string Outcome,
+    int StatusCode,
+    string Reason,
+    string? Details = null);
+
+/// <summary>
 /// Consolidated result of an OSS + optional Enterprise security and validation coverage audit run.
 /// </summary>
 public sealed class MSecurityAuditReport
@@ -697,6 +711,12 @@ public sealed class MSecurityAuditReport
 
     /// <summary>Gets or sets loaded <c>Muonroi.SecurityTesting*</c> assembly versions and SHA-256 hashes for audit provenance.</summary>
     public IReadOnlyList<SecurityRuntimeAssemblyProvenance> RuntimeProvenance { get; set; } = [];
+
+    /// <summary>Gets or sets explicit oracle PASS/skip verification records (for example <c>MSEC101</c> owner-parity and <c>MSEC103</c> empty/404 denials).</summary>
+    public IReadOnlyList<SecurityOracleVerificationRecord> OracleVerifications { get; set; } = [];
+
+    /// <summary>Gets or sets the canonical SHA-256 digest of the finalized <see cref="Graph"/> (including <see cref="MApiSecurityGraph.AsyncSurfaces"/>).</summary>
+    public string? FinalGraphSha256 { get; set; }
 
     /// <summary>
     /// Gets or sets the minimum finding severity that fails the CI gate (<see cref="HasBlockingFailures"/>).
@@ -793,6 +813,9 @@ public sealed class MSecurityEnterpriseRunResult
 
     /// <summary>Gets or sets endpoints where the baseline owner persona lacked required roles (HTTP 403).</summary>
     public IReadOnlyList<string> SkippedRoleGatedEndpoints { get; set; } = [];
+
+    /// <summary>Gets or sets explicit PASS verification records produced by Enterprise oracles (<c>MSEC101</c>, <c>MSEC103</c>).</summary>
+    public IReadOnlyList<SecurityOracleVerificationRecord> OracleVerifications { get; set; } = [];
 }
 
 /// <summary>

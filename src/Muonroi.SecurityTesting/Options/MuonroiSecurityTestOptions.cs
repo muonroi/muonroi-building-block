@@ -52,6 +52,14 @@ public sealed class MuonroiSecurityTestOptions
     public string? EnvironmentName { get; set; }
 
     /// <summary>
+    /// Gets or sets host-level configuration overrides applied via <c>IWebHostBuilder.UseSetting(key, value)</c>
+    /// before the target application's startup and service registration execute, ensuring startup feature flags
+    /// (such as <c>EventBus:Enabled = "false"</c>) are visible during DI registration.
+    /// </summary>
+    public IDictionary<string, string?> HostConfigurationOverrides { get; set; } =
+        new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Gets or sets the optional file path to <c>security-baseline.json</c> for suppressing eligible static findings.
     /// </summary>
     public string? BaselineFilePath { get; set; }

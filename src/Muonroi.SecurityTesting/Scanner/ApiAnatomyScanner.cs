@@ -1,5 +1,6 @@
 using System.Reflection.Emit;
 using Microsoft.AspNetCore.Mvc.Filters;
+using Muonroi.SecurityTesting.Hosting;
 using Muonroi.SecurityTesting.Internal;
 using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Simulation;
@@ -3120,20 +3121,39 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         }
 
         List<DbContext> resolvedContexts = [];
+        List<DbContext> ownedFallbackContexts = [];
         HashSet<Type> seenContextRuntimeTypes = [];
+        HashSet<Type> failedRegisteredContextTypes = [];
+        HashSet<Type> catalogContextTypes = catalog is not null
+            ? [.. catalog.DbContextTypes]
+            : [];
 
-        void TryResolveContext(Type serviceType)
+        void TryResolveContext(IServiceProvider provider, Type serviceType, bool trackFailures)
         {
+            if (seenContextRuntimeTypes.Contains(serviceType))
+            {
+                return;
+            }
+
             try
             {
-                if (scopedProvider.GetService(serviceType) is DbContext ctx
+                if (provider.GetService(serviceType) is DbContext ctx
                     && seenContextRuntimeTypes.Add(ctx.GetType()))
                 {
                     resolvedContexts.Add(ctx);
                 }
+                else if (trackFailures && catalogContextTypes.Contains(serviceType))
+                {
+                    failedRegisteredContextTypes.Add(serviceType);
+                }
             }
             catch (Exception ex)
             {
+                if (trackFailures)
+                {
+                    failedRegisteredContextTypes.Add(serviceType);
+                }
+
                 logger.LogWarning(
                     ex,
                     "[ApiAnatomyScanner] Could not resolve DbContext {ContextType} during scan: {Message}",
@@ -3144,70 +3164,415 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
         foreach (Type ctxType in candidateContextTypes)
         {
-            TryResolveContext(ctxType);
+            TryResolveContext(scopedProvider, ctxType, trackFailures: true);
         }
 
         foreach (Type mDbContextType in FindLoadedTypesByName("MDbContext", logger))
         {
             if (!mDbContextType.IsGenericTypeDefinition && typeof(DbContext).IsAssignableFrom(mDbContextType))
             {
-                TryResolveContext(mDbContextType);
+                TryResolveContext(scopedProvider, mDbContextType, trackFailures: false);
             }
         }
 
-        TryResolveContext(typeof(DbContext));
+        TryResolveContext(scopedProvider, typeof(DbContext), trackFailures: false);
 
-        Dictionary<Type, EfEntityModelEntry> entitiesByClrType = [];
-        foreach (DbContext dbContext in resolvedContexts)
+        // Layer 1 (Multi-tenant scope bootstrap): If any registered DbContext failed to resolve in the
+        // tenant-less scan scope (e.g., Tier-3 DB-per-tenant DbContext requiring a tenant context),
+        // bootstrap a configured tenant into a child DI scope and retry resolving the missing DbContexts.
+        IServiceScope? tenantScanScope = null;
+        EventConsumerSecuritySimulationModule.BootstrappedTenantScope? bootstrappedTenant = null;
+        try
         {
+            List<Type> unresolvedRegistered = failedRegisteredContextTypes
+                .Where(t => !seenContextRuntimeTypes.Contains(t))
+                .ToList();
+
+            if (unresolvedRegistered.Count > 0)
+            {
+                IServiceScopeFactory? scopeFactory = scopedProvider.GetService<IServiceScopeFactory>();
+                SecurityHostServiceDescriptorSnapshot? descriptorSnapshot =
+                    scopedProvider.GetService<SecurityHostServiceDescriptorSnapshot>();
+
+                if (scopeFactory is not null)
+                {
+                    tenantScanScope = scopeFactory.CreateScope();
+                    try
+                    {
+                        IConfiguration? scanConfig = tenantScanScope.ServiceProvider.GetService<IConfiguration>();
+                        bootstrappedTenant = EventConsumerSecuritySimulationModule
+                            .TryBootstrapTenantContextInScopeAsync(
+                                tenantScanScope.ServiceProvider,
+                                scanConfig,
+                                preferredTenantIdentifier: null,
+                                CancellationToken.None,
+                                descriptorSnapshot?.Descriptors)
+                            .GetAwaiter()
+                            .GetResult();
+
+                        if (bootstrappedTenant.IsBootstrapped)
+                        {
+                            logger.LogDebug(
+                                "[ApiAnatomyScanner] Bootstrapped tenant '{TenantId}' via {Mechanism} for EF Core model scan.",
+                                bootstrappedTenant.TenantIdentifier ?? bootstrappedTenant.TenantId,
+                                bootstrappedTenant.Mechanism);
+
+                            foreach (Type missingCtxType in unresolvedRegistered)
+                            {
+                                TryResolveContext(tenantScanScope.ServiceProvider, missingCtxType, trackFailures: false);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogDebug(
+                            ex,
+                            "[ApiAnatomyScanner] Tenant-bootstrapped DbContext resolution fallback encountered an error: {Message}",
+                            ex.Message);
+                    }
+                }
+            }
+
+            // Layer 2 (Resilient read-only model-inspection fallback): For any registered DbContext that STILL
+            // could not be resolved via DI (for example tenant connection factory throws outside full bus/request pipeline),
+            // instantiate a temporary DbContext with read-only relational DbContextOptions purely to inspect dbContext.Model.
+            // EF Core compiles IModel in-memory without opening a live database connection.
+            List<Type> stillUnresolved = failedRegisteredContextTypes
+                .Where(t => !seenContextRuntimeTypes.Contains(t))
+                .ToList();
+
+            if (stillUnresolved.Count > 0)
+            {
+                IServiceProvider fallbackProvider = tenantScanScope?.ServiceProvider ?? scopedProvider;
+                SecurityContainerDatabaseMetadata? containerMetadata =
+                    scopedProvider.GetService<SecurityContainerDatabaseMetadata>();
+
+                foreach (Type missingCtxType in stillUnresolved)
+                {
+                    DbContext? fallbackCtx = TryCreateReadOnlyModelInspectionContext(
+                        fallbackProvider,
+                        missingCtxType,
+                        containerMetadata,
+                        logger);
+
+                    if (fallbackCtx is not null && seenContextRuntimeTypes.Add(fallbackCtx.GetType()))
+                    {
+                        resolvedContexts.Add(fallbackCtx);
+                        ownedFallbackContexts.Add(fallbackCtx);
+                    }
+                }
+            }
+
+            Dictionary<Type, EfEntityModelEntry> entitiesByClrType = [];
+            foreach (DbContext dbContext in resolvedContexts)
+            {
+                try
+                {
+                    foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
+                    {
+                        Type clrType = entityType.ClrType;
+                        if (entityType.IsOwned() || entitiesByClrType.ContainsKey(clrType))
+                        {
+                            continue;
+                        }
+
+                        StoreObjectIdentifier? tableId = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table);
+                        List<MDbColumnConstraintDescriptor> columns = [];
+
+                        foreach (IProperty prop in entityType.GetProperties())
+                        {
+                            string columnName = (tableId.HasValue ? prop.GetColumnName(tableId.Value) : null)
+                                ?? prop.GetColumnName()
+                                ?? prop.Name;
+
+                            columns.Add(new MDbColumnConstraintDescriptor
+                            {
+                                PropertyName = prop.Name,
+                                ColumnName = columnName,
+                                IsNullable = prop.IsNullable,
+                                MaxLength = prop.GetMaxLength(),
+                                IsPrimaryKey = prop.IsPrimaryKey()
+                            });
+                        }
+
+                        bool isTenantScoped = IsEntityTenantScoped(clrType);
+                        entitiesByClrType[clrType] = new EfEntityModelEntry(
+                            clrType,
+                            NormalizeEntityStem(clrType.Name),
+                            isTenantScoped,
+                            columns);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "[ApiAnatomyScanner] Failed reading EF Core model from {ContextType}: {Message}",
+                        dbContext.GetType().FullName,
+                        ex.Message);
+                }
+            }
+
+            return [.. entitiesByClrType.Values];
+        }
+        finally
+        {
+            foreach (DbContext fallbackCtx in ownedFallbackContexts)
+            {
+                try
+                {
+                    fallbackCtx.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    logger.LogDebug(
+                        ex,
+                        "[ApiAnatomyScanner] Ignoring dispose error on temporary model-inspection DbContext {ContextType}: {Message}",
+                        fallbackCtx.GetType().FullName,
+                        ex.Message);
+                }
+            }
+
+            bootstrappedTenant?.Dispose();
+            tenantScanScope?.Dispose();
+        }
+    }
+
+    private static DbContext? TryCreateReadOnlyModelInspectionContext(
+        IServiceProvider serviceProvider,
+        Type dbContextType,
+        SecurityContainerDatabaseMetadata? containerMetadata,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        List<(string ProviderName, string ConnectionString)> providerCandidates = [];
+
+        if (containerMetadata is not null && !string.IsNullOrWhiteSpace(containerMetadata.ProviderName))
+        {
+            string conn = containerMetadata.DistinctDatabases.Count > 0
+                ? containerMetadata.DistinctDatabases[0].ConnectionString
+                : containerMetadata.ConnectionString;
+            if (!string.IsNullOrWhiteSpace(conn))
+            {
+                providerCandidates.Add((containerMetadata.ProviderName, conn));
+            }
+        }
+
+        // Probe available relational EF Core providers matching the host's loaded assemblies (no network connection
+        // is opened just to build dbContext.Model), with in-memory SQLite as the universal final fallback.
+        providerCandidates.Add(("SqlServer", "Server=localhost;Database=SecurityModelScan;TrustServerCertificate=True;"));
+        providerCandidates.Add(("PostgreSql", "Host=localhost;Database=security_model_scan;Username=postgres;Password=postgres"));
+        providerCandidates.Add(("Sqlite", "DataSource=:memory:"));
+
+        HashSet<string> attemptedProviders = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach ((string providerName, string connectionString) in providerCandidates)
+        {
+            if (!attemptedProviders.Add(providerName))
+            {
+                continue;
+            }
+
+            DbContextOptions? tempOptions = BuildTemporaryDbContextOptions(
+                dbContextType,
+                providerName,
+                connectionString,
+                logger);
+
+            if (tempOptions is null)
+            {
+                continue;
+            }
+
+            DbContext? candidate = InstantiateDbContextWithOptions(
+                serviceProvider,
+                dbContextType,
+                tempOptions,
+                logger);
+
+            if (candidate is null)
+            {
+                continue;
+            }
+
             try
             {
-                foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
-                {
-                    Type clrType = entityType.ClrType;
-                    if (entityType.IsOwned() || entitiesByClrType.ContainsKey(clrType))
-                    {
-                        continue;
-                    }
-
-                    StoreObjectIdentifier? tableId = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table);
-                    List<MDbColumnConstraintDescriptor> columns = [];
-
-                    foreach (IProperty prop in entityType.GetProperties())
-                    {
-                        string columnName = (tableId.HasValue ? prop.GetColumnName(tableId.Value) : null)
-                            ?? prop.GetColumnName()
-                            ?? prop.Name;
-
-                        columns.Add(new MDbColumnConstraintDescriptor
-                        {
-                            PropertyName = prop.Name,
-                            ColumnName = columnName,
-                            IsNullable = prop.IsNullable,
-                            MaxLength = prop.GetMaxLength(),
-                            IsPrimaryKey = prop.IsPrimaryKey()
-                        });
-                    }
-
-                    bool isTenantScoped = IsEntityTenantScoped(clrType);
-                    entitiesByClrType[clrType] = new EfEntityModelEntry(
-                        clrType,
-                        NormalizeEntityStem(clrType.Name),
-                        isTenantScoped,
-                        columns);
-                }
+                // Verify that Model compiles cleanly under this relational provider before accepting it.
+                _ = candidate.Model.GetEntityTypes();
+                logger.LogInformation(
+                    "[ApiAnatomyScanner] Extracted EF Core model for {ContextType} using temporary read-only {ProviderName} fallback options.",
+                    dbContextType.FullName,
+                    providerName);
+                return candidate;
             }
             catch (Exception ex)
             {
-                logger.LogWarning(
+                logger.LogDebug(
                     ex,
-                    "[ApiAnatomyScanner] Failed reading EF Core model from {ContextType}: {Message}",
-                    dbContext.GetType().FullName,
+                    "[ApiAnatomyScanner] Temporary {ProviderName} model inspection failed for {ContextType}: {Message}",
+                    providerName,
+                    dbContextType.FullName,
                     ex.Message);
+                try
+                {
+                    candidate.Dispose();
+                }
+                catch (Exception disposeEx)
+                {
+                    logger.LogDebug(
+                        disposeEx,
+                        "[ApiAnatomyScanner] Ignoring dispose failure on rejected fallback DbContext {ContextType}: {Message}",
+                        dbContextType.FullName,
+                        disposeEx.Message);
+                }
             }
         }
 
-        return [.. entitiesByClrType.Values];
+        return null;
+    }
+
+    private static DbContextOptions? BuildTemporaryDbContextOptions(
+        Type dbContextType,
+        string providerName,
+        string connectionString,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        try
+        {
+            Type builderType = typeof(DbContextOptionsBuilder<>).MakeGenericType(dbContextType);
+            if (Activator.CreateInstance(builderType) is not DbContextOptionsBuilder optionsBuilder)
+            {
+                return null;
+            }
+
+            if (string.Equals(providerName, "Sqlite", StringComparison.OrdinalIgnoreCase))
+            {
+                optionsBuilder.UseSqlite(connectionString);
+                return optionsBuilder.Options;
+            }
+
+            MethodInfo? providerExtension = SecurityDatabaseProviderHelper.FindRelationalUseExtension(providerName);
+            if (providerExtension is null)
+            {
+                return null;
+            }
+
+            ParameterInfo[] parameters = providerExtension.GetParameters();
+            object?[] invokeArgs = new object?[parameters.Length];
+            invokeArgs[0] = optionsBuilder;
+            invokeArgs[1] = connectionString;
+            for (int i = 2; i < parameters.Length; i++)
+            {
+                invokeArgs[i] = parameters[i].HasDefaultValue ? parameters[i].DefaultValue : null;
+            }
+
+            providerExtension.Invoke(null, invokeArgs);
+            return optionsBuilder.Options;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Could not construct temporary {ProviderName} DbContextOptions for {ContextType}: {Message}",
+                providerName,
+                dbContextType.FullName,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private static DbContext? InstantiateDbContextWithOptions(
+        IServiceProvider serviceProvider,
+        Type dbContextType,
+        DbContextOptions options,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        try
+        {
+            if (ActivatorUtilities.CreateInstance(serviceProvider, dbContextType, options) is DbContext created)
+            {
+                return created;
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] ActivatorUtilities fallback instantiation failed for {ContextType}; trying direct constructor binding: {Message}",
+                dbContextType.FullName,
+                ex.Message);
+        }
+
+        // Secondary constructor fallback for DbContexts whose secondary DI parameters (e.g. tenant info or
+        // optional event dispatchers) cannot be resolved outside a full request/message scope.
+        ConstructorInfo[] constructors = dbContextType
+            .GetConstructors(BindingFlags.Public | BindingFlags.Instance)
+            .OrderBy(static c => c.GetParameters().Length)
+            .ToArray();
+
+        foreach (ConstructorInfo ctor in constructors)
+        {
+            ParameterInfo[] parameters = ctor.GetParameters();
+            object?[] args = new object?[parameters.Length];
+            bool matchedOptions = false;
+
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                Type paramType = parameters[i].ParameterType;
+                if (typeof(DbContextOptions).IsAssignableFrom(paramType) && paramType.IsInstanceOfType(options))
+                {
+                    args[i] = options;
+                    matchedOptions = true;
+                    continue;
+                }
+
+                try
+                {
+                    object? resolved = serviceProvider.GetService(paramType);
+                    if (resolved is not null)
+                    {
+                        args[i] = resolved;
+                        continue;
+                    }
+                }
+                catch (Exception resolveEx)
+                {
+                    logger.LogDebug(
+                        resolveEx,
+                        "[ApiAnatomyScanner] Optional constructor parameter '{ParamName}' ({ParamType}) on {ContextType} could not be resolved; using default value.",
+                        parameters[i].Name,
+                        paramType.FullName,
+                        dbContextType.FullName);
+                }
+
+                args[i] = parameters[i].HasDefaultValue
+                    ? parameters[i].DefaultValue
+                    : (paramType.IsValueType ? Activator.CreateInstance(paramType) : null);
+            }
+
+            if (!matchedOptions && parameters.Length > 0)
+            {
+                continue;
+            }
+
+            try
+            {
+                if (ctor.Invoke(args) is DbContext instance)
+                {
+                    return instance;
+                }
+            }
+            catch (Exception ctorEx)
+            {
+                logger.LogDebug(
+                    ctorEx,
+                    "[ApiAnatomyScanner] Direct constructor invocation failed for {ContextType} ({ParamCount} params): {Message}",
+                    dbContextType.FullName,
+                    parameters.Length,
+                    ctorEx.Message);
+            }
+        }
+
+        return null;
     }
 
     private static EfEntityModelEntry? CorrelateEfEntity(
