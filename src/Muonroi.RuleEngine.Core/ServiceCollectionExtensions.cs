@@ -11,6 +11,10 @@ public static class ServiceCollectionExtensions
         services.AddScoped(typeof(RuleOrchestrator<>));
         services.AddScoped(typeof(IRuleFactory<>), typeof(DefaultRuleFactory<>));
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IUiEngineManifestContributor, RuleFlowManifestContributor>());
+        // Singleton so idempotency keys dedupe across requests/scopes.
+        // TryAdd: a host-registered shared store (DB/Redis) wins.
+        services.TryAddSingleton<IRuleIdempotencyStore, InMemoryRuleIdempotencyStore>();
+        services.AddOptions<MRuleEngineOptions>();
         if (configure != null)
         {
             services.Configure(configure);

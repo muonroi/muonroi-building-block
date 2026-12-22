@@ -1,3 +1,5 @@
+using Muonroi.RuleEngine.Abstractions.Execution;
+
 namespace Muonroi.RuleEngine.DecisionTable;
 
 /// <summary>
@@ -18,4 +20,10 @@ public sealed class DecisionTableEngineOptions
     public string Schema { get; set; } = "dbo";
     /// <summary>Automatically migrates or creates the database on startup.</summary>
     public bool AutoMigrateDatabase { get; set; } = true;
+    /// <summary>
+    /// Resource limits for table execution (timeout, max cell steps, max
+    /// input facts, max expression length). <c>null</c> applies
+    /// <see cref="RuleExecutionLimits.Default"/>.
+    /// </summary>
+    public RuleExecutionLimits? ExecutionLimits { get; set; }
 }

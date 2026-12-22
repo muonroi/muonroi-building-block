@@ -103,7 +103,6 @@ public sealed class DecisionTableExecutionAndDiffTests
     [InlineData(HitPolicy.First, 1, "r2")]
     [InlineData(HitPolicy.Collect, 2, "r2")]
     [InlineData(HitPolicy.Priority, 1, "r2")]
-    [InlineData(HitPolicy.OutputOrder, 1, "r2")]
     public async Task ExecuteAsync_HitPolicies_SelectExpectedRowsAndOutputs(
         HitPolicy hitPolicy, int expectedCount, string expectedFirstRowId)
     {

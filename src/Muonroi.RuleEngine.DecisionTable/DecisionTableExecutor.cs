@@ -1,14 +1,31 @@
+using Muonroi.RuleEngine.Abstractions.Execution;
+using Muonroi.RuleEngine.Abstractions.Exceptions;
+
 namespace Muonroi.RuleEngine.DecisionTable;
 
 /// <summary>
-/// Executes a decision table against a set of input facts.
+/// Executes a decision table against a set of input facts, applying the
+/// table's DMN hit policy to the matched rows.
 /// </summary>
 /// <param name="feelEvaluator">Optional FEEL evaluator for input expressions.</param>
-public sealed class DecisionTableExecutor(IFeelCellEvaluator? feelEvaluator = null)
+/// <param name="limits">
+/// Optional resource limits (timeout, max cell-evaluation steps, max input
+/// facts, max expression length). Takes precedence over
+/// <see cref="DecisionTableEngineOptions.ExecutionLimits"/>; when neither is
+/// supplied, <see cref="RuleExecutionLimits.Default"/> applies.
+/// </param>
+/// <param name="options">Optional engine options carrying configured limits.</param>
+public sealed class DecisionTableExecutor(
+    IFeelCellEvaluator? feelEvaluator = null,
+    RuleExecutionLimits? limits = null,
+    IOptions<DecisionTableEngineOptions>? options = null)
     : IDecisionTableExecutor, IDecisionExecutor<DecisionTableExecutionRequest>
 {
     private readonly IFeelCellEvaluator _feelEvaluator =
         feelEvaluator ?? new FullFeelCellEvaluator(new SimplifiedFeelCellEvaluator());
+
+    private readonly RuleExecutionLimits _limits =
+        limits ?? options?.Value.ExecutionLimits ?? RuleExecutionLimits.Default;
 
     /// <inheritdoc/>
     public string Source => "Muonroi.RuleEngine.DecisionTable.DecisionTableExecutor";
@@ -20,6 +37,14 @@ public sealed class DecisionTableExecutor(IFeelCellEvaluator? feelEvaluator = nu
     /// <param name="inputFacts">Input facts keyed by column name.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Execution result containing matches and outputs.</returns>
+    /// <exception cref="RuleExecutionLimitExceededException">
+    /// A configured resource limit (timeout, steps, facts, expression length) was exceeded.
+    /// </exception>
+    /// <remarks>
+    /// Hit-policy violations (UNIQUE/ANY with conflicting matches, Collect
+    /// aggregation over non-numeric outputs, unknown policy value) throw via
+    /// <c>MGuard.State</c>, consistent with the existing UNIQUE behaviour.
+    /// </remarks>
     public Task<DecisionTableExecutionResult> ExecuteAsync(
         DecisionTableModel table,
         IReadOnlyDictionary<string, object?> inputFacts,
@@ -92,15 +117,25 @@ public sealed class DecisionTableExecutor(IFeelCellEvaluator? feelEvaluator = nu
         MGuard.NotNull(table);
         MGuard.NotNull(inputFacts);
         cancellationToken.ThrowIfCancellationRequested();
+        _limits.Validate();
+
+        if (_limits.MaxFacts is { } maxFacts && inputFacts.Count > maxFacts)
+        {
+            throw new RuleExecutionLimitExceededException(
+                RuleExecutionLimitKind.MaxFacts, maxFacts.ToString(CultureInfo.InvariantCulture),
+                inputFacts.Count.ToString(CultureInfo.InvariantCulture));
+        }
 
         DateTimeOffset startedAt = DateTimeOffset.UtcNow;
         Stopwatch stopwatch = Stopwatch.StartNew();
         List<RowEvaluation> evaluations = [];
+        StepCounter steps = new(_limits, stopwatch);
         List<(DecisionTableRow Row, IReadOnlyDictionary<string, object?> Outputs)> matchedRows = [];
 
         foreach (DecisionTableRow row in table.Rows.OrderBy(x => x.Order))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            steps.CheckTimeout();
             if (!row.IsEnabled)
             {
                 if (collectTrace)
@@ -115,8 +150,9 @@ public sealed class DecisionTableExecutor(IFeelCellEvaluator? feelEvaluator = nu
             DateTimeOffset rowStartedAt = DateTimeOffset.UtcNow;
             Stopwatch rowStopwatch = Stopwatch.StartNew();
             List<ConditionEvaluation> conditions = [];
-            bool matched = IsMatch(table, row, inputFacts, collectTrace ? conditions : null);
-            IReadOnlyDictionary<string, object?>? outputs = matched ? BuildOutputs(table, row, inputFacts) : null;
+            bool matched = IsMatch(table, row, inputFacts, steps, collectTrace ? conditions : null);
+            IReadOnlyDictionary<string, object?>? outputs =
+                matched ? BuildOutputs(table, row, inputFacts, steps) : null;
             rowStopwatch.Stop();
             if (matched)
             {
@@ -130,24 +166,20 @@ public sealed class DecisionTableExecutor(IFeelCellEvaluator? feelEvaluator = nu
             }
         }
 
-        IReadOnlyList<(DecisionTableRow Row, IReadOnlyDictionary<string, object?> Outputs)> selected =
-            SelectByHitPolicy(table.HitPolicy, matchedRows);
+        (IReadOnlyList<string> matchedRowIds, IReadOnlyList<DecisionTableOutputRow> selectedOutputs) =
+            SelectByHitPolicy(table, matchedRows);
 
         stopwatch.Stop();
 
         return new DecisionTableExecutionResult
         {
-            Matched = selected.Count > 0,
+            Matched = matchedRowIds.Count > 0,
             HitPolicy = table.HitPolicy,
             EvaluationTime = stopwatch.Elapsed,
-            MatchedRowIds = [.. selected.Select(x => x.Row.Id)],
-            Outputs = [.. selected.Select(x => new DecisionTableOutputRow
-            {
-                RowId = x.Row.Id,
-                Outputs = x.Outputs
-            })],
+            MatchedRowIds = matchedRowIds,
+            Outputs = selectedOutputs,
             Trace = collectTrace
-                ? BuildTrace(table, inputFacts, evaluations, selected, startedAt, stopwatch.Elapsed)
+                ? BuildTrace(table, inputFacts, evaluations, matchedRowIds, selectedOutputs, startedAt, stopwatch.Elapsed)
                 : null
         };
     }
@@ -156,20 +188,21 @@ public sealed class DecisionTableExecutor(IFeelCellEvaluator? feelEvaluator = nu
         DecisionTableModel table,
         IReadOnlyDictionary<string, object?> inputFacts,
         List<RowEvaluation> evaluations,
-        IReadOnlyList<(DecisionTableRow Row, IReadOnlyDictionary<string, object?> Outputs)> selected,
+        IReadOnlyList<string> matchedRowIds,
+        IReadOnlyList<DecisionTableOutputRow> selectedOutputs,
         DateTimeOffset startedAt,
         TimeSpan duration)
     {
-        HashSet<DecisionTableRow> selectedRows = new(ReferenceEqualityComparer.Instance);
-        foreach ((DecisionTableRow row, _) in selected)
-        {
-            selectedRows.Add(row);
-        }
+        // Aggregation hit policies return one synthetic output row while
+        // MatchedRowIds lists every contributing row; a row node is
+        // "selected" when its id contributed, and root changes reflect the
+        // final (possibly aggregated) outputs.
+        HashSet<string> selectedRowIds = new(matchedRowIds, StringComparer.Ordinal);
 
         Dictionary<string, object?> merged = new(inputFacts, StringComparer.OrdinalIgnoreCase);
-        foreach ((_, IReadOnlyDictionary<string, object?> outputs) in selected)
+        foreach (DecisionTableOutputRow outputRow in selectedOutputs)
         {
-            foreach ((string key, object? value) in outputs)
+            foreach ((string key, object? value) in outputRow.Outputs)
             {
                 merged[key] = value;
             }
@@ -180,9 +213,9 @@ public sealed class DecisionTableExecutor(IFeelCellEvaluator? feelEvaluator = nu
             Code = table.Id,
             Name = table.Name,
             Kind = TraceNodeKind.DecisionTable,
-            Outcome = selected.Count > 0 ? TraceOutcome.Applied : TraceOutcome.NotApplied,
-            Reason = selected.Count > 0
-                ? $"Hit policy {table.HitPolicy} selected row(s): {string.Join(", ", selected.Select(x => x.Row.Id))}."
+            Outcome = matchedRowIds.Count > 0 ? TraceOutcome.Applied : TraceOutcome.NotApplied,
+            Reason = matchedRowIds.Count > 0
+                ? $"Hit policy {table.HitPolicy} selected row(s): {string.Join(", ", matchedRowIds)}."
                 : "No row matched.",
             StartedAt = startedAt,
             Duration = duration,
@@ -193,7 +226,7 @@ public sealed class DecisionTableExecutor(IFeelCellEvaluator? feelEvaluator = nu
 
         foreach (RowEvaluation evaluation in evaluations)
         {
-            root.AddChild(BuildRowNode(table, inputFacts, evaluation, selectedRows.Contains(evaluation.Row)));
+            root.AddChild(BuildRowNode(table, inputFacts, evaluation, selectedRowIds.Contains(evaluation.Row.Id)));
         }
 
         return new DecisionTrace
@@ -296,6 +329,7 @@ public sealed class DecisionTableExecutor(IFeelCellEvaluator? feelEvaluator = nu
         DecisionTableModel table,
         DecisionTableRow row,
         IReadOnlyDictionary<string, object?> inputFacts,
+        StepCounter steps,
         List<ConditionEvaluation>? conditions)
     {
         int count = Math.Min(row.InputCells.Count, table.InputColumns.Count);
@@ -303,6 +337,7 @@ public sealed class DecisionTableExecutor(IFeelCellEvaluator? feelEvaluator = nu
         {
             DecisionTableColumn column = table.InputColumns[i];
             DecisionTableCell cell = row.InputCells[i];
+            steps.Step(cell.Expression);
             inputFacts.TryGetValue(column.Name, out object? actual);
             bool matched = _feelEvaluator.Evaluate(cell.Expression, actual, column.DataType);
             conditions?.Add(new ConditionEvaluation(column.Name, cell.Expression, actual, matched));
@@ -318,7 +353,8 @@ public sealed class DecisionTableExecutor(IFeelCellEvaluator? feelEvaluator = nu
     private static IReadOnlyDictionary<string, object?> BuildOutputs(
         DecisionTableModel table,
         DecisionTableRow row,
-        IReadOnlyDictionary<string, object?> inputFacts)
+        IReadOnlyDictionary<string, object?> inputFacts,
+        StepCounter steps)
     {
         Dictionary<string, object?> variables = new(inputFacts, StringComparer.OrdinalIgnoreCase);
         Dictionary<string, object?> outputs = new(StringComparer.OrdinalIgnoreCase);
@@ -327,6 +363,7 @@ public sealed class DecisionTableExecutor(IFeelCellEvaluator? feelEvaluator = nu
         {
             DecisionTableColumn column = table.OutputColumns[i];
             DecisionTableCell cell = row.OutputCells[i];
+            steps.Step(cell.Expression);
             object? value = DecisionTableExpressionEvaluator.EvaluateOutput(cell.Expression, variables, column.DataType);
             outputs[column.Name] = value;
             variables[column.Name] = value;
@@ -335,28 +372,200 @@ public sealed class DecisionTableExecutor(IFeelCellEvaluator? feelEvaluator = nu
         return outputs;
     }
 
-    private static IReadOnlyList<(DecisionTableRow Row, IReadOnlyDictionary<string, object?> Outputs)> SelectByHitPolicy(
-        HitPolicy hitPolicy,
-        IReadOnlyList<(DecisionTableRow Row, IReadOnlyDictionary<string, object?> Outputs)> matches)
+    /// <summary>
+    /// Applies the DMN hit policy. Aggregation policies return one synthetic
+    /// output row (empty <see cref="DecisionTableOutputRow.RowId"/>) while
+    /// <c>MatchedRowIds</c> still lists every contributing row, so callers
+    /// can audit which rules fed the amount.
+    /// </summary>
+    private static (IReadOnlyList<string> MatchedRowIds, IReadOnlyList<DecisionTableOutputRow> Outputs)
+        SelectByHitPolicy(
+            DecisionTableModel table,
+            IReadOnlyList<(DecisionTableRow Row, IReadOnlyDictionary<string, object?> Outputs)> matches)
     {
         if (matches.Count == 0)
         {
-            return [];
+            return ([], []);
         }
 
-        if (hitPolicy == HitPolicy.Unique)
+        switch (table.HitPolicy)
         {
-            MGuard.State(matches.Count <= 1, $"Hit policy '{HitPolicy.Unique}' requires a single match, but found {matches.Count}.");
+            case HitPolicy.First:
+            case HitPolicy.Priority:
+                // Matches are already in ascending row Order, so the first is
+                // both FIRST and the highest-priority row. DMN PRIORITY ranks
+                // by output priority list; the model carries no such list, so
+                // row order is the priority order (documented limitation).
+                return Single(matches[0]);
+
+            case HitPolicy.Unique:
+                MGuard.State(
+                    matches.Count <= 1,
+                    $"Hit policy '{HitPolicy.Unique}' requires a single match, but found {matches.Count}.");
+                return Single(matches[0]);
+
+            case HitPolicy.Any:
+                for (int i = 1; i < matches.Count; i++)
+                {
+                    MGuard.State(
+                        OutputsEqual(matches[0].Outputs, matches[i].Outputs),
+                        $"Hit policy '{HitPolicy.Any}' requires identical outputs from all matches, " +
+                        $"but rows '{matches[0].Row.Id}' and '{matches[i].Row.Id}' differ.");
+                }
+
+                return Single(matches[0]);
+
+            case HitPolicy.Collect:
+            case HitPolicy.RuleOrder:
+                // Matches are collected in ascending row Order, which is
+                // exactly RULE ORDER; plain COLLECT keeps the same stable order.
+                return Many(matches);
+
+            case HitPolicy.OutputOrder:
+                return Many([.. matches
+                    .OrderBy(x => x, Comparer<(DecisionTableRow Row, IReadOnlyDictionary<string, object?> Outputs)>
+                        .Create((a, b) => CompareByOutputs(table, a, b)))]);
+
+            case HitPolicy.CollectSum:
+            case HitPolicy.CollectMin:
+            case HitPolicy.CollectMax:
+            case HitPolicy.CollectCount:
+                return Aggregate(table, matches);
+
+            default:
+                MGuard.State(false, $"Unknown hit policy '{table.HitPolicy}'.");
+                return Single(matches[0]); // unreachable: MGuard.State(false, ...) always throws
+        }
+    }
+
+    private static (IReadOnlyList<string>, IReadOnlyList<DecisionTableOutputRow>) Single(
+        (DecisionTableRow Row, IReadOnlyDictionary<string, object?> Outputs) match) =>
+        ([match.Row.Id], [new DecisionTableOutputRow { RowId = match.Row.Id, Outputs = match.Outputs }]);
+
+    private static (IReadOnlyList<string>, IReadOnlyList<DecisionTableOutputRow>) Many(
+        IReadOnlyList<(DecisionTableRow Row, IReadOnlyDictionary<string, object?> Outputs)> matches) =>
+        ([.. matches.Select(x => x.Row.Id)],
+         [.. matches.Select(x => new DecisionTableOutputRow { RowId = x.Row.Id, Outputs = x.Outputs })]);
+
+    private static (IReadOnlyList<string>, IReadOnlyList<DecisionTableOutputRow>) Aggregate(
+        DecisionTableModel table,
+        IReadOnlyList<(DecisionTableRow Row, IReadOnlyDictionary<string, object?> Outputs)> matches)
+    {
+        Dictionary<string, object?> aggregated = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (DecisionTableColumn column in table.OutputColumns)
+        {
+            if (table.HitPolicy == HitPolicy.CollectCount)
+            {
+                aggregated[column.Name] = matches.Count;
+                continue;
+            }
+
+            decimal? acc = null;
+            foreach ((DecisionTableRow row, IReadOnlyDictionary<string, object?> outputs) in matches)
+            {
+                outputs.TryGetValue(column.Name, out object? raw);
+                bool numeric = RuleNumericValue.TryToDecimal(raw, out decimal value);
+                MGuard.State(
+                    numeric,
+                    $"Hit policy '{table.HitPolicy}' can only aggregate numeric outputs, " +
+                    $"but column '{column.Name}' produced '{raw ?? "<null>"}' in row '{row.Id}'.");
+
+                acc = acc is null
+                    ? value
+                    : table.HitPolicy switch
+                    {
+                        HitPolicy.CollectSum => acc.Value + value,
+                        HitPolicy.CollectMin => Math.Min(acc.Value, value),
+                        _ => Math.Max(acc.Value, value)
+                    };
+            }
+
+            aggregated[column.Name] = acc;
         }
 
-        return hitPolicy switch
+        return ([.. matches.Select(x => x.Row.Id)],
+                [new DecisionTableOutputRow { RowId = string.Empty, Outputs = aggregated }]);
+    }
+
+    private static bool OutputsEqual(
+        IReadOnlyDictionary<string, object?> left,
+        IReadOnlyDictionary<string, object?> right)
+    {
+        if (left.Count != right.Count)
         {
-            HitPolicy.First => [matches[0]],
-            HitPolicy.Unique => [matches[0]],
-            HitPolicy.Collect => [.. matches],
-            HitPolicy.Priority => [matches.OrderBy(x => x.Row.Order).First()],
-            _ => [matches[0]]
-        };
+            return false;
+        }
+
+        foreach ((string key, object? value) in left)
+        {
+            if (!right.TryGetValue(key, out object? other) || !RuleNumericValue.ValuesEqual(value, other))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static int CompareByOutputs(
+        DecisionTableModel table,
+        (DecisionTableRow Row, IReadOnlyDictionary<string, object?> Outputs) a,
+        (DecisionTableRow Row, IReadOnlyDictionary<string, object?> Outputs) b)
+    {
+        foreach (DecisionTableColumn column in table.OutputColumns)
+        {
+            a.Outputs.TryGetValue(column.Name, out object? av);
+            b.Outputs.TryGetValue(column.Name, out object? bv);
+            int cmp = RuleNumericValue.CompareValues(av, bv);
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+        }
+
+        // Stable, deterministic tie-break: rule order.
+        return a.Row.Order.CompareTo(b.Row.Order);
+    }
+
+    /// <summary>Counts cell evaluations and enforces step/expression/timeout limits.</summary>
+    private sealed class StepCounter(RuleExecutionLimits limits, Stopwatch stopwatch)
+    {
+        private int _steps;
+
+        public void Step(string? expression)
+        {
+            if (limits.MaxExpressionLength is { } maxLength && expression is { Length: > 0 } &&
+                expression.Length > maxLength)
+            {
+                throw new RuleExecutionLimitExceededException(
+                    RuleExecutionLimitKind.MaxExpressionLength,
+                    maxLength.ToString(CultureInfo.InvariantCulture),
+                    expression.Length.ToString(CultureInfo.InvariantCulture));
+            }
+
+            _steps++;
+            if (limits.MaxSteps is { } maxSteps && _steps > maxSteps)
+            {
+                throw new RuleExecutionLimitExceededException(
+                    RuleExecutionLimitKind.MaxSteps,
+                    maxSteps.ToString(CultureInfo.InvariantCulture),
+                    _steps.ToString(CultureInfo.InvariantCulture));
+            }
+
+            CheckTimeout();
+        }
+
+        public void CheckTimeout()
+        {
+            if (limits.Timeout is { } timeout && stopwatch.Elapsed > timeout)
+            {
+                throw new RuleExecutionLimitExceededException(
+                    RuleExecutionLimitKind.Timeout,
+                    timeout.ToString(),
+                    stopwatch.Elapsed.ToString());
+            }
+        }
     }
 
     private sealed record ConditionEvaluation(string ColumnName, string Expression, object? Actual, bool Matched);
