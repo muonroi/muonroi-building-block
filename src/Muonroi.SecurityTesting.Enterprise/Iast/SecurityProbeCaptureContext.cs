@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Muonroi.SecurityTesting.Enterprise.Auth;
 
 namespace Muonroi.SecurityTesting.Enterprise.Iast;
@@ -64,6 +65,10 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         !_publishedMessages.IsEmpty ||
         !_scheduledJobs.IsEmpty;
 
+    private static readonly Regex ObservabilityAuditInsertRegex = new(
+        @"^\s*INSERT\s+INTO\s+[""`\[\s]*(?:[A-Za-z0-9_]+[""`\]\s]*\.\s*[""`\[\s]*)?(?:ApiLogs?|RequestLogs?|HttpLogs?|ObservabilityLogs?|ObservabilityEntit(?:y|ies)|GatewayLogs?|AccessLogs?|TelemetryLogs?)[""`\]\s]*\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     /// <summary>
     /// Records an executed SQL statement and classifies whether it mutates database state.
     /// </summary>
@@ -77,10 +82,15 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         }
 
         _executedSqlCommands.Enqueue(commandText);
-        if (isWriteCommand)
+        if (isWriteCommand && !IsPassiveObservabilityAuditInsert(commandText))
         {
             _executedWriteSqlCommands.Enqueue(commandText);
         }
+    }
+
+    private static bool IsPassiveObservabilityAuditInsert(string commandText)
+    {
+        return ObservabilityAuditInsertRegex.IsMatch(commandText);
     }
 
     /// <summary>

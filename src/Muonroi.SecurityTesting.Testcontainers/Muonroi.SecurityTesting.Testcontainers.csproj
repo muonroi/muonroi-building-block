@@ -5,6 +5,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageId>Muonroi.SecurityTesting.Testcontainers</PackageId>
+    <IsTestProject>false</IsTestProject>
+    <IsPackable>true</IsPackable>
     <Description>Optional Testcontainers PostgreSQL, SQL Server, and MySQL database container provider for Muonroi.SecurityTesting.</Description>
     <PackageLicenseFile></PackageLicenseFile>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>

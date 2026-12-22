@@ -434,6 +434,139 @@ public sealed class SecurityFindingReproducerWriter
             .ToDictionary(static g => g.Key, static g => g.First(), StringComparer.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// Builds a self-contained single-finding developer reproducer (both <c>curl</c> and <c>.http</c>)
+    /// for embedding directly inside the HTML executive report.
+    /// </summary>
+    internal ReproducerCardModel BuildSingleFindingReproducer(
+        MSecurityAuditReport report,
+        MSecurityFinding finding,
+        Dictionary<string, MApiSecurityEndpointNode> endpointsById,
+        string baseUrl = DefaultBaseUrl)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        ArgumentNullException.ThrowIfNull(finding);
+
+        string normalizedBaseUrl = NormalizeBaseUrl(baseUrl);
+        SecurityFlowTranscript? transcript = FindMatchingTranscript(report, finding);
+        IReadOnlyList<SecurityFlowStepRecord> flowSteps = ResolveTranscriptSteps(transcript);
+
+        if (transcript is not null && flowSteps.Count > 0)
+        {
+            StringBuilder httpSb = new();
+            StringBuilder curlSb = new();
+            httpSb.Append("# Multi-Step Chain: ").Append(SanitizeSingleLine(transcript.ChainName))
+                .Append(" | Seed: 0x").AppendLine(transcript.Seed.ToString("X16", CultureInfo.InvariantCulture));
+            curlSb.Append("# Multi-Step Chain: ").Append(SanitizeSingleLine(transcript.ChainName))
+                .Append(" | Seed: 0x").AppendLine(transcript.Seed.ToString("X16", CultureInfo.InvariantCulture));
+
+            for (int i = 0; i < flowSteps.Count; i++)
+            {
+                SecurityFlowStepRecord step = flowSteps[i];
+                string stepUrl = CombineBaseAndRelativeUrl(normalizedBaseUrl, step.RequestUri);
+                string label = string.IsNullOrWhiteSpace(step.ChainLabel) ? $"Step{i + 1}" : step.ChainLabel;
+                Dictionary<string, string> stepHeaders = BuildStepHeaders(step);
+
+                httpSb.Append("### Step ").Append(i + 1).Append('/').Append(flowSteps.Count)
+                    .Append(" [").Append(SanitizeSingleLine(label)).Append(" | Persona: ")
+                    .Append(step.Persona.ToString()).Append(" | Observed: HTTP ")
+                    .Append(step.StatusCode.ToString(CultureInfo.InvariantCulture)).AppendLine("]");
+                httpSb.Append(SanitizeSingleLine(step.Method)).Append(' ').AppendLine(stepUrl);
+                foreach (KeyValuePair<string, string> h in stepHeaders)
+                {
+                    httpSb.Append(h.Key).Append(": ").AppendLine(h.Value);
+                }
+
+                if (!string.IsNullOrWhiteSpace(step.RequestBody))
+                {
+                    httpSb.AppendLine();
+                    httpSb.AppendLine(step.RequestBody);
+                }
+
+                httpSb.AppendLine();
+
+                curlSb.Append("# Step ").Append(i + 1).Append(" (").Append(SanitizeSingleLine(label))
+                    .Append(" | ").Append(step.Persona.ToString()).Append(" => HTTP ")
+                    .Append(step.StatusCode.ToString(CultureInfo.InvariantCulture)).AppendLine(")");
+                curlSb.Append("curl -i -X ").Append(SanitizeSingleLine(step.Method)).Append(" '")
+                    .Append(EscapeSingleQuotes(stepUrl)).Append('\'');
+                foreach (KeyValuePair<string, string> h in stepHeaders)
+                {
+                    curlSb.Append(" \\\n  -H '").Append(EscapeSingleQuotes($"{h.Key}: {h.Value}")).Append('\'');
+                }
+
+                if (!string.IsNullOrWhiteSpace(step.RequestBody))
+                {
+                    curlSb.Append(" \\\n  -d '").Append(EscapeSingleQuotes(step.RequestBody)).Append('\'');
+                }
+
+                curlSb.AppendLine();
+                if (i + 1 < flowSteps.Count)
+                {
+                    curlSb.AppendLine();
+                }
+            }
+
+            string personas = string.Join(" -> ", flowSteps.Select(static s => s.Persona.ToString()).Distinct());
+            return new ReproducerCardModel(
+                CurlCommand: curlSb.ToString().TrimEnd(),
+                HttpRequest: httpSb.ToString().TrimEnd(),
+                PersonaLabel: personas,
+                IsMultiStep: true);
+        }
+
+        ReproducerRequestSpec spec = BuildRequestSpec(finding, endpointsById, normalizedBaseUrl);
+        StringBuilder singleHttp = new();
+        singleHttp.Append(spec.Method).Append(' ').AppendLine(spec.Url);
+        foreach (KeyValuePair<string, string> h in spec.Headers)
+        {
+            singleHttp.Append(h.Key).Append(": ").AppendLine(h.Value);
+        }
+
+        if (!string.IsNullOrEmpty(spec.JsonBody))
+        {
+            singleHttp.AppendLine();
+            singleHttp.AppendLine(spec.JsonBody);
+        }
+
+        StringBuilder singleCurl = new();
+        if (!string.IsNullOrWhiteSpace(spec.MultipartFileName))
+        {
+            singleCurl.Append("curl -i -X ").Append(spec.Method).Append(" '")
+                .Append(EscapeSingleQuotes(spec.Url)).Append('\'');
+            foreach (KeyValuePair<string, string> h in spec.Headers)
+            {
+                if (!string.Equals(h.Key, "Content-Type", StringComparison.OrdinalIgnoreCase))
+                {
+                    singleCurl.Append(" \\\n  -H '").Append(EscapeSingleQuotes($"{h.Key}: {h.Value}")).Append('\'');
+                }
+            }
+
+            string fieldName = string.IsNullOrWhiteSpace(spec.MultipartFieldName) ? "file" : spec.MultipartFieldName;
+            singleCurl.Append(" \\\n  -F '").Append(EscapeSingleQuotes($"{fieldName}=@probe.txt;filename={spec.MultipartFileName}")).Append('\'');
+        }
+        else
+        {
+            singleCurl.Append("curl -i -X ").Append(spec.Method).Append(" '")
+                .Append(EscapeSingleQuotes(spec.Url)).Append('\'');
+            foreach (KeyValuePair<string, string> h in spec.Headers)
+            {
+                singleCurl.Append(" \\\n  -H '").Append(EscapeSingleQuotes($"{h.Key}: {h.Value}")).Append('\'');
+            }
+
+            if (!string.IsNullOrEmpty(spec.JsonBody))
+            {
+                singleCurl.Append(" \\\n  -d '").Append(EscapeSingleQuotes(spec.JsonBody)).Append('\'');
+            }
+        }
+
+        return new ReproducerCardModel(
+            CurlCommand: singleCurl.ToString().TrimEnd(),
+            HttpRequest: singleHttp.ToString().TrimEnd(),
+            PersonaLabel: spec.PersonaLabel,
+            IsMultiStep: false);
+    }
+
     private static ReproducerRequestSpec BuildRequestSpec(
         MSecurityFinding finding,
         Dictionary<string, MApiSecurityEndpointNode> endpointsById,
@@ -442,29 +575,219 @@ public sealed class SecurityFindingReproducerWriter
         endpointsById.TryGetValue(finding.EndpointId ?? string.Empty, out MApiSecurityEndpointNode? endpoint);
 
         (string method, string routeTemplate) = ResolveMethodAndRoute(finding, endpoint);
-        string resolvedRoute = ResolveRoutePlaceholders(routeTemplate, endpoint);
-        if (!resolvedRoute.StartsWith('/'))
+        string evidence = finding.Evidence ?? string.Empty;
+
+        string? observedUri = ExtractEvidenceToken(evidence, "TargetUri=")
+            ?? ExtractEvidenceToken(evidence, "ProbeUrl=");
+
+        string resolvedRoute = !string.IsNullOrWhiteSpace(observedUri)
+            ? observedUri
+            : ResolveRoutePlaceholders(routeTemplate, endpoint);
+
+        // For MSEC106 taint findings where no explicit ProbeUrl was logged, inject the exact observed taint canary
+        // into matching route/query placeholders so the developer sees the exact input parameter that triggered it.
+        if (string.IsNullOrWhiteSpace(observedUri)
+            && string.Equals(finding.RuleId, MSecurityRuleIds.MSEC106, StringComparison.OrdinalIgnoreCase))
+        {
+            Match taintMatch = Regex.Match(evidence, @"__MUONROI_TAINT_([A-Za-z0-9_]+)__", RegexOptions.IgnoreCase);
+            if (taintMatch.Success)
+            {
+                string taintToken = taintMatch.Value;
+                string taintedParam = taintMatch.Groups[1].Value;
+                string replaced = RoutePlaceholderRegex.Replace(routeTemplate, m =>
+                {
+                    string pName = m.Groups[2].Value;
+                    string constraint = m.Groups[3].Success ? m.Groups[3].Value : string.Empty;
+                    if (string.Equals(pName, "version", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(pName, "apiVersion", StringComparison.OrdinalIgnoreCase)
+                        || constraint.Contains("apiVersion", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return "1";
+                    }
+
+                    if (string.Equals(pName, taintedParam, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return taintToken;
+                    }
+
+                    return "1";
+                });
+
+                resolvedRoute = replaced.Contains(taintToken, StringComparison.Ordinal)
+                    ? replaced
+                    : $"{resolvedRoute}{(resolvedRoute.Contains('?', StringComparison.Ordinal) ? "&" : "?")}{Uri.EscapeDataString(taintedParam)}={Uri.EscapeDataString(taintToken)}";
+            }
+        }
+
+        if (!resolvedRoute.StartsWith('/') && !resolvedRoute.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !resolvedRoute.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
         {
             resolvedRoute = "/" + resolvedRoute;
         }
 
-        string url = normalizedBaseUrl + resolvedRoute;
+        string url = CombineBaseAndRelativeUrl(normalizedBaseUrl, resolvedRoute);
 
         Dictionary<string, string> headers = new(StringComparer.OrdinalIgnoreCase)
         {
             ["Accept"] = "application/json"
         };
 
-        bool hasBody = BodyHttpMethods.Contains(method);
+        string? multipartFileName = ExtractEvidenceToken(evidence, "FileName=");
+        string? multipartFieldName = ExtractEvidenceToken(evidence, "FormField=");
+        bool isMultipart = !string.IsNullOrWhiteSpace(multipartFileName);
+
+        bool hasBody = BodyHttpMethods.Contains(method) && !isMultipart;
         if (hasBody)
         {
             headers["Content-Type"] = "application/json";
         }
+        else if (isMultipart)
+        {
+            headers["Content-Type"] = "multipart/form-data; boundary=----MuonroiProbeBoundary";
+        }
 
-        ApplyRuleSpecificHeaders(finding, headers);
-        string? jsonBody = hasBody ? BuildSampleJsonBody(finding, endpoint) : null;
+        string personaLabel = ApplyRuleSpecificHeadersAndPersona(finding, evidence, headers);
 
-        return new ReproducerRequestSpec(method, url, headers, jsonBody);
+        string? body = null;
+        if (isMultipart)
+        {
+            string field = string.IsNullOrWhiteSpace(multipartFieldName) ? "file" : multipartFieldName;
+            body = $"------MuonroiProbeBoundary\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{multipartFileName}\"\r\nContent-Type: text/plain\r\n\r\nmuonroi-traversal-probe\r\n------MuonroiProbeBoundary--";
+        }
+        else if (hasBody)
+        {
+            body = TryExtractEvidencePayload(evidence) ?? BuildSampleJsonBody(finding, endpoint);
+        }
+
+        return new ReproducerRequestSpec(method, url, headers, body, personaLabel, multipartFieldName, multipartFileName);
+    }
+
+    private static string? ExtractEvidenceToken(string evidence, string keyPrefix)
+    {
+        if (string.IsNullOrWhiteSpace(evidence))
+        {
+            return null;
+        }
+
+        int idx = evidence.IndexOf(keyPrefix, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            return null;
+        }
+
+        int start = idx + keyPrefix.Length;
+        int end = start;
+        while (end < evidence.Length && evidence[end] != ';' && evidence[end] != ',' && evidence[end] != '\r' && evidence[end] != '\n')
+        {
+            end++;
+        }
+
+        string value = evidence[start..end].Trim();
+        return string.IsNullOrWhiteSpace(value) ? null : value;
+    }
+
+    private static string? TryExtractEvidencePayload(string evidence)
+    {
+        if (string.IsNullOrWhiteSpace(evidence))
+        {
+            return null;
+        }
+
+        int payloadIdx = evidence.IndexOf("Payload=", StringComparison.OrdinalIgnoreCase);
+        if (payloadIdx >= 0)
+        {
+            string candidate = evidence[(payloadIdx + "Payload=".Length)..].Trim();
+            if (candidate.StartsWith('{') || candidate.StartsWith('['))
+            {
+                return candidate;
+            }
+        }
+
+        string? field = ExtractEvidenceToken(evidence, "Field=");
+        string? seedValue = ExtractEvidenceToken(evidence, "SeedValue=");
+        if (!string.IsNullOrWhiteSpace(field) && seedValue is not null)
+        {
+            Dictionary<string, object?> dict = new(StringComparer.Ordinal)
+            {
+                [ToCamelCase(field)] = seedValue
+            };
+            return JsonSerializer.Serialize(dict);
+        }
+
+        if (evidence.Contains("ProbeKind=DeepJsonNesting", StringComparison.OrdinalIgnoreCase))
+        {
+            return "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":\"... (128 levels nested JSON) ...\"}}}}}";
+        }
+
+        return null;
+    }
+
+    private static string ApplyRuleSpecificHeadersAndPersona(
+        MSecurityFinding finding,
+        string evidence,
+        Dictionary<string, string> headers)
+    {
+        string? observedPersona = ExtractEvidenceToken(evidence, "Persona=");
+        if (string.Equals(observedPersona, "Anonymous", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Anonymous (no Authorization header)";
+        }
+
+        if (string.Equals(observedPersona, "ExpiredToken", StringComparison.OrdinalIgnoreCase))
+        {
+            headers["Authorization"] = "Bearer <EXPIRED_JWT_TOKEN>";
+            return "ExpiredToken";
+        }
+
+        if (string.Equals(observedPersona, "TamperedAlgorithm", StringComparison.OrdinalIgnoreCase))
+        {
+            headers["Authorization"] = "Bearer <ALG_NONE_UNSIGNED_JWT>";
+            return "TamperedAlgorithm (alg: none)";
+        }
+
+        if (string.Equals(observedPersona, "RevokedToken", StringComparison.OrdinalIgnoreCase))
+        {
+            headers["Authorization"] = "Bearer <REVOKED_JWT_TOKEN>";
+            return "RevokedToken";
+        }
+
+        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC004, StringComparison.OrdinalIgnoreCase)
+            && ((finding.Message ?? string.Empty).Contains("Trace", StringComparison.OrdinalIgnoreCase)
+                || evidence.Contains("Trace", StringComparison.OrdinalIgnoreCase)))
+        {
+            headers["X-Muonroi-Trace"] = "deep";
+            return "Anonymous";
+        }
+
+        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC202, StringComparison.OrdinalIgnoreCase))
+        {
+            headers["Authorization"] = "Bearer <LOW_PRIVILEGE_USER_JWT>";
+            headers["X-Tenant-Id"] = "tenant-a";
+            return "InsufficientPermissionOrRole / IntraTenantNonOwner";
+        }
+
+        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC102, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC103, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC104, StringComparison.OrdinalIgnoreCase))
+        {
+            headers["Authorization"] = "Bearer <replace-with-test-token>";
+            headers["X-Tenant-Id"] = "tenant-b";
+            return observedPersona ?? "CrossTenant / InsufficientPermission";
+        }
+
+        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC203, StringComparison.OrdinalIgnoreCase))
+        {
+            headers["X-Webhook-Signature"] = "forged-hmac-signature";
+            headers["X-Webhook-Timestamp"] = "1577836800";
+            return "ForgedWebhookCaller";
+        }
+
+        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC001, StringComparison.OrdinalIgnoreCase))
+        {
+            return "Anonymous (no Authorization header)";
+        }
+
+        headers["Authorization"] = "Bearer <AUTHORIZED_USER_JWT>";
+        return observedPersona ?? "AuthorizedOwner";
     }
 
     private static (string Method, string RouteTemplate) ResolveMethodAndRoute(
@@ -518,6 +841,13 @@ public sealed class SecurityFindingReproducerWriter
         {
             string paramName = match.Groups[2].Value;
             string constraint = match.Groups[3].Success ? match.Groups[3].Value : string.Empty;
+            if (string.Equals(paramName, "version", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(paramName, "apiVersion", StringComparison.OrdinalIgnoreCase)
+                || constraint.Contains("apiVersion", StringComparison.OrdinalIgnoreCase))
+            {
+                return "1";
+            }
+
             routeParamTypes.TryGetValue(paramName, out string? paramType);
 
             if (constraint.Contains("guid", StringComparison.OrdinalIgnoreCase)
@@ -539,29 +869,6 @@ public sealed class SecurityFindingReproducerWriter
 
             return "1";
         });
-    }
-
-    private static void ApplyRuleSpecificHeaders(MSecurityFinding finding, Dictionary<string, string> headers)
-    {
-        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC004, StringComparison.OrdinalIgnoreCase)
-            && ((finding.Message ?? string.Empty).Contains("Trace", StringComparison.OrdinalIgnoreCase)
-                || (finding.Evidence ?? string.Empty).Contains("Trace", StringComparison.OrdinalIgnoreCase)))
-        {
-            headers["X-Muonroi-Trace"] = "deep";
-        }
-        else if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC102, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC103, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC104, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC202, StringComparison.OrdinalIgnoreCase))
-        {
-            headers["Authorization"] = "Bearer <replace-with-test-token>";
-            headers["X-Tenant-Id"] = "tenant-b";
-        }
-        else if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC203, StringComparison.OrdinalIgnoreCase))
-        {
-            headers["X-Webhook-Signature"] = "forged-hmac-signature";
-            headers["X-Webhook-Timestamp"] = "1577836800";
-        }
     }
 
     private static string BuildSampleJsonBody(MSecurityFinding finding, MApiSecurityEndpointNode? endpoint)
@@ -869,9 +1176,23 @@ public sealed class SecurityFindingReproducerWriter
         return headers;
     }
 
+    private static string EscapeSingleQuotes(string value)
+    {
+        return (value ?? string.Empty).Replace("'", "'\\''", StringComparison.Ordinal);
+    }
+
+    internal sealed record ReproducerCardModel(
+        string CurlCommand,
+        string HttpRequest,
+        string PersonaLabel,
+        bool IsMultiStep);
+
     private sealed record ReproducerRequestSpec(
         string Method,
         string Url,
         IReadOnlyDictionary<string, string> Headers,
-        string? JsonBody);
+        string? JsonBody,
+        string PersonaLabel = "AuthorizedOwner",
+        string? MultipartFieldName = null,
+        string? MultipartFileName = null);
 }

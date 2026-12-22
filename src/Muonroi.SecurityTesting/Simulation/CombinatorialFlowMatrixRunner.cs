@@ -1561,6 +1561,13 @@ public sealed class CombinatorialFlowMatrixRunner(
             string paramName = match.Groups[2].Value;
             string constraint = match.Groups[3].Success ? match.Groups[3].Value : string.Empty;
 
+            if (string.Equals(paramName, "version", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(paramName, "apiVersion", StringComparison.OrdinalIgnoreCase)
+                || constraint.Contains("apiVersion", StringComparison.OrdinalIgnoreCase))
+            {
+                return "1";
+            }
+
             if (namedOverride.HasValue
                 && string.Equals(paramName, namedOverride.Value.Name, StringComparison.OrdinalIgnoreCase))
             {

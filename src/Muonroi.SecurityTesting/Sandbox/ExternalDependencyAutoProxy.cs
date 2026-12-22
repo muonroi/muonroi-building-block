@@ -342,7 +342,14 @@ internal static class ExternalDependencyAutoVirtualizer
         "EvictSubscriber",
         "Consul",
         "KeyRotationBackgroundJob",
-        "RevocationCacheRefreshJob"
+        "RevocationCacheRefreshJob",
+        "SyncJob",
+        "RetentionJob",
+        "AutoCloseJob",
+        "AssignmentJob",
+        "PollingJob",
+        "CleanupJob",
+        "HeartbeatJob"
     ];
 
     private static readonly string[] ExternalInterfaceTokens =

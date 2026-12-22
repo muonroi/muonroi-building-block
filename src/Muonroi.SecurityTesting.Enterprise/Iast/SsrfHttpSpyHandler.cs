@@ -26,6 +26,7 @@ public sealed class SsrfHttpSpyStore
 {
     private readonly SecurityProbeCaptureContext? _captureContext;
     private readonly SandboxOutboundHttpSpy? _ossHttpSpy;
+    private readonly HashSet<string> _configuredDownstreamAuthorities;
     private readonly ConcurrentQueue<SsrfSinkHit> _hits = new();
     private readonly ConcurrentQueue<MSecurityFinding> _findings = new();
 
@@ -34,12 +35,15 @@ public sealed class SsrfHttpSpyStore
     /// </summary>
     /// <param name="captureContext">Optional ambient probe capture coordinator.</param>
     /// <param name="ossHttpSpy">Optional OSS outbound HTTP sandbox spy to mirror intercepted requests into.</param>
+    /// <param name="configuration">Optional host configuration used to distinguish static configured downstream service endpoints from user-injected SSRF targets.</param>
     public SsrfHttpSpyStore(
         SecurityProbeCaptureContext? captureContext = null,
-        SandboxOutboundHttpSpy? ossHttpSpy = null)
+        SandboxOutboundHttpSpy? ossHttpSpy = null,
+        IConfiguration? configuration = null)
     {
         _captureContext = captureContext;
         _ossHttpSpy = ossHttpSpy;
+        _configuredDownstreamAuthorities = ExtractConfiguredDownstreamAuthorities(configuration);
     }
 
     /// <summary>Gets all outbound HTTP requests intercepted by <see cref="SsrfHttpSpyHandler"/>.</summary>
@@ -113,16 +117,18 @@ public sealed class SsrfHttpSpyStore
         scope?.RecordFinding(finding);
     }
 
-    private static bool TryClassifySsrfTarget(Uri? uri, string rawUri, out string? reason)
+    private bool TryClassifySsrfTarget(Uri? uri, string rawUri, out string? reason)
     {
-        if (rawUri.Contains(DbCommandTaintInterceptor.TaintPrefix, StringComparison.OrdinalIgnoreCase))
-        {
-            reason = "URI contains unvalidated user taint canary token";
-            return true;
-        }
+        bool hasTaint = rawUri.Contains(DbCommandTaintInterceptor.TaintPrefix, StringComparison.OrdinalIgnoreCase);
 
         if (uri is null || !uri.IsAbsoluteUri)
         {
+            if (hasTaint)
+            {
+                reason = "URI contains unvalidated user taint canary token";
+                return true;
+            }
+
             reason = null;
             return false;
         }
@@ -134,12 +140,30 @@ public sealed class SsrfHttpSpyStore
             return false;
         }
 
-        if (string.Equals(host, "169.254.169.254", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(host, "metadata.google.internal", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(host, "100.100.100.200", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(host, "fd00:ec2::254", StringComparison.OrdinalIgnoreCase))
+        if (IsCloudMetadataHost(host))
         {
             reason = "Targets cloud instance metadata service";
+            return true;
+        }
+
+        // Configured downstream microservice BaseUrls (e.g. LlmApiConfigs:BaseUrl) legitimately receive
+        // forwarded query parameters (?search=..., ?category=...). Only flag when user taint flows into
+        // the outbound URL PATH (risking '../' path traversal to sibling internal/admin routes on that service).
+        if (_configuredDownstreamAuthorities.Contains(uri.Authority))
+        {
+            if (hasTaint && uri.AbsolutePath.Contains(DbCommandTaintInterceptor.TaintPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                reason = "Downstream path injection: unvalidated user input interpolated into internal service URL path";
+                return true;
+            }
+
+            reason = null;
+            return false;
+        }
+
+        if (hasTaint)
+        {
+            reason = "URI contains unvalidated user taint canary token";
             return true;
         }
 
@@ -159,6 +183,51 @@ public sealed class SsrfHttpSpyStore
 
         reason = null;
         return false;
+    }
+
+    private static bool IsHighConfidenceSsrf(string rawUri, Uri? uri)
+    {
+        if (rawUri.Contains(DbCommandTaintInterceptor.TaintPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return uri is not null && uri.IsAbsoluteUri && IsCloudMetadataHost(uri.DnsSafeHost);
+    }
+
+    private static bool IsCloudMetadataHost(string host)
+    {
+        return string.Equals(host, "169.254.169.254", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(host, "metadata.google.internal", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(host, "100.100.100.200", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(host, "fd00:ec2::254", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static HashSet<string> ExtractConfiguredDownstreamAuthorities(IConfiguration? configuration)
+    {
+        HashSet<string> authorities = new(StringComparer.OrdinalIgnoreCase);
+        if (configuration is null)
+        {
+            return authorities;
+        }
+
+        foreach (KeyValuePair<string, string?> kv in configuration.AsEnumerable())
+        {
+            if (string.IsNullOrWhiteSpace(kv.Value))
+            {
+                continue;
+            }
+
+            if (Uri.TryCreate(kv.Value.Trim(), UriKind.Absolute, out Uri? parsed)
+                && (string.Equals(parsed.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(parsed.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                && !IsCloudMetadataHost(parsed.DnsSafeHost))
+            {
+                authorities.Add(parsed.Authority);
+            }
+        }
+
+        return authorities;
     }
 
     private static bool IsPrivateOrLinkLocalIp(IPAddress ip)

@@ -951,6 +951,14 @@ internal static class EndpointPayloadSynthesizer
 
     private static string SynthesizeScalarString(string paramName, string? typeOrConstraint)
     {
+        if (string.Equals(paramName, "version", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(paramName, "apiVersion", StringComparison.OrdinalIgnoreCase) ||
+            (!string.IsNullOrWhiteSpace(typeOrConstraint) &&
+             typeOrConstraint.Contains("apiVersion", StringComparison.OrdinalIgnoreCase)))
+        {
+            return "1";
+        }
+
         if (!string.IsNullOrWhiteSpace(typeOrConstraint))
         {
             if (typeOrConstraint.Contains("guid", StringComparison.OrdinalIgnoreCase))

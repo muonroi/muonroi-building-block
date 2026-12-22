@@ -598,26 +598,38 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
         issuer = FirstNonEmpty(issuer, tokenInfo?.Issuer, cfg.DefaultJwtIssuer) ?? "muonroi-security-audit";
         audience = FirstNonEmpty(audience, tokenInfo?.Audience, cfg.DefaultJwtAudience) ?? "muonroi-security-audit";
 
-        // Priority 1: IRsaKeyStore in DI (holds active RSA private key + Kid).
+        // Priority 1: Respect explicit HS256 SymmetricSecurityKey configured on JwtBearerOptions
+        // when MTokenInfo explicitly disables RSA (UseRsa == false). Apps commonly register
+        // IRsaKeyStore unconditionally in DI even when running in HS256 symmetric mode, and signing
+        // with RSA + kid when JwtBearer validates a SymmetricSecurityKey causes IDX10503 failures.
+        if (bearerConfiguredKey is SymmetricSecurityKey symBearerKey &&
+            tokenInfo is not null &&
+            !tokenInfo.UseRsa)
+        {
+            return (issuer, audience, new SigningCredentials(symBearerKey, SecurityAlgorithms.HmacSha256));
+        }
+
+        // Priority 2: IRsaKeyStore in DI (holds active RSA private key + Kid for RS256 / IssuerSigningKeyResolver mode).
         IRsaKeyStore? rsaKeyStore = hostServices.GetService<IRsaKeyStore>();
         if (rsaKeyStore is not null)
         {
             return (issuer, audience, rsaKeyStore.GetCurrentSigningCredentials());
         }
 
-        // Priority 2: JwtBearerOptions signing key if symmetric or RSA with private parameters.
-        if (bearerConfiguredKey is SymmetricSecurityKey symBearerKey)
+        // Priority 2b: Explicit HS256 SymmetricSecurityKey on JwtBearerOptions when no IRsaKeyStore is registered.
+        if (bearerConfiguredKey is SymmetricSecurityKey fallbackSymBearerKey)
         {
-            return (issuer, audience, new SigningCredentials(symBearerKey, SecurityAlgorithms.HmacSha256));
+            return (issuer, audience, new SigningCredentials(fallbackSymBearerKey, SecurityAlgorithms.HmacSha256));
         }
 
+        // Priority 3: JwtBearerOptions RSA key with private parameters.
         if (bearerConfiguredKey is RsaSecurityKey rsaBearerKey &&
             rsaBearerKey.PrivateKeyStatus != PrivateKeyStatus.DoesNotExist)
         {
             return (issuer, audience, new SigningCredentials(rsaBearerKey, SecurityAlgorithms.RsaSha256));
         }
 
-        // Priority 3: MTokenInfo symmetric secret key.
+        // Priority 4: MTokenInfo symmetric secret key.
         if (!string.IsNullOrWhiteSpace(tokenInfo?.SymmetricSecretKey))
         {
             SymmetricSecurityKey symKey = new(Encoding.UTF8.GetBytes(tokenInfo.SymmetricSecretKey));

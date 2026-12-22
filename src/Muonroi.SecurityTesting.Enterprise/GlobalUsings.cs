@@ -36,6 +36,7 @@ global using Muonroi.Core.Abstractions.Constants;
 global using Muonroi.Core.Abstractions.Diagnostics;
 global using Muonroi.Core.Abstractions.Exceptions;
 global using Muonroi.Core.Abstractions.Guards;
+global using Muonroi.Core.Abstractions.Interfaces;
 global using Muonroi.Core.Abstractions.Models.Common;
 global using Muonroi.Core.Abstractions.SecurityTesting;
 global using Muonroi.Core.Abstractions.SeedWorks;

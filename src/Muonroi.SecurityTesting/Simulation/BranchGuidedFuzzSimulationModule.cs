@@ -482,8 +482,12 @@ public sealed class BranchGuidedFuzzSimulationModule(
 
         return RoutePlaceholderRegex.Replace(template, match =>
         {
+            string paramName = match.Groups[2].Value;
             string constraint = match.Groups[3].Value;
-            if (constraint.Contains("int", StringComparison.OrdinalIgnoreCase)
+            if (string.Equals(paramName, "version", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(paramName, "apiVersion", StringComparison.OrdinalIgnoreCase)
+                || constraint.Contains("apiVersion", StringComparison.OrdinalIgnoreCase)
+                || constraint.Contains("int", StringComparison.OrdinalIgnoreCase)
                 || constraint.Contains("long", StringComparison.OrdinalIgnoreCase))
             {
                 return "1";

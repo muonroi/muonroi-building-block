@@ -113,7 +113,37 @@ public static class EnterpriseSecurityServiceCollectionExtensions
         EnsureMessageRouterSpyActive(services);
         EnsureEventOutboxSpyActive(services);
         EnsureBackgroundJobSpyActive(services);
+        EnsurePersonaRefreshTokenValidatorActive(services);
         AttachDbContextInterceptorsAndRegistry(services);
+    }
+
+    private static void EnsurePersonaRefreshTokenValidatorActive(IServiceCollection services)
+    {
+        ServiceDescriptor? existing = services.LastOrDefault(static d => d.ServiceType == typeof(IRefreshTokenValidator));
+        if (existing is null || existing.ImplementationType == typeof(PersonaAwareRefreshTokenValidator))
+        {
+            return;
+        }
+
+        if (DecoratedDescriptors.TryGetValue(existing, out _))
+        {
+            return;
+        }
+
+        DecoratedDescriptors.Add(existing, DecoratedSentinel);
+        services.Remove(existing);
+        ServiceDescriptor wrapped = new(
+            typeof(IRefreshTokenValidator),
+            sp =>
+            {
+                IRefreshTokenValidator? inner = ResolveDescriptorInstance<IRefreshTokenValidator>(sp, existing);
+                IConfiguration configuration = sp.GetRequiredService<IConfiguration>();
+                IMLog<PersonaAwareRefreshTokenValidator>? logger = sp.GetService<IMLog<PersonaAwareRefreshTokenValidator>>();
+                return new PersonaAwareRefreshTokenValidator(inner, sp, configuration, logger);
+            },
+            existing.Lifetime);
+        DecoratedDescriptors.Add(wrapped, DecoratedSentinel);
+        services.Add(wrapped);
     }
 
     private static void EnsureSsrfHttpFilterActive(IServiceCollection services)

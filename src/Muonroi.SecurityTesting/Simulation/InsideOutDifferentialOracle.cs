@@ -530,7 +530,8 @@ public sealed class InsideOutDifferentialOracle(
                 if (clrType.IsAbstract
                     || clrType.IsValueType
                     || entityType.IsOwned()
-                    || typeof(IDictionary<string, object>).IsAssignableFrom(clrType))
+                    || typeof(IDictionary<string, object>).IsAssignableFrom(clrType)
+                    || IsPassiveObservabilityEntity(clrType.Name, entityType.GetTableName()))
                 {
                     continue;
                 }
@@ -705,6 +706,13 @@ public sealed class InsideOutDifferentialOracle(
         {
             string paramName = match.Groups[2].Value;
             string constraint = match.Groups[3].Success ? match.Groups[3].Value : string.Empty;
+            if (string.Equals(paramName, "version", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(paramName, "apiVersion", StringComparison.OrdinalIgnoreCase)
+                || constraint.Contains("apiVersion", StringComparison.OrdinalIgnoreCase))
+            {
+                return "1";
+            }
+
             routeParamTypes.TryGetValue(paramName, out string? paramType);
 
             if (useNonExistentId)
@@ -745,6 +753,33 @@ public sealed class InsideOutDifferentialOracle(
 
             return "1";
         });
+    }
+
+    private static bool IsPassiveObservabilityEntity(string clrTypeName, string? tableName)
+    {
+        return MatchesObservabilityName(clrTypeName)
+            || (!string.IsNullOrWhiteSpace(tableName) && MatchesObservabilityName(tableName));
+    }
+
+    private static bool MatchesObservabilityName(string name)
+    {
+        return name.Equals("ObservabilityEntity", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("ObservabilityLog", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("ObservabilityLogs", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("ApiLog", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("ApiLogs", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("ApiLogEntity", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("RequestLog", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("RequestLogs", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("RequestLogEntity", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("HttpLog", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("HttpLogs", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("GatewayLog", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("GatewayLogs", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("AccessLog", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("AccessLogs", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("TelemetryLog", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("TelemetryLogs", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string Truncate(string value, int maxLength)
