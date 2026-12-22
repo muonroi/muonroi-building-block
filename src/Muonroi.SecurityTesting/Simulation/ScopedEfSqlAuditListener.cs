@@ -57,6 +57,10 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         @"\bDELETE\s+(?:TOP\s*\([^)]*\)\s+)?FROM\s+(?:[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex ReplaceTableRegex = new(
+        @"\bREPLACE\s+INTO\s+(?:[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly Regex MergeTableRegex = new(
         @"\bMERGE\s+(?:TOP\s*\([^)]*\)\s+)?(?:INTO\s+)?(?:[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -64,23 +68,6 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
     private static readonly Regex FromTableRegex = new(
         @"\bFROM\s+(?:[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly string[] IgnoredTelemetryAndInboxTableTokens =
-    [
-        "ApiLog",
-        "Observability",
-        "AuditLog",
-        "__EFMigrationsHistory",
-        "Inbox",
-        "Outbox",
-        "ProcessedEvent",
-        "ProcessedMessage",
-        "Idempotency",
-        "DataProtectionKey",
-        "Hangfire",
-        "Quartz",
-        "QRTZ_"
-    ];
 
     private static int s_activeCaptureCount;
 
@@ -181,7 +168,8 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         return string.Equals(operation, "INSERT", StringComparison.OrdinalIgnoreCase)
             || string.Equals(operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
             || string.Equals(operation, "DELETE", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(operation, "MERGE", StringComparison.OrdinalIgnoreCase);
+            || string.Equals(operation, "MERGE", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(operation, "REPLACE", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static bool TryClassifySqlCommand(string sql, out string operation, out string tableName)
@@ -213,6 +201,14 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             {
                 operation = "INSERT";
                 tableName = NormalizeTableName(insertMatch.Groups[1].Value);
+                return true;
+            }
+
+            Match replaceMatch = ReplaceTableRegex.Match(stripped);
+            if (replaceMatch.Success)
+            {
+                operation = "REPLACE";
+                tableName = NormalizeTableName(replaceMatch.Groups[1].Value);
                 return true;
             }
 
@@ -294,22 +290,34 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         }
     }
 
-    internal static bool IsTelemetryOrInfrastructureTable(string tableName)
+    /// <summary>
+    /// Wave 15: delegates to <see cref="PassiveWriteTableClassifier"/> so EF/ADO.NET simulation
+    /// oracles exclude exactly the same log/audit/telemetry tables (including durable request
+    /// journals such as <c>SystemLogs</c>) as the Enterprise probe-capture oracle. An empty
+    /// table name keeps the historical simulation behaviour of "not a business table" (it only
+    /// occurs for reads without a parseable <c>FROM</c>); write classification always carries a
+    /// table name, and unparseable writes still count as substantive via the classifier.
+    /// </summary>
+    internal static bool IsTelemetryOrInfrastructureTable(
+        string tableName,
+        IEnumerable<string>? additionalPassivePatterns = null,
+        IEnumerable<string>? substantiveTableNames = null)
     {
-        if (string.IsNullOrWhiteSpace(tableName))
-        {
-            return true;
-        }
+        return string.IsNullOrWhiteSpace(tableName)
+            || PassiveWriteTableClassifier.IsPassiveTable(tableName, additionalPassivePatterns, substantiveTableNames);
+    }
 
-        foreach (string token in IgnoredTelemetryAndInboxTableTokens)
-        {
-            if (tableName.Contains(token, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
+    /// <summary>Wave 15: true when an observed command mutates substantive (non-log/audit/telemetry) state.</summary>
+    internal static bool IsSubstantiveWrite(
+        ObservedSqlCommand command,
+        IEnumerable<string>? additionalPassivePatterns = null,
+        IEnumerable<string>? substantiveTableNames = null)
+    {
+        return PassiveWriteTableClassifier.IsSubstantiveWriteOperation(
+            command.Operation,
+            command.TableName,
+            additionalPassivePatterns,
+            substantiveTableNames);
     }
 
     /// <summary>

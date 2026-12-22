@@ -510,9 +510,26 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             if (scope is not null)
             {
                 reportedRowsAffected = scope.ReportedRowsAffected;
-                foreach (string sql in scope.ExecutedWriteSqlCommands)
+
+                // Wave 15: passive log/audit/telemetry writes (SystemLogs, AuditLogs, ...) are
+                // captured separately by the scope; iterate both collections so AuditOnlyTables
+                // evidence is preserved while only substantive tables raise the write count.
+                string[] additionalPassivePatterns =
+                [
+                    .. _options.Value.AdditionalPassiveWriteTablePatterns,
+                    .. captureContext?.AdditionalPassiveWriteTablePatterns ?? []
+                ];
+                string[] substantiveTableNames =
+                [
+                    .. _options.Value.SubstantiveWriteTableNames,
+                    .. captureContext?.SubstantiveWriteTableNames ?? []
+                ];
+                IEnumerable<(string Sql, bool IsPassiveOnly)> observedWrites =
+                    scope.ExecutedWriteSqlCommands.Select(static sql => (sql, false))
+                        .Concat(scope.ExecutedPassiveWriteSqlCommands.Select(static sql => (sql, true)));
+                foreach ((string sql, bool isPassiveOnly) in observedWrites)
                 {
-                    if (sampleSqlWrites.Count < 2)
+                    if (sampleSqlWrites.Count < 2 && !isPassiveOnly)
                     {
                         sampleSqlWrites.Add(sql.Length > 140 ? sql[..140] + "..." : sql);
                     }
@@ -533,7 +550,10 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                             ? existing + 1
                             : 1;
 
-                        if (DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable(tableName))
+                        if (DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable(
+                                tableName,
+                                additionalPassivePatterns,
+                                substantiveTableNames))
                         {
                             probeAuditOnlyTables[tableName] = probeAuditOnlyTables.TryGetValue(tableName, out int auditExisting)
                                 ? auditExisting + 1

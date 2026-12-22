@@ -447,4 +447,22 @@ public sealed class MuonroiSecurityTestOptions
     /// Defaults to <see cref="MSecuritySeverity.Low"/> so <see cref="MSecuritySeverity.Info"/> advisories never block releases.
     /// </summary>
     public MSecuritySeverity MinimumBlockingSeverity { get; set; } = MSecuritySeverity.Low;
+
+    /// <summary>
+    /// Gets the list of additional table-name patterns (case-insensitive substrings, separators
+    /// ignored) whose writes are passive log/audit/telemetry journaling rather than substantive
+    /// mutations, on top of the built-in Wave 15 patterns (<c>SystemLogs</c>, <c>AuditLogs</c>,
+    /// <c>RequestLog*</c>, <c>Journal*</c>, telemetry/observability/inbox/outbox infrastructure,
+    /// ...). Use this when the application journals requests into a table with a bespoke name so
+    /// correctly rejected probes are not reported as DbWrites mutation leaks.
+    /// </summary>
+    public IList<string> AdditionalPassiveWriteTablePatterns { get; } = [];
+
+    /// <summary>
+    /// Gets the list of exact table names (case-insensitive, schema/quotes ignored) that must
+    /// always count as substantive domain state even when they match a built-in passive pattern
+    /// (for example an accounting <c>JournalEntries</c> table). These names win over both the
+    /// built-in patterns and <see cref="AdditionalPassiveWriteTablePatterns"/>.
+    /// </summary>
+    public IList<string> SubstantiveWriteTableNames { get; } = [];
 }

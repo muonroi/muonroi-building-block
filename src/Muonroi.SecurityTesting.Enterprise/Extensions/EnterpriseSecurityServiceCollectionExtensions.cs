@@ -6,6 +6,7 @@ using Muonroi.SecurityTesting.Enterprise.Iast.Probes;
 using Muonroi.SecurityTesting.Enterprise.License;
 using Muonroi.SecurityTesting.Enterprise.Options;
 using Muonroi.SecurityTesting.Enterprise.Scenarios;
+using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Sandbox;
 
 namespace Muonroi.SecurityTesting.Enterprise.Extensions;
@@ -66,7 +67,26 @@ public static class EnterpriseSecurityServiceCollectionExtensions
         services.TryAddSingleton<ISecurityAuthAdapter>(static sp => sp.GetRequiredService<PersonaTokenMinter>());
 
         // 2. Ambient probe capture & SQL taint interceptor.
-        services.TryAddSingleton<SecurityProbeCaptureContext>();
+        // Wave 15: merge passive log/audit table patterns from Enterprise + OSS options so the
+        // probe-capture oracle excludes the same journaling tables as every other oracle.
+        services.TryAddSingleton(static sp =>
+        {
+            EnterpriseSecurityAuditOptions enterpriseOptions =
+                sp.GetService<IOptions<EnterpriseSecurityAuditOptions>>()?.Value
+                ?? new EnterpriseSecurityAuditOptions();
+            MuonroiSecurityTestOptions? ossOptions = sp.GetService<MuonroiSecurityTestOptions>();
+            return new SecurityProbeCaptureContext(
+                additionalPassiveWriteTablePatterns:
+                [
+                    .. enterpriseOptions.AdditionalPassiveWriteTablePatterns,
+                    .. ossOptions?.AdditionalPassiveWriteTablePatterns ?? []
+                ],
+                substantiveWriteTableNames:
+                [
+                    .. enterpriseOptions.SubstantiveWriteTableNames,
+                    .. ossOptions?.SubstantiveWriteTableNames ?? []
+                ]);
+        });
         services.TryAddSingleton<DbCommandTaintInterceptor>();
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IInterceptor, DbCommandTaintInterceptor>(
             static sp => sp.GetRequiredService<DbCommandTaintInterceptor>()));

@@ -264,9 +264,12 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
 
                 CountSqlCommands(spoofSql, ref methodSqlReads, ref methodSqlWrites);
 
-                bool wroteBusinessData = spoofSql.Any(static s =>
-                    ScopedEfSqlAuditListener.IsWriteOperation(s.Operation)
-                    && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(s.TableName));
+                // Wave 15: passive log/audit/telemetry journaling (SystemLogs, ...) is not a mutation.
+                bool wroteBusinessData = spoofSql.Any(s =>
+                    ScopedEfSqlAuditListener.IsSubstantiveWrite(
+                        s,
+                        _options.AdditionalPassiveWriteTablePatterns,
+                        _options.SubstantiveWriteTableNames));
                 if (spoofOutcome.ReachedHandler && wroteBusinessData)
                 {
                     findings.Add(new MSecurityFinding
@@ -281,7 +284,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                         LocationMember = method.MethodName,
                         IsRuntimeFinding = true,
                         Message = $"Inbound gRPC method '{method.FullName}' accepted a mismatched cross-tenant metadata header ({spoofHeaderName}={context.TenantBId} with TenantA credentials) and mutated database state.",
-                        Evidence = $"Persona=TenantSpoof; GrpcPath={method.FullName}; SpoofHeader={spoofHeaderName}; SpoofedTenant={context.TenantBId}; GrpcStatus={spoofOutcome.GrpcStatus}; DbWrites={spoofSql.Count(static s => ScopedEfSqlAuditListener.IsWriteOperation(s.Operation))}; PayloadJson={{}}"
+                        Evidence = $"Persona=TenantSpoof; GrpcPath={method.FullName}; SpoofHeader={spoofHeaderName}; SpoofedTenant={context.TenantBId}; GrpcStatus={spoofOutcome.GrpcStatus}; DbWrites={spoofSql.Count(s => ScopedEfSqlAuditListener.IsSubstantiveWrite(s, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames))}; PayloadJson={{}}"
                     });
                 }
             }
@@ -815,7 +818,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         }
     }
 
-    private static void CountSqlCommands(List<ObservedSqlCommand> commands, ref int reads, ref int writes)
+    private void CountSqlCommands(List<ObservedSqlCommand> commands, ref int reads, ref int writes)
     {
         foreach (ObservedSqlCommand cmd in commands)
         {
@@ -823,8 +826,12 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             {
                 reads++;
             }
-            else if (ScopedEfSqlAuditListener.IsWriteOperation(cmd.Operation))
+            else if (ScopedEfSqlAuditListener.IsSubstantiveWrite(
+                         cmd,
+                         _options.AdditionalPassiveWriteTablePatterns,
+                         _options.SubstantiveWriteTableNames))
             {
+                // Wave 15: passive log/audit/telemetry writes do not count as DbWrites.
                 writes++;
             }
         }
