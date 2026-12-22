@@ -240,7 +240,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         CommandExecutedEventData eventData,
         int result)
     {
-        RecordExecutedWriteCommand(command, eventData.CommandId);
+        RecordExecutedWriteCommand(command, eventData.CommandId, rowsAffected: result);
         return base.NonQueryExecuted(command, eventData, result);
     }
 
@@ -251,7 +251,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         int result,
         CancellationToken cancellationToken = default)
     {
-        RecordExecutedWriteCommand(command, eventData.CommandId);
+        RecordExecutedWriteCommand(command, eventData.CommandId, rowsAffected: result);
         return base.NonQueryExecutedAsync(command, eventData, result, cancellationToken);
     }
 
@@ -377,7 +377,8 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     /// </summary>
     /// <param name="command">The executed ADO.NET command.</param>
     /// <param name="commandId">Optional EF Core command execution correlation ID.</param>
-    internal void RecordExecutedWriteCommand(DbCommand? command, Guid commandId)
+    /// <param name="rowsAffected">Optional number of rows affected reported by the database driver.</param>
+    internal void RecordExecutedWriteCommand(DbCommand? command, Guid commandId, int? rowsAffected = null)
     {
         if (command is null)
         {
@@ -401,7 +402,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         }
 
         SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
-        scope?.RecordSqlCommand(sql, isWriteCommand: true);
+        scope?.RecordSqlCommand(sql, isWriteCommand: true, rowsAffected: rowsAffected);
     }
 
     private static bool ClassifyWriteSql(string sql)
@@ -470,7 +471,8 @@ internal sealed class EfDiagnosticTaintBridge : IObserver<DiagnosticListener>, I
         if (value.Value is CommandExecutedEventData executedEventData &&
             value.Key.EndsWith(".CommandExecuted", StringComparison.Ordinal))
         {
-            _interceptor.RecordExecutedWriteCommand(executedEventData.Command, executedEventData.CommandId);
+            int? rowsAffected = executedEventData.Result is int affectedRows ? affectedRows : null;
+            _interceptor.RecordExecutedWriteCommand(executedEventData.Command, executedEventData.CommandId, rowsAffected);
             return;
         }
 

@@ -648,9 +648,10 @@ public sealed class ScannerAndStaticAuditGapTests
             && f.Severity == MSecuritySeverity.Info);
         sandboxSummary.CweId.Should().Be("CWE-755");
         sandboxSummary.EndpointId.Should().Be("SANDBOX (3 endpoints)");
-        sandboxSummary.Message.Should().Contain("3 endpoint(s)");
+        sandboxSummary.Message.Should().Contain("3 unique endpoint(s) (3 probe finding(s))");
         sandboxSummary.Evidence.Should().Contain("Cause=DownstreamHttpBlockedInSandbox");
         sandboxSummary.Evidence.Should().Contain("AffectedEndpointCount=3");
+        sandboxSummary.Evidence.Should().Contain("TotalSandboxFindings=3");
 
         // Single MSEC310 sandbox Info finding preserved untouched.
         findings.Should().ContainSingle(f =>
@@ -661,6 +662,155 @@ public sealed class ScannerAndStaticAuditGapTests
         // Medium MSEC307 and Medium MSEC303 crashes are counted in Coverage.UnhandledServerErrors.
         int unhandledCount = SecurityAuditOrchestrator.CountSimulationUnhandledServerErrors(findings);
         unhandledCount.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task G10_Scanner_And_Auditor_Flag_Default_Placeholder_Signing_Key_As_High_Skip_Templates_And_Keep_Critical()
+    {
+        const string placeholderSigningKey = "replace-with-your-32-byte-jwt-signing-key-00";
+        const string realSigningKey = "K9vQ2mX8rT4wL7pN3zB6cF1jH5sY0dA2";
+
+        string tempDir = Path.Combine(
+            Path.GetTempPath(),
+            "muonroi-sec-g10-wave11-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            string settingsPath = Path.Combine(tempDir, "appsettings.json");
+            await File.WriteAllTextAsync(
+                settingsPath,
+                $$"""
+                {
+                  "TokenConfigs": {
+                    "SymmetricSecretKey": "{{placeholderSigningKey}}",
+                    "JwtSecret": "${JWT_SIGNING_KEY}",
+                    "SigningKey": "{{realSigningKey}}"
+                  }
+                }
+                """);
+
+            WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
+            {
+                EnvironmentName = Environments.Production,
+                ContentRootPath = tempDir
+            });
+            builder.WebHost.UseTestServer();
+
+            await using WebApplication app = builder.Build();
+            await app.StartAsync();
+
+            ApiAnatomyScanner scanner = new();
+            MApiSecurityGraph graph = scanner.Scan(app.Services);
+            await app.StopAsync();
+
+            graph.Posture.DefaultSigningKeyConfigLocations.Should().BeEquivalentTo(
+                ["appsettings.json:TokenConfigs:SymmetricSecretKey"]);
+            graph.Posture.ExposedConfigSecretLocations.Should().BeEquivalentTo(
+                ["appsettings.json:TokenConfigs:SigningKey"]);
+
+            foreach (string location in graph.Posture.DefaultSigningKeyConfigLocations
+                         .Concat(graph.Posture.ExposedConfigSecretLocations))
+            {
+                location.Should().NotContain(placeholderSigningKey);
+                location.Should().NotContain(realSigningKey);
+            }
+
+            StaticPolicyAuditor auditor = new();
+            IReadOnlyList<MSecurityFinding> findings = auditor.Audit(graph);
+
+            MSecurityFinding defaultKeyFinding = findings.Single(f =>
+                f.RuleId == MSecurityRuleIds.MSEC004
+                && f.Severity == MSecuritySeverity.High
+                && f.CweId == "CWE-798"
+                && f.LocationMember == "appsettings.json");
+            defaultKeyFinding.OwaspApiCategory.Should().Be("API8:2023");
+            defaultKeyFinding.OwaspTop10Category.Should().Be("A02:2025");
+            defaultKeyFinding.EndpointId.Should().Be("HOST");
+            defaultKeyFinding.IsRuntimeFinding.Should().BeFalse();
+            defaultKeyFinding.Message.Should().Contain("TokenConfigs:SymmetricSecretKey");
+            defaultKeyFinding.Message.Should().NotContain(placeholderSigningKey);
+            defaultKeyFinding.Evidence.Should().Contain("ConfigFile=appsettings.json");
+            defaultKeyFinding.Evidence.Should().Contain("KeyKind=DefaultSigningKey");
+            defaultKeyFinding.Evidence.Should().Contain("RedactedKeyPaths=TokenConfigs:SymmetricSecretKey");
+            defaultKeyFinding.Evidence.Should().NotContain(placeholderSigningKey);
+
+            MSecurityFinding criticalKeyFinding = findings.Single(f =>
+                f.RuleId == MSecurityRuleIds.MSEC004
+                && f.Severity == MSecuritySeverity.Critical
+                && f.CweId == "CWE-798"
+                && f.LocationMember == "appsettings.json");
+            criticalKeyFinding.Message.Should().Contain("TokenConfigs:SigningKey");
+            criticalKeyFinding.Message.Should().NotContain(realSigningKey);
+            criticalKeyFinding.Evidence.Should().NotContain(realSigningKey);
+
+            findings.Should().NotContain(f =>
+                (f.Message != null && f.Message.Contains("JwtSecret", StringComparison.Ordinal))
+                || (f.Evidence != null && f.Evidence.Contains("JwtSecret", StringComparison.Ordinal)));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void Orchestrator_ConsolidateFindings_Sandbox_Summary_Distinguishes_Unique_Endpoints_From_Probe_Findings()
+    {
+        List<MSecurityFinding> findings =
+        [
+            new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC307,
+                Severity = MSecuritySeverity.Info,
+                EndpointId = "GET /api/v1/proxy/a",
+                Message = "Sandbox blocked downstream (probe 1).",
+                Evidence = "Cause=DownstreamHttpBlockedInSandbox; Status=HTTP 500",
+                IsRuntimeFinding = true
+            },
+            new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC307,
+                Severity = MSecuritySeverity.Info,
+                EndpointId = "GET /api/v1/proxy/a",
+                Message = "Sandbox blocked downstream (probe 2).",
+                Evidence = "Cause=DownstreamHttpBlockedInSandbox; Status=HTTP 500",
+                IsRuntimeFinding = true
+            },
+            new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC307,
+                Severity = MSecuritySeverity.Info,
+                EndpointId = "GET /api/v1/proxy/b",
+                Message = "Sandbox blocked downstream (probe 1).",
+                Evidence = "Cause=DownstreamHttpBlockedInSandbox; Status=HTTP 500",
+                IsRuntimeFinding = true
+            },
+            new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC307,
+                Severity = MSecuritySeverity.Info,
+                EndpointId = "GET /api/v1/proxy/b",
+                Message = "Sandbox blocked downstream (probe 2).",
+                Evidence = "Cause=DownstreamHttpBlockedInSandbox; Status=HTTP 500",
+                IsRuntimeFinding = true
+            }
+        ];
+
+        SecurityAuditOrchestrator.ConsolidateFindings(findings);
+
+        MSecurityFinding summary = findings.Should().ContainSingle().Subject;
+        summary.RuleId.Should().Be(MSecurityRuleIds.MSEC307);
+        summary.Severity.Should().Be(MSecuritySeverity.Info);
+        summary.CweId.Should().Be("CWE-755");
+        summary.EndpointId.Should().Be("SANDBOX (2 endpoints)");
+        summary.Message.Should().Contain("2 unique endpoint(s) (4 probe finding(s))");
+        summary.Message.Should().Contain("endpoints: GET /api/v1/proxy/a, GET /api/v1/proxy/b");
+        summary.Evidence.Should().Be(
+            "Cause=DownstreamHttpBlockedInSandbox; AffectedEndpointCount=2; TotalSandboxFindings=4; Endpoints=[GET /api/v1/proxy/a, GET /api/v1/proxy/b]");
     }
 
     private static MApiSecurityEndpointNode CreateEndpoint(

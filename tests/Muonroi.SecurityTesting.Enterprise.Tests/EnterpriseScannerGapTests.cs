@@ -1060,6 +1060,306 @@ public sealed class EnterpriseScannerGapTests
             f => f.Evidence is not null && f.Evidence.Contains("NormalizedPath=/__MUONROI_TAINT_path__", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task Wave11_MSEC202_PutMinimalChangeRetry_UnlocksDbWriteConfirmedCritical_WithPostCommitVerification()
+    {
+        await using SqliteConnection connection = new("DataSource=:memory:");
+        await connection.OpenAsync();
+
+        Guid seededUserId = Guid.Parse("55555555-1111-2222-3333-444444444444");
+        AmbientTenantHolder tenantHolder = new();
+        int putAttempts = 0;
+
+        await using GapTestHarness harness = await GapTestHarness.StartAsync(
+            configureServices: services =>
+            {
+                services.AddSingleton(tenantHolder);
+                services.AddDbContext<Wave11UserProfileDbContext>(opts => opts.UseSqlite(connection));
+            },
+            mapEndpoints: app =>
+            {
+                // Vulnerable PUT /api/v1/users endpoint without admin authorization:
+                // crashes with HTTP 500 if EmailAddress or UserName is supplied (simulating EF Core NormalizedEmailAddress translation failure),
+                // but updates Name/Surname and commits to DB when minimal-change retry omits unique-identity fields.
+                app.MapPut("/api/v1/users", async (Wave11UpdateUserModel body, Wave11UserProfileDbContext db, HttpContext http) =>
+                {
+                    if (http.User.Identity?.IsAuthenticated != true)
+                    {
+                        return Results.Unauthorized();
+                    }
+
+                    putAttempts++;
+                    if (!string.IsNullOrWhiteSpace(body.EmailAddress) || !string.IsNullOrWhiteSpace(body.UserName))
+                    {
+                        return Results.Problem(
+                            detail: "The LINQ expression 'NormalizedEmailAddress' could not be translated.",
+                            statusCode: StatusCodes.Status500InternalServerError);
+                    }
+
+                    Wave11User? user = await db.MUsers.IgnoreQueryFilters()
+                        .FirstOrDefaultAsync(u => u.UserGuid == body.UserGuid && !u.IsDeleted);
+                    if (user is null)
+                    {
+                        return Results.Ok(new { isOK = false, errorCode = "UserNotFound" });
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(body.Name))
+                    {
+                        user.Name = body.Name;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(body.Surname))
+                    {
+                        user.Surname = body.Surname;
+                    }
+
+                    await db.SaveChangesAsync();
+                    return Results.Ok(new { isOK = true, userGuid = user.UserGuid });
+                });
+            });
+
+        await using (AsyncServiceScope seedScope = harness.Services.CreateAsyncScope())
+        {
+            Wave11UserProfileDbContext db = seedScope.ServiceProvider.GetRequiredService<Wave11UserProfileDbContext>();
+            await db.Database.EnsureCreatedAsync();
+
+            db.MUsers.Add(new Wave11User
+            {
+                EntityId = seededUserId,
+                UserGuid = seededUserId,
+                TenantId = "tenant-a",
+                UserName = "alice",
+                EmailAddress = "alice@example.com",
+                Name = "Alice",
+                Surname = "Original",
+                PhoneNumber = "0900000000",
+                IsActive = true,
+                IsDeleted = false
+            });
+            await db.SaveChangesAsync();
+        }
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Wave11UsersApi",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PUT /api/v1/users",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "PUT",
+                        RouteTemplate = "/api/v1/users",
+                        ControllerTypeName = "UsersController",
+                        ActionMethodName = "UpdateUser",
+                        RequestBodyTypeName = typeof(Wave11UpdateUserModel).FullName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata
+                    {
+                        HasAuthorizeAttribute = true,
+                        RequiresTenantIsolation = true
+                    }
+                }
+            ]
+        };
+
+        using HttpClient client = harness.CreateClient();
+        SecurityScenarioContext scenarioContext = new()
+        {
+            HostContext = harness,
+            Graph = graph,
+            Client = client,
+            AuthAdapter = harness.Services.GetRequiredService<ISecurityAuthAdapter>()
+        };
+
+        PrivilegeEscalationAndImpersonationPack pack = harness.Services.GetRequiredService<PrivilegeEscalationAndImpersonationPack>();
+        SecurityScenarioResult result = await pack.ExecuteAsync(scenarioContext);
+
+        Assert.True(putAttempts >= 2);
+        MSecurityFinding finding = Assert.Single(result.Findings, f => f.RuleId == MSecurityRuleIds.MSEC202 && f.EndpointId == "PUT /api/v1/users");
+        Assert.Equal(MSecuritySeverity.Critical, finding.Severity);
+        Assert.NotNull(finding.Evidence);
+        Assert.Contains("DbWriteConfirmed", finding.Evidence, StringComparison.Ordinal);
+        Assert.Contains("AffectedTables=[MUsers(", finding.Evidence, StringComparison.Ordinal);
+        Assert.Contains("PostCommitVerified=True", finding.Evidence, StringComparison.Ordinal);
+        Assert.Contains("PostCommitChanges=[", finding.Evidence, StringComparison.Ordinal);
+        Assert.Contains("MUsers.Name mutated", finding.Evidence, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"emailAddress\"", finding.Evidence, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("\"userName\"", finding.Evidence, StringComparison.OrdinalIgnoreCase);
+
+        await using (AsyncServiceScope verifyScope = harness.Services.CreateAsyncScope())
+        {
+            Wave11UserProfileDbContext db = verifyScope.ServiceProvider.GetRequiredService<Wave11UserProfileDbContext>();
+            Wave11User? persisted = await db.MUsers.IgnoreQueryFilters().AsNoTracking()
+                .FirstOrDefaultAsync(u => u.UserGuid == seededUserId);
+            Assert.NotNull(persisted);
+            Assert.NotEqual("Alice", persisted.Name);
+        }
+    }
+
+    [Fact]
+    public async Task Wave11_MSEC202_UnhandledHttp500OnUnprivilegedPersona_EmitsHighAuthBypassFinding()
+    {
+        await using GapTestHarness harness = await GapTestHarness.StartAsync(
+            mapEndpoints: app =>
+            {
+                // Vulnerable privilege endpoint: rejects anonymous with 401, but allows any authenticated unprivileged
+                // caller past authorization into handler logic where an unhandled HTTP 500 occurs.
+                app.MapPost("/api/v1/roles/promote-admin", (HttpContext http) =>
+                {
+                    if (http.User.Identity?.IsAuthenticated != true)
+                    {
+                        return Results.Unauthorized();
+                    }
+
+                    return Results.Problem(
+                        detail: "Unhandled downstream failure inside privilege handler",
+                        statusCode: StatusCodes.Status500InternalServerError);
+                });
+            });
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Wave11Unhandled500Api",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/roles/promote-admin",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/roles/promote-admin",
+                        ControllerTypeName = "RolesController",
+                        ActionMethodName = "PromoteAdmin"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata
+                    {
+                        HasAuthorizeAttribute = true,
+                        RequiresTenantIsolation = true
+                    }
+                }
+            ]
+        };
+
+        using HttpClient client = harness.CreateClient();
+        SecurityScenarioContext scenarioContext = new()
+        {
+            HostContext = harness,
+            Graph = graph,
+            Client = client,
+            AuthAdapter = harness.Services.GetRequiredService<ISecurityAuthAdapter>()
+        };
+
+        PrivilegeEscalationAndImpersonationPack pack = harness.Services.GetRequiredService<PrivilegeEscalationAndImpersonationPack>();
+        SecurityScenarioResult result = await pack.ExecuteAsync(scenarioContext);
+
+        MSecurityFinding finding = Assert.Single(result.Findings, f => f.RuleId == MSecurityRuleIds.MSEC202 && f.EndpointId == "POST /api/v1/roles/promote-admin");
+        Assert.Equal(MSecuritySeverity.High, finding.Severity);
+        Assert.NotNull(finding.Evidence);
+        Assert.Contains("HTTP 500", finding.Evidence, StringComparison.Ordinal);
+        Assert.Contains("bypassed HTTP 401/403", finding.Evidence, StringComparison.Ordinal);
+        Assert.Contains("DbWrites=0 substantive", finding.Evidence, StringComparison.Ordinal);
+        Assert.DoesNotContain("DbWriteConfirmed", finding.Evidence, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Wave11_DbCommandTaintInterceptor_RecordsReportedRowsAffected_OnNonQueryExecuted()
+    {
+        await using SqliteConnection connection = new("DataSource=:memory:");
+        await connection.OpenAsync();
+
+        SecurityProbeCaptureContext captureContext = new();
+        DbCommandTaintInterceptor interceptor = new(captureContext);
+        AmbientTenantHolder tenantHolder = new();
+
+        DbContextOptions<FilteredIdentityDbContext> dbOptions = new DbContextOptionsBuilder<FilteredIdentityDbContext>()
+            .UseSqlite(connection)
+            .AddInterceptors(interceptor)
+            .Options;
+
+        await using FilteredIdentityDbContext db = new(dbOptions, tenantHolder);
+        await db.Database.EnsureCreatedAsync();
+
+        db.Roles.Add(new MRole { EntityId = Guid.NewGuid(), TenantId = "tenant-a", Name = "RoleOne" });
+        db.Roles.Add(new MRole { EntityId = Guid.NewGuid(), TenantId = "tenant-a", Name = "RoleTwo" });
+        await db.SaveChangesAsync();
+
+        MApiSecurityEndpointNode endpoint = new()
+        {
+            EndpointId = "PUT /api/v1/roles",
+            Transport = new MApiTransportMetadata
+            {
+                HttpMethod = "PUT",
+                RouteTemplate = "/api/v1/roles"
+            }
+        };
+
+        using SecurityProbeCaptureScope scope = captureContext.BeginScope(endpoint, SecurityPersonaKind.InsufficientPermissionOrRole);
+
+        int syncRows = db.Database.ExecuteSqlRaw("UPDATE \"Roles\" SET \"Name\" = 'UpdatedOne' WHERE \"Id\" = 1");
+        int asyncRows = await db.Database.ExecuteSqlRawAsync("UPDATE \"Roles\" SET \"Name\" = 'UpdatedAll'");
+
+        Assert.Equal(1, syncRows);
+        Assert.Equal(2, asyncRows);
+        Assert.Equal(3, scope.ReportedRowsAffected);
+        Assert.Equal(2, scope.ExecutedWriteSqlCommands.Count);
+
+        // Verify 2-arg RecordSqlCommand overload preserves backward compatibility without altering ReportedRowsAffected.
+        scope.RecordSqlCommand("UPDATE \"Roles\" SET \"Name\" = 'Compat'", isWriteCommand: true);
+        Assert.Equal(3, scope.ReportedRowsAffected);
+        Assert.Equal(3, scope.ExecutedWriteSqlCommands.Count);
+    }
+
+    private sealed class Wave11UpdateUserModel
+    {
+        public long Id { get; set; }
+        public Guid UserGuid { get; set; }
+        public string UserName { get; set; } = string.Empty;
+        public string EmailAddress { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public string Surname { get; set; } = string.Empty;
+        public string PhoneNumber { get; set; } = string.Empty;
+        public bool IsActive { get; set; }
+    }
+
+    private sealed class Wave11User
+    {
+        public long Id { get; set; }
+        public Guid EntityId { get; set; }
+        public Guid UserGuid { get; set; }
+        public string TenantId { get; set; } = string.Empty;
+        public string UserName { get; set; } = string.Empty;
+        public string EmailAddress { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public string Surname { get; set; } = string.Empty;
+        public string PhoneNumber { get; set; } = string.Empty;
+        public bool IsActive { get; set; }
+        public bool IsDeleted { get; set; }
+    }
+
+    private sealed class Wave11UserProfileDbContext(
+        DbContextOptions<Wave11UserProfileDbContext> options,
+        AmbientTenantHolder tenantHolder) : DbContext(options)
+    {
+        private readonly AmbientTenantHolder _tenantHolder = tenantHolder;
+
+        public DbSet<Wave11User> MUsers => Set<Wave11User>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            base.OnModelCreating(modelBuilder);
+
+            modelBuilder.Entity<Wave11User>(b =>
+            {
+                b.ToTable("MUsers");
+                b.HasKey(static u => u.Id);
+                b.HasQueryFilter(u => u.TenantId == _tenantHolder.CurrentTenantId && !u.IsDeleted);
+            });
+        }
+    }
+
     private sealed class UpdateRoleRequestModel
     {
         public Guid Id { get; set; }

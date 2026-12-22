@@ -1023,7 +1023,10 @@ public sealed class SecurityAuditOrchestrator
                 .OrderBy(static ep => ep, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            string sampleEndpoints = string.Join(", ", distinctEndpoints.Take(5));
+            List<string> shownEndpoints = distinctEndpoints.Take(30).ToList();
+            string showingClause = shownEndpoints.Count < distinctEndpoints.Count
+                ? $", showing {shownEndpoints.Count}/{distinctEndpoints.Count}"
+                : string.Empty;
             MSecurityFinding template = groupItems[0];
 
             MSecurityFinding summaryFinding = new()
@@ -1036,8 +1039,8 @@ public sealed class SecurityAuditOrchestrator
                 EndpointId = $"SANDBOX ({distinctEndpoints.Count} endpoints)",
                 LocationType = template.LocationType,
                 LocationMember = "DownstreamHttpBlockedInSandboxSummary",
-                Message = $"{groupItems.Count} endpoint(s) propagated sandbox-blocked downstream HTTP failures as HTTP 500 instead of 502/503 (sample: {sampleEndpoints}).",
-                Evidence = $"Cause=DownstreamHttpBlockedInSandbox; AffectedEndpointCount={distinctEndpoints.Count}; Endpoints=[{string.Join(", ", distinctEndpoints.Take(15))}]",
+                Message = $"{distinctEndpoints.Count} unique endpoint(s) ({groupItems.Count} probe finding(s){showingClause}) propagated sandbox-blocked downstream HTTP failures as HTTP 500 instead of 502/503 (endpoints: {string.Join(", ", shownEndpoints)}).",
+                Evidence = $"Cause=DownstreamHttpBlockedInSandbox; AffectedEndpointCount={distinctEndpoints.Count}; TotalSandboxFindings={groupItems.Count}; Endpoints=[{string.Join(", ", shownEndpoints)}]",
                 IsRuntimeFinding = template.IsRuntimeFinding
             };
 

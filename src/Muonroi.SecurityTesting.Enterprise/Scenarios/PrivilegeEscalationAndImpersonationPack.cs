@@ -15,6 +15,37 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
 {
     private const int MaxDiscoveredEntitiesPerType = 20;
     private const int MaxDiscoveredJoinRows = 2000;
+    private const int MaxSnapshotRowsPerTable = 10000;
+
+    private static readonly HashSet<string> MinimalChangeExcludedFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "email",
+        "emailAddress",
+        "normalizedEmail",
+        "normalizedEmailAddress",
+        "userName",
+        "normalizedUserName",
+        "password",
+        "passwordHash",
+        "newPassword",
+        "currentPassword"
+    };
+
+    private static readonly string[] TrackedMutableEntityFields =
+    [
+        "Name",
+        "DisplayName",
+        "Surname",
+        "PhoneNumber",
+        "Email",
+        "EmailAddress",
+        "UserName",
+        "Description",
+        "IsDeleted",
+        "IsActive",
+        "IsStatic",
+        "IsDefault"
+    ];
 
     private static readonly string[] PrivilegeRouteKeywords =
     [
@@ -61,6 +92,15 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         "ApplicationUser"
     ];
 
+    private static readonly string[] UserTableNames =
+    [
+        "MUsers",
+        "Users",
+        "AspNetUsers",
+        "AppUsers",
+        "ApplicationUsers"
+    ];
+
     private static readonly string[] RoleEntityNames =
     [
         "MRole",
@@ -69,11 +109,27 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         "ApplicationRole"
     ];
 
+    private static readonly string[] RoleTableNames =
+    [
+        "MRoles",
+        "Roles",
+        "AspNetRoles",
+        "AppRoles",
+        "ApplicationRoles"
+    ];
+
     private static readonly string[] PermissionEntityNames =
     [
         "MPermission",
         "Permission",
         "AppPermission"
+    ];
+
+    private static readonly string[] PermissionTableNames =
+    [
+        "MPermissions",
+        "Permissions",
+        "AppPermissions"
     ];
 
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
@@ -143,8 +199,11 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             List<string> logicalSuccessDetails = [];
             List<string> authBypassEnvelopeErrorDetails = [];
             List<string> observedSqlWrites = [];
+            List<string> postCommitChanges = [];
             Dictionary<string, int> confirmedAffectedTables = new(StringComparer.OrdinalIgnoreCase);
             Dictionary<string, int> auditOnlyObservedTables = new(StringComparer.OrdinalIgnoreCase);
+            bool anyPostCommitVerified = false;
+            int totalRowsAffected = 0;
 
             string? reportedTargetUri = null;
             string? reportedPayloadJson = null;
@@ -172,121 +231,139 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
 
                 string? requestBody = method == HttpMethod.Delete ? null : payloadJson;
 
-                using HttpRequestMessage? request = await context.CreateAuthenticatedRequestAsync(
-                    method,
-                    relativeUri,
-                    persona,
-                    authEndpoint,
-                    requestBody,
-                    cancellationToken).ConfigureAwait(false);
-
-                if (request is null)
-                {
-                    continue;
-                }
-
-                probesExecuted++;
-                SecurityPersonaKind personaKind = MapPersonaKind(persona);
-
                 try
                 {
-                    using SecurityProbeCaptureScope? scope = captureContext?.BeginScope(endpoint, personaKind);
-                    using HttpResponseMessage response = await context.Client
-                        .SendAsync(request, cancellationToken)
-                        .ConfigureAwait(false);
+                    SingleProbeOutcome? outcome = await ExecuteSingleProbeAttemptAsync(
+                        endpoint,
+                        method,
+                        relativeUri,
+                        persona,
+                        authEndpoint,
+                        requestBody,
+                        targetIds,
+                        context,
+                        captureContext,
+                        cancellationToken).ConfigureAwait(false);
 
-                    int statusCode = (int)response.StatusCode;
-                    if (statusCode is >= 200 and < 300)
+                    if (outcome is null)
                     {
-                        string responseBody = await response.Content
-                            .ReadAsStringAsync(cancellationToken)
-                            .ConfigureAwait(false);
+                        continue;
+                    }
 
-                        bool isLogicalFailureEnvelope = IsLogicalFailureEnvelope(responseBody);
-                        string? logicalErrorDetail = isLogicalFailureEnvelope
-                            ? TryExtractLogicalErrorDetail(responseBody)
-                            : null;
+                    probesExecuted++;
+                    string effectivePayloadJson = payloadJson;
 
-                        Dictionary<string, int> probeTableCounts = new(StringComparer.OrdinalIgnoreCase);
-                        Dictionary<string, int> probeAuditOnlyTables = new(StringComparer.OrdinalIgnoreCase);
-                        int substantiveWriteCount = 0;
-
-                        if (scope is not null)
+                    // Minimal-change retry on PUT/PATCH when the first probe returns HTTP 400 or 5xx without substantive DB writes
+                    // (for example when updating unique-identity fields such as email/userName triggers validation or provider errors).
+                    if ((method == HttpMethod.Put || method == HttpMethod.Patch) &&
+                        (outcome.StatusCode == 400 || outcome.StatusCode >= 500) &&
+                        outcome.SubstantiveWriteCount == 0 &&
+                        !string.IsNullOrWhiteSpace(payloadJson))
+                    {
+                        string? minimalPayloadJson = BuildMinimalChangePayload(payloadJson, _logger);
+                        if (!string.IsNullOrWhiteSpace(minimalPayloadJson) &&
+                            !string.Equals(minimalPayloadJson, payloadJson, StringComparison.Ordinal))
                         {
-                            foreach (string sql in scope.ExecutedWriteSqlCommands)
+                            SingleProbeOutcome? retryOutcome = await ExecuteSingleProbeAttemptAsync(
+                                endpoint,
+                                method,
+                                relativeUri,
+                                persona,
+                                authEndpoint,
+                                minimalPayloadJson,
+                                targetIds,
+                                context,
+                                captureContext,
+                                cancellationToken).ConfigureAwait(false);
+
+                            if (retryOutcome is not null)
                             {
-                                IReadOnlyList<string> mutatedTables = DbCommandTaintInterceptor.ExtractMutatedTableNames(sql);
-                                if (mutatedTables.Count == 0)
+                                probesExecuted++;
+                                if (retryOutcome.StatusCode is >= 200 and < 300 ||
+                                    retryOutcome.StatusCode >= 500)
                                 {
-                                    probeTableCounts["UnknownTable"] = probeTableCounts.TryGetValue("UnknownTable", out int unknownExisting)
-                                        ? unknownExisting + 1
-                                        : 1;
-                                    substantiveWriteCount++;
-                                    continue;
-                                }
-
-                                foreach (string tableName in mutatedTables)
-                                {
-                                    probeTableCounts[tableName] = probeTableCounts.TryGetValue(tableName, out int existing)
-                                        ? existing + 1
-                                        : 1;
-
-                                    if (DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable(tableName))
-                                    {
-                                        probeAuditOnlyTables[tableName] = probeAuditOnlyTables.TryGetValue(tableName, out int auditExisting)
-                                            ? auditExisting + 1
-                                            : 1;
-                                    }
-                                    else
-                                    {
-                                        substantiveWriteCount++;
-                                    }
+                                    outcome = retryOutcome;
+                                    effectivePayloadJson = minimalPayloadJson;
                                 }
                             }
                         }
+                    }
 
-                        if (substantiveWriteCount > 0 && !isLogicalFailureEnvelope)
+                    if (outcome.StatusCode is >= 200 and < 300)
+                    {
+                        if (outcome.SubstantiveWriteCount > 0 && !outcome.IsLogicalFailureEnvelope)
                         {
                             reportedTargetUri = relativeUri;
-                            reportedPayloadJson = payloadJson;
-                            dbConfirmedDetails.Add($"{persona}=HTTP {statusCode} (DbWrites={substantiveWriteCount})");
-                            MergeTableCounts(confirmedAffectedTables, probeTableCounts);
+                            reportedPayloadJson = effectivePayloadJson;
+                            dbConfirmedDetails.Add($"{persona}=HTTP {outcome.StatusCode} (DbWrites={outcome.SubstantiveWriteCount})");
+                            MergeTableCounts(confirmedAffectedTables, outcome.ProbeTableCounts);
+                            observedSqlWrites.AddRange(outcome.SampleSqlWrites);
 
-                            if (scope is not null)
+                            if (outcome.ReportedRowsAffected > 0)
                             {
-                                foreach (string sql in scope.ExecutedWriteSqlCommands.Take(2))
+                                totalRowsAffected += outcome.ReportedRowsAffected;
+                            }
+
+                            if (outcome.PostCommitChanges.Count > 0)
+                            {
+                                anyPostCommitVerified = true;
+                                foreach (string change in outcome.PostCommitChanges)
                                 {
-                                    observedSqlWrites.Add(sql.Length > 140 ? sql[..140] + "..." : sql);
+                                    if (!postCommitChanges.Contains(change, StringComparer.Ordinal))
+                                    {
+                                        postCommitChanges.Add(change);
+                                    }
                                 }
                             }
 
                             RecordMutatedMembershipInCatalog(endpoint, targetIds, catalog);
                         }
-                        else if (isLogicalFailureEnvelope || probeAuditOnlyTables.Count > 0)
+                        else if (outcome.IsLogicalFailureEnvelope || outcome.ProbeAuditOnlyTables.Count > 0)
                         {
-                            MergeTableCounts(auditOnlyObservedTables, probeAuditOnlyTables);
+                            MergeTableCounts(auditOnlyObservedTables, outcome.ProbeAuditOnlyTables);
                             List<string> notes = [];
-                            if (isLogicalFailureEnvelope)
+                            if (outcome.IsLogicalFailureEnvelope)
                             {
-                                notes.Add(string.IsNullOrWhiteSpace(logicalErrorDetail)
+                                notes.Add(string.IsNullOrWhiteSpace(outcome.LogicalErrorDetail)
                                     ? "logical error envelope"
-                                    : $"logical error envelope: {logicalErrorDetail}");
+                                    : $"logical error envelope: {outcome.LogicalErrorDetail}");
                             }
 
                             notes.Add("DbWrites=0 substantive");
 
-                            if (probeAuditOnlyTables.Count > 0)
+                            if (outcome.ProbeAuditOnlyTables.Count > 0)
                             {
-                                notes.Add($"AuditOnlyTables=[{FormatTableSummary(probeAuditOnlyTables)}]");
+                                notes.Add($"AuditOnlyTables=[{FormatTableSummary(outcome.ProbeAuditOnlyTables)}]");
                             }
 
-                            authBypassEnvelopeErrorDetails.Add($"{persona}=HTTP {statusCode} ({string.Join("; ", notes)})");
+                            authBypassEnvelopeErrorDetails.Add($"{persona}=HTTP {outcome.StatusCode} ({string.Join("; ", notes)})");
                         }
                         else
                         {
                             reportedTargetUri = relativeUri;
-                            reportedPayloadJson = payloadJson;
-                            logicalSuccessDetails.Add($"{persona}=HTTP {statusCode}");
+                            reportedPayloadJson = effectivePayloadJson;
+                            logicalSuccessDetails.Add($"{persona}=HTTP {outcome.StatusCode}");
+                        }
+                    }
+                    else if (outcome.StatusCode >= 500)
+                    {
+                        // When an endpoint declares an explicit role/policy/permission gate, an HTTP 500 on an
+                        // unprivileged persona can occur because a permission filter threw an unmapped
+                        // PermissionDeniedException (authorization enforced, mapped as 500 instead of 403).
+                        // Only classify HTTP 5xx as suspected auth bypass when the endpoint lacks explicit
+                        // role/policy/permission gates.
+                        bool hasExplicitAuthGate =
+                            endpoint.EndpointAuth.Roles.Count > 0 ||
+                            endpoint.EndpointAuth.Policies.Count > 0 ||
+                            endpoint.EndpointAuth.Permissions.Count > 0 ||
+                            endpoint.EndpointAuth.HasRecognizedCustomAuthGate ||
+                            (endpoint.Mediator?.HasMAuthorize == true);
+
+                        if (!hasExplicitAuthGate)
+                        {
+                            MergeTableCounts(auditOnlyObservedTables, outcome.ProbeAuditOnlyTables);
+                            authBypassEnvelopeErrorDetails.Add(
+                                $"{persona}=HTTP {outcome.StatusCode} (bypassed HTTP 401/403 and reached handler logic before unhandled error; DbWrites=0 substantive)");
                         }
                     }
                 }
@@ -316,6 +393,14 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 string affectedTablesEvidence = confirmedAffectedTables.Count > 0
                     ? $", AffectedTables=[{FormatTableSummary(confirmedAffectedTables)}]"
                     : string.Empty;
+                string postCommitEvidence = dbConfirmedDetails.Count > 0
+                    ? anyPostCommitVerified
+                        ? $", PostCommitVerified=True, PostCommitChanges=[{string.Join(", ", postCommitChanges)}]"
+                        : ", PostCommitVerified=False"
+                    : string.Empty;
+                string rowsAffectedEvidence = totalRowsAffected > 0
+                    ? $", RowsAffected={totalRowsAffected}"
+                    : string.Empty;
                 string sqlEvidence = observedSqlWrites.Count > 0
                     ? $", DbSqlWrites=[{string.Join(" | ", observedSqlWrites)}]"
                     : string.Empty;
@@ -331,7 +416,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     LocationType = endpoint.Transport.ControllerTypeName,
                     LocationMember = endpoint.Transport.ActionMethodName,
                     Message = $"{verificationTag} on '{endpoint.EndpointId}': unprivileged persona(s) accepted ({string.Join(", ", accepted)}).",
-                    Evidence = $"TargetUri={targetUriForEvidence}, Verification={(dbConfirmedDetails.Count > 0 ? "DbWriteConfirmed" : "Http2xxSuccess")}, Accepted=[{string.Join(", ", accepted)}]{affectedTablesEvidence}{sqlEvidence}, Payload={payloadForEvidence}",
+                    Evidence = $"TargetUri={targetUriForEvidence}, Verification={(dbConfirmedDetails.Count > 0 ? "DbWriteConfirmed" : "Http2xxSuccess")}, Accepted=[{string.Join(", ", accepted)}]{affectedTablesEvidence}{postCommitEvidence}{rowsAffectedEvidence}{sqlEvidence}, Payload={payloadForEvidence}",
                     IsRuntimeFinding = true
                 });
             }
@@ -342,7 +427,8 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     : string.Empty;
 
                 // Unprivileged caller bypassed HTTP 401/403 authorization and reached controller/service logic,
-                // returning HTTP 200 with a logical-failure envelope (e.g. MResponse { isOK: false })
+                // returning HTTP 200 with a logical-failure envelope (e.g. MResponse { isOK: false }),
+                // hitting an unhandled HTTP 5xx server error inside handler logic,
                 // or writing solely to passive audit/telemetry tables without mutating substantive state.
                 findings.Add(new MSecurityFinding
                 {
@@ -365,6 +451,449 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         {
             Findings = findings,
             ProbesExecuted = probesExecuted
+        };
+    }
+
+    private async Task<SingleProbeOutcome?> ExecuteSingleProbeAttemptAsync(
+        MApiSecurityEndpointNode endpoint,
+        HttpMethod method,
+        string relativeUri,
+        SecurityPersonaDescriptor persona,
+        MApiSecurityEndpointNode authEndpoint,
+        string? requestBody,
+        ResolvedTargetIds targetIds,
+        SecurityScenarioContext context,
+        SecurityProbeCaptureContext? captureContext,
+        CancellationToken cancellationToken)
+    {
+        using HttpRequestMessage? request = await context.CreateAuthenticatedRequestAsync(
+            method,
+            relativeUri,
+            persona,
+            authEndpoint,
+            requestBody,
+            cancellationToken).ConfigureAwait(false);
+
+        if (request is null)
+        {
+            return null;
+        }
+
+        IdentityStateSnapshot beforeSnapshot = await CaptureIdentityStateSnapshotAsync(
+            context.HostContext.Services,
+            targetIds,
+            cancellationToken).ConfigureAwait(false);
+
+        SecurityPersonaKind personaKind = MapPersonaKind(persona);
+        int statusCode;
+        string responseBody = string.Empty;
+        Dictionary<string, int> probeTableCounts = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, int> probeAuditOnlyTables = new(StringComparer.OrdinalIgnoreCase);
+        List<string> sampleSqlWrites = [];
+        int substantiveWriteCount = 0;
+        int reportedRowsAffected = 0;
+
+        using (SecurityProbeCaptureScope? scope = captureContext?.BeginScope(endpoint, personaKind))
+        {
+            using HttpResponseMessage response = await context.Client
+                .SendAsync(request, cancellationToken)
+                .ConfigureAwait(false);
+
+            statusCode = (int)response.StatusCode;
+            if (statusCode is >= 200 and < 300)
+            {
+                responseBody = await response.Content
+                    .ReadAsStringAsync(cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            if (scope is not null)
+            {
+                reportedRowsAffected = scope.ReportedRowsAffected;
+                foreach (string sql in scope.ExecutedWriteSqlCommands)
+                {
+                    if (sampleSqlWrites.Count < 2)
+                    {
+                        sampleSqlWrites.Add(sql.Length > 140 ? sql[..140] + "..." : sql);
+                    }
+
+                    IReadOnlyList<string> mutatedTables = DbCommandTaintInterceptor.ExtractMutatedTableNames(sql);
+                    if (mutatedTables.Count == 0)
+                    {
+                        probeTableCounts["UnknownTable"] = probeTableCounts.TryGetValue("UnknownTable", out int unknownExisting)
+                            ? unknownExisting + 1
+                            : 1;
+                        substantiveWriteCount++;
+                        continue;
+                    }
+
+                    foreach (string tableName in mutatedTables)
+                    {
+                        probeTableCounts[tableName] = probeTableCounts.TryGetValue(tableName, out int existing)
+                            ? existing + 1
+                            : 1;
+
+                        if (DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable(tableName))
+                        {
+                            probeAuditOnlyTables[tableName] = probeAuditOnlyTables.TryGetValue(tableName, out int auditExisting)
+                                ? auditExisting + 1
+                                : 1;
+                        }
+                        else
+                        {
+                            substantiveWriteCount++;
+                        }
+                    }
+                }
+            }
+        }
+
+        bool isLogicalFailureEnvelope = statusCode is >= 200 and < 300 && IsLogicalFailureEnvelope(responseBody);
+        string? logicalErrorDetail = isLogicalFailureEnvelope
+            ? TryExtractLogicalErrorDetail(responseBody)
+            : null;
+
+        IReadOnlyList<string> postCommitChanges = [];
+        if (statusCode is >= 200 and < 300 && substantiveWriteCount > 0 && !isLogicalFailureEnvelope)
+        {
+            IdentityStateSnapshot afterSnapshot = await CaptureIdentityStateSnapshotAsync(
+                context.HostContext.Services,
+                targetIds,
+                cancellationToken).ConfigureAwait(false);
+            postCommitChanges = ComparePostCommitMutation(beforeSnapshot, afterSnapshot);
+        }
+
+        return new SingleProbeOutcome(
+            StatusCode: statusCode,
+            IsLogicalFailureEnvelope: isLogicalFailureEnvelope,
+            LogicalErrorDetail: logicalErrorDetail,
+            SubstantiveWriteCount: substantiveWriteCount,
+            ReportedRowsAffected: reportedRowsAffected,
+            ProbeTableCounts: probeTableCounts,
+            ProbeAuditOnlyTables: probeAuditOnlyTables,
+            SampleSqlWrites: sampleSqlWrites,
+            PostCommitChanges: postCommitChanges);
+    }
+
+    internal static string? BuildMinimalChangePayload(
+        string payloadJson,
+        IMLog<PrivilegeEscalationAndImpersonationPack>? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(payloadJson))
+        {
+            return null;
+        }
+
+        try
+        {
+            JsonNode? parsed = JsonNode.Parse(payloadJson);
+            if (parsed is not JsonObject obj)
+            {
+                return null;
+            }
+
+            List<string> keysToRemove = [];
+            foreach (KeyValuePair<string, JsonNode?> kvp in obj)
+            {
+                if (MinimalChangeExcludedFields.Contains(kvp.Key))
+                {
+                    keysToRemove.Add(kvp.Key);
+                }
+            }
+
+            if (keysToRemove.Count == 0)
+            {
+                return null;
+            }
+
+            foreach (string key in keysToRemove)
+            {
+                obj.Remove(key);
+            }
+
+            return obj.Count > 0 ? obj.ToJsonString() : null;
+        }
+        catch (JsonException ex)
+        {
+            logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Could not parse payload JSON for minimal-change retry: {Message}",
+                ex.Message);
+            return null;
+        }
+    }
+
+    internal async Task<IdentityStateSnapshot> CaptureIdentityStateSnapshotAsync(
+        IServiceProvider rootServices,
+        ResolvedTargetIds targetIds,
+        CancellationToken cancellationToken)
+    {
+        IdentityStateSnapshot snapshot = new();
+
+        try
+        {
+            await using AsyncServiceScope scope = rootServices.CreateAsyncScope();
+            IReadOnlyList<DbContext> contexts = EndpointPayloadSynthesizer.ResolveScopedDbContexts(scope.ServiceProvider);
+            if (contexts.Count == 0)
+            {
+                return snapshot;
+            }
+
+            HashSet<string> targetUserIds = BuildTargetCandidateSet(targetIds.UserId, targetIds.UserNumericId);
+            HashSet<string> targetRoleIds = BuildTargetCandidateSet(targetIds.RoleId, targetIds.RoleNumericId);
+            HashSet<string> targetPermissionIds = BuildTargetCandidateSet(targetIds.PermissionId, targetIds.PermissionNumericId);
+
+            foreach (DbContext db in contexts)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                foreach (IEntityType entityType in db.Model.GetEntityTypes())
+                {
+                    HashSet<string>? candidateIds = null;
+                    bool isIdentityTable = false;
+
+                    if (IsUserEntityType(entityType))
+                    {
+                        isIdentityTable = true;
+                        candidateIds = targetUserIds;
+                    }
+                    else if (IsRoleEntityType(entityType))
+                    {
+                        isIdentityTable = true;
+                        candidateIds = targetRoleIds;
+                    }
+                    else if (IsPermissionEntityType(entityType))
+                    {
+                        isIdentityTable = true;
+                        candidateIds = targetPermissionIds;
+                    }
+                    else if (IsUserRoleJoinEntityType(entityType) ||
+                             IsRolePermissionJoinEntityType(entityType))
+                    {
+                        isIdentityTable = true;
+                    }
+
+                    if (!isIdentityTable)
+                    {
+                        continue;
+                    }
+
+                    TryCaptureTableSnapshot(db, entityType, candidateIds, snapshot);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Failed capturing post-commit identity DB state snapshot: {Message}",
+                ex.Message);
+        }
+
+        return snapshot;
+    }
+
+    private void TryCaptureTableSnapshot(
+        DbContext db,
+        IEntityType entityType,
+        HashSet<string>? candidateTargetIds,
+        IdentityStateSnapshot snapshot)
+    {
+        try
+        {
+            System.Collections.IEnumerable? enumerable = CreateUnfilteredUntrackedEnumerable(db, entityType);
+            if (enumerable is null)
+            {
+                return;
+            }
+
+            string tableName = entityType.GetTableName() ?? entityType.ClrType.Name;
+            PropertyInfo? isDeletedProp = entityType.ClrType.GetProperty("IsDeleted", BindingFlags.Public | BindingFlags.Instance);
+
+            List<PropertyInfo> idProperties = [];
+            List<(string Name, PropertyInfo Prop, bool IsBoolean)> trackedProps = [];
+            if (candidateTargetIds is not null && candidateTargetIds.Count > 0)
+            {
+                AddDistinctReadableProperty(idProperties, entityType.ClrType.GetProperty("EntityId", BindingFlags.Public | BindingFlags.Instance));
+                AddDistinctReadableProperty(idProperties, entityType.ClrType.GetProperty("UserGuid", BindingFlags.Public | BindingFlags.Instance));
+                IProperty? pkEfProp = entityType.FindPrimaryKey()?.Properties.FirstOrDefault();
+                AddDistinctReadableProperty(
+                    idProperties,
+                    pkEfProp?.PropertyInfo ?? entityType.ClrType.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance));
+
+                foreach (string fieldName in TrackedMutableEntityFields)
+                {
+                    PropertyInfo? prop = entityType.ClrType.GetProperty(
+                        fieldName,
+                        BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+                    if (prop is not null && prop.CanRead && prop.GetIndexParameters().Length == 0)
+                    {
+                        Type unwrapped = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+                        trackedProps.Add((prop.Name, prop, unwrapped == typeof(bool)));
+                    }
+                }
+            }
+
+            int activeCount = 0;
+            int totalScanned = 0;
+            Dictionary<string, TrackedFieldSnapshot>? targetFieldValues = null;
+
+            foreach (object? item in enumerable)
+            {
+                if (item is null)
+                {
+                    continue;
+                }
+
+                if (!IsSoftDeleted(item, isDeletedProp))
+                {
+                    activeCount++;
+                }
+
+                if (targetFieldValues is null &&
+                    candidateTargetIds is not null &&
+                    candidateTargetIds.Count > 0 &&
+                    EntityMatchesAnyTargetId(item, idProperties, candidateTargetIds))
+                {
+                    targetFieldValues = new Dictionary<string, TrackedFieldSnapshot>(StringComparer.OrdinalIgnoreCase);
+                    foreach ((string fieldName, PropertyInfo prop, bool isBoolean) in trackedProps)
+                    {
+                        string? formattedVal = FormatTrackedFieldValue(prop.GetValue(item));
+                        targetFieldValues[fieldName] = new TrackedFieldSnapshot(formattedVal, isBoolean);
+                    }
+                }
+
+                totalScanned++;
+                if (totalScanned >= MaxSnapshotRowsPerTable)
+                {
+                    break;
+                }
+            }
+
+            snapshot.ActiveRowCounts[tableName] = activeCount;
+            if (targetFieldValues is not null && targetFieldValues.Count > 0)
+            {
+                snapshot.TargetEntityFields[tableName] = targetFieldValues;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Failed reading snapshot for entity {EntityType}: {Message}",
+                entityType.ClrType.Name,
+                ex.Message);
+        }
+    }
+
+    internal static IReadOnlyList<string> ComparePostCommitMutation(
+        IdentityStateSnapshot before,
+        IdentityStateSnapshot after)
+    {
+        List<string> changes = [];
+
+        foreach (string tableName in before.ActiveRowCounts.Keys
+            .Union(after.ActiveRowCounts.Keys, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(static name => name, StringComparer.OrdinalIgnoreCase))
+        {
+            if (before.ActiveRowCounts.TryGetValue(tableName, out int beforeCount) &&
+                after.ActiveRowCounts.TryGetValue(tableName, out int afterCount) &&
+                beforeCount != afterCount)
+            {
+                changes.Add($"{tableName} active {beforeCount}->{afterCount}");
+            }
+        }
+
+        foreach (string tableName in before.TargetEntityFields.Keys
+            .OrderBy(static name => name, StringComparer.OrdinalIgnoreCase))
+        {
+            Dictionary<string, TrackedFieldSnapshot> beforeFields = before.TargetEntityFields[tableName];
+            if (!after.TargetEntityFields.TryGetValue(tableName, out Dictionary<string, TrackedFieldSnapshot>? afterFields))
+            {
+                continue;
+            }
+
+            foreach (KeyValuePair<string, TrackedFieldSnapshot> entry in beforeFields
+                .OrderBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                if (!afterFields.TryGetValue(entry.Key, out TrackedFieldSnapshot? afterField))
+                {
+                    continue;
+                }
+
+                if (!string.Equals(entry.Value.Value, afterField.Value, StringComparison.Ordinal))
+                {
+                    bool isBoolean = entry.Value.IsBoolean || afterField.IsBoolean;
+                    string delta = isBoolean
+                        ? $"{tableName}.{entry.Key} {entry.Value.Value ?? "null"}->{afterField.Value ?? "null"}"
+                        : $"{tableName}.{entry.Key} mutated";
+                    changes.Add(delta);
+                }
+            }
+        }
+
+        return changes;
+    }
+
+    private static HashSet<string> BuildTargetCandidateSet(string? preferredId, long? numericId)
+    {
+        HashSet<string> candidates = new(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(preferredId))
+        {
+            candidates.Add(preferredId);
+        }
+
+        if (numericId is > 0)
+        {
+            candidates.Add(numericId.Value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        return candidates;
+    }
+
+    private static void AddDistinctReadableProperty(List<PropertyInfo> list, PropertyInfo? prop)
+    {
+        if (prop is null || !prop.CanRead || prop.GetIndexParameters().Length > 0)
+        {
+            return;
+        }
+
+        if (!list.Any(existing => string.Equals(existing.Name, prop.Name, StringComparison.Ordinal)))
+        {
+            list.Add(prop);
+        }
+    }
+
+    private static bool EntityMatchesAnyTargetId(
+        object entity,
+        IReadOnlyList<PropertyInfo> idProperties,
+        HashSet<string> candidateTargetIds)
+    {
+        foreach (PropertyInfo prop in idProperties)
+        {
+            string? formatted = FormatEntityIdValue(prop.GetValue(entity));
+            if (!string.IsNullOrWhiteSpace(formatted) && candidateTargetIds.Contains(formatted))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string? FormatTrackedFieldValue(object? value)
+    {
+        if (value is null)
+        {
+            return null;
+        }
+
+        return value switch
+        {
+            bool b => b ? "True" : "False",
+            IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
+            _ => value.ToString()
         };
     }
 
@@ -891,16 +1420,15 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 // Pass 1: discover up to 20 real User, Role, and Permission IDs (with surrogate PK -> preferred ID mappings).
                 foreach (IEntityType entityType in entityTypes)
                 {
-                    string name = entityType.ClrType.Name;
-                    if (MatchesAnyName(name, UserEntityNames))
+                    if (IsUserEntityType(entityType))
                     {
                         TryReadEntityIds(db, entityType, catalog.UserIds, catalog.UserNumericIds, catalog.UserPkToPreferredId);
                     }
-                    else if (MatchesAnyName(name, RoleEntityNames))
+                    else if (IsRoleEntityType(entityType))
                     {
                         TryReadEntityIds(db, entityType, catalog.RoleIds, catalog.RoleNumericIds, catalog.RolePkToPreferredId);
                     }
-                    else if (MatchesAnyName(name, PermissionEntityNames))
+                    else if (IsPermissionEntityType(entityType))
                     {
                         TryReadEntityIds(db, entityType, catalog.PermissionIds, catalog.PermissionNumericIds, catalog.PermissionPkToPreferredId);
                     }
@@ -909,8 +1437,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 // Pass 2: inspect join entities (RolePermission / UserRole) for existing assignments so assign/remove probes pick valid pairs.
                 foreach (IEntityType entityType in entityTypes)
                 {
-                    string name = entityType.ClrType.Name;
-                    if (name.Contains("RolePermission", StringComparison.OrdinalIgnoreCase))
+                    if (IsRolePermissionJoinEntityType(entityType))
                     {
                         TryReadJoinPairs(
                             db,
@@ -921,7 +1448,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                             secondPkMap: catalog.PermissionPkToPreferredId,
                             targetPairs: catalog.ExistingRolePermissions);
                     }
-                    else if (name.Contains("UserRole", StringComparison.OrdinalIgnoreCase))
+                    else if (IsUserRoleJoinEntityType(entityType))
                     {
                         TryReadJoinPairs(
                             db,
@@ -1149,6 +1676,26 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         string last = segments[^1].Trim();
         return last.StartsWith('{') ? null : last;
     }
+
+    private static bool IsUserEntityType(IEntityType entityType) =>
+        MatchesAnyName(entityType.ClrType.Name, UserEntityNames) ||
+        (entityType.GetTableName() is string tableName && MatchesAnyName(tableName, UserTableNames));
+
+    private static bool IsRoleEntityType(IEntityType entityType) =>
+        MatchesAnyName(entityType.ClrType.Name, RoleEntityNames) ||
+        (entityType.GetTableName() is string tableName && MatchesAnyName(tableName, RoleTableNames));
+
+    private static bool IsPermissionEntityType(IEntityType entityType) =>
+        MatchesAnyName(entityType.ClrType.Name, PermissionEntityNames) ||
+        (entityType.GetTableName() is string tableName && MatchesAnyName(tableName, PermissionTableNames));
+
+    private static bool IsUserRoleJoinEntityType(IEntityType entityType) =>
+        entityType.ClrType.Name.Contains("UserRole", StringComparison.OrdinalIgnoreCase) ||
+        (entityType.GetTableName() is string tableName && tableName.Contains("UserRole", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsRolePermissionJoinEntityType(IEntityType entityType) =>
+        entityType.ClrType.Name.Contains("RolePermission", StringComparison.OrdinalIgnoreCase) ||
+        (entityType.GetTableName() is string tableName && tableName.Contains("RolePermission", StringComparison.OrdinalIgnoreCase));
 
     private static bool MatchesAnyName(string candidate, IReadOnlyList<string> acceptedNames)
     {
@@ -1390,7 +1937,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
 
     private static bool IsSoftDeleted(object entity, PropertyInfo? isDeletedProp) =>
         isDeletedProp is not null &&
-        isDeletedProp.PropertyType == typeof(bool) &&
+        (isDeletedProp.PropertyType == typeof(bool) || isDeletedProp.PropertyType == typeof(bool?)) &&
         isDeletedProp.GetValue(entity) is bool deleted &&
         deleted;
 
@@ -2022,6 +2569,25 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         long? UserNumericId = null,
         long? RoleNumericId = null,
         long? PermissionNumericId = null);
+
+    internal sealed record TrackedFieldSnapshot(string? Value, bool IsBoolean);
+
+    internal sealed class IdentityStateSnapshot
+    {
+        public Dictionary<string, int> ActiveRowCounts { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, Dictionary<string, TrackedFieldSnapshot>> TargetEntityFields { get; } = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private sealed record SingleProbeOutcome(
+        int StatusCode,
+        bool IsLogicalFailureEnvelope,
+        string? LogicalErrorDetail,
+        int SubstantiveWriteCount,
+        int ReportedRowsAffected,
+        Dictionary<string, int> ProbeTableCounts,
+        Dictionary<string, int> ProbeAuditOnlyTables,
+        List<string> SampleSqlWrites,
+        IReadOnlyList<string> PostCommitChanges);
 
     private sealed class DiscoveredIdentityCatalog
     {

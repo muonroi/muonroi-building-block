@@ -194,6 +194,9 @@ public sealed class MApiRuntimePostureMetadata
 
     /// <summary>Gets or sets redacted config file and key path locations (never secret values) where hardcoded secrets were detected (for example <c>appsetting-prod.json:TokenConfigs:SymmetricSecretKey</c>).</summary>
     public IReadOnlyList<string> ExposedConfigSecretLocations { get; set; } = [];
+
+    /// <summary>Gets or sets redacted config file and key path locations (never key values) where a usable default or placeholder signing key (&gt;= 32 bytes, non-template) is committed in non-Development configuration files.</summary>
+    public IReadOnlyList<string> DefaultSigningKeyConfigLocations { get; set; } = [];
 }
 
 /// <summary>

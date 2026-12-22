@@ -341,6 +341,51 @@ public sealed class StaticPolicyAuditor
                 });
             }
         }
+
+        if (posture.DefaultSigningKeyConfigLocations.Count > 0)
+        {
+            IEnumerable<IGrouping<string, string>> groupedByFile = posture.DefaultSigningKeyConfigLocations
+                .Where(static loc => !string.IsNullOrWhiteSpace(loc))
+                .GroupBy(
+                    static loc =>
+                    {
+                        int separatorIndex = loc.IndexOf(':');
+                        return separatorIndex > 0 ? loc[..separatorIndex] : loc;
+                    },
+                    StringComparer.OrdinalIgnoreCase);
+
+            foreach (IGrouping<string, string> fileGroup in groupedByFile.OrderBy(static g => g.Key, StringComparer.Ordinal))
+            {
+                string fileName = fileGroup.Key;
+                List<string> keyPaths = fileGroup
+                    .Select(static loc =>
+                    {
+                        int separatorIndex = loc.IndexOf(':');
+                        return separatorIndex > 0 && separatorIndex + 1 < loc.Length
+                            ? loc[(separatorIndex + 1)..]
+                            : loc;
+                    })
+                    .Distinct(StringComparer.Ordinal)
+                    .OrderBy(static path => path, StringComparer.Ordinal)
+                    .ToList();
+
+                string joinedPaths = string.Join(", ", keyPaths);
+                findings.Add(new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC004,
+                    Severity = MSecuritySeverity.High,
+                    OwaspApiCategory = "API8:2023",
+                    OwaspTop10Category = "A02:2025",
+                    CweId = "CWE-798",
+                    EndpointId = "HOST",
+                    LocationType = graph.ApplicationName,
+                    LocationMember = fileName,
+                    Message = $"Default or placeholder signing key (>= 32 bytes) committed in '{fileName}' at redacted key path(s): {joinedPaths}. If not overridden in production, ASP.NET Core will sign tokens using this known committed key.",
+                    Evidence = $"ConfigFile={fileName}; KeyKind=DefaultSigningKey; RedactedKeyPaths={string.Join(";", keyPaths)}",
+                    IsRuntimeFinding = false
+                });
+            }
+        }
     }
 
     private static void AuditEndpointAuthGate(

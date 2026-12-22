@@ -79,6 +79,15 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         "WebhookSecret"
     ];
 
+    private static readonly string[] SigningKeyNamePatterns =
+    [
+        "SymmetricSecretKey",
+        "JwtSecret",
+        "SigningKey",
+        "TokenSecret",
+        "JwtKey"
+    ];
+
     private static readonly string[] BenignSecretKeyNamePatterns =
     [
         "PasswordHashAlgorithm",
@@ -320,7 +329,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
         bool requireTenantClaim = DetectRequireTenantClaim(scopedProvider, configuration, logger);
         bool hasMuonroiDiagnostics = DetectHasMuonroiDiagnostics(scopedProvider, logger);
-        IReadOnlyList<string> exposedConfigSecrets = DetectExposedConfigSecrets(hostEnv?.ContentRootPath, logger);
+        (IReadOnlyList<string> exposedConfigSecrets, IReadOnlyList<string> defaultSigningKeys) =
+            DetectExposedConfigSecrets(hostEnv?.ContentRootPath, logger);
 
         return new MApiRuntimePostureMetadata
         {
@@ -329,20 +339,22 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             DeepTraceHeaderAllowedInNonDevelopment = deepTraceAllowedInNonDev,
             RequireTenantClaimForAuthenticatedUser = requireTenantClaim,
             HasMuonroiDiagnostics = hasMuonroiDiagnostics,
-            ExposedConfigSecretLocations = exposedConfigSecrets
+            ExposedConfigSecretLocations = exposedConfigSecrets,
+            DefaultSigningKeyConfigLocations = defaultSigningKeys
         };
     }
 
-    private static IReadOnlyList<string> DetectExposedConfigSecrets(
+    private static (IReadOnlyList<string> HardcodedSecrets, IReadOnlyList<string> DefaultSigningKeys) DetectExposedConfigSecrets(
         string? contentRootPath,
         ILogger<ApiAnatomyScanner> logger)
     {
         if (string.IsNullOrWhiteSpace(contentRootPath) || !Directory.Exists(contentRootPath))
         {
-            return [];
+            return ([], []);
         }
 
-        HashSet<string> locations = new(StringComparer.Ordinal);
+        HashSet<string> hardcodedSecretLocations = new(StringComparer.Ordinal);
+        HashSet<string> defaultSigningKeyLocations = new(StringComparer.Ordinal);
 
         try
         {
@@ -355,7 +367,12 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                     continue;
                 }
 
-                ScanJsonConfigFileForSecrets(filePath, fileName, locations, logger);
+                ScanJsonConfigFileForSecrets(
+                    filePath,
+                    fileName,
+                    hardcodedSecretLocations,
+                    defaultSigningKeyLocations,
+                    logger);
             }
         }
         catch (Exception ex)
@@ -383,7 +400,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                     continue;
                 }
 
-                ScanPrivateKeyFileHeader(filePath, fileName, locations, logger);
+                ScanPrivateKeyFileHeader(filePath, fileName, hardcodedSecretLocations, logger);
             }
         }
         catch (Exception ex)
@@ -394,20 +411,26 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 ex.Message);
         }
 
-        if (locations.Count == 0)
-        {
-            return [];
-        }
+        IReadOnlyList<string> orderedHardcoded = hardcodedSecretLocations.Count == 0
+            ? []
+            : hardcodedSecretLocations
+                .OrderBy(static loc => loc, StringComparer.Ordinal)
+                .ToList();
 
-        return locations
-            .OrderBy(static loc => loc, StringComparer.Ordinal)
-            .ToList();
+        IReadOnlyList<string> orderedDefaultSigningKeys = defaultSigningKeyLocations.Count == 0
+            ? []
+            : defaultSigningKeyLocations
+                .OrderBy(static loc => loc, StringComparer.Ordinal)
+                .ToList();
+
+        return (orderedHardcoded, orderedDefaultSigningKeys);
     }
 
     private static void ScanJsonConfigFileForSecrets(
         string filePath,
         string fileName,
-        HashSet<string> locations,
+        HashSet<string> hardcodedSecretLocations,
+        HashSet<string> defaultSigningKeyLocations,
         ILogger<ApiAnatomyScanner> logger)
     {
         try
@@ -431,9 +454,10 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 fileName,
                 currentPath: string.Empty,
                 leafPropertyName: null,
-                locations);
+                hardcodedSecretLocations,
+                defaultSigningKeyLocations);
 
-            ScanJsonCommentsForSecrets(rawJson, fileName, locations);
+            ScanJsonCommentsForSecrets(rawJson, fileName, hardcodedSecretLocations);
         }
         catch (Exception ex)
         {
@@ -610,7 +634,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         string fileName,
         string currentPath,
         string? leafPropertyName,
-        HashSet<string> locations)
+        HashSet<string> hardcodedSecretLocations,
+        HashSet<string> defaultSigningKeyLocations)
     {
         switch (element.ValueKind)
         {
@@ -620,7 +645,13 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                     string nextPath = string.IsNullOrEmpty(currentPath)
                         ? prop.Name
                         : $"{currentPath}:{prop.Name}";
-                    InspectJsonElementForSecrets(prop.Value, fileName, nextPath, prop.Name, locations);
+                    InspectJsonElementForSecrets(
+                        prop.Value,
+                        fileName,
+                        nextPath,
+                        prop.Name,
+                        hardcodedSecretLocations,
+                        defaultSigningKeyLocations);
                 }
                 break;
 
@@ -631,7 +662,13 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                     string nextPath = string.IsNullOrEmpty(currentPath)
                         ? $"[{index}]"
                         : $"{currentPath}[{index}]";
-                    InspectJsonElementForSecrets(item, fileName, nextPath, leafPropertyName, locations);
+                    InspectJsonElementForSecrets(
+                        item,
+                        fileName,
+                        nextPath,
+                        leafPropertyName,
+                        hardcodedSecretLocations,
+                        defaultSigningKeyLocations);
                     index++;
                 }
                 break;
@@ -649,7 +686,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 if (trimmedValue.Contains("-----BEGIN ", StringComparison.OrdinalIgnoreCase)
                     && trimmedValue.Contains("PRIVATE KEY-----", StringComparison.OrdinalIgnoreCase))
                 {
-                    locations.Add($"{fileName}:{pathLabel}");
+                    hardcodedSecretLocations.Add($"{fileName}:{pathLabel}");
                     return;
                 }
 
@@ -659,7 +696,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                     string capturedPassword = connPasswordMatch.Groups[1].Value.Trim().Trim('"', '\'');
                     if (!string.IsNullOrEmpty(capturedPassword) && !IsLikelyPlaceholderSecret(capturedPassword))
                     {
-                        locations.Add($"{fileName}:{pathLabel}");
+                        hardcodedSecretLocations.Add($"{fileName}:{pathLabel}");
                         return;
                     }
                 }
@@ -669,12 +706,19 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 {
                     bool isPasswordKey = ContainsAnyToken(leafPropertyName, PasswordKeyNamePatterns);
                     bool isSecretKey = !isPasswordKey && ContainsAnyToken(leafPropertyName, SecretKeyNamePatterns);
-                    if (isPasswordKey || isSecretKey)
+                    bool isSigningKey = ContainsAnyToken(leafPropertyName, SigningKeyNamePatterns);
+                    if (isPasswordKey || isSecretKey || isSigningKey)
                     {
                         int minLength = isPasswordKey ? 8 : 12;
                         if (trimmedValue.Length >= minLength && !IsLikelyPlaceholderSecret(trimmedValue))
                         {
-                            locations.Add($"{fileName}:{pathLabel}");
+                            hardcodedSecretLocations.Add($"{fileName}:{pathLabel}");
+                        }
+                        else if (isSigningKey
+                            && Encoding.UTF8.GetByteCount(trimmedValue) >= 32
+                            && !HasUnexpandedTemplateSyntax(trimmedValue))
+                        {
+                            defaultSigningKeyLocations.Add($"{fileName}:{pathLabel}");
                         }
                     }
                 }
@@ -714,6 +758,15 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         }
     }
 
+    private static bool HasUnexpandedTemplateSyntax(string value)
+    {
+        return value.Contains("${", StringComparison.Ordinal)
+            || value.Contains("{{", StringComparison.Ordinal)
+            || value.Contains("$(", StringComparison.Ordinal)
+            || value.Contains('<')
+            || value.Contains('>');
+    }
+
     private static bool IsLikelyPlaceholderSecret(string value)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -723,11 +776,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
         string trimmed = value.Trim();
 
-        if (trimmed.Contains("${", StringComparison.Ordinal)
-            || trimmed.Contains("{{", StringComparison.Ordinal)
-            || trimmed.Contains("$(", StringComparison.Ordinal)
-            || trimmed.Contains('<')
-            || trimmed.Contains('>'))
+        if (HasUnexpandedTemplateSyntax(trimmed))
         {
             return true;
         }

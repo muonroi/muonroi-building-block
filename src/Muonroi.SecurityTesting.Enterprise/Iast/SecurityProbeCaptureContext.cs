@@ -14,6 +14,7 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     private readonly ConcurrentQueue<MSecurityFinding> _iastFindings = new();
     private readonly ConcurrentQueue<string> _publishedMessages = new();
     private readonly ConcurrentQueue<string> _scheduledJobs = new();
+    private int _reportedRowsAffected;
     private int _disposed;
 
     /// <summary>
@@ -59,6 +60,11 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     /// <summary>Gets descriptions of background jobs enqueued or scheduled during this probe.</summary>
     public IReadOnlyCollection<string> ScheduledJobs => _scheduledJobs;
 
+    /// <summary>
+    /// Gets the cumulative number of database rows reported as affected by non-passive mutating SQL commands during this probe.
+    /// </summary>
+    public int ReportedRowsAffected => Volatile.Read(ref _reportedRowsAffected);
+
     /// <summary>Gets a value indicating whether any state-mutating side effect occurred during this probe.</summary>
     public bool HasSideEffects =>
         !_executedWriteSqlCommands.IsEmpty ||
@@ -74,7 +80,16 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     /// </summary>
     /// <param name="commandText">The executed SQL command text.</param>
     /// <param name="isWriteCommand">Whether the SQL command performs a write/mutation.</param>
-    public void RecordSqlCommand(string commandText, bool isWriteCommand)
+    public void RecordSqlCommand(string commandText, bool isWriteCommand) =>
+        RecordSqlCommand(commandText, isWriteCommand, rowsAffected: null);
+
+    /// <summary>
+    /// Records an executed SQL statement, classifies whether it mutates database state, and accumulates reported affected row counts.
+    /// </summary>
+    /// <param name="commandText">The executed SQL command text.</param>
+    /// <param name="isWriteCommand">Whether the SQL command performs a write/mutation.</param>
+    /// <param name="rowsAffected">Optional number of rows affected reported by the database driver.</param>
+    public void RecordSqlCommand(string commandText, bool isWriteCommand, int? rowsAffected)
     {
         if (string.IsNullOrWhiteSpace(commandText))
         {
@@ -85,6 +100,10 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         if (isWriteCommand && !IsPassiveObservabilityAuditInsert(commandText))
         {
             _executedWriteSqlCommands.Enqueue(commandText);
+            if (rowsAffected is > 0)
+            {
+                Interlocked.Add(ref _reportedRowsAffected, rowsAffected.Value);
+            }
         }
     }
 
