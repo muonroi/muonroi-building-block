@@ -17,8 +17,11 @@ public sealed class DeserializationAndNestingProbe : ISecurityIastProbe
 
     private static readonly string[] PolymorphicServerErrorMarkers =
     [
-        "Process",
+        "System.Diagnostics.Process",
+        "ProcessStartInfo",
         "TypeNameHandling",
+        "JsonDerivedType",
+        "Cannot deserialize",
         "SerializationException",
         "JsonSerializationException"
     ];
@@ -276,6 +279,28 @@ public sealed class DeserializationAndNestingProbe : ISecurityIastProbe
             int statusCode = (int)response.StatusCode;
             if (statusCode >= 500)
             {
+                // Baseline check: verify a minimal valid JSON payload "{}" does NOT also return HTTP 500
+                // (e.g., from an authorization/permission filter throwing before JSON deserialization).
+                using HttpRequestMessage? baselineRequest = await CreateProbeRequestAsync(
+                        context,
+                        method,
+                        probeUrl,
+                        endpoint,
+                        "{}",
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (baselineRequest is not null)
+                {
+                    using HttpResponseMessage baselineResponse = await context.Client
+                        .SendAsync(baselineRequest, cancellationToken)
+                        .ConfigureAwait(false);
+                    if ((int)baselineResponse.StatusCode >= 500)
+                    {
+                        return 1;
+                    }
+                }
+
                 string body = await response.Content
                     .ReadAsStringAsync(cancellationToken)
                     .ConfigureAwait(false);

@@ -147,13 +147,24 @@ public sealed class SsrfHttpSpyStore
         }
 
         // Configured downstream microservice BaseUrls (e.g. LlmApiConfigs:BaseUrl) legitimately receive
-        // forwarded query parameters (?search=..., ?category=...). Only flag when user taint flows into
-        // the outbound URL PATH (risking '../' path traversal to sibling internal/admin routes on that service).
+        // forwarded parameters when properly encoded via Uri.EscapeDataString.
+        // Require EXPLOIT-PROOF evidence on configured downstream authorities to eliminate false positives:
+        //   (1) Delimiter breakout: '?__msec_inj=1' escaped out of a path segment into uri.Query (proves missing Uri.EscapeDataString).
+        //   (2) Unescaped path traversal: raw '../' or '..\\' reached the outbound path without encoding.
         if (_configuredDownstreamAuthorities.Contains(uri.Authority))
         {
-            if (hasTaint && uri.AbsolutePath.Contains(DbCommandTaintInterceptor.TaintPrefix, StringComparison.OrdinalIgnoreCase))
+            if (uri.Query.Contains(SsrfHttpSpyHandler.PathEscapeQueryMarker, StringComparison.OrdinalIgnoreCase))
             {
-                reason = "Downstream path injection: unvalidated user input interpolated into internal service URL path";
+                reason = "Downstream path/query injection PROVEN: unescaped delimiter ('?') broke out of path segment into outbound query string (missing Uri.EscapeDataString)";
+                return true;
+            }
+
+            if (hasTaint && (rawUri.Contains("/../", StringComparison.Ordinal)
+                || rawUri.Contains("/..\\", StringComparison.Ordinal)
+                || rawUri.EndsWith("/..", StringComparison.Ordinal)
+                || rawUri.Contains("/..?", StringComparison.Ordinal)))
+            {
+                reason = "Downstream path traversal PROVEN: unescaped '../' or '..' dot-segment reached internal service URL path";
                 return true;
             }
 
@@ -281,6 +292,9 @@ public sealed class SsrfHttpSpyHandler : DelegatingHandler
     /// <summary>Benign synthetic loopback URI used to test SSRF sinks completely in-memory.</summary>
     public const string LoopbackProbeUrl = "http://127.0.0.1:8080/internal";
 
+    /// <summary>Delimiter-escape marker used to cryptographically prove missing <see cref="Uri.EscapeDataString"/> on downstream path interpolation.</summary>
+    public const string PathEscapeQueryMarker = "__msec_inj=1";
+
     private readonly SsrfHttpSpyStore _store;
 
     /// <summary>
@@ -306,6 +320,17 @@ public sealed class SsrfHttpSpyHandler : DelegatingHandler
     public static string CreateProbeUrl(string fieldName)
     {
         return $"{CloudMetadataProbeUrl}{DbCommandTaintInterceptor.CreateCanary(fieldName)}";
+    }
+
+    /// <summary>
+    /// Builds a delimiter-breakout probe value carrying a taint canary plus <c>?__msec_inj=1</c>
+    /// to prove whether a downstream HTTP client interpolates route inputs without <see cref="Uri.EscapeDataString"/>.
+    /// </summary>
+    /// <param name="fieldName">The route parameter name.</param>
+    /// <returns>Unencoded probe value (URL-encoded on the inbound request so ASP.NET Core binds the raw <c>?</c>).</returns>
+    public static string CreatePathEscapeProbeValue(string fieldName)
+    {
+        return $"{DbCommandTaintInterceptor.CreateCanary(fieldName)}?{PathEscapeQueryMarker}";
     }
 
     /// <inheritdoc />

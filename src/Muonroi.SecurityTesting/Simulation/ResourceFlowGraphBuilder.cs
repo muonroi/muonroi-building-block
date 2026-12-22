@@ -673,6 +673,28 @@ public sealed class ResourceFlowGraphBuilder
     /// Extracts the normalized lowercase root resource family name from a route template
     /// (for example <c>/api/v1/orders/{id}/approve</c> resolves to <c>orders</c>).
     /// </summary>
+    private static readonly HashSet<string> ModuleAreaPrefixes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "crm",
+        "llm",
+        "admin",
+        "internal",
+        "public",
+        "external",
+        "management",
+        "portal",
+        "system",
+        "v1",
+        "v2",
+        "v3"
+    };
+
+    /// <summary>
+    /// Extracts the normalized lowercase resource family name from an endpoint route template.
+    /// Skips API-version tokens (including <c>v{version:apiVersion}</c>) and combines area prefixes
+    /// (such as <c>crm</c>/<c>llm</c>) with their domain resource noun so distinct entities never
+    /// collide inside the same <see cref="ResourceFamilyGroup"/>.
+    /// </summary>
     /// <param name="routeTemplate">The endpoint route template.</param>
     /// <returns>The normalized lowercase root resource family name.</returns>
     public string ExtractResourceFamily(string? routeTemplate)
@@ -683,10 +705,13 @@ public sealed class ResourceFlowGraphBuilder
         }
 
         string[] rawSegments = routeTemplate.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        List<string> staticSegments = [];
         foreach (string raw in rawSegments)
         {
             string segment = raw.Trim();
-            if (segment.Length == 0 || segment.StartsWith('{'))
+            if (segment.Length == 0
+                || segment.StartsWith('{')
+                || segment.Contains('{', StringComparison.Ordinal))
             {
                 continue;
             }
@@ -696,10 +721,20 @@ public sealed class ResourceFlowGraphBuilder
                 continue;
             }
 
-            return segment.ToLowerInvariant();
+            staticSegments.Add(segment.ToLowerInvariant());
         }
 
-        return "root";
+        if (staticSegments.Count == 0)
+        {
+            return "root";
+        }
+
+        if (staticSegments.Count >= 2 && ModuleAreaPrefixes.Contains(staticSegments[0]))
+        {
+            return $"{staticSegments[0]}/{staticSegments[1]}";
+        }
+
+        return staticSegments[0];
     }
 
     /// <summary>

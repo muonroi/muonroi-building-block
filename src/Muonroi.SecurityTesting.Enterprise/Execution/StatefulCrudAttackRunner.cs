@@ -839,6 +839,40 @@ public sealed class StatefulCrudAttackRunner
                 executed++;
             }
 
+            // Exploit-proof downstream path-escape probe for string route parameters:
+            // sends '<canary>?__msec_inj=1' (URL-encoded on inbound route as %3F) so ASP.NET Core decodes
+            // the '?' into the route parameter; if the downstream HttpClient omits Uri.EscapeDataString,
+            // '__msec_inj=1' breaks out into outbound uri.Query -> 100% confirmed MSEC106 with zero FPs.
+            bool isRouteParam = endpoint.Transport.Parameters.Any(p =>
+                string.Equals(p.Name, paramName, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(p.Source, "Route", StringComparison.OrdinalIgnoreCase));
+            if (isRouteParam && !EndpointPayloadSynthesizer.LooksLikeUrlField(paramName))
+            {
+                // Do NOT pre-escape here: EndpointPayloadSynthesizer.BuildRequestUri already applies
+                // Uri.EscapeDataString(replacement) once so ASP.NET Core decodes the raw '?' into the route parameter.
+                Dictionary<string, string> pathEscapeOverrides = new(StringComparer.OrdinalIgnoreCase)
+                {
+                    [paramName] = SsrfHttpSpyHandler.CreatePathEscapeProbeValue(paramName)
+                };
+
+                if (await RunSingleIastProbeAsync(
+                    client,
+                    hostServices,
+                    endpoint,
+                    persona,
+                    authAdapter,
+                    effectiveProfile,
+                    cfg,
+                    targetEntityId,
+                    parameterOverrides: pathEscapeOverrides,
+                    propertyOverrides: null,
+                    findings,
+                    cancellationToken))
+                {
+                    executed++;
+                }
+            }
+
             // If parameter was not named like a URL, still probe SSRF URL if endpoint declares an Http sink or route hints at outbound fetch.
             if (!EndpointPayloadSynthesizer.LooksLikeUrlField(paramName) && EndpointMayPerformOutboundHttp(endpoint))
             {

@@ -140,6 +140,7 @@ public sealed class CoverageGuidedFuzzEngine(
 
             probesExecuted++;
             Stopwatch reqSw = Stopwatch.StartNew();
+            int outboundBefore = GetOutboundHttpCount(context.HostContext);
             int statusCode = 0;
             string responseBody = string.Empty;
             string? exceptionTypeName = null;
@@ -208,6 +209,7 @@ public sealed class CoverageGuidedFuzzEngine(
                 });
             }
 
+            bool triggeredSandboxOutboundBlock = GetOutboundHttpCount(context.HostContext) > outboundBefore;
             bool isCrash = statusCode >= 500 || exceptionTypeName is not null;
             bool leaksStack = !isDevelopment && ContainsStackTrace(responseBody);
             bool isLatencyAnomaly = effectiveOptions.MaxLatencyAnomalyMilliseconds > 0
@@ -217,6 +219,7 @@ public sealed class CoverageGuidedFuzzEngine(
             {
                 if (reportedCrashKeys.Add(target.Endpoint.EndpointId))
                 {
+                    bool isDownstreamSandboxFault = isCrash && triggeredSandboxOutboundBlock && !leaksStack && exceptionTypeName is null;
                     string failureDetail = exceptionTypeName is not null
                         ? $"unhandled {exceptionTypeName}: {Truncate(exceptionMessage, 220)}"
                         : $"HTTP {statusCode}";
@@ -224,16 +227,18 @@ public sealed class CoverageGuidedFuzzEngine(
                     findings.Add(new MSecurityFinding
                     {
                         RuleId = MSecurityRuleIds.MSEC307,
-                        Severity = MSecuritySeverity.High,
+                        Severity = isDownstreamSandboxFault ? MSecuritySeverity.Low : MSecuritySeverity.High,
                         OwaspApiCategory = "API8:2023",
                         OwaspTop10Category = "A10:2025",
                         CweId = "CWE-755",
                         EndpointId = target.Endpoint.EndpointId,
                         LocationType = target.Endpoint.Transport.ControllerTypeName ?? nameof(CoverageGuidedFuzzEngine),
                         LocationMember = target.Endpoint.Transport.ActionMethodName ?? Name,
-                        Message = $"{target.Endpoint.EndpointId}: Coverage-guided fuzzing (gen={mutated.Generation}, iteration={iteration + 1}) reached a failing internal branch ({failureDetail}).",
+                        Message = isDownstreamSandboxFault
+                            ? $"{target.Endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as {failureDetail} instead of 502 Bad Gateway / 503 Service Unavailable."
+                            : $"{target.Endpoint.EndpointId}: Coverage-guided fuzzing (gen={mutated.Generation}, iteration={iteration + 1}) reached a failing internal branch ({failureDetail}).",
                         Evidence =
-                            $"Mutation={mutated.MutationTrace}; Url={mutated.Url}; Body={Truncate(mutated.JsonBody, 260)}; Status={statusCode}; HitBranches={hitBranches.Count}; UniqueEdges={target.SeenBranchIds.Count + target.SeenBehavioralEdges.Count}; LeakedStackTrace={leaksStack}",
+                            $"Cause={(isDownstreamSandboxFault ? "DownstreamHttpBlockedInSandbox" : "ApplicationUnhandledError")}; Mutation={mutated.MutationTrace}; Url={mutated.Url}; Body={Truncate(mutated.JsonBody, 260)}; Status={statusCode}; HitBranches={hitBranches.Count}; UniqueEdges={target.SeenBranchIds.Count + target.SeenBehavioralEdges.Count}; LeakedStackTrace={leaksStack}",
                         IsRuntimeFinding = true,
                         IsSuppressedByBaseline = false
                     });
@@ -790,6 +795,17 @@ public sealed class CoverageGuidedFuzzEngine(
         }
 
         return request;
+    }
+
+    private static int GetOutboundHttpCount(ISecurityTestHostContext hostContext)
+    {
+        if (hostContext.Properties.TryGetValue(Sandbox.SandboxPropertyKeys.OutboundHttpRequests, out object? raw)
+            && raw is IReadOnlyCollection<Sandbox.SandboxOutboundHttpRequestRecord> records)
+        {
+            return records.Count;
+        }
+
+        return 0;
     }
 
     private static string MaterializeRoute(string? routeTemplate)

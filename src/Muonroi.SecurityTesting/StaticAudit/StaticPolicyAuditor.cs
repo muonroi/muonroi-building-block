@@ -155,7 +155,7 @@ public sealed class StaticPolicyAuditor
         List<MSecurityFinding> findings)
     {
         MEndpointAuthMetadata auth = endpoint.EndpointAuth;
-        if (auth.HasPublicEndpointAttribute)
+        if (auth.HasPublicEndpointAttribute || IsStandardInfrastructurePublicRoute(endpoint.Transport.RouteTemplate))
         {
             return;
         }
@@ -348,6 +348,27 @@ public sealed class StaticPolicyAuditor
                 });
             }
         }
+    }
+
+    private static bool IsStandardInfrastructurePublicRoute(string? routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return false;
+        }
+
+        string normalized = routeTemplate.Trim();
+        if (!normalized.StartsWith('/'))
+        {
+            normalized = "/" + normalized;
+        }
+
+        return string.Equals(normalized, "/", StringComparison.Ordinal)
+            || normalized.StartsWith("/.well-known/", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "/health", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("/health/", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "/grpc/live", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "/grpc/ready", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string ExtractLeafPropertyName(string fieldPath)

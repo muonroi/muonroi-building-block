@@ -87,7 +87,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
                 ? SecurityPersonaDescriptor.Anonymous
                 : SecurityPersonaDescriptor.AuthorizedOwner;
 
-            int? firstStatus = await SendTransitionCallAsync(
+            (int? firstStatus, bool firstLogicalOk) = await SendTransitionCallAsync(
                 context,
                 endpoint,
                 method,
@@ -103,12 +103,12 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
             }
 
             probesExecuted++;
-            if (firstStatus.Value is < 200 or >= 300)
+            if (!firstLogicalOk)
             {
                 continue;
             }
 
-            int? secondStatus = await SendTransitionCallAsync(
+            (int? secondStatus, bool secondLogicalOk) = await SendTransitionCallAsync(
                 context,
                 endpoint,
                 method,
@@ -125,7 +125,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
 
             probesExecuted++;
 
-            if (secondStatus.Value is >= 200 and < 300)
+            if (secondLogicalOk)
             {
                 findings.Add(new MSecurityFinding
                 {
@@ -151,7 +151,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
         };
     }
 
-    private async Task<int?> SendTransitionCallAsync(
+    private async Task<(int? StatusCode, bool IsLogicalSuccess)> SendTransitionCallAsync(
         SecurityScenarioContext context,
         MApiSecurityEndpointNode endpoint,
         HttpMethod method,
@@ -171,7 +171,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
 
         if (request is null)
         {
-            return null;
+            return (null, false);
         }
 
         try
@@ -180,7 +180,16 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
                 .SendAsync(request, cancellationToken)
                 .ConfigureAwait(false);
 
-            return (int)response.StatusCode;
+            int statusCode = (int)response.StatusCode;
+            if (statusCode is < 200 or >= 300)
+            {
+                return (statusCode, false);
+            }
+
+            string body = await response.Content
+                .ReadAsStringAsync(cancellationToken)
+                .ConfigureAwait(false);
+            return (statusCode, !IsLogicalFailureEnvelope(body));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -193,7 +202,41 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
                 attemptNumber,
                 endpoint.EndpointId,
                 ex.Message);
-            return null;
+            return (null, false);
         }
+    }
+
+    private static bool IsLogicalFailureEnvelope(string responseBody)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(responseBody);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                if ((prop.Name.Equals("isOK", StringComparison.OrdinalIgnoreCase) ||
+                     prop.Name.Equals("isOk", StringComparison.OrdinalIgnoreCase) ||
+                     prop.Name.Equals("success", StringComparison.OrdinalIgnoreCase)) &&
+                    prop.Value.ValueKind == JsonValueKind.False)
+                {
+                    return true;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        return false;
     }
 }

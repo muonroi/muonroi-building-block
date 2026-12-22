@@ -89,7 +89,8 @@ public static class EnterpriseSecurityServiceCollectionExtensions
         services.TryAddEnumerable(ServiceDescriptor.Singleton<ISecondOrderTaintSinkMonitor, EnterpriseSqlSecondOrderSinkMonitor>());
         services.TryAddEnumerable(ServiceDescriptor.Singleton<ISecondOrderTaintSinkMonitor, EnterpriseLogSecondOrderSinkMonitor>());
 
-        // 6. Stateful CRUD attack runner, business-logic attack packs, extended IAST sink probes, compliance evidence exporter, and Enterprise plugin.
+        // 6. Stateful CRUD attack runner, built-in EF Core dummy entity seeder, business-logic attack packs, extended IAST sink probes, compliance evidence exporter, and Enterprise plugin.
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<ISecurityDataSeeder, AutoEntityDatabaseSeeder>());
         services.TryAddSingleton<StatefulCrudAttackRunner>();
         services.TryAddSingleton<ConcurrencyRaceConditionPack>();
         services.TryAddSingleton<PrivilegeEscalationAndImpersonationPack>();

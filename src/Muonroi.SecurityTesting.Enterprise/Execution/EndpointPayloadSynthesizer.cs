@@ -45,7 +45,34 @@ internal static class EndpointPayloadSynthesizer
     ];
 
     public static bool IsPublicEndpoint(MApiSecurityEndpointNode endpoint) =>
-        endpoint.EndpointAuth.HasAllowAnonymous || endpoint.EndpointAuth.HasPublicEndpointAttribute;
+        endpoint.EndpointAuth.HasAllowAnonymous
+        || endpoint.EndpointAuth.HasPublicEndpointAttribute
+        || IsStandardInfrastructurePublicRoute(endpoint.EndpointId, endpoint.Transport.RouteTemplate);
+
+    private static bool IsStandardInfrastructurePublicRoute(string? endpointId, string? routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return false;
+        }
+
+        string normalized = routeTemplate.Trim();
+        if (!normalized.StartsWith('/'))
+        {
+            normalized = "/" + normalized;
+        }
+
+        if (string.Equals(normalized, "/", StringComparison.Ordinal))
+        {
+            return string.Equals(endpointId?.Trim(), "GET /", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return normalized.StartsWith("/.well-known/", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "/health", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("/health/", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "/grpc/live", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "/grpc/ready", StringComparison.OrdinalIgnoreCase);
+    }
 
     public static bool HasRoleOrPermissionRequirements(MApiSecurityEndpointNode endpoint) =>
         endpoint.EndpointAuth.Roles.Count > 0 ||

@@ -112,12 +112,14 @@ public sealed class BranchGuidedFuzzSimulationModule(
 
                 try
                 {
+                    int outboundBefore = GetOutboundHttpCount(context.HostContext);
                     using HttpRequestMessage request = await BuildRequestAsync(context, endpoint, plan, cancellationToken)
                         .ConfigureAwait(false);
 
                     using HttpResponseMessage response = await context.Client
                         .SendAsync(request, cancellationToken)
                         .ConfigureAwait(false);
+                    bool triggeredSandboxOutboundBlock = GetOutboundHttpCount(context.HostContext) > outboundBefore;
 
                     probesExecuted++;
                     int statusCode = (int)response.StatusCode;
@@ -131,21 +133,23 @@ public sealed class BranchGuidedFuzzSimulationModule(
                     if (isUnhandled5xx || leaksTrace)
                     {
                         reportedEndpoints.Add(endpoint.EndpointId);
+                        bool isDownstreamSandboxFault = isUnhandled5xx && triggeredSandboxOutboundBlock && !leaksTrace;
                         findings.Add(new MSecurityFinding
                         {
                             RuleId = MSecurityRuleIds.MSEC307,
-                            Severity = MSecuritySeverity.High,
+                            Severity = isDownstreamSandboxFault ? MSecuritySeverity.Low : MSecuritySeverity.High,
                             OwaspApiCategory = "API8:2023",
                             OwaspTop10Category = "A10:2025",
                             CweId = leaksTrace ? "CWE-209" : "CWE-755",
                             EndpointId = endpoint.EndpointId,
                             LocationType = endpoint.Transport.ControllerTypeName ?? nameof(BranchGuidedFuzzSimulationModule),
                             LocationMember = endpoint.Transport.ActionMethodName ?? plan.TargetField,
-                            Message =
-                                $"{endpoint.EndpointId}: IL branch-seeded payload ({plan.TargetField}='{plan.SeedValue}') reached an internal code branch that threw HTTP {statusCode}" +
-                                (leaksTrace ? " and exposed a raw stack trace." : "."),
+                            Message = isDownstreamSandboxFault
+                                ? $"{endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as HTTP {statusCode} instead of 502 Bad Gateway / 503 Service Unavailable (seed {plan.TargetField}='{plan.SeedValue}')."
+                                : $"{endpoint.EndpointId}: IL branch-seeded payload ({plan.TargetField}='{plan.SeedValue}') reached an internal code branch that threw HTTP {statusCode}" +
+                                  (leaksTrace ? " and exposed a raw stack trace." : "."),
                             Evidence =
-                                $"ProbeUrl={plan.Url}; Field={plan.TargetField}; SeedValue={plan.SeedValue}; SeedKind={plan.SeedKind}; InspectedIlMethods={corpus.InspectedMethodCount}; Status=HTTP {statusCode}; LeakedStackTrace={leaksTrace}",
+                                $"ProbeUrl={plan.Url}; Cause={(isDownstreamSandboxFault ? "DownstreamHttpBlockedInSandbox" : "ApplicationUnhandledError")}; Field={plan.TargetField}; SeedValue={plan.SeedValue}; SeedKind={plan.SeedKind}; InspectedIlMethods={corpus.InspectedMethodCount}; Status=HTTP {statusCode}; LeakedStackTrace={leaksTrace}",
                             IsRuntimeFinding = true,
                             IsSuppressedByBaseline = false
                         });
@@ -528,6 +532,17 @@ public sealed class BranchGuidedFuzzSimulationModule(
         }
 
         return false;
+    }
+
+    private static int GetOutboundHttpCount(ISecurityTestHostContext hostContext)
+    {
+        if (hostContext.Properties.TryGetValue(Sandbox.SandboxPropertyKeys.OutboundHttpRequests, out object? raw)
+            && raw is IReadOnlyCollection<Sandbox.SandboxOutboundHttpRequestRecord> records)
+        {
+            return records.Count;
+        }
+
+        return 0;
     }
 
     private static JsonObject CloneJsonObject(JsonObject source)

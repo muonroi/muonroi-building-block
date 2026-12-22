@@ -166,6 +166,7 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
             fallbackEntityId: "1");
 
         // 1. Path traversal filename upload probe.
+        int outboundBeforeTraversal = GetOutboundHttpCount(context.HostContext);
         (bool supported, int? traversalStatus, string traversalBody) = await SendMultipartUploadAsync(
             context,
             method,
@@ -177,6 +178,7 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
             TraversalUploadContent,
             "text/plain",
             cancellationToken).ConfigureAwait(false);
+        bool blockedDownstreamOnTraversal = GetOutboundHttpCount(context.HostContext) > outboundBeforeTraversal;
 
         if (!supported)
         {
@@ -186,7 +188,8 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
         executed++;
 
         bool traversalEchoedOn2xx = traversalStatus is >= 200 and < 300 && ContainsUnstrippedTraversal(traversalBody);
-        bool unhandledIoErrorOn5xx = traversalStatus is >= 500 and < 600;
+        bool unhandledIoErrorOn5xx = traversalStatus is >= 500 and < 600 && !blockedDownstreamOnTraversal;
+        bool downstreamErrorOn5xx = traversalStatus is >= 500 and < 600 && blockedDownstreamOnTraversal;
 
         if (traversalEchoedOn2xx || unhandledIoErrorOn5xx)
         {
@@ -206,6 +209,26 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
                 LocationMember = endpoint.Transport.ActionMethodName,
                 Message = $"File Upload Path Traversal on '{endpoint.EndpointId}': endpoint {detail}.",
                 Evidence = $"TargetUri={relativeUri}, FormField={formFieldName}, FileName={TraversalUploadFileName}, StatusCode={traversalStatus}, ResponseSnippet={Truncate(traversalBody)}",
+                IsRuntimeFinding = true
+            });
+        }
+        else if (downstreamErrorOn5xx)
+        {
+            // The endpoint did NOT crash locally on filesystem traversal — it sanitized/forwarded the upload to an
+            // outbound downstream HTTP service (blocked in-memory by the security sandbox) and propagated the
+            // downstream failure as HTTP 500 instead of 400 (explicit '..' rejection) or 502/503.
+            findings.Add(new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC109,
+                Severity = MSecuritySeverity.Medium,
+                OwaspApiCategory = "API8:2023",
+                OwaspTop10Category = "A04:2025",
+                CweId = "CWE-22",
+                EndpointId = endpoint.EndpointId,
+                LocationType = endpoint.Transport.ControllerTypeName,
+                LocationMember = endpoint.Transport.ActionMethodName,
+                Message = $"Upload hardening on '{endpoint.EndpointId}': traversal filename '{TraversalUploadFileName}' was not rejected with HTTP 400 before calling downstream HTTP service, and downstream failure returned HTTP {traversalStatus} instead of 502/503.",
+                Evidence = $"TargetUri={relativeUri}, Cause=DownstreamHttpBlockedInSandbox, FormField={formFieldName}, FileName={TraversalUploadFileName}, StatusCode={traversalStatus}",
                 IsRuntimeFinding = true
             });
         }
@@ -504,6 +527,23 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
         }
 
         return ContainsUnstrippedTraversal(responseBody);
+    }
+
+    private static int GetOutboundHttpCount(ISecurityTestHostContext hostContext)
+    {
+        if (hostContext.Properties.TryGetValue(Muonroi.SecurityTesting.Sandbox.SandboxPropertyKeys.OutboundHttpRequests, out object? raw)
+            && raw is System.Collections.ICollection col)
+        {
+            return col.Count;
+        }
+
+        if (hostContext.Properties.TryGetValue(Muonroi.SecurityTesting.Sandbox.SandboxPropertyKeys.OutboundHttpRequests, out object? rawList)
+            && rawList is IReadOnlyCollection<object> roCol)
+        {
+            return roCol.Count;
+        }
+
+        return 0;
     }
 
     private static string Truncate(string value)

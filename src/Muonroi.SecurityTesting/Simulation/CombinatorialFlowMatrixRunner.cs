@@ -1879,6 +1879,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 string? body = BuildWalkRequestBody(state.Logger, current.Endpoint, pooledId, branchSeeds, ref prng);
 
+                int outboundBeforeStep = GetOutboundHttpCount(state.Context.HostContext);
                 StepExecutionResult stepResult = await SendStepAsync(
                         state,
                         current.Endpoint,
@@ -1889,6 +1890,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         chainLabel: $"TierA-Walk{walkIndex + 1}-Step{stepIdx + 1}",
                         cancellationToken)
                     .ConfigureAwait(false);
+                bool stepTriggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBeforeStep;
 
                 steps.Add(stepResult.Record);
                 replayPlan.Add((current, url, persona, body));
@@ -1908,7 +1910,9 @@ public sealed class CombinatorialFlowMatrixRunner(
                     && (stepResult.ResponseBody.Contains("   at ", StringComparison.Ordinal)
                         || stepResult.ResponseBody.Contains("StackTrace", StringComparison.Ordinal));
 
-                if (isUnhandled5xx || leaksStackTrace)
+                // Ignore sandbox-blocked downstream HTTP 500s unless stack traces leaked — those are downstream
+                // error-mapping advisories (502/503), not multi-step application state crashes.
+                if ((isUnhandled5xx && !stepTriggeredOutboundBlock) || leaksStackTrace)
                 {
                     chainFailed = true;
                     failureEndpointId = current.Endpoint.EndpointId;
@@ -2192,7 +2196,41 @@ public sealed class CombinatorialFlowMatrixRunner(
     {
         public int StatusCode => Record.StatusCode;
 
-        public bool IsSuccess => !SkippedUnsupported && StatusCode is >= 200 and <= 299;
+        public bool IsSuccess => !SkippedUnsupported && StatusCode is >= 200 and <= 299 && !IsLogicalFailureEnvelope(ResponseBody);
+
+        private static bool IsLogicalFailureEnvelope(string? responseBody)
+        {
+            if (string.IsNullOrWhiteSpace(responseBody))
+            {
+                return false;
+            }
+
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(responseBody);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                {
+                    return false;
+                }
+
+                foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+                {
+                    if ((prop.Name.Equals("isOK", StringComparison.OrdinalIgnoreCase)
+                         || prop.Name.Equals("isOk", StringComparison.OrdinalIgnoreCase)
+                         || prop.Name.Equals("success", StringComparison.OrdinalIgnoreCase))
+                        && prop.Value.ValueKind == JsonValueKind.False)
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+                return false;
+            }
+
+            return false;
+        }
     }
 
     private sealed class SimulationExecutionState(
@@ -2325,6 +2363,17 @@ public sealed class CombinatorialFlowMatrixRunner(
                 outputPath,
                 ex.Message);
         }
+    }
+
+    private static int GetOutboundHttpCount(ISecurityTestHostContext hostContext)
+    {
+        if (hostContext.Properties.TryGetValue(Sandbox.SandboxPropertyKeys.OutboundHttpRequests, out object? raw)
+            && raw is IReadOnlyCollection<Sandbox.SandboxOutboundHttpRequestRecord> records)
+        {
+            return records.Count;
+        }
+
+        return 0;
     }
 
     private sealed class ScopedEfSqlTaintListener : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>, IDisposable

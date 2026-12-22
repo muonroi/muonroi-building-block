@@ -81,9 +81,18 @@ public sealed class InsideOutDifferentialOracle(
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            // Skip SignalR Hub / WebSocket transport routes (non-REST protocol endpoints).
+            if (IsSignalRHubRoute(endpoint.Transport.RouteTemplate))
+            {
+                continue;
+            }
+
             string verb = endpoint.Transport.HttpMethod;
             bool isGet = string.Equals(verb, "GET", StringComparison.OrdinalIgnoreCase);
             bool hasRoutePlaceholders = RoutePlaceholderRegex.IsMatch(endpoint.Transport.RouteTemplate ?? string.Empty);
+            bool isFormOrMultipart = endpoint.Transport.Parameters.Any(static p =>
+                string.Equals(p.Source, "Form", StringComparison.OrdinalIgnoreCase)
+                || p.TypeName.Contains("IFormFile", StringComparison.OrdinalIgnoreCase));
             bool isBodyVerb = string.Equals(verb, "POST", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(verb, "PUT", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(verb, "PATCH", StringComparison.OrdinalIgnoreCase);
@@ -174,7 +183,8 @@ public sealed class InsideOutDifferentialOracle(
             }
 
             // 2a. Non-existent ID probe (00000000-0000-0000-0000-000000000000) for parameterized routes
-            if (hasRoutePlaceholders)
+            // Skip multipart/form upload endpoints where sending application/json {} only yields expected HTTP 415.
+            if (hasRoutePlaceholders && !isFormOrMultipart)
             {
                 string nonExistentUrl = BuildProbeUrl(endpoint, useNonExistentId: true);
                 string? body = isBodyVerb ? "{}" : null;
@@ -400,7 +410,7 @@ public sealed class InsideOutDifferentialOracle(
             findings.Add(new MSecurityFinding
             {
                 RuleId = MSecurityRuleIds.MSEC304,
-                Severity = MSecuritySeverity.Medium,
+                Severity = MSecuritySeverity.Low,
                 OwaspApiCategory = "API8:2023",
                 OwaspTop10Category = "A05:2025",
                 CweId = "CWE-755",
@@ -753,6 +763,19 @@ public sealed class InsideOutDifferentialOracle(
 
             return "1";
         });
+    }
+
+    private static bool IsSignalRHubRoute(string? routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return false;
+        }
+
+        string normalized = routeTemplate.Trim();
+        return normalized.StartsWith("/hubs/", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("hubs/", StringComparison.OrdinalIgnoreCase)
+            || normalized.EndsWith("/negotiate", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsPassiveObservabilityEntity(string clrTypeName, string? tableName)
