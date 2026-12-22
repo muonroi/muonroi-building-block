@@ -1913,9 +1913,11 @@ public sealed class CombinatorialFlowMatrixRunner(
                     && (stepResult.ResponseBody.Contains("   at ", StringComparison.Ordinal)
                         || stepResult.ResponseBody.Contains("StackTrace", StringComparison.Ordinal));
 
-                // Ignore sandbox-blocked downstream HTTP 500s unless stack traces leaked — those are downstream
-                // error-mapping advisories (502/503), not multi-step application state crashes.
-                if ((isUnhandled5xx && !stepTriggeredOutboundBlock) || leaksStackTrace)
+                // Ignore sandbox-blocked downstream HTTP 500s unless stack traces leaked, and ignore
+                // standard ASP.NET Core 503 Service Unavailable responses on infrastructure health routes (/health/*).
+                bool isHealthEndpoint503 = stepResult.StatusCode == StatusCodes.Status503ServiceUnavailable
+                    && IsInfrastructureHealthRoute(current.Endpoint.Transport.RouteTemplate);
+                if ((isUnhandled5xx && !stepTriggeredOutboundBlock && !isHealthEndpoint503) || leaksStackTrace)
                 {
                     chainFailed = true;
                     failureEndpointId = current.Endpoint.EndpointId;
@@ -1954,9 +1956,9 @@ public sealed class CombinatorialFlowMatrixRunner(
                     : steps;
 
                 string dedupKey = $"TierA|{failureEndpointId}|{minimalSteps[^1].StatusCode}";
-                string? serverException = MiddlewareLifecycleProbe.TryFindProbeException(state.Context.HostContext, failureProbeId);
+                string? probeDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(state.Context.HostContext, failureProbeId);
                 string probeMeta = string.IsNullOrWhiteSpace(failureProbeId) ? string.Empty : $"ProbeId={failureProbeId}; ";
-                string exceptionMeta = string.IsNullOrWhiteSpace(serverException) ? string.Empty : $"; ServerException={serverException}";
+                string exceptionMeta = string.IsNullOrWhiteSpace(probeDiagnostics) ? string.Empty : $"; {probeDiagnostics}";
                 state.AddFindingIfUnique(dedupKey, new MSecurityFinding
                 {
                     RuleId = MSecurityRuleIds.MSEC303,
@@ -2201,6 +2203,25 @@ public sealed class CombinatorialFlowMatrixRunner(
 
     private static TimeSpan NormalizeTimeBudget(TimeSpan budget)
         => budget > TimeSpan.Zero ? budget : DefaultTimeBudget;
+
+    private static bool IsInfrastructureHealthRoute(string? routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return false;
+        }
+
+        string normalized = routeTemplate.Trim();
+        if (!normalized.StartsWith('/'))
+        {
+            normalized = "/" + normalized;
+        }
+
+        return string.Equals(normalized, "/health", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("/health/", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "/grpc/live", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "/grpc/ready", StringComparison.OrdinalIgnoreCase);
+    }
 
     private sealed record StepExecutionResult(
         SecurityFlowStepRecord Record,

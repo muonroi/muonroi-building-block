@@ -136,10 +136,10 @@ public sealed class BranchGuidedFuzzSimulationModule(
                     {
                         reportedEndpoints.Add(endpoint.EndpointId);
                         bool isDownstreamSandboxFault = isUnhandled5xx && triggeredSandboxOutboundBlock && !leaksTrace;
-                        string? serverException = MiddlewareLifecycleProbe.TryFindProbeException(context.HostContext, probeId);
-                        string exceptionSegment = string.IsNullOrWhiteSpace(serverException)
+                        string? probeDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(context.HostContext, probeId);
+                        string exceptionSegment = string.IsNullOrWhiteSpace(probeDiagnostics)
                             ? string.Empty
-                            : $"; ServerException={serverException}";
+                            : $"; {probeDiagnostics}";
                         findings.Add(new MSecurityFinding
                         {
                             RuleId = MSecurityRuleIds.MSEC307,

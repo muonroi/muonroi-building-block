@@ -288,10 +288,13 @@ public sealed class StaticPolicyAuditor
                 }
 
                 // 2. Non-nullable non-PK DB string column vs DTO missing NotNull/NotEmpty
-                // Skip PUT/PATCH partial-update DTOs where null intentionally preserves the existing column value.
-                bool isPartialUpdateVerb = string.Equals(endpoint.Transport.HttpMethod, "PUT", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(endpoint.Transport.HttpMethod, "PATCH", StringComparison.OrdinalIgnoreCase);
-                if (!isPartialUpdateVerb
+                // On PUT/PATCH partial-update DTOs, only skip fields explicitly typed as nullable (string?);
+                // non-nullable string properties on PUT/PATCH remain audited.
+                bool isOptionalPartialUpdateField =
+                    (string.Equals(endpoint.Transport.HttpMethod, "PUT", StringComparison.OrdinalIgnoreCase)
+                     || string.Equals(endpoint.Transport.HttpMethod, "PATCH", StringComparison.OrdinalIgnoreCase))
+                    && dtoField.IsNullable;
+                if (!isOptionalPartialUpdateField
                     && !dbCol.IsNullable
                     && !dbCol.IsPrimaryKey
                     && string.Equals(dtoField.TypeName, typeof(string).FullName, StringComparison.Ordinal)

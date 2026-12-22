@@ -222,10 +222,10 @@ public sealed class CoverageGuidedFuzzEngine(
                 if (reportedCrashKeys.Add(target.Endpoint.EndpointId))
                 {
                     bool isDownstreamSandboxFault = isCrash && triggeredSandboxOutboundBlock && !leaksStack && exceptionTypeName is null;
-                    string? serverException = MiddlewareLifecycleProbe.TryFindProbeException(context.HostContext, probeId);
-                    string exceptionSegment = string.IsNullOrWhiteSpace(serverException)
+                    string? probeDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(context.HostContext, probeId);
+                    string exceptionSegment = string.IsNullOrWhiteSpace(probeDiagnostics)
                         ? string.Empty
-                        : $"; ServerException={serverException}";
+                        : $"; {probeDiagnostics}";
                     string failureDetail = exceptionTypeName is not null
                         ? $"unhandled {exceptionTypeName}: {Truncate(exceptionMessage, 220)}"
                         : $"HTTP {statusCode}";

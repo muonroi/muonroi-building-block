@@ -100,7 +100,7 @@ public sealed class SsrfHttpSpyStore
 
         string cweId = severity switch
         {
-            MSecuritySeverity.Medium => "CWE-88",
+            MSecuritySeverity.Medium => "CWE-74",
             MSecuritySeverity.High => "CWE-22",
             _ => "CWE-918"
         };

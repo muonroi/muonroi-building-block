@@ -429,6 +429,9 @@ public sealed class MFieldConstraintDescriptor
 
     /// <summary>Gets or sets a value indicating whether the property carries <c>MTraceSensitiveAttribute</c>.</summary>
     public bool IsSensitive { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether the CLR DTO property is explicitly declared nullable (<c>T?</c> or nullable reference type).</summary>
+    public bool IsNullable { get; set; }
 }
 
 /// <summary>

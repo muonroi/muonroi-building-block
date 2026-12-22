@@ -114,7 +114,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             string rawRoute = routeEndpoint.RoutePattern.RawText ?? "/";
             string normalizedRoute = NormalizeRouteTemplate(rawRoute);
 
-            if (IsInfrastructureSwaggerRoute(normalizedRoute))
+            if (IsInfrastructureSwaggerRoute(normalizedRoute) || IsGrpcServerRoute(routeEndpoint, normalizedRoute))
             {
                 continue;
             }
@@ -1417,6 +1417,10 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             };
 
             // Inspect DataAnnotations
+            NullabilityInfo propNullInfo = nullabilityCtx.Create(prop);
+            field.IsNullable = Nullable.GetUnderlyingType(prop.PropertyType) is not null
+                || propNullInfo.WriteState == NullabilityState.Nullable;
+
             RequiredAttribute? reqAttr = prop.GetCustomAttribute<RequiredAttribute>(inherit: true);
             if (reqAttr is not null)
             {
@@ -1428,8 +1432,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             }
             else if (prop.IsDefined(typeof(RequiredMemberAttribute), inherit: true))
             {
-                NullabilityInfo nullInfo = nullabilityCtx.Create(prop);
-                if (nullInfo.WriteState == NullabilityState.NotNull)
+                if (propNullInfo.WriteState == NullabilityState.NotNull)
                 {
                     field.IsNotNull = true;
                 }
@@ -3120,6 +3123,24 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
     {
         return normalizedRoute.StartsWith("/swagger", StringComparison.OrdinalIgnoreCase)
             || normalizedRoute.StartsWith("/openapi", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsGrpcServerRoute(RouteEndpoint routeEndpoint, string normalizedRoute)
+    {
+        if (normalizedRoute.Contains(":grpcunimplemented", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        foreach (object meta in routeEndpoint.Metadata)
+        {
+            if (string.Equals(meta.GetType().Name, "GrpcMethodMetadata", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static string NormalizeEntityStem(string name)

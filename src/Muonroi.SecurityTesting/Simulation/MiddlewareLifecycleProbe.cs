@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Http.Features;
 using Muonroi.SecurityTesting.Sandbox;
 
@@ -18,6 +20,7 @@ namespace Muonroi.SecurityTesting.Simulation;
 /// <param name="ResponseHeaders">Snapshot of final HTTP response headers.</param>
 /// <param name="ObservedAtUtc">UTC timestamp when the request completed.</param>
 /// <param name="ProbeId">Optional correlation identifier stamped via <c>X-Muonroi-Probe-Id</c> or <c>HttpContext.TraceIdentifier</c>.</param>
+/// <param name="TraceId">Optional W3C <see cref="Activity.TraceId"/> matching structured application logs (<c>trace.id</c>).</param>
 public sealed record MiddlewareLifecycleObservation(
     string Method,
     string Path,
@@ -28,7 +31,8 @@ public sealed record MiddlewareLifecycleObservation(
     bool ExceptionSwallowedToOk,
     IReadOnlyDictionary<string, string> ResponseHeaders,
     DateTimeOffset ObservedAtUtc,
-    string? ProbeId = null);
+    string? ProbeId = null,
+    string? TraceId = null);
 
 /// <summary>
 /// <see cref="IStartupFilter"/> registered when <c>MuonroiSecurityTestOptions.EnableDeepRuntimeSimulation</c> is enabled.
@@ -61,6 +65,12 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                     && !string.IsNullOrWhiteSpace(rawProbeId.ToString())
                         ? rawProbeId.ToString().Trim()
                         : httpContext.TraceIdentifier;
+                if (!string.IsNullOrWhiteSpace(probeId))
+                {
+                    httpContext.TraceIdentifier = probeId;
+                }
+
+                string? traceId = Activity.Current?.TraceId.ToString();
 
                 try
                 {
@@ -74,6 +84,17 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                 }
                 finally
                 {
+                    if (string.IsNullOrEmpty(tracker.DownstreamExceptionType))
+                    {
+                        Exception? handledError = httpContext.Features.Get<IExceptionHandlerFeature>()?.Error
+                            ?? httpContext.Features.Get<IExceptionHandlerPathFeature>()?.Error;
+                        if (handledError is not null)
+                        {
+                            tracker.RecordException(handledError);
+                        }
+                    }
+
+                    traceId ??= Activity.Current?.TraceId.ToString();
                     int finalStatusCode = httpContext.Response.StatusCode;
                     bool swallowedToOk = !string.IsNullOrEmpty(tracker.DownstreamExceptionType)
                         && !tracker.ExceptionEscaped
@@ -95,7 +116,8 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                         swallowedToOk,
                         headers,
                         DateTimeOffset.UtcNow,
-                        probeId));
+                        probeId,
+                        traceId));
                 }
             });
 
@@ -217,17 +239,24 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
             MiddlewareLifecycleObservation obs = observations[i];
             if (string.Equals(obs.ProbeId, probeId, StringComparison.OrdinalIgnoreCase))
             {
+                List<string> parts = [];
+                if (!string.IsNullOrWhiteSpace(obs.TraceId))
+                {
+                    parts.Add($"TraceId={obs.TraceId}");
+                }
+
                 if (!string.IsNullOrWhiteSpace(obs.DownstreamExceptionType))
                 {
                     string shortType = obs.DownstreamExceptionType.Contains('.')
                         ? obs.DownstreamExceptionType[(obs.DownstreamExceptionType.LastIndexOf('.') + 1)..]
                         : obs.DownstreamExceptionType;
-                    return string.IsNullOrWhiteSpace(obs.DownstreamExceptionMessage)
+                    string exDetail = string.IsNullOrWhiteSpace(obs.DownstreamExceptionMessage)
                         ? shortType
                         : $"{shortType}: {obs.DownstreamExceptionMessage}";
+                    parts.Add($"ServerException={exDetail}");
                 }
 
-                return null;
+                return parts.Count > 0 ? string.Join("; ", parts) : null;
             }
         }
 
