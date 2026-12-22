@@ -177,14 +177,8 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
             builder.ConfigureAppConfiguration((_, configBuilder) =>
             {
-                Dictionary<string, string?> overrides = new(StringComparer.OrdinalIgnoreCase)
-                {
-                    ["ConnectionStrings:DefaultConnection"] = connStr,
-                    ["DatabaseConfigs:DbType"] = dbType,
-                    ["DatabaseConfigs:ConnectionStrings:PostgreSqlConnectionString"] = connStr,
-                    ["DatabaseConfigs:ConnectionStrings:SqlServerConnectionString"] = connStr,
-                    ["DatabaseConfigs:ConnectionStrings:MySqlConnectionString"] = connStr
-                };
+                IConfigurationRoot snapshot = configBuilder.Build();
+                Dictionary<string, string?> overrides = BuildContainerConnectionStringOverrides(snapshot, connStr, dbType);
                 configBuilder.AddInMemoryCollection(overrides);
             });
         }
@@ -211,6 +205,10 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             services.AddSingleton(catalog);
 
             ReplaceSandboxInfrastructure(services);
+            services.Configure<HostOptions>(static hostOptions =>
+            {
+                hostOptions.BackgroundServiceExceptionBehavior = BackgroundServiceExceptionBehavior.Ignore;
+            });
             ApplyHostCustomizers(services);
             if (SecurityOptions.AutoVirtualizeExternalDependencies)
             {
@@ -471,6 +469,17 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             _databaseContainer = provider.Start(detectedProvider, imageName);
             _containerConnectionString = _databaseContainer.ConnectionString;
             _resolvedContainerProviderName = detectedProvider;
+            if (configuration is not null && !string.IsNullOrWhiteSpace(_containerConnectionString))
+            {
+                Dictionary<string, string?> overrides = BuildContainerConnectionStringOverrides(
+                    configuration,
+                    _containerConnectionString,
+                    detectedProvider);
+                foreach (KeyValuePair<string, string?> kv in overrides)
+                {
+                    configuration[kv.Key] = kv.Value;
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -492,6 +501,66 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             _properties[DatabaseFallbackReasonPropertyKey] =
                 $"AutoDetectContainer detected '{detectedProvider}', but starting container '{imageName}' failed ({ex.Message}); fell back to SqliteInMemory.";
         }
+    }
+
+    /// <summary>
+    /// Builds a generic configuration override dictionary redirecting canonical and discovered relational database
+    /// connection strings (including multi-tenant database-per-tenant <c>*:ConnectionString</c> and named
+    /// <c>ConnectionStrings:*</c> keys, while excluding non-relational broker/cache keys) to the ephemeral container.
+    /// </summary>
+    internal static Dictionary<string, string?> BuildContainerConnectionStringOverrides(
+        IConfiguration? existingConfiguration,
+        string containerConnectionString,
+        string dbType)
+    {
+        Dictionary<string, string?> overrides = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ConnectionStrings:DefaultConnection"] = containerConnectionString,
+            ["DatabaseConfigs:DbType"] = dbType,
+            ["DatabaseConfigs:ConnectionStrings:PostgreSqlConnectionString"] = containerConnectionString,
+            ["DatabaseConfigs:ConnectionStrings:SqlServerConnectionString"] = containerConnectionString,
+            ["DatabaseConfigs:ConnectionStrings:MySqlConnectionString"] = containerConnectionString
+        };
+
+        if (existingConfiguration is null)
+        {
+            return overrides;
+        }
+
+        foreach (KeyValuePair<string, string?> entry in existingConfiguration.AsEnumerable())
+        {
+            if (string.IsNullOrWhiteSpace(entry.Key) || string.IsNullOrWhiteSpace(entry.Value))
+            {
+                continue;
+            }
+
+            bool isConnectionStringKey =
+                entry.Key.StartsWith("ConnectionStrings:", StringComparison.OrdinalIgnoreCase)
+                || entry.Key.EndsWith(":ConnectionString", StringComparison.OrdinalIgnoreCase);
+
+            if (!isConnectionStringKey || IsNonRelationalConnectionStringKey(entry.Key))
+            {
+                continue;
+            }
+
+            overrides[entry.Key] = containerConnectionString;
+        }
+
+        return overrides;
+    }
+
+    private static bool IsNonRelationalConnectionStringKey(string key)
+    {
+        return key.Contains("Redis", StringComparison.OrdinalIgnoreCase)
+            || key.Contains("Kafka", StringComparison.OrdinalIgnoreCase)
+            || key.Contains("Rabbit", StringComparison.OrdinalIgnoreCase)
+            || key.Contains("ServiceBus", StringComparison.OrdinalIgnoreCase)
+            || key.Contains("Mongo", StringComparison.OrdinalIgnoreCase)
+            || key.Contains("Blob", StringComparison.OrdinalIgnoreCase)
+            || key.Contains("Minio", StringComparison.OrdinalIgnoreCase)
+            || key.Contains("Storage", StringComparison.OrdinalIgnoreCase)
+            || key.Contains("Elastic", StringComparison.OrdinalIgnoreCase)
+            || key.Contains("SignalR", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Muonroi.Core.Abstractions.SecurityTesting;
@@ -207,6 +208,32 @@ public sealed class AsyncAndGrpcSecuritySimulationTests
 
         lowReport.MinimumBlockingSeverity = MSecuritySeverity.Low;
         Assert.True(lowReport.HasBlockingFailures);
+    }
+
+    [Fact]
+    public void BuildContainerConnectionStringOverrides_RewritesRelationalAndPerTenantKeys_PreservesNonRelationalKeys()
+    {
+        Microsoft.Extensions.Configuration.IConfigurationRoot config = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:OrdersDb"] = "Server=prod-sql;Database=Orders;",
+                ["MultiTenancy:Stores:Config:Tenants:0:ConnectionString"] = "Server=prod-sql;Database=TenantA;",
+                ["MultiTenancy:Stores:Config:Tenants:1:ConnectionString"] = "Server=prod-sql;Database=TenantB;",
+                ["Redis:ConnectionString"] = "localhost:6379",
+                ["Kafka:ConnectionString"] = "localhost:9092"
+            })
+            .Build();
+
+        const string containerConn = "Server=127.0.0.1,14330;Database=master;";
+        Dictionary<string, string?> overrides = MuonroiSecurityWebAppFactory<GrpcAuditFixtureStartup>
+            .BuildContainerConnectionStringOverrides(config, containerConn, "SqlServer");
+
+        Assert.Equal(containerConn, overrides["ConnectionStrings:DefaultConnection"]);
+        Assert.Equal(containerConn, overrides["ConnectionStrings:OrdersDb"]);
+        Assert.Equal(containerConn, overrides["MultiTenancy:Stores:Config:Tenants:0:ConnectionString"]);
+        Assert.Equal(containerConn, overrides["MultiTenancy:Stores:Config:Tenants:1:ConnectionString"]);
+        Assert.False(overrides.ContainsKey("Redis:ConnectionString"));
+        Assert.False(overrides.ContainsKey("Kafka:ConnectionString"));
     }
 
     // =========================================================================
