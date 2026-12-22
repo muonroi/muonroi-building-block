@@ -84,7 +84,8 @@ internal sealed class MPdfService(
             var layout = new LayoutEngine();
             IPositionedPageList pages = await layout.LayoutAsync(
                 styled, options, _configs.Limits, _configs.Policy.AllowModernLayout,
-                _fontResolver, _resourceResolver, _imageDecoder, cts.Token, running)
+                _fontResolver, _resourceResolver, _imageDecoder, cts.Token, running,
+                FormFieldCodepoints(options))
                 .ConfigureAwait(false);
 
             long byteCount = await _writer.WriteAsync(pages, options, destination, cts.Token).ConfigureAwait(false);
@@ -176,6 +177,23 @@ internal sealed class MPdfService(
         };
     }
 
+    // Glyphs needed by AcroForm appearance streams (default values + drop-down
+    // options), threaded into font subsetting so Vietnamese defaults render with
+    // an embedded font instead of the Helvetica/WinAnsi fallback.
+    private static IReadOnlySet<int>? FormFieldCodepoints(PdfRenderOptions options)
+    {
+        if (options.FormFields is not { Count: > 0 } fields) return null;
+        var codepoints = new HashSet<int>();
+        foreach (PdfFormField field in fields)
+        {
+            if (field.DefaultValue is { } value)
+                foreach (char c in value) codepoints.Add(c);
+            foreach (string option in field.Options)
+                foreach (char c in option) codepoints.Add(c);
+        }
+        return codepoints.Count > 0 ? codepoints : null;
+    }
+
     public async Task<(byte[] Bytes, PdfRenderResult Metadata)> RenderToBytesAsync(
         string html,
         PdfRenderOptions options,
@@ -239,7 +257,8 @@ internal sealed class MPdfService(
             var layout = new LayoutEngine();
             IPositionedPageList fragmentPages = await layout.LayoutAsync(
                 styled, options, _configs.Limits, _configs.Policy.AllowModernLayout,
-                _fontResolver, _resourceResolver, _imageDecoder, cts.Token)
+                _fontResolver, _resourceResolver, _imageDecoder, cts.Token,
+                additionalCodepoints: FormFieldCodepoints(options))
                 .ConfigureAwait(false);
 
             if (fragmentPages is PositionedPageList pageList)

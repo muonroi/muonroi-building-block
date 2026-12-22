@@ -159,6 +159,15 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             ? Math.Clamp(sigAp.PageIndex, 0, Math.Max(0, pageCount - 1))
             : 0;
 
+        // Optional AcroForm fields (text/check box/radio/drop-down). Prepared (validated +
+        // ids reserved) before pages are emitted so /Annots can reference the widgets;
+        // null when absent, keeping form-less output byte-identical.
+        PdfAcroFormBuilder? acroForm = PdfAcroFormBuilder.Prepare(
+            options.FormFields, pageCount, store.ReserveId,
+            options.Signature is { } sigForName
+                ? (string.IsNullOrWhiteSpace(sigForName.FieldName) ? "Signature1" : sigForName.FieldName)
+                : null);
+
         PdfStructureTreeBuilder? structTree = isTagged ? new PdfStructureTreeBuilder() : null;
 
         // Build cp→newGid map per family from the authoritative mapping threaded out of the subsetter.
@@ -350,15 +359,18 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                     }
                     w.WriteRaw(" >>");
                 }
-                // /Annots array for link annotations (+ signature widget on target page)
+                // /Annots array for link annotations (+ signature/form widgets on their pages)
                 bool includeSigWidgetOnPage = i == sigTargetPageIndex && sigWidgetId > 0;
-                if (annotIds.Length > 0 || includeSigWidgetOnPage)
+                IReadOnlyList<int> formWidgetIds = acroForm?.WidgetIdsOnPage(i) ?? Array.Empty<int>();
+                if (annotIds.Length > 0 || includeSigWidgetOnPage || formWidgetIds.Count > 0)
                 {
                     w.WriteRaw(" /Annots [");
                     foreach (int annotId in annotIds)
                         w.WriteRaw($" {annotId} 0 R");
                     if (includeSigWidgetOnPage)
                         w.WriteRaw($" {sigWidgetId} 0 R");
+                    foreach (int widgetId in formWidgetIds)
+                        w.WriteRaw($" {widgetId} 0 R");
                     w.WriteRaw(" ]");
                 }
                 w.WriteRawLine(" >>");
@@ -529,6 +541,13 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             }
         }
 
+        // AcroForm field/widget/appearance objects (ids reserved before page emission).
+        acroForm?.Emit(
+            store, encryptor, pageHeightPt, pageObjIds,
+            fontResources.Select(fr => (fr.ResourceName, fr.Ids.Type0Id, fr.Info.Family)).ToList(),
+            cpToNewGidMap,
+            (text, objId) => FormatPdfString(text, encryptor, objId));
+
         // Object 1: Catalog (emitted after structTree / DSS are known; sorted to ID 1 in Buffered mode)
         store.WriteObject(catalogId, w =>
         {
@@ -550,7 +569,13 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             {
                 w.WriteRaw($" /MarkInfo << /Marked true >> /StructTreeRoot {structTreeRootId} 0 R /ViewerPreferences << /DisplayDocTitle true >>");
             }
-            if (sigWidgetId > 0)
+            if (acroForm is not null)
+            {
+                w.WriteRaw(acroForm.CatalogFragment(
+                    sigWidgetId,
+                    (text, objId) => FormatPdfString(text, encryptor, objId), catalogId));
+            }
+            else if (sigWidgetId > 0)
             {
                 w.WriteRaw($" /AcroForm << /Fields [ {sigWidgetId} 0 R ] /SigFlags 3 >>");
             }
