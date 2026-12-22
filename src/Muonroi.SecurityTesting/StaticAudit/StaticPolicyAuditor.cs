@@ -34,6 +34,119 @@ public sealed class StaticPolicyAuditor
         "take"
     };
 
+    private static readonly HashSet<string> MutatingHttpMethods = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE"
+    };
+
+    private static readonly string[] PrivilegeManagementKeywords =
+    [
+        "role",
+        "roles",
+        "create-role",
+        "update-role",
+        "delete-role",
+        "assign-role",
+        "remove-role",
+        "permission",
+        "permissions",
+        "assign-permission",
+        "remove-permission",
+        "privilege",
+        "privileges",
+        "grant",
+        "revoke",
+        "impersonate",
+        "act-as",
+        "user-roles",
+        "role-users",
+        "role-permissions"
+    ];
+
+    private static readonly HashSet<string> SelfServiceOrAuthLifecycleSegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "me",
+        "profile",
+        "self",
+        "login",
+        "logout",
+        "signin",
+        "signout",
+        "refresh",
+        "refresh-token",
+        "register",
+        "signup",
+        "sign-up",
+        "forgot-password",
+        "reset-password",
+        "change-password",
+        "verify-email",
+        "confirm-email",
+        "token",
+        "revoke-token",
+        "2fa",
+        "mfa",
+        "logout-all"
+    };
+
+    private static readonly HashSet<string> AccountRegistrationTerminalSegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "register",
+        "signup",
+        "sign-up",
+        "self-register"
+    };
+
+    private static readonly HashSet<string> NonUserRegistrationSegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "device",
+        "devices",
+        "webhook",
+        "webhooks",
+        "client",
+        "clients",
+        "push",
+        "fcm",
+        "apns",
+        "notification",
+        "notifications",
+        "service",
+        "agent",
+        "node",
+        "connector",
+        "runner",
+        "plugin",
+        "hook"
+    };
+
+    private static readonly HashSet<string> PrivilegedRegistrationFieldNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "IsActive",
+        "IsAdmin",
+        "IsSuperAdmin",
+        "Role",
+        "Roles",
+        "RoleId",
+        "RoleIds",
+        "Permission",
+        "Permissions",
+        "EmailConfirmed",
+        "IsVerified",
+        "IsApproved",
+        "TenantId"
+    };
+
+    private static readonly string[] DirectAuthResponseTypeTokens =
+    [
+        "LoginResponse",
+        "TokenResponse",
+        "AuthResponse",
+        "AccessToken"
+    ];
+
     private readonly ILogger<StaticPolicyAuditor> _logger;
 
     /// <summary>
@@ -72,6 +185,8 @@ public sealed class StaticPolicyAuditor
         foreach (MApiSecurityEndpointNode endpoint in graph.Endpoints)
         {
             AuditEndpointAuthGate(endpoint, profile, findings);
+            AuditPrivilegeManagementAuthGates(endpoint, findings);
+            AuditAnonymousAccountRegistrationEndpoint(endpoint, findings);
             AuditEntityBoundaryExposure(endpoint, findings);
             AuditValidationAndPaginationDrift(endpoint, findings);
         }
@@ -147,6 +262,51 @@ public sealed class StaticPolicyAuditor
                 IsRuntimeFinding = false
             });
         }
+
+        if (posture.ExposedConfigSecretLocations.Count > 0)
+        {
+            IEnumerable<IGrouping<string, string>> groupedByFile = posture.ExposedConfigSecretLocations
+                .Where(static loc => !string.IsNullOrWhiteSpace(loc))
+                .GroupBy(
+                    static loc =>
+                    {
+                        int separatorIndex = loc.IndexOf(':');
+                        return separatorIndex > 0 ? loc[..separatorIndex] : loc;
+                    },
+                    StringComparer.OrdinalIgnoreCase);
+
+            foreach (IGrouping<string, string> fileGroup in groupedByFile.OrderBy(static g => g.Key, StringComparer.Ordinal))
+            {
+                string fileName = fileGroup.Key;
+                List<string> redactedKeyPaths = fileGroup
+                    .Select(static loc =>
+                    {
+                        int separatorIndex = loc.IndexOf(':');
+                        return separatorIndex > 0 && separatorIndex + 1 < loc.Length
+                            ? loc[(separatorIndex + 1)..]
+                            : loc;
+                    })
+                    .Distinct(StringComparer.Ordinal)
+                    .OrderBy(static path => path, StringComparer.Ordinal)
+                    .ToList();
+
+                string joinedPaths = string.Join(", ", redactedKeyPaths);
+                findings.Add(new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC004,
+                    Severity = MSecuritySeverity.Critical,
+                    OwaspApiCategory = "API8:2023",
+                    OwaspTop10Category = "A02:2025",
+                    CweId = "CWE-798",
+                    EndpointId = "HOST",
+                    LocationType = graph.ApplicationName,
+                    LocationMember = fileName,
+                    Message = $"Hardcoded secret material detected in configuration file '{fileName}' at redacted key path(s): {joinedPaths}. Move secrets out of checked-in config files.",
+                    Evidence = $"ConfigFile={fileName}; RedactedKeyPaths={string.Join(";", redactedKeyPaths)}",
+                    IsRuntimeFinding = false
+                });
+            }
+        }
     }
 
     private static void AuditEndpointAuthGate(
@@ -197,6 +357,158 @@ public sealed class StaticPolicyAuditor
                 IsRuntimeFinding = false
             });
         }
+    }
+
+    private static void AuditPrivilegeManagementAuthGates(
+        MApiSecurityEndpointNode endpoint,
+        List<MSecurityFinding> findings)
+    {
+        if (!MutatingHttpMethods.Contains(endpoint.Transport.HttpMethod))
+        {
+            return;
+        }
+
+        MEndpointAuthMetadata auth = endpoint.EndpointAuth;
+        if (!auth.HasAuthorizeAttribute || auth.HasAllowAnonymous || auth.HasPublicEndpointAttribute)
+        {
+            return;
+        }
+
+        bool hasExplicitAuthorizationGate = auth.Roles.Count > 0
+            || auth.Policies.Count > 0
+            || auth.Permissions.Count > 0
+            || auth.HasRecognizedCustomAuthGate
+            || endpoint.Mediator?.HasMAuthorize == true;
+        if (hasExplicitAuthorizationGate)
+        {
+            return;
+        }
+
+        List<string> staticSegments = ExtractStaticLowercaseRouteSegments(endpoint.Transport.RouteTemplate);
+        if (staticSegments.Count == 0 || staticSegments.Any(SelfServiceOrAuthLifecycleSegments.Contains))
+        {
+            return;
+        }
+
+        string? matchedSegment = null;
+        foreach (string segment in staticSegments)
+        {
+            if (string.Equals(segment, "users", StringComparison.OrdinalIgnoreCase)
+                || PrivilegeManagementKeywords.Any(kw => segment.Contains(kw, StringComparison.OrdinalIgnoreCase)))
+            {
+                matchedSegment = segment;
+                break;
+            }
+        }
+
+        if (matchedSegment is null)
+        {
+            return;
+        }
+
+        findings.Add(new MSecurityFinding
+        {
+            RuleId = MSecurityRuleIds.MSEC202,
+            Severity = MSecuritySeverity.High,
+            OwaspApiCategory = "API5:2023",
+            OwaspTop10Category = "A01:2025",
+            CweId = "CWE-862",
+            EndpointId = endpoint.EndpointId,
+            LocationType = endpoint.Transport.ControllerTypeName,
+            LocationMember = endpoint.Transport.ActionMethodName,
+            Message = $"{endpoint.EndpointId} is a mutating identity or privilege-management endpoint guarded only by bare [Authorize] with no role, policy, or permission requirement, allowing any authenticated user to invoke it.",
+            Evidence = $"HttpMethod={endpoint.Transport.HttpMethod}; MatchedSegment={matchedSegment}; HasAuthorize=true; Roles=0; Policies=0; Permissions=0; MediatorHasMAuthorize=false",
+            IsRuntimeFinding = false
+        });
+    }
+
+    private static void AuditAnonymousAccountRegistrationEndpoint(
+        MApiSecurityEndpointNode endpoint,
+        List<MSecurityFinding> findings)
+    {
+        if (!string.Equals(endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        MEndpointAuthMetadata auth = endpoint.EndpointAuth;
+        if (!auth.HasAllowAnonymous || auth.HasPublicEndpointAttribute)
+        {
+            return;
+        }
+
+        List<string> staticSegments = ExtractStaticLowercaseRouteSegments(endpoint.Transport.RouteTemplate);
+        if (staticSegments.Count == 0)
+        {
+            return;
+        }
+
+        if (!AccountRegistrationTerminalSegments.Contains(staticSegments[^1])
+            || staticSegments.Any(NonUserRegistrationSegments.Contains))
+        {
+            return;
+        }
+
+        List<string> privilegedFields = [];
+        HashSet<string> seenPrivilegedFields = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (MFieldConstraintDescriptor field in endpoint.ValidationAndStorage.FieldConstraints)
+        {
+            string leafName = ExtractLeafPropertyName(field.FieldPath);
+            if (PrivilegedRegistrationFieldNames.Contains(leafName) && seenPrivilegedFields.Add(leafName))
+            {
+                privilegedFields.Add(leafName);
+            }
+        }
+
+        bool returnsDirectAuthResponse = !string.IsNullOrWhiteSpace(endpoint.Transport.ResponseTypeName)
+            && DirectAuthResponseTypeTokens.Any(
+                token => endpoint.Transport.ResponseTypeName.Contains(token, StringComparison.OrdinalIgnoreCase));
+
+        bool hasPrivilegedFields = privilegedFields.Count > 0;
+        string responseDetail = returnsDirectAuthResponse
+            ? $" and returns a direct authentication/token response ('{endpoint.Transport.ResponseTypeName}')"
+            : string.Empty;
+
+        string message = hasPrivilegedFields
+            ? $"{endpoint.EndpointId} exposes anonymous account self-registration accepting writable privileged/activation field(s) [{string.Join(", ", privilegedFields)}]{responseDetail}, enabling privilege escalation or immediate account activation."
+            : $"{endpoint.EndpointId} exposes an unguarded anonymous account self-registration endpoint ([AllowAnonymous] without [MPublicEndpoint]){responseDetail}, enabling unrestricted account creation.";
+
+        findings.Add(new MSecurityFinding
+        {
+            RuleId = MSecurityRuleIds.MSEC202,
+            Severity = hasPrivilegedFields ? MSecuritySeverity.Critical : MSecuritySeverity.High,
+            OwaspApiCategory = "API6:2023",
+            OwaspTop10Category = hasPrivilegedFields ? "A01:2025" : "A07:2025",
+            CweId = hasPrivilegedFields ? "CWE-915" : "CWE-306",
+            EndpointId = endpoint.EndpointId,
+            LocationType = endpoint.Transport.ControllerTypeName,
+            LocationMember = endpoint.Transport.ActionMethodName,
+            Message = message,
+            Evidence = $"HasAllowAnonymous=true; PrivilegedFields={(hasPrivilegedFields ? string.Join(",", privilegedFields) : "none")}; DirectTokenResponse={returnsDirectAuthResponse}; ResponseType={endpoint.Transport.ResponseTypeName ?? "unknown"}",
+            IsRuntimeFinding = false
+        });
+    }
+
+    private static List<string> ExtractStaticLowercaseRouteSegments(string? routeTemplate)
+    {
+        List<string> segments = [];
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return segments;
+        }
+
+        foreach (string rawSegment in routeTemplate.Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (rawSegment.StartsWith('{') && rawSegment.EndsWith('}'))
+            {
+                continue;
+            }
+
+            segments.Add(rawSegment.ToLowerInvariant());
+        }
+
+        return segments;
     }
 
     private static void AuditEntityBoundaryExposure(MApiSecurityEndpointNode endpoint, List<MSecurityFinding> findings)

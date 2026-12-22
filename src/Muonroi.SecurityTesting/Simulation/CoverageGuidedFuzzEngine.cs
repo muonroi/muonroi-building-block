@@ -230,10 +230,16 @@ public sealed class CoverageGuidedFuzzEngine(
                         ? $"unhandled {exceptionTypeName}: {Truncate(exceptionMessage, 220)}"
                         : $"HTTP {statusCode}";
 
+                    MSecuritySeverity severity = isDownstreamSandboxFault
+                        ? MSecuritySeverity.Info
+                        : (leaksStack || target.Endpoint.EndpointAuth.HasAllowAnonymous)
+                            ? MSecuritySeverity.High
+                            : MSecuritySeverity.Medium;
+
                     findings.Add(new MSecurityFinding
                     {
                         RuleId = MSecurityRuleIds.MSEC307,
-                        Severity = isDownstreamSandboxFault ? MSecuritySeverity.Low : MSecuritySeverity.High,
+                        Severity = severity,
                         OwaspApiCategory = "API8:2023",
                         OwaspTop10Category = "A10:2025",
                         CweId = "CWE-755",

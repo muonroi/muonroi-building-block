@@ -191,6 +191,9 @@ public sealed class MApiRuntimePostureMetadata
 
     /// <summary>Gets or sets a value indicating whether Muonroi diagnostics/tracing middleware is registered in the host.</summary>
     public bool HasMuonroiDiagnostics { get; set; }
+
+    /// <summary>Gets or sets redacted config file and key path locations (never secret values) where hardcoded secrets were detected (for example <c>appsetting-prod.json:TokenConfigs:SymmetricSecretKey</c>).</summary>
+    public IReadOnlyList<string> ExposedConfigSecretLocations { get; set; } = [];
 }
 
 /// <summary>

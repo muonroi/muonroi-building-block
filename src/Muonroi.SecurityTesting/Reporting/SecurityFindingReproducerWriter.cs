@@ -59,6 +59,10 @@ public sealed class SecurityFindingReproducerWriter
         sb.AppendLine("# Muonroi.SecurityTesting — Auto-Generated HTTP Reproducers");
         sb.Append("# Application: ").AppendLine(SanitizeSingleLine(report.Graph?.ApplicationName ?? "Unnamed Application"));
         sb.Append("# Base URL: ").AppendLine(SanitizeSingleLine(normalizedBaseUrl));
+        sb.AppendLine("# Token setup: Replace <AUTHORIZED_USER_JWT>, <LOW_PRIVILEGE_USER_JWT>, or <replace-with-test-token>");
+        sb.AppendLine("#   with valid JWTs from your auth login endpoint (or set @token = <your-jwt> in REST Client).");
+        sb.AppendLine("#   Anonymous requests omit the Authorization header and require no token.");
+        sb.AppendLine("#   Expired, revoked, and alg:none placeholders intentionally test invalid token handling.");
         sb.AppendLine();
 
         if (blockingFindings.Count == 0)
@@ -194,7 +198,8 @@ public sealed class SecurityFindingReproducerWriter
         sb.Append("set -euo pipefail\n\n");
         sb.Append("# Muonroi.SecurityTesting — Auto-Generated curl Reproducers\n");
         sb.Append("# Application: ").Append(SanitizeSingleLine(report.Graph?.ApplicationName ?? "Unnamed Application")).Append('\n');
-        sb.Append("# Base URL: ").Append(SanitizeSingleLine(normalizedBaseUrl)).Append("\n\n");
+        sb.Append("# Base URL: ").Append(SanitizeSingleLine(normalizedBaseUrl)).Append('\n');
+        sb.Append("# Token setup: Replace <AUTHORIZED_USER_JWT> / <LOW_PRIVILEGE_USER_JWT> / <replace-with-test-token> with real tokens for authenticated requests; anonymous probes work as-is.\n\n");
 
         if (blockingFindings.Count == 0)
         {
@@ -624,14 +629,16 @@ public sealed class SecurityFindingReproducerWriter
         string evidence = finding.Evidence ?? string.Empty;
 
         string? observedUri = ExtractEvidenceToken(evidence, "TargetUri=")
-            ?? ExtractEvidenceToken(evidence, "ProbeUrl=");
+            ?? ExtractEvidenceToken(evidence, "ProbeUrl=")
+            ?? ExtractEvidenceToken(evidence, "Url=");
 
         string resolvedRoute = !string.IsNullOrWhiteSpace(observedUri)
             ? observedUri
             : ResolveRoutePlaceholders(routeTemplate, endpoint);
 
         // For MSEC106 taint findings where no explicit ProbeUrl was logged, inject the exact observed taint canary
-        // into matching route/query placeholders so the developer sees the exact input parameter that triggered it.
+        // (including query-breakout or path-traversal probes) into matching route/query placeholders so the developer
+        // sees the exact input parameter that triggered it.
         if (string.IsNullOrWhiteSpace(observedUri)
             && string.Equals(finding.RuleId, MSecurityRuleIds.MSEC106, StringComparison.OrdinalIgnoreCase))
         {
@@ -640,6 +647,22 @@ public sealed class SecurityFindingReproducerWriter
             {
                 string taintToken = taintMatch.Value;
                 string taintedParam = taintMatch.Groups[1].Value;
+                bool hasQueryBreakout = evidence.Contains("__msec_inj=1", StringComparison.OrdinalIgnoreCase);
+                bool hasPathTraversal = !hasQueryBreakout && evidence.Contains("/../", StringComparison.Ordinal);
+
+                string routeInjectedValue = hasQueryBreakout
+                    ? $"{taintToken}%3F__msec_inj%3D1"
+                    : hasPathTraversal
+                        ? $"..%2F{taintToken}"
+                        : taintToken;
+
+                string queryRawValue = hasQueryBreakout
+                    ? $"{taintToken}?__msec_inj=1"
+                    : hasPathTraversal
+                        ? $"../{taintToken}"
+                        : taintToken;
+
+                bool injectedIntoRoute = false;
                 string replaced = RoutePlaceholderRegex.Replace(routeTemplate, m =>
                 {
                     string pName = m.Groups[2].Value;
@@ -653,15 +676,30 @@ public sealed class SecurityFindingReproducerWriter
 
                     if (string.Equals(pName, taintedParam, StringComparison.OrdinalIgnoreCase))
                     {
-                        return taintToken;
+                        injectedIntoRoute = true;
+                        return routeInjectedValue;
                     }
 
                     return "1";
                 });
 
-                resolvedRoute = replaced.Contains(taintToken, StringComparison.Ordinal)
+                resolvedRoute = injectedIntoRoute
                     ? replaced
-                    : $"{resolvedRoute}{(resolvedRoute.Contains('?', StringComparison.Ordinal) ? "&" : "?")}{Uri.EscapeDataString(taintedParam)}={Uri.EscapeDataString(taintToken)}";
+                    : $"{resolvedRoute}{(resolvedRoute.Contains('?', StringComparison.Ordinal) ? "&" : "?")}{Uri.EscapeDataString(taintedParam)}={Uri.EscapeDataString(queryRawValue)}";
+            }
+        }
+
+        // For MSEC003 unbounded pagination findings without an explicit ProbeUrl, inject a negative pagination value
+        // so the reproducer sends a boundary-violating query parameter.
+        if (string.IsNullOrWhiteSpace(observedUri)
+            && string.Equals(finding.RuleId, MSecurityRuleIds.MSEC003, StringComparison.OrdinalIgnoreCase))
+        {
+            string? paginationParam = ExtractEvidenceToken(evidence, "Parameter=");
+            if (!string.IsNullOrWhiteSpace(paginationParam)
+                && evidence.Contains("HasLowerBound=", StringComparison.OrdinalIgnoreCase))
+            {
+                string separator = resolvedRoute.Contains('?', StringComparison.Ordinal) ? "&" : "?";
+                resolvedRoute = $"{resolvedRoute}{separator}{Uri.EscapeDataString(paginationParam)}=-2";
             }
         }
 
@@ -691,7 +729,7 @@ public sealed class SecurityFindingReproducerWriter
             headers["Content-Type"] = "multipart/form-data; boundary=----MuonroiProbeBoundary";
         }
 
-        string personaLabel = ApplyRuleSpecificHeadersAndPersona(finding, evidence, headers);
+        string personaLabel = ApplyRuleSpecificHeadersAndPersona(finding, endpoint, evidence, headers);
 
         string? body = null;
         if (isMultipart)
@@ -769,6 +807,7 @@ public sealed class SecurityFindingReproducerWriter
 
     private static string ApplyRuleSpecificHeadersAndPersona(
         MSecurityFinding finding,
+        MApiSecurityEndpointNode? endpoint,
         string evidence,
         Dictionary<string, string> headers)
     {
@@ -804,6 +843,43 @@ public sealed class SecurityFindingReproducerWriter
             return "Anonymous";
         }
 
+        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC203, StringComparison.OrdinalIgnoreCase))
+        {
+            headers["X-Webhook-Signature"] = "forged-hmac-signature";
+            headers["X-Webhook-Timestamp"] = "1577836800";
+            return "ForgedWebhookCaller";
+        }
+
+        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC001, StringComparison.OrdinalIgnoreCase))
+        {
+            return "Anonymous (no Authorization header)";
+        }
+
+        if (evidence.Contains("InboundAllowAnonymous=True", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Anonymous (no Authorization header)";
+        }
+
+        bool isTokenSpecificRule =
+            string.Equals(finding.RuleId, MSecurityRuleIds.MSEC101, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC102, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC103, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC202, StringComparison.OrdinalIgnoreCase);
+
+        bool evidenceMentionsAnonymous =
+            evidence.Contains("HasAllowAnonymous=True", StringComparison.OrdinalIgnoreCase)
+            || evidence.Contains("Anonymous", StringComparison.OrdinalIgnoreCase);
+
+        bool isNoAuthPersona = string.IsNullOrWhiteSpace(observedPersona)
+            || string.Equals(observedPersona, "Anonymous", StringComparison.OrdinalIgnoreCase);
+
+        if (endpoint?.EndpointAuth.HasAllowAnonymous == true
+            && isNoAuthPersona
+            && (!isTokenSpecificRule || evidenceMentionsAnonymous))
+        {
+            return "Anonymous (no Authorization header)";
+        }
+
         if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC202, StringComparison.OrdinalIgnoreCase))
         {
             headers["Authorization"] = "Bearer <LOW_PRIVILEGE_USER_JWT>";
@@ -818,18 +894,6 @@ public sealed class SecurityFindingReproducerWriter
             headers["Authorization"] = "Bearer <replace-with-test-token>";
             headers["X-Tenant-Id"] = "tenant-b";
             return observedPersona ?? "CrossTenant / InsufficientPermission";
-        }
-
-        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC203, StringComparison.OrdinalIgnoreCase))
-        {
-            headers["X-Webhook-Signature"] = "forged-hmac-signature";
-            headers["X-Webhook-Timestamp"] = "1577836800";
-            return "ForgedWebhookCaller";
-        }
-
-        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC001, StringComparison.OrdinalIgnoreCase))
-        {
-            return "Anonymous (no Authorization header)";
         }
 
         headers["Authorization"] = "Bearer <AUTHORIZED_USER_JWT>";

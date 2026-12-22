@@ -168,6 +168,7 @@ internal static class EndpointPayloadSynthesizer
             }
 
             string rawToken = template[(openBrace + 1)..closeBrace];
+            bool isCatchAll = rawToken.StartsWith('*');
             string paramName = ExtractTokenName(rawToken);
             string? constraint = ExtractTokenConstraint(rawToken);
 
@@ -180,7 +181,21 @@ internal static class EndpointPayloadSynthesizer
                 tenantRouteOverride,
                 parameterOverrides);
 
-            pathBuilder.Append(Uri.EscapeDataString(replacement));
+            if (isCatchAll && replacement.Contains('/', StringComparison.Ordinal))
+            {
+                string[] segments = replacement.Split('/');
+                for (int i = 0; i < segments.Length; i++)
+                {
+                    segments[i] = Uri.EscapeDataString(segments[i]);
+                }
+
+                pathBuilder.Append(string.Join('/', segments));
+            }
+            else
+            {
+                pathBuilder.Append(Uri.EscapeDataString(replacement));
+            }
+
             index = closeBrace + 1;
         }
 
@@ -299,6 +314,8 @@ internal static class EndpointPayloadSynthesizer
     public static IReadOnlyList<string> DiscoverStringQueryOrRouteParameters(MApiSecurityEndpointNode endpoint)
     {
         List<string> names = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
         foreach (MApiParameterDescriptor param in endpoint.Transport.Parameters)
         {
             bool isQueryOrRoute =
@@ -321,11 +338,63 @@ internal static class EndpointPayloadSynthesizer
                     continue;
                 }
 
-                names.Add(param.Name);
+                if (seen.Add(param.Name))
+                {
+                    names.Add(param.Name);
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(endpoint.Transport.RouteTemplate))
+        {
+            foreach (string rawToken in ExtractRouteTokens(endpoint.Transport.RouteTemplate))
+            {
+                if (!rawToken.StartsWith('*'))
+                {
+                    continue;
+                }
+
+                string paramName = ExtractTokenName(rawToken);
+                if (string.IsNullOrWhiteSpace(paramName) ||
+                    string.Equals(paramName, "version", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(paramName, "apiVersion", StringComparison.OrdinalIgnoreCase) ||
+                    HasNonStringRouteConstraint(endpoint.Transport.RouteTemplate, paramName))
+                {
+                    continue;
+                }
+
+                if (seen.Add(paramName))
+                {
+                    names.Add(paramName);
+                }
             }
         }
 
         return names;
+    }
+
+    public static bool IsRouteParameter(string? routeTemplate, string paramName) =>
+        !string.IsNullOrWhiteSpace(routeTemplate) &&
+        !string.IsNullOrWhiteSpace(paramName) &&
+        RouteContainsParameter(routeTemplate, paramName);
+
+    public static bool IsCatchAllRouteParameter(string? routeTemplate, string paramName)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate) || string.IsNullOrWhiteSpace(paramName))
+        {
+            return false;
+        }
+
+        foreach (string rawToken in ExtractRouteTokens(routeTemplate))
+        {
+            if (rawToken.StartsWith('*') &&
+                string.Equals(ExtractTokenName(rawToken), paramName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public static bool LooksLikeUrlField(string fieldName) =>

@@ -221,7 +221,7 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
             findings.Add(new MSecurityFinding
             {
                 RuleId = MSecurityRuleIds.MSEC306,
-                Severity = MSecuritySeverity.Low,
+                Severity = MSecuritySeverity.Info,
                 OwaspApiCategory = "API10:2023",
                 OwaspTop10Category = "A10:2025",
                 CweId = "CWE-755",

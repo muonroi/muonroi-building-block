@@ -140,10 +140,15 @@ public sealed class BranchGuidedFuzzSimulationModule(
                         string exceptionSegment = string.IsNullOrWhiteSpace(probeDiagnostics)
                             ? string.Empty
                             : $"; {probeDiagnostics}";
+                        MSecuritySeverity severity = isDownstreamSandboxFault
+                            ? MSecuritySeverity.Info
+                            : (leaksTrace || endpoint.EndpointAuth.HasAllowAnonymous)
+                                ? MSecuritySeverity.High
+                                : MSecuritySeverity.Medium;
                         findings.Add(new MSecurityFinding
                         {
                             RuleId = MSecurityRuleIds.MSEC307,
-                            Severity = isDownstreamSandboxFault ? MSecuritySeverity.Low : MSecuritySeverity.High,
+                            Severity = severity,
                             OwaspApiCategory = "API8:2023",
                             OwaspTop10Category = "A10:2025",
                             CweId = leaksTrace ? "CWE-209" : "CWE-755",
@@ -180,7 +185,9 @@ public sealed class BranchGuidedFuzzSimulationModule(
                         findings.Add(new MSecurityFinding
                         {
                             RuleId = MSecurityRuleIds.MSEC307,
-                            Severity = MSecuritySeverity.High,
+                            Severity = endpoint.EndpointAuth.HasAllowAnonymous
+                                ? MSecuritySeverity.High
+                                : MSecuritySeverity.Medium,
                             OwaspApiCategory = "API8:2023",
                             OwaspTop10Category = "A10:2025",
                             CweId = "CWE-755",

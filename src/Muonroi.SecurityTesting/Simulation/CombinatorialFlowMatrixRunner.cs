@@ -1863,6 +1863,8 @@ public sealed class CombinatorialFlowMatrixRunner(
             string failureReason = string.Empty;
             string failureEndpointId = current.Endpoint.EndpointId;
             string? failureProbeId = null;
+            bool failureLeakedStackTrace = false;
+            bool failureEndpointIsAnonymous = false;
 
             for (int stepIdx = 0; stepIdx < chainLength; stepIdx++)
             {
@@ -1922,6 +1924,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                     chainFailed = true;
                     failureEndpointId = current.Endpoint.EndpointId;
                     failureProbeId = stepResult.ProbeId;
+                    failureLeakedStackTrace = leaksStackTrace;
+                    failureEndpointIsAnonymous = current.Endpoint.EndpointAuth.HasAllowAnonymous;
                     failureReason = isUnhandled5xx
                         ? $"Adaptive walk triggered unhandled HTTP {stepResult.StatusCode} at step {stepIdx + 1} ({current.Endpoint.EndpointId})"
                         : $"Adaptive walk exposed raw stack trace at step {stepIdx + 1} ({current.Endpoint.EndpointId})";
@@ -1962,10 +1966,12 @@ public sealed class CombinatorialFlowMatrixRunner(
                 state.AddFindingIfUnique(dedupKey, new MSecurityFinding
                 {
                     RuleId = MSecurityRuleIds.MSEC303,
-                    Severity = MSecuritySeverity.High,
+                    Severity = (failureLeakedStackTrace || failureEndpointIsAnonymous)
+                        ? MSecuritySeverity.High
+                        : MSecuritySeverity.Medium,
                     OwaspApiCategory = "API8:2023",
                     OwaspTop10Category = "A10:2025",
-                    CweId = "CWE-755",
+                    CweId = failureLeakedStackTrace ? "CWE-209" : "CWE-755",
                     EndpointId = failureEndpointId,
                     LocationType = nameof(CombinatorialFlowMatrixRunner),
                     LocationMember = "TierA_AdaptiveRandomWalk",

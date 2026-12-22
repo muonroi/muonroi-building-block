@@ -1,3 +1,4 @@
+using System.Reflection.Emit;
 using Microsoft.AspNetCore.Mvc.Filters;
 using Muonroi.SecurityTesting.Internal;
 using Muonroi.SecurityTesting.Options;
@@ -26,6 +27,100 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
     private static readonly Regex FeelBetweenRegex = new(
         @"input\.(\w+(?:\.\w+)*)\s+between\s+(\d+(?:\.\d+)?)\s+and\s+(\d+(?:\.\d+)?)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ConnectionStringPasswordRegex = new(
+        @"(?:^|;)\s*(?:Password|Pwd)\s*=\s*([^;]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly string[] IgnoredConfigFileNameTokens =
+    [
+        "development",
+        "local",
+        "test",
+        "sample",
+        "example",
+        "template"
+    ];
+
+    private static readonly string[] IgnoredKeyFileNameTokens =
+    [
+        "public",
+        "pub",
+        "cert",
+        "test",
+        "sample",
+        "example"
+    ];
+
+    private static readonly string[] PasswordKeyNamePatterns =
+    [
+        "Password",
+        "Passphrase"
+    ];
+
+    private static readonly string[] SecretKeyNamePatterns =
+    [
+        "SecretKey",
+        "SymmetricSecretKey",
+        "PrivateKey",
+        "ApiKey",
+        "API_KEY",
+        "AdminKey",
+        "ADMIN_API_KEY",
+        "ClientSecret",
+        "SigningKey",
+        "MasterKey",
+        "JwtSecret",
+        "AccessKey",
+        "WebhookSecret"
+    ];
+
+    private static readonly string[] BenignSecretKeyNamePatterns =
+    [
+        "PasswordHashAlgorithm",
+        "PasswordMinLength",
+        "PasswordPolicy",
+        "PasswordFormat",
+        "PasswordExpiry",
+        "PasswordExpiration",
+        "PasswordRequiredLength",
+        "ApiKeyHeader",
+        "ApiKeyName",
+        "SecretKeyName",
+        "UseSecret",
+        "EnablePassword",
+        "RequirePassword",
+        "PasswordReset",
+        "PasswordHistory"
+    ];
+
+    private static readonly string[] PlaceholderSecretTokens =
+    [
+        "change_me",
+        "changeme",
+        "your_",
+        "your-",
+        "replace",
+        "placeholder",
+        "example",
+        "sample",
+        "dummy",
+        "fake",
+        "todo",
+        "secret-here",
+        "not-set",
+        "none",
+        "null",
+        "test",
+        "eval-",
+        "dev-",
+        "local",
+        "localhost",
+        "***",
+        "xxx"
+    ];
+
+    private static readonly (OpCode[] SingleByte, OpCode[] MultiByte) IlOpCodeTables = BuildIlOpCodeTables();
 
     private static volatile Type? _fluentValidatorOpenGenericType;
 
@@ -201,6 +296,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
         bool requireTenantClaim = DetectRequireTenantClaim(scopedProvider, configuration, logger);
         bool hasMuonroiDiagnostics = DetectHasMuonroiDiagnostics(scopedProvider, logger);
+        IReadOnlyList<string> exposedConfigSecrets = DetectExposedConfigSecrets(hostEnv?.ContentRootPath, logger);
 
         return new MApiRuntimePostureMetadata
         {
@@ -208,8 +304,274 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             SwaggerExposedPublicly = swaggerExposedPublicly,
             DeepTraceHeaderAllowedInNonDevelopment = deepTraceAllowedInNonDev,
             RequireTenantClaimForAuthenticatedUser = requireTenantClaim,
-            HasMuonroiDiagnostics = hasMuonroiDiagnostics
+            HasMuonroiDiagnostics = hasMuonroiDiagnostics,
+            ExposedConfigSecretLocations = exposedConfigSecrets
         };
+    }
+
+    private static IReadOnlyList<string> DetectExposedConfigSecrets(
+        string? contentRootPath,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        if (string.IsNullOrWhiteSpace(contentRootPath) || !Directory.Exists(contentRootPath))
+        {
+            return [];
+        }
+
+        HashSet<string> locations = new(StringComparer.Ordinal);
+
+        try
+        {
+            foreach (string filePath in Directory.EnumerateFiles(contentRootPath, "*.json", SearchOption.TopDirectoryOnly))
+            {
+                string fileName = Path.GetFileName(filePath);
+                if (!fileName.Contains("setting", StringComparison.OrdinalIgnoreCase)
+                    || ContainsAnyToken(fileName, IgnoredConfigFileNameTokens))
+                {
+                    continue;
+                }
+
+                ScanJsonConfigFileForSecrets(filePath, fileName, locations, logger);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Failed enumerating JSON settings files in content root: {Message}",
+                ex.Message);
+        }
+
+        try
+        {
+            foreach (string filePath in Directory.EnumerateFiles(contentRootPath, "*.*", SearchOption.TopDirectoryOnly))
+            {
+                string extension = Path.GetExtension(filePath);
+                if (!string.Equals(extension, ".pem", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(extension, ".key", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string fileName = Path.GetFileName(filePath);
+                if (ContainsAnyToken(fileName, IgnoredKeyFileNameTokens))
+                {
+                    continue;
+                }
+
+                ScanPrivateKeyFileHeader(filePath, fileName, locations, logger);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Failed enumerating PEM/KEY files in content root: {Message}",
+                ex.Message);
+        }
+
+        if (locations.Count == 0)
+        {
+            return [];
+        }
+
+        return locations
+            .OrderBy(static loc => loc, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private static void ScanJsonConfigFileForSecrets(
+        string filePath,
+        string fileName,
+        HashSet<string> locations,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        try
+        {
+            string rawJson = File.ReadAllText(filePath);
+            if (string.IsNullOrWhiteSpace(rawJson))
+            {
+                return;
+            }
+
+            using JsonDocument document = JsonDocument.Parse(
+                rawJson,
+                new JsonDocumentOptions
+                {
+                    CommentHandling = JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true
+                });
+
+            InspectJsonElementForSecrets(
+                document.RootElement,
+                fileName,
+                currentPath: string.Empty,
+                leafPropertyName: null,
+                locations);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Skipped unreadable or invalid JSON settings file '{FileName}': {Message}",
+                fileName,
+                ex.Message);
+        }
+    }
+
+    private static void InspectJsonElementForSecrets(
+        JsonElement element,
+        string fileName,
+        string currentPath,
+        string? leafPropertyName,
+        HashSet<string> locations)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (JsonProperty prop in element.EnumerateObject())
+                {
+                    string nextPath = string.IsNullOrEmpty(currentPath)
+                        ? prop.Name
+                        : $"{currentPath}:{prop.Name}";
+                    InspectJsonElementForSecrets(prop.Value, fileName, nextPath, prop.Name, locations);
+                }
+                break;
+
+            case JsonValueKind.Array:
+                int index = 0;
+                foreach (JsonElement item in element.EnumerateArray())
+                {
+                    string nextPath = string.IsNullOrEmpty(currentPath)
+                        ? $"[{index}]"
+                        : $"{currentPath}[{index}]";
+                    InspectJsonElementForSecrets(item, fileName, nextPath, leafPropertyName, locations);
+                    index++;
+                }
+                break;
+
+            case JsonValueKind.String:
+                string? rawValue = element.GetString();
+                if (string.IsNullOrWhiteSpace(rawValue))
+                {
+                    return;
+                }
+
+                string trimmedValue = rawValue.Trim();
+                string pathLabel = string.IsNullOrEmpty(currentPath) ? "(root)" : currentPath;
+
+                if (trimmedValue.Contains("-----BEGIN ", StringComparison.OrdinalIgnoreCase)
+                    && trimmedValue.Contains("PRIVATE KEY-----", StringComparison.OrdinalIgnoreCase))
+                {
+                    locations.Add($"{fileName}:{pathLabel}");
+                    return;
+                }
+
+                Match connPasswordMatch = ConnectionStringPasswordRegex.Match(trimmedValue);
+                if (connPasswordMatch.Success)
+                {
+                    string capturedPassword = connPasswordMatch.Groups[1].Value.Trim().Trim('"', '\'');
+                    if (!string.IsNullOrEmpty(capturedPassword) && !IsLikelyPlaceholderSecret(capturedPassword))
+                    {
+                        locations.Add($"{fileName}:{pathLabel}");
+                        return;
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(leafPropertyName)
+                    && !ContainsAnyToken(leafPropertyName, BenignSecretKeyNamePatterns))
+                {
+                    bool isPasswordKey = ContainsAnyToken(leafPropertyName, PasswordKeyNamePatterns);
+                    bool isSecretKey = !isPasswordKey && ContainsAnyToken(leafPropertyName, SecretKeyNamePatterns);
+                    if (isPasswordKey || isSecretKey)
+                    {
+                        int minLength = isPasswordKey ? 8 : 12;
+                        if (trimmedValue.Length >= minLength && !IsLikelyPlaceholderSecret(trimmedValue))
+                        {
+                            locations.Add($"{fileName}:{pathLabel}");
+                        }
+                    }
+                }
+                break;
+        }
+    }
+
+    private static void ScanPrivateKeyFileHeader(
+        string filePath,
+        string fileName,
+        HashSet<string> locations,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        try
+        {
+            using StreamReader reader = new(filePath, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            char[] buffer = new char[128];
+            int charsRead = reader.Read(buffer, 0, buffer.Length);
+            if (charsRead <= 0)
+            {
+                return;
+            }
+
+            string header = new(buffer, 0, charsRead);
+            if (header.Contains("PRIVATE KEY", StringComparison.OrdinalIgnoreCase))
+            {
+                locations.Add($"{fileName}:PEM_PRIVATE_KEY");
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Skipped unreadable key file '{FileName}': {Message}",
+                fileName,
+                ex.Message);
+        }
+    }
+
+    private static bool IsLikelyPlaceholderSecret(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return true;
+        }
+
+        string trimmed = value.Trim();
+
+        if (trimmed.Contains("${", StringComparison.Ordinal)
+            || trimmed.Contains("{{", StringComparison.Ordinal)
+            || trimmed.Contains("$(", StringComparison.Ordinal)
+            || trimmed.Contains('<')
+            || trimmed.Contains('>'))
+        {
+            return true;
+        }
+
+        if (trimmed.Distinct().Count() < 4)
+        {
+            return true;
+        }
+
+        if (trimmed.All(char.IsDigit)
+            || trimmed.Contains("1234", StringComparison.Ordinal)
+            || trimmed.Contains("0000", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        return ContainsAnyToken(trimmed, PlaceholderSecretTokens);
+    }
+
+    private static bool ContainsAnyToken(string value, string[] tokens)
+    {
+        foreach (string token in tokens)
+        {
+            if (value.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool DetectHasMuonroiDiagnostics(
@@ -497,6 +859,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         MMediatorAuthMetadata? mediatorMetadata = ExtractLayer3Mediator(
             requestBodyType,
             controllerType,
+            delegateMethod,
             cad?.ActionName ?? delegateMethod?.Name,
             logger);
 
@@ -1141,6 +1504,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
     private static MMediatorAuthMetadata? ExtractLayer3Mediator(
         Type? requestBodyType,
         Type? controllerType,
+        MethodInfo? actionMethod,
         string? actionName,
         ILogger<ApiAnatomyScanner> logger)
     {
@@ -1152,7 +1516,12 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         }
         else if (controllerType is not null)
         {
-            mediatorRequestType = CorrelateMediatorRequestInAssembly(controllerType, requestBodyType, actionName, logger);
+            mediatorRequestType = CorrelateMediatorRequestInAssembly(
+                controllerType,
+                actionMethod,
+                requestBodyType,
+                actionName,
+                logger);
         }
 
         if (mediatorRequestType is null)
@@ -1227,12 +1596,34 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
     private static Type? CorrelateMediatorRequestInAssembly(
         Type controllerType,
+        MethodInfo? actionMethod,
         Type? requestBodyType,
         string? actionName,
         ILogger<ApiAnatomyScanner> logger)
     {
         try
         {
+            Assembly searchAssembly = actionMethod?.DeclaringType is Type declaringType
+                && declaringType.Assembly != controllerType.Assembly
+                ? declaringType.Assembly
+                : controllerType.Assembly;
+
+            bool hasSameNameOverloads = false;
+            if (actionMethod is not null)
+            {
+                int matchingPublicMethods = controllerType
+                    .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                    .Count(m => string.Equals(m.Name, actionMethod.Name, StringComparison.OrdinalIgnoreCase)
+                        || (!string.IsNullOrWhiteSpace(actionName)
+                            && string.Equals(m.Name, actionName, StringComparison.OrdinalIgnoreCase)));
+                hasSameNameOverloads = matchingPublicMethods > 1;
+            }
+
+            bool isInheritedMethod = actionMethod?.DeclaringType is Type actionDeclaringType
+                && actionDeclaringType != controllerType;
+            bool requiresReferenceVerification = actionMethod is not null
+                && (hasSameNameOverloads || isInheritedMethod);
+
             HashSet<string> candidateTypeNames = new(StringComparer.OrdinalIgnoreCase);
             string controllerStem = StripSuffix(controllerType.Name, "Controller");
             string singularControllerStem = Singularize(controllerStem);
@@ -1272,7 +1663,9 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 return null;
             }
 
-            foreach (TypeInfo definedType in controllerType.Assembly.DefinedTypes)
+            HashSet<Type>? referencedTypes = null;
+
+            foreach (TypeInfo definedType in searchAssembly.DefinedTypes)
             {
                 if (definedType.IsAbstract || definedType.IsInterface)
                 {
@@ -1280,11 +1673,22 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 }
 
                 Type asType = definedType.AsType();
-                if (candidateTypeNames.Contains(asType.Name)
-                    && FindClosedGenericInterfaceByName(asType, "IRequest`1") is not null)
+                if (!candidateTypeNames.Contains(asType.Name)
+                    || FindClosedGenericInterfaceByName(asType, "IRequest`1") is null)
                 {
-                    return asType;
+                    continue;
                 }
+
+                if (requiresReferenceVerification && actionMethod is not null)
+                {
+                    referencedTypes ??= CollectTypesReferencedByMethod(actionMethod, logger);
+                    if (!IsCandidateReferencedByMethod(asType, referencedTypes))
+                    {
+                        continue;
+                    }
+                }
+
+                return asType;
             }
         }
         catch (Exception ex)
@@ -1298,6 +1702,386 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         }
 
         return null;
+    }
+
+    private static bool IsCandidateReferencedByMethod(Type candidateType, HashSet<Type> referencedTypes)
+    {
+        if (referencedTypes.Contains(candidateType))
+        {
+            return true;
+        }
+
+        if (candidateType.IsGenericType)
+        {
+            Type genericDef = candidateType.GetGenericTypeDefinition();
+            if (referencedTypes.Contains(genericDef))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static HashSet<Type> CollectTypesReferencedByMethod(
+        MethodInfo actionMethod,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        HashSet<Type> referencedTypes = [];
+
+        AddTypeAndGenericArguments(actionMethod.ReturnType, referencedTypes, depth: 0);
+        foreach (ParameterInfo parameter in actionMethod.GetParameters())
+        {
+            AddTypeAndGenericArguments(parameter.ParameterType, referencedTypes, depth: 0);
+        }
+
+        CollectMethodBodyReferencedTypes(actionMethod, referencedTypes, logger);
+
+        AsyncStateMachineAttribute? asyncAttr = actionMethod.GetCustomAttribute<AsyncStateMachineAttribute>();
+        if (asyncAttr?.StateMachineType is Type stateMachineType)
+        {
+            Type effectiveStateMachineType = stateMachineType;
+            if (stateMachineType.IsGenericTypeDefinition
+                && actionMethod.DeclaringType is { IsGenericType: true } declaringGenericType)
+            {
+                Type[] declaringArgs = declaringGenericType.GetGenericArguments();
+                if (declaringArgs.Length == stateMachineType.GetGenericArguments().Length)
+                {
+                    try
+                    {
+                        effectiveStateMachineType = stateMachineType.MakeGenericType(declaringArgs);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogDebug(
+                            ex,
+                            "[ApiAnatomyScanner] Could not close generic state machine type {StateMachineType}: {Message}",
+                            stateMachineType.FullName,
+                            ex.Message);
+                    }
+                }
+            }
+
+            try
+            {
+                foreach (FieldInfo field in effectiveStateMachineType.GetFields(
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static))
+                {
+                    AddTypeAndGenericArguments(field.FieldType, referencedTypes, depth: 0);
+                }
+
+                MethodInfo? moveNextMethod = effectiveStateMachineType.GetMethod(
+                    "MoveNext",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (moveNextMethod is not null)
+                {
+                    CollectMethodBodyReferencedTypes(moveNextMethod, referencedTypes, logger);
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(
+                    ex,
+                    "[ApiAnatomyScanner] Failed inspecting async state machine {StateMachineType} for {Method}: {Message}",
+                    effectiveStateMachineType.FullName,
+                    actionMethod.Name,
+                    ex.Message);
+            }
+        }
+
+        return referencedTypes;
+    }
+
+    private static void CollectMethodBodyReferencedTypes(
+        MethodBase method,
+        HashSet<Type> referencedTypes,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        MethodBody? body;
+        try
+        {
+            body = method.GetMethodBody();
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Could not read method body for {DeclaringType}.{Method}: {Message}",
+                method.DeclaringType?.FullName,
+                method.Name,
+                ex.Message);
+            return;
+        }
+
+        if (body is null)
+        {
+            return;
+        }
+
+        foreach (LocalVariableInfo localVar in body.LocalVariables)
+        {
+            AddTypeAndGenericArguments(localVar.LocalType, referencedTypes, depth: 0);
+        }
+
+        byte[]? il = body.GetILAsByteArray();
+        if (il is null || il.Length == 0)
+        {
+            return;
+        }
+
+        Module module = method.Module;
+        Type[]? genericTypeArgs = method.DeclaringType is { IsGenericType: true } declaringType
+            ? declaringType.GetGenericArguments()
+            : null;
+        Type[]? genericMethodArgs = method is MethodInfo mi && mi.IsGenericMethod
+            ? mi.GetGenericArguments()
+            : null;
+
+        (OpCode[] singleByte, OpCode[] multiByte) = IlOpCodeTables;
+        int offset = 0;
+
+        while (offset < il.Length)
+        {
+            byte opcodeByte = il[offset++];
+            OpCode opCode;
+            if (opcodeByte == 0xFE)
+            {
+                if (offset >= il.Length)
+                {
+                    break;
+                }
+
+                opCode = multiByte[il[offset++]];
+            }
+            else
+            {
+                opCode = singleByte[opcodeByte];
+            }
+
+            if (opCode.Size == 0)
+            {
+                break;
+            }
+
+            switch (opCode.OperandType)
+            {
+                case OperandType.InlineNone:
+                    break;
+
+                case OperandType.ShortInlineBrTarget:
+                case OperandType.ShortInlineI:
+                case OperandType.ShortInlineVar:
+                    offset += 1;
+                    break;
+
+                case OperandType.InlineVar:
+                    offset += 2;
+                    break;
+
+                case OperandType.InlineBrTarget:
+                case OperandType.InlineI:
+                case OperandType.InlineSig:
+                case OperandType.InlineString:
+                case OperandType.ShortInlineR:
+                    offset += 4;
+                    break;
+
+                case OperandType.InlineI8:
+                case OperandType.InlineR:
+                    offset += 8;
+                    break;
+
+                case OperandType.InlineSwitch:
+                    if (offset + 4 > il.Length)
+                    {
+                        return;
+                    }
+
+                    int switchCount = BitConverter.ToInt32(il, offset);
+                    offset += 4;
+                    if (switchCount < 0 || offset > il.Length - (long)switchCount * 4)
+                    {
+                        return;
+                    }
+
+                    offset += switchCount * 4;
+                    break;
+
+                case OperandType.InlineType:
+                    if (offset + 4 > il.Length)
+                    {
+                        return;
+                    }
+
+                    int typeToken = BitConverter.ToInt32(il, offset);
+                    offset += 4;
+                    TryResolveIlTypeToken(module, typeToken, genericTypeArgs, genericMethodArgs, referencedTypes, logger);
+                    break;
+
+                case OperandType.InlineMethod:
+                case OperandType.InlineField:
+                    if (offset + 4 > il.Length)
+                    {
+                        return;
+                    }
+
+                    int memberToken = BitConverter.ToInt32(il, offset);
+                    offset += 4;
+                    TryResolveIlMemberToken(module, memberToken, genericTypeArgs, genericMethodArgs, referencedTypes, logger);
+                    break;
+
+                case OperandType.InlineTok:
+                    if (offset + 4 > il.Length)
+                    {
+                        return;
+                    }
+
+                    int anyToken = BitConverter.ToInt32(il, offset);
+                    offset += 4;
+                    int tableId = (anyToken >> 24) & 0xFF;
+                    if (tableId is 0x01 or 0x02 or 0x1B)
+                    {
+                        TryResolveIlTypeToken(module, anyToken, genericTypeArgs, genericMethodArgs, referencedTypes, logger);
+                    }
+                    else if (tableId is 0x04 or 0x06 or 0x0A or 0x2B)
+                    {
+                        TryResolveIlMemberToken(module, anyToken, genericTypeArgs, genericMethodArgs, referencedTypes, logger);
+                    }
+                    break;
+
+                default:
+                    return;
+            }
+        }
+    }
+
+    private static void TryResolveIlTypeToken(
+        Module module,
+        int metadataToken,
+        Type[]? genericTypeArgs,
+        Type[]? genericMethodArgs,
+        HashSet<Type> referencedTypes,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        try
+        {
+            Type resolvedType = module.ResolveType(metadataToken, genericTypeArgs, genericMethodArgs);
+            AddTypeAndGenericArguments(resolvedType, referencedTypes, depth: 0);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Could not resolve IL type token 0x{Token:X8}: {Message}",
+                metadataToken,
+                ex.Message);
+        }
+    }
+
+    private static void TryResolveIlMemberToken(
+        Module module,
+        int metadataToken,
+        Type[]? genericTypeArgs,
+        Type[]? genericMethodArgs,
+        HashSet<Type> referencedTypes,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        try
+        {
+            MemberInfo? member = module.ResolveMember(metadataToken, genericTypeArgs, genericMethodArgs);
+            if (member is null)
+            {
+                return;
+            }
+
+            if (member.DeclaringType is Type declaringType)
+            {
+                AddTypeAndGenericArguments(declaringType, referencedTypes, depth: 0);
+            }
+
+            if (member is FieldInfo fieldInfo)
+            {
+                AddTypeAndGenericArguments(fieldInfo.FieldType, referencedTypes, depth: 0);
+            }
+            else if (member is MethodBase methodBase)
+            {
+                foreach (ParameterInfo parameter in methodBase.GetParameters())
+                {
+                    AddTypeAndGenericArguments(parameter.ParameterType, referencedTypes, depth: 0);
+                }
+
+                if (methodBase is MethodInfo methodInfo)
+                {
+                    AddTypeAndGenericArguments(methodInfo.ReturnType, referencedTypes, depth: 0);
+                    if (methodInfo.IsGenericMethod)
+                    {
+                        foreach (Type genericArg in methodInfo.GetGenericArguments())
+                        {
+                            AddTypeAndGenericArguments(genericArg, referencedTypes, depth: 0);
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Could not resolve IL member token 0x{Token:X8}: {Message}",
+                metadataToken,
+                ex.Message);
+        }
+    }
+
+    private static void AddTypeAndGenericArguments(Type? type, HashSet<Type> referencedTypes, int depth)
+    {
+        if (type is null || depth > 4)
+        {
+            return;
+        }
+
+        referencedTypes.Add(type);
+
+        if (type.IsByRef || type.IsArray || type.IsPointer)
+        {
+            AddTypeAndGenericArguments(type.GetElementType(), referencedTypes, depth + 1);
+            return;
+        }
+
+        if (type.IsGenericType)
+        {
+            referencedTypes.Add(type.GetGenericTypeDefinition());
+            foreach (Type genericArg in type.GetGenericArguments())
+            {
+                AddTypeAndGenericArguments(genericArg, referencedTypes, depth + 1);
+            }
+        }
+    }
+
+    private static (OpCode[] SingleByte, OpCode[] MultiByte) BuildIlOpCodeTables()
+    {
+        OpCode[] singleByte = new OpCode[256];
+        OpCode[] multiByte = new OpCode[256];
+
+        foreach (FieldInfo field in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
+        {
+            if (field.GetValue(null) is not OpCode opCode)
+            {
+                continue;
+            }
+
+            ushort value = unchecked((ushort)opCode.Value);
+            if (value < 0x100)
+            {
+                singleByte[value] = opCode;
+            }
+            else if ((value & 0xFF00) == 0xFE00)
+            {
+                multiByte[value & 0xFF] = opCode;
+            }
+        }
+
+        return (singleByte, multiByte);
     }
 
     private static MValidationAndStorageMetadata ExtractLayer4ValidationAndStorage(

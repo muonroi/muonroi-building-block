@@ -39,6 +39,7 @@ public sealed class StatefulCrudAttackRunner
     private readonly PersonaTokenMinter _tokenMinter;
     private readonly SecurityProbeCaptureContext _captureContext;
     private readonly DbCommandTaintInterceptor _dbInterceptor;
+    private int _iastRateLimitRetrySequence;
     private readonly SsrfHttpSpyStore _ssrfSpyStore;
     private readonly SensitiveLeakLogSpy _sensitiveLeakSpy;
     private readonly InMemoryMessageRouterSpy _messageRouterSpy;
@@ -839,13 +840,17 @@ public sealed class StatefulCrudAttackRunner
                 executed++;
             }
 
-            // Exploit-proof downstream path-escape probe for string route parameters:
+            // Exploit-proof downstream path-escape probe for string route parameters (including catch-all {*param} / {**param}):
             // sends '<canary>?__msec_inj=1' (URL-encoded on inbound route as %3F) so ASP.NET Core decodes
             // the '?' into the route parameter; if the downstream HttpClient omits Uri.EscapeDataString,
             // '__msec_inj=1' breaks out into outbound uri.Query -> 100% confirmed MSEC106 with zero FPs.
-            bool isRouteParam = endpoint.Transport.Parameters.Any(p =>
-                string.Equals(p.Name, paramName, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(p.Source, "Route", StringComparison.OrdinalIgnoreCase));
+            bool isRouteParam =
+                endpoint.Transport.Parameters.Any(p =>
+                    string.Equals(p.Name, paramName, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(p.Source, "Route", StringComparison.OrdinalIgnoreCase)) ||
+                EndpointPayloadSynthesizer.IsRouteParameter(endpoint.Transport.RouteTemplate, paramName);
+            bool isCatchAllRouteParam = EndpointPayloadSynthesizer.IsCatchAllRouteParameter(endpoint.Transport.RouteTemplate, paramName);
+
             if (isRouteParam && !EndpointPayloadSynthesizer.LooksLikeUrlField(paramName))
             {
                 // Do NOT pre-escape here: EndpointPayloadSynthesizer.BuildRequestUri already applies
@@ -870,6 +875,32 @@ public sealed class StatefulCrudAttackRunner
                     cancellationToken))
                 {
                     executed++;
+                }
+
+                // For catch-all route parameters ({*path} / {**path}), also send a multi-segment dot-segment traversal probe.
+                if (isCatchAllRouteParam)
+                {
+                    Dictionary<string, string> catchAllTraversalOverrides = new(StringComparer.OrdinalIgnoreCase)
+                    {
+                        [paramName] = $"probe/..\\{DbCommandTaintInterceptor.CreateCanary(paramName)}"
+                    };
+
+                    if (await RunSingleIastProbeAsync(
+                        client,
+                        hostServices,
+                        endpoint,
+                        persona,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        targetEntityId,
+                        parameterOverrides: catchAllTraversalOverrides,
+                        propertyOverrides: null,
+                        findings,
+                        cancellationToken))
+                    {
+                        executed++;
+                    }
                 }
             }
 
@@ -989,6 +1020,40 @@ public sealed class StatefulCrudAttackRunner
             return false;
         }
 
+        // If an application's per-IP / per-user rate limiter returned HTTP 429 during Phase 5 IAST sink probing,
+        // retry once with a fresh synthetic TEST-NET-2 client IP and isolated user identity so rate limiting
+        // does not mask downstream SQL/SSRF/path-traversal sinks.
+        if (outcome.Response is { StatusCode: HttpStatusCode.TooManyRequests })
+        {
+            outcome.Response.Dispose();
+            int retrySeq = Interlocked.Increment(ref _iastRateLimitRetrySequence);
+            string syntheticForwardedIp = $"198.51.100.{1 + ((retrySeq - 1) % 250)}";
+            string? syntheticUserId = persona == SecurityPersonaKind.AuthorizedOwner
+                ? $"{cfg.UserAId}-iast-{retrySeq}"
+                : null;
+
+            outcome = await SendProbeAsync(
+                client,
+                hostServices,
+                endpoint,
+                persona,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                targetEntityId: targetEntityId,
+                tenantRouteOverride: cfg.TenantAId,
+                parameterOverrides: parameterOverrides,
+                propertyOverrides: propertyOverrides,
+                cancellationToken: cancellationToken,
+                forwardedForIpOverride: syntheticForwardedIp,
+                userIdOverride: syntheticUserId);
+
+            if (outcome.WasSkipped)
+            {
+                return false;
+            }
+        }
+
         if (outcome.Response is not null)
         {
             using (outcome.Response)
@@ -1013,7 +1078,9 @@ public sealed class StatefulCrudAttackRunner
         string? tenantRouteOverride,
         IReadOnlyDictionary<string, string>? parameterOverrides,
         IReadOnlyDictionary<string, JsonNode?>? propertyOverrides,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? forwardedForIpOverride = null,
+        string? userIdOverride = null)
     {
         SecurityPersonaDescriptor descriptor = (SecurityPersonaDescriptor)persona;
         if (ShouldSkipPersona(descriptor, effectiveProfile, authAdapter))
@@ -1022,6 +1089,11 @@ public sealed class StatefulCrudAttackRunner
         }
 
         (string tenantId, string? headerTenantId, string userId) = ResolvePersonaCoordinates(persona, cfg);
+        if (!string.IsNullOrWhiteSpace(userIdOverride))
+        {
+            userId = userIdOverride;
+        }
+
         SecurityPersonaAuthRequest authRequest = new()
         {
             Persona = descriptor,
@@ -1053,6 +1125,10 @@ public sealed class StatefulCrudAttackRunner
 
         using HttpRequestMessage request = new(new HttpMethod(endpoint.Transport.HttpMethod.ToUpperInvariant()), requestUri);
         envelope.ApplyTo(request);
+        if (!string.IsNullOrWhiteSpace(forwardedForIpOverride))
+        {
+            request.Headers.TryAddWithoutValidation("X-Forwarded-For", forwardedForIpOverride);
+        }
 
         JsonObject? bodyPayload = EndpointPayloadSynthesizer.BuildJsonPayload(
             endpoint,

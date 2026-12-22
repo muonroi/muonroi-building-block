@@ -171,10 +171,17 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
                 $"Persona '{request.Persona}' is not supported under AuditProfile '{_options.Value.AuditProfile}'."));
         }
 
-        PersonaAuthMaterial material = Mint(
+        string? userIdOverride = request.Persona == SecurityPersonaDescriptor.AuthorizedOwner
+            && !string.IsNullOrWhiteSpace(request.UserId)
+            && !string.Equals(request.UserId, _options.Value.UserAId, StringComparison.Ordinal)
+                ? request.UserId.Trim()
+                : null;
+
+        PersonaAuthMaterial material = MintCore(
             (SecurityPersonaKind)request.Persona,
             request.Endpoint,
-            request.HostServices);
+            request.HostServices,
+            userIdOverride);
 
         SecurityAuthEnvelope envelope = new()
         {
@@ -203,6 +210,13 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
         SecurityPersonaKind persona,
         MApiSecurityEndpointNode endpoint,
         IServiceProvider hostServices)
+        => MintCore(persona, endpoint, hostServices, subjectUserIdOverride: null);
+
+    private PersonaAuthMaterial MintCore(
+        SecurityPersonaKind persona,
+        MApiSecurityEndpointNode endpoint,
+        IServiceProvider hostServices,
+        string? subjectUserIdOverride)
     {
         MGuard.NotNull(endpoint);
         MGuard.NotNull(hostServices);
@@ -224,6 +238,10 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
         }
 
         (string claimTenantId, string? headerTenantId, string subjectUserId) = ResolveIdentityCoordinates(persona, cfg);
+        if (!string.IsNullOrWhiteSpace(subjectUserIdOverride))
+        {
+            subjectUserId = subjectUserIdOverride;
+        }
         string jti = Guid.NewGuid().ToString("N");
         DateTime utcNow = DateTime.UtcNow;
 
@@ -364,7 +382,7 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
         }
 
         List<MPermissionRequirementDescriptor> bitmaskPermissions =
-            [.. endpoint.EndpointAuth.Permissions.Where(static p => p.BitmaskValue > 0)];
+            [.. endpoint.EndpointAuth.Permissions.Where(static p => p.BitmaskValue != 0)];
 
         HashSet<string> stringPermissions = new(StringComparer.OrdinalIgnoreCase);
         foreach (MPermissionRequirementDescriptor perm in endpoint.EndpointAuth.Permissions.Where(static p => p.BitmaskValue == 0))
@@ -550,8 +568,7 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
         if (bitmaskPermissions.Count == 1)
         {
             long required = bitmaskPermissions[0].BitmaskValue;
-            long lowestSetBit = required & -required;
-            return required & ~lowestSetBit;
+            return unchecked(required & ~(required & -required));
         }
 
         // When multiple attributes exist, MatchMode may be Any or All; 0 guarantees at least 1 required bit is missing under both modes.

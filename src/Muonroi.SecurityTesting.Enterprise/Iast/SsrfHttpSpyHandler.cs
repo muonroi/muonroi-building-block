@@ -24,6 +24,31 @@ public sealed record SsrfSinkHit(
 /// </summary>
 public sealed class SsrfHttpSpyStore
 {
+    private static readonly string[] ExactPrivilegedHeaderNames =
+    [
+        "Authorization",
+        "X-Admin-Key",
+        "X-Api-Key",
+        "Api-Key",
+        "X-Auth-Token",
+        "X-Internal-Key",
+        "X-Internal-Token",
+        "X-Service-Key",
+        "X-Secret-Key",
+        "X-Master-Key"
+    ];
+
+    private static readonly string[] PrivilegedHeaderNameFragments =
+    [
+        "admin-key",
+        "api-key",
+        "internal-key",
+        "service-key",
+        "secret-key",
+        "auth-token",
+        "access-token"
+    ];
+
     private readonly SecurityProbeCaptureContext? _captureContext;
     private readonly SandboxOutboundHttpSpy? _ossHttpSpy;
     private readonly HashSet<string> _configuredDownstreamAuthorities;
@@ -98,18 +123,44 @@ public sealed class SsrfHttpSpyStore
             return;
         }
 
-        string cweId = severity switch
+        bool inboundAllowAnonymous = scope?.Endpoint.EndpointAuth.HasAllowAnonymous == true;
+        string? privilegedHeader = TryFindPrivilegedOutboundHeader(request);
+
+        string cweId;
+        string messagePrefix;
+        if (severity == MSecuritySeverity.Medium && inboundAllowAnonymous && privilegedHeader is not null)
         {
-            MSecuritySeverity.Medium => "CWE-74",
-            MSecuritySeverity.High => "CWE-22",
-            _ => "CWE-918"
-        };
-        string messagePrefix = severity switch
+            severity = MSecuritySeverity.High;
+            cweId = "CWE-74";
+            messagePrefix = $"Unauthenticated Downstream URL Query Injection with Privileged Outbound Header '{privilegedHeader}' (configured host unchanged)";
+        }
+        else
         {
-            MSecuritySeverity.Medium => "Downstream URL Query Injection (configured host unchanged, full SSRF NOT confirmed)",
-            MSecuritySeverity.High => "Downstream URL Path Traversal (configured host unchanged)",
-            _ => "Server-Side Request Forgery (SSRF) sink hit"
-        };
+            cweId = severity switch
+            {
+                MSecuritySeverity.Medium => "CWE-74",
+                MSecuritySeverity.High => "CWE-22",
+                _ => "CWE-918"
+            };
+            messagePrefix = severity switch
+            {
+                MSecuritySeverity.Medium => "Downstream URL Query Injection (configured host unchanged, full SSRF NOT confirmed)",
+                MSecuritySeverity.High => "Downstream URL Path Traversal (configured host unchanged)",
+                _ => "Server-Side Request Forgery (SSRF) sink hit"
+            };
+        }
+
+        StringBuilder evidenceBuilder = new();
+        evidenceBuilder.Append($"Blocked outbound HTTP {request.Method.Method} {rawUri} ({reason})");
+        if (inboundAllowAnonymous)
+        {
+            evidenceBuilder.Append("; InboundAllowAnonymous=True");
+        }
+
+        if (privilegedHeader is not null)
+        {
+            evidenceBuilder.Append($"; OutboundPrivilegedHeader={privilegedHeader}");
+        }
 
         MSecurityFinding finding = new()
         {
@@ -122,12 +173,63 @@ public sealed class SsrfHttpSpyStore
             LocationType = scope?.Endpoint.Transport.ControllerTypeName,
             LocationMember = scope?.Endpoint.Transport.ActionMethodName,
             Message = $"{messagePrefix}: outbound {request.Method.Method} request reached '{rawUri}' ({reason}).",
-            Evidence = $"Blocked outbound HTTP {request.Method.Method} {rawUri} ({reason})",
+            Evidence = evidenceBuilder.ToString(),
             IsRuntimeFinding = true
         };
 
         _findings.Enqueue(finding);
         scope?.RecordFinding(finding);
+    }
+
+    private static string? TryFindPrivilegedOutboundHeader(HttpRequestMessage request)
+    {
+        if (request.Headers.Authorization is not null &&
+            (!string.IsNullOrWhiteSpace(request.Headers.Authorization.Parameter) ||
+             !string.IsNullOrWhiteSpace(request.Headers.Authorization.Scheme)))
+        {
+            return "Authorization";
+        }
+
+        foreach (KeyValuePair<string, IEnumerable<string>> header in request.Headers)
+        {
+            if (string.IsNullOrWhiteSpace(header.Key))
+            {
+                continue;
+            }
+
+            if (!IsPrivilegedHeaderName(header.Key))
+            {
+                continue;
+            }
+
+            if (header.Value.Any(static v => !string.IsNullOrWhiteSpace(v)))
+            {
+                return header.Key;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsPrivilegedHeaderName(string headerName)
+    {
+        foreach (string exact in ExactPrivilegedHeaderNames)
+        {
+            if (string.Equals(headerName, exact, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        foreach (string fragment in PrivilegedHeaderNameFragments)
+        {
+            if (headerName.Contains(fragment, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private bool TryClassifySsrfTarget(Uri? uri, string rawUri, out string? reason, out MSecuritySeverity severity)
@@ -171,14 +273,18 @@ public sealed class SsrfHttpSpyStore
             if (hasTaint && (rawUri.Contains("/../", StringComparison.Ordinal)
                 || rawUri.Contains("/..\\", StringComparison.Ordinal)
                 || rawUri.EndsWith("/..", StringComparison.Ordinal)
-                || rawUri.Contains("/..?", StringComparison.Ordinal)))
+                || rawUri.Contains("/..?", StringComparison.Ordinal)
+                || rawUri.Contains("%2e%2e/", StringComparison.OrdinalIgnoreCase)
+                || rawUri.Contains("%2e%2e%2f", StringComparison.OrdinalIgnoreCase)))
             {
                 severity = MSecuritySeverity.High;
                 reason = "Downstream path traversal PROVEN on configured host: unescaped '../' dot-segment reached internal service URL path";
                 return true;
             }
 
-            if (uri.Query.Contains(SsrfHttpSpyHandler.PathEscapeQueryMarker, StringComparison.OrdinalIgnoreCase))
+            if (uri.Query.Contains(SsrfHttpSpyHandler.PathEscapeQueryMarker, StringComparison.OrdinalIgnoreCase)
+                || rawUri.Contains("?" + SsrfHttpSpyHandler.PathEscapeQueryMarker, StringComparison.OrdinalIgnoreCase)
+                || rawUri.Contains("&" + SsrfHttpSpyHandler.PathEscapeQueryMarker, StringComparison.OrdinalIgnoreCase))
             {
                 severity = MSecuritySeverity.Medium;
                 reason = "Downstream query injection PROVEN on configured host: unescaped delimiter ('?') broke out of path segment into outbound query string (missing Uri.EscapeDataString)";

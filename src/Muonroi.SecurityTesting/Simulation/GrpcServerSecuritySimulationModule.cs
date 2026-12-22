@@ -268,7 +268,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                         findings.Add(new MSecurityFinding
                         {
                             RuleId = MSecurityRuleIds.MSEC310,
-                            Severity = MSecuritySeverity.Low,
+                            Severity = MSecuritySeverity.Info,
                             OwaspApiCategory = "API10:2023",
                             OwaspTop10Category = "A10:2025",
                             CweId = "CWE-755",

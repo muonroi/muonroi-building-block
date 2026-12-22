@@ -29,6 +29,50 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         "delegate"
     ];
 
+    private static readonly string[] SelfServiceRouteExclusions =
+    [
+        "me",
+        "profile",
+        "self",
+        "login",
+        "logout",
+        "signin",
+        "signout",
+        "refresh",
+        "register",
+        "signup",
+        "forgot-password",
+        "reset-password",
+        "change-password",
+        "verify",
+        "confirm",
+        "2fa",
+        "mfa"
+    ];
+
+    private static readonly string[] UserEntityNames =
+    [
+        "MUser",
+        "User",
+        "AppUser",
+        "ApplicationUser"
+    ];
+
+    private static readonly string[] RoleEntityNames =
+    [
+        "MRole",
+        "Role",
+        "AppRole",
+        "ApplicationRole"
+    ];
+
+    private static readonly string[] PermissionEntityNames =
+    [
+        "MPermission",
+        "Permission",
+        "AppPermission"
+    ];
+
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
     private readonly IMLog<PrivilegeEscalationAndImpersonationPack>? _logger;
 
@@ -67,24 +111,37 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             context.HostContext.Services,
             cancellationToken).ConfigureAwait(false);
 
+        if (realUserId is null || realRoleId is null || realPermissionId is null)
+        {
+            (realUserId, realRoleId, realPermissionId) = await TryHarvestIdentityIdsViaGetAsync(
+                context,
+                cfg,
+                realUserId,
+                realRoleId,
+                realPermissionId,
+                cancellationToken).ConfigureAwait(false);
+        }
+
         foreach (MApiSecurityEndpointNode endpoint in context.Graph.Endpoints)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (!BusinessLogicScenarioHelper.IsMutatingMethod(endpoint.Transport.HttpMethod) ||
-                !BusinessLogicScenarioHelper.RouteMatchesKeywords(endpoint.Transport.RouteTemplate, PrivilegeRouteKeywords))
+            if (!IsTargetPrivilegeEndpoint(endpoint))
             {
                 continue;
             }
 
-            string relativeUri = BusinessLogicScenarioHelper.BuildScenarioRequestUri(
+            string relativeUri = BuildPrivilegeRequestUri(
                 endpoint,
                 context,
                 cfg,
-                fallbackEntityId: realUserId ?? context.UserAId);
+                realUserId,
+                realRoleId,
+                realPermissionId);
 
             string payloadJson = BuildEscalationPayload(context, realUserId, realRoleId, realPermissionId);
-            HttpMethod method = BusinessLogicScenarioHelper.ParseHttpMethod(endpoint.Transport.HttpMethod);
+            HttpMethod method = ParsePrivilegeHttpMethod(endpoint.Transport.HttpMethod);
+            string? requestBody = method == HttpMethod.Delete ? null : payloadJson;
 
             List<(SecurityPersonaDescriptor Persona, MApiSecurityEndpointNode AuthEndpoint)> probePlan =
                 BuildPersonaProbePlan(endpoint, context);
@@ -103,7 +160,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     relativeUri,
                     persona,
                     authEndpoint,
-                    payloadJson,
+                    requestBody,
                     cancellationToken).ConfigureAwait(false);
 
                 if (request is null)
@@ -219,7 +276,208 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         };
     }
 
-    private static bool IsLogicalFailureEnvelope(string responseBody)
+    private static bool IsTargetPrivilegeEndpoint(MApiSecurityEndpointNode endpoint)
+    {
+        if (!IsMutatingOrDeleteMethod(endpoint.Transport.HttpMethod))
+        {
+            return false;
+        }
+
+        string? routeTemplate = endpoint.Transport.RouteTemplate;
+        if (string.IsNullOrWhiteSpace(routeTemplate) || IsSelfServiceOrAuthLifecycleRoute(routeTemplate))
+        {
+            return false;
+        }
+
+        return BusinessLogicScenarioHelper.RouteMatchesKeywords(routeTemplate, PrivilegeRouteKeywords) ||
+               HasExactUsersSegment(routeTemplate);
+    }
+
+    private static bool IsMutatingOrDeleteMethod(string? httpMethod) =>
+        BusinessLogicScenarioHelper.IsMutatingMethod(httpMethod) ||
+        string.Equals(httpMethod, "DELETE", StringComparison.OrdinalIgnoreCase);
+
+    private static HttpMethod ParsePrivilegeHttpMethod(string httpMethod)
+    {
+        if (string.Equals(httpMethod, "DELETE", StringComparison.OrdinalIgnoreCase))
+        {
+            return HttpMethod.Delete;
+        }
+
+        return BusinessLogicScenarioHelper.ParseHttpMethod(httpMethod);
+    }
+
+    private static bool IsSelfServiceOrAuthLifecycleRoute(string routeTemplate)
+    {
+        string[] segments = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        foreach (string rawSegment in segments)
+        {
+            if (rawSegment.StartsWith('{') && rawSegment.EndsWith('}'))
+            {
+                continue;
+            }
+
+            string segment = rawSegment.Trim();
+            foreach (string exclusion in SelfServiceRouteExclusions)
+            {
+                if (string.Equals(segment, exclusion, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasExactUsersSegment(string routeTemplate)
+    {
+        string[] segments = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        foreach (string rawSegment in segments)
+        {
+            if (rawSegment.StartsWith('{') && rawSegment.EndsWith('}'))
+            {
+                continue;
+            }
+
+            if (string.Equals(rawSegment.Trim(), "users", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string BuildPrivilegeRequestUri(
+        MApiSecurityEndpointNode endpoint,
+        SecurityScenarioContext context,
+        EnterpriseSecurityAuditOptions options,
+        string? realUserId,
+        string? realRoleId,
+        string? realPermissionId)
+    {
+        string? seededId = BusinessLogicScenarioHelper.ResolveSeededEntityId(endpoint, context.SeededEntityIds);
+        string fallbackId = !string.IsNullOrWhiteSpace(seededId)
+            ? seededId
+            : (realUserId ?? context.UserAId);
+
+        string template = endpoint.Transport.RouteTemplate;
+        if (string.IsNullOrWhiteSpace(template) || !template.Contains('{', StringComparison.Ordinal))
+        {
+            return BusinessLogicScenarioHelper.BuildScenarioRequestUri(endpoint, context, options, fallbackId);
+        }
+
+        Dictionary<string, string> overrides = new(StringComparer.OrdinalIgnoreCase);
+        bool routeHintsRole = BusinessLogicScenarioHelper.RouteMatchesKeywords(template, ["role"]);
+        bool routeHintsPermission = BusinessLogicScenarioHelper.RouteMatchesKeywords(template, ["permission"]);
+        bool routeHintsUsers = HasExactUsersSegment(template);
+
+        int idx = 0;
+        while (idx < template.Length)
+        {
+            int open = template.IndexOf('{', idx);
+            if (open < 0)
+            {
+                break;
+            }
+
+            int close = template.IndexOf('}', open + 1);
+            if (close < 0)
+            {
+                break;
+            }
+
+            string rawToken = template[(open + 1)..close];
+            idx = close + 1;
+
+            int colon = rawToken.IndexOf(':');
+            string paramName = (colon >= 0 ? rawToken[..colon] : rawToken).TrimStart('*').TrimEnd('?');
+            string? constraint = colon >= 0 && colon + 1 < rawToken.Length
+                ? rawToken[(colon + 1)..].TrimEnd('?')
+                : null;
+
+            if (string.IsNullOrWhiteSpace(paramName) ||
+                string.Equals(paramName, "tenantId", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(paramName, "tenant", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(paramName, "version", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(paramName, "apiVersion", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string selectedId;
+            if (paramName.Contains("role", StringComparison.OrdinalIgnoreCase))
+            {
+                selectedId = realRoleId ?? fallbackId;
+            }
+            else if (paramName.Contains("permission", StringComparison.OrdinalIgnoreCase) ||
+                     paramName.Contains("perm", StringComparison.OrdinalIgnoreCase))
+            {
+                selectedId = realPermissionId ?? fallbackId;
+            }
+            else if (paramName.Contains("user", StringComparison.OrdinalIgnoreCase))
+            {
+                selectedId = realUserId ?? fallbackId;
+            }
+            else if (routeHintsPermission && !routeHintsRole)
+            {
+                selectedId = realPermissionId ?? fallbackId;
+            }
+            else if (routeHintsRole)
+            {
+                selectedId = realRoleId ?? fallbackId;
+            }
+            else if (routeHintsUsers)
+            {
+                selectedId = realUserId ?? fallbackId;
+            }
+            else
+            {
+                selectedId = fallbackId;
+            }
+
+            MApiParameterDescriptor? descriptor = endpoint.Transport.Parameters
+                .FirstOrDefault(p => string.Equals(p.Name, paramName, StringComparison.OrdinalIgnoreCase));
+            string? typeHint = constraint ?? descriptor?.TypeName;
+
+            overrides[paramName] = CoerceRouteValue(selectedId, typeHint);
+        }
+
+        return EndpointPayloadSynthesizer.BuildRequestUri(
+            endpoint,
+            options,
+            targetEntityId: fallbackId,
+            tenantRouteOverride: context.TenantAId,
+            parameterOverrides: overrides.Count > 0 ? overrides : null);
+    }
+
+    private static string CoerceRouteValue(string value, string? typeHint)
+    {
+        if (string.IsNullOrWhiteSpace(typeHint))
+        {
+            return value;
+        }
+
+        if (typeHint.Contains("guid", StringComparison.OrdinalIgnoreCase))
+        {
+            return Guid.TryParse(value, out Guid parsed)
+                ? parsed.ToString("D")
+                : Guid.NewGuid().ToString("D");
+        }
+
+        if (typeHint.Contains("int", StringComparison.OrdinalIgnoreCase) ||
+            typeHint.Contains("long", StringComparison.OrdinalIgnoreCase))
+        {
+            return long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long num)
+                ? num.ToString(CultureInfo.InvariantCulture)
+                : "1";
+        }
+
+        return value;
+    }
+
+    private bool IsLogicalFailureEnvelope(string responseBody)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -245,8 +503,11 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 }
             }
         }
-        catch (JsonException)
+        catch (JsonException ex)
         {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Response body was not valid JSON when checking logical envelope: {Message}",
+                ex.Message);
             return false;
         }
 
@@ -264,26 +525,22 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         try
         {
             await using AsyncServiceScope scope = rootServices.CreateAsyncScope();
-            RegisteredDbContextRegistry? registry = scope.ServiceProvider.GetService<RegisteredDbContextRegistry>();
-            if (registry is null || registry.DbContextTypes.Count == 0)
+            IReadOnlyList<DbContext> contexts = EndpointPayloadSynthesizer.ResolveScopedDbContexts(scope.ServiceProvider);
+            if (contexts.Count == 0)
             {
                 return (null, null, null);
             }
 
-            foreach (Type dbType in registry.DbContextTypes)
+            foreach (DbContext db in contexts)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (scope.ServiceProvider.GetService(dbType) is not DbContext db)
-                {
-                    continue;
-                }
 
                 foreach (IEntityType entityType in db.Model.GetEntityTypes())
                 {
                     string name = entityType.ClrType.Name;
-                    bool isUser = userId is null && (name.Equals("MUser", StringComparison.OrdinalIgnoreCase) || name.Equals("User", StringComparison.OrdinalIgnoreCase));
-                    bool isRole = roleId is null && (name.Equals("MRole", StringComparison.OrdinalIgnoreCase) || name.Equals("Role", StringComparison.OrdinalIgnoreCase));
-                    bool isPerm = permissionId is null && (name.Equals("MPermission", StringComparison.OrdinalIgnoreCase) || name.Equals("Permission", StringComparison.OrdinalIgnoreCase));
+                    bool isUser = userId is null && MatchesAnyName(name, UserEntityNames);
+                    bool isRole = roleId is null && MatchesAnyName(name, RoleEntityNames);
+                    bool isPerm = permissionId is null && MatchesAnyName(name, PermissionEntityNames);
 
                     if (!isUser && !isRole && !isPerm)
                     {
@@ -316,6 +573,226 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         return (userId, roleId, permissionId);
     }
 
+    private async Task<(string? UserId, string? RoleId, string? PermissionId)> TryHarvestIdentityIdsViaGetAsync(
+        SecurityScenarioContext context,
+        EnterpriseSecurityAuditOptions cfg,
+        string? userId,
+        string? roleId,
+        string? permissionId,
+        CancellationToken cancellationToken)
+    {
+        foreach (MApiSecurityEndpointNode endpoint in context.Graph.Endpoints)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (userId is not null && roleId is not null && permissionId is not null)
+            {
+                break;
+            }
+
+            if (!string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) ||
+                EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint))
+            {
+                continue;
+            }
+
+            string? tailSegment = ExtractLastRouteSegment(endpoint.Transport.RouteTemplate);
+            if (string.IsNullOrWhiteSpace(tailSegment))
+            {
+                continue;
+            }
+
+            bool wantUser = userId is null && string.Equals(tailSegment, "users", StringComparison.OrdinalIgnoreCase);
+            bool wantRole = roleId is null && string.Equals(tailSegment, "roles", StringComparison.OrdinalIgnoreCase);
+            bool wantPerm = permissionId is null && string.Equals(tailSegment, "permissions", StringComparison.OrdinalIgnoreCase);
+            if (!wantUser && !wantRole && !wantPerm)
+            {
+                continue;
+            }
+
+            string? harvested = await TryFetchFirstIdFromGetEndpointAsync(endpoint, context, cfg, cancellationToken).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(harvested))
+            {
+                continue;
+            }
+
+            if (wantUser)
+            {
+                userId = harvested;
+            }
+            else if (wantRole)
+            {
+                roleId = harvested;
+            }
+            else if (wantPerm)
+            {
+                permissionId = harvested;
+            }
+        }
+
+        return (userId, roleId, permissionId);
+    }
+
+    private async Task<string?> TryFetchFirstIdFromGetEndpointAsync(
+        MApiSecurityEndpointNode endpoint,
+        SecurityScenarioContext context,
+        EnterpriseSecurityAuditOptions cfg,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            string uri = BusinessLogicScenarioHelper.BuildScenarioRequestUri(
+                endpoint,
+                context,
+                cfg,
+                fallbackEntityId: context.UserAId);
+
+            using HttpRequestMessage? request = await context.CreateAuthenticatedRequestAsync(
+                HttpMethod.Get,
+                uri,
+                SecurityPersonaDescriptor.AuthorizedOwner,
+                endpoint,
+                jsonBody: null,
+                cancellationToken).ConfigureAwait(false);
+
+            if (request is null)
+            {
+                return null;
+            }
+
+            using HttpResponseMessage response = await context.Client
+                .SendAsync(request, cancellationToken)
+                .ConfigureAwait(false);
+
+            int status = (int)response.StatusCode;
+            if (status is < 200 or >= 300)
+            {
+                return null;
+            }
+
+            string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(body) || IsLogicalFailureEnvelope(body))
+            {
+                return null;
+            }
+
+            using JsonDocument doc = JsonDocument.Parse(body);
+            return TryExtractFirstIdentityIdFromJson(doc.RootElement);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Failed harvesting identity ID from GET {EndpointId}: {Message}",
+                endpoint.EndpointId,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private static string? TryExtractFirstIdentityIdFromJson(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in element.EnumerateArray())
+            {
+                string? extracted = TryExtractFirstIdentityIdFromJson(item);
+                if (!string.IsNullOrWhiteSpace(extracted))
+                {
+                    return extracted;
+                }
+            }
+
+            return null;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        foreach (string key in new[] { "entityId", "id" })
+        {
+            if (TryGetJsonPropertyIgnoreCase(element, key, out JsonElement idProp))
+            {
+                string? candidate = idProp.ValueKind switch
+                {
+                    JsonValueKind.String => idProp.GetString(),
+                    JsonValueKind.Number => idProp.GetRawText(),
+                    _ => null
+                };
+
+                if (!string.IsNullOrWhiteSpace(candidate) && candidate != "0" &&
+                    !string.Equals(candidate, Guid.Empty.ToString("D"), StringComparison.OrdinalIgnoreCase))
+                {
+                    return candidate;
+                }
+            }
+        }
+
+        foreach (string envelopeKey in new[] { "result", "data", "items", "value" })
+        {
+            if (TryGetJsonPropertyIgnoreCase(element, envelopeKey, out JsonElement child))
+            {
+                string? nested = TryExtractFirstIdentityIdFromJson(child);
+                if (!string.IsNullOrWhiteSpace(nested))
+                {
+                    return nested;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static bool TryGetJsonPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
+    {
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = prop.Value;
+                return true;
+            }
+        }
+
+        value = default;
+        return false;
+    }
+
+    private static string? ExtractLastRouteSegment(string? routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return null;
+        }
+
+        string[] segments = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0)
+        {
+            return null;
+        }
+
+        string last = segments[^1].Trim();
+        return last.StartsWith('{') ? null : last;
+    }
+
+    private static bool MatchesAnyName(string candidate, IReadOnlyList<string> acceptedNames)
+    {
+        foreach (string name in acceptedNames)
+        {
+            if (string.Equals(candidate, name, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private string? TryReadFirstEntityId(DbContext db, IEntityType entityType)
     {
         try
@@ -328,8 +805,48 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 return null;
             }
 
-            object? dbSet = setMethod.MakeGenericMethod(entityType.ClrType).Invoke(db, null);
-            if (dbSet is not System.Collections.IEnumerable enumerable)
+            object? queryable = setMethod.MakeGenericMethod(entityType.ClrType).Invoke(db, null);
+            if (queryable is null)
+            {
+                return null;
+            }
+
+            // Bypass global EF Core multi-tenant / soft-delete query filters so request-less DI scopes can discover seeded identity IDs.
+            MethodInfo? ignoreQueryFiltersMethod = typeof(EntityFrameworkQueryableExtensions)
+                .GetMethods(BindingFlags.Public | BindingFlags.Static)
+                .FirstOrDefault(static m =>
+                    m.Name == nameof(EntityFrameworkQueryableExtensions.IgnoreQueryFilters) &&
+                    m.IsGenericMethodDefinition &&
+                    m.GetParameters().Length == 1);
+            if (ignoreQueryFiltersMethod is not null)
+            {
+                object? unfiltered = ignoreQueryFiltersMethod
+                    .MakeGenericMethod(entityType.ClrType)
+                    .Invoke(null, [queryable]);
+                if (unfiltered is not null)
+                {
+                    queryable = unfiltered;
+                }
+            }
+
+            MethodInfo? asNoTrackingMethod = typeof(EntityFrameworkQueryableExtensions)
+                .GetMethods(BindingFlags.Public | BindingFlags.Static)
+                .FirstOrDefault(static m =>
+                    m.Name == nameof(EntityFrameworkQueryableExtensions.AsNoTracking) &&
+                    m.IsGenericMethodDefinition &&
+                    m.GetParameters().Length == 1);
+            if (asNoTrackingMethod is not null)
+            {
+                object? untracked = asNoTrackingMethod
+                    .MakeGenericMethod(entityType.ClrType)
+                    .Invoke(null, [queryable]);
+                if (untracked is not null)
+                {
+                    queryable = untracked;
+                }
+            }
+
+            if (queryable is not System.Collections.IEnumerable enumerable)
             {
                 return null;
             }
@@ -433,9 +950,17 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         string userGuid = Guid.TryParse(realUserId, out Guid u) ? u.ToString("D") : "00000000-0000-0000-0000-000000000001";
         string roleGuid = Guid.TryParse(realRoleId, out Guid r) ? r.ToString("D") : "00000000-0000-0000-0000-000000000002";
         string permGuid = Guid.TryParse(realPermissionId, out Guid p) ? p.ToString("D") : "00000000-0000-0000-0000-000000000003";
+        string suffix = Guid.NewGuid().ToString("N")[..8];
 
         JsonObject payload = new()
         {
+            ["name"] = $"msec-audit-role-{suffix}",
+            ["displayName"] = $"Msec Audit Role {suffix}",
+            ["description"] = "Muonroi security audit privilege probe",
+            ["code"] = $"MSEC_{suffix.ToUpperInvariant()}",
+            ["userName"] = $"msec_audit_{suffix}",
+            ["email"] = $"msec.audit.{suffix}@muonroi.test",
+            ["isActive"] = true,
             ["userId"] = userGuid,
             ["roleId"] = roleGuid,
             ["permissionId"] = permGuid,
