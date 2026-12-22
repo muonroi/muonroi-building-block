@@ -877,12 +877,13 @@ public sealed class StatefulCrudAttackRunner
                     executed++;
                 }
 
-                // For catch-all route parameters ({*path} / {**path}), also send a multi-segment dot-segment traversal probe.
+                // For catch-all route parameters ({*path} / {**path}), also send a double parent-directory traversal probe
+                // so Uri normalization escapes the downstream route prefix (e.g. /uploads/..\..\<canary> -> /<canary>).
                 if (isCatchAllRouteParam)
                 {
                     Dictionary<string, string> catchAllTraversalOverrides = new(StringComparer.OrdinalIgnoreCase)
                     {
-                        [paramName] = $"probe/..\\{DbCommandTaintInterceptor.CreateCanary(paramName)}"
+                        [paramName] = $"..\\..\\{DbCommandTaintInterceptor.CreateCanary(paramName)}"
                     };
 
                     if (await RunSingleIastProbeAsync(

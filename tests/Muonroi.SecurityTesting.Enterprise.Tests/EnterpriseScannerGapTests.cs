@@ -584,6 +584,601 @@ public sealed class EnterpriseScannerGapTests
         Assert.DoesNotContain(probeResult.Findings, f => f.RuleId == MSecurityRuleIds.MSEC109);
     }
 
+    [Fact]
+    public async Task Wave10_G2_DtoPayloadSynthesis_NonDestructiveOrdering_UnassignedPair_PassiveAuditExclusion_AndTableSummary()
+    {
+        await using SqliteConnection connection = new("DataSource=:memory:");
+        await connection.OpenAsync();
+
+        Guid seededRoleId = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        Guid seededUserId = Guid.Parse("22222222-2222-2222-2222-222222222222");
+        Guid permAssignedId = Guid.Parse("33333333-3333-3333-3333-333333333331");
+        Guid permUnassignedId = Guid.Parse("33333333-3333-3333-3333-333333333332");
+        AmbientTenantHolder tenantHolder = new();
+        List<string> executionOrder = [];
+
+        await using GapTestHarness harness = await GapTestHarness.StartAsync(
+            configureServices: services =>
+            {
+                services.AddSingleton(tenantHolder);
+                services.AddDbContext<Wave10IdentityDbContext>(opts => opts.UseSqlite(connection));
+            },
+            mapEndpoints: app =>
+            {
+                app.MapDelete("/api/v1/roles/delete-role/{roleId:guid}", async (Guid roleId, Wave10IdentityDbContext db, HttpContext http) =>
+                {
+                    if (http.User.Identity?.IsAuthenticated != true)
+                    {
+                        return Results.Unauthorized();
+                    }
+
+                    executionOrder.Add("delete-role");
+                    AppRole? role = await db.MRoles.IgnoreQueryFilters().FirstOrDefaultAsync(r => r.EntityId == roleId && !r.IsDeleted);
+                    if (role is null)
+                    {
+                        return Results.Ok(new { isOK = false, errorCode = "RoleNotFound" });
+                    }
+
+                    role.IsDeleted = true;
+                    await db.SaveChangesAsync();
+                    return Results.Ok(new { isOK = true });
+                });
+
+                app.MapPost("/api/v1/roles/remove-permission", async (AssignPermissionRequestModel body, Wave10IdentityDbContext db, HttpContext http) =>
+                {
+                    if (http.User.Identity?.IsAuthenticated != true)
+                    {
+                        return Results.Unauthorized();
+                    }
+
+                    executionOrder.Add("remove-permission");
+                    AppRole? role = await db.MRoles.IgnoreQueryFilters().FirstOrDefaultAsync(r => r.EntityId == body.RoleId && !r.IsDeleted);
+                    AppRolePermission? existing = await db.MRolePermissions.IgnoreQueryFilters()
+                        .FirstOrDefaultAsync(rp => rp.RoleId == body.RoleId && rp.PermissionId == body.PermissionId);
+                    if (role is null || existing is null)
+                    {
+                        return Results.Ok(new
+                        {
+                            isOK = false,
+                            errorMessages = new[] { new { errorCode = "PermissionNotAssigned", errorMessage = "Permission is not assigned to role" } }
+                        });
+                    }
+
+                    db.MRolePermissions.Remove(existing);
+                    db.MPermissionAuditLogs.Add(new PermissionAuditLog { Action = "RemovePermission", TargetId = body.RoleId });
+                    await db.SaveChangesAsync();
+                    return Results.Ok(new { isOK = true });
+                });
+
+                app.MapPost("/api/v1/roles/update-role", async (UpdateRoleRequestModel body, Wave10IdentityDbContext db, HttpContext http) =>
+                {
+                    if (http.User.Identity?.IsAuthenticated != true)
+                    {
+                        return Results.Unauthorized();
+                    }
+
+                    executionOrder.Add("update-role");
+                    AppRole? role = await db.MRoles.IgnoreQueryFilters().FirstOrDefaultAsync(r => r.EntityId == body.Id && !r.IsDeleted);
+                    if (role is null || string.IsNullOrWhiteSpace(body.Name))
+                    {
+                        return Results.Ok(new { isOK = false, errorCode = "RoleNotFound" });
+                    }
+
+                    role.Name = body.Name;
+                    role.DisplayName = body.DisplayName;
+                    await db.SaveChangesAsync();
+                    return Results.Ok(new { isOK = true });
+                });
+
+                app.MapPut("/api/v1/users", async (MUserModel body, Wave10IdentityDbContext db, HttpContext http) =>
+                {
+                    if (http.User.Identity?.IsAuthenticated != true)
+                    {
+                        return Results.Unauthorized();
+                    }
+
+                    executionOrder.Add("update-user");
+                    AppUser? user = await db.MUsers.IgnoreQueryFilters().FirstOrDefaultAsync(u => u.UserGuid == body.UserGuid && !u.IsDeleted);
+                    if (user is null)
+                    {
+                        return Results.Ok(new { isOK = false, errorCode = "UserNotFound" });
+                    }
+
+                    user.EmailAddress = body.EmailAddress;
+                    await db.SaveChangesAsync();
+                    return Results.Ok(new { isOK = true });
+                });
+
+                app.MapPost("/api/v1/roles/assign-permission", async (AssignPermissionRequestModel body, Wave10IdentityDbContext db, HttpContext http) =>
+                {
+                    if (http.User.Identity?.IsAuthenticated != true)
+                    {
+                        return Results.Unauthorized();
+                    }
+
+                    executionOrder.Add("assign-permission");
+                    AppRole? role = await db.MRoles.IgnoreQueryFilters().FirstOrDefaultAsync(r => r.EntityId == body.RoleId && !r.IsDeleted);
+                    if (role is null)
+                    {
+                        return Results.Ok(new { isOK = false, errorCode = "RoleNotFound" });
+                    }
+
+                    bool alreadyHas = await db.MRolePermissions.IgnoreQueryFilters()
+                        .AnyAsync(rp => rp.RoleId == body.RoleId && rp.PermissionId == body.PermissionId);
+                    if (alreadyHas)
+                    {
+                        db.MPermissionAuditLogs.Add(new PermissionAuditLog { Action = "AssignPermissionDenied", TargetId = body.RoleId });
+                        await db.SaveChangesAsync();
+                        return Results.Ok(new
+                        {
+                            isOK = false,
+                            errorMessages = new[] { new { errorCode = "RoleAlreadyHasPermission", errorMessage = "Role already has permission" } }
+                        });
+                    }
+
+                    db.MRolePermissions.Add(new AppRolePermission { RoleId = body.RoleId, PermissionId = body.PermissionId });
+                    db.MPermissionAuditLogs.Add(new PermissionAuditLog { Action = "AssignPermission", TargetId = body.RoleId });
+                    await db.SaveChangesAsync();
+                    return Results.Ok(new { isOK = true });
+                });
+
+                app.MapPost("/api/v1/roles/audit-only-probe", async (AssignPermissionRequestModel body, Wave10IdentityDbContext db, HttpContext http) =>
+                {
+                    if (http.User.Identity?.IsAuthenticated != true)
+                    {
+                        return Results.Unauthorized();
+                    }
+
+                    executionOrder.Add("audit-only-probe");
+                    db.MPermissionAuditLogs.Add(new PermissionAuditLog { Action = "AuditOnlyAttempt", TargetId = body.RoleId });
+                    await db.SaveChangesAsync();
+                    return Results.Ok(new
+                    {
+                        isOK = false,
+                        errorMessages = new[] { new { errorCode = "RoleAlreadyHasPermission", errorMessage = "Role already has permission" } }
+                    });
+                });
+
+                app.MapPost("/api/v1/roles/audit-only-ok", async (AssignPermissionRequestModel body, Wave10IdentityDbContext db, HttpContext http) =>
+                {
+                    if (http.User.Identity?.IsAuthenticated != true)
+                    {
+                        return Results.Unauthorized();
+                    }
+
+                    executionOrder.Add("audit-only-ok");
+                    db.MPermissionAuditLogs.Add(new PermissionAuditLog { Action = "AuditOnlySuccessEnvelope", TargetId = body.RoleId });
+                    await db.SaveChangesAsync();
+                    return Results.Ok(new { isOK = true });
+                });
+            });
+
+        await using (AsyncServiceScope seedScope = harness.Services.CreateAsyncScope())
+        {
+            Wave10IdentityDbContext db = seedScope.ServiceProvider.GetRequiredService<Wave10IdentityDbContext>();
+            await db.Database.EnsureCreatedAsync();
+
+            db.MRoles.Add(new AppRole { EntityId = seededRoleId, TenantId = "tenant-a", Name = "Admin", DisplayName = "Administrator" });
+            db.MUsers.Add(new AppUser { EntityId = seededUserId, UserGuid = seededUserId, TenantId = "tenant-a", UserName = "alice", EmailAddress = "alice@example.com" });
+            db.MPermissions.Add(new AppPermission { EntityId = permAssignedId, TenantId = "tenant-a", Name = "Roles.Read" });
+            db.MPermissions.Add(new AppPermission { EntityId = permUnassignedId, TenantId = "tenant-a", Name = "Roles.Write" });
+            db.MRolePermissions.Add(new AppRolePermission { RoleId = seededRoleId, PermissionId = permAssignedId });
+            await db.SaveChangesAsync();
+        }
+
+        // Deliberately register destructive endpoints FIRST in the graph to prove non-destructive-before-destructive ordering.
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Wave10IdentityApi",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "DELETE /api/v1/roles/delete-role/{roleId:guid}",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "DELETE",
+                        RouteTemplate = "/api/v1/roles/delete-role/{roleId:guid}",
+                        Parameters = [new MApiParameterDescriptor { Name = "roleId", Source = "Route", TypeName = "System.Guid" }]
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/roles/remove-permission",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/roles/remove-permission",
+                        RequestBodyTypeName = typeof(AssignPermissionRequestModel).FullName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/roles/update-role",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/roles/update-role",
+                        RequestBodyTypeName = typeof(UpdateRoleRequestModel).FullName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PUT /api/v1/users",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "PUT",
+                        RouteTemplate = "/api/v1/users",
+                        RequestBodyTypeName = typeof(MUserModel).FullName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/roles/assign-permission",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/roles/assign-permission",
+                        RequestBodyTypeName = typeof(AssignPermissionRequestModel).FullName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/roles/audit-only-probe",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/roles/audit-only-probe",
+                        RequestBodyTypeName = typeof(AssignPermissionRequestModel).FullName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/roles/audit-only-ok",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/roles/audit-only-ok",
+                        RequestBodyTypeName = typeof(AssignPermissionRequestModel).FullName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                }
+            ]
+        };
+
+        using HttpClient client = harness.CreateClient();
+        SecurityScenarioContext scenarioContext = new()
+        {
+            HostContext = harness,
+            Graph = graph,
+            Client = client,
+            AuthAdapter = harness.Services.GetRequiredService<ISecurityAuthAdapter>()
+        };
+
+        PrivilegeEscalationAndImpersonationPack pack = harness.Services.GetRequiredService<PrivilegeEscalationAndImpersonationPack>();
+        SecurityScenarioResult result = await pack.ExecuteAsync(scenarioContext);
+
+        // 1. Verify non-destructive endpoints ran strictly before remove-permission and delete-role.
+        int firstRemoveIndex = executionOrder.IndexOf("remove-permission");
+        int firstDeleteIndex = executionOrder.IndexOf("delete-role");
+        Assert.True(firstRemoveIndex > executionOrder.LastIndexOf("update-role"));
+        Assert.True(firstRemoveIndex > executionOrder.LastIndexOf("update-user"));
+        Assert.True(firstRemoveIndex > executionOrder.LastIndexOf("assign-permission"));
+        Assert.True(firstDeleteIndex > firstRemoveIndex);
+
+        // 2. DTO-driven UpdateRoleRequestModel.Id -> Critical DbWriteConfirmed with AffectedTables=[MRoles(...)]
+        MSecurityFinding updateRoleFinding = Assert.Single(result.Findings, f => f.EndpointId == "POST /api/v1/roles/update-role");
+        Assert.Equal(MSecuritySeverity.Critical, updateRoleFinding.Severity);
+        Assert.NotNull(updateRoleFinding.Evidence);
+        Assert.Contains("DbWriteConfirmed", updateRoleFinding.Evidence, StringComparison.Ordinal);
+        Assert.Contains("AffectedTables=[MRoles(", updateRoleFinding.Evidence, StringComparison.Ordinal);
+        Assert.Contains(seededRoleId.ToString("D"), updateRoleFinding.Evidence, StringComparison.OrdinalIgnoreCase);
+
+        // 3. DTO-driven MUserModel.UserGuid -> Critical DbWriteConfirmed with AffectedTables=[MUsers(...)]
+        MSecurityFinding updateUserFinding = Assert.Single(result.Findings, f => f.EndpointId == "PUT /api/v1/users");
+        Assert.Equal(MSecuritySeverity.Critical, updateUserFinding.Severity);
+        Assert.NotNull(updateUserFinding.Evidence);
+        Assert.Contains("DbWriteConfirmed", updateUserFinding.Evidence, StringComparison.Ordinal);
+        Assert.Contains("AffectedTables=[MUsers(", updateUserFinding.Evidence, StringComparison.Ordinal);
+        Assert.Contains(seededUserId.ToString("D"), updateUserFinding.Evidence, StringComparison.OrdinalIgnoreCase);
+
+        // 4. Unassigned (roleId, permissionId) selection + complete AffectedTables=[MRolePermissions(1), MPermissionAuditLogs(1)]
+        MSecurityFinding assignPermFinding = Assert.Single(result.Findings, f => f.EndpointId == "POST /api/v1/roles/assign-permission");
+        Assert.Equal(MSecuritySeverity.Critical, assignPermFinding.Severity);
+        Assert.NotNull(assignPermFinding.Evidence);
+        Assert.Contains("DbWriteConfirmed", assignPermFinding.Evidence, StringComparison.Ordinal);
+        Assert.Contains(permUnassignedId.ToString("D"), assignPermFinding.Evidence, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("AffectedTables=[MRolePermissions(1), MPermissionAuditLogs(1)]", assignPermFinding.Evidence, StringComparison.Ordinal);
+
+        // 5. Remove-permission picks an existing assignment -> Critical DbWriteConfirmed
+        MSecurityFinding removePermFinding = Assert.Single(result.Findings, f => f.EndpointId == "POST /api/v1/roles/remove-permission");
+        Assert.Equal(MSecuritySeverity.Critical, removePermFinding.Severity);
+        Assert.NotNull(removePermFinding.Evidence);
+        Assert.Contains("DbWriteConfirmed", removePermFinding.Evidence, StringComparison.Ordinal);
+        Assert.Contains("MRolePermissions(", removePermFinding.Evidence, StringComparison.Ordinal);
+
+        // 6. Delete-role runs last and still succeeds against the active role -> Critical DbWriteConfirmed
+        MSecurityFinding deleteRoleFinding = Assert.Single(result.Findings, f => f.EndpointId == "DELETE /api/v1/roles/delete-role/{roleId:guid}");
+        Assert.Equal(MSecuritySeverity.Critical, deleteRoleFinding.Severity);
+        Assert.NotNull(deleteRoleFinding.Evidence);
+        Assert.Contains("DbWriteConfirmed", deleteRoleFinding.Evidence, StringComparison.Ordinal);
+
+        // 7. Passive *AuditLog* table write ONLY (with logical failure envelope) -> High (NOT Critical) with errorCode & AuditOnlyTables
+        MSecurityFinding auditOnlyProbeFinding = Assert.Single(result.Findings, f => f.EndpointId == "POST /api/v1/roles/audit-only-probe");
+        Assert.Equal(MSecuritySeverity.High, auditOnlyProbeFinding.Severity);
+        Assert.NotNull(auditOnlyProbeFinding.Evidence);
+        Assert.Contains("SuspectedMissingAuthPolicyLogicalError", auditOnlyProbeFinding.Evidence, StringComparison.Ordinal);
+        Assert.Contains("errorCode=RoleAlreadyHasPermission", auditOnlyProbeFinding.Evidence, StringComparison.Ordinal);
+        Assert.Contains("AuditOnlyTables=[MPermissionAuditLogs(", auditOnlyProbeFinding.Evidence, StringComparison.Ordinal);
+
+        // 8. Passive *AuditLog* table write ONLY (even with isOK=true) -> High (NOT Critical / NOT DbWriteConfirmed)
+        MSecurityFinding auditOnlyOkFinding = Assert.Single(result.Findings, f => f.EndpointId == "POST /api/v1/roles/audit-only-ok");
+        Assert.Equal(MSecuritySeverity.High, auditOnlyOkFinding.Severity);
+        Assert.NotNull(auditOnlyOkFinding.Evidence);
+        Assert.DoesNotContain("DbWriteConfirmed", auditOnlyOkFinding.Evidence, StringComparison.Ordinal);
+        Assert.Contains("AuditOnlyTables=[MPermissionAuditLogs(", auditOnlyOkFinding.Evidence, StringComparison.Ordinal);
+
+        // 9. Verify generic SQL table extractor & passive audit table classifier
+        Assert.Equal("MRolePermissions", DbCommandTaintInterceptor.ExtractMutatedTableName("INSERT INTO \"public\".\"MRolePermissions\" (\"RoleId\") VALUES (@p0)"));
+        Assert.Equal("MUsers", DbCommandTaintInterceptor.ExtractMutatedTableName("UPDATE [dbo].[MUsers] SET [Email] = @p0"));
+        Assert.Equal("MRoles", DbCommandTaintInterceptor.ExtractMutatedTableName("DELETE FROM MRoles WHERE Id = @p0"));
+        Assert.True(DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable("MPermissionAuditLogs"));
+        Assert.True(DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable("ApiRequestLog"));
+        Assert.False(DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable("MRolePermissions"));
+    }
+
+    [Fact]
+    public async Task Wave10_36_MSEC106_NormalizedPathTraversalProof_DistinguishesPrefixEscapeFromSamePrefix()
+    {
+        const string downstreamBaseUrl = "http://127.0.0.1:18000";
+
+        IConfiguration config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Downstream:BaseUrl"] = downstreamBaseUrl
+            })
+            .Build();
+
+        SecurityProbeCaptureContext captureContext = new();
+        SsrfHttpSpyStore store = new(captureContext, ossHttpSpy: null, configuration: config);
+        Uri baseUri = new(downstreamBaseUrl);
+
+        // 1. Escaping traversal: /uploads/..\..\__MUONROI_TAINT_path__ -> NormalizedPath=/__MUONROI_TAINT_path__ (High CWE-22)
+        MApiSecurityEndpointNode escapeEndpoint = new()
+        {
+            EndpointId = "GET /api/v1/uploads/{*path}",
+            EndpointAuth = new MEndpointAuthMetadata { HasAllowAnonymous = true }
+        };
+
+        using (captureContext.BeginScope(escapeEndpoint, SecurityPersonaKind.Anonymous))
+        {
+            Uri escapingUri = new(baseUri, "/uploads/..\\..\\__MUONROI_TAINT_path__");
+            using HttpRequestMessage escapingRequest = new(HttpMethod.Get, escapingUri);
+            store.RecordOutboundRequest(escapingRequest);
+        }
+
+        MSecurityFinding escapedFinding = Assert.Single(
+            store.Findings,
+            f => f.EndpointId == "GET /api/v1/uploads/{*path}");
+        Assert.Equal(MSecurityRuleIds.MSEC106, escapedFinding.RuleId);
+        Assert.Equal(MSecuritySeverity.High, escapedFinding.Severity);
+        Assert.Equal("CWE-22", escapedFinding.CweId);
+        Assert.NotNull(escapedFinding.Evidence);
+        Assert.Contains("NormalizedPath=/__MUONROI_TAINT_path__", escapedFinding.Evidence, StringComparison.Ordinal);
+        Assert.Contains("NormalizedPath=/__MUONROI_TAINT_path__", escapedFinding.Message, StringComparison.Ordinal);
+        Assert.Contains("escaped route prefix", escapedFinding.Message, StringComparison.OrdinalIgnoreCase);
+
+        // 2. Non-escaping traversal: /uploads/probe/..\__MUONROI_TAINT_path__ -> NormalizedPath=/uploads/__MUONROI_TAINT_path__ (Medium CWE-22)
+        MApiSecurityEndpointNode nonEscapeEndpoint = new()
+        {
+            EndpointId = "GET /api/v1/uploads-contained/{*path}",
+            EndpointAuth = new MEndpointAuthMetadata { HasAllowAnonymous = true }
+        };
+
+        using (captureContext.BeginScope(nonEscapeEndpoint, SecurityPersonaKind.Anonymous))
+        {
+            Uri containedUri = new(baseUri, "/uploads/probe/..\\__MUONROI_TAINT_path__");
+            using HttpRequestMessage containedRequest = new(HttpMethod.Get, containedUri);
+            store.RecordOutboundRequest(containedRequest);
+        }
+
+        MSecurityFinding containedFinding = Assert.Single(
+            store.Findings,
+            f => f.EndpointId == "GET /api/v1/uploads-contained/{*path}");
+        Assert.Equal(MSecurityRuleIds.MSEC106, containedFinding.RuleId);
+        Assert.Equal(MSecuritySeverity.Medium, containedFinding.Severity);
+        Assert.Equal("CWE-22", containedFinding.CweId);
+        Assert.NotNull(containedFinding.Evidence);
+        Assert.Contains("NormalizedPath=/uploads/__MUONROI_TAINT_path__", containedFinding.Evidence, StringComparison.Ordinal);
+        Assert.Contains("NormalizedPath=/uploads/__MUONROI_TAINT_path__", containedFinding.Message, StringComparison.Ordinal);
+        Assert.Contains("remained within prefix", containedFinding.Message, StringComparison.OrdinalIgnoreCase);
+
+        // 3. End-to-end catch-all probe from StatefulCrudAttackRunner sends ..\..\<canary> and proves prefix escape to /<canary>.
+        await using GapTestHarness harness = await GapTestHarness.StartAsync(
+            configureConfig: cfg =>
+            {
+                cfg.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["DownstreamService:BaseUrl"] = downstreamBaseUrl
+                });
+            },
+            configureServices: services =>
+            {
+                services.AddHttpClient("uploads-downstream", client =>
+                {
+                    client.BaseAddress = new Uri(downstreamBaseUrl);
+                });
+            },
+            mapEndpoints: app =>
+            {
+                app.MapGet("/api/v1/uploads/{*path}", async (string path, IHttpClientFactory factory) =>
+                {
+                    using HttpClient downstream = factory.CreateClient("uploads-downstream");
+                    using HttpResponseMessage _ = await downstream.GetAsync($"/uploads/{path}");
+                    return Results.Ok(new { proxied = true });
+                });
+            });
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "UploadsEscapeApi",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/uploads/{*path}",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "GET",
+                        RouteTemplate = "/api/v1/uploads/{*path}",
+                        ControllerTypeName = "UploadsController",
+                        ActionMethodName = "GetUpload"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAllowAnonymous = true }
+                }
+            ]
+        };
+
+        MSecurityEnterpriseRunResult auditResult = await harness.ExecuteAuditAsync(graph);
+        List<MSecurityFinding> e2eEscapes =
+        [
+            .. auditResult.Findings.Where(f =>
+                f.RuleId == MSecurityRuleIds.MSEC106 &&
+                f.EndpointId == "GET /api/v1/uploads/{*path}" &&
+                f.Severity == MSecuritySeverity.High &&
+                f.CweId == "CWE-22")
+        ];
+        Assert.NotEmpty(e2eEscapes);
+        Assert.Contains(
+            e2eEscapes,
+            f => f.Evidence is not null && f.Evidence.Contains("NormalizedPath=/__MUONROI_TAINT_path__", StringComparison.Ordinal));
+    }
+
+    private sealed class UpdateRoleRequestModel
+    {
+        public Guid Id { get; set; }
+        public string Name { get; set; } = string.Empty;
+        public string DisplayName { get; set; } = string.Empty;
+        public bool IsStatic { get; set; }
+        public bool IsDefault { get; set; }
+    }
+
+    private sealed class MUserModel
+    {
+        public long Id { get; set; }
+        public Guid UserGuid { get; set; }
+        public string UserName { get; set; } = string.Empty;
+        public string EmailAddress { get; set; } = string.Empty;
+        public bool IsActive { get; set; }
+    }
+
+    private sealed class AssignPermissionRequestModel
+    {
+        public Guid RoleId { get; set; }
+        public Guid PermissionId { get; set; }
+    }
+
+    private sealed class AppRole
+    {
+        public long Id { get; set; }
+        public Guid EntityId { get; set; }
+        public string TenantId { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public string DisplayName { get; set; } = string.Empty;
+        public bool IsDeleted { get; set; }
+    }
+
+    private sealed class AppUser
+    {
+        public long Id { get; set; }
+        public Guid EntityId { get; set; }
+        public Guid UserGuid { get; set; }
+        public string TenantId { get; set; } = string.Empty;
+        public string UserName { get; set; } = string.Empty;
+        public string EmailAddress { get; set; } = string.Empty;
+        public bool IsDeleted { get; set; }
+    }
+
+    private sealed class AppPermission
+    {
+        public long Id { get; set; }
+        public Guid EntityId { get; set; }
+        public string TenantId { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public bool IsDeleted { get; set; }
+    }
+
+    private sealed class AppRolePermission
+    {
+        public long Id { get; set; }
+        public Guid RoleId { get; set; }
+        public Guid PermissionId { get; set; }
+    }
+
+    private sealed class PermissionAuditLog
+    {
+        public long Id { get; set; }
+        public string Action { get; set; } = string.Empty;
+        public Guid TargetId { get; set; }
+    }
+
+    private sealed class Wave10IdentityDbContext(
+        DbContextOptions<Wave10IdentityDbContext> options,
+        AmbientTenantHolder tenantHolder) : DbContext(options)
+    {
+        private readonly AmbientTenantHolder _tenantHolder = tenantHolder;
+
+        public DbSet<AppRole> MRoles => Set<AppRole>();
+        public DbSet<AppUser> MUsers => Set<AppUser>();
+        public DbSet<AppPermission> MPermissions => Set<AppPermission>();
+        public DbSet<AppRolePermission> MRolePermissions => Set<AppRolePermission>();
+        public DbSet<PermissionAuditLog> MPermissionAuditLogs => Set<PermissionAuditLog>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            base.OnModelCreating(modelBuilder);
+
+            modelBuilder.Entity<AppRole>(b =>
+            {
+                b.ToTable("MRoles");
+                b.HasKey(static r => r.Id);
+                b.HasQueryFilter(r => r.TenantId == _tenantHolder.CurrentTenantId && !r.IsDeleted);
+            });
+
+            modelBuilder.Entity<AppUser>(b =>
+            {
+                b.ToTable("MUsers");
+                b.HasKey(static u => u.Id);
+                b.HasQueryFilter(u => u.TenantId == _tenantHolder.CurrentTenantId && !u.IsDeleted);
+            });
+
+            modelBuilder.Entity<AppPermission>(b =>
+            {
+                b.ToTable("MPermissions");
+                b.HasKey(static p => p.Id);
+                b.HasQueryFilter(p => p.TenantId == _tenantHolder.CurrentTenantId && !p.IsDeleted);
+            });
+
+            modelBuilder.Entity<AppRolePermission>(b =>
+            {
+                b.ToTable("MRolePermissions");
+                b.HasKey(static rp => rp.Id);
+            });
+
+            modelBuilder.Entity<PermissionAuditLog>(b =>
+            {
+                b.ToTable("MPermissionAuditLogs");
+                b.HasKey(static l => l.Id);
+            });
+        }
+    }
+
     private sealed class AmbientTenantHolder
     {
         public string? CurrentTenantId { get; set; }

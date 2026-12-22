@@ -32,6 +32,10 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         @"(?:^|;)\s*(?:Password|Pwd)\s*=\s*([^;]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex CommentedJsonKeyValueRegex = new(
+        @"""([^""\\]{1,128})""\s*:\s*""((?:[^""\\]|\\.)*)""",
+        RegexOptions.Compiled);
+
     private static readonly string[] IgnoredConfigFileNameTokens =
     [
         "development",
@@ -94,21 +98,29 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         "PasswordHistory"
     ];
 
-    private static readonly string[] PlaceholderSecretTokens =
+    private static readonly string[] ExplicitPlaceholderTokens =
     [
         "change_me",
         "changeme",
         "your_",
         "your-",
-        "replace",
+        "replace_",
+        "replace-",
+        "replace_me",
         "placeholder",
+        "secret-here",
+        "not-set",
+        "todo",
+        "***",
+        "<your"
+    ];
+
+    private static readonly string[] SoftPlaceholderTokens =
+    [
         "example",
         "sample",
         "dummy",
         "fake",
-        "todo",
-        "secret-here",
-        "not-set",
         "none",
         "null",
         "test",
@@ -116,8 +128,20 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         "dev-",
         "local",
         "localhost",
-        "***",
-        "xxx"
+        "xxx",
+        "1234",
+        "0000"
+    ];
+
+    private static readonly string[] AuthResponseTypeSuffixes =
+    [
+        "LoginResponseModel",
+        "LoginResponse",
+        "TokenResponseModel",
+        "TokenResponse",
+        "AuthResponseModel",
+        "AuthResponse",
+        "JwtResponse"
     ];
 
     private static readonly (OpCode[] SingleByte, OpCode[] MultiByte) IlOpCodeTables = BuildIlOpCodeTables();
@@ -408,6 +432,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 currentPath: string.Empty,
                 leafPropertyName: null,
                 locations);
+
+            ScanJsonCommentsForSecrets(rawJson, fileName, locations);
         }
         catch (Exception ex)
         {
@@ -417,6 +443,166 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 fileName,
                 ex.Message);
         }
+    }
+
+    private static void ScanJsonCommentsForSecrets(
+        string rawJson,
+        string fileName,
+        HashSet<string> locations)
+    {
+        string[] lines = rawJson.Split('\n');
+        bool inBlockComment = false;
+
+        for (int lineIndex = 0; lineIndex < lines.Length; lineIndex++)
+        {
+            string line = lines[lineIndex].TrimEnd('\r');
+            string commentText = ExtractCommentTextFromJsonLine(line, ref inBlockComment);
+            if (string.IsNullOrWhiteSpace(commentText))
+            {
+                continue;
+            }
+
+            int lineNum = lineIndex + 1;
+            bool recordedConnectionString = false;
+
+            foreach (Match kvMatch in CommentedJsonKeyValueRegex.Matches(commentText))
+            {
+                string keyName = kvMatch.Groups[1].Value.Trim();
+                string rawValue = kvMatch.Groups[2].Value.Trim();
+                if (string.IsNullOrWhiteSpace(keyName) || string.IsNullOrWhiteSpace(rawValue))
+                {
+                    continue;
+                }
+
+                Match valueConnMatch = ConnectionStringPasswordRegex.Match(rawValue);
+                if (valueConnMatch.Success)
+                {
+                    string capturedPassword = valueConnMatch.Groups[1].Value.Trim().TrimEnd(',').Trim().Trim('"', '\'');
+                    if (!string.IsNullOrEmpty(capturedPassword) && !IsLikelyPlaceholderSecret(capturedPassword))
+                    {
+                        locations.Add($"{fileName}:(commented-line-{lineNum}):ConnectionString");
+                        recordedConnectionString = true;
+                        continue;
+                    }
+                }
+
+                if (!ContainsAnyToken(keyName, BenignSecretKeyNamePatterns))
+                {
+                    bool isPasswordKey = ContainsAnyToken(keyName, PasswordKeyNamePatterns);
+                    bool isSecretKey = !isPasswordKey && ContainsAnyToken(keyName, SecretKeyNamePatterns);
+                    if (isPasswordKey || isSecretKey)
+                    {
+                        int minLength = isPasswordKey ? 8 : 12;
+                        if (rawValue.Length >= minLength && !IsLikelyPlaceholderSecret(rawValue))
+                        {
+                            locations.Add($"{fileName}:(commented-line-{lineNum}):{keyName}");
+                        }
+                    }
+                }
+            }
+
+            if (!recordedConnectionString)
+            {
+                Match rawConnMatch = ConnectionStringPasswordRegex.Match(commentText);
+                if (rawConnMatch.Success)
+                {
+                    string capturedPassword = rawConnMatch.Groups[1].Value.Trim().TrimEnd(',').Trim().Trim('"', '\'');
+                    if (!string.IsNullOrEmpty(capturedPassword) && !IsLikelyPlaceholderSecret(capturedPassword))
+                    {
+                        locations.Add($"{fileName}:(commented-line-{lineNum}):ConnectionString");
+                    }
+                }
+            }
+        }
+    }
+
+    private static string ExtractCommentTextFromJsonLine(string line, ref bool inBlockComment)
+    {
+        if (string.IsNullOrEmpty(line))
+        {
+            return string.Empty;
+        }
+
+        StringBuilder? commentBuilder = null;
+        bool inString = false;
+        bool escaped = false;
+        int i = 0;
+
+        while (i < line.Length)
+        {
+            if (inBlockComment)
+            {
+                int closeIndex = line.IndexOf("*/", i, StringComparison.Ordinal);
+                commentBuilder ??= new StringBuilder();
+                if (closeIndex >= 0)
+                {
+                    if (closeIndex > i)
+                    {
+                        commentBuilder.Append(line, i, closeIndex - i).Append(' ');
+                    }
+
+                    inBlockComment = false;
+                    i = closeIndex + 2;
+                    continue;
+                }
+
+                commentBuilder.Append(line, i, line.Length - i);
+                break;
+            }
+
+            char current = line[i];
+            if (inString)
+            {
+                if (escaped)
+                {
+                    escaped = false;
+                }
+                else if (current == '\\')
+                {
+                    escaped = true;
+                }
+                else if (current == '"')
+                {
+                    inString = false;
+                }
+
+                i++;
+                continue;
+            }
+
+            if (current == '"')
+            {
+                inString = true;
+                i++;
+                continue;
+            }
+
+            if (current == '/' && i + 1 < line.Length)
+            {
+                char next = line[i + 1];
+                if (next == '/')
+                {
+                    commentBuilder ??= new StringBuilder();
+                    if (i + 2 < line.Length)
+                    {
+                        commentBuilder.Append(line, i + 2, line.Length - (i + 2));
+                    }
+
+                    break;
+                }
+
+                if (next == '*')
+                {
+                    inBlockComment = true;
+                    i += 2;
+                    continue;
+                }
+            }
+
+            i++;
+        }
+
+        return commentBuilder?.ToString() ?? string.Empty;
     }
 
     private static void InspectJsonElementForSecrets(
@@ -546,19 +732,66 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             return true;
         }
 
-        if (trimmed.Distinct().Count() < 4)
+        if (ContainsAnyToken(trimmed, ExplicitPlaceholderTokens))
         {
             return true;
         }
 
-        if (trimmed.All(char.IsDigit)
-            || trimmed.Contains("1234", StringComparison.Ordinal)
-            || trimmed.Contains("0000", StringComparison.Ordinal))
+        if (trimmed.Distinct().Count() < 4 || trimmed.All(char.IsDigit))
         {
             return true;
         }
 
-        return ContainsAnyToken(trimmed, PlaceholderSecretTokens);
+        if (IsHighEntropySecret(trimmed))
+        {
+            return false;
+        }
+
+        return ContainsAnyToken(trimmed, SoftPlaceholderTokens);
+    }
+
+    private static bool IsHighEntropySecret(string value)
+    {
+        if (value.Length < 28 || value.Any(char.IsWhiteSpace))
+        {
+            return false;
+        }
+
+        if (value.Distinct().Count() < 18)
+        {
+            return false;
+        }
+
+        bool hasUpper = false;
+        bool hasLower = false;
+        bool hasDigit = false;
+        bool hasSymbol = false;
+
+        foreach (char c in value)
+        {
+            if (char.IsUpper(c))
+            {
+                hasUpper = true;
+            }
+            else if (char.IsLower(c))
+            {
+                hasLower = true;
+            }
+            else if (char.IsDigit(c))
+            {
+                hasDigit = true;
+            }
+            else if (c is '+' or '/' or '=' or '-' or '_' || !char.IsLetterOrDigit(c))
+            {
+                hasSymbol = true;
+            }
+        }
+
+        int classCount = (hasUpper ? 1 : 0)
+            + (hasLower ? 1 : 0)
+            + (hasDigit ? 1 : 0)
+            + (hasSymbol ? 1 : 0);
+        return classCount >= 3;
     }
 
     private static bool ContainsAnyToken(string value, string[] tokens)
@@ -846,7 +1079,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             Type? requestBodyType,
             Type? unwrappedResponseType,
             List<(ParameterInfo Param, MApiParameterDescriptor Descriptor)> parameterPairs
-        ) = ExtractLayer1Transport(routeEndpoint, httpMethod, normalizedRoute, cad, delegateMethod, controllerType);
+        ) = ExtractLayer1Transport(routeEndpoint, httpMethod, normalizedRoute, cad, delegateMethod, controllerType, logger);
 
         MEndpointAuthMetadata endpointAuth = ExtractLayer2Auth(
             routeEndpoint,
@@ -902,7 +1135,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         string normalizedRoute,
         ControllerActionDescriptor? cad,
         MethodInfo? methodInfo,
-        Type? controllerType)
+        Type? controllerType,
+        ILogger<ApiAnatomyScanner> logger)
     {
         List<MApiParameterDescriptor> parameters = [];
         List<(ParameterInfo Param, MApiParameterDescriptor Descriptor)> parameterPairs = [];
@@ -1032,7 +1266,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             }
         }
 
-        Type? unwrappedResponseType = ResolveUnwrappedResponseType(routeEndpoint, methodInfo, controllerType);
+        Type? unwrappedResponseType = ResolveUnwrappedResponseType(routeEndpoint, methodInfo, controllerType, logger);
         bool exposesSensitiveEntity = unwrappedResponseType is not null
             && IsMEntityType(unwrappedResponseType)
             && HasSensitiveMembers(unwrappedResponseType);
@@ -3226,7 +3460,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
     private static Type? ResolveUnwrappedResponseType(
         RouteEndpoint routeEndpoint,
         MethodInfo? methodInfo,
-        Type? controllerType)
+        Type? controllerType,
+        ILogger<ApiAnatomyScanner> logger)
     {
         Type? candidate = methodInfo?.ReturnType;
 
@@ -3258,7 +3493,127 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             }
         }
 
+        if ((candidate is null || IsUntypedActionReturn(candidate)) && methodInfo is not null)
+        {
+            candidate = InferResponseTypeFromMethodReferences(methodInfo, logger);
+        }
+
         return candidate is not null && !IsUntypedActionReturn(candidate) ? candidate : null;
+    }
+
+    private static Type? InferResponseTypeFromMethodReferences(
+        MethodInfo methodInfo,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        HashSet<Type> referencedTypes = CollectTypesReferencedByMethod(methodInfo, logger);
+        if (referencedTypes.Count == 0)
+        {
+            return null;
+        }
+
+        HashSet<Type> parameterTypes = [];
+        foreach (ParameterInfo parameter in methodInfo.GetParameters())
+        {
+            parameterTypes.Add(parameter.ParameterType);
+        }
+
+        List<Type> mResponseDtoCandidates = [];
+        List<Type> authResponseCandidates = [];
+
+        foreach (Type referencedType in referencedTypes)
+        {
+            if (referencedType.IsGenericType
+                && !referencedType.IsGenericTypeDefinition
+                && referencedType.Name.StartsWith("MResponse`", StringComparison.Ordinal))
+            {
+                Type unwrapped = UnwrapResponseWrappers(referencedType);
+                if (IsConcreteNonPrimitiveResponseDto(unwrapped) && !parameterTypes.Contains(unwrapped))
+                {
+                    mResponseDtoCandidates.Add(unwrapped);
+                }
+            }
+
+            if (IsConcreteNonPrimitiveResponseDto(referencedType)
+                && !parameterTypes.Contains(referencedType)
+                && IsAuthResponseTypeName(referencedType))
+            {
+                authResponseCandidates.Add(referencedType);
+            }
+        }
+
+        if (mResponseDtoCandidates.Count > 0)
+        {
+            return mResponseDtoCandidates
+                .OrderByDescending(static t => IsAuthResponseTypeName(t))
+                .ThenBy(static t => t.FullName ?? t.Name, StringComparer.Ordinal)
+                .First();
+        }
+
+        if (authResponseCandidates.Count > 0)
+        {
+            return authResponseCandidates
+                .OrderBy(static t => t.FullName ?? t.Name, StringComparer.Ordinal)
+                .First();
+        }
+
+        return null;
+    }
+
+    private static bool IsConcreteNonPrimitiveResponseDto(Type type)
+    {
+        if (type.IsPrimitive
+            || type.IsEnum
+            || type.IsInterface
+            || type.IsAbstract
+            || type.IsGenericParameter
+            || type.IsGenericTypeDefinition
+            || type.IsPointer
+            || type.IsByRef
+            || IsUntypedActionReturn(type))
+        {
+            return false;
+        }
+
+        if (type == typeof(string)
+            || type == typeof(decimal)
+            || type == typeof(Guid)
+            || type == typeof(DateTime)
+            || type == typeof(DateTimeOffset)
+            || type == typeof(TimeSpan)
+            || type == typeof(DateOnly)
+            || type == typeof(TimeOnly)
+            || type == typeof(Uri))
+        {
+            return false;
+        }
+
+        string? ns = type.Namespace;
+        if (ns is not null
+            && (string.Equals(ns, "System", StringComparison.Ordinal)
+                || ns.StartsWith("System.", StringComparison.Ordinal)
+                || ns.StartsWith("Microsoft.", StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsAuthResponseTypeName(Type type)
+    {
+        string rawName = type.Name;
+        int tickIndex = rawName.IndexOf('`');
+        string cleanName = tickIndex > 0 ? rawName[..tickIndex] : rawName;
+
+        foreach (string suffix in AuthResponseTypeSuffixes)
+        {
+            if (cleanName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static Type UnwrapResponseWrappers(Type type)

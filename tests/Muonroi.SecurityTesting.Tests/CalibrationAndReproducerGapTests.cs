@@ -198,6 +198,237 @@ public sealed class CalibrationAndReproducerGapTests
     }
 
     [Fact]
+    public void SecurityFindingReproducerWriter_BuildXunitRegressionClass_UsesIClassFixtureSingleRun_AndClarifiesIsBehavioralVerified()
+    {
+        MSecurityAuditReport standardReport = new()
+        {
+            Graph = new MApiSecurityGraph
+            {
+                ApplicationName = "Orders.Api",
+                Endpoints = []
+            },
+            Findings =
+            [
+                new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC001,
+                    Severity = MSecuritySeverity.Critical,
+                    CweId = "CWE-306",
+                    EndpointId = "GET /api/orders",
+                    Message = "Missing authentication."
+                },
+                new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC003,
+                    Severity = MSecuritySeverity.Medium,
+                    CweId = "CWE-20",
+                    EndpointId = "GET /api/orders",
+                    Message = "Unbounded pagination."
+                },
+                new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC104,
+                    Severity = MSecuritySeverity.High,
+                    CweId = "CWE-915",
+                    EndpointId = "POST /api/orders",
+                    Message = "Mass assignment."
+                }
+            ]
+        };
+
+        SecurityFindingReproducerWriter writer = new();
+        string xunitStandard = writer.BuildXunitRegressionClass(standardReport, "Program", "Orders.SecurityRegression");
+
+        xunitStandard.Should().Contain("public sealed class SecurityAuditRunFixture : IAsyncLifetime");
+        xunitStandard.Should().Contain("public sealed class SecurityRegressionReproducerTests : IClassFixture<SecurityAuditRunFixture>");
+        xunitStandard.Should().Contain("public SecurityRegressionReproducerTests(SecurityAuditRunFixture fixture)");
+        xunitStandard.Should().Contain("// IsBehavioralVerified == true means runtime proved a static warning safe (downgraded to Info)");
+        xunitStandard.Should().Contain("&& f.Severity >= report.MinimumBlockingSeverity");
+        xunitStandard.Should().Contain("public void Regression_01_");
+        xunitStandard.Should().Contain("public void Regression_02_");
+        xunitStandard.Should().Contain("public void Regression_03_");
+        CountOccurrences(xunitStandard, "AspNetSecurityAudit.RunAsync<Program>()").Should().Be(1);
+        CountOccurrences(xunitStandard, "AspNetSecurityAudit.RunDeepSimulationAsync<Program>").Should().Be(0);
+
+        MSecurityAuditReport flowReport = new()
+        {
+            Graph = new MApiSecurityGraph
+            {
+                ApplicationName = "Stateful.Api",
+                Endpoints = []
+            },
+            Findings =
+            [
+                new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC303,
+                    Severity = MSecuritySeverity.High,
+                    CweId = "CWE-840",
+                    EndpointId = "POST /api/v1/workflow/step2",
+                    Message = "Two-step state crash."
+                },
+                new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC308,
+                    Severity = MSecuritySeverity.Critical,
+                    CweId = "CWE-89",
+                    EndpointId = "GET /api/v1/workflow/export",
+                    Message = "Second-order SQL taint."
+                }
+            ],
+            FlowTranscripts =
+            [
+                new SecurityFlowTranscript
+                {
+                    RuleId = MSecurityRuleIds.MSEC303,
+                    EndpointId = "POST /api/v1/workflow/step2",
+                    ChainName = "Create -> Step2",
+                    Seed = 0xABCDEF0123456789UL,
+                    MinimalShrunkSteps =
+                    [
+                        new SecurityFlowStepRecord(
+                            StepIndex: 1,
+                            Method: "POST",
+                            RequestUri: "/api/v1/workflow/step2",
+                            Persona: SecurityPersonaDescriptor.AuthorizedOwner,
+                            RequestBody: null,
+                            StatusCode: 500,
+                            ResponseExcerpt: null)
+                    ]
+                }
+            ]
+        };
+
+        string xunitFlow = writer.BuildXunitRegressionClass(flowReport, "Program", "Stateful.SecurityRegression");
+
+        xunitFlow.Should().Contain("public sealed class SecurityAuditRunFixture : IAsyncLifetime");
+        xunitFlow.Should().Contain("IClassFixture<SecurityAuditRunFixture>");
+        xunitFlow.Should().Contain("options.SimulationSeed = 0xABCDEF0123456789UL;");
+        CountOccurrences(xunitFlow, "AspNetSecurityAudit.RunDeepSimulationAsync<Program>").Should().Be(1);
+        CountOccurrences(xunitFlow, "AspNetSecurityAudit.RunAsync<Program>()").Should().Be(0);
+    }
+
+    [Fact]
+    public void SecurityFindingReproducerWriter_MSEC106_BackslashTraversalCatchAll_EmitsEncodedBackslashPayloadInHttpAndCurl()
+    {
+        MSecurityAuditReport report = new()
+        {
+            Graph = new MApiSecurityGraph
+            {
+                ApplicationName = "LlmUploads.Api",
+                Endpoints =
+                [
+                    new MApiSecurityEndpointNode
+                    {
+                        EndpointId = "GET /api/v{version:apiVersion}/llm/uploads/{*path}",
+                        Transport = new MApiTransportMetadata
+                        {
+                            HttpMethod = "GET",
+                            RouteTemplate = "/api/v{version:apiVersion}/llm/uploads/{*path}"
+                        },
+                        EndpointAuth = new MEndpointAuthMetadata
+                        {
+                            HasAuthorizeAttribute = true,
+                            HasAllowAnonymous = false
+                        }
+                    }
+                ]
+            },
+            Findings =
+            [
+                new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC106,
+                    Severity = MSecuritySeverity.High,
+                    CweId = "CWE-22",
+                    EndpointId = "GET /api/v{version:apiVersion}/llm/uploads/{*path}",
+                    Message = "Catch-all upload path allowed backslash parent directory traversal.",
+                    Evidence = @"Taint=__MUONROI_TAINT_path__; Outbound=..\..\__MUONROI_TAINT_path__"
+                }
+            ]
+        };
+
+        SecurityFindingReproducerWriter writer = new();
+        string httpFile = writer.BuildHttpFile(report, "http://localhost:5000");
+        string curlScript = writer.BuildCurlScript(report, "http://localhost:5000");
+
+        httpFile.Should().Contain("GET http://localhost:5000/api/v1/llm/uploads/..%5C..%5C__MUONROI_TAINT_path__");
+        curlScript.Should().Contain("http://localhost:5000/api/v1/llm/uploads/..%5C..%5C__MUONROI_TAINT_path__");
+    }
+
+    [Fact]
+    public void SecurityFindingReproducerWriter_MSEC004_ConfigSecret_EmitsNonHttpVerificationInHttpCurlAndCard()
+    {
+        MSecurityFinding finding = new()
+        {
+            RuleId = MSecurityRuleIds.MSEC004,
+            Severity = MSecuritySeverity.Critical,
+            CweId = "CWE-798",
+            EndpointId = "HOST",
+            LocationType = "Payments.Api",
+            LocationMember = "appsetting-prod.json",
+            Message = "Hardcoded secret material detected in configuration file 'appsetting-prod.json'.",
+            Evidence = "ConfigFile=appsetting-prod.json; RedactedKeyPaths=TokenConfigs:SymmetricSecretKey;ConnectionStrings:DefaultConnection"
+        };
+
+        MSecurityAuditReport report = new()
+        {
+            Graph = new MApiSecurityGraph
+            {
+                ApplicationName = "Payments.Api",
+                Endpoints = []
+            },
+            Findings = [finding]
+        };
+
+        SecurityFindingReproducerWriter writer = new();
+        string httpFile = writer.BuildHttpFile(report, "http://localhost:5000");
+        string curlScript = writer.BuildCurlScript(report, "http://localhost:5000");
+        SecurityFindingReproducerWriter.ReproducerCardModel card = writer.BuildSingleFindingReproducer(
+            report,
+            finding,
+            new Dictionary<string, MApiSecurityEndpointNode>(StringComparer.OrdinalIgnoreCase),
+            "http://localhost:5000");
+
+        httpFile.Should().Contain("appsetting-prod.json");
+        httpFile.Should().Contain("TokenConfigs:SymmetricSecretKey");
+        httpFile.Should().Contain("ConnectionStrings:DefaultConnection");
+        httpFile.Should().Contain("git ls-files");
+        httpFile.Should().NotContain("GET http://localhost:5000/");
+        httpFile.Should().NotContain("Authorization:");
+
+        curlScript.Should().Contain("appsetting-prod.json");
+        curlScript.Should().Contain("TokenConfigs:SymmetricSecretKey");
+        curlScript.Should().Contain("ConnectionStrings:DefaultConnection");
+        curlScript.Should().Contain("git ls-files -- 'appsetting-prod.json'");
+        curlScript.Should().NotContain("GET http://localhost:5000/");
+        curlScript.Should().NotContain("Authorization:");
+
+        card.PersonaLabel.Should().Contain("Non-HTTP");
+        card.HttpRequest.Should().Contain("appsetting-prod.json");
+        card.HttpRequest.Should().Contain("TokenConfigs:SymmetricSecretKey");
+        card.HttpRequest.Should().NotContain("GET http://localhost:5000/");
+        card.HttpRequest.Should().NotContain("Authorization:");
+        card.CurlCommand.Should().Contain("git ls-files -- 'appsetting-prod.json'");
+        card.CurlCommand.Should().Contain("TokenConfigs:SymmetricSecretKey");
+        card.CurlCommand.Should().NotContain("GET http://localhost:5000/");
+        card.CurlCommand.Should().NotContain("Authorization:");
+    }
+
+    private static int CountOccurrences(string source, string value)
+    {
+        int count = 0;
+        int index = 0;
+        while ((index = source.IndexOf(value, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += value.Length;
+        }
+
+        return count;
+    }
+
+    [Fact]
     public async Task BranchGuidedFuzzSimulationModule_CalibratesSeverity_ForAuthenticatedAnonymousLeakAndSandboxFault()
     {
         MSecurityAuditReport report = await AspNetSecurityAudit.RunDeepSimulationAsync<FuzzCalibrationStartup>(

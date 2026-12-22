@@ -530,8 +530,10 @@ public sealed class MSecurityFinding
     public bool IsSuppressedByBaseline { get; set; }
 
     /// <summary>
-    /// Gets or sets a value indicating whether a static missing-auth finding was downgraded to informational
-    /// after live runtime behavioral verification confirmed anonymous callers are rejected with <c>401</c>/<c>403</c>.
+    /// Gets or sets a value indicating whether live runtime behavioral verification proved a static finding
+    /// to be a false positive / safely mitigated (for example an endpoint returning HTTP 401/403 anonymously or
+    /// clamping pagination in IL), downgrading it to non-blocking <see cref="MSecuritySeverity.Info"/>.
+    /// Confirmed runtime vulnerabilities always keep <see langword="false"/> here so they remain blocking.
     /// </summary>
     public bool IsBehavioralVerified { get; set; }
 }

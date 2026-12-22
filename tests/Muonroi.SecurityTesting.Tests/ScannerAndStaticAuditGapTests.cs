@@ -1,5 +1,6 @@
 using System.Reflection;
 using FluentAssertions;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc;
@@ -63,7 +64,7 @@ public sealed class ScannerAndStaticAuditGapTests
                     hasAuthorize: true),
                 CreateEndpoint(
                     "GET",
-                    "/api/v1/roles",
+                    "/api/v1/orders",
                     hasAuthorize: true)
             ]
         };
@@ -107,7 +108,67 @@ public sealed class ScannerAndStaticAuditGapTests
 
         findings.Should().NotContain(f =>
             f.RuleId == MSecurityRuleIds.MSEC202
-            && f.EndpointId == "GET /api/v1/roles");
+            && f.EndpointId == "GET /api/v1/orders");
+    }
+
+    [Fact]
+    public void G1_StaticPolicyAuditor_Flags_ReadOnly_Identity_Directory_Endpoints_With_Bare_Authorize_And_Skips_SelfService()
+    {
+        StaticPolicyAuditor auditor = new();
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "ReadOnlyIdentityGapTestApp",
+            Endpoints =
+            [
+                CreateEndpoint("GET", "/api/v1/auth/users", hasAuthorize: true),
+                CreateEndpoint("GET", "/api/v1/auth/users/{id}", hasAuthorize: true),
+                CreateEndpoint("GET", "/api/v1/auth/roles", hasAuthorize: true),
+                CreateEndpoint("GET", "/api/v1/auth/me", hasAuthorize: true),
+                CreateEndpoint("GET", "/users/me", hasAuthorize: true),
+                CreateEndpoint("GET", "/users/profile", hasAuthorize: true),
+                CreateEndpoint("GET", "/api/v1/users/my-permissions", hasAuthorize: true),
+                CreateEndpoint("GET", "/api/v1/roles/lookup", hasAuthorize: true),
+                CreateEndpoint("GET", "/api/v1/admin/users", hasAuthorize: true, roles: ["Admin"])
+            ]
+        };
+
+        IReadOnlyList<MSecurityFinding> findings = auditor.Audit(graph);
+
+        findings.Should().ContainSingle(f =>
+            f.RuleId == MSecurityRuleIds.MSEC202
+            && f.EndpointId == "GET /api/v1/auth/users"
+            && f.Severity == MSecuritySeverity.High
+            && f.OwaspApiCategory == "API5:2023"
+            && f.OwaspTop10Category == "A01:2025"
+            && f.CweId == "CWE-862"
+            && !f.IsRuntimeFinding);
+
+        findings.Should().ContainSingle(f =>
+            f.RuleId == MSecurityRuleIds.MSEC202
+            && f.EndpointId == "GET /api/v1/auth/users/{id}"
+            && f.Severity == MSecuritySeverity.High
+            && f.CweId == "CWE-862"
+            && !f.IsRuntimeFinding);
+
+        findings.Should().ContainSingle(f =>
+            f.RuleId == MSecurityRuleIds.MSEC202
+            && f.EndpointId == "GET /api/v1/auth/roles"
+            && f.Severity == MSecuritySeverity.High
+            && f.CweId == "CWE-862");
+
+        string[] excludedEndpoints =
+        [
+            "GET /api/v1/auth/me",
+            "GET /users/me",
+            "GET /users/profile",
+            "GET /api/v1/users/my-permissions",
+            "GET /api/v1/roles/lookup",
+            "GET /api/v1/admin/users"
+        ];
+        findings.Should().NotContain(f =>
+            f.RuleId == MSecurityRuleIds.MSEC202
+            && excludedEndpoints.Contains(f.EndpointId));
     }
 
     [Fact]
@@ -347,6 +408,261 @@ public sealed class ScannerAndStaticAuditGapTests
         }
     }
 
+    [Fact]
+    public async Task G10_Scanner_Flags_HighEntropy_Secret_With_SoftTokens_And_Jsonc_Commented_Secrets_Redacted()
+    {
+        const string highEntropyKey = "K9vQ2mX8rT4wL7pNtest1234noneH5sY0dA2+9kQ/mZ=";
+        const string commentedDbPassword = "RealProdPass!99";
+        const string commentedSigningKey = "R7wE3nY9qU5xM6kP2aC7dF4gJ1vB0hT8+LsQ=";
+
+        string tempDir = Path.Combine(
+            Path.GetTempPath(),
+            "muonroi-sec-g10-wave10-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            string settingsPath = Path.Combine(tempDir, "appsettings.json");
+            await File.WriteAllTextAsync(
+                settingsPath,
+                $$"""
+                {
+                  "TokenConfigs": {
+                    "SymmetricSecretKey": "{{highEntropyKey}}",
+                    "DevPlaceholderKey": "local-test-1234"
+                  },
+                  // "PostgreSqlConnectionString": "Host=db;Password={{commentedDbPassword}}",
+                  // "PlaceholderConn": "Host=db;Password=${DB_PASSWORD};",
+                  /* "SigningKey": "{{commentedSigningKey}}" */
+                  "AllowedHosts": "*"
+                }
+                """);
+
+            WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
+            {
+                EnvironmentName = Environments.Production,
+                ContentRootPath = tempDir
+            });
+            builder.WebHost.UseTestServer();
+
+            await using WebApplication app = builder.Build();
+            await app.StartAsync();
+
+            ApiAnatomyScanner scanner = new();
+            MApiSecurityGraph graph = scanner.Scan(app.Services);
+            await app.StopAsync();
+
+            graph.Posture.ExposedConfigSecretLocations.Should().BeEquivalentTo(
+                [
+                    "appsettings.json:TokenConfigs:SymmetricSecretKey",
+                    "appsettings.json:(commented-line-6):ConnectionString",
+                    "appsettings.json:(commented-line-8):SigningKey"
+                ]);
+
+            foreach (string location in graph.Posture.ExposedConfigSecretLocations)
+            {
+                location.Should().NotContain(highEntropyKey);
+                location.Should().NotContain(commentedDbPassword);
+                location.Should().NotContain(commentedSigningKey);
+            }
+
+            StaticPolicyAuditor auditor = new();
+            IReadOnlyList<MSecurityFinding> findings = auditor.Audit(graph);
+
+            MSecurityFinding secretFinding = findings.Single(f =>
+                f.RuleId == MSecurityRuleIds.MSEC004
+                && f.Severity == MSecuritySeverity.Critical
+                && f.CweId == "CWE-798"
+                && f.LocationMember == "appsettings.json");
+            secretFinding.Message.Should().Contain("TokenConfigs:SymmetricSecretKey");
+            secretFinding.Message.Should().Contain("(commented-line-6):ConnectionString");
+            secretFinding.Message.Should().Contain("(commented-line-8):SigningKey");
+            secretFinding.Message.Should().NotContain(highEntropyKey);
+            secretFinding.Message.Should().NotContain(commentedDbPassword);
+            secretFinding.Message.Should().NotContain(commentedSigningKey);
+            secretFinding.Evidence.Should().NotBeNull();
+            secretFinding.Evidence.Should().NotContain(highEntropyKey);
+            secretFinding.Evidence.Should().NotContain(commentedDbPassword);
+            secretFinding.Evidence.Should().NotContain(commentedSigningKey);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task G4_Scanner_Infers_ResponseType_From_IActionResult_MResponse_And_Auditor_Flags_LoginOverride_Bypass()
+    {
+        WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        {
+            EnvironmentName = Environments.Production
+        });
+        builder.WebHost.UseTestServer();
+        builder.Services.AddAuthorization();
+
+        IMvcBuilder mvc = builder.Services.AddControllers();
+        mvc.ConfigureApplicationPartManager(apm =>
+        {
+            apm.ApplicationParts.Clear();
+            apm.ApplicationParts.Add(new AssemblyPart(typeof(ScannerAndStaticAuditGapTests).Assembly));
+            foreach (ControllerFeatureProvider provider in apm.FeatureProviders.OfType<ControllerFeatureProvider>().ToList())
+            {
+                apm.FeatureProviders.Remove(provider);
+            }
+
+            apm.FeatureProviders.Add(new SingleSetControllerFeatureProvider([typeof(AuthRegisterInferenceController)]));
+        });
+
+        await using WebApplication app = builder.Build();
+        app.MapControllers();
+        await app.StartAsync();
+
+        ApiAnatomyScanner scanner = new();
+        MApiSecurityGraph graph = scanner.Scan(app.Services);
+        await app.StopAsync();
+
+        MApiSecurityEndpointNode registerNode = graph.Endpoints.Single(
+            e => e.EndpointId == "POST /api/v1/gap-auth/register");
+        registerNode.Transport.ResponseTypeName.Should().Be(typeof(LoginResponseModel).FullName);
+        registerNode.Mediator.Should().BeNull();
+
+        MApiSecurityEndpointNode loginNode = graph.Endpoints.Single(
+            e => e.EndpointId == "POST /api/v1/gap-auth/login");
+        loginNode.Mediator.Should().NotBeNull();
+        loginNode.Mediator?.RequestTypeName.Should().Be(typeof(GapLoginCommand).FullName);
+
+        StaticPolicyAuditor auditor = new();
+        IReadOnlyList<MSecurityFinding> findings = auditor.Audit(graph);
+
+        MSecurityFinding registerFinding = findings.Single(f =>
+            f.RuleId == MSecurityRuleIds.MSEC202
+            && f.EndpointId == "POST /api/v1/gap-auth/register");
+        registerFinding.Evidence.Should().Contain("DirectTokenResponse=True");
+        registerFinding.Evidence.Should().Contain("BypassesOverriddenLoginFlow=True");
+        registerFinding.Message.Should().Contain("bypass login-handler protections");
+    }
+
+    [Fact]
+    public void Orchestrator_Counts_Medium_UnhandledServerErrors_Merges_Msec202_And_Aggregates_Sandbox_Info()
+    {
+        List<MSecurityFinding> findings =
+        [
+            new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC202,
+                Severity = MSecuritySeverity.High,
+                OwaspApiCategory = "API5:2023",
+                OwaspTop10Category = "A01:2025",
+                CweId = "CWE-862",
+                EndpointId = "POST /api/v1/roles/assign-role",
+                Message = "Static bare [Authorize] on assign-role.",
+                Evidence = "HttpMethod=POST; MatchedSegment=assign-role",
+                IsRuntimeFinding = false
+            },
+            new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC202,
+                Severity = MSecuritySeverity.Critical,
+                OwaspApiCategory = "API5:2023",
+                OwaspTop10Category = "A01:2025",
+                CweId = "CWE-269",
+                EndpointId = "POST /api/v1/roles/assign-role",
+                Message = "Runtime low-privilege user assigned role.",
+                Evidence = "Persona=LowPriv; Status=200",
+                IsRuntimeFinding = true
+            },
+            new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC307,
+                Severity = MSecuritySeverity.Medium,
+                EndpointId = "POST /api/v1/orders",
+                Message = "Unhandled exception on fuzz probe.",
+                Evidence = "Cause=ApplicationUnhandledError; Status=HTTP 500",
+                IsRuntimeFinding = true
+            },
+            new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC303,
+                Severity = MSecuritySeverity.Medium,
+                EndpointId = "DELETE /api/v1/orders/{id}",
+                Message = "Combinatorial flow triggered HTTP 500.",
+                Evidence = "Status=500",
+                IsRuntimeFinding = true
+            },
+            new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC307,
+                Severity = MSecuritySeverity.Info,
+                EndpointId = "GET /api/v1/proxy/a",
+                Message = "Sandbox blocked downstream.",
+                Evidence = "Cause=DownstreamHttpBlockedInSandbox; Status=HTTP 500",
+                IsRuntimeFinding = true
+            },
+            new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC307,
+                Severity = MSecuritySeverity.Info,
+                EndpointId = "GET /api/v1/proxy/b",
+                Message = "Sandbox blocked downstream.",
+                Evidence = "Cause=DownstreamHttpBlockedInSandbox; Status=HTTP 500",
+                IsRuntimeFinding = true
+            },
+            new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC307,
+                Severity = MSecuritySeverity.Info,
+                EndpointId = "GET /api/v1/proxy/c",
+                Message = "Sandbox blocked downstream.",
+                Evidence = "Cause=DownstreamHttpBlockedInSandbox; Status=HTTP 500",
+                IsRuntimeFinding = true
+            },
+            new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC310,
+                Severity = MSecuritySeverity.Info,
+                EndpointId = "GRPC /sample.ProxyService/Call",
+                Message = "Single sandbox blocked downstream.",
+                Evidence = "Cause=DownstreamHttpBlockedInSandbox; HttpStatus=500",
+                IsRuntimeFinding = true
+            }
+        ];
+
+        SecurityAuditOrchestrator.ConsolidateFindings(findings);
+
+        // Static + runtime MSEC202 merged into 1 runtime finding with both forensic evidences preserved.
+        MSecurityFinding mergedMsec202 = findings.Single(f =>
+            f.RuleId == MSecurityRuleIds.MSEC202
+            && f.EndpointId == "POST /api/v1/roles/assign-role");
+        mergedMsec202.IsRuntimeFinding.Should().BeTrue();
+        mergedMsec202.Severity.Should().Be(MSecuritySeverity.Critical);
+        mergedMsec202.Evidence.Should().Contain("Persona=LowPriv; Status=200");
+        mergedMsec202.Evidence.Should().Contain("StaticAuditEvidence=CWE-862: HttpMethod=POST; MatchedSegment=assign-role");
+
+        // 3 MSEC307 sandbox Info rows collapsed to 1 summary finding.
+        MSecurityFinding sandboxSummary = findings.Single(f =>
+            f.RuleId == MSecurityRuleIds.MSEC307
+            && f.Severity == MSecuritySeverity.Info);
+        sandboxSummary.CweId.Should().Be("CWE-755");
+        sandboxSummary.EndpointId.Should().Be("SANDBOX (3 endpoints)");
+        sandboxSummary.Message.Should().Contain("3 endpoint(s)");
+        sandboxSummary.Evidence.Should().Contain("Cause=DownstreamHttpBlockedInSandbox");
+        sandboxSummary.Evidence.Should().Contain("AffectedEndpointCount=3");
+
+        // Single MSEC310 sandbox Info finding preserved untouched.
+        findings.Should().ContainSingle(f =>
+            f.RuleId == MSecurityRuleIds.MSEC310
+            && f.Severity == MSecuritySeverity.Info
+            && f.EndpointId == "GRPC /sample.ProxyService/Call");
+
+        // Medium MSEC307 and Medium MSEC303 crashes are counted in Coverage.UnhandledServerErrors.
+        int unhandledCount = SecurityAuditOrchestrator.CountSimulationUnhandledServerErrors(findings);
+        unhandledCount.Should().Be(2);
+    }
+
     private static MApiSecurityEndpointNode CreateEndpoint(
         string httpMethod,
         string routeTemplate,
@@ -407,6 +723,61 @@ public sealed class ScannerAndStaticAuditGapTests
             await Task.Yield();
             ProvisionCommand command = new(input.Title);
             return Ok(command.Title);
+        }
+    }
+
+    public sealed class MResponse<T>
+    {
+        public T? Result { get; set; }
+    }
+
+    public sealed class LoginResponseModel
+    {
+        public string AccessToken { get; set; } = string.Empty;
+    }
+
+    public sealed class GapRegisterInputDto
+    {
+        public string Email { get; set; } = string.Empty;
+
+        public string Password { get; set; } = string.Empty;
+    }
+
+    public sealed class GapLoginRequest
+    {
+        public string Email { get; set; } = string.Empty;
+
+        public string Password { get; set; } = string.Empty;
+    }
+
+    public sealed record GapLoginCommand(string Email, string Password) : IRequest<string>;
+
+    public abstract class BaseGapAuthController : ControllerBase
+    {
+        [AllowAnonymous]
+        [HttpPost("register")]
+        public async Task<IActionResult> Register([FromBody] GapRegisterInputDto input)
+        {
+            await Task.Yield();
+            MResponse<LoginResponseModel> response = new()
+            {
+                Result = new LoginResponseModel { AccessToken = input.Email }
+            };
+            return Ok(response);
+        }
+    }
+
+    [ApiController]
+    [Route("api/v1/gap-auth")]
+    public sealed class AuthRegisterInferenceController : BaseGapAuthController
+    {
+        [AllowAnonymous]
+        [HttpPost("login")]
+        public async Task<IActionResult> Login([FromBody] GapLoginRequest input)
+        {
+            await Task.Yield();
+            GapLoginCommand command = new(input.Email, input.Password);
+            return Ok(command.Email);
         }
     }
 

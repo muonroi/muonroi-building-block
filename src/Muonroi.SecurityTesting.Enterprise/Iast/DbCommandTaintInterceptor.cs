@@ -1,7 +1,9 @@
+using System.Text.RegularExpressions;
+
 namespace Muonroi.SecurityTesting.Enterprise.Iast;
 
 /// <summary>
-///Immutable snapshot of an executed database command observed by <see cref="DbCommandTaintInterceptor"/>.
+/// Immutable snapshot of an executed database command observed by <see cref="DbCommandTaintInterceptor"/>.
 /// </summary>
 /// <param name="CommandText">The SQL command text executed.</param>
 /// <param name="IsWriteCommand">Whether the SQL statement performs a state mutation.</param>
@@ -26,10 +28,29 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     /// </summary>
     public const string TaintPrefix = "__MUONROI_TAINT_";
 
+    private static readonly Regex MutatedTableNameRegex = new(
+        @"(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|MERGE\s+INTO|REPLACE\s+INTO)\s+(?:[""`\[]?[A-Za-z0-9_]+[""`\]]?\s*\.\s*)?[""`\[]?([A-Za-z0-9_]+)[""`\]]?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly string[] PassiveAuditOrTelemetryTableFragments =
+    [
+        "AuditLog",
+        "AuditTrail",
+        "ApiLog",
+        "RequestLog",
+        "AccessLog",
+        "Observability",
+        "Telemetry",
+        "UsageMetric",
+        "ActivityLog",
+        "HistoryLog"
+    ];
+
     private readonly SecurityProbeCaptureContext? _captureContext;
     private readonly ConcurrentQueue<SqlCommandObservation> _observations = new();
     private readonly ConcurrentQueue<MSecurityFinding> _findings = new();
-    private readonly ConcurrentDictionary<Guid, byte> _seenCommandIds = new();
+    private readonly ConcurrentDictionary<Guid, byte> _seenTaintCommandIds = new();
+    private readonly ConcurrentDictionary<Guid, byte> _seenExecutedWriteCommandIds = new();
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DbCommandTaintInterceptor"/> class.
@@ -67,6 +88,73 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     }
 
     /// <summary>
+    /// Extracts the target table name from a mutating SQL statement (<c>INSERT INTO</c>, <c>UPDATE</c>, <c>DELETE FROM</c>, <c>MERGE INTO</c>, or <c>REPLACE INTO</c>).
+    /// </summary>
+    /// <param name="sql">The SQL command text.</param>
+    /// <returns>The unquoted table name, or <see langword="null"/> if no mutated table name could be parsed.</returns>
+    internal static string? ExtractMutatedTableName(string sql)
+    {
+        if (string.IsNullOrWhiteSpace(sql))
+        {
+            return null;
+        }
+
+        Match match = MutatedTableNameRegex.Match(sql);
+        return match.Success && match.Groups.Count > 1 && !string.IsNullOrWhiteSpace(match.Groups[1].Value)
+            ? match.Groups[1].Value
+            : null;
+    }
+
+    /// <summary>
+    /// Extracts all target table names mutated across a single or batched multi-statement SQL command
+    /// (for example EF Core <c>SaveChanges</c> batches writing both an audit table and a domain entity table in one command).
+    /// </summary>
+    /// <param name="sql">The SQL command text.</param>
+    /// <returns>All extracted unquoted table names in statement order.</returns>
+    internal static IReadOnlyList<string> ExtractMutatedTableNames(string sql)
+    {
+        if (string.IsNullOrWhiteSpace(sql))
+        {
+            return [];
+        }
+
+        List<string> tables = [];
+        foreach (Match match in MutatedTableNameRegex.Matches(sql))
+        {
+            if (match.Success && match.Groups.Count > 1 && !string.IsNullOrWhiteSpace(match.Groups[1].Value))
+            {
+                tables.Add(match.Groups[1].Value);
+            }
+        }
+
+        return tables;
+    }
+
+    /// <summary>
+    /// Determines whether the specified table name represents a passive audit, observability, or telemetry log table
+    /// rather than a substantive domain state table.
+    /// </summary>
+    /// <param name="tableName">The extracted SQL table name.</param>
+    /// <returns><see langword="true"/> if the table name matches passive audit/telemetry patterns; otherwise <see langword="false"/>.</returns>
+    internal static bool IsPassiveAuditOrTelemetryTable(string? tableName)
+    {
+        if (string.IsNullOrWhiteSpace(tableName))
+        {
+            return false;
+        }
+
+        foreach (string fragment in PassiveAuditOrTelemetryTableFragments)
+        {
+            if (tableName.Contains(fragment, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Clears all recorded observations and findings.
     /// </summary>
     public void Reset()
@@ -79,7 +167,8 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         {
         }
 
-        _seenCommandIds.Clear();
+        _seenTaintCommandIds.Clear();
+        _seenExecutedWriteCommandIds.Clear();
     }
 
     /// <inheritdoc />
@@ -104,6 +193,27 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     }
 
     /// <inheritdoc />
+    public override DbDataReader ReaderExecuted(
+        DbCommand command,
+        CommandExecutedEventData eventData,
+        DbDataReader result)
+    {
+        RecordExecutedWriteCommand(command, eventData.CommandId);
+        return base.ReaderExecuted(command, eventData, result);
+    }
+
+    /// <inheritdoc />
+    public override ValueTask<DbDataReader> ReaderExecutedAsync(
+        DbCommand command,
+        CommandExecutedEventData eventData,
+        DbDataReader result,
+        CancellationToken cancellationToken = default)
+    {
+        RecordExecutedWriteCommand(command, eventData.CommandId);
+        return base.ReaderExecutedAsync(command, eventData, result, cancellationToken);
+    }
+
+    /// <inheritdoc />
     public override InterceptionResult<int> NonQueryExecuting(
         DbCommand command,
         CommandEventData eventData,
@@ -122,6 +232,27 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     {
         InspectCommand(command, eventData.CommandId);
         return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public override int NonQueryExecuted(
+        DbCommand command,
+        CommandExecutedEventData eventData,
+        int result)
+    {
+        RecordExecutedWriteCommand(command, eventData.CommandId);
+        return base.NonQueryExecuted(command, eventData, result);
+    }
+
+    /// <inheritdoc />
+    public override ValueTask<int> NonQueryExecutedAsync(
+        DbCommand command,
+        CommandExecutedEventData eventData,
+        int result,
+        CancellationToken cancellationToken = default)
+    {
+        RecordExecutedWriteCommand(command, eventData.CommandId);
+        return base.NonQueryExecutedAsync(command, eventData, result, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -145,9 +276,31 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         return base.ScalarExecutingAsync(command, eventData, result, cancellationToken);
     }
 
+    /// <inheritdoc />
+    public override object? ScalarExecuted(
+        DbCommand command,
+        CommandExecutedEventData eventData,
+        object? result)
+    {
+        RecordExecutedWriteCommand(command, eventData.CommandId);
+        return base.ScalarExecuted(command, eventData, result);
+    }
+
+    /// <inheritdoc />
+    public override ValueTask<object?> ScalarExecutedAsync(
+        DbCommand command,
+        CommandExecutedEventData eventData,
+        object? result,
+        CancellationToken cancellationToken = default)
+    {
+        RecordExecutedWriteCommand(command, eventData.CommandId);
+        return base.ScalarExecutedAsync(command, eventData, result, cancellationToken);
+    }
+
     /// <summary>
-    /// Inspects an executed <see cref="DbCommand"/> for raw canary taint in <see cref="DbCommand.CommandText"/>
+    /// Inspects a <see cref="DbCommand"/> pre-execution for raw canary taint in <see cref="DbCommand.CommandText"/>
     /// versus safe <see cref="DbParameter"/> binding, deduplicating by <paramref name="commandId"/>.
+    /// Mutating write commands are recorded post-execution via <see cref="RecordExecutedWriteCommand"/> so failed SQL writes are not counted.
     /// </summary>
     /// <param name="command">The ADO.NET command being executed.</param>
     /// <param name="commandId">Optional EF Core command execution correlation ID.</param>
@@ -158,14 +311,14 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
             return;
         }
 
-        if (commandId != Guid.Empty && !_seenCommandIds.TryAdd(commandId, 0))
+        if (commandId != Guid.Empty && !_seenTaintCommandIds.TryAdd(commandId, 0))
         {
             return;
         }
 
-        if (_seenCommandIds.Count > 8192)
+        if (_seenTaintCommandIds.Count > 8192)
         {
-            _seenCommandIds.Clear();
+            _seenTaintCommandIds.Clear();
         }
 
         string sql = command.CommandText ?? string.Empty;
@@ -176,7 +329,10 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
 
         bool isWrite = ClassifyWriteSql(sql);
         SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
-        scope?.RecordSqlCommand(sql, isWrite);
+        if (!isWrite)
+        {
+            scope?.RecordSqlCommand(sql, isWriteCommand: false);
+        }
 
         // Parameterized SQL places __MUONROI_TAINT_* inside DbParameter.Value while keeping CommandText parameterized (@p0, $1, ?).
         // If CommandText itself contains __MUONROI_TAINT_, untrusted input reached the SQL command string unparameterized.
@@ -213,6 +369,39 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
 
         _findings.Enqueue(finding);
         scope?.RecordFinding(finding);
+    }
+
+    /// <summary>
+    /// Records a mutating SQL command in the active <see cref="SecurityProbeCaptureScope"/> only after the database command
+    /// completed execution without throwing, deduplicating by <paramref name="commandId"/>.
+    /// </summary>
+    /// <param name="command">The executed ADO.NET command.</param>
+    /// <param name="commandId">Optional EF Core command execution correlation ID.</param>
+    internal void RecordExecutedWriteCommand(DbCommand? command, Guid commandId)
+    {
+        if (command is null)
+        {
+            return;
+        }
+
+        if (commandId != Guid.Empty && !_seenExecutedWriteCommandIds.TryAdd(commandId, 0))
+        {
+            return;
+        }
+
+        if (_seenExecutedWriteCommandIds.Count > 8192)
+        {
+            _seenExecutedWriteCommandIds.Clear();
+        }
+
+        string sql = command.CommandText ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(sql) || !ClassifyWriteSql(sql))
+        {
+            return;
+        }
+
+        SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
+        scope?.RecordSqlCommand(sql, isWriteCommand: true);
     }
 
     private static bool ClassifyWriteSql(string sql)
@@ -273,9 +462,20 @@ internal sealed class EfDiagnosticTaintBridge : IObserver<DiagnosticListener>, I
 
     public void OnNext(KeyValuePair<string, object?> value)
     {
+        if (!_interceptor.ShouldProcessGlobalDiagnosticEvent)
+        {
+            return;
+        }
+
+        if (value.Value is CommandExecutedEventData executedEventData &&
+            value.Key.EndsWith(".CommandExecuted", StringComparison.Ordinal))
+        {
+            _interceptor.RecordExecutedWriteCommand(executedEventData.Command, executedEventData.CommandId);
+            return;
+        }
+
         if (value.Value is CommandEventData commandEventData &&
-            value.Key.EndsWith(".CommandExecuting", StringComparison.Ordinal) &&
-            _interceptor.ShouldProcessGlobalDiagnosticEvent)
+            value.Key.EndsWith(".CommandExecuting", StringComparison.Ordinal))
         {
             _interceptor.InspectCommand(commandEventData.Command, commandEventData.CommandId);
         }

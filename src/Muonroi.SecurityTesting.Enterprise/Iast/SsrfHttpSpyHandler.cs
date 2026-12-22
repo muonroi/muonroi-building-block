@@ -125,14 +125,22 @@ public sealed class SsrfHttpSpyStore
 
         bool inboundAllowAnonymous = scope?.Endpoint.EndpointAuth.HasAllowAnonymous == true;
         string? privilegedHeader = TryFindPrivilegedOutboundHeader(request);
+        bool isDotSegmentFinding = reason is not null &&
+            (reason.Contains("path traversal", StringComparison.OrdinalIgnoreCase) ||
+             reason.Contains("dot-segment", StringComparison.OrdinalIgnoreCase));
 
         string cweId;
         string messagePrefix;
-        if (severity == MSecuritySeverity.Medium && inboundAllowAnonymous && privilegedHeader is not null)
+        if (severity == MSecuritySeverity.Medium && !isDotSegmentFinding && inboundAllowAnonymous && privilegedHeader is not null)
         {
             severity = MSecuritySeverity.High;
             cweId = "CWE-74";
             messagePrefix = $"Unauthenticated Downstream URL Query Injection with Privileged Outbound Header '{privilegedHeader}' (configured host unchanged)";
+        }
+        else if (isDotSegmentFinding && severity == MSecuritySeverity.Medium)
+        {
+            cweId = "CWE-22";
+            messagePrefix = "Downstream URL Dot-Segment Injection (configured host unchanged, normalized path remained within prefix)";
         }
         else
         {
@@ -150,8 +158,14 @@ public sealed class SsrfHttpSpyStore
             };
         }
 
+        string normalizedPath = uri is not null && uri.IsAbsoluteUri ? uri.PathAndQuery : rawUri;
         StringBuilder evidenceBuilder = new();
         evidenceBuilder.Append($"Blocked outbound HTTP {request.Method.Method} {rawUri} ({reason})");
+        if (uri is not null && uri.IsAbsoluteUri)
+        {
+            evidenceBuilder.Append($"; NormalizedPath={normalizedPath}");
+        }
+
         if (inboundAllowAnonymous)
         {
             evidenceBuilder.Append("; InboundAllowAnonymous=True");
@@ -161,6 +175,10 @@ public sealed class SsrfHttpSpyStore
         {
             evidenceBuilder.Append($"; OutboundPrivilegedHeader={privilegedHeader}");
         }
+
+        string normalizedMessageSuffix = uri is not null && uri.IsAbsoluteUri
+            ? $"; NormalizedPath={normalizedPath}"
+            : string.Empty;
 
         MSecurityFinding finding = new()
         {
@@ -172,7 +190,7 @@ public sealed class SsrfHttpSpyStore
             EndpointId = scope?.Endpoint.EndpointId ?? "outbound-http-sink",
             LocationType = scope?.Endpoint.Transport.ControllerTypeName,
             LocationMember = scope?.Endpoint.Transport.ActionMethodName,
-            Message = $"{messagePrefix}: outbound {request.Method.Method} request reached '{rawUri}' ({reason}).",
+            Message = $"{messagePrefix}: outbound {request.Method.Method} request reached '{rawUri}' ({reason}{normalizedMessageSuffix}).",
             Evidence = evidenceBuilder.ToString(),
             IsRuntimeFinding = true
         };
@@ -265,20 +283,23 @@ public sealed class SsrfHttpSpyStore
         // Configured downstream microservice BaseUrls (e.g. LlmApiConfigs:BaseUrl) legitimately receive
         // forwarded parameters when properly encoded via Uri.EscapeDataString.
         // Require EXPLOIT-PROOF evidence on configured downstream authorities and calibrate severity by blast radius:
-        //   (1) Unescaped '../' path traversal on configured host -> High (can hit arbitrary internal routes on same host).
-        //   (2) Delimiter breakout '?__msec_inj=1' into uri.Query on configured host -> Medium (query-parameter injection, host unchanged).
-        //   (3) Cross-host / cloud metadata / arbitrary external URL SSRF -> Critical.
+        //   (1) Unescaped '../' or '..\' dot-segment whose normalized Uri.AbsolutePath escapes a parent route prefix -> High (CWE-22).
+        //   (2) Unescaped dot-segment whose normalized path remains inside the original prefix -> Medium (CWE-22).
+        //   (3) Delimiter breakout '?__msec_inj=1' into uri.Query on configured host -> Medium (query-parameter injection, host unchanged).
+        //   (4) Cross-host / cloud metadata / arbitrary external URL SSRF -> Critical.
         if (_configuredDownstreamAuthorities.Contains(uri.Authority))
         {
-            if (hasTaint && (rawUri.Contains("/../", StringComparison.Ordinal)
-                || rawUri.Contains("/..\\", StringComparison.Ordinal)
-                || rawUri.EndsWith("/..", StringComparison.Ordinal)
-                || rawUri.Contains("/..?", StringComparison.Ordinal)
-                || rawUri.Contains("%2e%2e/", StringComparison.OrdinalIgnoreCase)
-                || rawUri.Contains("%2e%2e%2f", StringComparison.OrdinalIgnoreCase)))
+            if (hasTaint && ContainsDotSegmentTraversal(rawUri))
             {
-                severity = MSecuritySeverity.High;
-                reason = "Downstream path traversal PROVEN on configured host: unescaped '../' dot-segment reached internal service URL path";
+                if (DidNormalizedPathEscapePrefix(uri, rawUri))
+                {
+                    severity = MSecuritySeverity.High;
+                    reason = $"Downstream path traversal PROVEN on configured host: normalized outbound path escaped route prefix to '{uri.PathAndQuery}'";
+                    return true;
+                }
+
+                severity = MSecuritySeverity.Medium;
+                reason = $"Unencoded dot-segment reached configured host (normalized path '{uri.PathAndQuery}' remained within prefix)";
                 return true;
             }
 
@@ -317,6 +338,88 @@ public sealed class SsrfHttpSpyStore
 
         reason = null;
         return false;
+    }
+
+    private static bool ContainsDotSegmentTraversal(string rawUri)
+    {
+        return rawUri.Contains("/../", StringComparison.Ordinal)
+            || rawUri.Contains("/..\\", StringComparison.Ordinal)
+            || rawUri.Contains("\\..\\", StringComparison.Ordinal)
+            || rawUri.Contains("..\\", StringComparison.Ordinal)
+            || rawUri.Contains("/..", StringComparison.Ordinal)
+            || rawUri.Contains("%2e%2e/", StringComparison.OrdinalIgnoreCase)
+            || rawUri.Contains("%2e%2e%2f", StringComparison.OrdinalIgnoreCase)
+            || rawUri.Contains("%2e%2e%5c", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool DidNormalizedPathEscapePrefix(Uri uri, string rawUri)
+    {
+        string rawPath = ExtractRawPath(rawUri);
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return false;
+        }
+
+        string[] rawSegments = rawPath.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
+        int firstDotDotIndex = -1;
+        for (int i = 0; i < rawSegments.Length; i++)
+        {
+            if (string.Equals(rawSegments[i], "..", StringComparison.Ordinal) ||
+                string.Equals(rawSegments[i], "%2e%2e", StringComparison.OrdinalIgnoreCase))
+            {
+                firstDotDotIndex = i;
+                break;
+            }
+        }
+
+        if (firstDotDotIndex <= 0)
+        {
+            return false;
+        }
+
+        string[] normalizedSegments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        int matchedPrefixCount = 0;
+        int maxPrefixCompare = Math.Min(firstDotDotIndex, normalizedSegments.Length);
+        while (matchedPrefixCount < maxPrefixCompare &&
+               string.Equals(rawSegments[matchedPrefixCount], normalizedSegments[matchedPrefixCount], StringComparison.OrdinalIgnoreCase))
+        {
+            matchedPrefixCount++;
+        }
+
+        int droppedPrefixSegments = firstDotDotIndex - matchedPrefixCount;
+        if (matchedPrefixCount == 0 &&
+            !rawSegments[0].Contains(DbCommandTaintInterceptor.TaintPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return droppedPrefixSegments >= 2;
+    }
+
+    private static string ExtractRawPath(string rawUri)
+    {
+        if (string.IsNullOrWhiteSpace(rawUri))
+        {
+            return string.Empty;
+        }
+
+        int pathStart = 0;
+        int schemeIndex = rawUri.IndexOf("://", StringComparison.Ordinal);
+        if (schemeIndex >= 0)
+        {
+            int authorityEnd = rawUri.IndexOfAny(['/', '\\', '?', '#'], schemeIndex + 3);
+            if (authorityEnd < 0)
+            {
+                return string.Empty;
+            }
+
+            pathStart = authorityEnd;
+        }
+
+        int queryOrFragmentIndex = rawUri.IndexOfAny(['?', '#'], pathStart);
+        return queryOrFragmentIndex >= 0
+            ? rawUri[pathStart..queryOrFragmentIndex]
+            : rawUri[pathStart..];
     }
 
     private static bool IsHighConfidenceSsrf(string rawUri, Uri? uri)

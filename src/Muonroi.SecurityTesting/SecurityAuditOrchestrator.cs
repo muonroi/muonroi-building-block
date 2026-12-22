@@ -218,18 +218,12 @@ public sealed class SecurityAuditOrchestrator
             flowTranscripts = capturedTranscripts;
         }
 
+        // Deduplicate static+runtime MSEC202 per endpoint and aggregate repeated sandbox-blocked Info findings per RuleId.
+        ConsolidateFindings(allFindings);
+
         // Count unhandled application 5xx crashes observed across deep simulation modules as well as boundary probes
         // so Coverage.UnhandledServerErrors stays consistent with reported runtime crash findings.
-        int simulationUnhandled5xx = allFindings.Count(static f =>
-            f.IsRuntimeFinding
-            && !f.IsSuppressedByBaseline
-            && (f.Severity is MSecuritySeverity.High or MSecuritySeverity.Critical)
-            && ((string.Equals(f.RuleId, MSecurityRuleIds.MSEC307, StringComparison.OrdinalIgnoreCase)
-                 && (f.Evidence?.Contains("Cause=ApplicationUnhandledError", StringComparison.OrdinalIgnoreCase) ?? false))
-                || (string.Equals(f.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
-                    && (f.Message?.Contains("HTTP 5", StringComparison.OrdinalIgnoreCase) ?? false))
-                || (string.Equals(f.RuleId, MSecurityRuleIds.MSEC310, StringComparison.OrdinalIgnoreCase)
-                    && (f.Evidence?.Contains("Cause=ApplicationUnhandledError", StringComparison.OrdinalIgnoreCase) ?? false))));
+        int simulationUnhandled5xx = CountSimulationUnhandledServerErrors(allFindings);
         unhandledServerErrors += simulationUnhandled5xx;
 
         MSecurityAuditReport report = new()
@@ -922,6 +916,141 @@ public sealed class SecurityAuditOrchestrator
 
             return "1";
         });
+    }
+
+    internal static int CountSimulationUnhandledServerErrors(IReadOnlyCollection<MSecurityFinding> findings)
+    {
+        return findings.Count(static f =>
+            f.IsRuntimeFinding
+            && !f.IsSuppressedByBaseline
+            && (f.Severity is MSecuritySeverity.Medium or MSecuritySeverity.High or MSecuritySeverity.Critical)
+            && ((string.Equals(f.RuleId, MSecurityRuleIds.MSEC307, StringComparison.OrdinalIgnoreCase)
+                 && (f.Evidence?.Contains("Cause=ApplicationUnhandledError", StringComparison.OrdinalIgnoreCase) ?? false))
+                || (string.Equals(f.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                    && (f.Message?.Contains("HTTP 5", StringComparison.OrdinalIgnoreCase) ?? false))
+                || (string.Equals(f.RuleId, MSecurityRuleIds.MSEC310, StringComparison.OrdinalIgnoreCase)
+                    && (f.Evidence?.Contains("Cause=ApplicationUnhandledError", StringComparison.OrdinalIgnoreCase) ?? false))));
+    }
+
+    internal static void ConsolidateFindings(List<MSecurityFinding> allFindings)
+    {
+        if (allFindings.Count <= 1)
+        {
+            return;
+        }
+
+        // 1. Merge static + runtime MSEC202 findings targeting the same EndpointId so forensic evidence
+        // is preserved without emitting redundant duplicate rows for the same endpoint.
+        HashSet<MSecurityFinding> findingsToRemove = new(ReferenceEqualityComparer.Instance);
+
+        IEnumerable<IGrouping<string, MSecurityFinding>> msec202ByEndpoint = allFindings
+            .Where(static f => !f.IsSuppressedByBaseline
+                && string.Equals(f.RuleId, MSecurityRuleIds.MSEC202, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(f.EndpointId))
+            .GroupBy(static f => f.EndpointId, StringComparer.OrdinalIgnoreCase);
+
+        foreach (IGrouping<string, MSecurityFinding> endpointGroup in msec202ByEndpoint)
+        {
+            List<MSecurityFinding> staticMsec202 = [];
+            List<MSecurityFinding> runtimeMsec202 = [];
+
+            foreach (MSecurityFinding finding in endpointGroup)
+            {
+                if (finding.IsRuntimeFinding)
+                {
+                    runtimeMsec202.Add(finding);
+                }
+                else
+                {
+                    staticMsec202.Add(finding);
+                }
+            }
+
+            if (staticMsec202.Count == 0 || runtimeMsec202.Count == 0)
+            {
+                continue;
+            }
+
+            MSecurityFinding primaryRuntime = runtimeMsec202
+                .OrderByDescending(static f => f.Severity)
+                .First();
+
+            foreach (MSecurityFinding staticFinding in staticMsec202)
+            {
+                string staticDetail = string.IsNullOrWhiteSpace(staticFinding.Evidence)
+                    ? staticFinding.Message
+                    : staticFinding.Evidence;
+                string staticSnippet = $"StaticAuditEvidence={staticFinding.CweId}: {staticDetail}";
+
+                primaryRuntime.Evidence = string.IsNullOrWhiteSpace(primaryRuntime.Evidence)
+                    ? staticSnippet
+                    : $"{primaryRuntime.Evidence}; {staticSnippet}";
+
+                if (staticFinding.Severity > primaryRuntime.Severity)
+                {
+                    primaryRuntime.Severity = staticFinding.Severity;
+                }
+
+                findingsToRemove.Add(staticFinding);
+            }
+        }
+
+        if (findingsToRemove.Count > 0)
+        {
+            allFindings.RemoveAll(f => findingsToRemove.Contains(f));
+        }
+
+        // 2. Aggregate repeated Info-severity DownstreamHttpBlockedInSandbox findings per RuleId
+        // when more than 1 such finding exists (single-endpoint findings stay intact).
+        List<IGrouping<string, MSecurityFinding>> sandboxGroups = allFindings
+            .Where(static f => !f.IsSuppressedByBaseline
+                && f.Severity == MSecuritySeverity.Info
+                && (f.Evidence?.Contains("Cause=DownstreamHttpBlockedInSandbox", StringComparison.OrdinalIgnoreCase) ?? false))
+            .GroupBy(static f => f.RuleId, StringComparer.OrdinalIgnoreCase)
+            .Where(static g => g.Count() > 1)
+            .ToList();
+
+        foreach (IGrouping<string, MSecurityFinding> group in sandboxGroups)
+        {
+            List<MSecurityFinding> groupItems = [.. group];
+            HashSet<MSecurityFinding> groupSet = new(groupItems, ReferenceEqualityComparer.Instance);
+            int insertIndex = allFindings.FindIndex(f => groupSet.Contains(f));
+
+            List<string> distinctEndpoints = groupItems
+                .Select(static f => f.EndpointId)
+                .Where(static ep => !string.IsNullOrWhiteSpace(ep))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(static ep => ep, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            string sampleEndpoints = string.Join(", ", distinctEndpoints.Take(5));
+            MSecurityFinding template = groupItems[0];
+
+            MSecurityFinding summaryFinding = new()
+            {
+                RuleId = template.RuleId,
+                Severity = MSecuritySeverity.Info,
+                OwaspApiCategory = string.IsNullOrWhiteSpace(template.OwaspApiCategory) ? "API8:2023" : template.OwaspApiCategory,
+                OwaspTop10Category = string.IsNullOrWhiteSpace(template.OwaspTop10Category) ? "A10:2025" : template.OwaspTop10Category,
+                CweId = "CWE-755",
+                EndpointId = $"SANDBOX ({distinctEndpoints.Count} endpoints)",
+                LocationType = template.LocationType,
+                LocationMember = "DownstreamHttpBlockedInSandboxSummary",
+                Message = $"{groupItems.Count} endpoint(s) propagated sandbox-blocked downstream HTTP failures as HTTP 500 instead of 502/503 (sample: {sampleEndpoints}).",
+                Evidence = $"Cause=DownstreamHttpBlockedInSandbox; AffectedEndpointCount={distinctEndpoints.Count}; Endpoints=[{string.Join(", ", distinctEndpoints.Take(15))}]",
+                IsRuntimeFinding = template.IsRuntimeFinding
+            };
+
+            allFindings.RemoveAll(f => groupSet.Contains(f));
+            if (insertIndex >= 0 && insertIndex <= allFindings.Count)
+            {
+                allFindings.Insert(insertIndex, summaryFinding);
+            }
+            else
+            {
+                allFindings.Add(summaryFinding);
+            }
+        }
     }
 }
 

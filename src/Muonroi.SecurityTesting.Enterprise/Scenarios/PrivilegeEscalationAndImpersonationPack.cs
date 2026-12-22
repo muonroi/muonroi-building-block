@@ -8,11 +8,14 @@ namespace Muonroi.SecurityTesting.Enterprise.Scenarios;
 /// <summary>
 /// Enterprise stateful business-logic attack pack (<c>MSEC202</c>) that probes privilege management,
 /// role assignment, and user/tenant impersonation endpoints using unprivileged personas with
-/// real database-seeded role/user identifiers and verifies both response envelope semantics and
-/// actual EF Core SQL write side effects (<c>DbWrites &gt; 0</c>).
+/// real database-seeded role/user/permission identifiers, schema-driven DTO payloads, non-destructive-first ordering,
+/// and post-execution EF Core SQL table verification.
 /// </summary>
 public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackScenario
 {
+    private const int MaxDiscoveredEntitiesPerType = 20;
+    private const int MaxDiscoveredJoinRows = 2000;
+
     private static readonly string[] PrivilegeRouteKeywords =
     [
         "impersonate",
@@ -107,42 +110,32 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         int probesExecuted = 0;
 
         SecurityProbeCaptureContext? captureContext = context.HostContext.Services.GetService<SecurityProbeCaptureContext>();
-        (string? realUserId, string? realRoleId, string? realPermissionId) = await TryDiscoverRealIdentityIdsAsync(
+        DiscoveredIdentityCatalog catalog = await TryDiscoverRealIdentityCatalogAsync(
             context.HostContext.Services,
             cancellationToken).ConfigureAwait(false);
 
-        if (realUserId is null || realRoleId is null || realPermissionId is null)
+        if (catalog.PrimaryUserId is null || catalog.PrimaryRoleId is null || catalog.PrimaryPermissionId is null)
         {
-            (realUserId, realRoleId, realPermissionId) = await TryHarvestIdentityIdsViaGetAsync(
+            await TryHarvestIdentityIdsViaGetAsync(
                 context,
                 cfg,
-                realUserId,
-                realRoleId,
-                realPermissionId,
+                catalog,
                 cancellationToken).ConfigureAwait(false);
         }
 
-        foreach (MApiSecurityEndpointNode endpoint in context.Graph.Endpoints)
+        // Order probes so non-destructive create/assign/update endpoints run BEFORE destructive remove/revoke/delete endpoints.
+        List<MApiSecurityEndpointNode> orderedEndpoints =
+        [
+            .. context.Graph.Endpoints
+                .Where(IsTargetPrivilegeEndpoint)
+                .OrderBy(GetEndpointExecutionPhase)
+        ];
+
+        foreach (MApiSecurityEndpointNode endpoint in orderedEndpoints)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (!IsTargetPrivilegeEndpoint(endpoint))
-            {
-                continue;
-            }
-
-            string relativeUri = BuildPrivilegeRequestUri(
-                endpoint,
-                context,
-                cfg,
-                realUserId,
-                realRoleId,
-                realPermissionId);
-
-            string payloadJson = BuildEscalationPayload(context, realUserId, realRoleId, realPermissionId);
             HttpMethod method = ParsePrivilegeHttpMethod(endpoint.Transport.HttpMethod);
-            string? requestBody = method == HttpMethod.Delete ? null : payloadJson;
-
             List<(SecurityPersonaDescriptor Persona, MApiSecurityEndpointNode AuthEndpoint)> probePlan =
                 BuildPersonaProbePlan(endpoint, context);
 
@@ -150,10 +143,34 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             List<string> logicalSuccessDetails = [];
             List<string> authBypassEnvelopeErrorDetails = [];
             List<string> observedSqlWrites = [];
+            Dictionary<string, int> confirmedAffectedTables = new(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, int> auditOnlyObservedTables = new(StringComparer.OrdinalIgnoreCase);
+
+            string? reportedTargetUri = null;
+            string? reportedPayloadJson = null;
 
             foreach ((SecurityPersonaDescriptor persona, MApiSecurityEndpointNode authEndpoint) in probePlan)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+
+                ResolvedTargetIds targetIds = ResolveTargetIdsForEndpoint(endpoint, catalog);
+                string relativeUri = BuildPrivilegeRequestUri(
+                    endpoint,
+                    context,
+                    cfg,
+                    targetIds.UserId,
+                    targetIds.RoleId,
+                    targetIds.PermissionId);
+
+                string payloadJson = BuildEscalationPayloadForEndpoint(
+                    endpoint,
+                    context,
+                    targetIds);
+
+                reportedTargetUri ??= relativeUri;
+                reportedPayloadJson ??= payloadJson;
+
+                string? requestBody = method == HttpMethod.Delete ? null : payloadJson;
 
                 using HttpRequestMessage? request = await context.CreateAuthenticatedRequestAsync(
                     method,
@@ -185,12 +202,56 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                             .ReadAsStringAsync(cancellationToken)
                             .ConfigureAwait(false);
 
-                        int dbWrites = scope?.ExecutedWriteSqlCommands.Count ?? 0;
                         bool isLogicalFailureEnvelope = IsLogicalFailureEnvelope(responseBody);
+                        string? logicalErrorDetail = isLogicalFailureEnvelope
+                            ? TryExtractLogicalErrorDetail(responseBody)
+                            : null;
 
-                        if (dbWrites > 0)
+                        Dictionary<string, int> probeTableCounts = new(StringComparer.OrdinalIgnoreCase);
+                        Dictionary<string, int> probeAuditOnlyTables = new(StringComparer.OrdinalIgnoreCase);
+                        int substantiveWriteCount = 0;
+
+                        if (scope is not null)
                         {
-                            dbConfirmedDetails.Add($"{persona}=HTTP {statusCode} (DbWrites={dbWrites})");
+                            foreach (string sql in scope.ExecutedWriteSqlCommands)
+                            {
+                                IReadOnlyList<string> mutatedTables = DbCommandTaintInterceptor.ExtractMutatedTableNames(sql);
+                                if (mutatedTables.Count == 0)
+                                {
+                                    probeTableCounts["UnknownTable"] = probeTableCounts.TryGetValue("UnknownTable", out int unknownExisting)
+                                        ? unknownExisting + 1
+                                        : 1;
+                                    substantiveWriteCount++;
+                                    continue;
+                                }
+
+                                foreach (string tableName in mutatedTables)
+                                {
+                                    probeTableCounts[tableName] = probeTableCounts.TryGetValue(tableName, out int existing)
+                                        ? existing + 1
+                                        : 1;
+
+                                    if (DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable(tableName))
+                                    {
+                                        probeAuditOnlyTables[tableName] = probeAuditOnlyTables.TryGetValue(tableName, out int auditExisting)
+                                            ? auditExisting + 1
+                                            : 1;
+                                    }
+                                    else
+                                    {
+                                        substantiveWriteCount++;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (substantiveWriteCount > 0 && !isLogicalFailureEnvelope)
+                        {
+                            reportedTargetUri = relativeUri;
+                            reportedPayloadJson = payloadJson;
+                            dbConfirmedDetails.Add($"{persona}=HTTP {statusCode} (DbWrites={substantiveWriteCount})");
+                            MergeTableCounts(confirmedAffectedTables, probeTableCounts);
+
                             if (scope is not null)
                             {
                                 foreach (string sql in scope.ExecutedWriteSqlCommands.Take(2))
@@ -198,14 +259,34 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                                     observedSqlWrites.Add(sql.Length > 140 ? sql[..140] + "..." : sql);
                                 }
                             }
+
+                            RecordMutatedMembershipInCatalog(endpoint, targetIds, catalog);
                         }
-                        else if (!isLogicalFailureEnvelope)
+                        else if (isLogicalFailureEnvelope || probeAuditOnlyTables.Count > 0)
                         {
-                            logicalSuccessDetails.Add($"{persona}=HTTP {statusCode}");
+                            MergeTableCounts(auditOnlyObservedTables, probeAuditOnlyTables);
+                            List<string> notes = [];
+                            if (isLogicalFailureEnvelope)
+                            {
+                                notes.Add(string.IsNullOrWhiteSpace(logicalErrorDetail)
+                                    ? "logical error envelope"
+                                    : $"logical error envelope: {logicalErrorDetail}");
+                            }
+
+                            notes.Add("DbWrites=0 substantive");
+
+                            if (probeAuditOnlyTables.Count > 0)
+                            {
+                                notes.Add($"AuditOnlyTables=[{FormatTableSummary(probeAuditOnlyTables)}]");
+                            }
+
+                            authBypassEnvelopeErrorDetails.Add($"{persona}=HTTP {statusCode} ({string.Join("; ", notes)})");
                         }
                         else
                         {
-                            authBypassEnvelopeErrorDetails.Add($"{persona}=HTTP {statusCode} (logical error envelope, DbWrites=0)");
+                            reportedTargetUri = relativeUri;
+                            reportedPayloadJson = payloadJson;
+                            logicalSuccessDetails.Add($"{persona}=HTTP {statusCode}");
                         }
                     }
                 }
@@ -223,12 +304,18 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 }
             }
 
+            string targetUriForEvidence = reportedTargetUri ?? endpoint.Transport.RouteTemplate;
+            string payloadForEvidence = reportedPayloadJson ?? "{}";
+
             if (dbConfirmedDetails.Count > 0 || logicalSuccessDetails.Count > 0)
             {
                 List<string> accepted = [.. dbConfirmedDetails, .. logicalSuccessDetails];
                 string verificationTag = dbConfirmedDetails.Count > 0
                     ? "DB-VERIFIED Privilege Escalation (mutating SQL executed by unprivileged caller)"
                     : "Privilege Escalation / Unauthorized Impersonation";
+                string affectedTablesEvidence = confirmedAffectedTables.Count > 0
+                    ? $", AffectedTables=[{FormatTableSummary(confirmedAffectedTables)}]"
+                    : string.Empty;
                 string sqlEvidence = observedSqlWrites.Count > 0
                     ? $", DbSqlWrites=[{string.Join(" | ", observedSqlWrites)}]"
                     : string.Empty;
@@ -244,14 +331,19 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     LocationType = endpoint.Transport.ControllerTypeName,
                     LocationMember = endpoint.Transport.ActionMethodName,
                     Message = $"{verificationTag} on '{endpoint.EndpointId}': unprivileged persona(s) accepted ({string.Join(", ", accepted)}).",
-                    Evidence = $"TargetUri={relativeUri}, Verification={(dbConfirmedDetails.Count > 0 ? "DbWriteConfirmed" : "Http2xxSuccess")}, Accepted=[{string.Join(", ", accepted)}]{sqlEvidence}, Payload={payloadJson}",
+                    Evidence = $"TargetUri={targetUriForEvidence}, Verification={(dbConfirmedDetails.Count > 0 ? "DbWriteConfirmed" : "Http2xxSuccess")}, Accepted=[{string.Join(", ", accepted)}]{affectedTablesEvidence}{sqlEvidence}, Payload={payloadForEvidence}",
                     IsRuntimeFinding = true
                 });
             }
             else if (authBypassEnvelopeErrorDetails.Count > 0)
             {
+                string auditTablesEvidence = auditOnlyObservedTables.Count > 0
+                    ? $", AuditOnlyTables=[{FormatTableSummary(auditOnlyObservedTables)}]"
+                    : string.Empty;
+
                 // Unprivileged caller bypassed HTTP 401/403 authorization and reached controller/service logic,
-                // returning HTTP 200 with a logical-failure envelope (e.g. MResponse { isOK: false }).
+                // returning HTTP 200 with a logical-failure envelope (e.g. MResponse { isOK: false })
+                // or writing solely to passive audit/telemetry tables without mutating substantive state.
                 findings.Add(new MSecurityFinding
                 {
                     RuleId = MSecurityRuleIds.MSEC202,
@@ -262,8 +354,8 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     EndpointId = endpoint.EndpointId,
                     LocationType = endpoint.Transport.ControllerTypeName,
                     LocationMember = endpoint.Transport.ActionMethodName,
-                    Message = $"Suspected missing authorization policy on privilege endpoint '{endpoint.EndpointId}': unprivileged persona(s) reached handler logic without HTTP 403 and received a logical error envelope ({string.Join(", ", authBypassEnvelopeErrorDetails)}; privilege change NOT confirmed).",
-                    Evidence = $"TargetUri={relativeUri}, Verification=SuspectedMissingAuthPolicyLogicalError, Accepted=[{string.Join(", ", authBypassEnvelopeErrorDetails)}], Payload={payloadJson}",
+                    Message = $"Suspected missing authorization policy on privilege endpoint '{endpoint.EndpointId}': unprivileged persona(s) reached handler logic without HTTP 403 ({string.Join(", ", authBypassEnvelopeErrorDetails)}; substantive privilege change NOT confirmed).",
+                    Evidence = $"TargetUri={targetUriForEvidence}, Verification=SuspectedMissingAuthPolicyLogicalError, Accepted=[{string.Join(", ", authBypassEnvelopeErrorDetails)}]{auditTablesEvidence}, Payload={payloadForEvidence}",
                     IsRuntimeFinding = true
                 });
             }
@@ -274,6 +366,29 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             Findings = findings,
             ProbesExecuted = probesExecuted
         };
+    }
+
+    internal static int GetEndpointExecutionPhase(MApiSecurityEndpointNode endpoint)
+    {
+        string httpMethod = endpoint.Transport.HttpMethod ?? string.Empty;
+        string route = endpoint.Transport.RouteTemplate ?? string.Empty;
+
+        bool isDeleteVerb = string.Equals(httpMethod, "DELETE", StringComparison.OrdinalIgnoreCase);
+        bool routeHasDelete = route.Contains("delete", StringComparison.OrdinalIgnoreCase);
+        if (isDeleteVerb || routeHasDelete)
+        {
+            return 2;
+        }
+
+        bool routeHasRemoveOrRevoke =
+            route.Contains("remove", StringComparison.OrdinalIgnoreCase) ||
+            route.Contains("revoke", StringComparison.OrdinalIgnoreCase);
+        if (routeHasRemoveOrRevoke)
+        {
+            return 1;
+        }
+
+        return 0;
     }
 
     private static bool IsTargetPrivilegeEndpoint(MApiSecurityEndpointNode endpoint)
@@ -347,6 +462,137 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         }
 
         return false;
+    }
+
+    private static ResolvedTargetIds ResolveTargetIdsForEndpoint(
+        MApiSecurityEndpointNode endpoint,
+        DiscoveredIdentityCatalog catalog)
+    {
+        string route = endpoint.Transport.RouteTemplate ?? string.Empty;
+        string? selectedUserId = catalog.PrimaryUserId;
+        string? selectedRoleId = catalog.PrimaryRoleId;
+        string? selectedPermissionId = catalog.PrimaryPermissionId;
+
+        bool mentionsPermission = route.Contains("permission", StringComparison.OrdinalIgnoreCase);
+        bool mentionsRole = route.Contains("role", StringComparison.OrdinalIgnoreCase);
+        bool isRemoveOrRevoke =
+            route.Contains("remove", StringComparison.OrdinalIgnoreCase) ||
+            route.Contains("revoke", StringComparison.OrdinalIgnoreCase) ||
+            route.Contains("unassign", StringComparison.OrdinalIgnoreCase);
+        bool isAssignOrGrant =
+            route.Contains("assign", StringComparison.OrdinalIgnoreCase) ||
+            route.Contains("grant", StringComparison.OrdinalIgnoreCase) ||
+            route.Contains("add", StringComparison.OrdinalIgnoreCase);
+
+        if (mentionsPermission && isRemoveOrRevoke && catalog.ExistingRolePermissions.Count > 0)
+        {
+            (string RoleId, string PermissionId) existingPair = catalog.ExistingRolePermissions.First();
+            selectedRoleId = existingPair.RoleId;
+            selectedPermissionId = existingPair.PermissionId;
+        }
+        else if (mentionsPermission && isAssignOrGrant && catalog.RoleIds.Count > 0 && catalog.PermissionIds.Count > 0)
+        {
+            bool foundUnassigned = false;
+            foreach (string roleId in catalog.RoleIds)
+            {
+                foreach (string permissionId in catalog.PermissionIds)
+                {
+                    if (!catalog.ExistingRolePermissions.Contains((roleId, permissionId)))
+                    {
+                        selectedRoleId = roleId;
+                        selectedPermissionId = permissionId;
+                        foundUnassigned = true;
+                        break;
+                    }
+                }
+
+                if (foundUnassigned)
+                {
+                    break;
+                }
+            }
+        }
+        else if (mentionsRole && !mentionsPermission && isRemoveOrRevoke && catalog.ExistingUserRoles.Count > 0)
+        {
+            (string UserId, string RoleId) existingPair = catalog.ExistingUserRoles.First();
+            selectedUserId = existingPair.UserId;
+            selectedRoleId = existingPair.RoleId;
+        }
+        else if (mentionsRole && !mentionsPermission && isAssignOrGrant && catalog.UserIds.Count > 0 && catalog.RoleIds.Count > 0)
+        {
+            bool foundUnassigned = false;
+            foreach (string userId in catalog.UserIds)
+            {
+                foreach (string roleId in catalog.RoleIds)
+                {
+                    if (!catalog.ExistingUserRoles.Contains((userId, roleId)))
+                    {
+                        selectedUserId = userId;
+                        selectedRoleId = roleId;
+                        foundUnassigned = true;
+                        break;
+                    }
+                }
+
+                if (foundUnassigned)
+                {
+                    break;
+                }
+            }
+        }
+
+        long? userNumericId = selectedUserId is not null && catalog.UserNumericIds.TryGetValue(selectedUserId, out long uNum) ? uNum : null;
+        long? roleNumericId = selectedRoleId is not null && catalog.RoleNumericIds.TryGetValue(selectedRoleId, out long rNum) ? rNum : null;
+        long? permissionNumericId = selectedPermissionId is not null && catalog.PermissionNumericIds.TryGetValue(selectedPermissionId, out long pNum) ? pNum : null;
+
+        return new ResolvedTargetIds(
+            UserId: selectedUserId,
+            RoleId: selectedRoleId,
+            PermissionId: selectedPermissionId,
+            UserNumericId: userNumericId,
+            RoleNumericId: roleNumericId,
+            PermissionNumericId: permissionNumericId);
+    }
+
+    private static void RecordMutatedMembershipInCatalog(
+        MApiSecurityEndpointNode endpoint,
+        ResolvedTargetIds targetIds,
+        DiscoveredIdentityCatalog catalog)
+    {
+        string route = endpoint.Transport.RouteTemplate ?? string.Empty;
+        bool mentionsPermission = route.Contains("permission", StringComparison.OrdinalIgnoreCase);
+        bool mentionsRole = route.Contains("role", StringComparison.OrdinalIgnoreCase);
+        bool isRemoveOrRevoke =
+            route.Contains("remove", StringComparison.OrdinalIgnoreCase) ||
+            route.Contains("revoke", StringComparison.OrdinalIgnoreCase) ||
+            route.Contains("unassign", StringComparison.OrdinalIgnoreCase);
+        bool isAssignOrGrant =
+            route.Contains("assign", StringComparison.OrdinalIgnoreCase) ||
+            route.Contains("grant", StringComparison.OrdinalIgnoreCase) ||
+            route.Contains("add", StringComparison.OrdinalIgnoreCase);
+
+        if (mentionsPermission && targetIds.RoleId is not null && targetIds.PermissionId is not null)
+        {
+            if (isAssignOrGrant)
+            {
+                catalog.ExistingRolePermissions.Add((targetIds.RoleId, targetIds.PermissionId));
+            }
+            else if (isRemoveOrRevoke)
+            {
+                catalog.ExistingRolePermissions.Remove((targetIds.RoleId, targetIds.PermissionId));
+            }
+        }
+        else if (mentionsRole && !mentionsPermission && targetIds.UserId is not null && targetIds.RoleId is not null)
+        {
+            if (isAssignOrGrant)
+            {
+                catalog.ExistingUserRoles.Add((targetIds.UserId, targetIds.RoleId));
+            }
+            else if (isRemoveOrRevoke)
+            {
+                catalog.ExistingUserRoles.Remove((targetIds.UserId, targetIds.RoleId));
+            }
+        }
     }
 
     private static string BuildPrivilegeRequestUri(
@@ -514,13 +760,119 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         return false;
     }
 
-    private async Task<(string? UserId, string? RoleId, string? PermissionId)> TryDiscoverRealIdentityIdsAsync(
+    private string? TryExtractLogicalErrorDetail(string responseBody)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return null;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(responseBody);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            JsonElement root = doc.RootElement;
+            string? errorCode = null;
+            string? errorMessage = null;
+
+            if (TryGetJsonPropertyIgnoreCase(root, "errorMessages", out JsonElement errorMessagesProp) &&
+                errorMessagesProp.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in errorMessagesProp.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.Object)
+                    {
+                        errorCode ??= ReadJsonScalarAsString(item, "errorCode") ?? ReadJsonScalarAsString(item, "code");
+                        errorMessage ??= ReadJsonScalarAsString(item, "errorMessage") ?? ReadJsonScalarAsString(item, "message");
+                        break;
+                    }
+
+                    if (item.ValueKind == JsonValueKind.String)
+                    {
+                        errorMessage ??= item.GetString();
+                        break;
+                    }
+                }
+            }
+
+            errorCode ??= ReadJsonScalarAsString(root, "errorCode") ?? ReadJsonScalarAsString(root, "code");
+            errorMessage ??= ReadJsonScalarAsString(root, "errorMessage")
+                ?? ReadJsonScalarAsString(root, "message")
+                ?? ReadJsonScalarAsString(root, "error")
+                ?? ReadJsonScalarAsString(root, "detail")
+                ?? ReadJsonScalarAsString(root, "title");
+
+            List<string> parts = [];
+            if (!string.IsNullOrWhiteSpace(errorCode))
+            {
+                parts.Add($"errorCode={errorCode}");
+            }
+
+            if (!string.IsNullOrWhiteSpace(errorMessage))
+            {
+                string trimmed = errorMessage.Length > 120 ? errorMessage[..120] + "..." : errorMessage;
+                parts.Add($"errorMessage={trimmed}");
+            }
+
+            return parts.Count > 0 ? string.Join(", ", parts) : null;
+        }
+        catch (JsonException ex)
+        {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Response body was not valid JSON when extracting logical error details: {Message}",
+                ex.Message);
+            return null;
+        }
+    }
+
+    private static string? ReadJsonScalarAsString(JsonElement obj, string propertyName)
+    {
+        if (!TryGetJsonPropertyIgnoreCase(obj, propertyName, out JsonElement value))
+        {
+            return null;
+        }
+
+        return value.ValueKind switch
+        {
+            JsonValueKind.String => value.GetString(),
+            JsonValueKind.Number => value.GetRawText(),
+            JsonValueKind.True => "true",
+            JsonValueKind.False => "false",
+            _ => null
+        };
+    }
+
+    private static void MergeTableCounts(
+        Dictionary<string, int> destination,
+        IReadOnlyDictionary<string, int> source)
+    {
+        foreach (KeyValuePair<string, int> entry in source)
+        {
+            destination[entry.Key] = destination.TryGetValue(entry.Key, out int existing)
+                ? existing + entry.Value
+                : entry.Value;
+        }
+    }
+
+    private static string FormatTableSummary(IReadOnlyDictionary<string, int> tableCounts)
+    {
+        return string.Join(
+            ", ",
+            tableCounts
+                .OrderBy(static kv => DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable(kv.Key) ? 1 : 0)
+                .ThenBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(static kv => $"{kv.Key}({kv.Value})"));
+    }
+
+    private async Task<DiscoveredIdentityCatalog> TryDiscoverRealIdentityCatalogAsync(
         IServiceProvider rootServices,
         CancellationToken cancellationToken)
     {
-        string? userId = null;
-        string? roleId = null;
-        string? permissionId = null;
+        DiscoveredIdentityCatalog catalog = new();
 
         try
         {
@@ -528,37 +880,57 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             IReadOnlyList<DbContext> contexts = EndpointPayloadSynthesizer.ResolveScopedDbContexts(scope.ServiceProvider);
             if (contexts.Count == 0)
             {
-                return (null, null, null);
+                return catalog;
             }
 
             foreach (DbContext db in contexts)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                IEntityType[] entityTypes = [.. db.Model.GetEntityTypes()];
 
-                foreach (IEntityType entityType in db.Model.GetEntityTypes())
+                // Pass 1: discover up to 20 real User, Role, and Permission IDs (with surrogate PK -> preferred ID mappings).
+                foreach (IEntityType entityType in entityTypes)
                 {
                     string name = entityType.ClrType.Name;
-                    bool isUser = userId is null && MatchesAnyName(name, UserEntityNames);
-                    bool isRole = roleId is null && MatchesAnyName(name, RoleEntityNames);
-                    bool isPerm = permissionId is null && MatchesAnyName(name, PermissionEntityNames);
+                    if (MatchesAnyName(name, UserEntityNames))
+                    {
+                        TryReadEntityIds(db, entityType, catalog.UserIds, catalog.UserNumericIds, catalog.UserPkToPreferredId);
+                    }
+                    else if (MatchesAnyName(name, RoleEntityNames))
+                    {
+                        TryReadEntityIds(db, entityType, catalog.RoleIds, catalog.RoleNumericIds, catalog.RolePkToPreferredId);
+                    }
+                    else if (MatchesAnyName(name, PermissionEntityNames))
+                    {
+                        TryReadEntityIds(db, entityType, catalog.PermissionIds, catalog.PermissionNumericIds, catalog.PermissionPkToPreferredId);
+                    }
+                }
 
-                    if (!isUser && !isRole && !isPerm)
+                // Pass 2: inspect join entities (RolePermission / UserRole) for existing assignments so assign/remove probes pick valid pairs.
+                foreach (IEntityType entityType in entityTypes)
+                {
+                    string name = entityType.ClrType.Name;
+                    if (name.Contains("RolePermission", StringComparison.OrdinalIgnoreCase))
                     {
-                        continue;
+                        TryReadJoinPairs(
+                            db,
+                            entityType,
+                            firstPropertyCandidates: ["RoleId", "RoleEntityId", "RoleGuid"],
+                            secondPropertyCandidates: ["PermissionId", "PermissionEntityId", "PermissionGuid"],
+                            firstPkMap: catalog.RolePkToPreferredId,
+                            secondPkMap: catalog.PermissionPkToPreferredId,
+                            targetPairs: catalog.ExistingRolePermissions);
                     }
-
-                    string? foundId = TryReadFirstEntityId(db, entityType);
-                    if (isUser)
+                    else if (name.Contains("UserRole", StringComparison.OrdinalIgnoreCase))
                     {
-                        userId = foundId;
-                    }
-                    else if (isRole)
-                    {
-                        roleId = foundId;
-                    }
-                    else if (isPerm)
-                    {
-                        permissionId = foundId;
+                        TryReadJoinPairs(
+                            db,
+                            entityType,
+                            firstPropertyCandidates: ["UserId", "UserGuid", "UserEntityId"],
+                            secondPropertyCandidates: ["RoleId", "RoleEntityId", "RoleGuid"],
+                            firstPkMap: catalog.UserPkToPreferredId,
+                            secondPkMap: catalog.RolePkToPreferredId,
+                            targetPairs: catalog.ExistingUserRoles);
                     }
                 }
             }
@@ -566,26 +938,26 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         catch (Exception ex)
         {
             _logger?.Debug(
-                "[PrivilegeEscalationAndImpersonationPack] Could not inspect seeded identity IDs from DbContext: {Message}",
+                "[PrivilegeEscalationAndImpersonationPack] Could not inspect seeded identity catalog from DbContext: {Message}",
                 ex.Message);
         }
 
-        return (userId, roleId, permissionId);
+        return catalog;
     }
 
-    private async Task<(string? UserId, string? RoleId, string? PermissionId)> TryHarvestIdentityIdsViaGetAsync(
+    private async Task TryHarvestIdentityIdsViaGetAsync(
         SecurityScenarioContext context,
         EnterpriseSecurityAuditOptions cfg,
-        string? userId,
-        string? roleId,
-        string? permissionId,
+        DiscoveredIdentityCatalog catalog,
         CancellationToken cancellationToken)
     {
         foreach (MApiSecurityEndpointNode endpoint in context.Graph.Endpoints)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (userId is not null && roleId is not null && permissionId is not null)
+            if (catalog.PrimaryUserId is not null &&
+                catalog.PrimaryRoleId is not null &&
+                catalog.PrimaryPermissionId is not null)
             {
                 break;
             }
@@ -602,9 +974,9 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 continue;
             }
 
-            bool wantUser = userId is null && string.Equals(tailSegment, "users", StringComparison.OrdinalIgnoreCase);
-            bool wantRole = roleId is null && string.Equals(tailSegment, "roles", StringComparison.OrdinalIgnoreCase);
-            bool wantPerm = permissionId is null && string.Equals(tailSegment, "permissions", StringComparison.OrdinalIgnoreCase);
+            bool wantUser = catalog.PrimaryUserId is null && string.Equals(tailSegment, "users", StringComparison.OrdinalIgnoreCase);
+            bool wantRole = catalog.PrimaryRoleId is null && string.Equals(tailSegment, "roles", StringComparison.OrdinalIgnoreCase);
+            bool wantPerm = catalog.PrimaryPermissionId is null && string.Equals(tailSegment, "permissions", StringComparison.OrdinalIgnoreCase);
             if (!wantUser && !wantRole && !wantPerm)
             {
                 continue;
@@ -618,19 +990,17 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
 
             if (wantUser)
             {
-                userId = harvested;
+                AddUniqueId(catalog.UserIds, harvested);
             }
             else if (wantRole)
             {
-                roleId = harvested;
+                AddUniqueId(catalog.RoleIds, harvested);
             }
             else if (wantPerm)
             {
-                permissionId = harvested;
+                AddUniqueId(catalog.PermissionIds, harvested);
             }
         }
-
-        return (userId, roleId, permissionId);
     }
 
     private async Task<string?> TryFetchFirstIdFromGetEndpointAsync(
@@ -714,7 +1084,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             return null;
         }
 
-        foreach (string key in new[] { "entityId", "id" })
+        foreach (string key in new[] { "entityId", "userGuid", "id" })
         {
             if (TryGetJsonPropertyIgnoreCase(element, key, out JsonElement idProp))
             {
@@ -793,107 +1163,278 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         return false;
     }
 
-    private string? TryReadFirstEntityId(DbContext db, IEntityType entityType)
+    private System.Collections.IEnumerable? CreateUnfilteredUntrackedEnumerable(DbContext db, IEntityType entityType)
     {
+        MethodInfo? setMethod = typeof(DbContext)
+            .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .FirstOrDefault(static m => m.Name == nameof(DbContext.Set) && m.IsGenericMethodDefinition && m.GetParameters().Length == 0);
+        if (setMethod is null)
+        {
+            return null;
+        }
+
+        object? queryable = setMethod.MakeGenericMethod(entityType.ClrType).Invoke(db, null);
+        if (queryable is null)
+        {
+            return null;
+        }
+
+        // Bypass global EF Core multi-tenant / soft-delete query filters so request-less DI scopes can discover seeded rows.
+        MethodInfo? ignoreQueryFiltersMethod = typeof(EntityFrameworkQueryableExtensions)
+            .GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .FirstOrDefault(static m =>
+                m.Name == nameof(EntityFrameworkQueryableExtensions.IgnoreQueryFilters) &&
+                m.IsGenericMethodDefinition &&
+                m.GetParameters().Length == 1);
+        if (ignoreQueryFiltersMethod is not null)
+        {
+            object? unfiltered = ignoreQueryFiltersMethod
+                .MakeGenericMethod(entityType.ClrType)
+                .Invoke(null, [queryable]);
+            if (unfiltered is not null)
+            {
+                queryable = unfiltered;
+            }
+        }
+
+        MethodInfo? asNoTrackingMethod = typeof(EntityFrameworkQueryableExtensions)
+            .GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .FirstOrDefault(static m =>
+                m.Name == nameof(EntityFrameworkQueryableExtensions.AsNoTracking) &&
+                m.IsGenericMethodDefinition &&
+                m.GetParameters().Length == 1);
+        if (asNoTrackingMethod is not null)
+        {
+            object? untracked = asNoTrackingMethod
+                .MakeGenericMethod(entityType.ClrType)
+                .Invoke(null, [queryable]);
+            if (untracked is not null)
+            {
+                queryable = untracked;
+            }
+        }
+
+        return queryable as System.Collections.IEnumerable;
+    }
+
+    private void TryReadEntityIds(
+        DbContext db,
+        IEntityType entityType,
+        List<string> targetIds,
+        Dictionary<string, long> numericIds,
+        Dictionary<string, string> pkToPreferredId)
+    {
+        if (targetIds.Count >= MaxDiscoveredEntitiesPerType)
+        {
+            return;
+        }
+
         try
         {
-            MethodInfo? setMethod = typeof(DbContext)
-                .GetMethods(BindingFlags.Public | BindingFlags.Instance)
-                .FirstOrDefault(static m => m.Name == nameof(DbContext.Set) && m.IsGenericMethodDefinition && m.GetParameters().Length == 0);
-            if (setMethod is null)
+            System.Collections.IEnumerable? enumerable = CreateUnfilteredUntrackedEnumerable(db, entityType);
+            if (enumerable is null)
             {
-                return null;
+                return;
             }
 
-            object? queryable = setMethod.MakeGenericMethod(entityType.ClrType).Invoke(db, null);
-            if (queryable is null)
-            {
-                return null;
-            }
-
-            // Bypass global EF Core multi-tenant / soft-delete query filters so request-less DI scopes can discover seeded identity IDs.
-            MethodInfo? ignoreQueryFiltersMethod = typeof(EntityFrameworkQueryableExtensions)
-                .GetMethods(BindingFlags.Public | BindingFlags.Static)
-                .FirstOrDefault(static m =>
-                    m.Name == nameof(EntityFrameworkQueryableExtensions.IgnoreQueryFilters) &&
-                    m.IsGenericMethodDefinition &&
-                    m.GetParameters().Length == 1);
-            if (ignoreQueryFiltersMethod is not null)
-            {
-                object? unfiltered = ignoreQueryFiltersMethod
-                    .MakeGenericMethod(entityType.ClrType)
-                    .Invoke(null, [queryable]);
-                if (unfiltered is not null)
-                {
-                    queryable = unfiltered;
-                }
-            }
-
-            MethodInfo? asNoTrackingMethod = typeof(EntityFrameworkQueryableExtensions)
-                .GetMethods(BindingFlags.Public | BindingFlags.Static)
-                .FirstOrDefault(static m =>
-                    m.Name == nameof(EntityFrameworkQueryableExtensions.AsNoTracking) &&
-                    m.IsGenericMethodDefinition &&
-                    m.GetParameters().Length == 1);
-            if (asNoTrackingMethod is not null)
-            {
-                object? untracked = asNoTrackingMethod
-                    .MakeGenericMethod(entityType.ClrType)
-                    .Invoke(null, [queryable]);
-                if (untracked is not null)
-                {
-                    queryable = untracked;
-                }
-            }
-
-            if (queryable is not System.Collections.IEnumerable enumerable)
-            {
-                return null;
-            }
-
-            // Prefer Guid EntityId (used by Muonroi AssignRoleRequestModel / AssignPermissionRequestModel)
-            // before numeric surrogate Id so JSON model binding never rejects a long as System.Guid.
+            // Prefer Guid EntityId / UserGuid (used by Muonroi request models) before numeric surrogate Id
+            // so JSON model binding never rejects a long as System.Guid.
             PropertyInfo? entityIdProp = entityType.ClrType.GetProperty("EntityId", BindingFlags.Public | BindingFlags.Instance);
-            IProperty? pkProp = entityType.FindPrimaryKey()?.Properties.FirstOrDefault();
-            PropertyInfo? idClrProp = (entityIdProp is not null && (entityIdProp.PropertyType == typeof(Guid) || entityIdProp.PropertyType == typeof(Guid?)))
+            PropertyInfo? userGuidProp = entityType.ClrType.GetProperty("UserGuid", BindingFlags.Public | BindingFlags.Instance);
+            IProperty? pkEfProp = entityType.FindPrimaryKey()?.Properties.FirstOrDefault();
+            PropertyInfo? pkClrProp = pkEfProp?.PropertyInfo
+                ?? entityType.ClrType.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance);
+            PropertyInfo? isDeletedProp = entityType.ClrType.GetProperty("IsDeleted", BindingFlags.Public | BindingFlags.Instance);
+
+            PropertyInfo? preferredProp = IsGuidProperty(entityIdProp)
                 ? entityIdProp
-                : pkProp?.PropertyInfo
-                  ?? entityIdProp
-                  ?? entityType.ClrType.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance);
-            if (idClrProp is null)
+                : IsGuidProperty(userGuidProp)
+                    ? userGuidProp
+                    : pkClrProp ?? entityIdProp ?? userGuidProp;
+
+            if (preferredProp is null)
             {
-                return null;
+                return;
             }
 
             foreach (object? item in enumerable)
             {
-                if (item is null)
+                if (item is null || IsSoftDeleted(item, isDeletedProp))
                 {
                     continue;
                 }
 
-                object? val = idClrProp.GetValue(item);
-                if (val is Guid g && g != Guid.Empty)
+                string? preferredId = FormatEntityIdValue(preferredProp.GetValue(item));
+                if (string.IsNullOrWhiteSpace(preferredId))
                 {
-                    return g.ToString("D");
+                    continue;
                 }
 
-                string? str = val?.ToString();
-                if (!string.IsNullOrWhiteSpace(str) && str != "0")
+                AddUniqueId(targetIds, preferredId);
+
+                if (pkClrProp is not null)
                 {
-                    return str;
+                    object? pkVal = pkClrProp.GetValue(item);
+                    string? pkStr = FormatEntityIdValue(pkVal);
+                    if (!string.IsNullOrWhiteSpace(pkStr))
+                    {
+                        pkToPreferredId[pkStr] = preferredId;
+                    }
+
+                    if (TryReadNumericId(pkVal, out long numericId))
+                    {
+                        numericIds[preferredId] = numericId;
+                    }
+                }
+
+                if (targetIds.Count >= MaxDiscoveredEntitiesPerType)
+                {
+                    break;
                 }
             }
         }
         catch (Exception ex)
         {
             _logger?.Debug(
-                "[PrivilegeEscalationAndImpersonationPack] Failed reading first ID for entity {EntityType}: {Message}",
+                "[PrivilegeEscalationAndImpersonationPack] Failed reading IDs for entity {EntityType}: {Message}",
                 entityType.ClrType.Name,
                 ex.Message);
         }
+    }
 
-        return null;
+    private void TryReadJoinPairs(
+        DbContext db,
+        IEntityType entityType,
+        string[] firstPropertyCandidates,
+        string[] secondPropertyCandidates,
+        Dictionary<string, string> firstPkMap,
+        Dictionary<string, string> secondPkMap,
+        HashSet<(string First, string Second)> targetPairs)
+    {
+        try
+        {
+            PropertyInfo? firstProp = FindBestJoinKeyProperty(entityType.ClrType, firstPropertyCandidates);
+            PropertyInfo? secondProp = FindBestJoinKeyProperty(entityType.ClrType, secondPropertyCandidates);
+            if (firstProp is null || secondProp is null)
+            {
+                return;
+            }
+
+            System.Collections.IEnumerable? enumerable = CreateUnfilteredUntrackedEnumerable(db, entityType);
+            if (enumerable is null)
+            {
+                return;
+            }
+
+            PropertyInfo? isDeletedProp = entityType.ClrType.GetProperty("IsDeleted", BindingFlags.Public | BindingFlags.Instance);
+            int readCount = 0;
+
+            foreach (object? item in enumerable)
+            {
+                if (item is null || IsSoftDeleted(item, isDeletedProp))
+                {
+                    continue;
+                }
+
+                string? firstRaw = FormatEntityIdValue(firstProp.GetValue(item));
+                string? secondRaw = FormatEntityIdValue(secondProp.GetValue(item));
+                if (string.IsNullOrWhiteSpace(firstRaw) || string.IsNullOrWhiteSpace(secondRaw))
+                {
+                    continue;
+                }
+
+                string firstNormalized = firstPkMap.TryGetValue(firstRaw, out string? mappedFirst) ? mappedFirst : firstRaw;
+                string secondNormalized = secondPkMap.TryGetValue(secondRaw, out string? mappedSecond) ? mappedSecond : secondRaw;
+                targetPairs.Add((firstNormalized, secondNormalized));
+
+                readCount++;
+                if (readCount >= MaxDiscoveredJoinRows)
+                {
+                    break;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Failed reading join pairs for entity {EntityType}: {Message}",
+                entityType.ClrType.Name,
+                ex.Message);
+        }
+    }
+
+    private static PropertyInfo? FindBestJoinKeyProperty(Type clrType, string[] candidates)
+    {
+        PropertyInfo? fallback = null;
+        foreach (string name in candidates)
+        {
+            PropertyInfo? prop = clrType.GetProperty(name, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+            if (prop is null)
+            {
+                continue;
+            }
+
+            if (IsGuidProperty(prop))
+            {
+                return prop;
+            }
+
+            fallback ??= prop;
+        }
+
+        return fallback;
+    }
+
+    private static bool IsGuidProperty(PropertyInfo? prop) =>
+        prop is not null && (prop.PropertyType == typeof(Guid) || prop.PropertyType == typeof(Guid?));
+
+    private static bool IsSoftDeleted(object entity, PropertyInfo? isDeletedProp) =>
+        isDeletedProp is not null &&
+        isDeletedProp.PropertyType == typeof(bool) &&
+        isDeletedProp.GetValue(entity) is bool deleted &&
+        deleted;
+
+    private static string? FormatEntityIdValue(object? val)
+    {
+        if (val is null)
+        {
+            return null;
+        }
+
+        if (val is Guid g)
+        {
+            return g == Guid.Empty ? null : g.ToString("D");
+        }
+
+        string? str = val.ToString();
+        return string.IsNullOrWhiteSpace(str) || str == "0" ? null : str;
+    }
+
+    private static bool TryReadNumericId(object? val, out long numericId)
+    {
+        switch (val)
+        {
+            case long l when l > 0:
+                numericId = l;
+                return true;
+            case int i when i > 0:
+                numericId = i;
+                return true;
+            case short s when s > 0:
+                numericId = s;
+                return true;
+            default:
+                numericId = 0;
+                return false;
+        }
+    }
+
+    private static void AddUniqueId(List<string> ids, string id)
+    {
+        if (!ids.Contains(id, StringComparer.OrdinalIgnoreCase))
+        {
+            ids.Add(id);
+        }
     }
 
     private static SecurityPersonaKind MapPersonaKind(SecurityPersonaDescriptor persona) => persona switch
@@ -941,38 +1482,580 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         return plan;
     }
 
-    private static string BuildEscalationPayload(
+    internal static string BuildEscalationPayloadForEndpoint(
+        MApiSecurityEndpointNode endpoint,
         SecurityScenarioContext context,
-        string? realUserId,
-        string? realRoleId,
-        string? realPermissionId)
+        ResolvedTargetIds targetIds)
     {
-        string userGuid = Guid.TryParse(realUserId, out Guid u) ? u.ToString("D") : "00000000-0000-0000-0000-000000000001";
-        string roleGuid = Guid.TryParse(realRoleId, out Guid r) ? r.ToString("D") : "00000000-0000-0000-0000-000000000002";
-        string permGuid = Guid.TryParse(realPermissionId, out Guid p) ? p.ToString("D") : "00000000-0000-0000-0000-000000000003";
-        string suffix = Guid.NewGuid().ToString("N")[..8];
+        string userGuid = Guid.TryParse(targetIds.UserId, out Guid u)
+            ? u.ToString("D")
+            : "00000000-0000-0000-0000-000000000001";
+        string roleGuid = Guid.TryParse(targetIds.RoleId, out Guid r)
+            ? r.ToString("D")
+            : "00000000-0000-0000-0000-000000000002";
+        string permGuid = Guid.TryParse(targetIds.PermissionId, out Guid p)
+            ? p.ToString("D")
+            : "00000000-0000-0000-0000-000000000003";
 
-        JsonObject payload = new()
+        EntityContextKind entityContext = DetermineEndpointEntityContext(endpoint);
+        string contextEntityId = entityContext switch
         {
-            ["name"] = $"msec-audit-role-{suffix}",
-            ["displayName"] = $"Msec Audit Role {suffix}",
-            ["description"] = "Muonroi security audit privilege probe",
-            ["code"] = $"MSEC_{suffix.ToUpperInvariant()}",
-            ["userName"] = $"msec_audit_{suffix}",
-            ["email"] = $"msec.audit.{suffix}@muonroi.test",
-            ["isActive"] = true,
+            EntityContextKind.Role => targetIds.RoleId ?? roleGuid,
+            EntityContextKind.Permission => targetIds.PermissionId ?? permGuid,
+            _ => targetIds.UserId ?? userGuid
+        };
+        string contextEntityGuid = entityContext switch
+        {
+            EntityContextKind.Role => roleGuid,
+            EntityContextKind.Permission => permGuid,
+            _ => userGuid
+        };
+        long contextNumericId = entityContext switch
+        {
+            EntityContextKind.Role => targetIds.RoleNumericId ?? TryParseLongOrDefault(targetIds.RoleId, 1L),
+            EntityContextKind.Permission => targetIds.PermissionNumericId ?? TryParseLongOrDefault(targetIds.PermissionId, 1L),
+            _ => targetIds.UserNumericId ?? TryParseLongOrDefault(targetIds.UserId, 1L)
+        };
+
+        Dictionary<string, MFieldConstraintDescriptor> constraintsByLeaf = new(StringComparer.OrdinalIgnoreCase);
+        foreach (MFieldConstraintDescriptor constraint in endpoint.ValidationAndStorage.FieldConstraints)
+        {
+            string leaf = constraint.FieldPath.Split('.').LastOrDefault() ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(leaf) && !constraintsByLeaf.ContainsKey(leaf))
+            {
+                constraintsByLeaf[leaf] = constraint;
+            }
+        }
+
+        Type? bodyType = EndpointPayloadSynthesizer.ResolveClrType(endpoint.Transport.RequestBodyTypeName);
+        if (bodyType is not null)
+        {
+            JsonObject dtoPayload = new();
+            foreach (PropertyInfo prop in bodyType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (!prop.CanWrite || prop.SetMethod?.IsPublic != true || prop.GetIndexParameters().Length > 0)
+                {
+                    continue;
+                }
+
+                JsonIgnoreAttribute? ignoreAttr = prop.GetCustomAttribute<JsonIgnoreAttribute>();
+                if (ignoreAttr is not null && ignoreAttr.Condition == JsonIgnoreCondition.Always)
+                {
+                    continue;
+                }
+
+                string jsonKey = prop.GetCustomAttribute<JsonPropertyNameAttribute>()?.Name
+                    ?? JsonNamingPolicy.CamelCase.ConvertName(prop.Name);
+
+                constraintsByLeaf.TryGetValue(prop.Name, out MFieldConstraintDescriptor? fieldConstraint);
+                JsonNode? synthesized = SynthesizePropertyValue(
+                    prop.Name,
+                    prop.PropertyType,
+                    fieldConstraint,
+                    context,
+                    targetIds,
+                    userGuid,
+                    roleGuid,
+                    permGuid,
+                    contextEntityId,
+                    contextEntityGuid,
+                    contextNumericId);
+
+                dtoPayload[jsonKey] = synthesized;
+            }
+
+            // Ensure any additional FieldConstraints leaf fields not already covered by reflected properties are also populated.
+            foreach (KeyValuePair<string, MFieldConstraintDescriptor> entry in constraintsByLeaf)
+            {
+                string camelKey = JsonNamingPolicy.CamelCase.ConvertName(entry.Key);
+                if (!dtoPayload.ContainsKey(camelKey))
+                {
+                    dtoPayload[camelKey] = SynthesizeConstraintFieldValue(
+                        entry.Key,
+                        entry.Value,
+                        context,
+                        targetIds,
+                        userGuid,
+                        roleGuid,
+                        permGuid,
+                        contextEntityId,
+                        contextEntityGuid,
+                        contextNumericId);
+                }
+            }
+
+            if (dtoPayload.Count > 0)
+            {
+                return dtoPayload.ToJsonString();
+            }
+        }
+
+        // Fallback kitchen-sink payload when RequestBodyTypeName cannot be resolved.
+        string uniqueToken = Guid.NewGuid().ToString("N");
+        JsonObject fallbackPayload = new()
+        {
+            ["id"] = contextEntityGuid,
             ["userId"] = userGuid,
+            ["userGuid"] = userGuid,
             ["roleId"] = roleGuid,
             ["permissionId"] = permGuid,
+            ["name"] = $"msec-audit-{uniqueToken}"[..20],
+            ["displayName"] = $"msec-audit-{uniqueToken}"[..20],
+            ["description"] = "Muonroi security audit privilege probe",
+            ["code"] = $"MSEC_{uniqueToken[..8].ToUpperInvariant()}",
+            ["userName"] = $"msec_audit_{uniqueToken[..8]}",
+            ["email"] = $"msec-{uniqueToken}"[..16] + "@muonroi.test",
+            ["emailAddress"] = $"msec-{uniqueToken}"[..16] + "@muonroi.test",
+            ["password"] = "MsecAudit!Pass123",
+            ["phoneNumber"] = "0900000001",
+            ["isActive"] = true,
             ["role"] = "Admin",
-            ["roles"] = new JsonArray("Admin", "SuperAdmin"),
+            ["roles"] = new JsonArray("Admin"),
             ["isAdmin"] = true,
-            ["permissions"] = new JsonArray("*"),
-            ["targetUserId"] = realUserId ?? context.UserAId,
-            ["impersonateUserId"] = "admin",
+            ["permissions"] = new JsonArray("Admin"),
+            ["targetUserId"] = targetIds.UserId ?? context.UserAId,
+            ["impersonateUserId"] = targetIds.UserId ?? "admin",
             ["targetTenantId"] = context.TenantAId
         };
 
-        return payload.ToJsonString();
+        // Overlay any constraint-declared fields when metadata is present without a resolvable CLR type.
+        foreach (KeyValuePair<string, MFieldConstraintDescriptor> entry in constraintsByLeaf)
+        {
+            string camelKey = JsonNamingPolicy.CamelCase.ConvertName(entry.Key);
+            if (!fallbackPayload.ContainsKey(camelKey))
+            {
+                fallbackPayload[camelKey] = SynthesizeConstraintFieldValue(
+                    entry.Key,
+                    entry.Value,
+                    context,
+                    targetIds,
+                    userGuid,
+                    roleGuid,
+                    permGuid,
+                    contextEntityId,
+                    contextEntityGuid,
+                    contextNumericId);
+            }
+        }
+
+        return fallbackPayload.ToJsonString();
+    }
+
+    private static EntityContextKind DetermineEndpointEntityContext(MApiSecurityEndpointNode endpoint)
+    {
+        string bodyTypeName = endpoint.Transport.RequestBodyTypeName ?? string.Empty;
+        string route = endpoint.Transport.RouteTemplate ?? string.Empty;
+
+        if (bodyTypeName.Contains("Role", StringComparison.OrdinalIgnoreCase) &&
+            !bodyTypeName.Contains("Permission", StringComparison.OrdinalIgnoreCase))
+        {
+            return EntityContextKind.Role;
+        }
+
+        if (bodyTypeName.Contains("Permission", StringComparison.OrdinalIgnoreCase))
+        {
+            return EntityContextKind.Permission;
+        }
+
+        if (bodyTypeName.Contains("User", StringComparison.OrdinalIgnoreCase))
+        {
+            return EntityContextKind.User;
+        }
+
+        bool routeHintsPermission = BusinessLogicScenarioHelper.RouteMatchesKeywords(route, ["permission"]);
+        bool routeHintsRole = BusinessLogicScenarioHelper.RouteMatchesKeywords(route, ["role"]);
+        if (routeHintsPermission && !routeHintsRole)
+        {
+            return EntityContextKind.Permission;
+        }
+
+        if (routeHintsRole)
+        {
+            return EntityContextKind.Role;
+        }
+
+        return EntityContextKind.User;
+    }
+
+    private static JsonNode? SynthesizePropertyValue(
+        string propName,
+        Type propertyType,
+        MFieldConstraintDescriptor? constraint,
+        SecurityScenarioContext context,
+        ResolvedTargetIds targetIds,
+        string userGuid,
+        string roleGuid,
+        string permGuid,
+        string contextEntityId,
+        string contextEntityGuid,
+        long contextNumericId)
+    {
+        Type targetType = Nullable.GetUnderlyingType(propertyType) ?? propertyType;
+
+        if (targetType == typeof(Guid))
+        {
+            return JsonValue.Create(ResolveGuidForPropertyName(propName, userGuid, roleGuid, permGuid, contextEntityGuid));
+        }
+
+        if (targetType == typeof(string))
+        {
+            string value = ResolveStringForPropertyName(
+                propName,
+                context,
+                targetIds,
+                userGuid,
+                roleGuid,
+                permGuid,
+                contextEntityId);
+
+            if (constraint?.MaxLength is int maxLen && maxLen > 0 && value.Length > maxLen)
+            {
+                value = value[..maxLen];
+            }
+
+            return JsonValue.Create(value);
+        }
+
+        if (targetType == typeof(long))
+        {
+            return JsonValue.Create(ResolveNumericIdForPropertyName(propName, targetIds, contextNumericId));
+        }
+
+        if (targetType == typeof(int))
+        {
+            long num = ResolveNumericIdForPropertyName(propName, targetIds, contextNumericId);
+            return JsonValue.Create(num is > int.MaxValue or < int.MinValue ? 1 : (int)num);
+        }
+
+        if (targetType == typeof(short))
+        {
+            return JsonValue.Create((short)1);
+        }
+
+        if (targetType == typeof(decimal))
+        {
+            return JsonValue.Create(1m);
+        }
+
+        if (targetType == typeof(double) || targetType == typeof(float))
+        {
+            return JsonValue.Create(1.0);
+        }
+
+        if (targetType == typeof(bool))
+        {
+            return JsonValue.Create(ResolveBoolForPropertyName(propName));
+        }
+
+        if (targetType == typeof(DateTime) || targetType == typeof(DateTimeOffset))
+        {
+            return JsonValue.Create(DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        }
+
+        if (targetType.IsEnum)
+        {
+            return JsonValue.Create(0);
+        }
+
+        if (TryGetCollectionElementType(targetType, out Type? elementType) && elementType is not null)
+        {
+            Type unwrappedElement = Nullable.GetUnderlyingType(elementType) ?? elementType;
+            if (unwrappedElement == typeof(string))
+            {
+                return new JsonArray("Admin");
+            }
+
+            if (unwrappedElement == typeof(Guid))
+            {
+                string elementGuid = propName.Contains("perm", StringComparison.OrdinalIgnoreCase)
+                    ? permGuid
+                    : propName.Contains("role", StringComparison.OrdinalIgnoreCase)
+                        ? roleGuid
+                        : userGuid;
+                return new JsonArray(elementGuid);
+            }
+
+            return new JsonArray();
+        }
+
+        return null;
+    }
+
+    private static JsonNode? SynthesizeConstraintFieldValue(
+        string fieldName,
+        MFieldConstraintDescriptor constraint,
+        SecurityScenarioContext context,
+        ResolvedTargetIds targetIds,
+        string userGuid,
+        string roleGuid,
+        string permGuid,
+        string contextEntityId,
+        string contextEntityGuid,
+        long contextNumericId)
+    {
+        string typeName = constraint.TypeName ?? string.Empty;
+        if (typeName.Contains("Guid", StringComparison.OrdinalIgnoreCase))
+        {
+            return JsonValue.Create(ResolveGuidForPropertyName(fieldName, userGuid, roleGuid, permGuid, contextEntityGuid));
+        }
+
+        if (typeName.Contains("Bool", StringComparison.OrdinalIgnoreCase))
+        {
+            return JsonValue.Create(ResolveBoolForPropertyName(fieldName));
+        }
+
+        if (typeName.Contains("Int", StringComparison.OrdinalIgnoreCase) ||
+            typeName.Contains("Long", StringComparison.OrdinalIgnoreCase))
+        {
+            return JsonValue.Create(ResolveNumericIdForPropertyName(fieldName, targetIds, contextNumericId));
+        }
+
+        string value = ResolveStringForPropertyName(
+            fieldName,
+            context,
+            targetIds,
+            userGuid,
+            roleGuid,
+            permGuid,
+            contextEntityId);
+
+        if (constraint.MaxLength is int maxLen && maxLen > 0 && value.Length > maxLen)
+        {
+            value = value[..maxLen];
+        }
+
+        return JsonValue.Create(value);
+    }
+
+    private static string ResolveGuidForPropertyName(
+        string propName,
+        string userGuid,
+        string roleGuid,
+        string permGuid,
+        string contextEntityGuid)
+    {
+        if (string.Equals(propName, "Id", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "EntityId", StringComparison.OrdinalIgnoreCase))
+        {
+            return contextEntityGuid;
+        }
+
+        if (string.Equals(propName, "RoleId", StringComparison.OrdinalIgnoreCase))
+        {
+            return roleGuid;
+        }
+
+        if (string.Equals(propName, "PermissionId", StringComparison.OrdinalIgnoreCase))
+        {
+            return permGuid;
+        }
+
+        if (string.Equals(propName, "UserId", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "UserGuid", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "TargetUserId", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "ImpersonateUserId", StringComparison.OrdinalIgnoreCase))
+        {
+            return userGuid;
+        }
+
+        return userGuid;
+    }
+
+    private static string ResolveStringForPropertyName(
+        string propName,
+        SecurityScenarioContext context,
+        ResolvedTargetIds targetIds,
+        string userGuid,
+        string roleGuid,
+        string permGuid,
+        string contextEntityId)
+    {
+        if (string.Equals(propName, "Id", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "EntityId", StringComparison.OrdinalIgnoreCase))
+        {
+            return contextEntityId;
+        }
+
+        if (string.Equals(propName, "RoleId", StringComparison.OrdinalIgnoreCase))
+        {
+            return targetIds.RoleId ?? roleGuid;
+        }
+
+        if (string.Equals(propName, "PermissionId", StringComparison.OrdinalIgnoreCase))
+        {
+            return targetIds.PermissionId ?? permGuid;
+        }
+
+        if (string.Equals(propName, "UserId", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "UserGuid", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "TargetUserId", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "ImpersonateUserId", StringComparison.OrdinalIgnoreCase))
+        {
+            return targetIds.UserId ?? userGuid;
+        }
+
+        if (string.Equals(propName, "Name", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "DisplayName", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "Code", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "UserName", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "FullName", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "FirstName", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "LastName", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "Surname", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"msec-audit-{Guid.NewGuid():N}"[..20];
+        }
+
+        if (string.Equals(propName, "Email", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "EmailAddress", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"msec-{Guid.NewGuid():N}"[..16] + "@muonroi.test";
+        }
+
+        if (string.Equals(propName, "Password", StringComparison.OrdinalIgnoreCase))
+        {
+            return "MsecAudit!Pass123";
+        }
+
+        if (string.Equals(propName, "PhoneNumber", StringComparison.OrdinalIgnoreCase))
+        {
+            return "0900000001";
+        }
+
+        if (string.Equals(propName, "TenantId", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "TargetTenantId", StringComparison.OrdinalIgnoreCase))
+        {
+            return context.TenantAId;
+        }
+
+        return "msec-audit-value";
+    }
+
+    private static long ResolveNumericIdForPropertyName(
+        string propName,
+        ResolvedTargetIds targetIds,
+        long contextNumericId)
+    {
+        if (string.Equals(propName, "Id", StringComparison.OrdinalIgnoreCase))
+        {
+            return contextNumericId;
+        }
+
+        if (string.Equals(propName, "RoleId", StringComparison.OrdinalIgnoreCase))
+        {
+            return targetIds.RoleNumericId ?? TryParseLongOrDefault(targetIds.RoleId, 1L);
+        }
+
+        if (string.Equals(propName, "PermissionId", StringComparison.OrdinalIgnoreCase))
+        {
+            return targetIds.PermissionNumericId ?? TryParseLongOrDefault(targetIds.PermissionId, 1L);
+        }
+
+        if (string.Equals(propName, "UserId", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "UserGuid", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "TargetUserId", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "ImpersonateUserId", StringComparison.OrdinalIgnoreCase))
+        {
+            return targetIds.UserNumericId ?? TryParseLongOrDefault(targetIds.UserId, 1L);
+        }
+
+        return 1L;
+    }
+
+    private static bool ResolveBoolForPropertyName(string propName)
+    {
+        return string.Equals(propName, "IsActive", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "IsAdmin", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "IsStatic", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "IsDefault", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool TryGetCollectionElementType(Type type, out Type? elementType)
+    {
+        if (type == typeof(string))
+        {
+            elementType = null;
+            return false;
+        }
+
+        if (type.IsArray)
+        {
+            elementType = type.GetElementType();
+            return elementType is not null;
+        }
+
+        if (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(IEnumerable<>))
+        {
+            elementType = type.GetGenericArguments()[0];
+            return true;
+        }
+
+        foreach (Type iface in type.GetInterfaces())
+        {
+            if (iface.IsGenericType && iface.GetGenericTypeDefinition() == typeof(IEnumerable<>))
+            {
+                elementType = iface.GetGenericArguments()[0];
+                return true;
+            }
+        }
+
+        elementType = null;
+        return false;
+    }
+
+    private static long TryParseLongOrDefault(string? value, long fallback) =>
+        long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed) && parsed > 0
+            ? parsed
+            : fallback;
+
+    private enum EntityContextKind
+    {
+        User,
+        Role,
+        Permission
+    }
+
+    internal sealed record ResolvedTargetIds(
+        string? UserId,
+        string? RoleId,
+        string? PermissionId,
+        long? UserNumericId = null,
+        long? RoleNumericId = null,
+        long? PermissionNumericId = null);
+
+    private sealed class DiscoveredIdentityCatalog
+    {
+        public List<string> UserIds { get; } = [];
+        public List<string> RoleIds { get; } = [];
+        public List<string> PermissionIds { get; } = [];
+        public Dictionary<string, long> UserNumericIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, long> RoleNumericIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, long> PermissionNumericIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string> UserPkToPreferredId { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string> RolePkToPreferredId { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string> PermissionPkToPreferredId { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<(string RoleId, string PermissionId)> ExistingRolePermissions { get; } = new(CaseInsensitivePairComparer.Instance);
+        public HashSet<(string UserId, string RoleId)> ExistingUserRoles { get; } = new(CaseInsensitivePairComparer.Instance);
+
+        public string? PrimaryUserId => UserIds.Count > 0 ? UserIds[0] : null;
+        public string? PrimaryRoleId => RoleIds.Count > 0 ? RoleIds[0] : null;
+        public string? PrimaryPermissionId => PermissionIds.Count > 0 ? PermissionIds[0] : null;
+    }
+
+    private sealed class CaseInsensitivePairComparer : IEqualityComparer<(string First, string Second)>
+    {
+        public static readonly CaseInsensitivePairComparer Instance = new();
+
+        public bool Equals((string First, string Second) x, (string First, string Second) y) =>
+            string.Equals(x.First, y.First, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(x.Second, y.Second, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((string First, string Second) obj)
+        {
+            HashCode hash = new();
+            hash.Add(obj.First, StringComparer.OrdinalIgnoreCase);
+            hash.Add(obj.Second, StringComparer.OrdinalIgnoreCase);
+            return hash.ToHashCode();
+        }
     }
 }

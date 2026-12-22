@@ -94,6 +94,31 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     }
 
     /// <summary>
+    /// Summarizes all executed write SQL commands in this scope grouped by extracted table name.
+    /// </summary>
+    /// <returns>Case-insensitive map of mutated SQL table name to execution count.</returns>
+    internal Dictionary<string, int> SummarizeExecutedWriteTables()
+    {
+        Dictionary<string, int> tableCounts = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string sql in _executedWriteSqlCommands)
+        {
+            IReadOnlyList<string> tables = DbCommandTaintInterceptor.ExtractMutatedTableNames(sql);
+            if (tables.Count == 0)
+            {
+                tableCounts["UnknownTable"] = tableCounts.TryGetValue("UnknownTable", out int unknownCount) ? unknownCount + 1 : 1;
+                continue;
+            }
+
+            foreach (string tableName in tables)
+            {
+                tableCounts[tableName] = tableCounts.TryGetValue(tableName, out int count) ? count + 1 : 1;
+            }
+        }
+
+        return tableCounts;
+    }
+
+    /// <summary>
     /// Records an IAST finding detected within this probe scope.
     /// </summary>
     /// <param name="finding">The security finding to record.</param>

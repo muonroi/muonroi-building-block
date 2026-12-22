@@ -139,12 +139,46 @@ public sealed class StaticPolicyAuditor
         "TenantId"
     };
 
+    private static readonly HashSet<string> SensitiveIdentityDirectorySegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "users",
+        "roles",
+        "permissions",
+        "role-users",
+        "user-roles",
+        "user-permissions",
+        "role-permissions",
+        "menu-metadata",
+        "audit-logs",
+        "user-sessions"
+    };
+
+    private static readonly HashSet<string> SafeIdentityReadSegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "me",
+        "profile",
+        "self",
+        "current",
+        "login",
+        "logout",
+        "refresh",
+        "register",
+        "health",
+        "status",
+        "contract-info",
+        "ui-engine",
+        "options",
+        "lookup",
+        "public"
+    };
+
     private static readonly string[] DirectAuthResponseTypeTokens =
     [
         "LoginResponse",
         "TokenResponse",
         "AuthResponse",
-        "AccessToken"
+        "AccessToken",
+        "JwtResponse"
     ];
 
     private readonly ILogger<StaticPolicyAuditor> _logger;
@@ -186,7 +220,7 @@ public sealed class StaticPolicyAuditor
         {
             AuditEndpointAuthGate(endpoint, profile, findings);
             AuditPrivilegeManagementAuthGates(endpoint, findings);
-            AuditAnonymousAccountRegistrationEndpoint(endpoint, findings);
+            AuditAnonymousAccountRegistrationEndpoint(graph, endpoint, findings);
             AuditEntityBoundaryExposure(endpoint, findings);
             AuditValidationAndPaginationDrift(endpoint, findings);
         }
@@ -363,7 +397,9 @@ public sealed class StaticPolicyAuditor
         MApiSecurityEndpointNode endpoint,
         List<MSecurityFinding> findings)
     {
-        if (!MutatingHttpMethods.Contains(endpoint.Transport.HttpMethod))
+        bool isMutating = MutatingHttpMethods.Contains(endpoint.Transport.HttpMethod);
+        bool isGet = string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase);
+        if (!isMutating && !isGet)
         {
             return;
         }
@@ -385,7 +421,48 @@ public sealed class StaticPolicyAuditor
         }
 
         List<string> staticSegments = ExtractStaticLowercaseRouteSegments(endpoint.Transport.RouteTemplate);
-        if (staticSegments.Count == 0 || staticSegments.Any(SelfServiceOrAuthLifecycleSegments.Contains))
+        if (staticSegments.Count == 0)
+        {
+            return;
+        }
+
+        if (isGet)
+        {
+            string normalizedRoute = (endpoint.Transport.RouteTemplate ?? string.Empty).Trim().TrimEnd('/').ToLowerInvariant();
+            if (normalizedRoute is "/auth/me" or "/users/me" or "/users/profile")
+            {
+                return;
+            }
+
+            if (staticSegments.Any(IsSafeIdentityReadSegment))
+            {
+                return;
+            }
+
+            string? matchedDirectorySegment = staticSegments.FirstOrDefault(SensitiveIdentityDirectorySegments.Contains);
+            if (matchedDirectorySegment is null)
+            {
+                return;
+            }
+
+            findings.Add(new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC202,
+                Severity = MSecuritySeverity.High,
+                OwaspApiCategory = "API5:2023",
+                OwaspTop10Category = "A01:2025",
+                CweId = "CWE-862",
+                EndpointId = endpoint.EndpointId,
+                LocationType = endpoint.Transport.ControllerTypeName,
+                LocationMember = endpoint.Transport.ActionMethodName,
+                Message = $"{endpoint.EndpointId} is a sensitive identity/RBAC directory read endpoint guarded solely by bare [Authorize] with no role, policy, or permission requirement, allowing any authenticated user to enumerate users, roles, or permissions.",
+                Evidence = $"HttpMethod={endpoint.Transport.HttpMethod}; MatchedSegment={matchedDirectorySegment}; HasAuthorize=true; Roles=0; Policies=0; Permissions=0; MediatorHasMAuthorize=false",
+                IsRuntimeFinding = false
+            });
+            return;
+        }
+
+        if (staticSegments.Any(SelfServiceOrAuthLifecycleSegments.Contains))
         {
             return;
         }
@@ -422,7 +499,12 @@ public sealed class StaticPolicyAuditor
         });
     }
 
+    private static bool IsSafeIdentityReadSegment(string segment)
+        => SafeIdentityReadSegments.Contains(segment)
+           || segment.StartsWith("my-", StringComparison.OrdinalIgnoreCase);
+
     private static void AuditAnonymousAccountRegistrationEndpoint(
+        MApiSecurityGraph graph,
         MApiSecurityEndpointNode endpoint,
         List<MSecurityFinding> findings)
     {
@@ -465,14 +547,19 @@ public sealed class StaticPolicyAuditor
             && DirectAuthResponseTypeTokens.Any(
                 token => endpoint.Transport.ResponseTypeName.Contains(token, StringComparison.OrdinalIgnoreCase));
 
+        bool bypassesOverriddenLogin = HasOverriddenMediatorLoginFlow(graph, endpoint, staticSegments);
+
         bool hasPrivilegedFields = privilegedFields.Count > 0;
         string responseDetail = returnsDirectAuthResponse
             ? $" and returns a direct authentication/token response ('{endpoint.Transport.ResponseTypeName}')"
             : string.Empty;
+        string bypassDetail = bypassesOverriddenLogin
+            ? " This endpoint has no Mediator command and may bypass login-handler protections (such as CAPTCHA or account lockout) implemented on the overridden login endpoint."
+            : string.Empty;
 
         string message = hasPrivilegedFields
-            ? $"{endpoint.EndpointId} exposes anonymous account self-registration accepting writable privileged/activation field(s) [{string.Join(", ", privilegedFields)}]{responseDetail}, enabling privilege escalation or immediate account activation."
-            : $"{endpoint.EndpointId} exposes an unguarded anonymous account self-registration endpoint ([AllowAnonymous] without [MPublicEndpoint]){responseDetail}, enabling unrestricted account creation.";
+            ? $"{endpoint.EndpointId} exposes anonymous account self-registration accepting writable privileged/activation field(s) [{string.Join(", ", privilegedFields)}]{responseDetail}, enabling privilege escalation or immediate account activation.{bypassDetail}"
+            : $"{endpoint.EndpointId} exposes an unguarded anonymous account self-registration endpoint ([AllowAnonymous] without [MPublicEndpoint]){responseDetail}, enabling unrestricted account creation.{bypassDetail}";
 
         findings.Add(new MSecurityFinding
         {
@@ -485,9 +572,72 @@ public sealed class StaticPolicyAuditor
             LocationType = endpoint.Transport.ControllerTypeName,
             LocationMember = endpoint.Transport.ActionMethodName,
             Message = message,
-            Evidence = $"HasAllowAnonymous=true; PrivilegedFields={(hasPrivilegedFields ? string.Join(",", privilegedFields) : "none")}; DirectTokenResponse={returnsDirectAuthResponse}; ResponseType={endpoint.Transport.ResponseTypeName ?? "unknown"}",
+            Evidence = $"HasAllowAnonymous=true; PrivilegedFields={(hasPrivilegedFields ? string.Join(",", privilegedFields) : "none")}; DirectTokenResponse={returnsDirectAuthResponse}; ResponseType={endpoint.Transport.ResponseTypeName ?? "unknown"}; BypassesOverriddenLoginFlow={bypassesOverriddenLogin}",
             IsRuntimeFinding = false
         });
+    }
+
+    private static bool HasOverriddenMediatorLoginFlow(
+        MApiSecurityGraph graph,
+        MApiSecurityEndpointNode registerEndpoint,
+        List<string> registerStaticSegments)
+    {
+        if (registerEndpoint.Mediator is not null)
+        {
+            return false;
+        }
+
+        string? registerController = registerEndpoint.Transport.ControllerTypeName;
+
+        foreach (MApiSecurityEndpointNode candidate in graph.Endpoints)
+        {
+            if (ReferenceEquals(candidate, registerEndpoint)
+                || !string.Equals(candidate.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+                || candidate.Mediator is null)
+            {
+                continue;
+            }
+
+            List<string> candidateSegments = ExtractStaticLowercaseRouteSegments(candidate.Transport.RouteTemplate);
+            if (candidateSegments.Count == 0
+                || !candidateSegments.Any(static s => string.Equals(s, "login", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(s, "signin", StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            bool sameController = !string.IsNullOrWhiteSpace(registerController)
+                && string.Equals(registerController, candidate.Transport.ControllerTypeName, StringComparison.Ordinal);
+
+            bool sameRoutePrefix = HaveSameRoutePrefix(registerStaticSegments, candidateSegments);
+
+            if (sameController || sameRoutePrefix)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HaveSameRoutePrefix(List<string> firstSegments, List<string> secondSegments)
+    {
+        int firstPrefixLength = firstSegments.Count - 1;
+        int secondPrefixLength = secondSegments.Count - 1;
+        if (firstPrefixLength <= 0 || firstPrefixLength != secondPrefixLength)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < firstPrefixLength; i++)
+        {
+            if (!string.Equals(firstSegments[i], secondSegments[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static List<string> ExtractStaticLowercaseRouteSegments(string? routeTemplate)
