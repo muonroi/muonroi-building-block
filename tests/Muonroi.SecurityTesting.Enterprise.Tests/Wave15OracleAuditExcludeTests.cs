@@ -3,6 +3,7 @@ using Microsoft.Data.Sqlite;
 using Muonroi.Core.Abstractions.SecurityTesting;
 using Muonroi.SecurityTesting.Enterprise.Auth;
 using Muonroi.SecurityTesting.Enterprise.Iast;
+using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Tests;
@@ -230,6 +231,77 @@ public sealed class Wave15OracleAuditExcludeTests
         Assert.True(scope.HasSideEffects);
         Assert.False(PassiveWriteTableClassifier.IsPassiveTable("JournalEntries", null, ["JournalEntries"]));
         Assert.True(PassiveWriteTableClassifier.IsPassiveTable("JournalEntries"));
+    }
+
+    [Fact]
+    public void T8_BatchedPassivePlusSubstantiveWrite_ListenerCountsSubstantive()
+    {
+        // QA wave15 C2: batch INSERT INTO SystemLogs...; UPDATE Orders...
+        // used to classify as only the passive INSERT (regex order), so
+        // gRPC/background/event simulation counted 0 substantive writes.
+        const string batch =
+            "INSERT INTO \"SystemLogs\" (\"Message\") VALUES (@p0); " +
+            "UPDATE \"Orders\" SET \"Total\" = @p1 WHERE \"Id\" = @p2";
+
+        IReadOnlyList<(string Operation, string TableName)> classified =
+            ScopedEfSqlAuditListener.ClassifySqlCommands(batch);
+        Assert.Equal(2, classified.Count);
+        Assert.Equal(("INSERT", "SystemLogs"), classified[0]);
+        Assert.Equal(("UPDATE", "Orders"), classified[1]);
+        Assert.Single(classified, c => ScopedEfSqlAuditListener.IsSubstantiveWrite(
+            new ObservedSqlCommand(c.Operation, c.TableName, batch, false, DateTimeOffset.UtcNow)));
+
+        // Singular classification must surface the substantive table, not hide it.
+        Assert.True(ScopedEfSqlAuditListener.TryClassifySqlCommand(
+            batch, out string op, out string table));
+        Assert.Equal("UPDATE", op);
+        Assert.Equal("Orders", table);
+
+        // Reverse order and passive-only batch behave symmetrically.
+        const string reverse =
+            "DELETE FROM \"Orders\" WHERE \"Id\" = @p0; " +
+            "INSERT INTO \"AuditLogs\" (\"Action\") VALUES (@p1)";
+        Assert.Equal(2, ScopedEfSqlAuditListener.ClassifySqlCommands(reverse).Count);
+        const string passiveOnly =
+            "INSERT INTO \"SystemLogs\" (\"Message\") VALUES (@p0); " +
+            "INSERT INTO \"AuditLogs\" (\"Action\") VALUES (@p1)";
+        Assert.All(
+            ScopedEfSqlAuditListener.ClassifySqlCommands(passiveOnly),
+            c => Assert.False(ScopedEfSqlAuditListener.IsSubstantiveWrite(
+                new ObservedSqlCommand(c.Operation, c.TableName, passiveOnly, false, DateTimeOffset.UtcNow))));
+
+        // Upsert tail "ON CONFLICT DO UPDATE SET" is not a second mutated table.
+        const string upsert =
+            "INSERT INTO \"Orders\" (\"Id\", \"Total\") VALUES (@p0, @p1) " +
+            "ON CONFLICT (\"Id\") DO UPDATE SET \"Total\" = @p1";
+        Assert.Single(ScopedEfSqlAuditListener.ClassifySqlCommands(upsert));
+    }
+
+    [Fact]
+    public void T9_InsideOutSubstantiveOverride_WinsOverClrOrTablePassiveMatch()
+    {
+        // QA wave15 C3: CLR JournalEntry mapped to table JournalEntries with
+        // override ["JournalEntries"] stayed passive via the CLR name match.
+        MuonroiSecurityTestOptions byTable = new();
+        byTable.SubstantiveWriteTableNames.Add("JournalEntries");
+        Assert.False(InsideOutDifferentialOracle.IsPassiveObservabilityEntity(
+            "JournalEntry", "JournalEntries", byTable));
+
+        MuonroiSecurityTestOptions byClr = new();
+        byClr.SubstantiveWriteTableNames.Add("JournalEntry");
+        Assert.False(InsideOutDifferentialOracle.IsPassiveObservabilityEntity(
+            "JournalEntry", "JournalEntries", byClr));
+
+        // Without the override the journal entity is still passive, and an
+        // override for an unrelated name changes nothing.
+        Assert.True(InsideOutDifferentialOracle.IsPassiveObservabilityEntity(
+            "JournalEntry", "JournalEntries", new MuonroiSecurityTestOptions()));
+        MuonroiSecurityTestOptions unrelated = new();
+        unrelated.SubstantiveWriteTableNames.Add("Orders");
+        Assert.True(InsideOutDifferentialOracle.IsPassiveObservabilityEntity(
+            "JournalEntry", "JournalEntries", unrelated));
+        Assert.True(PassiveWriteTableClassifier.IsForcedSubstantive(
+            "JournalEntries", ["journal_entries"]));
     }
 
     [Fact]

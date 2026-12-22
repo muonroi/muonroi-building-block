@@ -780,7 +780,7 @@ public sealed class InsideOutDifferentialOracle(
             || normalized.EndsWith("/negotiate", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsPassiveObservabilityEntity(
+    internal static bool IsPassiveObservabilityEntity(
         string clrTypeName,
         string? tableName,
         MuonroiSecurityTestOptions effectiveOptions)
@@ -789,6 +789,17 @@ public sealed class InsideOutDifferentialOracle(
         // AuditLogs, Journal*, RequestLog*, ...) is not a safe-method side effect. Use the
         // shared classifier on both the CLR entity name and the mapped table name instead of
         // the previous exact-name observability list, which missed SystemLogs entirely.
+        // QA wave15 C3: a SubstantiveWriteTableNames override naming EITHER the CLR type or
+        // the mapped table wins over a passive-pattern match on the other name (CLR
+        // JournalEntry -> table JournalEntries, override ["JournalEntries"] = substantive).
+        if (PassiveWriteTableClassifier.IsForcedSubstantive(
+                clrTypeName, effectiveOptions.SubstantiveWriteTableNames)
+            || PassiveWriteTableClassifier.IsForcedSubstantive(
+                tableName, effectiveOptions.SubstantiveWriteTableNames))
+        {
+            return false;
+        }
+
         return PassiveWriteTableClassifier.IsPassiveTable(
                 clrTypeName,
                 effectiveOptions.AdditionalPassiveWriteTablePatterns,

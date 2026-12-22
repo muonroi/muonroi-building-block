@@ -120,15 +120,9 @@ internal static class PassiveWriteTableClassifier
             return false;
         }
 
-        if (substantiveTableNames is not null)
+        if (IsForcedSubstantive(tableName, substantiveTableNames))
         {
-            foreach (string substantive in substantiveTableNames)
-            {
-                if (string.Equals(CompactTableName(substantive), compact, StringComparison.Ordinal))
-                {
-                    return false;
-                }
-            }
+            return false;
         }
 
         if (ExactPassiveTableNames.Contains(compact))
@@ -153,6 +147,35 @@ internal static class PassiveWriteTableClassifier
                 {
                     return true;
                 }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="tableName"/> is explicitly forced substantive via
+    /// <c>SubstantiveWriteTableNames</c> (exact compacted-name match). Callers that classify an
+    /// entity by more than one name (CLR type name OR mapped table name, InsideOut snapshot-diff)
+    /// must consult this for <b>every</b> name first: an override naming either one wins over a
+    /// passive-pattern match on the other (QA wave15 C3 — CLR <c>JournalEntry</c> mapped to table
+    /// <c>JournalEntries</c> with override <c>["JournalEntries"]</c> is substantive).
+    /// </summary>
+    internal static bool IsForcedSubstantive(
+        string? tableName,
+        IEnumerable<string>? substantiveTableNames)
+    {
+        string compact = CompactTableName(tableName);
+        if (compact.Length == 0 || substantiveTableNames is null)
+        {
+            return false;
+        }
+
+        foreach (string substantive in substantiveTableNames)
+        {
+            if (string.Equals(CompactTableName(substantive), compact, StringComparison.Ordinal))
+            {
+                return true;
             }
         }
 

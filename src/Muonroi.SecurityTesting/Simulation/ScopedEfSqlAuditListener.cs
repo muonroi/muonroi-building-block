@@ -139,7 +139,8 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             return;
         }
 
-        if (!TryClassifySqlCommand(sql, out string operation, out string tableName))
+        IReadOnlyList<(string Operation, string TableName)> classified = ClassifySqlCommands(sql);
+        if (classified.Count == 0)
         {
             return;
         }
@@ -149,17 +150,24 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
 
         lock (state.Commands)
         {
-            if (isEfCoreEvent)
+            // QA wave15 C2: a batched DbCommand (EF SaveChanges batch, raw
+            // multi-statement SQL) records one ObservedSqlCommand per
+            // mutated table, so "INSERT INTO SystemLogs...; UPDATE Orders..."
+            // can never hide the substantive write behind the passive one.
+            foreach ((string operation, string tableName) in classified)
             {
-                state.RecordEfCoreCommand(dbCommand, operation, tableName, sql, observedAtUtc);
-            }
-            else if (state.TryConsumeMatchingEfCoreCommand(dbCommand, operation, tableName, sql, observedAtUtc))
-            {
-                // Avoid double-counting when EF Core executes over Microsoft.Data.SqlClient / System.Data.SqlClient.
-                return;
-            }
+                if (isEfCoreEvent)
+                {
+                    state.RecordEfCoreCommand(dbCommand, operation, tableName, sql, observedAtUtc);
+                }
+                else if (state.TryConsumeMatchingEfCoreCommand(dbCommand, operation, tableName, sql, observedAtUtc))
+                {
+                    // Avoid double-counting when EF Core executes over Microsoft.Data.SqlClient / System.Data.SqlClient.
+                    continue;
+                }
 
-            state.Commands.Add(new ObservedSqlCommand(operation, tableName, sql, hasTenantPredicate, observedAtUtc));
+                state.Commands.Add(new ObservedSqlCommand(operation, tableName, sql, hasTenantPredicate, observedAtUtc));
+            }
         }
     }
 
@@ -172,15 +180,20 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             || string.Equals(operation, "REPLACE", StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static bool TryClassifySqlCommand(string sql, out string operation, out string tableName)
+    /// <summary>
+    /// Classifies a (possibly batched, multi-statement) SQL command into one
+    /// (operation, table) pair per mutated table, in statement order. QA wave15 C2:
+    /// the previous single-match classification checked INSERT first, so a batch like
+    /// <c>INSERT INTO SystemLogs...; UPDATE Orders...</c> was recorded only as the
+    /// passive log write and the substantive mutation counted as zero in the
+    /// gRPC / background-job / event-consumer simulation oracles.
+    /// </summary>
+    internal static IReadOnlyList<(string Operation, string TableName)> ClassifySqlCommands(string sql)
     {
-        operation = string.Empty;
-        tableName = string.Empty;
-
         string stripped = LeadingNoiseRegex.Replace(sql, string.Empty).TrimStart();
         if (string.IsNullOrWhiteSpace(stripped))
         {
-            return false;
+            return [];
         }
 
         string? cteName = null;
@@ -190,65 +203,90 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             cteName = NormalizeTableName(cteMatch.Groups[1].Value);
         }
 
-        // Check if statement begins with plain SELECT (and is not a CTE wrapping a write statement)
         bool startsWithSelect = stripped.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
             && (stripped.Length == 6 || !char.IsLetterOrDigit(stripped[6]));
 
-        if (!startsWithSelect)
+        // A plain single SELECT cannot mutate; only scan for writes when the
+        // command does not start with SELECT, or is a batch / CTE that could
+        // wrap a data-modifying statement.
+        bool mayContainWrites = !startsWithSelect
+            || cteMatch.Success
+            || stripped.Contains(';');
+
+        List<(int Index, string Operation, string TableName)> writes = [];
+        if (mayContainWrites)
         {
-            Match insertMatch = InsertTableRegex.Match(stripped);
-            if (insertMatch.Success)
-            {
-                operation = "INSERT";
-                tableName = NormalizeTableName(insertMatch.Groups[1].Value);
-                return true;
-            }
-
-            Match replaceMatch = ReplaceTableRegex.Match(stripped);
-            if (replaceMatch.Success)
-            {
-                operation = "REPLACE";
-                tableName = NormalizeTableName(replaceMatch.Groups[1].Value);
-                return true;
-            }
-
-            Match mergeMatch = MergeTableRegex.Match(stripped);
-            if (mergeMatch.Success)
-            {
-                operation = "MERGE";
-                tableName = NormalizeTableName(mergeMatch.Groups[1].Value);
-                return true;
-            }
-
-            Match updateMatch = UpdateTableRegex.Match(stripped);
-            if (updateMatch.Success)
-            {
-                operation = "UPDATE";
-                tableName = ResolveTargetTableName(updateMatch.Groups[1].Value, stripped, cteName);
-                return true;
-            }
-
-            Match deleteMatch = DeleteTableRegex.Match(stripped);
-            if (deleteMatch.Success)
-            {
-                operation = "DELETE";
-                tableName = ResolveTargetTableName(deleteMatch.Groups[1].Value, stripped, cteName);
-                return true;
-            }
+            CollectWriteMatches(InsertTableRegex, "INSERT", stripped, cteName, writes);
+            CollectWriteMatches(ReplaceTableRegex, "REPLACE", stripped, cteName, writes);
+            CollectWriteMatches(MergeTableRegex, "MERGE", stripped, cteName, writes);
+            CollectWriteMatches(UpdateTableRegex, "UPDATE", stripped, cteName, writes);
+            CollectWriteMatches(DeleteTableRegex, "DELETE", stripped, cteName, writes);
+            writes.Sort(static (a, b) => a.Index.CompareTo(b.Index));
         }
 
-        if (startsWithSelect || cteMatch.Success)
+        if (writes.Count > 0)
         {
-            if (Regex.IsMatch(stripped, @"\bSELECT\b", RegexOptions.IgnoreCase))
-            {
-                operation = "SELECT";
-                Match fromMatch = FromTableRegex.Match(stripped);
-                tableName = fromMatch.Success ? NormalizeTableName(fromMatch.Groups[1].Value) : string.Empty;
-                return true;
-            }
+            return writes.Select(static w => (w.Operation, w.TableName)).ToList();
         }
 
-        return false;
+        if ((startsWithSelect || cteMatch.Success)
+            && Regex.IsMatch(stripped, @"\bSELECT\b", RegexOptions.IgnoreCase))
+        {
+            Match fromMatch = FromTableRegex.Match(stripped);
+            string tableName = fromMatch.Success ? NormalizeTableName(fromMatch.Groups[1].Value) : string.Empty;
+            return [("SELECT", tableName)];
+        }
+
+        return [];
+    }
+
+    private static void CollectWriteMatches(
+        Regex regex,
+        string operation,
+        string sql,
+        string? cteName,
+        List<(int Index, string Operation, string TableName)> writes)
+    {
+        foreach (Match match in regex.Matches(sql))
+        {
+            string rawTable = match.Groups[1].Value;
+            // "ON CONFLICT DO UPDATE SET ..." upserts: SET is not a table.
+            if (string.Equals(rawTable, "SET", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rawTable, "WHERE", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rawTable, "VALUES", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rawTable, "SELECT", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string tableName = operation is "UPDATE" or "DELETE"
+                ? ResolveTargetTableName(rawTable, sql, cteName)
+                : NormalizeTableName(rawTable);
+            writes.Add((match.Index, operation, tableName));
+        }
+    }
+
+    /// <summary>
+    /// Single-pair classification kept for existing callers: for a batched command it
+    /// returns the first <b>substantive</b> mutated table when one exists (never a
+    /// passive log/audit table hiding a domain write behind it), otherwise the first
+    /// classified pair.
+    /// </summary>
+    internal static bool TryClassifySqlCommand(string sql, out string operation, out string tableName)
+    {
+        IReadOnlyList<(string Operation, string TableName)> classified = ClassifySqlCommands(sql);
+        if (classified.Count == 0)
+        {
+            operation = string.Empty;
+            tableName = string.Empty;
+            return false;
+        }
+
+        (operation, tableName) = classified.FirstOrDefault(
+            static c => IsWriteOperation(c.Operation)
+                && !PassiveWriteTableClassifier.IsPassiveTable(c.TableName),
+            classified[0]);
+        return true;
     }
 
     private static string ResolveTargetTableName(string matchedTarget, string sql, string? cteName)
