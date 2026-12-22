@@ -11,8 +11,12 @@ public sealed class RuleEngine<T>(
     IMLog<RuleEngine<T>>? logger = null,
     IRuleActivationStrategy<T>? activation = null,
     ILicenseGuard? licenseGuard = null,
-    ISystemExecutionContextAccessor? executionContextAccessor = null) : IDecisionExecutor<T>
+    ISystemExecutionContextAccessor? executionContextAccessor = null,
+    IRuleIdempotencyStore? idempotencyStore = null) : IDecisionExecutor<T>
 {
+    private readonly IRuleIdempotencyStore _idempotencyStore =
+        idempotencyStore ?? new InMemoryDecisionIdempotencyStore();
+
     /// <inheritdoc/>
     public string Source => "Muonroi.RuleEngine.Runtime.RuleEngine";
 
@@ -243,12 +247,40 @@ public sealed class RuleEngine<T>(
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <param name="ruleTypes">Optional rule types to filter by.</param>
     /// <returns>Unified execution result including the trace.</returns>
-    public async Task<DecisionExecutionResult> ExecuteWithTraceAsync(
+    public Task<DecisionExecutionResult> ExecuteWithTraceAsync(
         T context,
         IEnumerable<string>? selectedRuleCodes,
         IReadOnlyDictionary<string, object?>? initialFacts,
         CancellationToken cancellationToken,
         params RuleType[] ruleTypes)
+        => ExecuteTracedCoreAsync(context, selectedRuleCodes, initialFacts, limits: null, cancellationToken, ruleTypes);
+
+    /// <inheritdoc/>
+    public Task<DecisionExecutionResult> ExecuteAsync(
+        T context,
+        DecisionExecutionOptions options,
+        IReadOnlyDictionary<string, object?>? initialFacts = null,
+        CancellationToken cancellationToken = default)
+    {
+        MGuard.NotNull(options);
+        string tenantId = ResolveContextTenantId(context) ?? _executionContext.Get().TenantId ?? "-";
+        string scopedKey = $"exec-trace-runtime|{Source}|{typeof(T).FullName}|{tenantId}|{options.IdempotencyKey}";
+        return IdempotentDecisionExecution.ExecuteAsync(
+            _idempotencyStore,
+            scopedKey,
+            options,
+            token => ExecuteTracedCoreAsync(
+                context, selectedRuleCodes: null, initialFacts, options.Limits, token, ruleTypes: []),
+            cancellationToken);
+    }
+
+    private async Task<DecisionExecutionResult> ExecuteTracedCoreAsync(
+        T context,
+        IEnumerable<string>? selectedRuleCodes,
+        IReadOnlyDictionary<string, object?>? initialFacts,
+        RuleExecutionLimits? limits,
+        CancellationToken cancellationToken,
+        RuleType[] ruleTypes)
     {
         FactBag? contextFacts = ResolveFactBag(context);
         if (contextFacts is not null && initialFacts is not null)
@@ -265,14 +297,32 @@ public sealed class RuleEngine<T>(
         DateTimeOffset startedAt = DateTimeOffset.UtcNow;
         Stopwatch stopwatch = Stopwatch.StartNew();
         List<string> errors = [];
+        string? errorKind = null;
+        using CancellationTokenSource? timeoutCts = limits?.Timeout is { } timeout
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
+        if (timeoutCts is not null && limits?.Timeout is { } timeoutValue)
+        {
+            timeoutCts.CancelAfter(timeoutValue);
+        }
+
+        CancellationToken executionToken = timeoutCts?.Token ?? cancellationToken;
         try
         {
+            if (limits?.MaxFacts is { } maxFacts && contextFacts is not null && contextFacts.Count > maxFacts)
+            {
+                throw new RuleExecutionLimitExceededException(
+                    RuleExecutionLimitKind.MaxFacts,
+                    maxFacts.ToString(CultureInfo.InvariantCulture),
+                    contextFacts.Count.ToString(CultureInfo.InvariantCulture));
+            }
+
             if (context is ITransactionalRuleContext { HasActiveTransaction: false } transactional)
             {
                 await using IDbContextTransaction? tx = await transactional.BeginTransactionAsync().ConfigureAwait(false);
                 try
                 {
-                    await ExecuteRulesAsync(context, selectedRuleCodes, ruleTypes, nodes, cancellationToken)
+                    await ExecuteRulesAsync(context, selectedRuleCodes, ruleTypes, nodes, executionToken, limits)
                         .ConfigureAwait(false);
                     if (tx is not null)
                     {
@@ -287,21 +337,43 @@ public sealed class RuleEngine<T>(
             }
             else
             {
-                await ExecuteRulesAsync(context, selectedRuleCodes, ruleTypes, nodes, cancellationToken)
+                await ExecuteRulesAsync(context, selectedRuleCodes, ruleTypes, nodes, executionToken, limits)
                     .ConfigureAwait(false);
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (OperationCanceledException) when (limits?.Timeout is not null)
+        {
+            // Timeout delivered through the token (a rule honoured it):
+            // report as an error trace, not as caller cancellation.
+            string message = new RuleExecutionLimitExceededException(
+                RuleExecutionLimitKind.Timeout,
+                limits.Timeout.Value.ToString(),
+                stopwatch.Elapsed.ToString()).Message;
+            errors.Add(message);
+            errorKind = IdempotentDecisionExecution.TimeoutErrorKind;
+            AddSkippedNodes(nodes, _rules,
+                new HashSet<string>(nodes.Select(n => n.Code), StringComparer.OrdinalIgnoreCase),
+                $"Execution aborted before this rule ran: {message}");
         }
         catch (Exception ex)
         {
             errors.Add(ex.Message);
-            if (nodes.Count == 0)
+            if (ex is RuleExecutionLimitExceededException limit)
+            {
+                errorKind = limit.Kind == RuleExecutionLimitKind.Timeout
+                    ? IdempotentDecisionExecution.TimeoutErrorKind
+                    : IdempotentDecisionExecution.LimitExceededErrorKind;
+            }
+            else if (nodes.Count == 0)
             {
                 // Rejected before the execution plan ran (license, cross-tenant, cycle):
-                // every registered rule is skipped.
+                // every registered rule is skipped, root is an error so the
+                // unified path does not cache the rejection.
+                errorKind = IdempotentDecisionExecution.ExecutionErrorKind;
                 AddSkippedNodes(nodes, _rules, new HashSet<string>(StringComparer.OrdinalIgnoreCase),
                     "Execution rejected before any rule ran.");
             }
@@ -313,12 +385,18 @@ public sealed class RuleEngine<T>(
         {
             Code = typeof(T).Name,
             Kind = TraceNodeKind.Execution,
-            Outcome = errors.Count == 0 ? TraceOutcome.Applied : TraceOutcome.Failed,
+            Outcome = errorKind is not null
+                ? TraceOutcome.Error
+                : errors.Count == 0 ? TraceOutcome.Applied : TraceOutcome.Failed,
             Reason = errors.Count == 0 ? null : string.Join("; ", errors),
             StartedAt = startedAt,
             Duration = stopwatch.Elapsed,
             Changes = DecisionTraceDiff.Compute(initialSnapshot, facts.AsReadOnly())
         };
+        if (errorKind is not null)
+        {
+            root.SetMetadata(IdempotentDecisionExecution.ErrorKindMetadataKey, errorKind);
+        }
         foreach (TraceNode node in nodes)
         {
             root.AddChild(node);
@@ -343,7 +421,8 @@ public sealed class RuleEngine<T>(
 
     private async Task ExecuteRulesAsync(T context, IEnumerable<string>? selectedRuleCodes, RuleType[] ruleTypes,
         List<TraceNode>? traceNodes = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        RuleExecutionLimits? limits = null)
     {
         licenseGuard?.EnsureFeature(FreeTierFeatures.Premium.RuleEngine);
 
@@ -365,8 +444,27 @@ public sealed class RuleEngine<T>(
         HashSet<string> executed = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> attempted = new(StringComparer.OrdinalIgnoreCase);
         IReadOnlyList<(IRule<T> Rule, RuleDescriptor Descriptor)> plan = GetOrderedPlan(rulesToRun);
+        int steps = 0;
         foreach ((IRule<T> rule, RuleDescriptor descriptor) in plan)
         {
+            steps++;
+            if (limits?.MaxSteps is { } maxSteps && steps > maxSteps)
+            {
+                var limitExceeded = new RuleExecutionLimitExceededException(
+                    RuleExecutionLimitKind.MaxSteps,
+                    maxSteps.ToString(CultureInfo.InvariantCulture),
+                    steps.ToString(CultureInfo.InvariantCulture));
+                if (traceNodes is not null)
+                {
+                    AddSkippedNodes(traceNodes, plan, attempted,
+                        $"Execution aborted before this rule ran: {limitExceeded.Message}");
+                    AddSkippedNodes(traceNodes, _rules, attempted,
+                        "Not selected by rule type/code filter, toggle, or activation strategy.");
+                }
+
+                throw limitExceeded;
+            }
+
             Stopwatch sw = Stopwatch.StartNew();
             string? tenantId = _executionContext.Get().TenantId;
             DateTimeOffset ruleStartedAt = DateTimeOffset.UtcNow;
@@ -419,6 +517,23 @@ public sealed class RuleEngine<T>(
             }
 
             executed.Add(descriptor.Code);
+            if (limits?.MaxFacts is { } maxFactsAfter
+                && ResolveFactBag(context) is { } factsAfter && factsAfter.Count > maxFactsAfter)
+            {
+                var limitExceeded = new RuleExecutionLimitExceededException(
+                    RuleExecutionLimitKind.MaxFacts,
+                    maxFactsAfter.ToString(CultureInfo.InvariantCulture),
+                    factsAfter.Count.ToString(CultureInfo.InvariantCulture));
+                if (traceNodes is not null)
+                {
+                    AddSkippedNodes(traceNodes, plan, attempted,
+                        $"Execution aborted before this rule ran: {limitExceeded.Message}");
+                    AddSkippedNodes(traceNodes, _rules, attempted,
+                        "Not selected by rule type/code filter, toggle, or activation strategy.");
+                }
+
+                throw limitExceeded;
+            }
         }
 
         if (traceNodes is not null)

@@ -22,7 +22,7 @@ internal sealed class TableLayoutEngine
         float startY = context.CurrentY;
         float tableX = context.PageMarginLeftPt;
 
-        var rows = CollectRows(table, out int headerRowCount);
+        var rows = CollectRows(table, out int headerRowCount, out var rowBoxes);
         if (rows.Count == 0) return 0f;
 
         int columnCount = ComputeColumnCount(rows);
@@ -83,6 +83,8 @@ internal sealed class TableLayoutEngine
 
         // Final pass: lay out each cell for real and emit PositionedElements.
         List<PositionedElement>? headerElements = headerRowCount > 0 ? new List<PositionedElement>() : null;
+        // Per-row elements for repeatable group-header rows (data-mr-repeat-group).
+        var repeatRowElements = new Dictionary<int, List<PositionedElement>>();
         for (int r = 0; r < rows.Count; r++)
         {
             foreach (var cell in rows[r])
@@ -105,7 +107,8 @@ internal sealed class TableLayoutEngine
                 };
                 float cellContentOriginX = cellX + cell.PaddingLeft + cell.BorderLeft;
                 var cellCtx = CellContext(context, cellWidth, cellY + cell.PaddingTop + vAlignOffset,
-                    cell: cell, cellOriginX: cellContentOriginX, cellHeight: cellHeight);
+                    cell: cell, cellOriginX: cellContentOriginX, cellHeight: cellHeight,
+                    shareRepeatLists: true);
                 var cellOut = new List<PositionedElement>();
                 var savedWidthRaw = cell.WidthRaw;
                 cell.Width = cellWidth;
@@ -126,6 +129,14 @@ internal sealed class TableLayoutEngine
                 {
                     headerElements.Add(cellElement);
                     headerElements.AddRange(cellOut);
+                }
+
+                if (RowAttr(rowBoxes[r], "data-mr-repeat-group") is not null)
+                {
+                    if (!repeatRowElements.TryGetValue(r, out List<PositionedElement>? rowEls))
+                        repeatRowElements[r] = rowEls = new List<PositionedElement>();
+                    rowEls.Add(cellElement);
+                    rowEls.AddRange(cellOut);
                 }
             }
         }
@@ -152,8 +163,80 @@ internal sealed class TableLayoutEngine
             }
         }
 
+        RecordRepeatRowBands(context, rowBoxes, rowY, rowHeights,
+            repeatRowElements, tableEndY: startY + tableHeight);
+
         context.CurrentY = startY + tableHeight;
         return tableHeight;
+    }
+
+    private static string? RowAttr(TableRowBox row, string name) =>
+        row.Source?.GetAttribute(name);
+
+    private static int RowLevel(TableRowBox row) =>
+        int.TryParse(RowAttr(row, "data-mr-level"),
+            System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture, out int level)
+            ? level
+            : 0;
+
+    // Build the active-span of every repeatable group-header row. A band opens
+    // at its header row and closes at the subtotal row of the same level
+    // (inclusive: a page starting on the subtotal still shows its group), or —
+    // when subtotals are hidden — at the next header of the same/shallower
+    // level, the grand-total row, or the table end (all exclusive).
+    private static void RecordRepeatRowBands(
+        LayoutContext context,
+        List<TableRowBox> rowBoxes,
+        float[] rowY,
+        float[] rowHeights,
+        Dictionary<int, List<PositionedElement>> repeatRowElements,
+        float tableEndY)
+    {
+        if (repeatRowElements.Count == 0) return;
+
+        var open = new List<RepeatRowBand>();
+        void Close(int minLevel, float untilY, bool inclusive)
+        {
+            for (int i = open.Count - 1; i >= 0; i--)
+            {
+                if (open[i].Level < minLevel) continue;
+                open[i].ActiveUntilY = untilY;
+                open[i].ActiveUntilInclusive = inclusive;
+                open.RemoveAt(i);
+            }
+        }
+
+        for (int r = 0; r < rowBoxes.Count; r++)
+        {
+            string? kind = RowAttr(rowBoxes[r], "data-mr-row");
+            switch (kind)
+            {
+                case "group" when repeatRowElements.TryGetValue(r, out List<PositionedElement>? els):
+                {
+                    int level = RowLevel(rowBoxes[r]);
+                    Close(level, rowY[r], inclusive: false);
+                    var band = new RepeatRowBand
+                    {
+                        Level = level,
+                        StartY = rowY[r],
+                        Height = rowHeights[r],
+                        ActiveUntilY = tableEndY,
+                        Elements = els,
+                    };
+                    open.Add(band);
+                    context.RepeatRows.Add(band);
+                    break;
+                }
+                case "subtotal":
+                    Close(RowLevel(rowBoxes[r]), rowY[r], inclusive: true);
+                    break;
+                case "grand":
+                    Close(0, rowY[r], inclusive: false);
+                    break;
+            }
+        }
+        Close(0, tableEndY, inclusive: false);
     }
 
     // Measure cell content height without emitting output.
@@ -183,8 +266,12 @@ internal sealed class TableLayoutEngine
     // G23h: cell parameter added so TextAlign from the cell box can be seeded into the child
     // LayoutContext. Without this the cell boundary silently drops text-align even when
     // BoxTreeBuilder correctly resolved it via class-rule or UA default.
+    // shareRepeatLists: only the real (final) cell layout shares the parent's
+    // thead/repeat-band lists; measurement passes get fresh lists so a nested
+    // table measured at a provisional Y never records duplicate bands.
     private static LayoutContext CellContext(LayoutContext parent, float cellWidth, float startY,
-        TableCellBox? cell = null, float cellOriginX = 0f, float cellHeight = 0f) => new()
+        TableCellBox? cell = null, float cellOriginX = 0f, float cellHeight = 0f,
+        bool shareRepeatLists = false) => new()
     {
         PageWidth = parent.PageWidth,
         PageHeight = parent.PageHeight,
@@ -202,6 +289,8 @@ internal sealed class TableLayoutEngine
             : null,
         // G23h: propagate cell's text-align into child context; fall back to parent's alignment.
         TextAlign = cell?.TextAlign ?? parent.TextAlign,
+        TableHeaders = shareRepeatLists ? parent.TableHeaders : new List<TableHeaderRepeatGroup>(),
+        RepeatRows = shareRepeatLists ? parent.RepeatRows : new List<RepeatRowBand>(),
     };
 
     private static float CellWidth(int colIndex, int colspan, float[] colWidths, float borderSpacing)
@@ -228,7 +317,8 @@ internal sealed class TableLayoutEngine
     }
 
     // Collect all TableRowBox children from row groups (header → body → footer).
-    private static List<List<TableCellBox>> CollectRows(TableBox table, out int headerRowCount)
+    private static List<List<TableCellBox>> CollectRows(
+        TableBox table, out int headerRowCount, out List<TableRowBox> rowBoxes)
     {
         var headers = new List<TableRowGroupBox>();
         var bodies = new List<TableRowGroupBox>();
@@ -247,6 +337,7 @@ internal sealed class TableLayoutEngine
 
         headerRowCount = 0;
         var result = new List<List<TableCellBox>>();
+        rowBoxes = new List<TableRowBox>();
         foreach (var group in headers)
         {
             foreach (var child in group.Children)
@@ -256,6 +347,7 @@ internal sealed class TableLayoutEngine
                 if (cells.Count > 0)
                 {
                     result.Add(cells);
+                    rowBoxes.Add(row);
                     headerRowCount++;
                 }
             }
@@ -266,7 +358,11 @@ internal sealed class TableLayoutEngine
             {
                 if (child is not TableRowBox row) continue;
                 var cells = row.Children.OfType<TableCellBox>().ToList();
-                if (cells.Count > 0) result.Add(cells);
+                if (cells.Count > 0)
+                {
+                    result.Add(cells);
+                    rowBoxes.Add(row);
+                }
             }
         }
         return result;

@@ -84,7 +84,8 @@ internal sealed class BlockLayoutEngine
             TextAlign = box.TextAlign ?? context.TextAlign,  // inherit text-align from container
             ContainingBlockRect = context.ContainingBlockRect,  // propagate from parent by default
             ContentOriginX = context.ContentOriginX,  // Fix A2: propagate cell origin into nested blocks
-            TableHeaders = context.TableHeaders  // Share table header list so PaginationEngine sees nested <thead> groups
+            TableHeaders = context.TableHeaders,  // Share table header list so PaginationEngine sees nested <thead> groups
+            RepeatRows = context.RepeatRows
         };
 
         // If this box is a containing block, set it on the child context now.

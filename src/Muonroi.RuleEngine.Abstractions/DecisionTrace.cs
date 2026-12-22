@@ -160,6 +160,20 @@ public sealed record TraceNode
             }
         }
     }
+
+    /// <summary>
+    /// Deep-copies this node and its descendants, preserving node ids so a
+    /// replayed trace is recognisably the same trace, while the copy's
+    /// children/changes/metadata collections are independent of the original
+    /// (fact values themselves are shared, like <see cref="FactBag.Clone"/>).
+    /// </summary>
+    /// <returns>An isolated copy of this node tree.</returns>
+    public TraceNode DeepCopy() => this with
+    {
+        Changes = [.. Changes],
+        Children = [.. Children.Select(child => child.DeepCopy())],
+        Metadata = new Dictionary<string, string>(Metadata, StringComparer.OrdinalIgnoreCase)
+    };
 }
 
 /// <summary>
@@ -194,6 +208,14 @@ public sealed record DecisionTrace
     /// <returns>The matching node, or null when absent.</returns>
     public TraceNode? FindByCode(string code) =>
         Flatten().FirstOrDefault(x => string.Equals(x.Code, code, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Deep-copies this trace, preserving <see cref="TraceId"/> and node ids
+    /// so an idempotent replay returns the same trace, while the copy's
+    /// collections are independent of the stored original.
+    /// </summary>
+    /// <returns>An isolated copy of this trace.</returns>
+    public DecisionTrace DeepCopy() => this with { Root = Root.DeepCopy() };
 }
 
 /// <summary>

@@ -197,7 +197,8 @@ internal static class HtmlDocumentModelBuilder
                 runs,
                 ColSpan: ParseSpan(cellEl.GetAttribute("colspan")),
                 RowSpan: ParseSpan(cellEl.GetAttribute("rowspan")),
-                Align: ReadAlign(cellEl)));
+                Align: ReadAlign(cellEl),
+                RowKind: tr.GetAttribute("data-mr-row") ?? cellEl.GetAttribute("data-mr-row")));
         }
         return (cells, allHeader && cells.Count > 0);
     }

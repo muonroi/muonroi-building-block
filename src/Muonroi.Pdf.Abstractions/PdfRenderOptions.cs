@@ -81,8 +81,9 @@ public sealed record PdfRenderOptions
     public PdfSignatureOptions? Signature { get; init; }
 
     /// <summary>
-    /// Optional fillable AcroForm fields (text / check box / radio group / drop-down)
-    /// placed at absolute page positions. Emitted as widget annotations plus a catalog
+    /// Optional fillable AcroForm fields (text / check box / radio group / drop-down),
+    /// placed at absolute page positions or anchored to HTML placeholders
+    /// (<see cref="PdfFormField.AnchoredTo"/>). Emitted as widget annotations plus a catalog
     /// <c>/AcroForm</c> dictionary; composes with <see cref="Signature"/> (the signature
     /// field joins the same <c>/Fields</c> array). Empty/null = no form fields and the
     /// output is byte-identical to renders without this option.

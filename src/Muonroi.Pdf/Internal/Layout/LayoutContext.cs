@@ -48,6 +48,14 @@ internal sealed class LayoutContext
     /// <see cref="PaginationEngine"/> can repeat headers at the top of continuation pages.
     /// </summary>
     public List<TableHeaderRepeatGroup> TableHeaders { get; set; } = new();
+
+    /// <summary>
+    /// Repeatable group-header row bands (<c>data-mr-repeat-group</c> rows, e.g.
+    /// nested report group headers) recorded during table layout so
+    /// <see cref="PaginationEngine"/> can re-stamp the active headers under the
+    /// column header on continuation pages.
+    /// </summary>
+    public List<RepeatRowBand> RepeatRows { get; set; } = new();
 }
 
 internal sealed class TableHeaderRepeatGroup
@@ -57,4 +65,27 @@ internal sealed class TableHeaderRepeatGroup
     public float HeaderStartY { get; init; }
     public float HeaderHeight { get; init; }
     public required List<PositionedElement> HeaderElements { get; init; }
+}
+
+/// <summary>
+/// One repeatable group-header row: active from its own Y until
+/// <see cref="ActiveUntilY"/> (the subtotal row that closes the group,
+/// inclusive, or the next header of the same/shallower level / table end,
+/// exclusive). While active, a page starting inside the group re-stamps this
+/// row under the repeating column header.
+/// </summary>
+internal sealed class RepeatRowBand
+{
+    public int Level { get; init; }
+    public float StartY { get; init; }
+    public float Height { get; init; }
+    public float ActiveUntilY { get; set; }
+    public bool ActiveUntilInclusive { get; set; }
+    public required List<PositionedElement> Elements { get; init; }
+
+    public bool IsActiveAt(float bodyStartY) =>
+        StartY < bodyStartY - 0.5f &&
+        (ActiveUntilInclusive
+            ? bodyStartY <= ActiveUntilY + 0.5f
+            : bodyStartY < ActiveUntilY - 0.5f);
 }

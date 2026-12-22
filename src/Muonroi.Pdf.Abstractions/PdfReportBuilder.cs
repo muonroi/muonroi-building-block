@@ -32,8 +32,7 @@ public sealed class PdfReportBuilder<T>
     private readonly List<T> _rows = new();
     private string? _title;
     private string? _subtitle;
-    private Func<T, object?>? _groupKeySelector;
-    private Func<object?, string>? _groupLabelSelector;
+    private readonly List<(Func<T, object?> Key, Func<object?, string>? Label)> _groupLevels = new();
     private PdfHeaderFooter? _pageHeader;
     private PdfHeaderFooter? _pageFooter;
     private bool _showSubtotals = true;
@@ -42,6 +41,7 @@ public sealed class PdfReportBuilder<T>
     private string _grandTotalLabel = "Tổng cộng";
     private bool _groupPageBreakBefore;
     private bool _repeatColumnHeader = true;
+    private bool _repeatGroupHeaders = true;
     private string _emptyText = "Không có dữ liệu";
     private string? _cultureName;
 
@@ -87,17 +87,27 @@ public sealed class PdfReportBuilder<T>
         return this;
     }
 
+    /// <summary>Maximum supported grouping depth (outermost → innermost).</summary>
+    public const int MaxGroupLevels = 5;
+
     /// <summary>
-    /// Groups detail rows by <paramref name="keySelector"/>. Groups keep
-    /// first-appearance order and rows keep input order within a group (sort the
+    /// Adds one grouping level. Call repeatedly for nested groups, outermost
+    /// first — e.g. <c>.GroupBy(x =&gt; x.Region).GroupBy(x =&gt; x.Category)
+    /// .GroupBy(x =&gt; x.Brand)</c> builds a 3-level report where every level
+    /// gets its own header row and subtotal (aggregated over all descendant
+    /// rows), plus the grand total. Groups keep first-appearance order at
+    /// every level and rows keep input order within a leaf group (sort the
     /// input first if you want sorted groups). <paramref name="labelSelector"/>
-    /// customises the group header text; default is the key's text.
+    /// customises this level's group header text; default is the key's text.
     /// </summary>
     public PdfReportBuilder<T> GroupBy(
         Func<T, object?> keySelector, Func<object?, string>? labelSelector = null)
     {
-        _groupKeySelector = keySelector ?? throw new ArgumentNullException(nameof(keySelector));
-        _groupLabelSelector = labelSelector;
+        if (keySelector is null) throw new ArgumentNullException(nameof(keySelector));
+        if (_groupLevels.Count >= MaxGroupLevels)
+            throw new InvalidOperationException(
+                $"PdfReportBuilder supports at most {MaxGroupLevels} grouping levels.");
+        _groupLevels.Add((keySelector, labelSelector));
         return this;
     }
 
@@ -130,7 +140,7 @@ public sealed class PdfReportBuilder<T>
     /// <summary>Sets the grand-total row label (default "Tổng cộng").</summary>
     public PdfReportBuilder<T> GrandTotalLabel(string label) { _grandTotalLabel = label; return this; }
 
-    /// <summary>Starts each group except the first on a new page.</summary>
+    /// <summary>Starts each outermost group except the first on a new page.</summary>
     public PdfReportBuilder<T> GroupPageBreakBefore(bool enabled = true)
     {
         _groupPageBreakBefore = enabled;
@@ -141,6 +151,16 @@ public sealed class PdfReportBuilder<T>
     public PdfReportBuilder<T> RepeatColumnHeader(bool repeat = true)
     {
         _repeatColumnHeader = repeat;
+        return this;
+    }
+
+    /// <summary>
+    /// Repeats the active group headers (all levels) under the column header on
+    /// continuation pages (default true).
+    /// </summary>
+    public PdfReportBuilder<T> RepeatGroupHeaders(bool repeat = true)
+    {
+        _repeatGroupHeaders = repeat;
         return this;
     }
 
@@ -157,46 +177,9 @@ public sealed class PdfReportBuilder<T>
             throw new InvalidOperationException(
                 "PdfReportBuilder requires at least one Column(...) before Build().");
 
-        // Group rows preserving first-appearance order of the key.
-        var groupOrder = new List<string>();
-        var grouped = new Dictionary<string, List<T>>(StringComparer.Ordinal);
-        List<T>? ungrouped = null;
-        foreach (T row in _rows)
-        {
-            if (_groupKeySelector is null)
-            {
-                (ungrouped ??= new List<T>()).Add(row);
-                continue;
-            }
-            string key = KeyText(_groupKeySelector(row));
-            if (!grouped.TryGetValue(key, out List<T>? list))
-            {
-                list = new List<T>();
-                grouped[key] = list;
-                groupOrder.Add(key);
-            }
-            list.Add(row);
-        }
-
-        var groups = new List<PdfReportGroup>();
-        if (_groupKeySelector is null)
-        {
-            groups.Add(BuildGroup(key: null, label: null, ungrouped ?? new List<T>()));
-        }
-        else if (groupOrder.Count == 0)
-        {
-            groups.Add(BuildGroup(key: null, label: null, new List<T>()));
-        }
-        else
-        {
-            foreach (string key in groupOrder)
-            {
-                string label = _groupLabelSelector is not null
-                    ? _groupLabelSelector(key)
-                    : key;
-                groups.Add(BuildGroup(key, label, grouped[key]));
-            }
-        }
+        List<PdfReportGroup> groups = _groupLevels.Count == 0 || _rows.Count == 0
+            ? new List<PdfReportGroup> { BuildGroup(key: null, label: null, level: 0, _rows) }
+            : BuildLevel(level: 0, _rows);
 
         return new PdfReportDocument
         {
@@ -215,6 +198,7 @@ public sealed class PdfReportBuilder<T>
             SubtotalLabel = _subtotalLabel,
             GrandTotalLabel = _grandTotalLabel,
             GroupPageBreakBefore = _groupPageBreakBefore,
+            RepeatGroupHeaders = _repeatGroupHeaders,
             RepeatColumnHeader = _repeatColumnHeader,
             EmptyText = _emptyText,
             CultureName = _cultureName,
@@ -235,10 +219,53 @@ public sealed class PdfReportBuilder<T>
         };
     }
 
-    private PdfReportGroup BuildGroup(string? key, string? label, List<T> rows) => new()
+    // Partition rows by this level's key (first-appearance order), then recurse
+    // into the next level. Subtotals at every node aggregate the node's full
+    // descendant row set, so an outer subtotal always equals the sum of its
+    // inner subtotals for Sum/Count (and is recomputed from raw rows for
+    // Average/Min/Max, never averaged from child averages).
+    private List<PdfReportGroup> BuildLevel(int level, List<T> rows)
+    {
+        (Func<T, object?> keySelector, Func<object?, string>? labelSelector) = _groupLevels[level];
+        var order = new List<string>();
+        var buckets = new Dictionary<string, List<T>>(StringComparer.Ordinal);
+        foreach (T row in rows)
+        {
+            string key = KeyText(keySelector(row));
+            if (!buckets.TryGetValue(key, out List<T>? list))
+            {
+                list = new List<T>();
+                buckets[key] = list;
+                order.Add(key);
+            }
+            list.Add(row);
+        }
+
+        bool isLeafLevel = level == _groupLevels.Count - 1;
+        var groups = new List<PdfReportGroup>(order.Count);
+        foreach (string key in order)
+        {
+            string label = labelSelector is not null ? labelSelector(key) : key;
+            List<T> bucket = buckets[key];
+            groups.Add(isLeafLevel
+                ? BuildGroup(key, label, level, bucket)
+                : new PdfReportGroup
+                {
+                    Key = key,
+                    Label = label,
+                    Level = level,
+                    Children = BuildLevel(level + 1, bucket),
+                    Subtotals = ComputeAggregates(bucket),
+                });
+        }
+        return groups;
+    }
+
+    private PdfReportGroup BuildGroup(string? key, string? label, int level, List<T> rows) => new()
     {
         Key = key,
         Label = label,
+        Level = level,
         Rows = rows.Select(r => new PdfReportRow(
             _columns.Select(c => c.Selector(r)).ToArray())).ToArray(),
         Subtotals = ComputeAggregates(rows),
