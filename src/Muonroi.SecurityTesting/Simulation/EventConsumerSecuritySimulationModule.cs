@@ -613,10 +613,35 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         CancellationToken ct,
         IEnumerable<ServiceDescriptor>? serviceDescriptors = null)
     {
+        List<ServiceDescriptor> descriptors = serviceDescriptors?.ToList() ?? [];
+        ResolvedTenantCandidate candidate = await ResolveTenantCandidateInScopeAsync(
+                scopeServices,
+                config,
+                preferredTenantIdentifier,
+                ct,
+                descriptors)
+            .ConfigureAwait(false);
+        return ApplyResolvedTenantSynchronouslyInScope(scopeServices, candidate, descriptors);
+    }
+
+    private sealed record ResolvedTenantCandidate(
+        object? ResolvedTenantInfo,
+        string? EffectiveTenantId,
+        string? EffectiveTenantIdentifier,
+        string? EffectiveCrossTenantId,
+        string? EffectiveCrossTenantIdentifier,
+        List<string> Mechanisms);
+
+    private static async Task<ResolvedTenantCandidate> ResolveTenantCandidateInScopeAsync(
+        IServiceProvider scopeServices,
+        IConfiguration? config,
+        string? preferredTenantIdentifier,
+        CancellationToken ct,
+        List<ServiceDescriptor> descriptors)
+    {
         ArgumentNullException.ThrowIfNull(scopeServices);
 
         List<ConfiguredTenantEntry> configTenants = ExtractConfiguredTenants(config);
-        List<ServiceDescriptor> descriptors = serviceDescriptors?.ToList() ?? [];
 
         object? resolvedTenantInfo = null;
         string? storeTenantId = null;
@@ -624,8 +649,6 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         string? crossTenantId = null;
         string? crossTenantIdentifier = null;
         List<string> mechanisms = [];
-        List<IDisposable> disposables = [];
-        Action? cleanupAction = null;
 
         ConfiguredTenantEntry? primaryConfig = SelectPreferredConfigTenant(configTenants, preferredTenantIdentifier);
         ConfiguredTenantEntry? secondaryConfig = configTenants.FirstOrDefault(t =>
@@ -767,6 +790,34 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
         string? effectiveCrossTenantId = FirstNonEmpty(crossTenantId, secondaryConfig?.Id, crossTenantIdentifier, secondaryConfig?.Identifier);
         string? effectiveCrossTenantIdentifier = FirstNonEmpty(crossTenantIdentifier, secondaryConfig?.Identifier, crossTenantId, secondaryConfig?.Id);
+
+        return new ResolvedTenantCandidate(
+            ResolvedTenantInfo: resolvedTenantInfo,
+            EffectiveTenantId: effectiveTenantId,
+            EffectiveTenantIdentifier: effectiveTenantIdentifier,
+            EffectiveCrossTenantId: effectiveCrossTenantId,
+            EffectiveCrossTenantIdentifier: effectiveCrossTenantIdentifier,
+            Mechanisms: mechanisms);
+    }
+
+    /// <summary>
+    /// Applies the resolved tenant object synchronously inside the caller's <see cref="ExecutionContext"/> so any
+    /// <see cref="AsyncLocal{T}"/>-backed multi-tenant accessors (such as Finbuckle / TCIS <c>IMultiTenantContextAccessor</c>)
+    /// are NOT reverted when an <see langword="async"/> helper method returns.
+    /// </summary>
+    private static BootstrappedTenantScope ApplyResolvedTenantSynchronouslyInScope(
+        IServiceProvider scopeServices,
+        ResolvedTenantCandidate candidate,
+        IReadOnlyList<ServiceDescriptor> descriptors)
+    {
+        object? resolvedTenantInfo = candidate.ResolvedTenantInfo;
+        string? effectiveTenantId = candidate.EffectiveTenantId;
+        string? effectiveTenantIdentifier = candidate.EffectiveTenantIdentifier;
+        string? effectiveCrossTenantId = candidate.EffectiveCrossTenantId;
+        string? effectiveCrossTenantIdentifier = candidate.EffectiveCrossTenantIdentifier;
+        List<string> mechanisms = [.. candidate.Mechanisms];
+        List<IDisposable> disposables = [];
+        Action? cleanupAction = null;
 
         // Pattern B Step 2: Check generic extension method ApplyTenant(IServiceProvider, TTenantInfo) across ALL loaded non-System assemblies
         if (resolvedTenantInfo is not null)
@@ -1083,14 +1134,20 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(3));
 
         await using AsyncServiceScope scope = hostContext.Services.CreateAsyncScope();
-        using BootstrappedTenantScope bootstrapped = bootstrapTenant
-            ? await TryBootstrapTenantContextInScopeAsync(
+        ResolvedTenantCandidate? resolvedCandidate = bootstrapTenant
+            ? await ResolveTenantCandidateInScopeAsync(
                     scope.ServiceProvider,
                     config,
                     preferredTenantIdentifier,
                     timeoutCts.Token,
-                    serviceDescriptors)
+                    serviceDescriptors.ToList())
                 .ConfigureAwait(false)
+            : null;
+
+        // Apply tenant synchronously in InvokeConsumerSafelyAsync's own ExecutionContext so AsyncLocal<T>-backed
+        // multi-tenant context accessors flow into consumer DI resolution and handler invocation.
+        using BootstrappedTenantScope bootstrapped = resolvedCandidate is not null
+            ? ApplyResolvedTenantSynchronouslyInScope(scope.ServiceProvider, resolvedCandidate, serviceDescriptors)
             : BootstrappedTenantScope.Empty;
 
         List<IDisposable> inboundMessageDisposables = [];

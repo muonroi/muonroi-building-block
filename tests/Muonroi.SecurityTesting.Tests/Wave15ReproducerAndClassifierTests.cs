@@ -373,6 +373,135 @@ public sealed class Wave15ReproducerAndClassifierTests
 
     public sealed class MissingInboxStoreMarker;
 
+    [Fact]
+    public void Y3_BareDependencyResolutionException_WrappingRuntimeInvalidOperation_IsNotMisclassifiedAsRegistrationGap()
+    {
+        SimulatedDependencyResolutionException ex = new(
+            "An exception was thrown while activating SampleHandler.",
+            new InvalidOperationException("SQL Server write connection string is missing for tenant 'Unknown'."));
+
+        bool detected = RuntimeFailureClassifier.TryDetectServiceRegistrationGap(
+            responseBody: null,
+            exceptionText: RuntimeFailureClassifier.CollectExceptionChainText(ex),
+            configuration: null,
+            out string? missingService,
+            out string? disabledFlags);
+
+        detected.Should().BeFalse();
+        missingService.Should().BeNull();
+        disabledFlags.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task X3_EventConsumerBootstrap_PreservesAsyncLocalTenantContext_IntoConsumerHandlerExecution()
+    {
+        MuonroiSecurityTestOptions options = new()
+        {
+            DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault,
+            EnableDeepRuntimeSimulation = true,
+            EnableEventConsumerSimulation = true,
+            HostConfigurationOverrides = new Dictionary<string, string?>
+            {
+                ["MultiTenancy:Stores:ConfigurationStore:Tenants:0:Id"] = "11111111-1111-4111-8111-111111111111",
+                ["MultiTenancy:Stores:ConfigurationStore:Tenants:0:Identifier"] = "TENANT-ALPHA"
+            }
+        };
+
+        using MuonroiSecurityWebAppFactory<AsyncLocalTenantConsumerStartup> factory = new(options);
+        using HttpClient client = factory.CreateClient();
+
+        SecurityScenarioContext scenarioContext = new()
+        {
+            HostContext = factory,
+            Graph = new MApiSecurityGraph { ApplicationName = "Wave15AsyncLocalConsumerApp" },
+            Client = client,
+            TenantAId = "TENANT-ALPHA",
+            TenantBId = "TENANT-BETA"
+        };
+
+        EventConsumerSecuritySimulationModule module = new(factory.SecurityOptions);
+        SecurityDeepSimulationModuleResult result = await module.ExecuteAsync(scenarioContext);
+
+        SecurityAsyncSurfaceRecord record = result.SurfaceRecords.Should().ContainSingle(r =>
+            r.ServiceName == nameof(AsyncLocalTenantAwareConsumer)).Subject;
+
+        record.Status.Should().Be("ReachedHandler");
+        AsyncLocalTenantAwareConsumer.ObservedTenantIdentifiers.Should().Contain("TENANT-ALPHA");
+    }
+
+    public sealed class AsyncLocalTenantInfo
+    {
+        public string? Id { get; set; }
+        public string? Identifier { get; set; }
+    }
+
+    public sealed class AsyncLocalMultiTenantContext
+    {
+        public AsyncLocalTenantInfo? TenantInfo { get; set; }
+    }
+
+    public sealed class AsyncLocalMultiTenantContextAccessor
+    {
+        private static readonly AsyncLocal<AsyncLocalMultiTenantContext?> Current = new();
+
+        public AsyncLocalMultiTenantContext? MultiTenantContext
+        {
+            get => Current.Value;
+            set => Current.Value = value;
+        }
+    }
+
+    public sealed class AsyncLocalTenantStore
+    {
+        private readonly List<AsyncLocalTenantInfo> _tenants =
+        [
+            new AsyncLocalTenantInfo { Id = "11111111-1111-4111-8111-111111111111", Identifier = "TENANT-ALPHA" },
+            new AsyncLocalTenantInfo { Id = "22222222-2222-4222-8222-222222222222", Identifier = "TENANT-BETA" }
+        ];
+
+        public async Task<AsyncLocalTenantInfo?> TryGetByIdentifierAsync(string identifier)
+        {
+            await Task.Yield();
+            return _tenants.FirstOrDefault(t => string.Equals(t.Identifier, identifier, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    public sealed class AsyncLocalTenantAwareConsumer(AsyncLocalMultiTenantContextAccessor accessor)
+        : INotificationHandler<SamplePlanApprovedEvent>
+    {
+        public static System.Collections.Concurrent.ConcurrentBag<string> ObservedTenantIdentifiers { get; } = [];
+
+        public Task Handle(SamplePlanApprovedEvent notification, CancellationToken cancellationToken)
+        {
+            string? identifier = accessor.MultiTenantContext?.TenantInfo?.Identifier;
+            if (string.IsNullOrWhiteSpace(identifier))
+            {
+                throw new InvalidOperationException("SQL Server write connection string is missing for tenant 'Unknown'.");
+            }
+
+            ObservedTenantIdentifiers.Add(identifier);
+            return Task.CompletedTask;
+        }
+    }
+
+    public sealed class AsyncLocalTenantConsumerStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddRouting();
+            services.AddSingleton<AsyncLocalTenantStore>();
+            services.AddSingleton<AsyncLocalMultiTenantContextAccessor>();
+            services.AddScoped<INotificationHandler<SamplePlanApprovedEvent>, AsyncLocalTenantAwareConsumer>();
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(endpoints =>
+                endpoints.MapGet("/health", () => Results.Ok("ok")).WithMetadata(new AllowAnonymousAttribute()));
+        }
+    }
+
     public sealed class MissingInboxDependencyConsumer(MissingInboxStoreMarker inboxMarker)
         : INotificationHandler<SamplePlanApprovedEvent>
     {

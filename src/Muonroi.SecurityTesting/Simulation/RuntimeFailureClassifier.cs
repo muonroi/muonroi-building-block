@@ -379,8 +379,10 @@ public static class RuntimeFailureClassifier
             return false;
         }
 
-        return text.Contains("DependencyResolutionException", StringComparison.OrdinalIgnoreCase)
-            || text.Contains("ComponentNotRegisteredException", StringComparison.OrdinalIgnoreCase);
+        // Only match explicit unregistered-component markers; bare DependencyResolutionException also wraps
+        // runtime exceptions thrown inside constructor bodies (e.g., InvalidOperationException) which are not
+        // missing DI service registrations.
+        return text.Contains("ComponentNotRegisteredException", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string NormalizeMissingServiceType(string rawCaptured)

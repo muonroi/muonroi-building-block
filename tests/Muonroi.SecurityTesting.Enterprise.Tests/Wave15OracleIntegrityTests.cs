@@ -917,6 +917,30 @@ public sealed class Wave15OracleIntegrityTests
         }
     }
 
+    [Fact]
+    public void ClassifyWriteSql_IgnoresTableVariableAndTempTableInserts_ButDetectsPersistentWrites()
+    {
+        const string tableVariableReadBatch = """
+            DECLARE @Selected TABLE ([RowNo] INT IDENTITY(1, 1) PRIMARY KEY, [Id] UNIQUEIDENTIFIER);
+            INSERT INTO @Selected ([Id]) SELECT [Id] FROM [dbo].[Items];
+            SELECT * FROM @Selected;
+            """;
+        const string tempTableReadBatch = """
+            INSERT INTO #TempItems ([Id]) SELECT [Id] FROM [dbo].[Items];
+            SELECT * FROM #TempItems;
+            """;
+        const string mixedBatchWithRealWrite = """
+            DECLARE @Selected TABLE ([Id] UNIQUEIDENTIFIER);
+            INSERT INTO @Selected ([Id]) SELECT [Id] FROM [dbo].[Items];
+            INSERT INTO [dbo].[AuditRows] ([Id]) SELECT [Id] FROM @Selected;
+            """;
+
+        Assert.False(DbCommandTaintInterceptor.ClassifyWriteSql(tableVariableReadBatch));
+        Assert.False(DbCommandTaintInterceptor.ClassifyWriteSql(tempTableReadBatch));
+        Assert.True(DbCommandTaintInterceptor.ClassifyWriteSql(mixedBatchWithRealWrite));
+        Assert.True(DbCommandTaintInterceptor.ClassifyWriteSql("UPDATE [dbo].[Orders] SET Status = 'Closed'"));
+    }
+
     private sealed class StaticEntitySeeder(string key, string entityId) : ISecurityDataSeeder
     {
         public Task<IReadOnlyDictionary<string, string>> SeedAsync(

@@ -586,14 +586,134 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         return true;
     }
 
-    private static bool ClassifyWriteSql(string sql)
+    internal static bool ClassifyWriteSql(string sql)
     {
-        ReadOnlySpan<char> span = SkipLeadingCommentsAndSetStatements(sql.AsSpan());
-        return StartsWithSqlKeyword(span, "INSERT")
-            || StartsWithSqlKeyword(span, "UPDATE")
-            || StartsWithSqlKeyword(span, "DELETE")
-            || StartsWithSqlKeyword(span, "MERGE")
-            || StartsWithSqlKeyword(span, "REPLACE");
+        if (string.IsNullOrWhiteSpace(sql))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> span = sql.AsSpan();
+        while (true)
+        {
+            span = SkipLeadingCommentsAndSetStatements(span);
+            if (span.IsEmpty)
+            {
+                return false;
+            }
+
+            if (StartsWithSqlKeyword(span, "INSERT")
+                || StartsWithSqlKeyword(span, "UPDATE")
+                || StartsWithSqlKeyword(span, "DELETE")
+                || StartsWithSqlKeyword(span, "MERGE")
+                || StartsWithSqlKeyword(span, "REPLACE"))
+            {
+                if (!IsTempOrTableVariableMutation(span))
+                {
+                    return true;
+                }
+            }
+
+            int semicolon = span.IndexOf(';');
+            if (semicolon < 0)
+            {
+                return false;
+            }
+
+            span = span[(semicolon + 1)..];
+        }
+    }
+
+    private static bool IsTempOrTableVariableMutation(ReadOnlySpan<char> statement)
+    {
+        // Advance past the leading DML keyword (INSERT/UPDATE/DELETE/MERGE/REPLACE)
+        int i = 0;
+        while (i < statement.Length && char.IsLetter(statement[i]))
+        {
+            i++;
+        }
+
+        ReadOnlySpan<char> rest = SkipLeadingComments(statement[i..]);
+
+        // Skip optional TOP (...) clause (T-SQL: INSERT TOP (10) INTO @Selected ...)
+        if (StartsWithSqlKeyword(rest, "TOP"))
+        {
+            rest = SkipLeadingComments(rest[3..]);
+            if (!rest.IsEmpty && rest[0] == '(')
+            {
+                int closeParen = rest.IndexOf(')');
+                if (closeParen >= 0)
+                {
+                    rest = SkipLeadingComments(rest[(closeParen + 1)..]);
+                }
+            }
+            else
+            {
+                int j = 0;
+                while (j < rest.Length && !char.IsWhiteSpace(rest[j]))
+                {
+                    j++;
+                }
+
+                rest = SkipLeadingComments(rest[j..]);
+            }
+        }
+
+        // Skip optional INTO or FROM keyword
+        if (StartsWithSqlKeyword(rest, "INTO"))
+        {
+            rest = SkipLeadingComments(rest[4..]);
+        }
+        else if (StartsWithSqlKeyword(rest, "FROM"))
+        {
+            rest = SkipLeadingComments(rest[4..]);
+        }
+
+        if (rest.IsEmpty)
+        {
+            return false;
+        }
+
+        char first = rest[0];
+        if (first is '[' or '"' or '`')
+        {
+            return rest.Length > 1 && rest[1] is '@' or '#';
+        }
+
+        return first is '@' or '#';
+    }
+
+    private static ReadOnlySpan<char> SkipLeadingComments(ReadOnlySpan<char> span)
+    {
+        while (true)
+        {
+            span = span.TrimStart();
+            if (span.StartsWith("--", StringComparison.Ordinal))
+            {
+                int newline = span.IndexOf('\n');
+                if (newline < 0)
+                {
+                    return ReadOnlySpan<char>.Empty;
+                }
+
+                span = span[(newline + 1)..];
+                continue;
+            }
+
+            if (span.StartsWith("/*", StringComparison.Ordinal))
+            {
+                int endComment = span.IndexOf("*/", StringComparison.Ordinal);
+                if (endComment < 0)
+                {
+                    return ReadOnlySpan<char>.Empty;
+                }
+
+                span = span[(endComment + 2)..];
+                continue;
+            }
+
+            return span;
+        }
     }
 
     private static ReadOnlySpan<char> SkipLeadingCommentsAndSetStatements(ReadOnlySpan<char> span)
