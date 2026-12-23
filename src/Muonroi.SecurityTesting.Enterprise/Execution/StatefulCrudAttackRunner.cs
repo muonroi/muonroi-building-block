@@ -315,6 +315,10 @@ public sealed class StatefulCrudAttackRunner
         "USER_NOT_FOUND",
         "ENTITY_NOT_FOUND",
         "PERMISSION_DENIED",
+        "NOT_ACCESS",
+        "NOTACCESS",
+        "NO_ACCESS",
+        "NOACCESS",
         "PERMISSIONDENIED",
         "NOT_EXIST",
         "NOTEXIST",
@@ -14122,18 +14126,18 @@ public sealed class StatefulCrudAttackRunner
                 return false;
             }
 
-            if (TryExtractConcreteIdFromJsonObject(doc.RootElement, protectedPersonaIds, out harvestedId))
-            {
-                return true;
-            }
-
-            foreach (string wrapperKey in new[] { "data", "result", "item", "value" })
+            // Inspect standard wrapper envelopes FIRST. When a response envelope carries a data/result/payload
+            // wrapper (e.g. {"id":"<correlation-uuid>","isSuccess":true,"data":true}), the root "id" property
+            // is an envelope correlation identifier rather than a persisted entity ID — never harvest it.
+            bool hasWrapperEnvelope = false;
+            foreach (string wrapperKey in new[] { "data", "result", "item", "value", "payload" })
             {
                 if (!TryGetJsonPropertyIgnoreCase(doc.RootElement, wrapperKey, out JsonElement wrapper))
                 {
                     continue;
                 }
 
+                hasWrapperEnvelope = true;
                 if (wrapper.ValueKind == JsonValueKind.Object
                     && TryExtractConcreteIdFromJsonObject(wrapper, protectedPersonaIds, out harvestedId))
                 {
@@ -14152,6 +14156,16 @@ public sealed class StatefulCrudAttackRunner
                         return !string.IsNullOrWhiteSpace(harvestedId);
                     }
                 }
+            }
+
+            if (hasWrapperEnvelope)
+            {
+                return false;
+            }
+
+            if (TryExtractConcreteIdFromJsonObject(doc.RootElement, protectedPersonaIds, out harvestedId))
+            {
+                return true;
             }
         }
         catch (JsonException ex)
