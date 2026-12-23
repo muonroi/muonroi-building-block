@@ -3610,7 +3610,7 @@ public sealed class StatefulCrudAttackRunner
         // ("id", "userId", "entityId", "accountId", "recordId") that is empty/null/default (a POST create payload),
         // inject Tenant-A's target entity ID into that primary ID field (and refresh unique fields) BEFORE
         // falling back to secondary/FK *Id fields like parentId/customerId.
-        if (HasEmptyPrimaryEntityIdProperty(ownerRequestBody, _logger) &&
+        if (HasEmptyOrOmittedPrimaryEntityIdProperty(endpoint, ownerRequestBody, _logger) &&
             TryBuildUpsertBodyIdBolaPayload(
                 endpoint,
                 ownerBaseline,
@@ -14692,7 +14692,10 @@ public sealed class StatefulCrudAttackRunner
         }
     }
 
-    private static bool HasEmptyPrimaryEntityIdProperty(string? requestBodyJson, IMLog<StatefulCrudAttackRunner>? logger)
+    private static bool HasEmptyOrOmittedPrimaryEntityIdProperty(
+        MApiSecurityEndpointNode endpoint,
+        string? requestBodyJson,
+        IMLog<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(requestBodyJson))
         {
@@ -14707,13 +14710,11 @@ public sealed class StatefulCrudAttackRunner
                 return false;
             }
 
+            HashSet<string> presentKeys = new(StringComparer.OrdinalIgnoreCase);
             foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
             {
-                if (!string.Equals(prop.Name, "id", StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(prop.Name, "userId", StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(prop.Name, "entityId", StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(prop.Name, "accountId", StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(prop.Name, "recordId", StringComparison.OrdinalIgnoreCase))
+                presentKeys.Add(prop.Name);
+                if (!IsPrimaryEntityIdPropertyName(prop.Name))
                 {
                     continue;
                 }
@@ -14733,16 +14734,40 @@ public sealed class StatefulCrudAttackRunner
                     return true;
                 }
             }
+
+            Type? bodyType = EndpointPayloadSynthesizer.ResolveClrType(endpoint.Transport.RequestBodyTypeName);
+            if (bodyType is not null)
+            {
+                foreach (PropertyInfo prop in bodyType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (!prop.CanWrite || prop.SetMethod is null || !prop.SetMethod.IsPublic)
+                    {
+                        continue;
+                    }
+
+                    if (IsPrimaryEntityIdPropertyName(prop.Name) && !presentKeys.Contains(prop.Name))
+                    {
+                        return true;
+                    }
+                }
+            }
         }
         catch (JsonException ex)
         {
             logger?.Debug(
-                "[StatefulCrudAttackRunner] Failed to parse request body JSON while checking empty primary entity ID: {Message}",
+                "[StatefulCrudAttackRunner] Failed to parse request body JSON while checking empty/omitted primary entity ID: {Message}",
                 ex.Message);
         }
 
         return false;
     }
+
+    private static bool IsPrimaryEntityIdPropertyName(string name) =>
+        string.Equals(name, "id", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(name, "userId", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(name, "entityId", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(name, "accountId", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(name, "recordId", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsPureCreateInsertWithoutTargetReadOrUpdate(
         MApiSecurityEndpointNode endpoint,
