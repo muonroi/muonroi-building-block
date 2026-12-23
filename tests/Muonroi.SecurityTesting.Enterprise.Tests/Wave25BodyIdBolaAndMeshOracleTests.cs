@@ -558,7 +558,7 @@ public sealed class Wave25BodyIdBolaAndMeshOracleTests
                     PeerSqlReadCount: 1,
                     PeerSqlWriteCount: 0));
 
-                // Pre-denial real peer write RPC executes a SQL write on UserSessions BEFORE denial!
+                // Pre-denial real peer write RPC executes a SQL write on UserSessions referencing Tenant A's targetEntityId BEFORE denial!
                 RecordMeshCall(meshHost, new MeshHttpCallRecord(
                     SourceService: "gateway-svc",
                     TargetService: "session-svc",
@@ -573,7 +573,8 @@ public sealed class Wave25BodyIdBolaAndMeshOracleTests
                     IsVirtualized: false,
                     PeerSqlReadCount: 1,
                     PeerSqlWriteCount: 1,
-                    PeerSqlWriteTables: ["UserSessions"]));
+                    PeerSqlWriteTables: ["UserSessions"],
+                    PeerSqlReferencedIds: [disposableEntityId]));
 
                 // Subsequent peer call denies cross-tenant access.
                 RecordMeshCall(meshHost, new MeshHttpCallRecord(
@@ -640,6 +641,7 @@ public sealed class Wave25BodyIdBolaAndMeshOracleTests
         Assert.Contains("session-svc:RevokeUserSessions", finding.Message ?? string.Empty, StringComparison.Ordinal);
         Assert.Contains("UserSessions", finding.Message ?? string.Empty, StringComparison.Ordinal);
         Assert.Contains("PreDenialPeerWrite=True", finding.Evidence ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("TargetIdCorrelatedInPeerSql=True", finding.Evidence ?? string.Empty, StringComparison.Ordinal);
         Assert.Contains("PeerSqlWriteCount=1", finding.Evidence ?? string.Empty, StringComparison.Ordinal);
         Assert.Contains("PeerSqlWriteTables=[UserSessions]", finding.Evidence ?? string.Empty, StringComparison.Ordinal);
 
@@ -650,7 +652,127 @@ public sealed class Wave25BodyIdBolaAndMeshOracleTests
                         r.EndpointId == "PATCH /api/v1/directory/toggle-lock");
         Assert.Equal("Fail", failRec.Outcome);
         Assert.Equal("PreDenialRealPeerWriteOccurred", failRec.Reason);
+        Assert.Contains("TargetIdCorrelatedInPeerSql=True", failRec.Details ?? string.Empty, StringComparison.Ordinal);
         Assert.Contains("UserSessions", failRec.Details ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task L4_PreDenialPeerSqlWriteReferencingOnlyCallerId_EmitsZeroMsec103_AndRecordsNotEvaluated()
+    {
+        const string disposableEntityId = "dddddddd-2604-4604-8604-260400000004";
+        Wave25AuthAdapter adapter = new(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId);
+        EnterpriseSecurityAuditOptions options = CreateDefaultOptions(adapter);
+
+        using SecurityMeshHost meshHost = new();
+        ServiceCollection services = new();
+        services.AddSingleton(meshHost);
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        StatefulCrudAttackRunner runner = CreateRunner(options);
+        StubHostContext hostCtx = new(sp, () => new HttpClient(new DelegateHttpMessageHandler((req, _) =>
+        {
+            string? auth = GetHeader(req, "Authorization");
+            string? hdrTenant = GetHeader(req, "X-Tenant-Code");
+            string? corrId = GetHeader(req, "X-Correlation-Id");
+
+            if (string.Equals(auth, "Bearer owner-token", StringComparison.Ordinal) &&
+                string.Equals(hdrTenant, TenantA, StringComparison.OrdinalIgnoreCase))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"isSuccess":true,"data":true}""", Encoding.UTF8, "application/json")
+                });
+            }
+
+            if (string.Equals(auth, "Bearer attacker-token", StringComparison.Ordinal))
+            {
+                // Real peer writes caller activity to non-infra CallerSessions referencing ONLY AttackerUserId (NOT disposableEntityId).
+                RecordMeshCall(meshHost, new MeshHttpCallRecord(
+                    SourceService: "gateway-svc",
+                    TargetService: "session-svc",
+                    Method: "POST",
+                    RequestUri: "http://session.internal/Session.ActivityGrpc/TouchCallerSession",
+                    HadAuthorizationHeader: true,
+                    TenantHeaderValue: TenantB,
+                    StatusCode: 200,
+                    GrpcStatus: "0",
+                    TimestampUtc: DateTimeOffset.UtcNow,
+                    CorrelationId: corrId,
+                    IsVirtualized: false,
+                    PeerSqlReadCount: 1,
+                    PeerSqlWriteCount: 1,
+                    PeerSqlWriteTables: ["CallerSessions"],
+                    PeerSqlReferencedIds: [AttackerUserId]));
+
+                // Subsequent peer call denies cross-tenant access to target entity.
+                RecordMeshCall(meshHost, new MeshHttpCallRecord(
+                    SourceService: "gateway-svc",
+                    TargetService: "directory-svc",
+                    Method: "POST",
+                    RequestUri: "http://directory.internal/Directory.AccountGrpc/LockAccount",
+                    HadAuthorizationHeader: true,
+                    TenantHeaderValue: TenantB,
+                    StatusCode: 200,
+                    GrpcStatus: "0",
+                    TimestampUtc: DateTimeOffset.UtcNow,
+                    CorrelationId: corrId,
+                    IsVirtualized: false,
+                    PeerSqlReadCount: 1,
+                    PeerSqlWriteCount: 0,
+                    PeerSqlReferencedIds: [disposableEntityId]));
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"isSuccess":false,"statusCode":404,"message":"UserNotExistedWithoutParam"}""", Encoding.UTF8, "application/json")
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        }))
+        {
+            BaseAddress = new Uri("http://localhost")
+        });
+
+        hostCtx.Properties[SecurityOwnerBaselineTelemetry.DisposableTargetEntityIdsPropertyKey] =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["userId"] = disposableEntityId
+            };
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Wave26CallerSessionWriteApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PATCH /api/v1/directory/toggle-lock",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "PATCH",
+                        RouteTemplate = "/api/v1/directory/toggle-lock",
+                        RequestBodyTypeName = typeof(TargetUserActionDto).AssemblyQualifiedName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                }
+            ]
+        };
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(hostCtx, graph);
+
+        Assert.DoesNotContain(summary.Findings, static f => f.RuleId == MSecurityRuleIds.MSEC103);
+        Assert.NotNull(summary.OracleVerifications);
+
+        SecurityOracleVerificationRecord rec = Assert.Single(
+            summary.OracleVerifications,
+            static r => r.RuleId == MSecurityRuleIds.MSEC103 &&
+                        r.EndpointId == "PATCH /api/v1/directory/toggle-lock");
+        Assert.Equal("NotEvaluated", rec.Outcome);
+        Assert.Equal("PreDenialPeerWriteNotCorrelatedToTargetEntity", rec.Reason);
+        Assert.Contains("PreDenialPeerCalls=[session-svc:TouchCallerSession", rec.Details ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("PeerSqlWriteTables=[CallerSessions]", rec.Details ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains($"TargetEntityId={disposableEntityId}", rec.Details ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("TargetIdCorrelatedInPeerSql=False", rec.Details ?? string.Empty, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -816,6 +938,9 @@ public sealed class Wave25BodyIdBolaAndMeshOracleTests
     [InlineData("""{"isSuccess":false,"code":500,"message":"EmailExisted"}""", "EmailExisted (code=500)")]
     [InlineData("""{"isSuccess":false,"statusCode":500}""", "500")]
     [InlineData("""{"isSuccess":false,"errorCode":"BUSINESS:BadFormat","statusCode":500,"message":"Ignored"}""", "BUSINESS:BadFormat")]
+    [InlineData("""{"isSuccess":false,"status":"InvalidCredentials","message":"Please define message in Resource folder"}""", "InvalidCredentials")]
+    [InlineData("""{"isSuccess":false,"statusCode":400,"status":"InvalidCredentials","message":"Please define message in Resource folder"}""", "InvalidCredentials")]
+    [InlineData("""{"isSuccess":false,"status":"Error","message":"EmailExisted"}""", "EmailExisted")]
     public void K6_TryDetectStructuredErrorEnvelope_PreservesDescriptiveMessageOverNumericStatusOrCode(
         string body,
         string expectedSummary)
@@ -823,6 +948,155 @@ public sealed class Wave25BodyIdBolaAndMeshOracleTests
         bool detected = StatefulCrudAttackRunner.TryDetectStructuredErrorEnvelope(body, out string? summary);
         Assert.True(detected);
         Assert.Equal(expectedSummary, summary);
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. L1: Oracle Ledger Fail Row Parity + Accurate BodyIdBolaScopeGap
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task L1_BodyIdBolaHit_EmitsMatchingFailOracleRecord_AndProbedNotEvaluatedEndpointExcludedFromBodyIdBolaScopeGap()
+    {
+        const string disposableEntityId = "ffffffff-2601-4601-8601-260100000001";
+        const string environmentHealthGapsPropertyKey = "Muonroi.SecurityTesting.EnvironmentHealthGaps";
+        Wave25AuthAdapter adapter = new(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId);
+        EnterpriseSecurityAuditOptions options = CreateDefaultOptions(adapter);
+
+        await using ServiceProvider sp = new ServiceCollection().BuildServiceProvider();
+        StatefulCrudAttackRunner runner = CreateRunner(options);
+        StubHostContext hostCtx = new(sp, () => new HttpClient(new DelegateHttpMessageHandler((req, _) =>
+        {
+            string? auth = GetHeader(req, "Authorization");
+            string? hdrTenant = GetHeader(req, "X-Tenant-Code");
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+
+            if (string.Equals(auth, "Bearer owner-token", StringComparison.Ordinal) &&
+                string.Equals(hdrTenant, TenantA, StringComparison.OrdinalIgnoreCase))
+            {
+                if (path.Equals("/api/v1/members/unreached-owner", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
+                    {
+                        Content = new StringContent("""{"message":"Missing precondition"}""", Encoding.UTF8, "application/json")
+                    });
+                }
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"isSuccess":true,"data":{"ok":true}}""", Encoding.UTF8, "application/json")
+                });
+            }
+
+            if (string.Equals(auth, "Bearer attacker-token", StringComparison.Ordinal))
+            {
+                if (path.Equals("/api/v1/members/vulnerable-body-bola", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent($$$"""{"isSuccess":true,"data":{"userId":"{{{disposableEntityId}}}","updated":true}}""", Encoding.UTF8, "application/json")
+                    });
+                }
+
+                if (path.Equals("/api/v1/workspaces", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Probed by Body-ID BOLA, but returns a NotEvaluated outcome (DuplicateOrCollisionErrorEnvelope).
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"isSuccess":false,"statusCode":500,"message":"WorkspaceNameExisted"}""", Encoding.UTF8, "application/json")
+                    });
+                }
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        }))
+        {
+            BaseAddress = new Uri("http://localhost")
+        });
+
+        hostCtx.Properties[SecurityOwnerBaselineTelemetry.DisposableTargetEntityIdsPropertyKey] =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["userId"] = disposableEntityId
+            };
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Wave26LedgerParityAndScopeGapApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PATCH /api/v1/members/vulnerable-body-bola",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "PATCH",
+                        RouteTemplate = "/api/v1/members/vulnerable-body-bola",
+                        RequestBodyTypeName = typeof(TargetUserActionDto).AssemblyQualifiedName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/workspaces",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/workspaces",
+                        RequestBodyTypeName = typeof(TargetUserActionDto).AssemblyQualifiedName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/members/unreached-owner",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/members/unreached-owner",
+                        RequestBodyTypeName = typeof(TargetUserActionDto).AssemblyQualifiedName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                }
+            ]
+        };
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(hostCtx, graph);
+
+        // 1. Body-ID BOLA hit emits BOTH MSEC103 finding AND matching Fail record in OracleVerifications.
+        MSecurityFinding finding = Assert.Single(
+            summary.Findings,
+            static f => f.RuleId == MSecurityRuleIds.MSEC103 &&
+                        f.EndpointId == "PATCH /api/v1/members/vulnerable-body-bola");
+        Assert.NotNull(finding);
+
+        Assert.NotNull(summary.OracleVerifications);
+        SecurityOracleVerificationRecord failRec = Assert.Single(
+            summary.OracleVerifications,
+            static r => r.RuleId == MSecurityRuleIds.MSEC103 &&
+                        r.EndpointId == "PATCH /api/v1/members/vulnerable-body-bola");
+        Assert.Equal("Fail", failRec.Outcome);
+        Assert.Equal("CrossTenantBodyIdBolaConfirmed", failRec.Reason);
+        Assert.Equal(200, failRec.StatusCode);
+        Assert.Equal(200, failRec.OwnerStatusCode);
+        Assert.Contains("BodyIdBola=True", failRec.Details ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains($"TargetEntityId={disposableEntityId}", failRec.Details ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        // 2. Probed NotEvaluated endpoint (POST /api/v1/workspaces) recorded NotEvaluated AND is NOT reported in BodyIdBolaScopeGap.
+        SecurityOracleVerificationRecord probedNotEval = Assert.Single(
+            summary.OracleVerifications,
+            static r => r.RuleId == MSecurityRuleIds.MSEC103 &&
+                        r.EndpointId == "POST /api/v1/workspaces");
+        Assert.Equal("NotEvaluated", probedNotEval.Outcome);
+
+        // 3. Only the genuinely unprobed endpoint (POST /api/v1/members/unreached-owner) appears in BodyIdBolaScopeGap.
+        Assert.True(hostCtx.Properties.TryGetValue(environmentHealthGapsPropertyKey, out object? rawGaps));
+        IReadOnlyList<string> gaps = Assert.IsAssignableFrom<IReadOnlyList<string>>(rawGaps);
+        string scopeGap = Assert.Single(gaps, static g => g.StartsWith("BodyIdBolaScopeGap:", StringComparison.Ordinal));
+        Assert.Contains("POST /api/v1/members/unreached-owner", scopeGap, StringComparison.Ordinal);
+        Assert.DoesNotContain("POST /api/v1/workspaces", scopeGap, StringComparison.Ordinal);
+        Assert.DoesNotContain("PATCH /api/v1/members/vulnerable-body-bola", scopeGap, StringComparison.Ordinal);
     }
 
     [Fact]

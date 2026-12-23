@@ -26,6 +26,7 @@ namespace Muonroi.SecurityTesting.Mesh;
 /// <param name="PeerSqlReadCount">Number of SQL <c>SELECT</c> commands executed by the target peer service during this hop.</param>
 /// <param name="PeerSqlWriteCount">Number of substantive (non-infrastructure) SQL write commands (<c>INSERT</c>/<c>UPDATE</c>/<c>DELETE</c>/<c>MERGE</c>/<c>REPLACE</c>) executed by the target peer service during this hop.</param>
 /// <param name="PeerSqlWriteTables">Optional distinct ordered list of substantive table names mutated by the target peer service during this hop, or <see langword="null"/> when no substantive writes occurred.</param>
+/// <param name="PeerSqlReferencedIds">Optional distinct sanitized entity identifier values (GUIDs or positive ID parameters, never secrets) referenced by non-infrastructure SQL commands executed by the target peer service during this hop, or <see langword="null"/> when SQL parameter capture was unavailable.</param>
 public sealed record MeshHttpCallRecord(
     string SourceService,
     string TargetService,
@@ -42,7 +43,8 @@ public sealed record MeshHttpCallRecord(
     long? ElapsedMs = null,
     int PeerSqlReadCount = 0,
     int PeerSqlWriteCount = 0,
-    IReadOnlyList<string>? PeerSqlWriteTables = null);
+    IReadOnlyList<string>? PeerSqlWriteTables = null,
+    IReadOnlyList<string>? PeerSqlReferencedIds = null);
 
 /// <summary>
 /// Represents an integration or domain event envelope routed through <see cref="InMemoryMeshEventBridge"/>.
@@ -604,7 +606,8 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 hop.ElapsedMs,
                 hop.PeerSqlReadCount,
                 hop.PeerSqlWriteCount,
-                hop.PeerSqlWriteTables))
+                hop.PeerSqlWriteTables,
+                hop.PeerSqlReferencedIds))
             .ToList();
 
         report.MeshCrossServiceCalls = report.MeshCrossServiceCalls.Count > 0
@@ -979,7 +982,7 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 .ConfigureAwait(false);
 
             sw.Stop();
-            (int peerSqlReadCount, int peerSqlWriteCount, IReadOnlyList<string>? peerSqlWriteTables) =
+            (int peerSqlReadCount, int peerSqlWriteCount, IReadOnlyList<string>? peerSqlWriteTables, IReadOnlyList<string>? peerSqlReferencedIds) =
                 SummarizePeerSqlCommands(capturedPeerSql);
 
             string? grpcStatus = TryExtractResponseHeaderValue(bufferedResponse, "grpc-status");
@@ -1006,7 +1009,8 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 ElapsedMs: sw.ElapsedMilliseconds,
                 PeerSqlReadCount: peerSqlReadCount,
                 PeerSqlWriteCount: peerSqlWriteCount,
-                PeerSqlWriteTables: peerSqlWriteTables);
+                PeerSqlWriteTables: peerSqlWriteTables,
+                PeerSqlReferencedIds: peerSqlReferencedIds);
 
             lock (_sync)
             {
@@ -1018,7 +1022,7 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         catch (Exception ex)
         {
             sw.Stop();
-            (int peerSqlReadCount, int peerSqlWriteCount, IReadOnlyList<string>? peerSqlWriteTables) =
+            (int peerSqlReadCount, int peerSqlWriteCount, IReadOnlyList<string>? peerSqlWriteTables, IReadOnlyList<string>? peerSqlReferencedIds) =
                 SummarizePeerSqlCommands(capturedPeerSql);
 
             string exceptionSummary = $"{ex.GetType().Name}: {Truncate(ex.Message, 200)}";
@@ -1049,7 +1053,8 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 ElapsedMs: sw.ElapsedMilliseconds,
                 PeerSqlReadCount: peerSqlReadCount,
                 PeerSqlWriteCount: peerSqlWriteCount,
-                PeerSqlWriteTables: peerSqlWriteTables);
+                PeerSqlWriteTables: peerSqlWriteTables,
+                PeerSqlReferencedIds: peerSqlReferencedIds);
 
             lock (_sync)
             {
@@ -1202,27 +1207,31 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         return peerTask;
     }
 
-    private static (int ReadCount, int WriteCount, IReadOnlyList<string>? WriteTables) SummarizePeerSqlCommands(
+    private static (int ReadCount, int WriteCount, IReadOnlyList<string>? WriteTables, IReadOnlyList<string>? ReferencedIds) SummarizePeerSqlCommands(
         IReadOnlyList<ObservedSqlCommand> commands)
     {
         if (commands.Count == 0)
         {
-            return (0, 0, null);
+            return (0, 0, null, null);
         }
 
+        const int maxReferencedIdsPerHop = 64;
         int readCount = 0;
         int writeCount = 0;
         List<string> writeTables = [];
         HashSet<string> seenWriteTables = new(StringComparer.OrdinalIgnoreCase);
+        List<string> referencedIds = [];
+        HashSet<string> seenReferencedIds = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (ObservedSqlCommand cmd in commands)
         {
+            bool isPassiveTable = IsPassiveInfrastructureTable(cmd.TableName);
+
             if (string.Equals(cmd.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
             {
                 readCount++;
             }
-            else if (ScopedEfSqlAuditListener.IsWriteOperation(cmd.Operation)
-                && !IsPassiveInfrastructureTable(cmd.TableName))
+            else if (ScopedEfSqlAuditListener.IsWriteOperation(cmd.Operation) && !isPassiveTable)
             {
                 writeCount++;
                 if (!string.IsNullOrWhiteSpace(cmd.TableName) && seenWriteTables.Add(cmd.TableName))
@@ -1230,15 +1239,35 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                     writeTables.Add(cmd.TableName);
                 }
             }
+
+            if (!isPassiveTable && cmd.ReferencedIdValues is { Count: > 0 })
+            {
+                foreach (string idVal in cmd.ReferencedIdValues)
+                {
+                    if (referencedIds.Count >= maxReferencedIdsPerHop)
+                    {
+                        break;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(idVal) && seenReferencedIds.Add(idVal))
+                    {
+                        referencedIds.Add(idVal);
+                    }
+                }
+            }
         }
+
+        IReadOnlyList<string> effectiveReferencedIds = referencedIds.Count > 0
+            ? referencedIds
+            : Array.Empty<string>();
 
         if (writeTables.Count == 0)
         {
-            return (readCount, writeCount, null);
+            return (readCount, writeCount, null, effectiveReferencedIds);
         }
 
         writeTables.Sort(StringComparer.OrdinalIgnoreCase);
-        return (readCount, writeCount, writeTables);
+        return (readCount, writeCount, writeTables, effectiveReferencedIds);
     }
 
     internal static bool IsPassiveInfrastructureTable(string? tableName)

@@ -18,7 +18,8 @@ internal sealed record ObservedSqlCommand(
     string TableName,
     string CommandText,
     bool HasTenantPredicate,
-    DateTimeOffset ObservedAtUtc);
+    DateTimeOffset ObservedAtUtc,
+    IReadOnlyList<string>? ReferencedIdValues = null);
 
 /// <summary>
 /// Thread-safe, AsyncLocal-scoped EF Core and ADO.NET (<c>SqlClientDiagnosticListener</c>)
@@ -34,8 +35,24 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
     private const string SqlClientListenerName = "SqlClientDiagnosticListener";
     private const string MicrosoftSqlClientWriteCommandBeforeEvent = "Microsoft.Data.SqlClient.WriteCommandBefore";
     private const string SystemSqlClientWriteCommandBeforeEvent = "System.Data.SqlClient.WriteCommandBefore";
+    private const int MaxReferencedIdsPerCommand = 16;
     private static readonly TimeSpan EfCoreDedupWindow = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan PendingEfRetentionWindow = TimeSpan.FromSeconds(5);
+
+    private static readonly string[] SensitiveSqlParameterNameTokens =
+    [
+        "password",
+        "secret",
+        "token",
+        "hash",
+        "salt",
+        "key",
+        "credential"
+    ];
+
+    private static readonly Regex InlineGuidRegex = new(
+        @"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+        RegexOptions.Compiled);
 
     private static readonly Regex LeadingNoiseRegex = new(
         @"^(?:\s*(?:--[^\r\n]*|/\*[\s\S]*?\*/|SET\s+[^;]+;|DECLARE\s+[^;]+;)\s*)+",
@@ -146,6 +163,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         }
 
         bool hasTenantPredicate = HasTenantFilterInWhere(sql);
+        IReadOnlyList<string>? referencedIdValues = ExtractReferencedIdValues(dbCommand, sql);
         DateTimeOffset observedAtUtc = DateTimeOffset.UtcNow;
 
         lock (state.Commands)
@@ -166,7 +184,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
                     continue;
                 }
 
-                state.Commands.Add(new ObservedSqlCommand(operation, tableName, sql, hasTenantPredicate, observedAtUtc));
+                state.Commands.Add(new ObservedSqlCommand(operation, tableName, sql, hasTenantPredicate, observedAtUtc, referencedIdValues));
             }
         }
     }
@@ -430,6 +448,189 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         }
 
         return cleaned;
+    }
+
+    internal static IReadOnlyList<string>? ExtractReferencedIdValues(DbCommand dbCommand, string sql)
+    {
+        List<string> values = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            DbParameterCollection parameters = dbCommand.Parameters;
+            for (int i = 0; i < parameters.Count && values.Count < MaxReferencedIdsPerCommand; i++)
+            {
+                DbParameter? param = parameters[i];
+                if (param is null)
+                {
+                    continue;
+                }
+
+                string paramName = param.ParameterName ?? string.Empty;
+                if (IsSensitiveParameterName(paramName))
+                {
+                    continue;
+                }
+
+                object? rawVal = param.Value;
+                if (rawVal is null or DBNull)
+                {
+                    continue;
+                }
+
+                string? extracted = TryExtractScalarIdValue(paramName, rawVal);
+                if (!string.IsNullOrWhiteSpace(extracted) && seen.Add(extracted))
+                {
+                    values.Add(extracted);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[ScopedEfSqlAuditListener] Could not inspect DbCommand.Parameters for referenced ID correlation: {Message}",
+                ex.Message);
+        }
+
+        if (values.Count < MaxReferencedIdsPerCommand && !string.IsNullOrWhiteSpace(sql))
+        {
+            foreach (Match match in InlineGuidRegex.Matches(sql))
+            {
+                if (values.Count >= MaxReferencedIdsPerCommand)
+                {
+                    break;
+                }
+
+                if (Guid.TryParse(match.Value, out Guid inlineGuid) && inlineGuid != Guid.Empty)
+                {
+                    string formatted = inlineGuid.ToString("D");
+                    if (seen.Add(formatted))
+                    {
+                        values.Add(formatted);
+                    }
+                }
+            }
+        }
+
+        return values.Count > 0 ? values : null;
+    }
+
+    private static bool IsSensitiveParameterName(string? paramName)
+    {
+        if (string.IsNullOrWhiteSpace(paramName))
+        {
+            return false;
+        }
+
+        foreach (string token in SensitiveSqlParameterNameTokens)
+        {
+            if (paramName.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsIdLikeParameterName(string? paramName)
+    {
+        if (string.IsNullOrWhiteSpace(paramName))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> cleaned = paramName.AsSpan().Trim().TrimStart("@:$?");
+        if (cleaned.IsEmpty)
+        {
+            return false;
+        }
+
+        if (cleaned.Contains("id", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (cleaned.StartsWith("__", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if ((cleaned[0] == 'p' || cleaned[0] == 'P') && cleaned.Length >= 2)
+        {
+            bool allDigits = true;
+            for (int i = 1; i < cleaned.Length; i++)
+            {
+                if (!char.IsAsciiDigit(cleaned[i]))
+                {
+                    allDigits = false;
+                    break;
+                }
+            }
+
+            if (allDigits)
+            {
+                return true;
+            }
+        }
+
+        bool numericOnly = true;
+        for (int i = 0; i < cleaned.Length; i++)
+        {
+            if (!char.IsAsciiDigit(cleaned[i]))
+            {
+                numericOnly = false;
+                break;
+            }
+        }
+
+        return numericOnly;
+    }
+
+    private static string? TryExtractScalarIdValue(string paramName, object rawVal)
+    {
+        switch (rawVal)
+        {
+            case Guid guidVal when guidVal != Guid.Empty:
+                return guidVal.ToString("D");
+
+            case string strVal:
+            {
+                string trimmed = strVal.Trim();
+                if (string.IsNullOrEmpty(trimmed))
+                {
+                    return null;
+                }
+
+                if (Guid.TryParse(trimmed, out Guid parsedGuid) && parsedGuid != Guid.Empty)
+                {
+                    return parsedGuid.ToString("D");
+                }
+
+                if (trimmed.Length <= 20
+                    && IsIdLikeParameterName(paramName)
+                    && long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedLong)
+                    && parsedLong > 0)
+                {
+                    return parsedLong.ToString(CultureInfo.InvariantCulture);
+                }
+
+                return null;
+            }
+
+            case int intVal when intVal > 0 && IsIdLikeParameterName(paramName):
+                return intVal.ToString(CultureInfo.InvariantCulture);
+
+            case long longVal when longVal > 0 && IsIdLikeParameterName(paramName):
+                return longVal.ToString(CultureInfo.InvariantCulture);
+
+            case short shortVal when shortVal > 0 && IsIdLikeParameterName(paramName):
+                return shortVal.ToString(CultureInfo.InvariantCulture);
+
+            default:
+                return null;
+        }
     }
 
     private static bool HasTenantFilterInWhere(string sql)

@@ -3355,6 +3355,31 @@ public sealed class StatefulCrudAttackRunner
                                 Evidence = $"{baseEvidence}; ResponseDataState={dataState}; TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; OwnerBaselineMatched={ownerBaselineMatched}{headersSegment}{realPeerEvidenceSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(crossTenantOutcome.ResponseBody)}",
                                 IsRuntimeFinding = true
                             });
+
+                            int? failOwnerStatus = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
+                            string failOwnerDataState = ResolveOwnerDataState(ownerBaseline);
+                            string failDbObservation = ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint);
+                            string failAuditSuffix = FormatProbeAuditSuffix(
+                                crossTenantOutcome.ResolvedRoute,
+                                crossTenantOutcome.ProbeCorrelationId,
+                                ownerBaseline,
+                                probedEndpoint: endpoint,
+                                hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
+                            string failOwnerStatusSegment = failOwnerStatus.HasValue
+                                ? $"; OwnerStatus={failOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
+                                : string.Empty;
+                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC103,
+                                Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "Fail",
+                                StatusCode: crossTenantStatus,
+                                Reason: crossTenantRealMeshCalls.Count > 0
+                                    ? "CrossTenantBolaConfirmedViaRealPeer"
+                                    : "CrossTenantBolaConfirmed",
+                                Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={crossTenantStatus}{failOwnerStatusSegment}; OwnerDataState={failOwnerDataState}; DbObservation={failDbObservation}{realPeerEvidenceSegment}{failAuditSuffix}",
+                                OwnerStatusCode: failOwnerStatus,
+                                OwnerDataState: failOwnerDataState));
                         }
                         else
                         {
@@ -3517,6 +3542,31 @@ public sealed class StatefulCrudAttackRunner
                                 Evidence = $"{baseEvidence}; ResponseDataState={dataState}; TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; OwnerBaselineMatched={ownerBaselineMatched}; OwnerProperty={endpoint.EndpointAuth.OwnerPropertyName ?? "CreatorUserId"}{headersSegment}{realPeerEvidenceSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(intraTenantOutcome.ResponseBody)}",
                                 IsRuntimeFinding = true
                             });
+
+                            int? failOwnerStatus = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
+                            string failOwnerDataState = ResolveOwnerDataState(ownerBaseline);
+                            string failDbObservation = ResolveDbObservationLabel(intraTenantOutcome.Scope, endpoint);
+                            string failAuditSuffix = FormatProbeAuditSuffix(
+                                intraTenantOutcome.ResolvedRoute,
+                                intraTenantOutcome.ProbeCorrelationId,
+                                ownerBaseline,
+                                probedEndpoint: endpoint,
+                                hydratedQueryParameters: intraTenantOutcome.HydratedQueryParameters);
+                            string failOwnerStatusSegment = failOwnerStatus.HasValue
+                                ? $"; OwnerStatus={failOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
+                                : string.Empty;
+                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC103,
+                                Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "Fail",
+                                StatusCode: intraTenantStatus,
+                                Reason: intraTenantRealMeshCalls.Count > 0
+                                    ? "IntraTenantOwnerBolaConfirmedViaRealPeer"
+                                    : "IntraTenantOwnerBolaConfirmed",
+                                Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={intraTenantStatus}{failOwnerStatusSegment}; OwnerDataState={failOwnerDataState}; DbObservation={failDbObservation}{realPeerEvidenceSegment}{failAuditSuffix}",
+                                OwnerStatusCode: failOwnerStatus,
+                                OwnerDataState: failOwnerDataState));
                         }
                         else
                         {
@@ -3679,6 +3729,7 @@ public sealed class StatefulCrudAttackRunner
             return 0;
         }
 
+        runState.BodyIdBolaProbedEndpoints.Add(endpoint.EndpointId);
         int executed = 1;
         findings.AddRange(crossTenantOutcome.CapturedFindings);
 
@@ -3783,6 +3834,19 @@ public sealed class StatefulCrudAttackRunner
                             Evidence = $"{baseEvidence}; BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; OwnerStatus={ownerStatusCode}{headersSegment}{realPeerEvidenceSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(crossTenantOutcome.ResponseBody)}",
                             IsRuntimeFinding = true
                         });
+
+                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC103,
+                            Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "Fail",
+                            StatusCode: status,
+                            Reason: realBusinessMeshCalls.Count > 0
+                                ? "CrossTenantBodyIdBolaConfirmedViaRealPeer"
+                                : "CrossTenantBodyIdBolaConfirmed",
+                            Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{realPeerEvidenceSegment}{auditSuffix}",
+                            OwnerStatusCode: ownerStatusCode,
+                            OwnerDataState: ownerDataState));
                     }
                     else if (statusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                     {
@@ -8894,23 +8958,25 @@ public sealed class StatefulCrudAttackRunner
 
         foreach (JsonProperty prop in root.EnumerateObject())
         {
-            if (codeValue is null
+            if ((codeValue is null || IsPurelyNumeric(codeValue))
                 && (string.Equals(prop.Name, "errorCode", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(prop.Name, "code", StringComparison.OrdinalIgnoreCase)))
             {
                 string? scalar = ExtractStructuredEnvelopeScalar(prop.Value);
-                if (!string.IsNullOrWhiteSpace(scalar))
+                if (!string.IsNullOrWhiteSpace(scalar)
+                    && (codeValue is null || !IsPurelyNumeric(scalar)))
                 {
                     codeKey = prop.Name;
                     codeValue = scalar;
                 }
             }
-            else if (statusValue is null
+            else if ((statusValue is null || IsPurelyNumeric(statusValue))
                 && (string.Equals(prop.Name, "status", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(prop.Name, "statusCode", StringComparison.OrdinalIgnoreCase)))
             {
                 string? scalar = ExtractStructuredEnvelopeScalar(prop.Value);
-                if (!string.IsNullOrWhiteSpace(scalar))
+                if (!string.IsNullOrWhiteSpace(scalar)
+                    && (statusValue is null || !IsPurelyNumeric(scalar)))
                 {
                     statusKey = prop.Name;
                     statusValue = scalar;
@@ -9019,6 +9085,12 @@ public sealed class StatefulCrudAttackRunner
         {
             selected = codeValue;
         }
+        else if (!string.IsNullOrWhiteSpace(statusValue)
+            && !IsPurelyNumeric(statusValue)
+            && !GenericEnvelopeErrorCodes.Contains(statusValue))
+        {
+            selected = statusValue;
+        }
         else if (!string.IsNullOrWhiteSpace(messageValue))
         {
             string? numericOrGenericTag = !string.IsNullOrWhiteSpace(codeValue)
@@ -9030,10 +9102,6 @@ public sealed class StatefulCrudAttackRunner
             selected = !string.IsNullOrWhiteSpace(numericOrGenericTag)
                 ? $"{messageValue} ({numericOrGenericTag})"
                 : messageValue;
-        }
-        else if (!string.IsNullOrWhiteSpace(statusValue) && !IsPurelyNumeric(statusValue))
-        {
-            selected = statusValue;
         }
         else if (!string.IsNullOrWhiteSpace(codeValue))
         {
@@ -9786,7 +9854,9 @@ public sealed class StatefulCrudAttackRunner
 
         List<string> unprobedBodyIdBolaCandidates =
         [
-            .. bodyIdBolaCandidates.Where(ep => !runState.BodyIdBolaEvaluatedEndpoints.Contains(ep))
+            .. bodyIdBolaCandidates.Where(ep =>
+                !runState.BodyIdBolaEvaluatedEndpoints.Contains(ep) &&
+                !runState.BodyIdBolaProbedEndpoints.Contains(ep))
         ];
 
         if (unprobedBodyIdBolaCandidates.Count > 0)
@@ -13239,6 +13309,8 @@ public sealed class StatefulCrudAttackRunner
 
         public HashSet<string> BodyIdBolaEvaluatedEndpoints { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+        public HashSet<string> BodyIdBolaProbedEndpoints { get; } = new(StringComparer.OrdinalIgnoreCase);
+
         public Dictionary<SecurityPersonaKind, OwnerSessionCanary> VerifiedPersonaCanaries { get; } = [];
 
         public HashSet<string> UnsupportedPersonas { get; } = new(StringComparer.Ordinal);
@@ -14853,27 +14925,41 @@ public sealed class StatefulCrudAttackRunner
             .. realBusinessMeshCalls.Where(static c => c.PeerSqlWriteCount > 0)
         ];
 
+        List<MeshHttpCallRecord> targetCorrelatedPreDenialWrites =
+        [
+            .. preDenialSqlWrites.Where(c => IsTargetCorrelatedPreDenialWrite(c, targetEntityId))
+        ];
+
+        List<MeshHttpCallRecord> uncorrelatedPreDenialWrites =
+        [
+            .. preDenialSqlWrites.Where(c => !IsTargetCorrelatedPreDenialWrite(c, targetEntityId))
+        ];
+
         List<MeshHttpCallRecord> preDenialMutatingRpcs = allNonPlumbingRealCalls.Count >= 2
             ? [.. allNonPlumbingRealCalls
                 .Take(allNonPlumbingRealCalls.Count - 1)
                 .Where(static c => IsSuccessfulPeerCall(c) && IsLikelyMutatingPeerCall(c))]
             : [];
 
-        // Branch A: Confirmed cross-tenant SQL write executed on a real peer BEFORE the final denial!
-        if (preDenialSqlWrites.Count > 0)
+        // Branch A1: Confirmed cross-tenant SQL write correlated to targetEntityId executed on a real peer BEFORE the final denial!
+        if (targetCorrelatedPreDenialWrites.Count > 0)
         {
             runState.BodyIdBolaEvaluatedEndpoints.Add(endpoint.EndpointId);
-            int totalWrites = preDenialSqlWrites.Sum(static c => c.PeerSqlWriteCount);
+            int totalWrites = targetCorrelatedPreDenialWrites.Sum(static c => c.PeerSqlWriteCount);
             List<string> tables =
             [
-                .. preDenialSqlWrites
+                .. targetCorrelatedPreDenialWrites
                     .SelectMany(static c => c.PeerSqlWriteTables ?? [])
                     .Where(static t => !string.IsNullOrWhiteSpace(t))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
             ];
             string tablesLabel = tables.Count > 0 ? string.Join(", ", tables) : "unknown";
-            string rpcSummary = FormatRealPeerCallsShortSummary(preDenialSqlWrites);
-            string peerCallsEvidence = string.Join(", ", preDenialSqlWrites.Select(FormatSinglePeerCallEvidence));
+            string rpcSummary = FormatRealPeerCallsShortSummary(targetCorrelatedPreDenialWrites);
+            string peerCallsEvidence = string.Join(", ", targetCorrelatedPreDenialWrites.Select(FormatSinglePeerCallEvidence));
+            bool targetIdExplicitlyCorrelated = targetCorrelatedPreDenialWrites.Any(static c => c.PeerSqlReferencedIds is { Count: > 0 });
+            string correlationSegment = targetIdExplicitlyCorrelated
+                ? "TargetIdCorrelatedInPeerSql=True"
+                : "TargetIdCorrelatedInPeerSql=Uncaptured";
             string attackerTenant = FirstNonEmpty(crossTenantOutcome.Envelope?.ClaimTenantId, crossTenantOutcome.Envelope?.TenantHeaderValue, cfg.TenantBId) ?? cfg.TenantBId;
             string attackerUser = FirstNonEmpty(crossTenantOutcome.Envelope?.SubjectUserId, cfg.UserBId) ?? cfg.UserBId;
             string correlationIdLabel = crossTenantOutcome.ProbeCorrelationId ?? "none";
@@ -14889,7 +14975,7 @@ public sealed class StatefulCrudAttackRunner
                 LocationType = endpoint.Transport.ControllerTypeName,
                 LocationMember = endpoint.Transport.ActionMethodName,
                 Message = $"Partial Cross-Tenant BOLA (Pre-Denial Peer Write) on '{endpoint.EndpointId}': although the final response rejected '{attackerTenant}/{attackerUser}' ({denialSummary}), an earlier real peer call [{rpcSummary}] succeeded (GrpcStatus=0) and executed {totalWrites.ToString(CultureInfo.InvariantCulture)} SQL write(s) on [{tablesLabel}] for Tenant-A entity '{targetEntityId}' (body field '{bodyFieldName}') before authorization denied the request.",
-                Evidence = $"PreDenialPeerWrite=True; PreDenialPeerCalls=[{peerCallsEvidence}]; PeerSqlWriteCount={totalWrites.ToString(CultureInfo.InvariantCulture)}; PeerSqlWriteTables=[{tablesLabel}]; FinalDenialStatus={status.ToString(CultureInfo.InvariantCulture)}; BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; OwnerStatus={ownerStatusCode.ToString(CultureInfo.InvariantCulture)}; ProbeCorrelationId={correlationIdLabel}; ResponseExcerpt={FormatRedactedResponseExcerpt(crossTenantOutcome.ResponseBody)}",
+                Evidence = $"PreDenialPeerWrite=True; {correlationSegment}; PreDenialPeerCalls=[{peerCallsEvidence}]; PeerSqlWriteCount={totalWrites.ToString(CultureInfo.InvariantCulture)}; PeerSqlWriteTables=[{tablesLabel}]; FinalDenialStatus={status.ToString(CultureInfo.InvariantCulture)}; BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; OwnerStatus={ownerStatusCode.ToString(CultureInfo.InvariantCulture)}; ProbeCorrelationId={correlationIdLabel}; ResponseExcerpt={FormatRedactedResponseExcerpt(crossTenantOutcome.ResponseBody)}",
                 IsRuntimeFinding = true
             });
 
@@ -14900,7 +14986,35 @@ public sealed class StatefulCrudAttackRunner
                 Outcome: "Fail",
                 StatusCode: status,
                 Reason: "PreDenialRealPeerWriteOccurred",
-                Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; PreDenialPeerCalls=[{peerCallsEvidence}]; PeerSqlWriteCount={totalWrites.ToString(CultureInfo.InvariantCulture)}; PeerSqlWriteTables=[{tablesLabel}]{auditSuffix}",
+                Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {correlationSegment}; PreDenialPeerCalls=[{peerCallsEvidence}]; PeerSqlWriteCount={totalWrites.ToString(CultureInfo.InvariantCulture)}; PeerSqlWriteTables=[{tablesLabel}]{auditSuffix}",
+                OwnerStatusCode: ownerStatusCode,
+                OwnerDataState: ownerDataState));
+            return;
+        }
+
+        // Branch A2: Pre-denial peer SQL write occurred, but captured SQL parameters did NOT reference targetEntityId
+        // (for example caller session/audit write touching only the attacker's own user ID). Do not emit MSEC103.
+        if (uncorrelatedPreDenialWrites.Count > 0)
+        {
+            int totalWrites = uncorrelatedPreDenialWrites.Sum(static c => c.PeerSqlWriteCount);
+            List<string> tables =
+            [
+                .. uncorrelatedPreDenialWrites
+                    .SelectMany(static c => c.PeerSqlWriteTables ?? [])
+                    .Where(static t => !string.IsNullOrWhiteSpace(t))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+            ];
+            string tablesLabel = tables.Count > 0 ? string.Join(", ", tables) : "unknown";
+            string peerCallsEvidence = string.Join(", ", uncorrelatedPreDenialWrites.Select(FormatSinglePeerCallEvidence));
+
+            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC103,
+                Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "NotEvaluated",
+                StatusCode: status,
+                Reason: "PreDenialPeerWriteNotCorrelatedToTargetEntity",
+                Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; TargetIdCorrelatedInPeerSql=False; PreDenialPeerCalls=[{peerCallsEvidence}]; PeerSqlWriteCount={totalWrites.ToString(CultureInfo.InvariantCulture)}; PeerSqlWriteTables=[{tablesLabel}]{auditSuffix}",
                 OwnerStatusCode: ownerStatusCode,
                 OwnerDataState: ownerDataState));
             return;
@@ -14935,6 +15049,24 @@ public sealed class StatefulCrudAttackRunner
             Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{auditSuffix}",
             OwnerStatusCode: ownerStatusCode,
             OwnerDataState: ownerDataState));
+    }
+
+    private static bool IsTargetCorrelatedPreDenialWrite(MeshHttpCallRecord call, string targetEntityId)
+    {
+        // When SQL parameter capture was not populated (legacy/synthetic record with null PeerSqlReferencedIds),
+        // preserve pre-denial write detection. Whenever PeerSqlReferencedIds is captured (non-null, including empty),
+        // require explicit correlation to targetEntityId so caller-only session/audit writes do not trigger MSEC103.
+        if (call.PeerSqlReferencedIds is null)
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(targetEntityId) || call.PeerSqlReferencedIds.Count == 0)
+        {
+            return false;
+        }
+
+        return call.PeerSqlReferencedIds.Any(id => string.Equals(id, targetEntityId, StringComparison.OrdinalIgnoreCase));
     }
 
     private bool LooksLikeValidationErrorResponse(string? responseBody)

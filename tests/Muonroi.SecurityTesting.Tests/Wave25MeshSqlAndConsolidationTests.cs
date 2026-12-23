@@ -121,6 +121,69 @@ public sealed class Wave25MeshSqlAndConsolidationTests
         SecurityMeshHost.IsPassiveInfrastructureTable("Orders").Should().BeFalse();
     }
 
+    [Fact]
+    public async Task MeshHost_CapturesPeerSqlReferencedIds_ForEntityGuids_AndSkipsSensitivePasswordAndTokenParameters()
+    {
+        Guid targetAccountId = Guid.Parse("aaaaaaaa-2601-4601-8601-260100000001");
+        Guid secretPasswordGuid = Guid.Parse("bbbbbbbb-2601-4601-8601-260100000002");
+        Guid secretTokenGuid = Guid.Parse("cccccccc-2601-4601-8601-260100000003");
+        Guid passiveAuditRefId = Guid.Parse("dddddddd-2601-4601-8601-260100000004");
+
+        using SqliteConnection sharedPeerConnection = new("DataSource=:memory:");
+        await sharedPeerConnection.OpenAsync();
+
+        await using SecurityMeshHost mesh = new();
+        mesh.AddService<Wave26AccountGatewayStartup>(
+                "account-gateway",
+                configureOptions: static o => o.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault)
+            .AddService<Wave26AccountPeerStartup>(
+                "account-peer",
+                configureOptions: static o => o.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault,
+                configureServices: services =>
+                {
+                    services.AddSingleton(sharedPeerConnection);
+                    services.AddDbContext<Wave26AccountDbContext>((sp, opts) =>
+                        opts.UseSqlite(sp.GetRequiredService<SqliteConnection>()));
+                })
+            .RouteHttp("account-gateway", "https://accounts.internal", "account-peer");
+
+        await mesh.SeedServiceAsync("account-peer", async (sp, ct) =>
+        {
+            using IServiceScope scope = sp.CreateScope();
+            Wave26AccountDbContext db = scope.ServiceProvider.GetRequiredService<Wave26AccountDbContext>();
+            await db.Database.EnsureCreatedAsync(ct);
+            db.Accounts.Add(new Wave26AccountEntity
+            {
+                Id = targetAccountId,
+                DisplayName = "Disposable A",
+                Status = "Active"
+            });
+            await db.SaveChangesAsync(ct);
+        });
+
+        using HttpClient gatewayClient = mesh.CreateClient("account-gateway");
+        const string corrId = "corr-wave26-sql-ids-001";
+        using (HttpRequestMessage req = new(
+            HttpMethod.Post,
+            $"/api/account-gateway/touch/{targetAccountId:D}?pwd={secretPasswordGuid:D}&tok={secretTokenGuid:D}&audit={passiveAuditRefId:D}"))
+        {
+            req.Headers.TryAddWithoutValidation("X-Correlation-Id", corrId);
+            using HttpResponseMessage resp = await gatewayClient.SendAsync(req);
+            resp.StatusCode.Should().Be(System.Net.HttpStatusCode.OK);
+        }
+
+        IReadOnlyList<MeshHttpCallRecord> hops = mesh.GetCallsByCorrelationId(corrId);
+        MeshHttpCallRecord hop = hops.Should().ContainSingle().Subject;
+        hop.PeerSqlReadCount.Should().BeGreaterThanOrEqualTo(1);
+        hop.PeerSqlWriteCount.Should().Be(1);
+        hop.PeerSqlWriteTables.Should().Equal(["Accounts"]);
+        hop.PeerSqlReferencedIds.Should().NotBeNull();
+        hop.PeerSqlReferencedIds.Should().Contain(targetAccountId.ToString("D"));
+        hop.PeerSqlReferencedIds.Should().NotContain(secretPasswordGuid.ToString("D"), "password parameters must never be extracted");
+        hop.PeerSqlReferencedIds.Should().NotContain(secretTokenGuid.ToString("D"), "token parameters must never be extracted");
+        hop.PeerSqlReferencedIds.Should().NotContain(passiveAuditRefId.ToString("D"), "passive infrastructure table IDs must be excluded");
+    }
+
     // =========================================================================
     // 2. ConsolidateFindings (1c): Static MSEC003 Drift + Runtime AboveDbColumnMaxLength
     // =========================================================================
@@ -447,5 +510,105 @@ public sealed class Wave25MeshSqlAndConsolidationTests
         public string Action { get; set; } = string.Empty;
 
         public string Detail { get; set; } = string.Empty;
+    }
+
+    private sealed class Wave26AccountGatewayStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddHttpClient("accounts", static client =>
+            {
+                client.BaseAddress = new Uri("https://accounts.internal");
+            });
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(endpoints =>
+            {
+                endpoints.MapPost("/api/account-gateway/touch/{id:guid}", async (HttpContext ctx, IHttpClientFactory factory, Guid id) =>
+                {
+                    using HttpClient client = factory.CreateClient("accounts");
+                    string qs = ctx.Request.QueryString.HasValue ? ctx.Request.QueryString.Value : string.Empty;
+                    using HttpResponseMessage response = await client.PostAsync($"/api/accounts/{id:D}/touch{qs}", content: null);
+                    ctx.Response.StatusCode = (int)response.StatusCode;
+                    await ctx.Response.WriteAsync(await response.Content.ReadAsStringAsync());
+                });
+            });
+        }
+    }
+
+    private sealed class Wave26AccountPeerStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddRouting();
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(endpoints =>
+            {
+                endpoints.MapPost("/api/accounts/{id:guid}/touch", async (HttpContext ctx, Wave26AccountDbContext db, Guid id) =>
+                {
+                    string pwd = ctx.Request.Query["pwd"].ToString();
+                    string tok = ctx.Request.Query["tok"].ToString();
+                    string auditRef = ctx.Request.Query["audit"].ToString();
+
+                    Wave26AccountEntity? account = await db.Accounts.FirstOrDefaultAsync(a => a.Id == id);
+                    if (account is null)
+                    {
+                        return Results.NotFound();
+                    }
+
+                    // Execute a parameterized SQL update carrying both @userId and sensitive @passwordHash/@resetToken params.
+                    await db.Database.ExecuteSqlRawAsync(
+                        "UPDATE Accounts SET Status = 'Touched' WHERE Id = @userId AND @passwordHash <> '' AND @resetToken <> ''",
+                        new SqliteParameter("@userId", id.ToString("D")),
+                        new SqliteParameter("@passwordHash", pwd),
+                        new SqliteParameter("@resetToken", tok));
+
+                    // Execute a write against a passive AuditLogs table referencing auditRef (must be excluded from PeerSqlReferencedIds).
+                    await db.Database.ExecuteSqlRawAsync(
+                        "INSERT INTO AuditLogs (Action, Detail) VALUES ('Touch', @auditEntityId)",
+                        new SqliteParameter("@auditEntityId", auditRef));
+
+                    return Results.Ok(new { id });
+                });
+            });
+        }
+    }
+
+    private sealed class Wave26AccountDbContext(DbContextOptions<Wave26AccountDbContext> options) : DbContext(options)
+    {
+        public DbSet<Wave26AccountEntity> Accounts => Set<Wave26AccountEntity>();
+
+        public DbSet<Wave25AuditLogEntity> AuditLogs => Set<Wave25AuditLogEntity>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Wave26AccountEntity>(static e =>
+            {
+                e.ToTable("Accounts");
+                e.HasKey(static x => x.Id);
+            });
+
+            modelBuilder.Entity<Wave25AuditLogEntity>(static e =>
+            {
+                e.ToTable("AuditLogs");
+                e.HasKey(static x => x.Id);
+            });
+        }
+    }
+
+    private sealed class Wave26AccountEntity
+    {
+        public Guid Id { get; set; }
+
+        public string DisplayName { get; set; } = string.Empty;
+
+        public string Status { get; set; } = string.Empty;
     }
 }

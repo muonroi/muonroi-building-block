@@ -774,14 +774,14 @@ public sealed record SecurityRuntimeAssemblyProvenance(
 
 /// <summary>
 /// Explicit verification ledger entry proving that a security oracle actively evaluated an endpoint
-/// and recorded a <c>Pass</c> or <c>NotEvaluated</c> outcome (for example <c>MSEC101</c> authoritative-claim
-/// parity or <c>MSEC103</c> owner-verified empty/null/404 cross-tenant denial) so review audits can verify
-/// why no finding was emitted.
+/// and recorded a <c>Pass</c>, <c>Fail</c>, or <c>NotEvaluated</c> outcome (for example <c>MSEC101</c>
+/// authoritative-claim parity or <c>MSEC103</c> cross-tenant BOLA verification) so review audits have
+/// complete oracle parity for every evaluated endpoint.
 /// </summary>
 /// <param name="RuleId">The canonical rule identifier evaluated (for example <c>MSEC101</c> or <c>MSEC103</c>).</param>
 /// <param name="Persona">The security persona evaluated (for example <c>CrossTenantAttacker</c> or <c>TenantHeaderClaimMismatch</c>).</param>
 /// <param name="EndpointId">The evaluated endpoint identifier (for example <c>GET /api/v1/workspaces/{id}</c>).</param>
-/// <param name="Outcome">The oracle verification outcome (<c>Pass</c> or <c>NotEvaluated</c>).</param>
+/// <param name="Outcome">The oracle verification outcome (<c>Pass</c>, <c>Fail</c>, or <c>NotEvaluated</c>).</param>
 /// <param name="StatusCode">The HTTP status code returned to the probed persona, or <c>0</c> when no probe request could be dispatched.</param>
 /// <param name="Reason">The machine-readable reason code explaining the verification outcome.</param>
 /// <param name="Details">Optional diagnostic details (for example <c>OwnerStatus</c>, <c>TargetEntityId</c>, <c>EntitySeedSource</c>, and <c>DbObservation</c>).</param>
@@ -816,6 +816,7 @@ public sealed record SecurityOracleVerificationRecord(
 /// <param name="PeerSqlReadCount">Number of SQL <c>SELECT</c> commands executed by the target peer service during this hop.</param>
 /// <param name="PeerSqlWriteCount">Number of substantive (non-infrastructure) SQL write commands executed by the target peer service during this hop.</param>
 /// <param name="PeerSqlWriteTables">Optional distinct ordered list of substantive table names mutated by the target peer service during this hop, or <see langword="null"/> when no substantive writes occurred.</param>
+/// <param name="PeerSqlReferencedIds">Optional distinct sanitized entity identifier values (GUIDs or positive ID parameters, never secrets) referenced by non-infrastructure SQL commands executed by the target peer service during this hop, or <see langword="null"/> when SQL parameter capture was unavailable.</param>
 public sealed record SecurityMeshCallTelemetry(
     string SourceService,
     string TargetService,
@@ -830,7 +831,8 @@ public sealed record SecurityMeshCallTelemetry(
     long? ElapsedMs = null,
     int PeerSqlReadCount = 0,
     int PeerSqlWriteCount = 0,
-    IReadOnlyList<string>? PeerSqlWriteTables = null);
+    IReadOnlyList<string>? PeerSqlWriteTables = null,
+    IReadOnlyList<string>? PeerSqlReferencedIds = null);
 
 /// <summary>
 /// Consolidated result of an OSS + optional Enterprise security and validation coverage audit run.

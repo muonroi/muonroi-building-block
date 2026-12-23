@@ -215,7 +215,7 @@ public class PermissionSyncAndDataSampleTests
         using SqliteConnection connection = new("DataSource=:memory:");
         connection.Open();
 
-        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
         builder.Services.AddSingleton(new DatabaseConfigs { DbType = "Sqlite" });
         builder.Services.AddSingleton(Substitute.For<IMLog<MDbContext>>());
         builder.Services.AddSingleton<IMDateTimeService, MDateTimeService>();
@@ -238,7 +238,7 @@ public class PermissionSyncAndDataSampleTests
         using SqliteConnection connection = new("DataSource=:memory:");
         connection.Open();
 
-        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
         builder.Services.AddSingleton(new DatabaseConfigs { DbType = "SqlServer" });
         builder.Services.AddSingleton(Substitute.For<IMLog<MDbContext>>());
         builder.Services.AddSingleton<IMDateTimeService, MDateTimeService>();
@@ -262,7 +262,7 @@ public class PermissionSyncAndDataSampleTests
         using SqliteConnection connection = new("DataSource=:memory:");
         connection.Open();
 
-        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
         builder.Services.AddSingleton(new DatabaseConfigs { DbType = "Sqlite" });
         builder.Services.AddSingleton(Substitute.For<IMLog<MDbContext>>());
         builder.Services.AddSingleton<IMDateTimeService, MDateTimeService>();
@@ -286,7 +286,7 @@ public class PermissionSyncAndDataSampleTests
         using SqliteConnection connection = new("DataSource=:memory:");
         connection.Open();
 
-        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
         builder.Services.AddSingleton(new DatabaseConfigs { DbType = "PostgreSql" });
         builder.Services.AddSingleton(Substitute.For<IMLog<MDbContext>>());
         builder.Services.AddSingleton<IMDateTimeService, MDateTimeService>();
@@ -308,7 +308,7 @@ public class PermissionSyncAndDataSampleTests
         using (SqliteConnection emptyConn = new("DataSource=:memory:"))
         {
             emptyConn.Open();
-            WebApplicationBuilder builder = WebApplication.CreateBuilder();
+            WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
             builder.Services.AddSingleton(new DatabaseConfigs { DbType = "Sqlite" });
             builder.Services.AddSingleton(Substitute.For<IMLog<MDbContext>>());
             builder.Services.AddSingleton<IMDateTimeService, MDateTimeService>();
@@ -332,7 +332,7 @@ public class PermissionSyncAndDataSampleTests
                 cmd.ExecuteNonQuery();
             }
 
-            WebApplicationBuilder builder = WebApplication.CreateBuilder();
+            WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
             builder.Services.AddSingleton(new DatabaseConfigs { DbType = "Sqlite" });
             builder.Services.AddSingleton(Substitute.For<IMLog<MDbContext>>());
             builder.Services.AddSingleton<IMDateTimeService, MDateTimeService>();
@@ -351,7 +351,7 @@ public class PermissionSyncAndDataSampleTests
     public void MigrationManager_Handles_InMemory_Fallback_And_Double_Failure_Gracefully()
     {
         // InMemory provider: EnsureRelationalSchema throws because IRelationalDatabaseCreator is missing -> fallback EnsureCreated runs
-        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
         builder.Services.AddSingleton(Substitute.For<IMLog<MDbContext>>());
         builder.Services.AddSingleton<IMDateTimeService, MDateTimeService>();
         builder.Services.AddDbContext<DataSampleTestDbContext>(opt => opt.UseInMemoryDatabase("MigFallback_" + Guid.NewGuid()));
