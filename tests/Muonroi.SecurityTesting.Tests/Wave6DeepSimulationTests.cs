@@ -24,6 +24,7 @@ using Muonroi.SecurityTesting.Testcontainers;
 
 namespace Muonroi.SecurityTesting.Tests;
 
+[Collection("SqlDiagnosticListenerSequential")]
 public sealed class Wave6DeepSimulationTests
 {
     [Fact]

@@ -1384,9 +1384,10 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         PayloadKind kind,
         string tenantId,
         string tenantIdentifier,
-        Guid fixedId)
+        Guid fixedId,
+        int depth = 0)
     {
-        if (eventType.IsAbstract || eventType.IsInterface)
+        if (eventType.IsAbstract || eventType.IsInterface || depth > 2)
         {
             return null;
         }
@@ -1421,7 +1422,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                         kind,
                         tenantId,
                         tenantIdentifier,
-                        fixedId);
+                        fixedId,
+                        depth);
                 }
 
                 instance = shortestCtor.Invoke(ctorArgs);
@@ -1441,10 +1443,15 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
                 try
                 {
-                    object? val = SynthesizeValue(prop.Name, prop.PropertyType, kind, tenantId, tenantIdentifier, fixedId);
-                    if (val is not null || !prop.PropertyType.IsValueType || Nullable.GetUnderlyingType(prop.PropertyType) is not null)
+                    object? val = SynthesizeValue(prop.Name, prop.PropertyType, kind, tenantId, tenantIdentifier, fixedId, depth);
+                    if (val is not null)
                     {
                         prop.SetValue(instance, val);
+                    }
+                    else if (kind == PayloadKind.PoisonPill
+                        && (!prop.PropertyType.IsValueType || Nullable.GetUnderlyingType(prop.PropertyType) is not null))
+                    {
+                        prop.SetValue(instance, null);
                     }
                 }
                 catch (Exception ex)
@@ -1477,7 +1484,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         PayloadKind kind,
         string tenantId,
         string tenantIdentifier,
-        Guid fixedId)
+        Guid fixedId,
+        int depth = 0)
     {
         Type effectiveType = Nullable.GetUnderlyingType(targetType) ?? targetType;
 
@@ -1518,6 +1526,13 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 || name.Contains("CorrelationId", StringComparison.OrdinalIgnoreCase))
             {
                 return fixedId.ToString("D");
+            }
+
+            if (name.Contains("Code", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Number", StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith("No", StringComparison.OrdinalIgnoreCase))
+            {
+                return "PROBE01";
             }
 
             return "probe-event-value";
@@ -1562,12 +1577,14 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
         if (effectiveType == typeof(DateTime))
         {
-            return DateTime.UtcNow;
+            DateTime anchorUtc = DateTime.SpecifyKind(DateTime.UtcNow.Date.AddHours(12), DateTimeKind.Utc);
+            return SynthesizeOrderedUtcTimestamp(name, anchorUtc);
         }
 
         if (effectiveType == typeof(DateTimeOffset))
         {
-            return DateTimeOffset.UtcNow;
+            DateTime anchorUtc = DateTime.SpecifyKind(DateTime.UtcNow.Date.AddHours(12), DateTimeKind.Utc);
+            return new DateTimeOffset(SynthesizeOrderedUtcTimestamp(name, anchorUtc), TimeSpan.Zero);
         }
 
         if (effectiveType.IsEnum)
@@ -1576,7 +1593,46 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             return values.Length > 0 ? values.GetValue(0) : Activator.CreateInstance(effectiveType);
         }
 
+        // Recursively populate nested complex DTO/record properties (depth <= 2) on ValidSample payloads
+        // so handlers traversing nested snapshots/headers execute real business logic instead of hitting NREs.
+        if (kind == PayloadKind.ValidSample
+            && depth < 2
+            && effectiveType.IsClass
+            && effectiveType != typeof(object)
+            && !effectiveType.IsAbstract
+            && !effectiveType.IsArray
+            && !typeof(System.Collections.IEnumerable).IsAssignableFrom(effectiveType)
+            && !(effectiveType.Namespace?.StartsWith("System", StringComparison.Ordinal) ?? false))
+        {
+            return SynthesizeEventInstance(effectiveType, kind, tenantId, tenantIdentifier, fixedId, depth + 1);
+        }
+
         return targetType.IsValueType ? Activator.CreateInstance(targetType) : null;
+    }
+
+    private static DateTime SynthesizeOrderedUtcTimestamp(string propertyName, DateTime anchorUtc)
+    {
+        if (propertyName.Contains("End", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Etd", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Departure", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Expire", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Until", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Finish", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Close", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Complete", StringComparison.OrdinalIgnoreCase)
+            || propertyName.StartsWith("To", StringComparison.OrdinalIgnoreCase))
+        {
+            return anchorUtc.AddHours(24);
+        }
+
+        if (propertyName.Contains("Etb", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Berth", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Mid", StringComparison.OrdinalIgnoreCase))
+        {
+            return anchorUtc.AddHours(6);
+        }
+
+        return anchorUtc;
     }
 
     private (int Reads, int Writes) CountSqlOperations(IReadOnlyList<ObservedSqlCommand> commands)

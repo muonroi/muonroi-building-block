@@ -679,6 +679,129 @@ public sealed class Wave16BolaCoverageTests
         }
     }
 
+    [Fact]
+    public async Task Wave16c_TenantHeaderClaimMismatch_IgnoresMonotonicSeqAndVersionOnMutatingEndpoints_WhileDetectingSpoofedTenant()
+    {
+        HeaderAuthAdapter adapter = new("TENANT-A", "TENANT-B", "user-a", "user-b");
+        EnterpriseSecurityAuditOptions options = new()
+        {
+            AuthAdapter = adapter,
+            TenantAId = "TENANT-A",
+            TenantBId = "TENANT-B",
+            UserAId = "user-a",
+            UserBId = "user-b",
+            TenantHeaderName = "X-Tenant-Code",
+            ExportComplianceEvidencePack = false
+        };
+
+        StatefulCrudAttackRunner runner = CreateRunner(options);
+        await using ServiceProvider sp = new ServiceCollection().BuildServiceProvider();
+
+        long seqCounter = 1000;
+        int versionCounter = 0;
+
+        StubHostContext hostCtx = new(sp, () => new HttpClient(new DelegateHttpMessageHandler((req, _) =>
+        {
+            if (!req.Headers.TryGetValues("X-Auth-Tenant", out IEnumerable<string>? claimVals))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+            }
+
+            string claimTenant = claimVals.First();
+            string headerTenant = req.Headers.TryGetValues("X-Tenant-Code", out IEnumerable<string>? headerVals)
+                ? headerVals.First()
+                : claimTenant;
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+
+            if (req.Method == HttpMethod.Patch && path.StartsWith("/api/v1/plans/", StringComparison.OrdinalIgnoreCase))
+            {
+                long nextSeq = Interlocked.Increment(ref seqCounter);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        $"{{\"isSuccess\":true,\"data\":{{\"isAccepted\":true,\"seq\":{nextSeq},\"tenant\":\"{claimTenant}\"}}}}",
+                        Encoding.UTF8,
+                        "application/json")
+                });
+            }
+
+            if (req.Method == HttpMethod.Post && path.EndsWith("/versions", StringComparison.OrdinalIgnoreCase))
+            {
+                int nextVersion = Interlocked.Increment(ref versionCounter);
+                string savedDateUtc = DateTime.UtcNow.AddSeconds(nextVersion).ToString("O", CultureInfo.InvariantCulture);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        $"{{\"isSuccess\":true,\"data\":{{\"id\":\"{Guid.NewGuid():D}\",\"version\":{nextVersion},\"savedDateUtc\":\"{savedDateUtc}\",\"tenant\":\"{claimTenant}\"}}}}",
+                        Encoding.UTF8,
+                        "application/json")
+                });
+            }
+
+            if (req.Method == HttpMethod.Patch && path.StartsWith("/api/v1/vulnerable/", StringComparison.OrdinalIgnoreCase))
+            {
+                // Vulnerable endpoint trusts the spoofed header tenant instead of claim tenant
+                long nextSeq = Interlocked.Increment(ref seqCounter);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        $"{{\"isSuccess\":true,\"data\":{{\"isAccepted\":true,\"seq\":{nextSeq},\"tenant\":\"{headerTenant}\"}}}}",
+                        Encoding.UTF8,
+                        "application/json")
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }))
+        {
+            BaseAddress = new Uri("http://localhost")
+        });
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "MonotonicMutationOracleApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PATCH /api/v1/plans/{id}",
+                    Transport = new MApiTransportMetadata { HttpMethod = "PATCH", RouteTemplate = "/api/v1/plans/{id}" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/plans/{id}/versions",
+                    Transport = new MApiTransportMetadata { HttpMethod = "POST", RouteTemplate = "/api/v1/plans/{id}/versions" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PATCH /api/v1/vulnerable/{id}",
+                    Transport = new MApiTransportMetadata { HttpMethod = "PATCH", RouteTemplate = "/api/v1/vulnerable/{id}" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                }
+            ]
+        };
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(hostCtx, graph);
+
+        Assert.DoesNotContain(summary.Findings, f => f.RuleId == MSecurityRuleIds.MSEC101 && f.EndpointId == "PATCH /api/v1/plans/{id}");
+        Assert.DoesNotContain(summary.Findings, f => f.RuleId == MSecurityRuleIds.MSEC101 && f.EndpointId == "POST /api/v1/plans/{id}/versions");
+        Assert.Contains(summary.Findings, f => f.RuleId == MSecurityRuleIds.MSEC101 && f.EndpointId == "PATCH /api/v1/vulnerable/{id}");
+
+        Assert.NotNull(summary.OracleVerifications);
+        Assert.Contains(summary.OracleVerifications, r =>
+            r.RuleId == MSecurityRuleIds.MSEC101
+            && r.EndpointId == "PATCH /api/v1/plans/{id}"
+            && r.Outcome == "Pass"
+            && r.Reason == "MatchedAuthorizedOwnerBaseline");
+        Assert.Contains(summary.OracleVerifications, r =>
+            r.RuleId == MSecurityRuleIds.MSEC101
+            && r.EndpointId == "POST /api/v1/plans/{id}/versions"
+            && r.Outcome == "Pass"
+            && r.Reason == "MatchedAuthorizedOwnerBaseline");
+    }
+
     private sealed class HeaderAuthAdapter(
         string ownerTenant,
         string attackerTenant,

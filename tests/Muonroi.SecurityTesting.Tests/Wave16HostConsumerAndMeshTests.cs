@@ -751,4 +751,116 @@ public sealed class Wave16HostConsumerAndMeshTests
             });
         }
     }
+
+    [Fact]
+    public async Task Wave16c_EventConsumerSimulation_SynthesizesNestedComplexDtoAndOrderedTimestamps_AndVerifiesIdempotency()
+    {
+        MuonroiSecurityTestOptions options = new()
+        {
+            DatabaseProvider = SecurityDatabaseProvider.SqliteInMemory,
+            EnableEventConsumerSimulation = true,
+            HostConfigurationOverrides = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["MultiTenancy:Stores:ConfigurationStore:Tenants:0:Id"] = "aaaaaaaa-1111-4111-8111-111111111111",
+                ["MultiTenancy:Stores:ConfigurationStore:Tenants:0:Identifier"] = "SITE-W16"
+            }
+        };
+
+        using MuonroiSecurityWebAppFactory<Wave16NestedDtoConsumerStartup> factory = new(options);
+        using HttpClient client = factory.CreateClient();
+
+        EventConsumerSecuritySimulationModule module = new(options);
+        SecurityScenarioContext context = new()
+        {
+            HostContext = factory,
+            Graph = new MApiSecurityGraph { ApplicationName = "Wave16NestedDtoApp" },
+            Client = client,
+            TenantAId = "SITE-W16",
+            TenantBId = "SITE-OTHER"
+        };
+
+        SecurityDeepSimulationModuleResult result = await module.ExecuteAsync(context);
+
+        SecurityAsyncSurfaceRecord record = result.SurfaceRecords.Should().ContainSingle(r =>
+            r.ServiceName == nameof(Wave16NestedDtoConsumer)).Subject;
+
+        record.Status.Should().Be("ReachedHandler", $"ExceptionSummary={record.ExceptionSummary}; Notes={record.Notes}");
+        record.ObservedSqlWrites.Should().BeGreaterThanOrEqualTo(1);
+        record.Notes.Should().Contain("Idempotency=Verified");
+        result.Findings.Should().NotContain(f => f.RuleId == MSecurityRuleIds.MSEC311);
+    }
+
+    public sealed record Wave16NestedSnapshotDto
+    {
+        public Guid AssetId { get; init; }
+        public string Code { get; init; } = string.Empty;
+        public DateTime EtaUtc { get; init; }
+        public DateTime EtdUtc { get; init; }
+        public IReadOnlyList<string> Tags { get; init; } = [];
+    }
+
+    public sealed record Wave16NestedOrderEvent
+    {
+        public Guid EventId { get; init; }
+        public string TenantId { get; init; } = string.Empty;
+        public Wave16NestedSnapshotDto? Snapshot { get; init; }
+    }
+
+    public sealed class Wave16NestedDtoConsumer(Wave16ConsumerDbContext db) : INotificationHandler<Wave16NestedOrderEvent>
+    {
+        public async Task Handle(Wave16NestedOrderEvent payload, CancellationToken cancellationToken)
+        {
+            // Ignore empty poison-pill probe cleanly
+            if (payload.EventId == Guid.Empty)
+            {
+                return;
+            }
+
+            Wave16NestedSnapshotDto snapshot = payload.Snapshot
+                ?? throw new NullReferenceException("Snapshot must be populated.");
+
+            if (snapshot.EtdUtc <= snapshot.EtaUtc)
+            {
+                throw new InvalidOperationException($"EtdUtc ({snapshot.EtdUtc:O}) must be strictly after EtaUtc ({snapshot.EtaUtc:O}); Code='{snapshot.Code}'; AssetId={snapshot.AssetId}.");
+            }
+
+            if (snapshot.Tags is null)
+            {
+                throw new NullReferenceException("Default collection property Tags must not be clobbered with null.");
+            }
+
+            string key = $"{payload.EventId:D}:{snapshot.Code}";
+            if (await db.Orders.AnyAsync(o => o.MessageKey == key, cancellationToken))
+            {
+                return;
+            }
+
+            db.Orders.Add(new Wave16OrderEntity
+            {
+                SiteCode = payload.TenantId,
+                MessageKey = key
+            });
+            await db.SaveChangesAsync(cancellationToken);
+        }
+    }
+
+    public sealed class Wave16NestedDtoConsumerStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddRouting();
+            services.AddDbContext<Wave16ConsumerDbContext>(static o => o.UseSqlite("DataSource=:memory:"));
+            services.AddScoped<INotificationHandler<Wave16NestedOrderEvent>, Wave16NestedDtoConsumer>();
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(endpoints =>
+            {
+                endpoints.MapGet("/health", static () => Results.Ok(new { ok = true }))
+                    .WithMetadata(new AllowAnonymousAttribute());
+            });
+        }
+    }
 }

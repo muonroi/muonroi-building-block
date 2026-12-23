@@ -73,12 +73,26 @@ public sealed class StatefulCrudAttackRunner
     {
         "id",
         "entityId",
+        "seq",
+        "sequence",
+        "sequenceNumber",
+        "version",
+        "versionNumber",
+        "pendingVersion",
+        "rowVersion",
         "createdAt",
         "createdAtUtc",
+        "createdDate",
+        "createdDateUtc",
         "updatedAt",
         "updatedAtUtc",
-        "createdDate",
-        "modifiedDate"
+        "modifiedAt",
+        "modifiedAtUtc",
+        "modifiedDate",
+        "modifiedDateUtc",
+        "savedAt",
+        "savedAtUtc",
+        "savedDateUtc"
     };
 
     private static readonly HashSet<string> EnvelopeStatusFalseKeys = new(StringComparer.OrdinalIgnoreCase)
@@ -1148,7 +1162,10 @@ public sealed class StatefulCrudAttackRunner
 
         string? spoofedTenantId = FirstNonEmpty(outcome.Envelope?.TenantHeaderValue, cfg.TenantBId);
         string? ownerTenantId = FirstNonEmpty(outcome.Envelope?.ClaimTenantId, ownerBaseline?.Envelope?.ClaimTenantId, cfg.TenantAId);
-        bool isCreateMethod = string.Equals(endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase);
+        bool isMutatingMethod =
+            string.Equals(endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(endpoint.Transport.HttpMethod, "PUT", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(endpoint.Transport.HttpMethod, "PATCH", StringComparison.OrdinalIgnoreCase);
 
         bool introducedSpoofedTenant = IntroducedSpoofedTenantInResponse(
             outcome.ResponseBody,
@@ -1174,11 +1191,11 @@ public sealed class StatefulCrudAttackRunner
             {
                 string normalizedOwner = NormalizeResponseBodyForComparison(
                     ownerBaseline.ResponseBody,
-                    maskGeneratedCreationFields: isCreateMethod,
+                    maskGeneratedCreationFields: isMutatingMethod,
                     protectedToken: spoofedTenantId);
                 string normalizedMismatch = NormalizeResponseBodyForComparison(
                     outcome.ResponseBody,
-                    maskGeneratedCreationFields: isCreateMethod,
+                    maskGeneratedCreationFields: isMutatingMethod,
                     protectedToken: spoofedTenantId);
 
                 bool normalizedMatchesOwner = string.Equals(normalizedOwner, normalizedMismatch, StringComparison.Ordinal);
@@ -2912,9 +2929,10 @@ public sealed class StatefulCrudAttackRunner
                     bool containsProtected = !string.IsNullOrWhiteSpace(protectedToken) &&
                         rawText.Contains(protectedToken, StringComparison.OrdinalIgnoreCase);
 
-                    // Strip volatile ISO-8601 timestamp fields (for example sentAtUtc, createdAt, updatedAtUtc).
+                    // Strip volatile ISO-8601 timestamp fields (for example sentAtUtc, createdAt, updatedAtUtc, savedDateUtc).
                     if (!containsProtected &&
                         (kvp.Key.EndsWith("AtUtc", StringComparison.OrdinalIgnoreCase)
+                         || kvp.Key.EndsWith("DateUtc", StringComparison.OrdinalIgnoreCase)
                          || kvp.Key.EndsWith("Timestamp", StringComparison.OrdinalIgnoreCase)
                          || kvp.Key.EndsWith("At", StringComparison.OrdinalIgnoreCase)) &&
                         scalarNode.TryGetValue(out string? strVal) &&
