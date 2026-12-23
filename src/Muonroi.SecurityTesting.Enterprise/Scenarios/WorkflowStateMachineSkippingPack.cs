@@ -69,7 +69,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
                 continue;
             }
 
-            string fallbackId = $"WORKFLOW-PROBE-{Guid.NewGuid():N}"[..24];
+            string fallbackId = BuildFallbackTransitionEntityId(endpoint);
             string relativeUri = BusinessLogicScenarioHelper.BuildScenarioRequestUri(
                 endpoint,
                 context,
@@ -206,11 +206,69 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
         }
     }
 
-    private static bool IsLogicalFailureEnvelope(string responseBody)
+    private static string BuildFallbackTransitionEntityId(MApiSecurityEndpointNode endpoint)
+    {
+        string template = endpoint.Transport.RouteTemplate;
+        if (!string.IsNullOrWhiteSpace(template) && template.Contains('{', StringComparison.Ordinal))
+        {
+            int idx = 0;
+            while (idx < template.Length)
+            {
+                int open = template.IndexOf('{', idx);
+                if (open < 0)
+                {
+                    break;
+                }
+
+                int close = template.IndexOf('}', open + 1);
+                if (close < 0)
+                {
+                    break;
+                }
+
+                string rawToken = template[(open + 1)..close];
+                idx = close + 1;
+
+                int colon = rawToken.IndexOf(':');
+                string paramName = (colon >= 0 ? rawToken[..colon] : rawToken).TrimStart('*').TrimEnd('?');
+                string? constraint = colon >= 0 && colon + 1 < rawToken.Length
+                    ? rawToken[(colon + 1)..].TrimEnd('?')
+                    : null;
+
+                if (string.IsNullOrWhiteSpace(paramName)
+                    || string.Equals(paramName, "tenantId", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(paramName, "tenant", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(paramName, "version", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                MApiParameterDescriptor? descriptor = endpoint.Transport.Parameters
+                    .FirstOrDefault(p => string.Equals(p.Name, paramName, StringComparison.OrdinalIgnoreCase));
+                string? typeHint = constraint ?? descriptor?.TypeName;
+
+                if (paramName.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrWhiteSpace(typeHint)
+                        && typeHint.Contains("guid", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return Guid.NewGuid().ToString("D");
+                }
+            }
+        }
+
+        return $"WORKFLOW-PROBE-{Guid.NewGuid():N}"[..24];
+    }
+
+    private bool IsLogicalFailureEnvelope(string responseBody)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
             return false;
+        }
+
+        if (StatefulCrudAttackRunner.TryDetectStructuredErrorEnvelope(responseBody, out _, _logger))
+        {
+            return true;
         }
 
         try
@@ -221,22 +279,44 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
                 return false;
             }
 
+            bool hasSuccessTrue = false;
+            bool hasExplicitError = false;
             foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
             {
-                if ((prop.Name.Equals("isOK", StringComparison.OrdinalIgnoreCase) ||
+                if ((prop.Name.Equals("isSuccess", StringComparison.OrdinalIgnoreCase) ||
+                     prop.Name.Equals("isOK", StringComparison.OrdinalIgnoreCase) ||
                      prop.Name.Equals("isOk", StringComparison.OrdinalIgnoreCase) ||
-                     prop.Name.Equals("success", StringComparison.OrdinalIgnoreCase)) &&
-                    prop.Value.ValueKind == JsonValueKind.False)
+                     prop.Name.Equals("succeeded", StringComparison.OrdinalIgnoreCase) ||
+                     prop.Name.Equals("success", StringComparison.OrdinalIgnoreCase) ||
+                     prop.Name.Equals("ok", StringComparison.OrdinalIgnoreCase)) &&
+                    prop.Value.ValueKind == JsonValueKind.True)
                 {
-                    return true;
+                    hasSuccessTrue = true;
+                }
+                else if ((prop.Name.Equals("error", StringComparison.OrdinalIgnoreCase) ||
+                          prop.Name.Equals("errorCode", StringComparison.OrdinalIgnoreCase)) &&
+                         ((prop.Value.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(prop.Value.GetString())) ||
+                          (prop.Value.ValueKind == JsonValueKind.Object && prop.Value.EnumerateObject().MoveNext())))
+                {
+                    hasExplicitError = true;
+                }
+                else if ((prop.Name.Equals("errors", StringComparison.OrdinalIgnoreCase) ||
+                          prop.Name.Equals("errorMessages", StringComparison.OrdinalIgnoreCase)) &&
+                         ((prop.Value.ValueKind == JsonValueKind.Array && prop.Value.GetArrayLength() > 0) ||
+                          (prop.Value.ValueKind == JsonValueKind.Object && prop.Value.EnumerateObject().MoveNext())))
+                {
+                    hasExplicitError = true;
                 }
             }
+
+            return !hasSuccessTrue && hasExplicitError;
         }
-        catch (JsonException)
+        catch (JsonException ex)
         {
+            _logger?.Debug(
+                "[WorkflowStateMachineSkippingPack] Response body was not valid JSON when checking logical error envelope: {Message}",
+                ex.Message);
             return false;
         }
-
-        return false;
     }
 }

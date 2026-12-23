@@ -131,6 +131,15 @@ public sealed class StatefulCrudAttackRunner
         "ok"
     };
 
+    private static readonly HashSet<string> StandardRootWrapperKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "data",
+        "result",
+        "items",
+        "value",
+        "payload"
+    };
+
     private static readonly HashSet<string> EnvelopeWrapperKeys = new(StringComparer.OrdinalIgnoreCase)
     {
         "data",
@@ -180,6 +189,9 @@ public sealed class StatefulCrudAttackRunner
         "correlationId",
         "timestamp",
         "timestampUtc",
+        "utcTime",
+        "source",
+        "options",
         "durationMs",
         "elapsedMs",
         "meta",
@@ -398,6 +410,27 @@ public sealed class StatefulCrudAttackRunner
         "VerifyTenant",
         "VerifyTenantInfo"
     };
+
+    private static readonly string[] AuthPlumbingVerbPrefixes =
+    [
+        "Verify",
+        "Validate",
+        "Check",
+        "Authorize"
+    ];
+
+    private static readonly string[] AuthPlumbingNounTokens =
+    [
+        "Token",
+        "Feature",
+        "Permission",
+        "Role",
+        "Access",
+        "Auth",
+        "Session",
+        "Tenant",
+        "Claim"
+    ];
 
     private static readonly string[] MutatingPeerCallVerbPrefixes =
     [
@@ -5738,6 +5771,9 @@ public sealed class StatefulCrudAttackRunner
     private static bool IsEmptyJsonObject(JsonElement obj, bool isRoot)
     {
         bool hasAnyProperty = false;
+        bool hasRootSuccessTrue = isRoot && HasRootSuccessTrueFlag(obj);
+        bool hasStandardRootWrapper = false;
+        bool anyNonEmptyStandardRootWrapper = false;
         bool hasWrapperProperty = false;
         bool anyNonEmptyWrapper = false;
         bool hasDomainPropertyOutsideWrapperAndMetadata = false;
@@ -5751,6 +5787,21 @@ public sealed class StatefulCrudAttackRunner
                 prop.Value.ValueKind == JsonValueKind.False)
             {
                 return true;
+            }
+
+            if (isRoot && StandardRootWrapperKeys.Contains(prop.Name))
+            {
+                hasStandardRootWrapper = true;
+                bool isNestedErrorEnvelope = hasRootSuccessTrue
+                    && prop.Value.ValueKind == JsonValueKind.Object
+                    && TryFindFalseStatusFlag(prop.Value, out _);
+
+                if (!isNestedErrorEnvelope && !IsEmptyJsonElement(prop.Value, isRoot: false))
+                {
+                    anyNonEmptyStandardRootWrapper = true;
+                }
+
+                continue;
             }
 
             if (EnvelopeWrapperKeys.Contains(prop.Name) || (!isRoot && EnvelopeCollectionKeys.Contains(prop.Name)))
@@ -5770,7 +5821,8 @@ public sealed class StatefulCrudAttackRunner
                     prop.Value.ValueKind == JsonValueKind.Number &&
                     prop.Value.TryGetInt64(out long countVal) &&
                     countVal > 0 &&
-                    !hasWrapperProperty)
+                    !hasWrapperProperty &&
+                    !hasStandardRootWrapper)
                 {
                     hasDomainPropertyOutsideWrapperAndMetadata = true;
                 }
@@ -5786,12 +5838,47 @@ public sealed class StatefulCrudAttackRunner
             return true;
         }
 
+        if (hasStandardRootWrapper)
+        {
+            return !anyNonEmptyStandardRootWrapper;
+        }
+
         if (hasWrapperProperty)
         {
             return !anyNonEmptyWrapper && !hasDomainPropertyOutsideWrapperAndMetadata;
         }
 
         return !hasDomainPropertyOutsideWrapperAndMetadata;
+    }
+
+    private static bool HasRootSuccessTrueFlag(JsonElement obj)
+    {
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            if (EnvelopeStatusFalseKeys.Contains(prop.Name)
+                && prop.Value.ValueKind == JsonValueKind.True)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryFindFalseStatusFlag(JsonElement obj, out string? flagPropertyName)
+    {
+        flagPropertyName = null;
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            if (EnvelopeStatusFalseKeys.Contains(prop.Name)
+                && prop.Value.ValueKind == JsonValueKind.False)
+            {
+                flagPropertyName = prop.Name;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     internal static string NormalizeResponseBodyForComparison(
@@ -8920,24 +9007,29 @@ public sealed class StatefulCrudAttackRunner
                 return false;
             }
 
-            string? flagPropertyName = null;
-            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            if (TryFindFalseStatusFlag(doc.RootElement, out string? flagPropertyName)
+                && flagPropertyName is not null)
             {
-                if (EnvelopeStatusFalseKeys.Contains(prop.Name)
-                    && prop.Value.ValueKind == JsonValueKind.False)
+                errorCodeSummary = TryExtractStructuredErrorCodeSummary(doc.RootElement, flagPropertyName);
+                return true;
+            }
+
+            if (HasRootSuccessTrueFlag(doc.RootElement))
+            {
+                foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
                 {
-                    flagPropertyName = prop.Name;
-                    break;
+                    if (StandardRootWrapperKeys.Contains(prop.Name)
+                        && prop.Value.ValueKind == JsonValueKind.Object
+                        && TryFindFalseStatusFlag(prop.Value, out string? nestedFlagName)
+                        && nestedFlagName is not null)
+                    {
+                        errorCodeSummary = TryExtractStructuredErrorCodeSummary(prop.Value, nestedFlagName);
+                        return true;
+                    }
                 }
             }
 
-            if (flagPropertyName is null)
-            {
-                return false;
-            }
-
-            errorCodeSummary = TryExtractStructuredErrorCodeSummary(doc.RootElement, flagPropertyName);
-            return true;
+            return false;
         }
         catch (JsonException ex)
         {
@@ -14035,42 +14127,54 @@ public sealed class StatefulCrudAttackRunner
         OwnerBaselineCapture ownerBaseline,
         RunTrackingState runState,
         IMLog<StatefulCrudAttackRunner>? logger,
+        out string candidateId) =>
+        TryResolveUpsertTargetEntityId(
+            endpoint,
+            idFieldName,
+            ownerBaseline.ResponseBody,
+            runState.DisposableTargetEntityIds,
+            runState.SeededIds,
+            runState.ProtectedPersonaIds,
+            runState.OwnerBaselinePayloadOverrides,
+            runState.SuccessfulOwnerBodiesByEndpoint,
+            logger,
+            out candidateId);
+
+    internal static bool TryResolveUpsertTargetEntityId(
+        MApiSecurityEndpointNode endpoint,
+        string idFieldName,
+        string? ownerBaselineResponseBody,
+        IReadOnlyDictionary<string, string> disposableTargetEntityIds,
+        IReadOnlyDictionary<string, string> seededIds,
+        IReadOnlySet<string> protectedPersonaIds,
+        IReadOnlyDictionary<string, string>? ownerBaselinePayloadOverrides,
+        IReadOnlyDictionary<string, string>? successfulOwnerBodiesByEndpoint,
+        IMLog<StatefulCrudAttackRunner>? logger,
         out string candidateId)
     {
         candidateId = string.Empty;
+        List<string> resourceSegments = ExtractNonVersionRouteSegments(endpoint.Transport.RouteTemplate);
+        string? mappedEntityShort = ExtractShortTypeName(endpoint.ValidationAndStorage.MappedEntityTypeName);
 
-        // Priority 1: Configured DisposableTargetEntityIds (endpoint, route segments, or ID field name).
-        if (TryResolveDisposableTargetIdForEndpoint(
-            endpoint,
-            runState.DisposableTargetEntityIds,
-            runState.ProtectedPersonaIds,
-            out candidateId))
+        // Priority 1: Configured DisposableTargetEntityIds matching endpoint, ID field, or resource segments.
+        if (disposableTargetEntityIds.Count > 0)
         {
-            return true;
-        }
-
-        if (runState.DisposableTargetEntityIds.Count > 0)
-        {
-            List<string> extraKeys = [idFieldName];
-            foreach (string seg in ExtractNonVersionRouteSegments(endpoint.Transport.RouteTemplate))
+            foreach (KeyValuePair<string, string> entry in disposableTargetEntityIds)
             {
-                extraKeys.Add(seg);
-                string? singular = Singularize(seg);
-                if (!string.IsNullOrWhiteSpace(singular))
+                if (string.Equals(entry.Key, "*", StringComparison.Ordinal) ||
+                    !IsValidNonPersonaConcreteEntityId(entry.Value, protectedPersonaIds))
                 {
-                    extraKeys.Add(singular);
-                    extraKeys.Add($"{singular}Id");
+                    continue;
                 }
-            }
 
-            foreach (string key in extraKeys)
-            {
-                if (EndpointPayloadSynthesizer.TryResolveDisposableTargetId(
-                    key,
-                    runState.DisposableTargetEntityIds,
-                    runState.ProtectedPersonaIds,
-                    out candidateId))
+                bool keyMatches =
+                    string.Equals(entry.Key, endpoint.EndpointId, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(entry.Key, endpoint.Transport.RouteTemplate, StringComparison.OrdinalIgnoreCase)
+                    || EntityIdKeysAreCompatible(entry.Key, idFieldName, resourceSegments, mappedEntityShort);
+
+                if (keyMatches)
                 {
+                    candidateId = entry.Value.Trim();
                     return true;
                 }
             }
@@ -14078,8 +14182,8 @@ public sealed class StatefulCrudAttackRunner
 
         // Priority 2: Concrete non-persona entity ID already harvested from ownerBaseline.ResponseBody.
         if (TryExtractHarvestedIdFromResponseBody(
-            ownerBaseline.ResponseBody,
-            runState.ProtectedPersonaIds,
+            ownerBaselineResponseBody,
+            protectedPersonaIds,
             logger,
             out candidateId))
         {
@@ -14087,82 +14191,50 @@ public sealed class StatefulCrudAttackRunner
         }
 
         // Priority 3a: Matching non-persona Tenant-A entity ID from sibling OwnerBaselinePayloadOverrides
-        // or SuccessfulOwnerBodiesByEndpoint in the same resource prefix.
+        // or SuccessfulOwnerBodiesByEndpoint in the same resource prefix with a compatible entity-ID field.
         string? endpointPrefix = ExtractResourcePrefix(endpoint.Transport.RouteTemplate);
         if (!string.IsNullOrWhiteSpace(endpointPrefix))
         {
-            foreach (KeyValuePair<string, string> entry in runState.OwnerBaselinePayloadOverrides)
-            {
-                if (string.Equals(entry.Key, endpoint.EndpointId, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                string? siblingPrefix = ExtractResourcePrefix(ExtractRouteFromEndpointKey(entry.Key));
-                if (!string.Equals(endpointPrefix, siblingPrefix, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                if (TryExtractConcreteBodyEntityIdentifier(
-                    entry.Value,
-                    runState.ProtectedPersonaIds,
+            if (ownerBaselinePayloadOverrides is not null &&
+                TryResolveSiblingUpsertEntityId(
+                    ownerBaselinePayloadOverrides,
+                    endpoint.EndpointId,
+                    endpointPrefix,
+                    idFieldName,
+                    resourceSegments,
+                    protectedPersonaIds,
                     logger,
-                    out _,
                     out candidateId))
-                {
-                    return true;
-                }
+            {
+                return true;
             }
 
-            foreach (KeyValuePair<string, string> entry in runState.SuccessfulOwnerBodiesByEndpoint)
-            {
-                if (string.Equals(entry.Key, endpoint.EndpointId, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                string? siblingPrefix = ExtractResourcePrefix(ExtractRouteFromEndpointKey(entry.Key));
-                if (!string.Equals(endpointPrefix, siblingPrefix, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                if (TryExtractConcreteBodyEntityIdentifier(
-                    entry.Value,
-                    runState.ProtectedPersonaIds,
+            if (successfulOwnerBodiesByEndpoint is not null &&
+                TryResolveSiblingUpsertEntityId(
+                    successfulOwnerBodiesByEndpoint,
+                    endpoint.EndpointId,
+                    endpointPrefix,
+                    idFieldName,
+                    resourceSegments,
+                    protectedPersonaIds,
                     logger,
-                    out _,
                     out candidateId))
-                {
-                    return true;
-                }
-            }
-        }
-
-        // Priority 3b: Matching non-persona Tenant-A entity ID from runState.SeededIds.
-        List<string> resourceSegments = ExtractNonVersionRouteSegments(endpoint.Transport.RouteTemplate);
-        foreach (KeyValuePair<string, string> entry in runState.SeededIds)
-        {
-            if (string.Equals(entry.Key, "*", StringComparison.Ordinal) ||
-                !IsValidNonPersonaConcreteEntityId(entry.Value, runState.ProtectedPersonaIds))
             {
-                continue;
-            }
-
-            bool keyMatches = string.Equals(entry.Key, idFieldName, StringComparison.OrdinalIgnoreCase)
-                || resourceSegments.Any(seg => ResourceTokensMatch(seg, entry.Key));
-            if (keyMatches)
-            {
-                candidateId = entry.Value.Trim();
                 return true;
             }
         }
 
-        foreach (KeyValuePair<string, string> entry in runState.SeededIds)
+        // Priority 3b: Resource/field-compatible non-persona Tenant-A entity ID from SeededIds.
+        // Never blindly fall back to an unrelated entity ID type (e.g. injecting userId into roleId).
+        foreach (KeyValuePair<string, string> entry in seededIds)
         {
-            if (!string.Equals(entry.Key, "*", StringComparison.Ordinal) &&
-                IsValidNonPersonaConcreteEntityId(entry.Value, runState.ProtectedPersonaIds))
+            if (string.Equals(entry.Key, "*", StringComparison.Ordinal) ||
+                !IsValidNonPersonaConcreteEntityId(entry.Value, protectedPersonaIds))
+            {
+                continue;
+            }
+
+            if (EntityIdKeysAreCompatible(entry.Key, idFieldName, resourceSegments, mappedEntityShort))
             {
                 candidateId = entry.Value.Trim();
                 return true;
@@ -14170,6 +14242,158 @@ public sealed class StatefulCrudAttackRunner
         }
 
         return false;
+    }
+
+    private static bool TryResolveSiblingUpsertEntityId(
+        IReadOnlyDictionary<string, string> siblingPayloads,
+        string currentEndpointId,
+        string endpointPrefix,
+        string targetIdFieldName,
+        IReadOnlyList<string> resourceSegments,
+        IReadOnlySet<string> protectedPersonaIds,
+        IMLog<StatefulCrudAttackRunner>? logger,
+        out string candidateId)
+    {
+        candidateId = string.Empty;
+        foreach (KeyValuePair<string, string> entry in siblingPayloads)
+        {
+            if (string.Equals(entry.Key, currentEndpointId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string? siblingPrefix = ExtractResourcePrefix(ExtractRouteFromEndpointKey(entry.Key));
+            if (!string.Equals(endpointPrefix, siblingPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (TryExtractConcreteBodyEntityIdentifier(
+                entry.Value,
+                protectedPersonaIds,
+                logger,
+                out string extractedField,
+                out string siblingId)
+                && AreSiblingBodyIdFieldsCompatible(extractedField, targetIdFieldName, endpointPrefix, resourceSegments))
+            {
+                candidateId = siblingId;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsGenericEntityIdFieldName(string? fieldName) =>
+        string.IsNullOrWhiteSpace(fieldName)
+        || string.Equals(fieldName.Trim(), "id", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(fieldName.Trim(), "entityId", StringComparison.OrdinalIgnoreCase);
+
+    private static string? StripEntityIdSuffix(string? token)
+    {
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return null;
+        }
+
+        string trimmed = token.Trim();
+        return trimmed.Length > 2 && trimmed.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+            ? trimmed[..^2]
+            : trimmed;
+    }
+
+    private static bool EntityIdKeysAreCompatible(
+        string candidateKey,
+        string targetIdFieldName,
+        IReadOnlyList<string> resourceSegments,
+        string? mappedEntityShort)
+    {
+        if (string.IsNullOrWhiteSpace(candidateKey))
+        {
+            return false;
+        }
+
+        string trimmedKey = candidateKey.Trim();
+        string normalizedKey = trimmedKey.Contains('/', StringComparison.Ordinal)
+            ? (ExtractLastPathSegment(trimmedKey) ?? trimmedKey)
+            : trimmedKey;
+
+        if (string.Equals(trimmedKey, targetIdFieldName, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalizedKey, targetIdFieldName, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        bool candidateIsGeneric = IsGenericEntityIdFieldName(normalizedKey);
+        string? candidateStem = StripEntityIdSuffix(normalizedKey);
+
+        if (!IsGenericEntityIdFieldName(targetIdFieldName))
+        {
+            string? targetStem = StripEntityIdSuffix(targetIdFieldName);
+            if (ResourceTokensMatch(targetIdFieldName, normalizedKey))
+            {
+                return true;
+            }
+
+            if (!candidateIsGeneric
+                && (ResourceTokensMatch(targetStem, normalizedKey)
+                    || ResourceTokensMatch(targetStem, candidateStem)))
+            {
+                return true;
+            }
+        }
+
+        foreach (string seg in resourceSegments)
+        {
+            if (ResourceTokensMatch(seg, normalizedKey)
+                || (!candidateIsGeneric && ResourceTokensMatch(seg, candidateStem)))
+            {
+                return true;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(mappedEntityShort)
+            && (ResourceTokensMatch(mappedEntityShort, normalizedKey)
+                || (!candidateIsGeneric && ResourceTokensMatch(mappedEntityShort, candidateStem))))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool AreSiblingBodyIdFieldsCompatible(
+        string extractedField,
+        string targetIdFieldName,
+        string endpointPrefix,
+        IReadOnlyList<string> resourceSegments)
+    {
+        if (!IsGenericEntityIdFieldName(targetIdFieldName))
+        {
+            if (string.Equals(extractedField, targetIdFieldName, StringComparison.OrdinalIgnoreCase)
+                || ResourceTokensMatch(extractedField, targetIdFieldName))
+            {
+                return true;
+            }
+
+            if (!IsGenericEntityIdFieldName(extractedField))
+            {
+                return ResourceTokensMatch(
+                    StripEntityIdSuffix(extractedField),
+                    StripEntityIdSuffix(targetIdFieldName));
+            }
+
+            return false;
+        }
+
+        if (IsGenericEntityIdFieldName(extractedField))
+        {
+            return true;
+        }
+
+        string? extractedStem = StripEntityIdSuffix(extractedField);
+        return ResourceTokensMatch(endpointPrefix, extractedStem)
+            || resourceSegments.Any(seg => ResourceTokensMatch(seg, extractedStem));
     }
 
     private static bool TryExtractHarvestedIdFromResponseBody(
@@ -14571,7 +14795,7 @@ public sealed class StatefulCrudAttackRunner
             : cleaned;
     }
 
-    private static bool IsAuthPlumbingPeerCall(string? requestUri)
+    internal static bool IsAuthPlumbingPeerCall(string? requestUri)
     {
         string leaf = ExtractPeerCallLeafName(requestUri);
         if (string.IsNullOrWhiteSpace(leaf))
@@ -14586,7 +14810,28 @@ public sealed class StatefulCrudAttackRunner
 
         string normalized = leaf.Replace("-", string.Empty, StringComparison.Ordinal)
             .Replace("_", string.Empty, StringComparison.Ordinal);
-        return AuthPlumbingPeerCallLeafNames.Contains(normalized);
+        if (AuthPlumbingPeerCallLeafNames.Contains(normalized))
+        {
+            return true;
+        }
+
+        foreach (string verbPrefix in AuthPlumbingVerbPrefixes)
+        {
+            if (normalized.Length > verbPrefix.Length
+                && normalized.StartsWith(verbPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                ReadOnlySpan<char> remainder = normalized.AsSpan(verbPrefix.Length);
+                foreach (string noun in AuthPlumbingNounTokens)
+                {
+                    if (remainder.Contains(noun.AsSpan(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
     }
 
     private static bool IsLikelyMutatingPeerCall(MeshHttpCallRecord call)

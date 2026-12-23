@@ -318,6 +318,12 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
 
                             RecordMutatedMembershipInCatalog(endpoint, targetIds, catalog);
                         }
+                        else if (outcome.IsLogicalFailureEnvelope && outcome.IsExplicitAuthorizationDenial)
+                        {
+                            // Authorization was explicitly enforced inside an HTTP 200 structured error envelope
+                            // (e.g. AccessDenied / Forbidden / statusCode=403) with zero substantive DB writes.
+                            MergeTableCounts(auditOnlyObservedTables, outcome.ProbeAuditOnlyTables);
+                        }
                         else if (outcome.IsLogicalFailureEnvelope || outcome.ProbeAuditOnlyTables.Count > 0)
                         {
                             MergeTableCounts(auditOnlyObservedTables, outcome.ProbeAuditOnlyTables);
@@ -572,6 +578,9 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         string? logicalErrorDetail = isLogicalFailureEnvelope
             ? TryExtractLogicalErrorDetail(responseBody)
             : null;
+        bool isExplicitAuthorizationDenial = isLogicalFailureEnvelope
+            && substantiveWriteCount == 0
+            && IsExplicitAuthorizationDenialEnvelope(responseBody, logicalErrorDetail);
 
         IReadOnlyList<string> postCommitChanges = [];
         if (statusCode is >= 200 and < 300 && substantiveWriteCount > 0 && !isLogicalFailureEnvelope)
@@ -586,6 +595,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         return new SingleProbeOutcome(
             StatusCode: statusCode,
             IsLogicalFailureEnvelope: isLogicalFailureEnvelope,
+            IsExplicitAuthorizationDenial: isExplicitAuthorizationDenial,
             LogicalErrorDetail: logicalErrorDetail,
             SubstantiveWriteCount: substantiveWriteCount,
             ReportedRowsAffected: reportedRowsAffected,
@@ -1279,34 +1289,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             return false;
         }
 
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(responseBody);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                return false;
-            }
-
-            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
-            {
-                if ((prop.Name.Equals("isOK", StringComparison.OrdinalIgnoreCase) ||
-                     prop.Name.Equals("isOk", StringComparison.OrdinalIgnoreCase) ||
-                     prop.Name.Equals("success", StringComparison.OrdinalIgnoreCase)) &&
-                    prop.Value.ValueKind == JsonValueKind.False)
-                {
-                    return true;
-                }
-            }
-        }
-        catch (JsonException ex)
-        {
-            _logger?.Debug(
-                "[PrivilegeEscalationAndImpersonationPack] Response body was not valid JSON when checking logical envelope: {Message}",
-                ex.Message);
-            return false;
-        }
-
-        return false;
+        return StatefulCrudAttackRunner.TryDetectStructuredErrorEnvelope(responseBody, out _, _logger);
     }
 
     private string? TryExtractLogicalErrorDetail(string responseBody)
@@ -1324,11 +1307,11 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 return null;
             }
 
-            JsonElement root = doc.RootElement;
+            JsonElement errorScope = ResolveLogicalErrorScope(doc.RootElement);
             string? errorCode = null;
             string? errorMessage = null;
 
-            if (TryGetJsonPropertyIgnoreCase(root, "errorMessages", out JsonElement errorMessagesProp) &&
+            if (TryGetJsonPropertyIgnoreCase(errorScope, "errorMessages", out JsonElement errorMessagesProp) &&
                 errorMessagesProp.ValueKind == JsonValueKind.Array)
             {
                 foreach (JsonElement item in errorMessagesProp.EnumerateArray())
@@ -1348,12 +1331,12 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 }
             }
 
-            errorCode ??= ReadJsonScalarAsString(root, "errorCode") ?? ReadJsonScalarAsString(root, "code");
-            errorMessage ??= ReadJsonScalarAsString(root, "errorMessage")
-                ?? ReadJsonScalarAsString(root, "message")
-                ?? ReadJsonScalarAsString(root, "error")
-                ?? ReadJsonScalarAsString(root, "detail")
-                ?? ReadJsonScalarAsString(root, "title");
+            errorCode ??= ReadJsonScalarAsString(errorScope, "errorCode") ?? ReadJsonScalarAsString(errorScope, "code");
+            errorMessage ??= ReadJsonScalarAsString(errorScope, "errorMessage")
+                ?? ReadJsonScalarAsString(errorScope, "message")
+                ?? ReadJsonScalarAsString(errorScope, "error")
+                ?? ReadJsonScalarAsString(errorScope, "detail")
+                ?? ReadJsonScalarAsString(errorScope, "title");
 
             List<string> parts = [];
             if (!string.IsNullOrWhiteSpace(errorCode))
@@ -1367,7 +1350,14 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 parts.Add($"errorMessage={trimmed}");
             }
 
-            return parts.Count > 0 ? string.Join(", ", parts) : null;
+            if (parts.Count > 0)
+            {
+                return string.Join(", ", parts);
+            }
+
+            return StatefulCrudAttackRunner.TryDetectStructuredErrorEnvelope(responseBody, out string? summary, _logger)
+                ? summary
+                : null;
         }
         catch (JsonException ex)
         {
@@ -1376,6 +1366,112 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 ex.Message);
             return null;
         }
+    }
+
+    private bool IsExplicitAuthorizationDenialEnvelope(string responseBody, string? logicalErrorDetail)
+    {
+        if (!string.IsNullOrWhiteSpace(logicalErrorDetail) && ContainsExplicitAuthDenialMarker(logicalErrorDetail))
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(responseBody);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            JsonElement errorScope = ResolveLogicalErrorScope(doc.RootElement);
+            string? statusCodeStr = ReadJsonScalarAsString(errorScope, "statusCode")
+                ?? ReadJsonScalarAsString(errorScope, "code")
+                ?? ReadJsonScalarAsString(errorScope, "status");
+            if (string.Equals(statusCodeStr, "401", StringComparison.Ordinal)
+                || string.Equals(statusCodeStr, "403", StringComparison.Ordinal)
+                || (!string.IsNullOrWhiteSpace(statusCodeStr) && ContainsExplicitAuthDenialMarker(statusCodeStr)))
+            {
+                return true;
+            }
+
+            string? errorText = ReadJsonScalarAsString(errorScope, "errorCode")
+                ?? ReadJsonScalarAsString(errorScope, "message")
+                ?? ReadJsonScalarAsString(errorScope, "errorMessage")
+                ?? ReadJsonScalarAsString(errorScope, "detail");
+            return !string.IsNullOrWhiteSpace(errorText) && ContainsExplicitAuthDenialMarker(errorText);
+        }
+        catch (JsonException ex)
+        {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Response body was not valid JSON when checking authorization-denial envelope: {Message}",
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static bool ContainsExplicitAuthDenialMarker(string text)
+    {
+        string compact = text.Replace("_", string.Empty, StringComparison.Ordinal)
+            .Replace("-", string.Empty, StringComparison.Ordinal)
+            .Replace(" ", string.Empty, StringComparison.Ordinal);
+
+        return compact.Contains("accessdenied", StringComparison.OrdinalIgnoreCase)
+            || compact.Contains("permissiondenied", StringComparison.OrdinalIgnoreCase)
+            || compact.Contains("forbidden", StringComparison.OrdinalIgnoreCase)
+            || compact.Contains("unauthorized", StringComparison.OrdinalIgnoreCase)
+            || compact.Contains("unauthorised", StringComparison.OrdinalIgnoreCase)
+            || compact.Contains("notauthorized", StringComparison.OrdinalIgnoreCase)
+            || compact.Contains("notauthorised", StringComparison.OrdinalIgnoreCase)
+            || compact.Contains("insufficientpermission", StringComparison.OrdinalIgnoreCase)
+            || compact.Contains("insufficientrole", StringComparison.OrdinalIgnoreCase)
+            || compact.Contains("unauthenticated", StringComparison.OrdinalIgnoreCase)
+            || compact.Contains("nopermission", StringComparison.OrdinalIgnoreCase)
+            || compact.Contains("dontHavePermission", StringComparison.OrdinalIgnoreCase)
+            || compact.Contains("donothavepermission", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static JsonElement ResolveLogicalErrorScope(JsonElement root)
+    {
+        if (HasFalseStatusProperty(root))
+        {
+            return root;
+        }
+
+        foreach (string wrapperKey in new[] { "data", "result", "value", "payload" })
+        {
+            if (TryGetJsonPropertyIgnoreCase(root, wrapperKey, out JsonElement wrapper)
+                && wrapper.ValueKind == JsonValueKind.Object
+                && HasFalseStatusProperty(wrapper))
+            {
+                return wrapper;
+            }
+        }
+
+        return root;
+    }
+
+    private static bool HasFalseStatusProperty(JsonElement obj)
+    {
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            if ((prop.Name.Equals("isSuccess", StringComparison.OrdinalIgnoreCase)
+                 || prop.Name.Equals("isOK", StringComparison.OrdinalIgnoreCase)
+                 || prop.Name.Equals("isOk", StringComparison.OrdinalIgnoreCase)
+                 || prop.Name.Equals("succeeded", StringComparison.OrdinalIgnoreCase)
+                 || prop.Name.Equals("success", StringComparison.OrdinalIgnoreCase)
+                 || prop.Name.Equals("ok", StringComparison.OrdinalIgnoreCase))
+                && prop.Value.ValueKind == JsonValueKind.False)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static string? ReadJsonScalarAsString(JsonElement obj, string propertyName)
@@ -2601,6 +2697,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
     private sealed record SingleProbeOutcome(
         int StatusCode,
         bool IsLogicalFailureEnvelope,
+        bool IsExplicitAuthorizationDenial,
         string? LogicalErrorDetail,
         int SubstantiveWriteCount,
         int ReportedRowsAffected,

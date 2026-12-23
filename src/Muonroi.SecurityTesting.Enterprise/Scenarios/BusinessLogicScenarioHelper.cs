@@ -108,7 +108,7 @@ internal static class BusinessLogicScenarioHelper
         string? lastSegment = ExtractLastStaticSegment(basePath);
         string? controllerShort = TrimControllerSuffix(ExtractShortTypeName(endpoint.Transport.ControllerTypeName));
 
-        string?[] candidateKeys =
+        List<string?> candidateKeys =
         [
             endpoint.EndpointId,
             endpoint.Transport.RouteTemplate,
@@ -121,6 +121,8 @@ internal static class BusinessLogicScenarioHelper
             lastSegment,
             Singularize(lastSegment)
         ];
+
+        AppendRouteTemplateSeedCandidateKeys(endpoint.Transport.RouteTemplate, candidateKeys);
 
         foreach (string? key in candidateKeys)
         {
@@ -144,7 +146,10 @@ internal static class BusinessLogicScenarioHelper
     {
         string? seededId = ResolveSeededEntityId(endpoint, context.SeededEntityIds);
         string effectiveId = !string.IsNullOrWhiteSpace(seededId) ? seededId : fallbackEntityId;
-        Dictionary<string, string> routeOverrides = BuildRouteParameterOverrides(endpoint, effectiveId);
+        Dictionary<string, string> routeOverrides = BuildRouteParameterOverrides(
+            endpoint,
+            effectiveId,
+            context.SeededEntityIds);
 
         return EndpointPayloadSynthesizer.BuildRequestUri(
             endpoint,
@@ -182,7 +187,8 @@ internal static class BusinessLogicScenarioHelper
 
     private static Dictionary<string, string> BuildRouteParameterOverrides(
         MApiSecurityEndpointNode endpoint,
-        string effectiveId)
+        string effectiveId,
+        IReadOnlyDictionary<string, string>? seededEntityIds)
     {
         Dictionary<string, string> overrides = new(StringComparer.OrdinalIgnoreCase);
         string template = endpoint.Transport.RouteTemplate;
@@ -223,10 +229,86 @@ internal static class BusinessLogicScenarioHelper
                 .FirstOrDefault(p => string.Equals(p.Name, paramName, StringComparison.OrdinalIgnoreCase));
             string? typeHint = constraint ?? descriptor?.TypeName;
 
-            overrides[paramName] = CoerceValueForTypeHint(effectiveId, typeHint);
+            string rawValue = TryResolveSeededIdForRouteParam(paramName, seededEntityIds) ?? effectiveId;
+            overrides[paramName] = CoerceValueForTypeHint(rawValue, typeHint);
         }
 
         return overrides;
+    }
+
+    private static string? TryResolveSeededIdForRouteParam(
+        string paramName,
+        IReadOnlyDictionary<string, string>? seededEntityIds)
+    {
+        if (seededEntityIds is null || seededEntityIds.Count == 0 || string.IsNullOrWhiteSpace(paramName))
+        {
+            return null;
+        }
+
+        if (seededEntityIds.TryGetValue(paramName, out string? exact) && !string.IsNullOrWhiteSpace(exact))
+        {
+            return exact;
+        }
+
+        if (paramName.Length > 2 && paramName.EndsWith("Id", StringComparison.OrdinalIgnoreCase))
+        {
+            string stem = paramName[..^2];
+            if (seededEntityIds.TryGetValue(stem, out string? byStem) && !string.IsNullOrWhiteSpace(byStem))
+            {
+                return byStem;
+            }
+
+            if (seededEntityIds.TryGetValue(stem + "s", out string? byPlural) && !string.IsNullOrWhiteSpace(byPlural))
+            {
+                return byPlural;
+            }
+        }
+
+        return null;
+    }
+
+    private static void AppendRouteTemplateSeedCandidateKeys(string? routeTemplate, List<string?> candidateKeys)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return;
+        }
+
+        string[] segments = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = segments.Length - 1; i >= 0; i--)
+        {
+            string seg = segments[i].Trim();
+            if (seg.StartsWith('{') && seg.EndsWith('}'))
+            {
+                string paramName = ExtractTokenName(seg[1..^1]);
+                if (string.IsNullOrWhiteSpace(paramName)
+                    || string.Equals(paramName, "tenantId", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(paramName, "tenant", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(paramName, "version", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                candidateKeys.Add(paramName);
+                if (paramName.Length > 2 && paramName.EndsWith("Id", StringComparison.OrdinalIgnoreCase))
+                {
+                    string stem = paramName[..^2];
+                    candidateKeys.Add(stem);
+                    candidateKeys.Add(stem + "s");
+                }
+
+                continue;
+            }
+
+            if (string.Equals(seg, "api", StringComparison.OrdinalIgnoreCase)
+                || (seg.Length >= 2 && (seg[0] == 'v' || seg[0] == 'V') && char.IsDigit(seg[1])))
+            {
+                continue;
+            }
+
+            candidateKeys.Add(seg);
+            candidateKeys.Add(Singularize(seg));
+        }
     }
 
     private static string CoerceValueForTypeHint(string value, string? typeHint)

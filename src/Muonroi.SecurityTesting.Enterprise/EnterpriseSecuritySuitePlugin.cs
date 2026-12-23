@@ -82,8 +82,18 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         MGuard.NotNull(hostContext);
         MGuard.NotNull(graph);
 
-        ILicenseGuard? hostLicenseGuard = hostContext.Services.GetService<ILicenseGuard>();
-        _licenseGate.EnsureLicensed(hostLicenseGuard);
+        IServiceScopeFactory? scopeFactory = hostContext.Services.GetService<IServiceScopeFactory>();
+        if (scopeFactory is not null)
+        {
+            using IServiceScope licenseScope = scopeFactory.CreateScope();
+            ILicenseGuard? hostLicenseGuard = licenseScope.ServiceProvider.GetService<ILicenseGuard>();
+            _licenseGate.EnsureLicensed(hostLicenseGuard);
+        }
+        else
+        {
+            ILicenseGuard? hostLicenseGuard = hostContext.Services.GetService<ILicenseGuard>();
+            _licenseGate.EnsureLicensed(hostLicenseGuard);
+        }
 
         // Ensure the global EF Core DiagnosticListener bridge is active even if DbContexts were registered without explicit interceptor wiring.
         using EfDiagnosticTaintBridge diagnosticBridge = new(_dbInterceptor);
