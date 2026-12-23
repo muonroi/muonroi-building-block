@@ -307,6 +307,7 @@ public sealed class Wave19DbEntityMatchingTests
         const string tenantA = "TENANT-A";
         const string tenantB = "TENANT-B";
         Guid tenantBNoticeId = Guid.Parse("aaaaaaaa-0020-4020-8020-000000000020");
+        Guid tableMappedNoticeId = Guid.Parse("dddddddd-0023-4023-8023-000000000023");
         Guid templateId = Guid.Parse("cccccccc-0021-4021-8021-000000000021");
         Guid deliveryId = Guid.Parse("bbbbbbbb-0022-4022-8022-000000000022");
 
@@ -324,7 +325,14 @@ public sealed class Wave19DbEntityMatchingTests
                 TenantId = tenantB,
                 IsDeleted = false
             });
-            // Secondary-suffix NotificationDelivery (Rank 40 - 20 = 20) vs NotificationTemplate (Rank 40).
+            // Next highest exact-match candidate: TableMappedNotice (Rank 90, exact table match >= 80) has a Tenant A row.
+            seedDb.TableMappedNotices.Add(new TableMappedNotice
+            {
+                Id = tableMappedNoticeId,
+                TenantId = tenantA,
+                IsDeleted = false
+            });
+            // Lower substring candidates: Secondary-suffix NotificationDelivery (Rank 40 - 20 = 20) vs NotificationTemplate (Rank 40).
             seedDb.NotificationDeliveries.Add(new NotificationDelivery
             {
                 DeliveryId = deliveryId,
@@ -413,12 +421,12 @@ public sealed class Wave19DbEntityMatchingTests
             string claimTenant = claimVals.First();
             string path = req.RequestUri?.AbsolutePath ?? string.Empty;
             if (req.Method == HttpMethod.Get &&
-                string.Equals(path, $"/api/v1/notifications/{templateId}", StringComparison.OrdinalIgnoreCase))
+                string.Equals(path, $"/api/v1/notifications/{tableMappedNoticeId}", StringComparison.OrdinalIgnoreCase))
             {
                 return string.Equals(claimTenant, tenantA, StringComparison.Ordinal)
                     ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                     {
-                        Content = new StringContent($"{{\"id\":\"{templateId}\",\"name\":\"Welcome\"}}", Encoding.UTF8, "application/json")
+                        Content = new StringContent($"{{\"id\":\"{tableMappedNoticeId}\",\"name\":\"Welcome\"}}", Encoding.UTF8, "application/json")
                     })
                     : Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
             }
@@ -454,8 +462,8 @@ public sealed class Wave19DbEntityMatchingTests
         StatefulCrudAttackRunSummary summary = await runner.RunAsync(hostCtx, graph);
 
         Assert.NotNull(summary.SeededEntityIds);
-        // Notice had 0 Tenant A rows -> fell through to NotificationTemplate (Rank 40) ahead of NotificationDelivery (Rank 20).
-        Assert.Equal(templateId.ToString("D"), summary.SeededEntityIds["notifications"]);
+        // Notice (Rank 100) had 0 Tenant A rows -> fell through to exact-table TableMappedNotice (Rank 90) ahead of substring candidates (Rank 40 / 20).
+        Assert.Equal(tableMappedNoticeId.ToString("D"), summary.SeededEntityIds["notifications"]);
     }
 
     [Fact]

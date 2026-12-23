@@ -597,6 +597,9 @@ public sealed class MSecurityCoverageAxisReport
     /// <summary>Gets or sets the number of inbound event/queue consumers whose <c>ValidEvent</c> probe completed and performed at least one substantive SQL write.</summary>
     public int EventConsumersCompletedWithWrites { get; set; }
 
+    /// <summary>Gets or sets the number of inbound event/queue consumers whose <c>ValidEvent</c> probe completed and wrote to at least one non-infrastructure business table (excluding bus inbox/outbox/scheduler tables such as <c>tcis_bus.*</c> or <c>cap.*</c>).</summary>
+    public int EventConsumersCompletedWithBusinessWrites { get; set; }
+
     /// <summary>Gets or sets the number of inbound event/queue consumers that entered the handler but failed before business logic (zero SQL writes with an exception, such as missing inbox/context metadata).</summary>
     public int EventConsumersFailedBeforeBusinessLogic { get; set; }
 

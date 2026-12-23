@@ -1327,6 +1327,7 @@ public sealed class SecurityAuditOrchestrator
         int consumersReachedHandler = 0;
         int consumersCompleted = 0;
         int consumersCompletedWithWrites = 0;
+        int consumersCompletedWithBusinessWrites = 0;
         int consumersFailedBeforeBusinessLogic = 0;
         int consumersInvalidSetup = 0;
         int consumersCrashed = 0;
@@ -1378,6 +1379,11 @@ public sealed class SecurityAuditOrchestrator
                     if (completedWithWrites)
                     {
                         consumersCompletedWithWrites++;
+                    }
+
+                    if (HasCompletedWithBusinessWrites(record, validPhase))
+                    {
+                        consumersCompletedWithBusinessWrites++;
                     }
                 }
 
@@ -1533,6 +1539,7 @@ public sealed class SecurityAuditOrchestrator
             EventConsumersReachedHandler = consumersReachedHandler,
             EventConsumersCompleted = consumersCompleted,
             EventConsumersCompletedWithWrites = consumersCompletedWithWrites,
+            EventConsumersCompletedWithBusinessWrites = consumersCompletedWithBusinessWrites,
             EventConsumersFailedBeforeBusinessLogic = consumersFailedBeforeBusinessLogic,
             EventConsumersInvalidSetup = consumersInvalidSetup,
             EventConsumersCrashed = consumersCrashed,
@@ -1555,6 +1562,63 @@ public sealed class SecurityAuditOrchestrator
                 .OrderBy(static e => e, StringComparer.OrdinalIgnoreCase)
                 .ToList()
         };
+    }
+
+    private static bool HasCompletedWithBusinessWrites(
+        SecurityAsyncSurfaceRecord record,
+        SecurityAsyncPhaseOutcome? validPhase)
+    {
+        if (validPhase is null)
+        {
+            return record.ObservedSqlWrites > 0
+                && !(record.Notes?.Contains("BusinessEffect=InfraBusWritesOnly", StringComparison.OrdinalIgnoreCase) ?? false);
+        }
+
+        if (!string.Equals(validPhase.Outcome, "Completed", StringComparison.OrdinalIgnoreCase)
+            || validPhase.SqlWrites <= 0)
+        {
+            return false;
+        }
+
+        if (record.Notes?.Contains("BusinessEffect=InfraBusWritesOnly", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            return false;
+        }
+
+        string? details = validPhase.Details;
+        if (string.IsNullOrWhiteSpace(details))
+        {
+            return true;
+        }
+
+        if (details.Contains("InfraBusWritesOnly=True", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (details.Contains("BusinessWriteTables=[", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        const string writeTablesPrefix = "WriteTables=[";
+        int startIdx = details.IndexOf(writeTablesPrefix, StringComparison.OrdinalIgnoreCase);
+        if (startIdx >= 0)
+        {
+            int contentStart = startIdx + writeTablesPrefix.Length;
+            int endIdx = details.IndexOf(']', contentStart);
+            if (endIdx > contentStart)
+            {
+                string tableList = details[contentStart..endIdx];
+                string[] tables = tableList.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (tables.Length > 0)
+                {
+                    return tables.Any(static t => !EventConsumerSecuritySimulationModule.IsInfrastructureBusTable(t));
+                }
+            }
+        }
+
+        return true;
     }
 
     private static bool IsSurfaceProbedStatus(string? status)

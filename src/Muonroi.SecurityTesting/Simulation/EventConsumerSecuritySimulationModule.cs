@@ -87,6 +87,55 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         DeleteSchemaTableRegex
     ];
 
+    private static readonly string[] InfrastructureBusSchemaPrefixes =
+    [
+        "tcis_bus",
+        "cap",
+        "hangfire",
+        "quartz",
+        "masstransit"
+    ];
+
+    private static readonly string[] InfrastructureBusTableTokens =
+    [
+        "outbox",
+        "inbox",
+        "cap_received",
+        "cap_published",
+        "qrtz_",
+        "hangfire_",
+        "receivedmessages",
+        "publishedmessages",
+        "scheduledjobs",
+        "distributedlocks",
+        "buslock",
+        "busowner",
+        "tbus_",
+        "tcis_bus"
+    ];
+
+    private static readonly string[] InfrastructureBusCompactedTokens =
+    [
+        "outbox",
+        "inbox",
+        "capreceived",
+        "cappublished",
+        "receivedmessages",
+        "publishedmessages",
+        "scheduledjobs",
+        "distributedlocks",
+        "buslock",
+        "busowner"
+    ];
+
+    private static readonly HashSet<string> BusSchemaExactTableNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "received",
+        "published",
+        "lock",
+        "owner"
+    };
+
     private static readonly Regex AsyncStateMachineFrameRegex = new(
         @"\.<([^>]+)>d__\d+\.MoveNext\b",
         RegexOptions.Compiled);
@@ -589,7 +638,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 else if (retryPosture.HasDurableBoundedRetry)
                 {
                     crashSeverity = MSecuritySeverity.Low;
-                    crashMessage = $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {displayEx.GetType().Name} on contract-nullable/poison payload at {topFrame} (valid events succeed; {retryPosture.Summary} marks message Failed after bounded retries rather than stalling broker partition).";
+                    crashMessage = $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {displayEx.GetType().Name} on contract-nullable/poison payload at {topFrame} (valid events succeed; configured {retryPosture.Summary} indicates durable bounded-retry handling rather than unbounded broker partition stall).";
                 }
                 else
                 {
@@ -679,15 +728,32 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             }
             else if (delivery1.ReachedHandler)
             {
+                (IReadOnlyList<string> validAllTables, List<string> validBusinessTables, List<string> validInfraTables) =
+                    PartitionWriteTables(delivery1.SqlCommands);
+                bool validInfraBusWritesOnly = validAllTables.Count > 0
+                    && validBusinessTables.Count == 0
+                    && validInfraTables.Count > 0;
+
                 if (validWrites > 0)
                 {
                     validPhaseOutcome = "Completed";
+                    if (validInfraBusWritesOnly)
+                    {
+                        notes.Add("BusinessEffect=InfraBusWritesOnly");
+                    }
                 }
                 else
                 {
                     validPhaseOutcome = "CompletedNoBusinessEffect";
-                    validPhaseDetails = "NoSqlWrites";
-                    notes.Add("BusinessEffect=NoSqlWrites");
+                    if (validInfraBusWritesOnly)
+                    {
+                        notes.Add("BusinessEffect=InfraBusWritesOnly");
+                    }
+                    else
+                    {
+                        validPhaseDetails = "NoSqlWrites";
+                        notes.Add("BusinessEffect=NoSqlWrites");
+                    }
                 }
             }
             else
@@ -3021,26 +3087,158 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         return tables;
     }
 
+    internal static bool IsInfrastructureBusTable(string tableName)
+    {
+        if (string.IsNullOrWhiteSpace(tableName))
+        {
+            return false;
+        }
+
+        string cleaned = tableName.Trim();
+        string[] rawParts = cleaned.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        if (rawParts.Length == 0)
+        {
+            return false;
+        }
+
+        static string UnquoteIdentifier(string identifier)
+        {
+            return identifier.Trim().Trim('[', ']', '"', '`');
+        }
+
+        string? schema = rawParts.Length >= 2 ? UnquoteIdentifier(rawParts[^2]) : null;
+        string unqualified = UnquoteIdentifier(rawParts[^1]);
+        if (string.IsNullOrWhiteSpace(unqualified))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(schema))
+        {
+            foreach (string busSchema in InfrastructureBusSchemaPrefixes)
+            {
+                if (string.Equals(schema, busSchema, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            if (IsGenericBusSchema(schema) && BusSchemaExactTableNames.Contains(unqualified))
+            {
+                return true;
+            }
+        }
+
+        foreach (string token in InfrastructureBusTableTokens)
+        {
+            if (unqualified.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        StringBuilder compactBuilder = new(unqualified.Length);
+        foreach (char ch in unqualified)
+        {
+            if (char.IsLetterOrDigit(ch))
+            {
+                compactBuilder.Append(char.ToLowerInvariant(ch));
+            }
+        }
+
+        string compacted = compactBuilder.ToString();
+        foreach (string compactToken in InfrastructureBusCompactedTokens)
+        {
+            if (compacted.Contains(compactToken, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsGenericBusSchema(string schema)
+    {
+        if (string.Equals(schema, "bus", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(schema, "eventbus", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(schema, "servicebus", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(schema, "messagebus", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(schema, "tbus", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string[] tokens = schema.Split(['_', '-'], StringSplitOptions.RemoveEmptyEntries);
+        foreach (string token in tokens)
+        {
+            if (string.Equals(token, "bus", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(token, "tbus", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static (IReadOnlyList<string> AllTables, List<string> BusinessTables, List<string> InfraTables) PartitionWriteTables(
+        IReadOnlyList<ObservedSqlCommand> commands)
+    {
+        IReadOnlyList<string> allTables = ExtractWriteTableNames(commands);
+        List<string> businessTables = [];
+        List<string> infraTables = [];
+        foreach (string table in allTables)
+        {
+            if (IsInfrastructureBusTable(table))
+            {
+                infraTables.Add(table);
+            }
+            else
+            {
+                businessTables.Add(table);
+            }
+        }
+
+        return (allTables, businessTables, infraTables);
+    }
+
     private static string? AppendWriteTablesDetail(
         string? existingDetails,
         int sqlWrites,
         IReadOnlyList<ObservedSqlCommand> commands)
     {
-        if (sqlWrites <= 0)
-        {
-            return existingDetails;
-        }
-
-        IReadOnlyList<string> writeTables = ExtractWriteTableNames(commands);
+        (IReadOnlyList<string> writeTables, List<string> businessTables, List<string> infraTables) =
+            PartitionWriteTables(commands);
         if (writeTables.Count == 0)
         {
             return existingDetails;
         }
 
-        string segment = $"WriteTables=[{string.Join(", ", writeTables)}]";
+        bool infraBusWritesOnly = infraTables.Count > 0 && businessTables.Count == 0;
+        if (sqlWrites <= 0 && !infraBusWritesOnly)
+        {
+            return existingDetails;
+        }
+
+        List<string> segments = [$"WriteTables=[{string.Join(", ", writeTables)}]"];
+        if (infraTables.Count > 0)
+        {
+            if (businessTables.Count > 0)
+            {
+                segments.Add($"BusinessWriteTables=[{string.Join(", ", businessTables)}]");
+                segments.Add($"InfraWriteTables=[{string.Join(", ", infraTables)}]");
+            }
+            else
+            {
+                segments.Add("InfraBusWritesOnly=True");
+            }
+        }
+
+        string combined = string.Join("; ", segments);
         return string.IsNullOrWhiteSpace(existingDetails)
-            ? segment
-            : $"{existingDetails}; {segment}";
+            ? combined
+            : $"{existingDetails}; {combined}";
     }
 
     private static Dictionary<string, string> BuildCapturedProbeHeaders(
