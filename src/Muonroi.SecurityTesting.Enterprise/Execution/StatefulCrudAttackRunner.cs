@@ -2730,6 +2730,79 @@ public sealed class StatefulCrudAttackRunner
                 {
                     runState.SuccessfulMutationOverrides[cacheKey] = mutationOverrides;
                 }
+
+                // Self-heal HTTP 2xx structured error envelopes caused by unique-constraint collisions
+                // (e.g., EmailExisted / DuplicateEmail / UsernameExisted) by retrying once with fresh unique values.
+                if (allowValidationRetry
+                    && TryDetectStructuredErrorEnvelope(initialBody, out string? initialEnvelopeErr, _logger)
+                    && !string.IsNullOrWhiteSpace(initialEnvelopeErr)
+                    && (initialEnvelopeErr.Contains("EmailExist", StringComparison.OrdinalIgnoreCase)
+                        || initialEnvelopeErr.Contains("DuplicateEmail", StringComparison.OrdinalIgnoreCase)
+                        || initialEnvelopeErr.Contains("EmailAlready", StringComparison.OrdinalIgnoreCase)
+                        || initialEnvelopeErr.Contains("UsernameExist", StringComparison.OrdinalIgnoreCase)
+                        || initialEnvelopeErr.Contains("AlreadyExist", StringComparison.OrdinalIgnoreCase)))
+                {
+                    Dictionary<string, JsonNode?> uniqueOverrides = new(StringComparer.OrdinalIgnoreCase);
+                    if (mutationOverrides is not null)
+                    {
+                        foreach (KeyValuePair<string, JsonNode?> kvp in mutationOverrides)
+                        {
+                            uniqueOverrides[kvp.Key] = kvp.Value?.DeepClone();
+                        }
+                    }
+
+                    string uniqSuffix = Guid.NewGuid().ToString("N")[..8];
+                    bool mutatedUnique = false;
+                    foreach (string propName in EndpointPayloadSynthesizer.DiscoverStringBodyProperties(endpoint))
+                    {
+                        if (propName.Contains("Email", StringComparison.OrdinalIgnoreCase))
+                        {
+                            uniqueOverrides[propName] = JsonValue.Create($"owner.{uniqSuffix}@example.com");
+                            mutatedUnique = true;
+                        }
+                        else if (propName.Contains("UserName", StringComparison.OrdinalIgnoreCase)
+                                 || propName.Contains("Username", StringComparison.OrdinalIgnoreCase))
+                        {
+                            uniqueOverrides[propName] = JsonValue.Create($"probe{uniqSuffix}");
+                            mutatedUnique = true;
+                        }
+                    }
+
+                    if (mutatedUnique)
+                    {
+                        ProbeExecutionOutcome uniqOutcome = await SendProbeAsync(
+                            client,
+                            hostServices,
+                            endpoint,
+                            SecurityPersonaKind.AuthorizedOwner,
+                            authAdapter,
+                            effectiveProfile,
+                            cfg,
+                            runState,
+                            targetEntityId: targetEntityId,
+                            tenantRouteOverride: cfg.TenantAId,
+                            parameterOverrides: concurrencyQueryOverrides,
+                            propertyOverrides: uniqueOverrides,
+                            cancellationToken: cancellationToken,
+                            recordAsOwnerBaseline: true,
+                            overwriteOwnerBaseline: true);
+
+                        if (!uniqOutcome.WasSkipped && uniqOutcome.Response is not null)
+                        {
+                            string? retryBody = uniqOutcome.ResponseBody;
+                            int retryStatusCode = (int)uniqOutcome.Response.StatusCode;
+                            string? retrySent = uniqOutcome.SentRequestBody;
+                            uniqOutcome.Response.Dispose();
+
+                            if (retryStatusCode is >= 200 and < 300
+                                && !TryDetectStructuredErrorEnvelope(retryBody, out _, _logger)
+                                && !string.IsNullOrWhiteSpace(retrySent))
+                            {
+                                runState.SuccessfulOwnerBodiesByEndpoint[endpoint.EndpointId] = retrySent;
+                            }
+                        }
+                    }
+                }
             }
             else if (allowValidationRetry &&
                      initialStatus.Value is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)

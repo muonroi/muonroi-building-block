@@ -2533,7 +2533,41 @@ public sealed class SecurityAuditOrchestrator
             fallback ??= obs;
         }
 
-        return fallback;
+        if (fallback is not null)
+        {
+            return fallback;
+        }
+
+        // Temporal fallback (±2s): when the HTTP host emitted a different W3C TraceId than the mesh
+        // probe correlation header, match an HTTP >= 500 observation that threw RpcException in the same window.
+        if (call.TimestampUtc != default)
+        {
+            MiddlewareLifecycleObservation? closestRpc500 = null;
+            TimeSpan bestDelta = TimeSpan.FromSeconds(2);
+            foreach (MiddlewareLifecycleObservation obs in observations)
+            {
+                if (obs.StatusCode < StatusCodes.Status500InternalServerError
+                    || string.IsNullOrWhiteSpace(obs.DownstreamExceptionType)
+                    || !obs.DownstreamExceptionType.Contains("RpcException", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                TimeSpan delta = (obs.ObservedAtUtc - call.TimestampUtc).Duration();
+                if (delta <= bestDelta)
+                {
+                    bestDelta = delta;
+                    closestRpc500 = obs;
+                }
+            }
+
+            if (closestRpc500 is not null)
+            {
+                return closestRpc500;
+            }
+        }
+
+        return null;
     }
 
     private static MSecurityFinding? FindFindingByCorrelatedTraceId(

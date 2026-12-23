@@ -1085,11 +1085,59 @@ public sealed class ValidationCoverageRunner
         request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
         if (mutation.JsonPayload is not null)
         {
-            request.Content = new StringContent(mutation.JsonPayload, Encoding.UTF8, "application/json");
+            string effectivePayload = RefreshPlaceholderCreateIdIfNeeded(mutation);
+            request.Content = new StringContent(effectivePayload, Encoding.UTF8, "application/json");
         }
 
         ownerEnvelope?.ApplyTo(request);
         return request;
+    }
+
+    private static string RefreshPlaceholderCreateIdIfNeeded(BoundaryMutationCase mutation)
+    {
+        if (!string.Equals(mutation.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+            || string.IsNullOrWhiteSpace(mutation.JsonPayload)
+            || string.Equals(mutation.TargetField, "Id", StringComparison.OrdinalIgnoreCase)
+            || !mutation.JsonPayload.Contains("22222222-2222-2222-2222-222222222222", StringComparison.Ordinal))
+        {
+            return mutation.JsonPayload ?? string.Empty;
+        }
+
+        try
+        {
+            JsonNode? parsed = JsonNode.Parse(mutation.JsonPayload);
+            if (parsed is JsonObject obj)
+            {
+                string? idKey = null;
+                foreach (KeyValuePair<string, JsonNode?> kvp in obj)
+                {
+                    if (string.Equals(kvp.Key, "id", StringComparison.OrdinalIgnoreCase)
+                        && kvp.Value is JsonValue val
+                        && val.TryGetValue<string>(out string? strVal)
+                        && string.Equals(strVal, "22222222-2222-2222-2222-222222222222", StringComparison.OrdinalIgnoreCase))
+                    {
+                        idKey = kvp.Key;
+                        break;
+                    }
+                }
+
+                if (idKey is not null)
+                {
+                    obj[idKey] = Guid.NewGuid().ToString("D");
+                    return obj.ToJsonString();
+                }
+            }
+        }
+        catch (JsonException ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[ValidationCoverageRunner] Could not refresh placeholder POST id on {EndpointId}: {Message}",
+                mutation.EndpointId,
+                ex.Message);
+        }
+
+        return mutation.JsonPayload;
     }
 
     private static void ApplyDefaultHeaders(HttpClient client, IReadOnlyDictionary<string, string>? headers)
@@ -1123,22 +1171,55 @@ public sealed class ValidationCoverageRunner
             ? Truncate(mutation.JsonPayload, 240)
             : "(none)";
 
-        MSecuritySeverity severity = (crash.LeaksStackTrace || crash.EscapedUnhandled)
-            ? MSecuritySeverity.High
-            : MSecuritySeverity.Medium;
+        string combinedDiagnostics = string.IsNullOrWhiteSpace(crash.ProbeDiagnostics)
+            ? crash.ResponseSnippet
+            : $"{crash.ProbeDiagnostics} {crash.ResponseSnippet}";
+
+        bool isDownstreamMethodUnimplemented = !crash.LeaksStackTrace
+            && RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(combinedDiagnostics, crash.ResponseSnippet);
+        string? missingObject = null;
+        bool isSchemaGap = !crash.LeaksStackTrace
+            && !isDownstreamMethodUnimplemented
+            && RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(crash.ResponseSnippet, combinedDiagnostics, out missingObject);
+        bool isDownstreamUnavailable = !crash.LeaksStackTrace
+            && !isDownstreamMethodUnimplemented
+            && !isSchemaGap
+            && RuntimeFailureClassifier.IsDownstreamUnavailable(500, crash.ResponseSnippet, combinedDiagnostics);
+
+        string cause = isDownstreamMethodUnimplemented
+            ? "DownstreamMethodUnimplemented"
+            : isSchemaGap
+                ? "SchemaProvisioningGap"
+                : isDownstreamUnavailable
+                    ? "DownstreamUnavailable"
+                    : "ApplicationUnhandledError";
+
+        MSecuritySeverity severity = (isSchemaGap || isDownstreamUnavailable)
+            ? MSecuritySeverity.Info
+            : isDownstreamMethodUnimplemented
+                ? MSecuritySeverity.Medium
+                : (crash.LeaksStackTrace || crash.EscapedUnhandled)
+                    ? MSecuritySeverity.High
+                    : MSecuritySeverity.Medium;
 
         List<string> evidenceParts =
         [
             $"ProbeId={crash.ProbeId}",
-            "Cause=ApplicationUnhandledError",
-            $"Field={mutation.TargetField}",
-            $"Mutation={mutation.MutationKind}",
-            $"Url={mutation.RequestPathAndQuery}",
-            $"Payload={payloadPreview}",
-            $"Failure={crash.StatusSummary}",
-            $"Detail={crash.ResponseSnippet}",
-            $"LeakedStackTrace={crash.LeaksStackTrace}"
+            $"Cause={cause}"
         ];
+
+        if (isSchemaGap)
+        {
+            evidenceParts.Add($"MissingObject={(string.IsNullOrWhiteSpace(missingObject) ? "unknown" : missingObject)}");
+        }
+
+        evidenceParts.Add($"Field={mutation.TargetField}");
+        evidenceParts.Add($"Mutation={mutation.MutationKind}");
+        evidenceParts.Add($"Url={mutation.RequestPathAndQuery}");
+        evidenceParts.Add($"Payload={payloadPreview}");
+        evidenceParts.Add($"Failure={crash.StatusSummary}");
+        evidenceParts.Add($"Detail={crash.ResponseSnippet}");
+        evidenceParts.Add($"LeakedStackTrace={crash.LeaksStackTrace}");
 
         if (!string.IsNullOrWhiteSpace(crash.CausalAttribution))
         {
@@ -1155,17 +1236,25 @@ public sealed class ValidationCoverageRunner
             evidenceParts.Add($"TopAppFrame={crash.TopAppFrame}");
         }
 
+        string message = isSchemaGap
+            ? $"{endpoint.EndpointId}: database schema provisioning gap — missing object '{(string.IsNullOrWhiteSpace(missingObject) ? "unknown" : missingObject)}' caused {crash.StatusSummary} during boundary probe."
+            : isDownstreamMethodUnimplemented
+                ? $"{endpoint.EndpointId}: Downstream gRPC method is unimplemented (StatusCode=Unimplemented), causing {crash.StatusSummary}."
+                : isDownstreamUnavailable
+                    ? $"{endpoint.EndpointId}: downstream dependency unavailable ({crash.StatusSummary}) during boundary probe."
+                    : $"Boundary mutation '{mutation.MutationKind}' on '{mutation.TargetField}' caused {crash.StatusSummary} at '{mutation.HttpMethod} {mutation.RequestPathAndQuery}'.";
+
         return new MSecurityFinding
         {
             RuleId = MSecurityRuleIds.MSEC003,
             Severity = severity,
             OwaspApiCategory = "API4:2023",
             OwaspTop10Category = "A10:2025",
-            CweId = crash.LeaksStackTrace ? "CWE-209" : "CWE-20",
+            CweId = crash.LeaksStackTrace ? "CWE-209" : (isSchemaGap || isDownstreamMethodUnimplemented || isDownstreamUnavailable ? "CWE-755" : "CWE-20"),
             EndpointId = endpoint.EndpointId,
             LocationType = endpoint.Transport.ControllerTypeName,
             LocationMember = mutation.TargetField,
-            Message = $"Boundary mutation '{mutation.MutationKind}' on '{mutation.TargetField}' caused {crash.StatusSummary} at '{mutation.HttpMethod} {mutation.RequestPathAndQuery}'.",
+            Message = message,
             Evidence = string.Join("; ", evidenceParts),
             IsRuntimeFinding = true,
             IsSuppressedByBaseline = false
