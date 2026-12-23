@@ -315,7 +315,7 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 configureServices?.Invoke(services);
             });
 
-        MeshServiceHost<TEntryPoint> host = new(factory, seedPeerAsync, _logger);
+        MeshServiceHost<TEntryPoint> host = new(serviceName, factory, seedPeerAsync, _logger);
 
         lock (_sync)
         {
@@ -502,6 +502,11 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
 
         foreach ((string peerName, IMeshServiceHost peerHost) in orderedHosts)
         {
+            if (!string.Equals(peerName, serviceName, StringComparison.OrdinalIgnoreCase))
+            {
+                await peerHost.EnsureWarmedUpAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             await peerHost.EnsureSeededAsync(peerName, cancellationToken).ConfigureAwait(false);
         }
 
@@ -1399,18 +1404,23 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
 
         HttpClient CreateClient();
 
+        Task EnsureWarmedUpAsync(CancellationToken cancellationToken);
+
         Task EnsureSeededAsync(string serviceName, CancellationToken cancellationToken);
 
         Task<MSecurityAuditReport> RunDeepAuditAsync(CancellationToken cancellationToken);
     }
 
     private sealed class MeshServiceHost<TEntryPoint>(
+        string serviceName,
         MuonroiSecurityWebAppFactory<TEntryPoint> factory,
         Func<IServiceProvider, CancellationToken, Task>? seedPeerAsync,
         ILogger<SecurityMeshHost> logger) : IMeshServiceHost
         where TEntryPoint : class
     {
+        private readonly SemaphoreSlim _warmupLock = new(1, 1);
         private readonly SemaphoreSlim _seedLock = new(1, 1);
+        private bool _warmedUp;
         private bool _seeded;
 
         public Uri BaseAddress => factory.ClientOptions.BaseAddress;
@@ -1419,7 +1429,63 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
 
         public HttpClient CreateClient() => factory.CreateSecurityClient();
 
-        public async Task EnsureSeededAsync(string serviceName, CancellationToken cancellationToken)
+        public async Task EnsureWarmedUpAsync(CancellationToken cancellationToken)
+        {
+            if (_warmedUp)
+            {
+                return;
+            }
+
+            await _warmupLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (_warmedUp)
+                {
+                    return;
+                }
+
+                // 1. Force eager peer host startup (Testcontainer, migrations, IHostedService bootstrappers, health preflight).
+                _ = factory.Services;
+
+                // 2. Issue a lightweight warm-up request directly against TestServer (not recorded in MeshCrossServiceCalls)
+                //    so ASP.NET Core routing, middleware, DI singletons, and TestServer pipeline are hot before the entry
+                //    service dispatches its first gRPC/HTTP hop.
+                using CancellationTokenSource warmupCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                warmupCts.CancelAfter(TimeSpan.FromSeconds(5));
+                try
+                {
+                    using HttpClient warmupClient = factory.CreateClient();
+                    warmupClient.Timeout = TimeSpan.FromSeconds(5);
+                    using HttpResponseMessage response = await warmupClient
+                        .GetAsync(new Uri("/health/ready", UriKind.Relative), warmupCts.Token)
+                        .ConfigureAwait(false);
+                    logger.LogDebug(
+                        "[SecurityMeshHost] Eager warm-up probe GET /health/ready for peer service '{ServiceName}' completed with HTTP {StatusCode}.",
+                        serviceName,
+                        (int)response.StatusCode);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "[SecurityMeshHost] Warm-up probe GET /health/ready for peer service '{ServiceName}' did not complete cleanly (peer host remains initialized): {Message}",
+                        serviceName,
+                        ex.Message);
+                }
+
+                _warmedUp = true;
+            }
+            finally
+            {
+                _warmupLock.Release();
+            }
+        }
+
+        public async Task EnsureSeededAsync(string peerName, CancellationToken cancellationToken)
         {
             if (seedPeerAsync is null || _seeded)
             {
@@ -1444,7 +1510,7 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                     logger.LogError(
                         ex,
                         "[SecurityMeshHost] Registered seedPeerAsync hook failed for service '{ServiceName}': {Message}",
-                        serviceName,
+                        peerName,
                         ex.Message);
                     throw;
                 }
@@ -1469,12 +1535,14 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
 
         public void Dispose()
         {
+            _warmupLock.Dispose();
             _seedLock.Dispose();
             factory.Dispose();
         }
 
         public async ValueTask DisposeAsync()
         {
+            _warmupLock.Dispose();
             _seedLock.Dispose();
             await factory.DisposeAsync().ConfigureAwait(false);
         }

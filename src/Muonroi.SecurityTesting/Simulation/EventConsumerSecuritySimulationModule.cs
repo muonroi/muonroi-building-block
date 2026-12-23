@@ -300,12 +300,22 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             ConsumerRunResult bootstrappedPoisonResult = await InvokeConsumerSafelyAsync(
                     context.HostContext,
                     consumer,
-                    _ => SynthesizeEventInstance(
-                        consumer.EventType,
-                        PayloadKind.PoisonPill,
-                        tenantId: string.Empty,
-                        tenantIdentifier: string.Empty,
-                        fixedId: Guid.Empty),
+                    bootstrapped =>
+                    {
+                        string poisonTenantId = !string.IsNullOrWhiteSpace(bootstrapped.TenantId)
+                            ? bootstrapped.TenantId
+                            : context.TenantAId;
+                        string poisonTenantIdentifier = !string.IsNullOrWhiteSpace(bootstrapped.TenantIdentifier)
+                            ? bootstrapped.TenantIdentifier
+                            : poisonTenantId;
+
+                        return SynthesizeEventInstance(
+                            consumer.EventType,
+                            PayloadKind.PoisonPill,
+                            tenantId: poisonTenantId,
+                            tenantIdentifier: poisonTenantIdentifier,
+                            fixedId: Guid.Empty);
+                    },
                     fixedMessageId: Guid.NewGuid(),
                     sqlListener,
                     config,
@@ -387,6 +397,14 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     else if (IsDependencyOrTenantSetupException(bootstrappedPoisonResult.UnhandledException))
                     {
                         bsPoisonOutcome = "InvalidProbeSetup";
+                    }
+                    else if (bsPoisonReads == 0
+                        && bsPoisonWrites == 0
+                        && IsTenantGuardException(bootstrappedPoisonResult.UnhandledException, out Exception rootEx))
+                    {
+                        bsPoisonOutcome = "NotEvaluated";
+                        bsPoisonDetails = $"TenantGuardBeforeSql: {rootEx.GetType().Name}: {Truncate(rootEx.Message, 140)}";
+                        notes.Add("BootstrappedPoisonPill=NotEvaluated(TenantGuardBeforeSql)");
                     }
                     else
                     {
@@ -1817,6 +1835,24 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         {
             if (kind == PayloadKind.PoisonPill)
             {
+                if (!string.IsNullOrWhiteSpace(tenantId) || !string.IsNullOrWhiteSpace(tenantIdentifier))
+                {
+                    if (name.Contains("TerminalCode", StringComparison.OrdinalIgnoreCase)
+                        || name.Contains("SiteCode", StringComparison.OrdinalIgnoreCase)
+                        || name.Contains("PortCode", StringComparison.OrdinalIgnoreCase)
+                        || name.Contains("TenantCode", StringComparison.OrdinalIgnoreCase)
+                        || name.Contains("TenantIdentifier", StringComparison.OrdinalIgnoreCase)
+                        || name.Contains("SiteIdentifier", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return FirstNonEmpty(tenantIdentifier, tenantId, EventTaintCanary);
+                    }
+
+                    if (name.Contains("Tenant", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return FirstNonEmpty(tenantId, tenantIdentifier, EventTaintCanary);
+                    }
+                }
+
                 if (name.Contains("Id", StringComparison.OrdinalIgnoreCase))
                 {
                     return string.Empty;
@@ -1869,8 +1905,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
         if (effectiveType == typeof(Guid))
         {
-            if (kind == PayloadKind.ValidSample
-                && name.Contains("Tenant", StringComparison.OrdinalIgnoreCase)
+            if (name.Contains("Tenant", StringComparison.OrdinalIgnoreCase)
                 && Guid.TryParse(tenantId, out Guid parsedTenantGuid))
             {
                 return parsedTenantGuid;
@@ -4505,6 +4540,41 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             or DivideByZeroException
             or KeyNotFoundException
             or InvalidCastException;
+    }
+
+    private static bool IsTenantGuardException(Exception exception, out Exception matchedException)
+    {
+        Exception rootEx = GetRootException(exception);
+        if (MatchesTenantGuard(rootEx))
+        {
+            matchedException = rootEx;
+            return true;
+        }
+
+        Exception? current = exception;
+        int depth = 0;
+        while (current is not null && depth++ < 16)
+        {
+            if (MatchesTenantGuard(current))
+            {
+                matchedException = current;
+                return true;
+            }
+
+            current = current.InnerException;
+        }
+
+        matchedException = rootEx;
+        return false;
+    }
+
+    private static bool MatchesTenantGuard(Exception ex)
+    {
+        string typeName = ex.GetType().Name;
+        string message = ex.Message ?? string.Empty;
+        return typeName.Contains("Tenant", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("TENANT_MISMATCH", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("tenant", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsExcludedFrameworkType(Type type)

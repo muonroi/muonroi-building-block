@@ -351,7 +351,8 @@ public sealed class StatefulCrudAttackRunner
 
         RunTrackingState runState = new()
         {
-            Graph = graph
+            Graph = graph,
+            ServiceDescriptors = ExtractServiceDescriptors(hostContext)
         };
         List<MSecurityFinding> findings = [];
         int personaProbes = 0;
@@ -1062,76 +1063,104 @@ public sealed class StatefulCrudAttackRunner
         try
         {
             await using AsyncServiceScope scope = hostServices.CreateAsyncScope();
-            IReadOnlyList<DbContext> dbContexts = EndpointPayloadSynthesizer.ResolveScopedDbContexts(scope.ServiceProvider);
-            if (dbContexts.Count == 0)
-            {
-                return;
-            }
+            IConfiguration? config = scope.ServiceProvider.GetService<IConfiguration>();
+            ResolvedTenantCandidate tenantCandidate = await ResolveTenantCandidateInScopeAsync(
+                scope.ServiceProvider,
+                config,
+                cfg.TenantAId,
+                runState.ServiceDescriptors,
+                cancellationToken);
+            BootstrappedTenantScope bootstrappedTenant = ApplyResolvedTenantSynchronouslyInScope(
+                scope.ServiceProvider,
+                tenantCandidate,
+                runState.ServiceDescriptors);
 
-            foreach (DbContext db in dbContexts)
+            try
             {
-                foreach (IEntityType entityType in db.Model.GetEntityTypes())
+                IReadOnlyList<DbContext> dbContexts = ResolveScopedDbContextsResilient(
+                    scope.ServiceProvider,
+                    "HarvestUnseededFamilies");
+                if (dbContexts.Count == 0)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (entityType.IsOwned() || entityType.HasSharedClrType)
-                    {
-                        continue;
-                    }
+                    return;
+                }
 
-                    string? matchedFamily = MatchUnseededResourceFamily(entityType, unseededFamilies);
-                    if (string.IsNullOrWhiteSpace(matchedFamily))
-                    {
-                        continue;
-                    }
+                IReadOnlyList<string> acceptedTenantTokens = BuildAcceptedTenantTokens(cfg.TenantAId, tenantCandidate);
 
-                    IKey? pk = entityType.FindPrimaryKey();
-                    if (pk is null || pk.Properties.Count != 1)
+                foreach (DbContext db in dbContexts)
+                {
+                    string dbContextName = db.GetType().Name;
+                    foreach (IEntityType entityType in db.Model.GetEntityTypes())
                     {
-                        continue;
-                    }
-
-                    PropertyInfo? pkProp = pk.Properties[0].PropertyInfo;
-                    if (pkProp is null)
-                    {
-                        continue;
-                    }
-
-                    try
-                    {
-                        Task<string?> invokeTask = (Task<string?>)(HarvestFirstDbIdGenericMethod
-                            .MakeGenericMethod(entityType.ClrType)
-                            .Invoke(null, [db, pkProp, cfg.TenantAId, cancellationToken])
-                            ?? Task.FromResult<string?>(null));
-
-                        string? discoveredId = await invokeTask;
-                        if (!string.IsNullOrWhiteSpace(discoveredId))
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (entityType.IsOwned() || entityType.HasSharedClrType)
                         {
-                            IndexResourceTokenVariants(seededIds, matchedFamily, discoveredId);
-                            IndexSeededEntityId(seededIds, entityType.ClrType.FullName ?? entityType.ClrType.Name, discoveredId);
-                            runState.EntitySeedSources[discoveredId] = "DatabaseDiscovery";
-                            unseededFamilies.Remove(matchedFamily);
+                            continue;
+                        }
 
-                            if (unseededFamilies.Count == 0)
+                        string? matchedFamily = MatchUnseededResourceFamily(entityType, unseededFamilies);
+                        if (string.IsNullOrWhiteSpace(matchedFamily))
+                        {
+                            continue;
+                        }
+
+                        PropertyInfo? pkProp = ResolveSinglePrimaryKeyProperty(entityType);
+                        if (pkProp is null)
+                        {
+                            continue;
+                        }
+
+                        try
+                        {
+                            Task<string?> invokeTask = (Task<string?>)(HarvestFirstDbIdGenericMethod
+                                .MakeGenericMethod(entityType.ClrType)
+                                .Invoke(null, [db, pkProp, acceptedTenantTokens, cancellationToken])
+                                ?? Task.FromResult<string?>(null));
+
+                            string? discoveredId = await invokeTask;
+                            if (!string.IsNullOrWhiteSpace(discoveredId))
                             {
-                                return;
+                                IndexResourceTokenVariants(seededIds, matchedFamily, discoveredId);
+                                IndexSeededEntityId(seededIds, entityType.ClrType.FullName ?? entityType.ClrType.Name, discoveredId);
+                                runState.EntitySeedSources[discoveredId] = "DatabaseDiscovery";
+                                unseededFamilies.Remove(matchedFamily);
+
+                                if (unseededFamilies.Count == 0)
+                                {
+                                    return;
+                                }
                             }
                         }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger?.Debug(
-                            "[StatefulCrudAttackRunner] EF Core fallback ID harvest skipped for entity '{EntityType}' (family '{Family}'): {Message}",
-                            entityType.ClrType.Name,
-                            matchedFamily,
-                            ex.Message);
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger?.Warn(
+                                "[StatefulCrudAttackRunner] EF Core fallback ID harvest failed for DbContext '{DbContext}', entity '{EntityType}', family '{Family}': {Message}",
+                                dbContextName,
+                                entityType.ClrType.Name,
+                                matchedFamily,
+                                ex.Message);
+                        }
                     }
                 }
             }
+            finally
+            {
+                bootstrappedTenant.Dispose();
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            _logger?.Debug(
-                "[StatefulCrudAttackRunner] EF Core fallback ID harvester encountered error: {Message}",
+            _logger?.Warn(
+                "[StatefulCrudAttackRunner] EF Core fallback ID harvester encountered error for families [{Families}]: {Message}",
+                string.Join(", ", unseededFamilies.Keys),
                 ex.Message);
         }
     }
@@ -1144,8 +1173,9 @@ public sealed class StatefulCrudAttackRunner
         string? clrFullName = entityType.ClrType.FullName;
         string? tableName = entityType.FindAnnotation("Relational:TableName")?.Value as string;
 
-        string? strippedClrName = StripCommonEntitySuffix(clrName);
+        string strippedClrName = StripCommonEntitySuffix(clrName);
 
+        // Pass 1: exact mapped type, table name, or CLR name token match.
         foreach (KeyValuePair<string, string?> kvp in unseededFamilies)
         {
             string family = kvp.Key;
@@ -1164,6 +1194,18 @@ public sealed class StatefulCrudAttackRunner
             }
 
             if (ResourceTokensMatch(clrName, family) || ResourceTokensMatch(strippedClrName, family))
+            {
+                return family;
+            }
+        }
+
+        // Pass 2: compound suffix match (e.g. PortCallChangeRequest / PortCallChangeRequests -> change-requests).
+        foreach (KeyValuePair<string, string?> kvp in unseededFamilies)
+        {
+            string family = kvp.Key;
+            if (ResourceTokenMatchesCompoundSuffix(clrName, family) ||
+                ResourceTokenMatchesCompoundSuffix(strippedClrName, family) ||
+                (!string.IsNullOrWhiteSpace(tableName) && ResourceTokenMatchesCompoundSuffix(tableName, family)))
             {
                 return family;
             }
@@ -1188,50 +1230,21 @@ public sealed class StatefulCrudAttackRunner
     private static async Task<string?> HarvestFirstEntityIdFromDbSetCoreAsync<TEntity>(
         DbContext db,
         PropertyInfo pkProp,
-        string tenantAId,
+        IReadOnlyList<string> acceptedTenantTokens,
         CancellationToken cancellationToken)
         where TEntity : class
     {
         IQueryable<TEntity> query = db.Set<TEntity>().IgnoreQueryFilters().AsNoTracking();
 
         ParameterExpression param = Expression.Parameter(typeof(TEntity), "e");
-        Expression? combinedPredicate = null;
+        Expression? combinedPredicate = BuildNotSoftDeletedExpression<TEntity>(param);
 
-        PropertyInfo? isDeletedProp = typeof(TEntity).GetProperty("IsDeleted", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
-        if (isDeletedProp is not null && isDeletedProp.PropertyType == typeof(bool))
+        Expression? tenantPredicate = BuildAcceptedTenantMatchExpression<TEntity>(param, acceptedTenantTokens);
+        if (tenantPredicate is not null)
         {
-            Expression notDeleted = Expression.Equal(Expression.Property(param, isDeletedProp), Expression.Constant(false));
-            combinedPredicate = notDeleted;
-        }
-
-        PropertyInfo? tenantProp =
-            typeof(TEntity).GetProperty("TenantId", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase)
-            ?? typeof(TEntity).GetProperty("TenantIdentifier", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
-
-        if (tenantProp is not null && !string.IsNullOrWhiteSpace(tenantAId))
-        {
-            Type underlyingTenantType = Nullable.GetUnderlyingType(tenantProp.PropertyType) ?? tenantProp.PropertyType;
-            Expression? tenantMatch = null;
-            if (underlyingTenantType == typeof(string))
-            {
-                tenantMatch = Expression.Equal(
-                    Expression.Property(param, tenantProp),
-                    Expression.Constant(tenantAId, tenantProp.PropertyType));
-            }
-            else if (underlyingTenantType == typeof(Guid) && Guid.TryParse(tenantAId, out Guid tenantGuid))
-            {
-                object boxed = tenantProp.PropertyType == typeof(Guid?) ? (Guid?)tenantGuid : tenantGuid;
-                tenantMatch = Expression.Equal(
-                    Expression.Property(param, tenantProp),
-                    Expression.Constant(boxed, tenantProp.PropertyType));
-            }
-
-            if (tenantMatch is not null)
-            {
-                combinedPredicate = combinedPredicate is null
-                    ? tenantMatch
-                    : Expression.AndAlso(combinedPredicate, tenantMatch);
-            }
+            combinedPredicate = combinedPredicate is null
+                ? tenantPredicate
+                : Expression.AndAlso(combinedPredicate, tenantPredicate);
         }
 
         if (combinedPredicate is not null)
@@ -1424,7 +1437,7 @@ public sealed class StatefulCrudAttackRunner
         return executed;
     }
 
-    private static void EvaluateTenantHeaderClaimMismatch(
+    private void EvaluateTenantHeaderClaimMismatch(
         MApiSecurityEndpointNode endpoint,
         EnterpriseSecurityAuditOptions cfg,
         OwnerBaselineCapture? ownerBaseline,
@@ -1440,6 +1453,11 @@ public sealed class StatefulCrudAttackRunner
         string ownerStatusSegment = ownerStatusCode.HasValue
             ? $"; OwnerStatus={ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)}"
             : string.Empty;
+
+        string auditSuffix = FormatProbeAuditSuffix(
+            outcome.ResolvedRoute,
+            outcome.ProbeCorrelationId,
+            ownerBaseline);
 
         if (!verdict.Accepted2xx && !verdict.HasSideEffectLeak)
         {
@@ -1461,7 +1479,7 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "Pass",
                     StatusCode: status,
                     Reason: "RejectedByAuthOrTenantGate",
-                    Details: $"Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}",
+                    Details: $"Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -1474,7 +1492,7 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: status,
                     Reason: "BaselineServerError",
-                    Details: $"Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; TargetEntityId={targetIdLabel}; DbObservation={dbObservation}",
+                    Details: $"Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; TargetEntityId={targetIdLabel}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -1494,7 +1512,7 @@ public sealed class StatefulCrudAttackRunner
                         Outcome: "Pass",
                         StatusCode: status,
                         Reason: "ResourceNotFound",
-                        Details: $"Status={status}; OwnerStatus={ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)}; OwnerDataState={ownerDataState}; TargetEntityId={targetIdLabel}; DbObservation={dbObservation}",
+                        Details: $"Status={status}; OwnerStatus={ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)}; OwnerDataState={ownerDataState}; TargetEntityId={targetIdLabel}; DbObservation={dbObservation}{auditSuffix}",
                         OwnerStatusCode: ownerStatusCode,
                         OwnerDataState: ownerDataState));
                 }
@@ -1507,7 +1525,7 @@ public sealed class StatefulCrudAttackRunner
                         Outcome: "NotEvaluated",
                         StatusCode: status,
                         Reason: "UnparameterizedResourceNotFound",
-                        Details: $"Status=404; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; TargetEntityId=None; DbObservation={dbObservation}",
+                        Details: $"Status=404; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; TargetEntityId=None; DbObservation={dbObservation}{auditSuffix}",
                         OwnerStatusCode: ownerStatusCode,
                         OwnerDataState: ownerDataState));
                 }
@@ -1520,13 +1538,19 @@ public sealed class StatefulCrudAttackRunner
                         Outcome: "NotEvaluated",
                         StatusCode: status,
                         Reason: "TargetNotOwnedByBaseline",
-                        Details: $"Status=404; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; TargetEntityId={targetIdLabel}; DbObservation={dbObservation}",
+                        Details: $"Status=404; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; TargetEntityId={targetIdLabel}; DbObservation={dbObservation}{auditSuffix}",
                         OwnerStatusCode: ownerStatusCode,
                         OwnerDataState: ownerDataState));
                 }
             }
             else if (status is >= 400 and < 500)
             {
+                string? rejectionCode = ExtractRejectionCode(outcome.ResponseBody, _logger);
+                string auditWithRejection = FormatProbeAuditSuffix(
+                    outcome.ResolvedRoute,
+                    outcome.ProbeCorrelationId,
+                    ownerBaseline,
+                    rejectionCode);
                 oracleVerifications.Add(new SecurityOracleVerificationRecord(
                     RuleId: MSecurityRuleIds.MSEC101,
                     Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
@@ -1534,7 +1558,7 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: status,
                     Reason: "RejectedBeforeAuthOrBusinessLayer",
-                    Details: $"Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}",
+                    Details: $"Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{auditWithRejection}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -1552,7 +1576,7 @@ public sealed class StatefulCrudAttackRunner
                 Outcome: "NotEvaluated",
                 StatusCode: (int)verdict.StatusCode,
                 Reason: "ResponseSourcedFromVirtualDownstreamStub",
-                Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; VirtualGrpcStub=True",
+                Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; VirtualGrpcStub=True{auditSuffix}",
                 OwnerStatusCode: ownerStatusCode,
                 OwnerDataState: ownerDataState));
             return;
@@ -1633,7 +1657,7 @@ public sealed class StatefulCrudAttackRunner
                         Outcome: "Pass",
                         StatusCode: mismatchStatus,
                         Reason: "MatchedAuthorizedOwnerBaseline",
-                        Details: $"OwnerStatus={ownerStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}",
+                        Details: $"OwnerStatus={ownerStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}{auditSuffix}",
                         OwnerStatusCode: ownerStatusCode,
                         OwnerDataState: ownerDataState));
                     return;
@@ -1684,7 +1708,7 @@ public sealed class StatefulCrudAttackRunner
             Outcome: "Pass",
             StatusCode: mismatchStatus,
             Reason: "NoSpoofedTenantEffectObserved",
-            Details: $"MismatchStatus={mismatchStatus}; OwnerDataState={ownerDataState}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}",
+            Details: $"MismatchStatus={mismatchStatus}; OwnerDataState={ownerDataState}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}{auditSuffix}",
             OwnerStatusCode: ownerStatusCode,
             OwnerDataState: ownerDataState));
     }
@@ -2000,6 +2024,10 @@ public sealed class StatefulCrudAttackRunner
                             string ownerStatusSegment = cachedOwnerStatus.HasValue
                                 ? $"; OwnerStatus={cachedOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
                                 : string.Empty;
+                            string stubAuditSuffix = FormatProbeAuditSuffix(
+                                crossTenantOutcome.ResolvedRoute,
+                                crossTenantOutcome.ProbeCorrelationId,
+                                cachedOwner);
                             runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                                 RuleId: MSecurityRuleIds.MSEC103,
                                 Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
@@ -2007,7 +2035,7 @@ public sealed class StatefulCrudAttackRunner
                                 Outcome: "NotEvaluated",
                                 StatusCode: (int)crossTenantOutcome.Response.StatusCode,
                                 Reason: "ResponseSourcedFromVirtualDownstreamStub",
-                                Details: $"TargetEntityId={seededEntityId}; Status={(int)crossTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}; VirtualGrpcStub=True",
+                                Details: $"TargetEntityId={seededEntityId}; Status={(int)crossTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}; VirtualGrpcStub=True{stubAuditSuffix}",
                                 OwnerStatusCode: cachedOwnerStatus,
                                 OwnerDataState: ownerDataState));
                         }
@@ -2068,6 +2096,7 @@ public sealed class StatefulCrudAttackRunner
                                 seededEntityId,
                                 isReadMethod,
                                 seedSource,
+                                crossTenantOutcome,
                                 crossTenantOutcome.Response.StatusCode,
                                 dataState,
                                 crossTenantOutcome.Scope,
@@ -2139,6 +2168,10 @@ public sealed class StatefulCrudAttackRunner
                             string ownerStatusSegment = cachedOwnerStatus.HasValue
                                 ? $"; OwnerStatus={cachedOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
                                 : string.Empty;
+                            string stubAuditSuffix = FormatProbeAuditSuffix(
+                                intraTenantOutcome.ResolvedRoute,
+                                intraTenantOutcome.ProbeCorrelationId,
+                                cachedOwner);
                             runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                                 RuleId: MSecurityRuleIds.MSEC103,
                                 Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
@@ -2146,7 +2179,7 @@ public sealed class StatefulCrudAttackRunner
                                 Outcome: "NotEvaluated",
                                 StatusCode: (int)intraTenantOutcome.Response.StatusCode,
                                 Reason: "ResponseSourcedFromVirtualDownstreamStub",
-                                Details: $"TargetEntityId={seededEntityId}; Status={(int)intraTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={ResolveDbObservationLabel(intraTenantOutcome.Scope, endpoint)}; VirtualGrpcStub=True",
+                                Details: $"TargetEntityId={seededEntityId}; Status={(int)intraTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={ResolveDbObservationLabel(intraTenantOutcome.Scope, endpoint)}; VirtualGrpcStub=True{stubAuditSuffix}",
                                 OwnerStatusCode: cachedOwnerStatus,
                                 OwnerDataState: ownerDataState));
                         }
@@ -2206,6 +2239,7 @@ public sealed class StatefulCrudAttackRunner
                                 seededEntityId,
                                 isReadMethod,
                                 seedSource,
+                                intraTenantOutcome,
                                 intraTenantOutcome.Response.StatusCode,
                                 dataState,
                                 intraTenantOutcome.Scope,
@@ -2232,6 +2266,7 @@ public sealed class StatefulCrudAttackRunner
         string seededEntityId,
         bool isReadMethod,
         string seedSource,
+        ProbeExecutionOutcome probeOutcome,
         HttpStatusCode statusCode,
         ResponseDataState dataState,
         SecurityProbeCaptureScope scope,
@@ -2252,6 +2287,10 @@ public sealed class StatefulCrudAttackRunner
             string ownerStatusSegment = ownerStatusCode.HasValue
                 ? $"; OwnerStatus={ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)}"
                 : string.Empty;
+            string auditSuffix = FormatProbeAuditSuffix(
+                probeOutcome.ResolvedRoute,
+                probeOutcome.ProbeCorrelationId,
+                cachedOwner);
 
             runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                 RuleId: MSecurityRuleIds.MSEC103,
@@ -2260,7 +2299,7 @@ public sealed class StatefulCrudAttackRunner
                 Outcome: "Pass",
                 StatusCode: status,
                 Reason: "RejectedByAuthOrTenantGate",
-                Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                 OwnerStatusCode: ownerStatusCode,
                 OwnerDataState: ownerDataState));
             return;
@@ -2287,6 +2326,10 @@ public sealed class StatefulCrudAttackRunner
             string ownerStatusLabel = ownerStatusCode.HasValue
                 ? ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)
                 : "None";
+            string auditSuffix = FormatProbeAuditSuffix(
+                probeOutcome.ResolvedRoute,
+                probeOutcome.ProbeCorrelationId,
+                ownerBaseline);
 
             if (ownerStatusCode is >= 500)
             {
@@ -2297,7 +2340,7 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: status,
                     Reason: "BaselineServerError",
-                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -2310,7 +2353,7 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "Pass",
                     StatusCode: status,
                     Reason: "ResourceNotFound",
-                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -2323,7 +2366,7 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: status,
                     Reason: "TargetNotOwnedByBaseline",
-                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -2352,6 +2395,10 @@ public sealed class StatefulCrudAttackRunner
             string ownerStatusLabel = ownerStatusCode.HasValue
                 ? ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)
                 : "None";
+            string auditSuffix = FormatProbeAuditSuffix(
+                probeOutcome.ResolvedRoute,
+                probeOutcome.ProbeCorrelationId,
+                ownerBaseline);
 
             if (ownerStatusCode is >= 500)
             {
@@ -2362,7 +2409,7 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: status,
                     Reason: "BaselineServerError",
-                    Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -2375,7 +2422,7 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "Pass",
                     StatusCode: status,
                     Reason: "EmptyOrNullDataEnvelope",
-                    Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -2388,7 +2435,7 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: status,
                     Reason: "TargetNotOwnedByBaseline",
-                    Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -2443,10 +2490,25 @@ public sealed class StatefulCrudAttackRunner
             string ownerStatusSegment = ownerStatusCode.HasValue
                 ? $"; OwnerStatus={ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)}"
                 : string.Empty;
+            string? rejectionCode = ExtractRejectionCode(probeOutcome.ResponseBody, _logger);
+            string auditSuffix = FormatProbeAuditSuffix(
+                probeOutcome.ResolvedRoute,
+                probeOutcome.ProbeCorrelationId,
+                ownerBaseline,
+                rejectionCode);
 
             bool ownerWasVerified2xx = ownerBaseline is not null
                 && (int)ownerBaseline.StatusCode is >= 200 and < 300
                 && (!isReadMethod || ClassifyResponseDataState(ownerBaseline.ResponseBody) == ResponseDataState.NonEmptyData);
+
+            // Accuracy guard: on multi-ID routes whose leaf parameter is unseeded (placeholder GUID), only promote 4xx
+            // to BusinessRejectedForForeignTenant when the 2xx owner baseline executed against this exact endpoint+route.
+            bool hasUnseededLeafParam = HasUnseededLeafRouteParameter(endpoint, runState.SeededIds);
+            bool ownerBaselineMatchesSameEndpoint = ownerBaseline is not null
+                && string.Equals(ownerBaseline.EndpointId, endpoint.EndpointId, StringComparison.OrdinalIgnoreCase);
+            bool canPromoteBusinessRejected = ownerWasVerified2xx
+                && !scope.HasSideEffects
+                && (!hasUnseededLeafParam || ownerBaselineMatchesSameEndpoint);
 
             if (ownerStatusCode is >= 500)
             {
@@ -2457,11 +2519,11 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: status,
                     Reason: "BaselineServerError",
-                    Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
-            else if (ownerWasVerified2xx && !scope.HasSideEffects)
+            else if (canPromoteBusinessRejected)
             {
                 runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                     RuleId: MSecurityRuleIds.MSEC103,
@@ -2470,7 +2532,7 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "Pass",
                     StatusCode: status,
                     Reason: "BusinessRejectedForForeignTenant",
-                    Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -2483,7 +2545,7 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: status,
                     Reason: "RejectedBeforeAuthOrBusinessLayer",
-                    Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -2512,6 +2574,10 @@ public sealed class StatefulCrudAttackRunner
             {
                 string ownerDataState = ResolveOwnerDataState(ownerBaseline);
                 string ownerStatusLabel = ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture);
+                string auditSuffix = FormatProbeAuditSuffix(
+                    probeOutcome.ResolvedRoute,
+                    probeOutcome.ProbeCorrelationId,
+                    ownerBaseline);
                 runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                     RuleId: MSecurityRuleIds.MSEC103,
                     Persona: personaName,
@@ -2519,7 +2585,7 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: status,
                     Reason: "BaselineServerError",
-                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -2628,6 +2694,10 @@ public sealed class StatefulCrudAttackRunner
         RunTrackingState runState)
     {
         string resourcePath = EndpointPayloadSynthesizer.NormalizeResourceBasePath(endpoint.Transport.RouteTemplate);
+        string resolvedRoute = SanitizeResolvedRoute(endpoint.Transport.RouteTemplate);
+        string routeSegment = !string.IsNullOrWhiteSpace(resolvedRoute)
+            ? $"; ResolvedRoute={resolvedRoute}"
+            : string.Empty;
 
         if (endpoint.EndpointAuth.RequiresTenantIsolation &&
             !ShouldSkipPersona(SecurityPersonaDescriptor.CrossTenantAttacker, effectiveProfile, authAdapter, runState))
@@ -2639,7 +2709,7 @@ public sealed class StatefulCrudAttackRunner
                 Outcome: "NotEvaluated",
                 StatusCode: 0,
                 Reason: "NoSeededEntityForResourceFamily",
-                Details: $"ResourcePath={resourcePath}; TargetEntityId=None; OwnerDataState=NotCaptured",
+                Details: $"ResourcePath={resourcePath}; TargetEntityId=None; OwnerDataState=NotCaptured{routeSegment}",
                 OwnerStatusCode: null,
                 OwnerDataState: "NotCaptured"));
         }
@@ -2654,7 +2724,7 @@ public sealed class StatefulCrudAttackRunner
                 Outcome: "NotEvaluated",
                 StatusCode: 0,
                 Reason: "NoSeededEntityForResourceFamily",
-                Details: $"ResourcePath={resourcePath}; TargetEntityId=None; OwnerDataState=NotCaptured",
+                Details: $"ResourcePath={resourcePath}; TargetEntityId=None; OwnerDataState=NotCaptured{routeSegment}",
                 OwnerStatusCode: null,
                 OwnerDataState: "NotCaptured"));
         }
@@ -3222,10 +3292,13 @@ public sealed class StatefulCrudAttackRunner
             targetEntityId: targetEntityId,
             tenantRouteOverride: tenantRouteOverride,
             parameterOverrides: effectiveParameterOverrides);
+        string resolvedRoute = SanitizeResolvedRoute(requestUri);
 
         using HttpRequestMessage request = new(new HttpMethod(endpoint.Transport.HttpMethod.ToUpperInvariant()), requestUri);
         envelope.ApplyTo(request);
         string appliedHeaders = FormatRedactedAppliedHeaders(request);
+
+        string probeCorrelationId = EnsureProbeCorrelationIdHeader(request);
 
         if (!string.IsNullOrWhiteSpace(forwardedForIpOverride))
         {
@@ -3244,7 +3317,6 @@ public sealed class StatefulCrudAttackRunner
         }
 
         using SecurityProbeCaptureScope scope = _captureContext.BeginScope(endpoint, persona);
-        request.Headers.TryAddWithoutValidation("X-Correlation-Id", scope.ProbeId);
         long virtualGrpcBefore = GetVirtualGrpcInterceptCount();
 
         try
@@ -3271,7 +3343,10 @@ public sealed class StatefulCrudAttackRunner
                         ResponseBody: responseBody,
                         AppliedHeaders: appliedHeaders,
                         Envelope: envelope,
-                        ExecutedWriteSqlCommands: [.. scope.ExecutedWriteSqlCommands]);
+                        ExecutedWriteSqlCommands: [.. scope.ExecutedWriteSqlCommands],
+                        ProbeCorrelationId: probeCorrelationId,
+                        ResolvedRoute: resolvedRoute,
+                        EndpointId: endpoint.EndpointId);
                 }
             }
 
@@ -3296,7 +3371,9 @@ public sealed class StatefulCrudAttackRunner
                 Envelope: envelope,
                 AppliedHeaders: appliedHeaders,
                 HitVirtualGrpcDownstream: hitVirtualGrpc,
-                TargetEntityId: targetEntityId);
+                TargetEntityId: targetEntityId,
+                ProbeCorrelationId: probeCorrelationId,
+                ResolvedRoute: resolvedRoute);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -3317,7 +3394,10 @@ public sealed class StatefulCrudAttackRunner
                 CapturedFindings: [.. scope.IastFindings],
                 WasSkipped: false,
                 Envelope: envelope,
-                AppliedHeaders: appliedHeaders);
+                AppliedHeaders: appliedHeaders,
+                TargetEntityId: targetEntityId,
+                ProbeCorrelationId: probeCorrelationId,
+                ResolvedRoute: resolvedRoute);
         }
     }
 
@@ -4044,7 +4124,12 @@ public sealed class StatefulCrudAttackRunner
             return mapped;
         }
 
-        string? dbDiscovered = await TryDiscoverSeededEntityIdFromDatabaseAsync(endpoint, hostServices, cfg, cancellationToken);
+        string? dbDiscovered = await TryDiscoverSeededEntityIdFromDatabaseAsync(
+            endpoint,
+            hostServices,
+            cfg,
+            runState,
+            cancellationToken);
         if (!string.IsNullOrWhiteSpace(dbDiscovered))
         {
             string basePath = EndpointPayloadSynthesizer.NormalizeResourceBasePath(endpoint.Transport.RouteTemplate);
@@ -4066,7 +4151,9 @@ public sealed class StatefulCrudAttackRunner
         string? primaryCompactSingular = Singularize(primaryCompact);
 
         string? childSegment = ExtractChildResourceSegment(endpoint.Transport.RouteTemplate);
-        int entityParamCount = CountEntityRouteParameters(endpoint.Transport.RouteTemplate);
+        List<(string ParamName, string? PrecedingSegment)> routeParams =
+            ExtractRouteParameterPrecedingSegments(endpoint.Transport.RouteTemplate);
+        int entityParamCount = routeParams.Count;
 
         string? mappedType = endpoint.ValidationAndStorage.MappedEntityTypeName;
         string? mappedShort = ExtractShortTypeName(mappedType);
@@ -4083,7 +4170,8 @@ public sealed class StatefulCrudAttackRunner
         ];
 
         // For multi-ID nested child routes (e.g., /api/v1/workspaces/{id}/versions/{versionId}),
-        // prioritize the leaf child segment so the child ID (not parent ID) is resolved as targetEntityId.
+        // prioritize the leaf child segment or leaf parameter hint — NEVER borrow an unrelated family via MappedEntityTypeName.
+        // If the leaf sub-parameter is unseeded (e.g., /workspaces/{id}/pending/{visitId}), fall back to the nearest seeded parent family.
         bool isMultiIdChildRoute = entityParamCount >= 2 && !string.IsNullOrWhiteSpace(childSegment);
         if (isMultiIdChildRoute)
         {
@@ -4092,10 +4180,52 @@ public sealed class StatefulCrudAttackRunner
             candidateKeys.Add(Singularize(childSegment));
             candidateKeys.Add(childCompact);
             candidateKeys.Add(Singularize(childCompact));
-            candidateKeys.Add(mappedType);
-            candidateKeys.Add(mappedShort);
-            candidateKeys.Add(mappedCompact);
-            candidateKeys.Add(Singularize(mappedCompact));
+
+            string leafParamName = routeParams[^1].ParamName;
+            string? leafParamHint = ExtractResourceHintFromParamName(leafParamName);
+
+            bool mappedMatchesLeaf = !string.IsNullOrWhiteSpace(mappedShort) &&
+                (ResourceTokensMatch(mappedShort, childSegment)
+                 || ResourceTokenMatchesCompoundSuffix(mappedShort, childSegment)
+                 || (!string.IsNullOrWhiteSpace(leafParamHint)
+                     && (ResourceTokensMatch(mappedShort, leafParamHint)
+                         || ResourceTokenMatchesCompoundSuffix(mappedShort, leafParamHint))));
+
+            if (mappedMatchesLeaf)
+            {
+                candidateKeys.Add(mappedType);
+                candidateKeys.Add(mappedShort);
+                candidateKeys.Add(mappedCompact);
+                candidateKeys.Add(Singularize(mappedCompact));
+            }
+
+            foreach (string? key in candidateKeys)
+            {
+                if (!string.IsNullOrWhiteSpace(key) &&
+                    !string.Equals(key.Trim(), "*", StringComparison.Ordinal) &&
+                    seededIds.TryGetValue(key, out string? found) &&
+                    !string.IsNullOrWhiteSpace(found))
+                {
+                    return found;
+                }
+            }
+
+            // Check if leaf parameter name (e.g. visitId -> visit / vessel-visits) resolves to a distinct seeded family.
+            if (TryLookupSeededFamilyByParamHint(seededIds, leafParamName, excludeIds: null, out string hintedLeafId))
+            {
+                return hintedLeafId;
+            }
+
+            // Leaf sub-parameter is unseeded: fall back to the nearest seeded parent route family (e.g. workspaces -> wsId).
+            for (int i = routeParams.Count - 2; i >= 0; i--)
+            {
+                if (TryLookupSeededFamilyId(seededIds, routeParams[i].PrecedingSegment, out string parentId))
+                {
+                    return parentId;
+                }
+            }
+
+            return null;
         }
         else
         {
@@ -4711,80 +4841,128 @@ public sealed class StatefulCrudAttackRunner
         MApiSecurityEndpointNode endpoint,
         IServiceProvider hostServices,
         EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
         CancellationToken cancellationToken)
     {
         try
         {
             await using AsyncServiceScope scope = hostServices.CreateAsyncScope();
-            IReadOnlyList<DbContext> dbContexts = EndpointPayloadSynthesizer.ResolveScopedDbContexts(scope.ServiceProvider);
-            Type? preferredEntityType = EndpointPayloadSynthesizer.ResolveClrType(endpoint.ValidationAndStorage.MappedEntityTypeName);
-            int entityParamCount = CountEntityRouteParameters(endpoint.Transport.RouteTemplate);
-            string? targetSegment = entityParamCount >= 2
-                ? ExtractChildResourceSegment(endpoint.Transport.RouteTemplate)
-                : ExtractPrimaryResourceSegment(endpoint.Transport.RouteTemplate)
-                    ?? ExtractLastPathSegment(EndpointPayloadSynthesizer.NormalizeResourceBasePath(endpoint.Transport.RouteTemplate));
-            string? routeResourceHint = Singularize(targetSegment);
-            string? compactResourceHint = NormalizeCompactResourceToken(routeResourceHint);
+            IConfiguration? config = scope.ServiceProvider.GetService<IConfiguration>();
+            ResolvedTenantCandidate tenantCandidate = await ResolveTenantCandidateInScopeAsync(
+                scope.ServiceProvider,
+                config,
+                cfg.TenantAId,
+                runState.ServiceDescriptors,
+                cancellationToken);
+            BootstrappedTenantScope bootstrappedTenant = ApplyResolvedTenantSynchronouslyInScope(
+                scope.ServiceProvider,
+                tenantCandidate,
+                runState.ServiceDescriptors);
 
-            if (preferredEntityType is null && string.IsNullOrWhiteSpace(compactResourceHint))
+            try
             {
-                return null;
-            }
+                IReadOnlyList<DbContext> dbContexts = ResolveScopedDbContextsResilient(
+                    scope.ServiceProvider,
+                    $"TryDiscoverSeededEntityId:{endpoint.EndpointId}");
+                Type? preferredEntityType = EndpointPayloadSynthesizer.ResolveClrType(endpoint.ValidationAndStorage.MappedEntityTypeName);
+                int entityParamCount = CountEntityRouteParameters(endpoint.Transport.RouteTemplate);
+                string? targetSegment = entityParamCount >= 2
+                    ? ExtractChildResourceSegment(endpoint.Transport.RouteTemplate)
+                    : ExtractPrimaryResourceSegment(endpoint.Transport.RouteTemplate)
+                        ?? ExtractLastPathSegment(EndpointPayloadSynthesizer.NormalizeResourceBasePath(endpoint.Transport.RouteTemplate));
+                string? routeResourceHint = Singularize(targetSegment);
+                string? compactResourceHint = NormalizeCompactResourceToken(routeResourceHint);
 
-            foreach (DbContext db in dbContexts)
-            {
-                foreach (IEntityType entityType in db.Model.GetEntityTypes())
+                if (preferredEntityType is null && string.IsNullOrWhiteSpace(compactResourceHint))
                 {
-                    if (entityType.IsOwned() || entityType.HasSharedClrType)
-                    {
-                        continue;
-                    }
+                    return null;
+                }
 
-                    if (preferredEntityType is not null && entityType.ClrType != preferredEntityType)
-                    {
-                        continue;
-                    }
+                IReadOnlyList<string> acceptedTenantTokens = BuildAcceptedTenantTokens(cfg.TenantAId, tenantCandidate);
 
-                    if (preferredEntityType is null)
+                foreach (DbContext db in dbContexts)
+                {
+                    string dbContextName = db.GetType().Name;
+                    foreach (IEntityType entityType in db.Model.GetEntityTypes())
                     {
-                        string? compactEntityName = NormalizeCompactResourceToken(entityType.ClrType.Name);
-                        if (string.IsNullOrWhiteSpace(compactEntityName) ||
-                            string.IsNullOrWhiteSpace(compactResourceHint) ||
-                            !compactEntityName.Contains(compactResourceHint, StringComparison.OrdinalIgnoreCase))
+                        if (entityType.IsOwned() || entityType.HasSharedClrType)
                         {
                             continue;
                         }
-                    }
 
-                    IKey? pk = entityType.FindPrimaryKey();
-                    if (pk is null || pk.Properties.Count != 1)
-                    {
-                        continue;
-                    }
+                        if (preferredEntityType is not null && entityType.ClrType != preferredEntityType)
+                        {
+                            continue;
+                        }
 
-                    PropertyInfo? pkProp = pk.Properties[0].PropertyInfo;
-                    if (pkProp is null)
-                    {
-                        continue;
-                    }
+                        if (preferredEntityType is null)
+                        {
+                            string? tableName = entityType.FindAnnotation("Relational:TableName")?.Value as string;
+                            string strippedClrName = StripCommonEntitySuffix(entityType.ClrType.Name);
+                            string? compactEntityName = NormalizeCompactResourceToken(entityType.ClrType.Name);
+                            bool matched =
+                                ResourceTokensMatch(entityType.ClrType.Name, targetSegment)
+                                || ResourceTokensMatch(strippedClrName, targetSegment)
+                                || (!string.IsNullOrWhiteSpace(tableName) && ResourceTokensMatch(tableName, targetSegment))
+                                || ResourceTokenMatchesCompoundSuffix(entityType.ClrType.Name, targetSegment)
+                                || (!string.IsNullOrWhiteSpace(tableName) && ResourceTokenMatchesCompoundSuffix(tableName, targetSegment))
+                                || (!string.IsNullOrWhiteSpace(compactEntityName)
+                                    && !string.IsNullOrWhiteSpace(compactResourceHint)
+                                    && compactEntityName.Contains(compactResourceHint, StringComparison.OrdinalIgnoreCase));
+                            if (!matched)
+                            {
+                                continue;
+                            }
+                        }
 
-                    Task<string?> invokeTask = (Task<string?>)(DiscoverIdGenericMethod
-                        .MakeGenericMethod(entityType.ClrType)
-                        .Invoke(null, [db, pkProp, cfg.TenantAId, cfg.UserAId, cancellationToken])
-                        ?? Task.FromResult<string?>(null));
+                        PropertyInfo? pkProp = ResolveSinglePrimaryKeyProperty(entityType);
+                        if (pkProp is null)
+                        {
+                            continue;
+                        }
 
-                    string? discovered = await invokeTask;
-                    if (!string.IsNullOrWhiteSpace(discovered))
-                    {
-                        return discovered;
+                        try
+                        {
+                            Task<string?> invokeTask = (Task<string?>)(DiscoverIdGenericMethod
+                                .MakeGenericMethod(entityType.ClrType)
+                                .Invoke(null, [db, pkProp, acceptedTenantTokens, cfg.UserAId, cancellationToken])
+                                ?? Task.FromResult<string?>(null));
+
+                            string? discovered = await invokeTask;
+                            if (!string.IsNullOrWhiteSpace(discovered))
+                            {
+                                return discovered;
+                            }
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger?.Warn(
+                                "[StatefulCrudAttackRunner] Database entity discovery failed for DbContext '{DbContext}', entity '{EntityType}', endpoint '{EndpointId}': {Message}",
+                                dbContextName,
+                                entityType.ClrType.Name,
+                                endpoint.EndpointId,
+                                ex.Message);
+                        }
                     }
                 }
             }
+            finally
+            {
+                bootstrappedTenant.Dispose();
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            _logger?.Debug(
-                "[StatefulCrudAttackRunner] Database entity discovery skipped for {EndpointId}: {Message}",
+            _logger?.Warn(
+                "[StatefulCrudAttackRunner] Database entity discovery failed for endpoint '{EndpointId}': {Message}",
                 endpoint.EndpointId,
                 ex.Message);
         }
@@ -4795,48 +4973,61 @@ public sealed class StatefulCrudAttackRunner
     private static async Task<string?> DiscoverSeededIdCoreAsync<TEntity>(
         DbContext db,
         PropertyInfo pkProp,
-        string tenantAId,
+        IReadOnlyList<string> acceptedTenantTokens,
         string userAId,
         CancellationToken cancellationToken)
         where TEntity : class
     {
-        List<TEntity> rows = await db.Set<TEntity>().IgnoreQueryFilters().AsNoTracking().ToListAsync(cancellationToken);
+        IQueryable<TEntity> query = db.Set<TEntity>().IgnoreQueryFilters().AsNoTracking();
+        ParameterExpression param = Expression.Parameter(typeof(TEntity), "e");
+        Expression? combinedPredicate = BuildNotSoftDeletedExpression<TEntity>(param);
+        Expression? tenantPredicate = BuildAcceptedTenantMatchExpression<TEntity>(param, acceptedTenantTokens);
+        if (tenantPredicate is not null)
+        {
+            combinedPredicate = combinedPredicate is null
+                ? tenantPredicate
+                : Expression.AndAlso(combinedPredicate, tenantPredicate);
+        }
+
+        if (combinedPredicate is not null)
+        {
+            Expression<Func<TEntity, bool>> lambda = Expression.Lambda<Func<TEntity, bool>>(combinedPredicate, param);
+            query = query.Where(lambda);
+        }
+
+        List<TEntity> rows = await query.Take(50).ToListAsync(cancellationToken);
         if (rows.Count == 0)
         {
             return null;
         }
 
-        PropertyInfo? tenantProp = typeof(TEntity).GetProperty("TenantId", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
         PropertyInfo? ownerProp = typeof(TEntity).GetProperty("CreatorUserId", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase)
             ?? typeof(TEntity).GetProperty("OwnerId", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
 
-        foreach (TEntity row in rows)
+        if (ownerProp is not null && !string.IsNullOrWhiteSpace(userAId))
         {
-            bool tenantMatches = tenantProp is null ||
-                string.Equals(tenantProp.GetValue(row)?.ToString(), tenantAId, StringComparison.OrdinalIgnoreCase);
-
-            if (!tenantMatches)
-            {
-                continue;
-            }
-
-            if (ownerProp is not null)
+            foreach (TEntity row in rows)
             {
                 string? ownerVal = ownerProp.GetValue(row)?.ToString();
                 if (string.Equals(ownerVal, userAId, StringComparison.OrdinalIgnoreCase))
                 {
-                    return pkProp.GetValue(row)?.ToString();
+                    string? ownerMatchedId = pkProp.GetValue(row)?.ToString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(ownerMatchedId) &&
+                        (!Guid.TryParse(ownerMatchedId, out Guid g) || g != Guid.Empty))
+                    {
+                        return ownerMatchedId;
+                    }
                 }
             }
         }
 
         foreach (TEntity row in rows)
         {
-            bool tenantMatches = tenantProp is null ||
-                string.Equals(tenantProp.GetValue(row)?.ToString(), tenantAId, StringComparison.OrdinalIgnoreCase);
-            if (tenantMatches)
+            string? rawId = pkProp.GetValue(row)?.ToString()?.Trim();
+            if (!string.IsNullOrWhiteSpace(rawId) &&
+                (!Guid.TryParse(rawId, out Guid g) || g != Guid.Empty))
             {
-                return pkProp.GetValue(row)?.ToString();
+                return rawId;
             }
         }
 
@@ -6238,7 +6429,8 @@ public sealed class StatefulCrudAttackRunner
 
             if (!isLeaf)
             {
-                if (TryLookupSeededFamilyId(seededIds, precedingSegment, out string parentId))
+                if (TryLookupSeededFamilyId(seededIds, precedingSegment, out string parentId) ||
+                    TryLookupSeededFamilyByParamHint(seededIds, paramName, parentAssignedIds, out parentId))
                 {
                     merged[paramName] = parentId;
                     parentAssignedIds.Add(parentId);
@@ -6246,10 +6438,23 @@ public sealed class StatefulCrudAttackRunner
             }
             else
             {
-                bool hasFamilyId = TryLookupSeededFamilyId(seededIds, precedingSegment, out string leafFamilyId);
-                if (!string.IsNullOrWhiteSpace(targetEntityId))
+                bool hasFamilyId = TryLookupSeededFamilyId(seededIds, precedingSegment, out string leafFamilyId)
+                    || TryLookupSeededFamilyByParamHint(seededIds, paramName, parentAssignedIds, out leafFamilyId);
+
+                if (entityParams.Count == 1)
                 {
-                    if (entityParams.Count == 1 || !parentAssignedIds.Contains(targetEntityId) || !hasFamilyId)
+                    if (!string.IsNullOrWhiteSpace(targetEntityId))
+                    {
+                        merged[paramName] = targetEntityId;
+                    }
+                    else if (hasFamilyId)
+                    {
+                        merged[paramName] = leafFamilyId;
+                    }
+                }
+                else if (hasFamilyId)
+                {
+                    if (!string.IsNullOrWhiteSpace(targetEntityId) && !parentAssignedIds.Contains(targetEntityId))
                     {
                         merged[paramName] = targetEntityId;
                     }
@@ -6258,9 +6463,15 @@ public sealed class StatefulCrudAttackRunner
                         merged[paramName] = leafFamilyId;
                     }
                 }
-                else if (hasFamilyId)
+                else if (!string.IsNullOrWhiteSpace(targetEntityId) && !parentAssignedIds.Contains(targetEntityId))
                 {
-                    merged[paramName] = leafFamilyId;
+                    merged[paramName] = targetEntityId;
+                }
+                else
+                {
+                    // Multi-ID route whose leaf sub-parameter has no seeded entity family (e.g. /workspaces/{id}/pending/{visitId}):
+                    // never reuse the parent workspace ID or borrow an unrelated family ID; generate a deterministic distinct GUID.
+                    merged[paramName] = CreateDeterministicPlaceholderGuid(endpoint.EndpointId, paramName);
                 }
             }
         }
@@ -6276,9 +6487,2105 @@ public sealed class StatefulCrudAttackRunner
         return merged.Count > 0 ? merged : explicitOverrides;
     }
 
+    private static readonly HashSet<string> GenericIdParamRoots = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "id",
+        "entity",
+        "item",
+        "record",
+        "object",
+        "resource",
+        "key",
+        "guid",
+        "uid",
+        "target",
+        "parent",
+        "child"
+    };
+
+    private static string? ExtractResourceHintFromParamName(string? paramName)
+    {
+        if (string.IsNullOrWhiteSpace(paramName))
+        {
+            return null;
+        }
+
+        string trimmed = paramName.Trim();
+        foreach (string suffix in new[] { "Uuid", "Guid", "Uid", "Key", "Id" })
+        {
+            if (trimmed.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) && trimmed.Length > suffix.Length)
+            {
+                trimmed = trimmed[..^suffix.Length];
+                break;
+            }
+        }
+
+        string? compact = NormalizeCompactResourceToken(trimmed);
+        string? singular = Singularize(compact);
+        if (string.IsNullOrWhiteSpace(singular) ||
+            singular.Length < 3 ||
+            GenericIdParamRoots.Contains(singular))
+        {
+            return null;
+        }
+
+        return singular;
+    }
+
+    private static bool TryLookupSeededFamilyByParamHint(
+        Dictionary<string, string> seededIds,
+        string? paramName,
+        HashSet<string>? excludeIds,
+        out string entityId)
+    {
+        string? hint = ExtractResourceHintFromParamName(paramName);
+        if (string.IsNullOrWhiteSpace(hint))
+        {
+            entityId = string.Empty;
+            return false;
+        }
+
+        if (TryLookupSeededFamilyId(seededIds, hint, out string directFound) &&
+            (excludeIds is null || !excludeIds.Contains(directFound)))
+        {
+            entityId = directFound;
+            return true;
+        }
+
+        // Compound family suffix lookup (e.g. param "visitId" -> hint "visit" matches seeded family "vessel-visits").
+        foreach (KeyValuePair<string, string> kvp in seededIds)
+        {
+            if (string.IsNullOrWhiteSpace(kvp.Key) ||
+                string.IsNullOrWhiteSpace(kvp.Value) ||
+                kvp.Key.StartsWith('/') ||
+                kvp.Key.Contains(' ') ||
+                string.Equals(kvp.Key, "*", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (excludeIds is not null && excludeIds.Contains(kvp.Value))
+            {
+                continue;
+            }
+
+            if (ResourceTokenMatchesCompoundSuffix(kvp.Key, hint, minSuffixLength: 4))
+            {
+                entityId = kvp.Value;
+                return true;
+            }
+        }
+
+        entityId = string.Empty;
+        return false;
+    }
+
+    private static bool HasUnseededLeafRouteParameter(
+        MApiSecurityEndpointNode endpoint,
+        Dictionary<string, string> seededIds)
+    {
+        List<(string ParamName, string? PrecedingSegment)> entityParams =
+            ExtractRouteParameterPrecedingSegments(endpoint.Transport.RouteTemplate);
+        if (entityParams.Count < 2)
+        {
+            return false;
+        }
+
+        (string leafParamName, string? leafPrecedingSegment) = entityParams[^1];
+        return !TryLookupSeededFamilyId(seededIds, leafPrecedingSegment, out _)
+            && !TryLookupSeededFamilyByParamHint(seededIds, leafParamName, excludeIds: null, out _);
+    }
+
+    private static string CreateDeterministicPlaceholderGuid(string endpointId, string paramName)
+    {
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes($"msec-leaf-placeholder||{endpointId}||{paramName}"));
+        byte[] guidBytes = new byte[16];
+        Array.Copy(hash, guidBytes, 16);
+        guidBytes[6] = (byte)((guidBytes[6] & 0x0F) | 0x40);
+        guidBytes[8] = (byte)((guidBytes[8] & 0x3F) | 0x80);
+        return new Guid(guidBytes).ToString("D");
+    }
+
+    private static bool ResourceTokenMatchesCompoundSuffix(string? candidate, string? family, int minSuffixLength = 5)
+    {
+        string? normCandidate = Singularize(NormalizeCompactResourceToken(candidate));
+        string? normFamily = Singularize(NormalizeCompactResourceToken(family));
+        if (string.IsNullOrWhiteSpace(normCandidate) ||
+            string.IsNullOrWhiteSpace(normFamily) ||
+            normFamily.Length < minSuffixLength ||
+            normCandidate.Length <= normFamily.Length)
+        {
+            return false;
+        }
+
+        return normCandidate.EndsWith(normFamily, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string GenerateProbeCorrelationId() =>
+        $"msec-{Guid.NewGuid():N}"[..21];
+
+    private static string EnsureProbeCorrelationIdHeader(HttpRequestMessage request)
+    {
+        if (request.Headers.TryGetValues("X-Correlation-Id", out IEnumerable<string>? existingValues))
+        {
+            string? existing = existingValues.FirstOrDefault(static v => !string.IsNullOrWhiteSpace(v))?.Trim();
+            if (!string.IsNullOrWhiteSpace(existing))
+            {
+                return existing;
+            }
+
+            request.Headers.Remove("X-Correlation-Id");
+        }
+
+        string generated = GenerateProbeCorrelationId();
+        request.Headers.TryAddWithoutValidation("X-Correlation-Id", generated);
+        return generated;
+    }
+
+    private static string SanitizeResolvedRoute(string? requestUri)
+    {
+        if (string.IsNullOrWhiteSpace(requestUri))
+        {
+            return string.Empty;
+        }
+
+        string path = requestUri.Trim();
+        int queryIdx = path.IndexOf('?');
+        if (queryIdx >= 0)
+        {
+            path = path[..queryIdx];
+        }
+
+        int fragmentIdx = path.IndexOf('#');
+        if (fragmentIdx >= 0)
+        {
+            path = path[..fragmentIdx];
+        }
+
+        path = JwtRedactRegex.Replace(path, "[REDACTED_JWT]");
+        path = path.Replace("\r", " ", StringComparison.Ordinal)
+            .Replace("\n", " ", StringComparison.Ordinal)
+            .Replace(";", ",", StringComparison.Ordinal)
+            .Trim();
+
+        return path.Length > 240 ? path[..240] : path;
+    }
+
+    private static string? ExtractRejectionCode(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return null;
+        }
+
+        string trimmed = responseBody.Trim();
+        if (!trimmed.StartsWith('{'))
+        {
+            return null;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            JsonElement root = doc.RootElement;
+            string? codeVal = TryReadJsonStringKeys(root, "code", "errorCode");
+            string? detailVal = TryReadJsonStringKeys(root, "error", "title", "message");
+
+            if (string.IsNullOrWhiteSpace(codeVal) &&
+                TryGetJsonPropertyIgnoreCase(root, "error", out JsonElement nestedError) &&
+                nestedError.ValueKind == JsonValueKind.Object)
+            {
+                codeVal = TryReadJsonStringKeys(nestedError, "code", "errorCode");
+                detailVal ??= TryReadJsonStringKeys(nestedError, "title", "message");
+            }
+
+            string? combined = !string.IsNullOrWhiteSpace(codeVal) && !string.IsNullOrWhiteSpace(detailVal)
+                && !string.Equals(codeVal, detailVal, StringComparison.OrdinalIgnoreCase)
+                    ? $"{codeVal}: {detailVal}"
+                    : FirstNonEmpty(codeVal, detailVal);
+
+            if (string.IsNullOrWhiteSpace(combined))
+            {
+                return null;
+            }
+
+            string sanitized = JwtRedactRegex.Replace(combined, "[REDACTED_JWT]");
+            sanitized = SensitiveJsonValueRedactRegex.Replace(sanitized, "$1[REDACTED]$3");
+            sanitized = sanitized
+                .Replace("\r", " ", StringComparison.Ordinal)
+                .Replace("\n", " ", StringComparison.Ordinal)
+                .Replace(";", ",", StringComparison.Ordinal)
+                .Trim();
+
+            return sanitized.Length > 120 ? sanitized[..120] : sanitized;
+        }
+        catch (JsonException ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Could not parse 4xx response body as JSON while extracting RejectionCode: {Message}",
+                ex.Message);
+            return null;
+        }
+    }
+
+    private static string? TryReadJsonStringKeys(JsonElement obj, params string[] keys)
+    {
+        foreach (string key in keys)
+        {
+            if (TryGetJsonPropertyIgnoreCase(obj, key, out JsonElement val))
+            {
+                if (val.ValueKind == JsonValueKind.String)
+                {
+                    string? text = val.GetString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(text))
+                    {
+                        return text;
+                    }
+                }
+                else if (val.ValueKind == JsonValueKind.Number)
+                {
+                    return val.GetRawText().Trim();
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static string FormatProbeAuditSuffix(
+        string? resolvedRoute,
+        string? probeCorrelationId,
+        OwnerBaselineCapture? ownerBaseline,
+        string? rejectionCode = null)
+    {
+        StringBuilder sb = new();
+        if (!string.IsNullOrWhiteSpace(rejectionCode))
+        {
+            sb.Append($"; RejectionCode={rejectionCode}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(resolvedRoute))
+        {
+            sb.Append($"; ResolvedRoute={resolvedRoute}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(probeCorrelationId))
+        {
+            sb.Append($"; ProbeCorrelationId={probeCorrelationId}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(ownerBaseline?.ProbeCorrelationId))
+        {
+            sb.Append($"; OwnerCorrelationId={ownerBaseline.ProbeCorrelationId}");
+        }
+
+        return sb.ToString();
+    }
+
+    private static IReadOnlyList<ServiceDescriptor> ExtractServiceDescriptors(ISecurityTestHostContext hostContext)
+    {
+        if (hostContext.Properties.TryGetValue("Muonroi.SecurityTesting.ServiceDescriptors", out object? rawDescriptors) &&
+            rawDescriptors is IEnumerable<ServiceDescriptor> descriptors)
+        {
+            return [.. descriptors];
+        }
+
+        return [];
+    }
+
+    private IReadOnlyList<DbContext> ResolveScopedDbContextsResilient(
+        IServiceProvider scopedServices,
+        string operationContext)
+    {
+        try
+        {
+            return EndpointPayloadSynthesizer.ResolveScopedDbContexts(scopedServices);
+        }
+        catch (Exception ex)
+        {
+            _logger?.Warn(
+                "[StatefulCrudAttackRunner] Bulk ResolveScopedDbContexts failed during {Context}: {Message}. Falling back to per-DbContext resolution.",
+                operationContext,
+                ex.Message);
+        }
+
+        List<DbContext> contexts = [];
+        HashSet<DbContext> unique = new(ReferenceEqualityComparer.Instance);
+        HashSet<Type> candidateTypes = [];
+
+        try
+        {
+            RegisteredDbContextRegistry? registry = scopedServices.GetService<RegisteredDbContextRegistry>();
+            if (registry is not null)
+            {
+                foreach (Type dbType in registry.DbContextTypes)
+                {
+                    candidateTypes.Add(dbType);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.Warn(
+                "[StatefulCrudAttackRunner] Failed resolving RegisteredDbContextRegistry during {Context}: {Message}",
+                operationContext,
+                ex.Message);
+        }
+
+        candidateTypes.Add(typeof(DbContext));
+        foreach (Type discovered in DiscoverLoadedNonAbstractDbContextTypes())
+        {
+            candidateTypes.Add(discovered);
+        }
+
+        foreach (Type dbType in candidateTypes)
+        {
+            try
+            {
+                if (scopedServices.GetService(dbType) is DbContext db && unique.Add(db))
+                {
+                    contexts.Add(db);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.Warn(
+                    "[StatefulCrudAttackRunner] Failed resolving DbContext '{DbContextType}' during {Context}: {Message}",
+                    dbType.FullName ?? dbType.Name,
+                    operationContext,
+                    ex.Message);
+            }
+        }
+
+        return contexts;
+    }
+
+    private IEnumerable<Type> DiscoverLoadedNonAbstractDbContextTypes()
+    {
+        List<Type> results = [];
+        foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (asm.IsDynamic)
+            {
+                continue;
+            }
+
+            string? asmName = asm.GetName().Name;
+            if (string.IsNullOrWhiteSpace(asmName) || IsExcludedTenantScanAssembly(asmName))
+            {
+                continue;
+            }
+
+            Type[] types;
+            try
+            {
+                types = asm.GetTypes();
+            }
+            catch (ReflectionTypeLoadException rtle)
+            {
+                types = rtle.Types.OfType<Type>().ToArray();
+            }
+            catch (Exception ex)
+            {
+                _logger?.Debug(
+                    "[StatefulCrudAttackRunner] Skipped scanning assembly '{Assembly}' for DbContext types: {Message}",
+                    asmName,
+                    ex.Message);
+                continue;
+            }
+
+            foreach (Type t in types)
+            {
+                if (!t.IsAbstract && !t.IsInterface && !t.IsGenericTypeDefinition && typeof(DbContext).IsAssignableFrom(t))
+                {
+                    results.Add(t);
+                }
+            }
+        }
+
+        return results;
+    }
+
+    private static PropertyInfo? ResolveSinglePrimaryKeyProperty(IEntityType entityType)
+    {
+        IKey? pk = entityType.FindPrimaryKey();
+        if (pk is not null && pk.Properties.Count == 1 && pk.Properties[0].PropertyInfo is PropertyInfo efPkProp)
+        {
+            return efPkProp;
+        }
+
+        PropertyInfo[] props = entityType.ClrType.GetProperties(BindingFlags.Public | BindingFlags.Instance);
+        PropertyInfo? keyAttrProp = props.FirstOrDefault(static p =>
+            p.GetCustomAttributes(inherit: true).Any(static a =>
+                string.Equals(a.GetType().Name, "KeyAttribute", StringComparison.Ordinal)));
+        if (keyAttrProp is not null)
+        {
+            return keyAttrProp;
+        }
+
+        return entityType.ClrType.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+    }
+
+    private static Expression? BuildNotSoftDeletedExpression<TEntity>(ParameterExpression param)
+        where TEntity : class
+    {
+        PropertyInfo? isDeletedProp = typeof(TEntity).GetProperty("IsDeleted", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+        if (isDeletedProp is not null && isDeletedProp.PropertyType == typeof(bool))
+        {
+            return Expression.Equal(Expression.Property(param, isDeletedProp), Expression.Constant(false));
+        }
+
+        return null;
+    }
+
+    private static readonly string[] EntityTenantColumnPropertyNames =
+    [
+        "TenantId",
+        "TenantIdentifier",
+        "SiteCode",
+        "TerminalId",
+        "TerminalCode"
+    ];
+
+    private static Expression? BuildAcceptedTenantMatchExpression<TEntity>(
+        ParameterExpression param,
+        IReadOnlyList<string> acceptedTenantTokens)
+        where TEntity : class
+    {
+        if (acceptedTenantTokens.Count == 0)
+        {
+            return null;
+        }
+
+        PropertyInfo? tenantProp = null;
+        foreach (string candidatePropName in EntityTenantColumnPropertyNames)
+        {
+            PropertyInfo? found = typeof(TEntity).GetProperty(
+                candidatePropName,
+                BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+            if (found is not null)
+            {
+                tenantProp = found;
+                break;
+            }
+        }
+
+        if (tenantProp is null)
+        {
+            return null;
+        }
+
+        Type underlyingTenantType = Nullable.GetUnderlyingType(tenantProp.PropertyType) ?? tenantProp.PropertyType;
+        Expression? combined = null;
+
+        foreach (string token in acceptedTenantTokens)
+        {
+            if (string.IsNullOrWhiteSpace(token))
+            {
+                continue;
+            }
+
+            Expression? match = null;
+            if (underlyingTenantType == typeof(string))
+            {
+                match = Expression.Equal(
+                    Expression.Property(param, tenantProp),
+                    Expression.Constant(token, tenantProp.PropertyType));
+            }
+            else if (underlyingTenantType == typeof(Guid) && Guid.TryParse(token, out Guid tenantGuid))
+            {
+                object boxed = tenantProp.PropertyType == typeof(Guid?) ? (Guid?)tenantGuid : tenantGuid;
+                match = Expression.Equal(
+                    Expression.Property(param, tenantProp),
+                    Expression.Constant(boxed, tenantProp.PropertyType));
+            }
+
+            if (match is not null)
+            {
+                combined = combined is null ? match : Expression.OrElse(combined, match);
+            }
+        }
+
+        return combined;
+    }
+
+    private static IReadOnlyList<string> BuildAcceptedTenantTokens(
+        string? configuredTenantAId,
+        ResolvedTenantCandidate candidate)
+    {
+        HashSet<string> tokens = new(StringComparer.OrdinalIgnoreCase);
+        void AddIfPresent(string? value)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                tokens.Add(value.Trim());
+            }
+        }
+
+        AddIfPresent(configuredTenantAId);
+        AddIfPresent(candidate.EffectiveTenantId);
+        AddIfPresent(candidate.EffectiveTenantIdentifier);
+        AddIfPresent(candidate.ConfigTenantId);
+        AddIfPresent(candidate.ConfigTenantIdentifier);
+        return [.. tokens];
+    }
+
+    // -------------------------------------------------------------------------
+    // B2 Generic Multi-Tenant Scope Bootstrap (Zero Project-Specific Dependencies)
+    // -------------------------------------------------------------------------
+
+    private sealed record ConfiguredTenantEntry(string? Id, string? Identifier);
+
+    private sealed record ResolvedTenantCandidate(
+        object? ResolvedTenantInfo,
+        string? EffectiveTenantId,
+        string? EffectiveTenantIdentifier,
+        string? ConfigTenantId,
+        string? ConfigTenantIdentifier,
+        List<string> Mechanisms);
+
+    private sealed class BootstrappedTenantScope(
+        bool isBootstrapped,
+        string? tenantId,
+        string? tenantIdentifier,
+        IReadOnlyList<IDisposable> disposables,
+        Action? cleanupAction,
+        IMLog<StatefulCrudAttackRunner>? logger) : IDisposable
+    {
+        public bool IsBootstrapped { get; } = isBootstrapped;
+
+        public string? TenantId { get; } = tenantId;
+
+        public string? TenantIdentifier { get; } = tenantIdentifier;
+
+        public void Dispose()
+        {
+            for (int i = disposables.Count - 1; i >= 0; i--)
+            {
+                try
+                {
+                    disposables[i].Dispose();
+                }
+                catch (Exception ex)
+                {
+                    logger?.Warn(
+                        "[StatefulCrudAttackRunner] Disposing tenant bootstrap scope handle failed: {Message}",
+                        ex.Message);
+                }
+            }
+
+            if (cleanupAction is not null)
+            {
+                try
+                {
+                    cleanupAction();
+                }
+                catch (Exception ex)
+                {
+                    logger?.Warn(
+                        "[StatefulCrudAttackRunner] Tenant bootstrap cleanup action failed: {Message}",
+                        ex.Message);
+                }
+            }
+        }
+    }
+
+    private sealed record CachedTenantExtensions(
+        IReadOnlyList<MethodInfo> ResolveTenantMethods,
+        IReadOnlyList<MethodInfo> ApplyTenantMethods,
+        IReadOnlyList<MethodInfo> ClearTenantMethods)
+    {
+        public static CachedTenantExtensions Empty { get; } = new([], [], []);
+
+        public bool HasAny =>
+            ResolveTenantMethods.Count > 0 || ApplyTenantMethods.Count > 0 || ClearTenantMethods.Count > 0;
+    }
+
+    private sealed record CachedTenantServiceTypes(
+        IReadOnlyList<Type> StoreTypes,
+        IReadOnlyList<Type> SetterTypes)
+    {
+        public static CachedTenantServiceTypes Empty { get; } = new([], []);
+    }
+
+    private static readonly ConcurrentDictionary<Assembly, CachedTenantExtensions> TenantExtensionMethodCache = new();
+    private static readonly ConcurrentDictionary<Assembly, CachedTenantServiceTypes> TenantServiceTypeCache = new();
+
+    private async Task<ResolvedTenantCandidate> ResolveTenantCandidateInScopeAsync(
+        IServiceProvider scopeServices,
+        IConfiguration? config,
+        string? preferredTenantIdentifier,
+        IReadOnlyList<ServiceDescriptor> descriptors,
+        CancellationToken ct)
+    {
+        List<ConfiguredTenantEntry> configTenants = ExtractConfiguredTenants(config);
+        ConfiguredTenantEntry? primaryConfig = SelectPreferredConfigTenant(configTenants, preferredTenantIdentifier);
+
+        object? resolvedTenantInfo = null;
+        string? storeTenantId = null;
+        string? storeTenantIdentifier = null;
+        List<string> mechanisms = [];
+
+        string[] candidateIdentifiers = new[]
+            {
+                primaryConfig?.Identifier,
+                primaryConfig?.Id,
+                preferredTenantIdentifier
+            }
+            .OfType<string>()
+            .Select(static s => s.Trim())
+            .Where(static s => s.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        // Step 1A: Try generic static ResolveTenantAsync(IServiceProvider, string [, CancellationToken]) extension methods.
+        foreach (string candidateIdentifier in candidateIdentifiers)
+        {
+            object? resolvedViaExtension = await TryInvokeResolveTenantExtensionAsync(scopeServices, candidateIdentifier, ct);
+            if (resolvedViaExtension is not null)
+            {
+                resolvedTenantInfo = resolvedViaExtension;
+                (storeTenantId, storeTenantIdentifier) = ExtractTenantIdentity(resolvedTenantInfo);
+                mechanisms.Add("ResolveTenantAsync");
+                break;
+            }
+        }
+
+        // Step 1B: Query registered *MultiTenantStore* / *TenantStore* services.
+        if (resolvedTenantInfo is null)
+        {
+            foreach (Type storeServiceType in ResolveTenantStoreServiceTypes(descriptors))
+            {
+                try
+                {
+                    object? store = scopeServices.GetService(storeServiceType);
+                    if (store is null)
+                    {
+                        continue;
+                    }
+
+                    List<object> storeTenants = await QueryTenantStoreAsync(
+                        store,
+                        storeServiceType,
+                        candidateIdentifiers,
+                        ct);
+
+                    if (storeTenants.Count > 0)
+                    {
+                        resolvedTenantInfo = SelectPreferredTenantObject(storeTenants, candidateIdentifiers);
+                        if (resolvedTenantInfo is not null)
+                        {
+                            (storeTenantId, storeTenantIdentifier) = ExtractTenantIdentity(resolvedTenantInfo);
+                            mechanisms.Add(storeServiceType.Name);
+                            break;
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger?.Warn(
+                        "[StatefulCrudAttackRunner] Failed querying tenant store '{StoreType}' during DB discovery bootstrap: {Message}",
+                        storeServiceType.FullName ?? storeServiceType.Name,
+                        ex.Message);
+                }
+            }
+        }
+
+        string? effectiveTenantId = FirstNonEmpty(
+            storeTenantId,
+            primaryConfig?.Id,
+            storeTenantIdentifier,
+            primaryConfig?.Identifier,
+            preferredTenantIdentifier);
+
+        string? effectiveTenantIdentifier = FirstNonEmpty(
+            storeTenantIdentifier,
+            primaryConfig?.Identifier,
+            storeTenantId,
+            primaryConfig?.Id,
+            preferredTenantIdentifier);
+
+        return new ResolvedTenantCandidate(
+            ResolvedTenantInfo: resolvedTenantInfo,
+            EffectiveTenantId: effectiveTenantId,
+            EffectiveTenantIdentifier: effectiveTenantIdentifier,
+            ConfigTenantId: primaryConfig?.Id,
+            ConfigTenantIdentifier: primaryConfig?.Identifier,
+            Mechanisms: mechanisms);
+    }
+
+    /// <summary>
+    /// Applies the resolved tenant SYNCHRONOUSLY inside the caller's <see cref="ExecutionContext"/> so any
+    /// <see cref="AsyncLocal{T}"/>-backed multi-tenant or work-context accessors remain active for subsequent
+    /// <see cref="DbContext"/> resolution and queries.
+    /// </summary>
+    private BootstrappedTenantScope ApplyResolvedTenantSynchronouslyInScope(
+        IServiceProvider scopeServices,
+        ResolvedTenantCandidate candidate,
+        IReadOnlyList<ServiceDescriptor> descriptors)
+    {
+        object? resolvedTenantInfo = candidate.ResolvedTenantInfo;
+        string? effectiveTenantId = candidate.EffectiveTenantId;
+        string? effectiveTenantIdentifier = candidate.EffectiveTenantIdentifier;
+        List<string> mechanisms = [.. candidate.Mechanisms];
+        List<IDisposable> disposables = [];
+        Action? cleanupAction = null;
+
+        // Step 2: Check generic static ApplyTenant(IServiceProvider, TTenantInfo) extension methods.
+        if (resolvedTenantInfo is not null &&
+            TryInvokeApplyTenantExtension(scopeServices, resolvedTenantInfo, out Action? clearAction))
+        {
+            mechanisms.Add("ApplyTenant");
+            cleanupAction = clearAction;
+        }
+
+        // Step 3: Populate registered *MultiTenantContextSetter* / *MultiTenantContextAccessor* / *TenantContext* / *WorkContext* services.
+        HashSet<object> touchedInstances = new(ReferenceEqualityComparer.Instance);
+        foreach (Type serviceType in ResolveTenantSetterServiceTypes(descriptors))
+        {
+            string serviceName = serviceType.Name;
+            bool isMultiTenantSetter =
+                serviceName.Contains("MultiTenantContextSetter", StringComparison.OrdinalIgnoreCase)
+                || serviceName.Contains("MultiTenantContextAccessor", StringComparison.OrdinalIgnoreCase)
+                || serviceName.Contains("TenantContextSetter", StringComparison.OrdinalIgnoreCase)
+                || serviceName.Contains("TenantContextAccessor", StringComparison.OrdinalIgnoreCase);
+
+            bool isWorkContextAccessor =
+                serviceName.Contains("WorkContextAccessor", StringComparison.OrdinalIgnoreCase)
+                || serviceName.Contains("WorkContextSetter", StringComparison.OrdinalIgnoreCase)
+                || serviceName.Contains("WorkContext", StringComparison.OrdinalIgnoreCase);
+
+            bool isStandardTenantSetter =
+                serviceName.Contains("TenantContext", StringComparison.OrdinalIgnoreCase)
+                || serviceName.Contains("TenantSetter", StringComparison.OrdinalIgnoreCase)
+                || serviceName.Contains("CurrentTenant", StringComparison.OrdinalIgnoreCase)
+                || serviceName.Contains("TenantAccessor", StringComparison.OrdinalIgnoreCase);
+
+            if (!isMultiTenantSetter && !isWorkContextAccessor && !isStandardTenantSetter)
+            {
+                continue;
+            }
+
+            try
+            {
+                object? service = scopeServices.GetService(serviceType);
+                if (service is null || !touchedInstances.Add(service))
+                {
+                    continue;
+                }
+
+                if (isMultiTenantSetter)
+                {
+                    if (TryPopulateMultiTenantSetter(service, resolvedTenantInfo, effectiveTenantId, effectiveTenantIdentifier, disposables))
+                    {
+                        mechanisms.Add(serviceType.Name);
+                    }
+                }
+                else if (isWorkContextAccessor)
+                {
+                    if (TryPopulateWorkContextAccessor(service, resolvedTenantInfo, effectiveTenantId, effectiveTenantIdentifier, disposables))
+                    {
+                        mechanisms.Add(serviceType.Name);
+                    }
+                }
+                else if (isStandardTenantSetter)
+                {
+                    if (TryPopulateStandardTenantContext(service, resolvedTenantInfo, effectiveTenantId, effectiveTenantIdentifier, disposables))
+                    {
+                        mechanisms.Add(serviceType.Name);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.Warn(
+                    "[StatefulCrudAttackRunner] Could not bootstrap tenant context on service '{ServiceType}': {Message}",
+                    serviceType.FullName ?? serviceType.Name,
+                    ex.Message);
+            }
+        }
+
+        return new BootstrappedTenantScope(
+            isBootstrapped: mechanisms.Count > 0,
+            tenantId: effectiveTenantId,
+            tenantIdentifier: effectiveTenantIdentifier,
+            disposables: disposables,
+            cleanupAction: cleanupAction,
+            logger: _logger);
+    }
+
+    private IEnumerable<Type> ResolveTenantStoreServiceTypes(IReadOnlyList<ServiceDescriptor> descriptors)
+    {
+        HashSet<Type> yielded = [];
+        if (descriptors.Count > 0)
+        {
+            foreach (ServiceDescriptor desc in descriptors)
+            {
+                if (desc.IsKeyedService || desc.ServiceType.IsGenericTypeDefinition || IsSystemOrMicrosoftType(desc.ServiceType))
+                {
+                    continue;
+                }
+
+                if (desc.ServiceType.Name.Contains("TenantStore", StringComparison.OrdinalIgnoreCase) &&
+                    yielded.Add(desc.ServiceType))
+                {
+                    yield return desc.ServiceType;
+                }
+            }
+
+            yield break;
+        }
+
+        foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (asm.IsDynamic)
+            {
+                continue;
+            }
+
+            string? asmName = asm.GetName().Name;
+            if (string.IsNullOrWhiteSpace(asmName) || IsExcludedTenantScanAssembly(asmName))
+            {
+                continue;
+            }
+
+            CachedTenantServiceTypes cached = TenantServiceTypeCache.GetOrAdd(
+                asm,
+                a => ScanAssemblyForTenantServiceTypes(a, _logger));
+            foreach (Type storeType in cached.StoreTypes)
+            {
+                if (yielded.Add(storeType))
+                {
+                    yield return storeType;
+                }
+            }
+        }
+    }
+
+    private IEnumerable<Type> ResolveTenantSetterServiceTypes(IReadOnlyList<ServiceDescriptor> descriptors)
+    {
+        HashSet<Type> yielded = [];
+        if (descriptors.Count > 0)
+        {
+            foreach (ServiceDescriptor desc in descriptors)
+            {
+                if (desc.IsKeyedService || desc.ServiceType.IsGenericTypeDefinition || IsSystemOrMicrosoftType(desc.ServiceType))
+                {
+                    continue;
+                }
+
+                if (IsTenantSetterOrContextTypeName(desc.ServiceType.Name) && yielded.Add(desc.ServiceType))
+                {
+                    yield return desc.ServiceType;
+                }
+            }
+
+            yield break;
+        }
+
+        foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (asm.IsDynamic)
+            {
+                continue;
+            }
+
+            string? asmName = asm.GetName().Name;
+            if (string.IsNullOrWhiteSpace(asmName) || IsExcludedTenantScanAssembly(asmName))
+            {
+                continue;
+            }
+
+            CachedTenantServiceTypes cached = TenantServiceTypeCache.GetOrAdd(
+                asm,
+                a => ScanAssemblyForTenantServiceTypes(a, _logger));
+            foreach (Type setterType in cached.SetterTypes)
+            {
+                if (yielded.Add(setterType))
+                {
+                    yield return setterType;
+                }
+            }
+        }
+    }
+
+    private static CachedTenantServiceTypes ScanAssemblyForTenantServiceTypes(
+        Assembly assembly,
+        IMLog<StatefulCrudAttackRunner>? logger)
+    {
+        HashSet<Type> stores = [];
+        HashSet<Type> setters = [];
+
+        Type[] types;
+        try
+        {
+            types = assembly.GetTypes();
+        }
+        catch (ReflectionTypeLoadException rtle)
+        {
+            types = rtle.Types.OfType<Type>().ToArray();
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Skipped scanning assembly '{Assembly}' for tenant service types: {Message}",
+                assembly.GetName().Name ?? "Unknown",
+                ex.Message);
+            return CachedTenantServiceTypes.Empty;
+        }
+
+        void Classify(Type candidate)
+        {
+            if (candidate.IsGenericTypeDefinition || IsSystemOrMicrosoftType(candidate))
+            {
+                return;
+            }
+
+            string name = candidate.Name;
+            if (name.Contains("TenantStore", StringComparison.OrdinalIgnoreCase))
+            {
+                stores.Add(candidate);
+            }
+
+            if (IsTenantSetterOrContextTypeName(name))
+            {
+                setters.Add(candidate);
+            }
+        }
+
+        foreach (Type t in types)
+        {
+            Classify(t);
+            if (!t.IsInterface && !t.IsAbstract && !t.IsGenericTypeDefinition)
+            {
+                try
+                {
+                    foreach (Type iface in t.GetInterfaces())
+                    {
+                        Classify(iface);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger?.Debug(
+                        "[StatefulCrudAttackRunner] Skipped inspecting interfaces of '{Type}' during tenant service discovery: {Message}",
+                        t.FullName ?? t.Name,
+                        ex.Message);
+                }
+            }
+        }
+
+        return new CachedTenantServiceTypes([.. stores], [.. setters]);
+    }
+
+    private static bool IsTenantSetterOrContextTypeName(string typeName) =>
+        typeName.Contains("MultiTenantContextSetter", StringComparison.OrdinalIgnoreCase)
+        || typeName.Contains("MultiTenantContextAccessor", StringComparison.OrdinalIgnoreCase)
+        || typeName.Contains("TenantContextSetter", StringComparison.OrdinalIgnoreCase)
+        || typeName.Contains("TenantContextAccessor", StringComparison.OrdinalIgnoreCase)
+        || typeName.Contains("WorkContextAccessor", StringComparison.OrdinalIgnoreCase)
+        || typeName.Contains("WorkContextSetter", StringComparison.OrdinalIgnoreCase)
+        || typeName.Contains("WorkContext", StringComparison.OrdinalIgnoreCase)
+        || typeName.Contains("TenantContext", StringComparison.OrdinalIgnoreCase)
+        || typeName.Contains("TenantSetter", StringComparison.OrdinalIgnoreCase)
+        || typeName.Contains("CurrentTenant", StringComparison.OrdinalIgnoreCase)
+        || typeName.Contains("TenantAccessor", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsSystemOrMicrosoftType(Type type)
+    {
+        string? ns = type.Namespace;
+        if (string.IsNullOrWhiteSpace(ns))
+        {
+            return false;
+        }
+
+        return ns.StartsWith("System", StringComparison.Ordinal)
+            || ns.StartsWith("Microsoft", StringComparison.Ordinal);
+    }
+
+    private static bool IsExcludedTenantScanAssembly(string assemblyName) =>
+        assemblyName.StartsWith("System", StringComparison.OrdinalIgnoreCase)
+        || assemblyName.StartsWith("Microsoft", StringComparison.OrdinalIgnoreCase)
+        || assemblyName.StartsWith("netstandard", StringComparison.OrdinalIgnoreCase)
+        || assemblyName.StartsWith("mscorlib", StringComparison.OrdinalIgnoreCase)
+        || assemblyName.StartsWith("xunit", StringComparison.OrdinalIgnoreCase)
+        || assemblyName.StartsWith("NSubstitute", StringComparison.OrdinalIgnoreCase)
+        || assemblyName.StartsWith("NuGet", StringComparison.OrdinalIgnoreCase)
+        || assemblyName.StartsWith("testhost", StringComparison.OrdinalIgnoreCase)
+        || assemblyName.StartsWith("Castle", StringComparison.OrdinalIgnoreCase);
+
+    private List<ConfiguredTenantEntry> ExtractConfiguredTenants(IConfiguration? config)
+    {
+        List<ConfiguredTenantEntry> results = [];
+        if (config is null)
+        {
+            return results;
+        }
+
+        try
+        {
+            Queue<(IConfigurationSection Section, int Depth)> queue = new();
+            foreach (IConfigurationSection root in config.GetChildren())
+            {
+                queue.Enqueue((root, 0));
+            }
+
+            while (queue.Count > 0)
+            {
+                (IConfigurationSection current, int depth) = queue.Dequeue();
+                if (depth > 6)
+                {
+                    continue;
+                }
+
+                if (string.Equals(current.Key, "Tenants", StringComparison.OrdinalIgnoreCase))
+                {
+                    foreach (IConfigurationSection child in current.GetChildren())
+                    {
+                        string? id = FirstNonEmpty(child["Id"], child["TenantId"]);
+                        string? identifier = FirstNonEmpty(
+                            child["Identifier"],
+                            child["SiteCode"],
+                            child["Code"],
+                            child["TerminalCode"],
+                            child["Name"]);
+                        if (!string.IsNullOrWhiteSpace(id) || !string.IsNullOrWhiteSpace(identifier))
+                        {
+                            results.Add(new ConfiguredTenantEntry(id, identifier));
+                        }
+                    }
+
+                    continue;
+                }
+
+                foreach (IConfigurationSection child in current.GetChildren())
+                {
+                    queue.Enqueue((child, depth + 1));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.Warn(
+                "[StatefulCrudAttackRunner] Failed scanning IConfiguration for Tenants sections: {Message}",
+                ex.Message);
+        }
+
+        return results;
+    }
+
+    private static ConfiguredTenantEntry? SelectPreferredConfigTenant(
+        IReadOnlyList<ConfiguredTenantEntry> entries,
+        string? preferred)
+    {
+        if (entries.Count == 0)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(preferred))
+        {
+            ConfiguredTenantEntry? match = entries.FirstOrDefault(e =>
+                string.Equals(e.Id, preferred, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(e.Identifier, preferred, StringComparison.OrdinalIgnoreCase));
+            if (match is not null)
+            {
+                return match;
+            }
+        }
+
+        return entries[0];
+    }
+
+    private static async Task<List<object>> QueryTenantStoreAsync(
+        object store,
+        Type registeredServiceType,
+        string[] candidateIdentifiers,
+        CancellationToken ct)
+    {
+        List<object> tenants = [];
+        Type storeType = store.GetType();
+        List<Type> searchTypes = [storeType];
+        if (!searchTypes.Contains(registeredServiceType))
+        {
+            searchTypes.Add(registeredServiceType);
+        }
+
+        foreach (Type iface in storeType.GetInterfaces())
+        {
+            if (!searchTypes.Contains(iface))
+            {
+                searchTypes.Add(iface);
+            }
+        }
+
+        MethodInfo[] allMethods = searchTypes
+            .SelectMany(static t => t.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+            .ToArray();
+
+        // Try direct identifier/id lookups first (TryGetByIdentifierAsync, TryGetAsync, GetByIdentifierAsync).
+        if (candidateIdentifiers.Length > 0)
+        {
+            MethodInfo[] lookupMethods = allMethods
+                .Where(static m =>
+                    (string.Equals(m.Name, "TryGetByIdentifierAsync", StringComparison.OrdinalIgnoreCase)
+                     || string.Equals(m.Name, "TryGetAsync", StringComparison.OrdinalIgnoreCase)
+                     || string.Equals(m.Name, "GetByIdentifierAsync", StringComparison.OrdinalIgnoreCase))
+                    && m.GetParameters().Length >= 1
+                    && m.GetParameters()[0].ParameterType == typeof(string)
+                    && (m.GetParameters().Length == 1
+                        || (m.GetParameters().Length == 2 && m.GetParameters()[1].ParameterType == typeof(CancellationToken))))
+                .ToArray();
+
+            foreach (MethodInfo lookup in lookupMethods)
+            {
+                foreach (string idCandidate in candidateIdentifiers)
+                {
+                    object?[] args = lookup.GetParameters().Length == 2
+                        ? [idCandidate, ct]
+                        : [idCandidate];
+                    object? raw = await AwaitMaybeAsyncResultAsync(lookup.Invoke(store, args), ct);
+                    if (raw is not null)
+                    {
+                        tenants.Add(raw);
+                        return tenants;
+                    }
+                }
+            }
+        }
+
+        // Fallback: GetAllAsync() / GetAllAsync(CancellationToken).
+        MethodInfo? getAll = allMethods.FirstOrDefault(static m =>
+            string.Equals(m.Name, "GetAllAsync", StringComparison.OrdinalIgnoreCase)
+            && (m.GetParameters().Length == 0
+                || (m.GetParameters().Length == 1 && m.GetParameters()[0].ParameterType == typeof(CancellationToken))));
+
+        if (getAll is not null)
+        {
+            object?[] args = getAll.GetParameters().Length == 1 ? [ct] : [];
+            object? raw = await AwaitMaybeAsyncResultAsync(getAll.Invoke(store, args), ct);
+            if (raw is System.Collections.IEnumerable enumerable and not string)
+            {
+                foreach (object? item in enumerable)
+                {
+                    if (item is not null)
+                    {
+                        tenants.Add(item);
+                    }
+                }
+            }
+        }
+
+        return tenants;
+    }
+
+    private static async Task<object?> AwaitMaybeAsyncResultAsync(object? result, CancellationToken ct)
+    {
+        if (result is null)
+        {
+            return null;
+        }
+
+        if (result is Task task)
+        {
+            await task.WaitAsync(ct);
+            PropertyInfo? resultProp = task.GetType().GetProperty("Result", BindingFlags.Public | BindingFlags.Instance);
+            return resultProp?.GetValue(task);
+        }
+
+        Type resultType = result.GetType();
+        if (resultType.IsGenericType && resultType.GetGenericTypeDefinition() == typeof(ValueTask<>))
+        {
+            MethodInfo? asTask = resultType.GetMethod("AsTask", Type.EmptyTypes);
+            if (asTask?.Invoke(result, null) is Task valueAsTask)
+            {
+                await valueAsTask.WaitAsync(ct);
+                PropertyInfo? resultProp = valueAsTask.GetType().GetProperty("Result", BindingFlags.Public | BindingFlags.Instance);
+                return resultProp?.GetValue(valueAsTask);
+            }
+        }
+
+        return result;
+    }
+
+    private static object? SelectPreferredTenantObject(IReadOnlyList<object> tenants, string[] candidateIdentifiers)
+    {
+        if (tenants.Count == 0)
+        {
+            return null;
+        }
+
+        foreach (string preferred in candidateIdentifiers)
+        {
+            foreach (object candidate in tenants)
+            {
+                (string? id, string? identifier) = ExtractTenantIdentity(candidate);
+                if (string.Equals(id, preferred, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(identifier, preferred, StringComparison.OrdinalIgnoreCase))
+                {
+                    return candidate;
+                }
+            }
+        }
+
+        return tenants[0];
+    }
+
+    private static (string? TenantId, string? TenantIdentifier) ExtractTenantIdentity(object tenantInfo)
+    {
+        Type type = tenantInfo.GetType();
+        string? id = ReadTenantStringProperty(tenantInfo, type, "Id", "TenantId");
+        string? identifier = ReadTenantStringProperty(tenantInfo, type, "Identifier", "SiteCode", "Code", "TerminalCode", "Name");
+        return (id, identifier);
+    }
+
+    private static string? ReadTenantStringProperty(object instance, Type type, params string[] names)
+    {
+        foreach (string name in names)
+        {
+            PropertyInfo? prop = type.GetProperty(name, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+            if (prop is null || !prop.CanRead || prop.GetIndexParameters().Length > 0)
+            {
+                continue;
+            }
+
+            object? val = prop.GetValue(instance);
+            if (val is string s && !string.IsNullOrWhiteSpace(s))
+            {
+                return s.Trim();
+            }
+
+            if (val is Guid g && g != Guid.Empty)
+            {
+                return g.ToString("D");
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<object?> TryInvokeResolveTenantExtensionAsync(
+        IServiceProvider scopeServices,
+        string tenantIdentifier,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(tenantIdentifier))
+        {
+            return null;
+        }
+
+        foreach (CachedTenantExtensions cached in GetCachedTenantExtensions())
+        {
+            foreach (MethodInfo method in cached.ResolveTenantMethods)
+            {
+                if (method.IsGenericMethodDefinition)
+                {
+                    continue;
+                }
+
+                ParameterInfo[] ps = method.GetParameters();
+                object?[] args = ps.Length == 3
+                    ? [scopeServices, tenantIdentifier, ct]
+                    : [scopeServices, tenantIdentifier];
+
+                try
+                {
+                    object? raw = await AwaitMaybeAsyncResultAsync(method.Invoke(null, args), ct);
+                    if (raw is not null)
+                    {
+                        return raw;
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger?.Warn(
+                        "[StatefulCrudAttackRunner] ResolveTenantAsync extension '{Type}.{Method}' failed for '{Identifier}': {Message}",
+                        method.DeclaringType?.FullName ?? "Unknown",
+                        method.Name,
+                        tenantIdentifier,
+                        ex.Message);
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private bool TryInvokeApplyTenantExtension(
+        IServiceProvider scopeServices,
+        object tenantInfo,
+        out Action? clearAction)
+    {
+        clearAction = null;
+        Type tenantInfoType = tenantInfo.GetType();
+
+        foreach (CachedTenantExtensions cached in GetCachedTenantExtensions())
+        {
+            foreach (MethodInfo rawMethod in cached.ApplyTenantMethods)
+            {
+                MethodInfo method = rawMethod;
+                ParameterInfo[] ps = rawMethod.GetParameters();
+                if (ps.Length != 2 || ps[0].ParameterType != typeof(IServiceProvider))
+                {
+                    continue;
+                }
+
+                if (rawMethod.IsGenericMethodDefinition)
+                {
+                    if (rawMethod.GetGenericArguments().Length != 1)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        method = rawMethod.MakeGenericMethod(tenantInfoType);
+                        ps = method.GetParameters();
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.Warn(
+                            "[StatefulCrudAttackRunner] Could not specialize generic ApplyTenant '{Type}.{Method}': {Message}",
+                            rawMethod.DeclaringType?.FullName ?? "Unknown",
+                            rawMethod.Name,
+                            ex.Message);
+                        continue;
+                    }
+                }
+
+                if (!ps[1].ParameterType.IsAssignableFrom(tenantInfoType))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    object? ret = method.Invoke(null, [scopeServices, tenantInfo]);
+                    bool applied = ret is not bool b || b;
+                    if (applied)
+                    {
+                        MethodInfo? clearMethod = cached.ClearTenantMethods.FirstOrDefault(m =>
+                            m.DeclaringType == rawMethod.DeclaringType)
+                            ?? cached.ClearTenantMethods.FirstOrDefault();
+
+                        if (clearMethod is not null)
+                        {
+                            clearAction = () =>
+                            {
+                                try
+                                {
+                                    clearMethod.Invoke(null, [scopeServices]);
+                                }
+                                catch (Exception clearEx)
+                                {
+                                    _logger?.Warn(
+                                        "[StatefulCrudAttackRunner] ClearTenant cleanup failed: {Message}",
+                                        clearEx.Message);
+                                }
+                            };
+                        }
+
+                        return true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger?.Warn(
+                        "[StatefulCrudAttackRunner] ApplyTenant extension '{Type}.{Method}' failed: {Message}",
+                        rawMethod.DeclaringType?.FullName ?? "Unknown",
+                        rawMethod.Name,
+                        ex.Message);
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private IEnumerable<CachedTenantExtensions> GetCachedTenantExtensions()
+    {
+        foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (asm.IsDynamic)
+            {
+                continue;
+            }
+
+            string? asmName = asm.GetName().Name;
+            if (string.IsNullOrWhiteSpace(asmName) || IsExcludedTenantScanAssembly(asmName))
+            {
+                continue;
+            }
+
+            CachedTenantExtensions entry = TenantExtensionMethodCache.GetOrAdd(
+                asm,
+                a => ScanAssemblyForTenantExtensions(a, _logger));
+            if (entry.HasAny)
+            {
+                yield return entry;
+            }
+        }
+    }
+
+    private static CachedTenantExtensions ScanAssemblyForTenantExtensions(
+        Assembly assembly,
+        IMLog<StatefulCrudAttackRunner>? logger)
+    {
+        List<MethodInfo> resolveMethods = [];
+        List<MethodInfo> applyMethods = [];
+        List<MethodInfo> clearMethods = [];
+
+        IEnumerable<Type> exportedTypes;
+        try
+        {
+            exportedTypes = assembly.GetExportedTypes();
+        }
+        catch (ReflectionTypeLoadException rtle)
+        {
+            exportedTypes = rtle.Types.OfType<Type>().Where(static t => t.IsPublic);
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Skipped scanning assembly '{Assembly}' for tenant extension methods: {Message}",
+                assembly.GetName().Name ?? "Unknown",
+                ex.Message);
+            return CachedTenantExtensions.Empty;
+        }
+
+        foreach (Type type in exportedTypes)
+        {
+            if (!type.IsAbstract || !type.IsSealed)
+            {
+                continue;
+            }
+
+            MethodInfo[] methods;
+            try
+            {
+                methods = type.GetMethods(BindingFlags.Public | BindingFlags.Static);
+            }
+            catch (Exception ex)
+            {
+                logger?.Debug(
+                    "[StatefulCrudAttackRunner] Skipped inspecting static methods on '{Type}' for tenant extensions: {Message}",
+                    type.FullName ?? type.Name,
+                    ex.Message);
+                continue;
+            }
+
+            foreach (MethodInfo method in methods)
+            {
+                ParameterInfo[] ps = method.GetParameters();
+                if (ps.Length == 0 || ps[0].ParameterType != typeof(IServiceProvider))
+                {
+                    continue;
+                }
+
+                if (string.Equals(method.Name, "ResolveTenantAsync", StringComparison.Ordinal)
+                    && ((ps.Length == 2 && ps[1].ParameterType == typeof(string))
+                        || (ps.Length == 3 && ps[1].ParameterType == typeof(string) && ps[2].ParameterType == typeof(CancellationToken))))
+                {
+                    resolveMethods.Add(method);
+                }
+                else if (string.Equals(method.Name, "ApplyTenant", StringComparison.Ordinal)
+                    && ps.Length == 2
+                    && !ps[1].ParameterType.IsPrimitive
+                    && ps[1].ParameterType != typeof(string))
+                {
+                    applyMethods.Add(method);
+                }
+                else if (string.Equals(method.Name, "ClearTenant", StringComparison.Ordinal)
+                    && ps.Length == 1)
+                {
+                    clearMethods.Add(method);
+                }
+            }
+        }
+
+        return resolveMethods.Count == 0 && applyMethods.Count == 0 && clearMethods.Count == 0
+            ? CachedTenantExtensions.Empty
+            : new CachedTenantExtensions(resolveMethods, applyMethods, clearMethods);
+    }
+
+    private bool TryPopulateMultiTenantSetter(
+        object setter,
+        object? tenantInfo,
+        string? tenantId,
+        string? tenantIdentifier,
+        List<IDisposable> disposables)
+    {
+        Type setterType = setter.GetType();
+        bool changed = false;
+
+        foreach (string propName in new[] { "MultiTenantContext", "TenantContext", "Current" })
+        {
+            PropertyInfo? prop = setterType.GetProperty(propName, BindingFlags.Public | BindingFlags.Instance);
+            if (prop is null || !prop.CanWrite || prop.SetMethod?.IsPublic != true)
+            {
+                continue;
+            }
+
+            if (prop.CanRead && HasPopulatedTenantProperty(prop.GetValue(setter)))
+            {
+                return true;
+            }
+
+            object? contextInstance = CreateMultiTenantContextInstance(prop.PropertyType, setterType.Assembly, tenantInfo, tenantId, tenantIdentifier);
+            if (contextInstance is not null)
+            {
+                prop.SetValue(setter, contextInstance);
+                changed = true;
+            }
+        }
+
+        foreach (MethodInfo method in setterType.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (method.IsSpecialName || method.IsGenericMethod)
+            {
+                continue;
+            }
+
+            if (!string.Equals(method.Name, "SetTenant", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(method.Name, "SetMultiTenantContext", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(method.Name, "SetContext", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(method.Name, "ApplyTenant", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(method.Name, "SetTenantId", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(method.Name, "SetCurrentTenant", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(method.Name, "Change", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            ParameterInfo[] ps = method.GetParameters();
+            if (ps.Length != 1)
+            {
+                continue;
+            }
+
+            Type paramType = ps[0].ParameterType;
+            object? arg = null;
+            if (paramType == typeof(string) && !string.IsNullOrWhiteSpace(FirstNonEmpty(tenantId, tenantIdentifier)))
+            {
+                arg = FirstNonEmpty(tenantId, tenantIdentifier);
+            }
+            else if (tenantInfo is not null && paramType.IsAssignableFrom(tenantInfo.GetType()))
+            {
+                arg = tenantInfo;
+            }
+            else if (!paramType.IsPrimitive && paramType != typeof(string))
+            {
+                arg = CreateMultiTenantContextInstance(paramType, setterType.Assembly, tenantInfo, tenantId, tenantIdentifier);
+            }
+
+            if (arg is not null)
+            {
+                object? ret = method.Invoke(setter, [arg]);
+                if (ret is IDisposable disp)
+                {
+                    disposables.Add(disp);
+                }
+
+                changed = true;
+            }
+        }
+
+        if (!changed)
+        {
+            changed = TryPopulateStandardTenantContext(setter, tenantInfo, tenantId, tenantIdentifier, disposables);
+        }
+
+        return changed;
+    }
+
+    private bool TryPopulateWorkContextAccessor(
+        object accessor,
+        object? tenantInfo,
+        string? tenantId,
+        string? tenantIdentifier,
+        List<IDisposable> disposables)
+    {
+        if (string.IsNullOrWhiteSpace(tenantId) && string.IsNullOrWhiteSpace(tenantIdentifier) && tenantInfo is null)
+        {
+            return false;
+        }
+
+        Type accessorType = accessor.GetType();
+        foreach (string propName in new[] { "WorkContext", "Current" })
+        {
+            PropertyInfo? prop = accessorType.GetProperty(propName, BindingFlags.Public | BindingFlags.Instance);
+            if (prop is null)
+            {
+                continue;
+            }
+
+            object? existing = prop.CanRead ? prop.GetValue(accessor) : null;
+            if (HasPopulatedTenantProperty(existing))
+            {
+                return true;
+            }
+
+            if (prop.CanWrite && prop.SetMethod?.IsPublic == true)
+            {
+                object? workCtx = CreateWorkContextInstance(prop.PropertyType, accessorType.Assembly, tenantInfo, tenantId, tenantIdentifier);
+                if (workCtx is not null)
+                {
+                    prop.SetValue(accessor, workCtx);
+                    return true;
+                }
+            }
+        }
+
+        foreach (MethodInfo method in accessorType.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (method.IsSpecialName || method.IsGenericMethod || method.GetParameters().Length != 1)
+            {
+                continue;
+            }
+
+            if (!string.Equals(method.Name, "SetWorkContext", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(method.Name, "SetCurrent", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(method.Name, "SetTenant", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            Type paramType = method.GetParameters()[0].ParameterType;
+            object? arg = paramType == typeof(string)
+                ? FirstNonEmpty(tenantId, tenantIdentifier)
+                : (tenantInfo is not null && paramType.IsAssignableFrom(tenantInfo.GetType())
+                    ? tenantInfo
+                    : CreateWorkContextInstance(paramType, accessorType.Assembly, tenantInfo, tenantId, tenantIdentifier));
+
+            if (arg is not null)
+            {
+                object? ret = method.Invoke(accessor, [arg]);
+                if (ret is IDisposable disp)
+                {
+                    disposables.Add(disp);
+                }
+
+                return true;
+            }
+        }
+
+        return TryPopulateStandardTenantContext(accessor, tenantInfo, tenantId, tenantIdentifier, disposables);
+    }
+
+    private static bool TryPopulateStandardTenantContext(
+        object service,
+        object? tenantInfo,
+        string? tenantId,
+        string? tenantIdentifier,
+        List<IDisposable> disposables)
+    {
+        if (string.IsNullOrWhiteSpace(tenantId) && string.IsNullOrWhiteSpace(tenantIdentifier) && tenantInfo is null)
+        {
+            return false;
+        }
+
+        Type serviceType = service.GetType();
+        bool changed = false;
+
+        foreach (MethodInfo method in serviceType.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (method.IsSpecialName || method.IsGenericMethod)
+            {
+                continue;
+            }
+
+            if (!string.Equals(method.Name, "SetTenant", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(method.Name, "SetTenantId", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(method.Name, "SetCurrentTenant", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(method.Name, "ApplyTenant", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(method.Name, "Change", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            ParameterInfo[] ps = method.GetParameters();
+            if (ps.Length == 1 && ps[0].ParameterType == typeof(string) && !string.IsNullOrWhiteSpace(FirstNonEmpty(tenantId, tenantIdentifier)))
+            {
+                object? ret = method.Invoke(service, [FirstNonEmpty(tenantId, tenantIdentifier)]);
+                if (ret is IDisposable disp)
+                {
+                    disposables.Add(disp);
+                }
+
+                changed = true;
+            }
+            else if (ps.Length == 1 && tenantInfo is not null && ps[0].ParameterType.IsAssignableFrom(tenantInfo.GetType()))
+            {
+                object? ret = method.Invoke(service, [tenantInfo]);
+                if (ret is IDisposable disp)
+                {
+                    disposables.Add(disp);
+                }
+
+                changed = true;
+            }
+        }
+
+        if (tenantInfo is not null)
+        {
+            PropertyInfo? tenantInfoProp = serviceType.GetProperty("TenantInfo", BindingFlags.Public | BindingFlags.Instance);
+            if (tenantInfoProp is not null
+                && tenantInfoProp.CanWrite
+                && tenantInfoProp.SetMethod?.IsPublic == true
+                && tenantInfoProp.PropertyType.IsAssignableFrom(tenantInfo.GetType()))
+            {
+                tenantInfoProp.SetValue(service, tenantInfo);
+                changed = true;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(tenantId))
+        {
+            foreach (string propName in new[] { "TenantId", "CurrentTenantId" })
+            {
+                PropertyInfo? prop = serviceType.GetProperty(propName, BindingFlags.Public | BindingFlags.Instance);
+                if (prop is not null && prop.CanWrite && prop.SetMethod?.IsPublic == true && prop.PropertyType == typeof(string))
+                {
+                    prop.SetValue(service, tenantId);
+                    changed = true;
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(tenantIdentifier))
+        {
+            foreach (string propName in new[] { "TenantIdentifier", "SiteCode", "TerminalCode" })
+            {
+                PropertyInfo? prop = serviceType.GetProperty(propName, BindingFlags.Public | BindingFlags.Instance);
+                if (prop is not null && prop.CanWrite && prop.SetMethod?.IsPublic == true && prop.PropertyType == typeof(string))
+                {
+                    prop.SetValue(service, tenantIdentifier);
+                    changed = true;
+                }
+            }
+        }
+
+        return changed;
+    }
+
+    private static bool HasPopulatedTenantProperty(object? container)
+    {
+        if (container is null)
+        {
+            return false;
+        }
+
+        Type t = container.GetType();
+        foreach (string name in new[] { "TenantInfo", "Tenant" })
+        {
+            PropertyInfo? prop = t.GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+            if (prop is not null && prop.CanRead && prop.GetValue(container) is not null)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private object? CreateMultiTenantContextInstance(
+        Type targetType,
+        Assembly setterAssembly,
+        object? tenantInfo,
+        string? tenantId,
+        string? tenantIdentifier)
+    {
+        Type? concreteType = FindConcreteTenantContextType(targetType, setterAssembly, tenantInfo?.GetType());
+        if (concreteType is not null)
+        {
+            object? instance = InstantiateTenantContextWithTenant(concreteType, tenantInfo);
+            if (instance is not null)
+            {
+                SetTenantPropertyIfWritable(instance, "TenantInfo", tenantInfo);
+                SetTenantPropertyIfWritable(instance, "TenantId", tenantId);
+                SetTenantPropertyIfWritable(instance, "Identifier", tenantIdentifier);
+                return instance;
+            }
+        }
+
+        if (targetType.IsInterface)
+        {
+            return TenantBootstrapDispatchProxy.Create(targetType, tenantInfo, tenantId, tenantIdentifier);
+        }
+
+        return null;
+    }
+
+    private object? CreateWorkContextInstance(
+        Type targetType,
+        Assembly accessorAssembly,
+        object? tenantInfo,
+        string? tenantId,
+        string? tenantIdentifier)
+    {
+        if (targetType.IsInterface)
+        {
+            return TenantBootstrapDispatchProxy.Create(targetType, tenantInfo, tenantId, tenantIdentifier);
+        }
+
+        Type? concreteType = FindConcreteTenantContextType(targetType, accessorAssembly, tenantInfo?.GetType());
+        if (concreteType is not null)
+        {
+            object? instance = InstantiateTenantContextWithTenant(concreteType, tenantInfo);
+            if (instance is not null)
+            {
+                PropertyInfo? tenantProp = concreteType.GetProperty("Tenant", BindingFlags.Public | BindingFlags.Instance);
+                if (tenantProp is not null && tenantProp.CanWrite && tenantProp.SetMethod?.IsPublic == true)
+                {
+                    object? tenantVal = tenantInfo is not null && tenantProp.PropertyType.IsAssignableFrom(tenantInfo.GetType())
+                        ? tenantInfo
+                        : (tenantProp.PropertyType.IsInterface
+                            ? TenantBootstrapDispatchProxy.Create(tenantProp.PropertyType, tenantInfo, tenantId, tenantIdentifier)
+                            : null);
+                    if (tenantVal is not null)
+                    {
+                        tenantProp.SetValue(instance, tenantVal);
+                    }
+                }
+
+                SetTenantPropertyIfWritable(instance, "TenantId", tenantId);
+                SetTenantPropertyIfWritable(instance, "SiteCode", tenantIdentifier);
+                return instance;
+            }
+        }
+
+        return null;
+    }
+
+    private Type? FindConcreteTenantContextType(Type targetType, Assembly preferredAssembly, Type? tenantInfoType)
+    {
+        if (!targetType.IsAbstract && !targetType.IsInterface && !targetType.IsGenericTypeDefinition)
+        {
+            return targetType;
+        }
+
+        HashSet<Assembly> assemblies = [targetType.Assembly, preferredAssembly];
+        if (tenantInfoType is not null)
+        {
+            assemblies.Add(tenantInfoType.Assembly);
+        }
+
+        foreach (Assembly asm in assemblies)
+        {
+            Type[] types;
+            try
+            {
+                types = asm.GetTypes();
+            }
+            catch (Exception ex)
+            {
+                _logger?.Warn(
+                    "[StatefulCrudAttackRunner] Could not enumerate types in assembly '{Assembly}' during tenant bootstrap: {Message}",
+                    asm.GetName().Name ?? "Unknown",
+                    ex.Message);
+                continue;
+            }
+
+            foreach (Type candidate in types)
+            {
+                if (candidate.IsAbstract || candidate.IsInterface)
+                {
+                    continue;
+                }
+
+                if (!candidate.IsGenericTypeDefinition && targetType.IsAssignableFrom(candidate))
+                {
+                    return candidate;
+                }
+
+                if (candidate.IsGenericTypeDefinition
+                    && tenantInfoType is not null
+                    && candidate.GetGenericArguments().Length == 1)
+                {
+                    try
+                    {
+                        Type closed = candidate.MakeGenericType(tenantInfoType);
+                        if (targetType.IsAssignableFrom(closed))
+                        {
+                            return closed;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.Warn(
+                            "[StatefulCrudAttackRunner] Could not close generic tenant context '{Type}' with '{Arg}': {Message}",
+                            candidate.FullName ?? candidate.Name,
+                            tenantInfoType.FullName ?? tenantInfoType.Name,
+                            ex.Message);
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private object? InstantiateTenantContextWithTenant(Type concreteType, object? tenantInfo)
+    {
+        try
+        {
+            if (tenantInfo is not null)
+            {
+                ConstructorInfo? tenantCtor = concreteType
+                    .GetConstructors(BindingFlags.Public | BindingFlags.Instance)
+                    .FirstOrDefault(c =>
+                        c.GetParameters().Length == 1
+                        && c.GetParameters()[0].ParameterType.IsAssignableFrom(tenantInfo.GetType()));
+                if (tenantCtor is not null)
+                {
+                    return tenantCtor.Invoke([tenantInfo]);
+                }
+            }
+
+            ConstructorInfo? emptyCtor = concreteType.GetConstructor(Type.EmptyTypes);
+            return emptyCtor?.Invoke(null);
+        }
+        catch (Exception ex)
+        {
+            _logger?.Warn(
+                "[StatefulCrudAttackRunner] Could not instantiate tenant context '{Type}': {Message}",
+                concreteType.FullName ?? concreteType.Name,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private static void SetTenantPropertyIfWritable(object instance, string propertyName, object? value)
+    {
+        if (value is null)
+        {
+            return;
+        }
+
+        PropertyInfo? prop = instance.GetType().GetProperty(propertyName, BindingFlags.Public | BindingFlags.Instance);
+        if (prop is not null
+            && prop.CanWrite
+            && prop.SetMethod?.IsPublic == true
+            && prop.PropertyType.IsAssignableFrom(value.GetType()))
+        {
+            prop.SetValue(instance, value);
+        }
+    }
+
+    /// <summary>
+    /// Pure-BCL <see cref="DispatchProxy"/> implementing generic multi-tenant or work-context interfaces
+    /// without referencing third-party multi-tenancy packages.
+    /// </summary>
+    public class TenantBootstrapDispatchProxy : DispatchProxy
+    {
+        private object? _tenantInfo;
+        private string? _tenantId;
+        private string? _tenantIdentifier;
+
+        internal static object? Create(Type targetInterface, object? tenantInfo, string? tenantId, string? tenantIdentifier)
+        {
+            MethodInfo? rawCreate = typeof(DispatchProxy).GetMethod(nameof(Create), Type.EmptyTypes);
+            if (rawCreate is null)
+            {
+                return null;
+            }
+
+            MethodInfo createMethod = rawCreate.MakeGenericMethod(targetInterface, typeof(TenantBootstrapDispatchProxy));
+            object? proxy = createMethod.Invoke(null, null);
+            if (proxy is not TenantBootstrapDispatchProxy typed)
+            {
+                return null;
+            }
+
+            typed._tenantInfo = tenantInfo;
+            typed._tenantId = tenantId;
+            typed._tenantIdentifier = tenantIdentifier;
+            return proxy;
+        }
+
+        /// <inheritdoc />
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod is null)
+            {
+                return null;
+            }
+
+            string name = targetMethod.Name;
+            Type returnType = targetMethod.ReturnType;
+
+            if (string.Equals(name, "get_TenantInfo", StringComparison.Ordinal)
+                || string.Equals(name, "get_Tenant", StringComparison.Ordinal))
+            {
+                if (_tenantInfo is not null && returnType.IsAssignableFrom(_tenantInfo.GetType()))
+                {
+                    return _tenantInfo;
+                }
+
+                if (returnType.IsInterface)
+                {
+                    return Create(returnType, _tenantInfo, _tenantId, _tenantIdentifier);
+                }
+            }
+
+            if (string.Equals(name, "get_User", StringComparison.Ordinal) && returnType.IsInterface)
+            {
+                return Create(returnType, _tenantInfo, _tenantId, _tenantIdentifier);
+            }
+
+            if (returnType == typeof(string))
+            {
+                if (string.Equals(name, "get_SiteCode", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(name, "get_Identifier", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(name, "get_Code", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(name, "get_TerminalCode", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(name, "get_Name", StringComparison.OrdinalIgnoreCase))
+                {
+                    return _tenantIdentifier ?? _tenantId ?? "tenant-a";
+                }
+
+                if (string.Equals(name, "get_TenantId", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(name, "get_Id", StringComparison.OrdinalIgnoreCase))
+                {
+                    return _tenantId ?? _tenantIdentifier ?? "tenant-a";
+                }
+
+                if (string.Equals(name, "get_UserIdentifier", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(name, "get_UserId", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "security-audit-owner";
+                }
+            }
+
+            if (returnType == typeof(bool) &&
+                (string.Equals(name, "get_HasResolvedTenant", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(name, "get_IsResolved", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            return returnType.IsValueType ? Activator.CreateInstance(returnType) : null;
+        }
+    }
+
     private sealed class RunTrackingState
     {
         public MApiSecurityGraph? Graph { get; set; }
+
+        public IReadOnlyList<ServiceDescriptor> ServiceDescriptors { get; set; } = [];
 
         public Dictionary<string, string> SeededIds { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -6306,7 +8613,10 @@ public sealed class StatefulCrudAttackRunner
         string? ResponseBody,
         string? AppliedHeaders,
         SecurityAuthEnvelope? Envelope,
-        IReadOnlyCollection<string> ExecutedWriteSqlCommands);
+        IReadOnlyCollection<string> ExecutedWriteSqlCommands,
+        string? ProbeCorrelationId = null,
+        string? ResolvedRoute = null,
+        string? EndpointId = null);
 
     private static readonly Lazy<PropertyInfo?> VirtualGrpcGlobalCountProperty = new(static () =>
     {
@@ -6346,7 +8656,9 @@ public sealed class StatefulCrudAttackRunner
         SecurityAuthEnvelope? Envelope = null,
         string? AppliedHeaders = null,
         bool HitVirtualGrpcDownstream = false,
-        string? TargetEntityId = null)
+        string? TargetEntityId = null,
+        string? ProbeCorrelationId = null,
+        string? ResolvedRoute = null)
     {
         public static ProbeExecutionOutcome Skipped() =>
             new(null, null, null, [], WasSkipped: true);

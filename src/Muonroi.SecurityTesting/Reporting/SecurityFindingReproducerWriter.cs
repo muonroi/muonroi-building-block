@@ -2718,27 +2718,37 @@ public sealed class SecurityFindingReproducerWriter
         string? rawDbMaxLength = ExtractEvidenceToken(evidence, "DbMaxLength=");
         bool hasDbMaxLength = int.TryParse(rawDbMaxLength, NumberStyles.Integer, CultureInfo.InvariantCulture, out int dbMaxLength)
             && dbMaxLength > 0;
-        bool isTruncationFinding = hasDbMaxLength
-            || evidence.Contains("DomainTruncationDetected=True", StringComparison.OrdinalIgnoreCase)
-            || (finding.Message?.Contains("truncat", StringComparison.OrdinalIgnoreCase) ?? false);
+        bool isSilentDomainTruncation = evidence.Contains("DomainTruncationDetected=True", StringComparison.OrdinalIgnoreCase)
+            || (finding.Message?.Contains("Silent data truncation", StringComparison.OrdinalIgnoreCase) ?? false)
+            || (finding.Message?.Contains("truncates value before persistence", StringComparison.OrdinalIgnoreCase) ?? false);
 
-        if (!isTruncationFinding)
+        if (!isSilentDomainTruncation && !hasDbMaxLength)
         {
             return (null, null);
         }
 
         string? propName = ResolveMsec003PropertyName(finding, endpoint, evidence);
-        string fieldLabel = !string.IsNullOrWhiteSpace(propName) ? ToCamelCase(propName) : "target field";
-        string followUpUrl = string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
-            ? $"{url.TrimEnd('/')}/<created-id>"
-            : url;
-        string limitClause = hasDbMaxLength
-            ? $"truncated to {dbMaxLength.ToString(CultureInfo.InvariantCulture)} chars (DB column max length)"
-            : "silently truncated in storage";
+        if (isSilentDomainTruncation)
+        {
+            string fieldLabel = !string.IsNullOrWhiteSpace(propName) ? ToCamelCase(propName) : "target field";
+            string followUpUrl = string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
+                ? $"{url.TrimEnd('/')}/<created-id>"
+                : url;
+            string limitClause = hasDbMaxLength
+                ? $"truncated to {dbMaxLength.ToString(CultureInfo.InvariantCulture)} chars (DB column max length)"
+                : "silently truncated in storage";
 
-        string httpComment = $"# Follow-up verification: GET {followUpUrl} and inspect '{fieldLabel}' to observe persisted value {limitClause}.";
-        string curlComment = $"# Follow-up verification: curl -i -X GET {EscapeBashSingleQuoted(followUpUrl)}  # inspect '{fieldLabel}' to observe value {limitClause}";
-        return (httpComment, curlComment);
+            string httpComment = $"# Follow-up verification: GET {followUpUrl} and inspect '{fieldLabel}' to observe persisted value {limitClause}.";
+            string curlComment = $"# Follow-up verification: curl -i -X GET {EscapeBashSingleQuoted(followUpUrl)}  # inspect '{fieldLabel}' to observe value {limitClause}";
+            return (httpComment, curlComment);
+        }
+
+        string? dbColumn = ExtractEvidenceToken(evidence, "DbColumn=");
+        string columnLabel = !string.IsNullOrWhiteSpace(dbColumn)
+            ? dbColumn
+            : (!string.IsNullOrWhiteSpace(propName) ? propName : "target column");
+        string expectedComment = $"# Expected result: HTTP 500 Internal Server Error (SQL string/binary truncation on column '{columnLabel}' when value exceeds DB max length {dbMaxLength.ToString(CultureInfo.InvariantCulture)})";
+        return (expectedComment, expectedComment);
     }
 
     private sealed record ReproducerRequestSpec(
