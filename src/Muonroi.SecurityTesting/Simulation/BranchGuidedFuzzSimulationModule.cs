@@ -111,20 +111,30 @@ public sealed class BranchGuidedFuzzSimulationModule(
                     break;
                 }
 
-                long virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
+                long virtualGrpcBefore = 0L;
+                bool sendAttempted = false;
                 try
                 {
-                    int outboundBefore = GetOutboundHttpCount(context.HostContext);
                     string probeId = MiddlewareLifecycleProbe.CreateProbeId();
                     using HttpRequestMessage request = await BuildRequestAsync(context, endpoint, plan, cancellationToken)
                         .ConfigureAwait(false);
                     request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
 
+                    // Snapshot outbound/virtual gRPC counters strictly around the probe request itself (after
+                    // BuildRequestAsync/AuthenticateAsync completes) so auth setup calls cannot pollute the delta.
+                    int outboundBefore = GetOutboundHttpCount(context.HostContext);
+                    virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
+                    sendAttempted = true;
+
                     using HttpResponseMessage response = await context.Client
                         .SendAsync(request, cancellationToken)
                         .ConfigureAwait(false);
                     bool triggeredSandboxOutboundBlock = GetOutboundHttpCount(context.HostContext) > outboundBefore;
-                    bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext) > virtualGrpcBefore;
+                    long virtualGrpcAfter = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
+                    bool hitVirtualGrpc = virtualGrpcAfter > virtualGrpcBefore;
+                    IReadOnlyList<Mesh.CapturedGrpcCallRecord> interceptedGrpcCalls = hitVirtualGrpc
+                        ? RuntimeFailureClassifier.GetVirtualGrpcCallsSince(context.HostContext, virtualGrpcBefore)
+                        : [];
 
                     probesExecuted++;
                     int statusCode = (int)response.StatusCode;
@@ -145,7 +155,12 @@ public sealed class BranchGuidedFuzzSimulationModule(
                         bool isDownstreamSandboxFault = isUnhandled5xx && triggeredSandboxOutboundBlock && !leaksTrace;
                         bool isVirtualDownstreamArtifact = !isDownstreamSandboxFault
                             && !leaksTrace
-                            && RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(hitVirtualGrpc, statusCode, responseBody, probeDiagnostics);
+                            && RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(
+                                hitVirtualGrpc,
+                                statusCode,
+                                responseBody,
+                                probeDiagnostics,
+                                interceptedGrpcCalls);
                         string? missingObject = null;
                         bool isSchemaGap = !isDownstreamSandboxFault
                             && !isVirtualDownstreamArtifact
@@ -251,9 +266,18 @@ public sealed class BranchGuidedFuzzSimulationModule(
 
                     if (reportedEndpoints.Add(endpoint.EndpointId))
                     {
-                        bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext) > virtualGrpcBefore;
+                        bool hitVirtualGrpc = sendAttempted
+                            && RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext) > virtualGrpcBefore;
+                        IReadOnlyList<Mesh.CapturedGrpcCallRecord> interceptedGrpcCalls = hitVirtualGrpc
+                            ? RuntimeFailureClassifier.GetVirtualGrpcCallsSince(context.HostContext, virtualGrpcBefore)
+                            : [];
                         string exText = RuntimeFailureClassifier.CollectExceptionChainText(ex);
-                        bool isVirtualDownstreamArtifact = RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(hitVirtualGrpc, 500, null, exText);
+                        bool isVirtualDownstreamArtifact = RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(
+                            hitVirtualGrpc,
+                            500,
+                            null,
+                            exText,
+                            interceptedGrpcCalls);
                         bool isDownstreamUnavailable = !isVirtualDownstreamArtifact
                             && RuntimeFailureClassifier.IsDownstreamUnavailable(500, null, exText);
                         string? missingObject = null;

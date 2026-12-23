@@ -38,11 +38,14 @@ public sealed class AsyncAndGrpcSecuritySimulationTests
         SecurityAuditOrchestrator orchestrator = new();
         MSecurityAuditReport report = await orchestrator.RunAuditAsync(factory, factory.SecurityOptions);
 
-        // 1. Vulnerable unauthenticated gRPC method must trigger MSEC309 Critical
+        // 1. Vulnerable unauthenticated gRPC method on in-process TestServer must trigger MSEC309 Medium
+        //    with explicit ExposureAssumption=InProcessUnverified_IfInternalGrpcPortExposed (Wave 21 F2)
         Assert.Contains(report.Findings, f =>
             f.RuleId == MSecurityRuleIds.MSEC309
-            && f.Severity == MSecuritySeverity.Critical
-            && f.EndpointId == "GRPC /acme.orders.v1.OrderGrpc/GetOrder");
+            && f.Severity == MSecuritySeverity.Medium
+            && f.EndpointId == "GRPC /acme.orders.v1.OrderGrpc/GetOrder"
+            && f.Evidence != null
+            && f.Evidence.Contains("ExposureAssumption=InProcessUnverified_IfInternalGrpcPortExposed", StringComparison.Ordinal));
 
         // 2. Vulnerable crashing gRPC method leaking stack trace must trigger MSEC310 Critical
         Assert.Contains(report.Findings, f =>

@@ -91,6 +91,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         List<MSecurityFinding> findings = [];
         List<SecurityAsyncSurfaceRecord> surfaceRecords = [];
         List<UnauthenticatedGrpcMethodHit> unauthenticatedHits = [];
+        Dictionary<string, int> serviceAnonOkCounts = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, int> serviceAnonErrorCounts = new(StringComparer.OrdinalIgnoreCase);
         int probesExecuted = 0;
 
         using HttpClient anonymousClient = context.HostContext.CreateClient();
@@ -110,67 +112,97 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             int methodSqlWrites = 0;
             bool tenantHeaderRoutable = false;
             string? tenantHeaderUsed = null;
-            GrpcProbeOutcome? effectiveAnonOutcome = null;
+            List<SecurityAsyncPhaseOutcome> phaseOutcomes = [];
+            string? methodExceptionSummary = null;
 
-            // 1. MSEC309 — Anonymous Access Probe (for non-public gRPC methods)
-            if (!method.IsPublicOrAllowAnonymous)
+            // 1. MSEC309 / Phase 1: AnonymousDefault Probe (executed for every method so PhaseOutcomes is always populated)
+            probesExecuted++;
+            methodProbesRun++;
+            GrpcProbeOutcome bareAnonOutcome;
+            List<ObservedSqlCommand> bareAnonSql;
+            using (sqlListener.BeginCapture(out bareAnonSql, allowFallbackAcrossThreads: true))
+            {
+                bareAnonOutcome = await SendGrpcProbeAsync(
+                        anonymousClient,
+                        method.FullName,
+                        validFrame,
+                        applyHeaders: null,
+                        context.HostContext,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            int anonPhaseReads = 0;
+            int anonPhaseWrites = 0;
+            CountSqlCommands(bareAnonSql, ref anonPhaseReads, ref anonPhaseWrites);
+            methodSqlReads += anonPhaseReads;
+            methodSqlWrites += anonPhaseWrites;
+            GrpcProbeOutcome effectiveAnonOutcome = bareAnonOutcome;
+
+            // If bare anonymous call did NOT reach handler cleanly (e.g., HTTP 403/400 from multi-tenant middleware)
+            // and a non-auth tenant routing header is known, re-probe with ONLY that tenant header (NO auth!).
+            if (!method.IsPublicOrAllowAnonymous
+                && !bareAnonOutcome.ReachedHandler
+                && tenantRoutingHeader is { } tenantHeader)
             {
                 probesExecuted++;
                 methodProbesRun++;
-                GrpcProbeOutcome bareAnonOutcome;
-                List<ObservedSqlCommand> bareAnonSql;
-                using (sqlListener.BeginCapture(out bareAnonSql, allowFallbackAcrossThreads: true))
+                GrpcProbeOutcome tenantHeaderAnonOutcome;
+                List<ObservedSqlCommand> tenantAnonSql;
+                using (sqlListener.BeginCapture(out tenantAnonSql, allowFallbackAcrossThreads: true))
                 {
-                    bareAnonOutcome = await SendGrpcProbeAsync(
+                    tenantHeaderAnonOutcome = await SendGrpcProbeAsync(
                             anonymousClient,
                             method.FullName,
                             validFrame,
-                            applyHeaders: null,
+                            req =>
+                            {
+                                req.Headers.TryAddWithoutValidation(tenantHeader.HeaderName, tenantHeader.HeaderValue);
+                            },
                             context.HostContext,
                             cancellationToken)
                         .ConfigureAwait(false);
                 }
 
-                CountSqlCommands(bareAnonSql, ref methodSqlReads, ref methodSqlWrites);
-                effectiveAnonOutcome = bareAnonOutcome;
+                int tenantAnonReads = 0;
+                int tenantAnonWrites = 0;
+                CountSqlCommands(tenantAnonSql, ref tenantAnonReads, ref tenantAnonWrites);
+                anonPhaseReads += tenantAnonReads;
+                anonPhaseWrites += tenantAnonWrites;
+                methodSqlReads += tenantAnonReads;
+                methodSqlWrites += tenantAnonWrites;
+                tenantHeaderUsed = $"{tenantHeader.HeaderName}={tenantHeader.HeaderValue}";
 
-                // If bare anonymous call did NOT reach handler (e.g., HTTP 403/400 from multi-tenant middleware)
-                // and a non-auth tenant routing header is known, re-probe with ONLY that tenant header (NO auth!).
-                if (!bareAnonOutcome.ReachedHandler && tenantRoutingHeader is { } tenantHeader)
+                if (tenantHeaderAnonOutcome.ReachedHandler)
                 {
-                    probesExecuted++;
-                    methodProbesRun++;
-                    GrpcProbeOutcome tenantHeaderAnonOutcome;
-                    List<ObservedSqlCommand> tenantAnonSql;
-                    using (sqlListener.BeginCapture(out tenantAnonSql, allowFallbackAcrossThreads: true))
-                    {
-                        tenantHeaderAnonOutcome = await SendGrpcProbeAsync(
-                                anonymousClient,
-                                method.FullName,
-                                validFrame,
-                                req =>
-                                {
-                                    req.Headers.TryAddWithoutValidation(tenantHeader.HeaderName, tenantHeader.HeaderValue);
-                                },
-                                context.HostContext,
-                                cancellationToken)
-                            .ConfigureAwait(false);
-                    }
+                    tenantHeaderRoutable = true;
+                    effectiveAnonOutcome = tenantHeaderAnonOutcome;
+                }
+                else if (bareAnonOutcome.GrpcStatus is null && tenantHeaderAnonOutcome.GrpcStatus is not null)
+                {
+                    effectiveAnonOutcome = tenantHeaderAnonOutcome;
+                }
+            }
 
-                    CountSqlCommands(tenantAnonSql, ref methodSqlReads, ref methodSqlWrites);
-                    tenantHeaderUsed = $"{tenantHeader.HeaderName}={tenantHeader.HeaderValue}";
+            phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
+                Phase: "AnonymousDefault",
+                Outcome: ClassifyGrpcPhaseOutcome(effectiveAnonOutcome),
+                SqlReads: anonPhaseReads,
+                SqlWrites: anonPhaseWrites,
+                Details: FormatPhaseDetails(effectiveAnonOutcome)));
 
-                    if (tenantHeaderAnonOutcome.ReachedHandler)
-                    {
-                        tenantHeaderRoutable = true;
-                        effectiveAnonOutcome = tenantHeaderAnonOutcome;
-                    }
-                    else if (bareAnonOutcome.GrpcStatus is null && tenantHeaderAnonOutcome.GrpcStatus is not null)
-                    {
-                        effectiveAnonOutcome = tenantHeaderAnonOutcome;
-                    }
+            if (!method.IsPublicOrAllowAnonymous)
+            {
+                if (effectiveAnonOutcome.IsAcceptedOk)
+                {
+                    serviceAnonOkCounts[method.ServiceName] = serviceAnonOkCounts.GetValueOrDefault(method.ServiceName) + 1;
+                }
+                else if (effectiveAnonOutcome.IsErrorOrUnimplemented)
+                {
+                    serviceAnonErrorCounts[method.ServiceName] = serviceAnonErrorCounts.GetValueOrDefault(method.ServiceName) + 1;
                 }
 
+                // NEVER emit MSEC309 for INTERNAL (13) or Unimplemented (12) — ReachedHandler excludes 16, 7, 12, and 13.
                 if (effectiveAnonOutcome.ReachedHandler)
                 {
                     unauthenticatedHits.Add(new UnauthenticatedGrpcMethodHit(
@@ -226,9 +258,56 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 }
             }
 
-            // Obtain authenticated persona envelope (if available) for tenant spoof & deep Protobuf fuzzing
+            // Obtain authenticated persona envelope (if available) for AuthenticatedContext phase, tenant spoof & deep Protobuf fuzzing
             SecurityAuthEnvelope? ownerEnvelope = await TryAuthenticateOwnerAsync(context, method, cancellationToken)
                 .ConfigureAwait(false);
+
+            // Phase 2: AuthenticatedContext Probe (with AuthorizedOwner envelope headers when available)
+            GrpcProbeOutcome? authContextOutcome = null;
+            if (ownerEnvelope is { IsSupported: true } activeAuthContextEnvelope)
+            {
+                probesExecuted++;
+                methodProbesRun++;
+                List<ObservedSqlCommand> authCtxSql;
+                using (sqlListener.BeginCapture(out authCtxSql, allowFallbackAcrossThreads: true))
+                {
+                    authContextOutcome = await SendGrpcProbeAsync(
+                            anonymousClient,
+                            method.FullName,
+                            validFrame,
+                            req => ApplyAuthenticatedContextMetadata(req, activeAuthContextEnvelope),
+                            context.HostContext,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                int authCtxReads = 0;
+                int authCtxWrites = 0;
+                CountSqlCommands(authCtxSql, ref authCtxReads, ref authCtxWrites);
+                methodSqlReads += authCtxReads;
+                methodSqlWrites += authCtxWrites;
+
+                phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
+                    Phase: "AuthenticatedContext",
+                    Outcome: ClassifyGrpcPhaseOutcome(authContextOutcome),
+                    SqlReads: authCtxReads,
+                    SqlWrites: authCtxWrites,
+                    Details: FormatPhaseDetails(authContextOutcome)));
+
+                if (authContextOutcome.IsInternalOrServerError)
+                {
+                    methodExceptionSummary ??= FormatGrpcExceptionSummary("AuthenticatedContext", authContextOutcome);
+                }
+            }
+            else
+            {
+                phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
+                    Phase: "AuthenticatedContext",
+                    Outcome: "NotEvaluated",
+                    SqlReads: 0,
+                    SqlWrites: 0,
+                    Details: "AuthAdapter AuthorizedOwner envelope not available"));
+            }
 
             // 3. MSEC309 — Cross-Tenant Metadata Spoofing Probe (TenantA JWT + spoofed tenant header: tenant-b)
             if (!method.IsPublicOrAllowAnonymous
@@ -251,7 +330,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                             validFrame,
                             req =>
                             {
-                                activeOwnerEnvelope.ApplyTo(req);
+                                ApplyAuthenticatedContextMetadata(req, activeOwnerEnvelope);
                                 _ = req.Headers.Remove("X-Tenant-Id");
                                 _ = req.Headers.Remove("x-tenant-id");
                                 _ = req.Headers.Remove(spoofHeaderName);
@@ -292,11 +371,21 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             // 4. MSEC310 — Protobuf Input Fuzzing & Malformed Wire Frame Hardening
             List<(string Label, byte[] Frame)> fuzzFrames = BuildFuzzFrames(method);
             bool reportedCrashForMethod = false;
-            GrpcProbeOutcome? firstPublicOutcome = null;
+            bool reportedStackLeakForMethod = false;
 
             foreach ((string label, byte[] frame) in fuzzFrames)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+
+                // Always execute core phases (EmptyDefaultProtobuf, TaintAndBoundaryProtobuf) for PhaseOutcomes completeness;
+                // once a critical stack-trace leak is already reported, skip remaining secondary fuzz frames.
+                bool isCorePhase = string.Equals(label, "EmptyDefaultProtobuf", StringComparison.Ordinal)
+                    || string.Equals(label, "TaintAndBoundaryProtobuf", StringComparison.Ordinal);
+                if (reportedStackLeakForMethod && !isCorePhase)
+                {
+                    continue;
+                }
+
                 probesExecuted++;
                 methodProbesRun++;
 
@@ -312,7 +401,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                             {
                                 if (ownerEnvelope is { IsSupported: true } fuzzOwner)
                                 {
-                                    fuzzOwner.ApplyTo(req);
+                                    ApplyAuthenticatedContextMetadata(req, fuzzOwner);
                                 }
                                 else if (tenantRoutingHeader is { } th)
                                 {
@@ -324,30 +413,50 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                         .ConfigureAwait(false);
                 }
 
-                CountSqlCommands(fuzzSql, ref methodSqlReads, ref methodSqlWrites);
-                firstPublicOutcome ??= fuzzOutcome;
+                int fuzzPhaseReads = 0;
+                int fuzzPhaseWrites = 0;
+                CountSqlCommands(fuzzSql, ref fuzzPhaseReads, ref fuzzPhaseWrites);
+                methodSqlReads += fuzzPhaseReads;
+                methodSqlWrites += fuzzPhaseWrites;
+
+                phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
+                    Phase: label,
+                    Outcome: ClassifyGrpcPhaseOutcome(fuzzOutcome),
+                    SqlReads: fuzzPhaseReads,
+                    SqlWrites: fuzzPhaseWrites,
+                    Details: FormatPhaseDetails(fuzzOutcome)));
 
                 bool leakedStack = ContainsStackTraceLeak(fuzzOutcome.GrpcMessage) || ContainsStackTraceLeak(fuzzOutcome.BodySnippet);
-                bool isUnhandledInternal = fuzzOutcome.GrpcStatus == 13 || fuzzOutcome.HttpStatusCode >= 500;
+                bool isUnhandledInternal = fuzzOutcome.IsInternalOrServerError;
 
-                if (leakedStack)
+                if (isUnhandledInternal)
                 {
-                    findings.Add(new MSecurityFinding
+                    methodExceptionSummary ??= FormatGrpcExceptionSummary(label, fuzzOutcome);
+                }
+
+                if (leakedStack && !reportedStackLeakForMethod)
+                {
+                    if (!reportedCrashForMethod)
                     {
-                        RuleId = MSecurityRuleIds.MSEC310,
-                        Severity = MSecuritySeverity.Critical,
-                        OwaspApiCategory = "API8:2023",
-                        OwaspTop10Category = "A10:2025",
-                        CweId = "CWE-209",
-                        EndpointId = endpointId,
-                        LocationType = method.ServiceType.FullName,
-                        LocationMember = method.MethodName,
-                        IsRuntimeFinding = true,
-                        Message = $"Inbound gRPC method '{method.FullName}' leaked internal exception or stack-trace details in response during '{label}' probe.",
-                        Evidence = $"Probe={label}; GrpcPath={method.FullName}; HttpStatus={fuzzOutcome.HttpStatusCode}; GrpcStatus={fuzzOutcome.GrpcStatus}; GrpcMessage={Truncate(fuzzOutcome.GrpcMessage, 240)}"
-                    });
+                        findings.Add(new MSecurityFinding
+                        {
+                            RuleId = MSecurityRuleIds.MSEC310,
+                            Severity = MSecuritySeverity.Critical,
+                            OwaspApiCategory = "API8:2023",
+                            OwaspTop10Category = "A10:2025",
+                            CweId = "CWE-209",
+                            EndpointId = endpointId,
+                            LocationType = method.ServiceType.FullName,
+                            LocationMember = method.MethodName,
+                            IsRuntimeFinding = true,
+                            Message = $"Inbound gRPC method '{method.FullName}' leaked internal exception or stack-trace details in response during '{label}' probe.",
+                            Evidence = $"Probe={label}; GrpcPath={method.FullName}; HttpStatus={fuzzOutcome.HttpStatusCode}; GrpcStatus={fuzzOutcome.GrpcStatus}; TriggerReachability=DirectClientInput; GrpcMessage={Truncate(fuzzOutcome.GrpcMessage, 240)}"
+                        });
+                    }
+
                     reportedCrashForMethod = true;
-                    break;
+                    reportedStackLeakForMethod = true;
+                    continue;
                 }
 
                 if (isUnhandledInternal && !reportedCrashForMethod)
@@ -372,7 +481,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                             LocationMember = method.MethodName,
                             IsRuntimeFinding = true,
                             Message = $"Inbound gRPC method '{method.FullName}' propagated a sandbox-blocked downstream HTTP failure as gRPC INTERNAL (13) / HTTP {fuzzOutcome.HttpStatusCode} instead of UNAVAILABLE (14).",
-                            Evidence = $"Cause=DownstreamHttpBlockedInSandbox; Probe={label}; GrpcPath={method.FullName}; HttpStatus={fuzzOutcome.HttpStatusCode}; GrpcStatus={fuzzOutcome.GrpcStatus}; GrpcMessage={Truncate(fuzzOutcome.GrpcMessage, 180)}"
+                            Evidence = $"Cause=DownstreamHttpBlockedInSandbox; Probe={label}; GrpcPath={method.FullName}; HttpStatus={fuzzOutcome.HttpStatusCode}; GrpcStatus={fuzzOutcome.GrpcStatus}; TriggerReachability=DirectClientInput; GrpcMessage={Truncate(fuzzOutcome.GrpcMessage, 180)}"
                         });
                     }
                     else
@@ -389,7 +498,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                             LocationMember = method.MethodName,
                             IsRuntimeFinding = true,
                             Message = $"Inbound gRPC method '{method.FullName}' crashed with unhandled gRPC INTERNAL (13) / HTTP {fuzzOutcome.HttpStatusCode} on '{label}' Protobuf fuzz probe.",
-                            Evidence = $"Cause=ApplicationUnhandledError; Probe={label}; GrpcPath={method.FullName}; HttpStatus={fuzzOutcome.HttpStatusCode}; GrpcStatus={fuzzOutcome.GrpcStatus}; GrpcMessage={Truncate(fuzzOutcome.GrpcMessage, 180)}"
+                            Evidence = $"Cause=ApplicationUnhandledError; Probe={label}; GrpcPath={method.FullName}; HttpStatus={fuzzOutcome.HttpStatusCode}; GrpcStatus={fuzzOutcome.GrpcStatus}; TriggerReachability=DirectClientInput; GrpcMessage={Truncate(fuzzOutcome.GrpcMessage, 180)}"
                         });
                     }
 
@@ -397,8 +506,91 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 }
             }
 
-            // Record execution ledger entry for EVERY discovered gRPC method (T5)
-            GrpcProbeOutcome? recordedOutcome = effectiveAnonOutcome ?? firstPublicOutcome;
+            // 5. MSEC310 Context-Dependency Calibration:
+            // If fuzz probes did not report a crash, inspect AuthenticatedContext (DirectClientInput -> High)
+            // and AnonymousDefault (EmptyAmbientContextOnly -> Medium when AuthenticatedContext did NOT crash!).
+            if (!reportedCrashForMethod)
+            {
+                if (authContextOutcome is { IsInternalOrServerError: true })
+                {
+                    bool authLeakedStack = ContainsStackTraceLeak(authContextOutcome.GrpcMessage)
+                        || ContainsStackTraceLeak(authContextOutcome.BodySnippet);
+                    methodExceptionSummary ??= FormatGrpcExceptionSummary("AuthenticatedContext", authContextOutcome);
+
+                    MSecuritySeverity severity = authLeakedStack
+                        ? MSecuritySeverity.Critical
+                        : (authContextOutcome.TriggeredDownstreamHttpInSandbox ? MSecuritySeverity.Info : MSecuritySeverity.High);
+                    string cause = authContextOutcome.TriggeredDownstreamHttpInSandbox
+                        ? "DownstreamHttpBlockedInSandbox"
+                        : "ApplicationUnhandledError";
+
+                    findings.Add(new MSecurityFinding
+                    {
+                        RuleId = MSecurityRuleIds.MSEC310,
+                        Severity = severity,
+                        OwaspApiCategory = "API8:2023",
+                        OwaspTop10Category = "A10:2025",
+                        CweId = authLeakedStack ? "CWE-209" : "CWE-755",
+                        EndpointId = endpointId,
+                        LocationType = method.ServiceType.FullName,
+                        LocationMember = method.MethodName,
+                        IsRuntimeFinding = true,
+                        Message = $"Inbound gRPC method '{method.FullName}' crashed with unhandled gRPC INTERNAL (13) / HTTP {authContextOutcome.HttpStatusCode} even with valid authenticated context metadata.",
+                        Evidence = $"Cause={cause}; Probe=AuthenticatedContext; GrpcPath={method.FullName}; HttpStatus={authContextOutcome.HttpStatusCode}; GrpcStatus={authContextOutcome.GrpcStatus}; TriggerReachability=DirectClientInput; GrpcMessage={Truncate(authContextOutcome.GrpcMessage, 180)}"
+                    });
+                    reportedCrashForMethod = true;
+                }
+                else if (effectiveAnonOutcome.IsInternalOrServerError)
+                {
+                    bool anonLeakedStack = ContainsStackTraceLeak(effectiveAnonOutcome.GrpcMessage)
+                        || ContainsStackTraceLeak(effectiveAnonOutcome.BodySnippet);
+                    bool didNotCrashWithAuthContext = authContextOutcome is not null && !authContextOutcome.IsInternalOrServerError;
+                    bool emptyAmbientContextOnly = didNotCrashWithAuthContext || tenantHeaderRoutable;
+                    methodExceptionSummary ??= FormatGrpcExceptionSummary("AnonymousDefault", effectiveAnonOutcome);
+
+                    MSecuritySeverity severity;
+                    if (anonLeakedStack)
+                    {
+                        severity = MSecuritySeverity.Critical;
+                    }
+                    else if (effectiveAnonOutcome.TriggeredDownstreamHttpInSandbox)
+                    {
+                        severity = MSecuritySeverity.Info;
+                    }
+                    else
+                    {
+                        severity = emptyAmbientContextOnly ? MSecuritySeverity.Medium : MSecuritySeverity.High;
+                    }
+
+                    string reachability = emptyAmbientContextOnly
+                        ? "EmptyAmbientContextOnly"
+                        : "DirectClientInput";
+                    string cause = effectiveAnonOutcome.TriggeredDownstreamHttpInSandbox
+                        ? "DownstreamHttpBlockedInSandbox"
+                        : (emptyAmbientContextOnly ? "EmptyAmbientContextUnhandledError" : "ApplicationUnhandledError");
+
+                    findings.Add(new MSecurityFinding
+                    {
+                        RuleId = MSecurityRuleIds.MSEC310,
+                        Severity = severity,
+                        OwaspApiCategory = "API8:2023",
+                        OwaspTop10Category = "A10:2025",
+                        CweId = anonLeakedStack ? "CWE-209" : "CWE-755",
+                        EndpointId = endpointId,
+                        LocationType = method.ServiceType.FullName,
+                        LocationMember = method.MethodName,
+                        IsRuntimeFinding = true,
+                        Message = emptyAmbientContextOnly
+                            ? $"Inbound gRPC method '{method.FullName}' crashed with unhandled gRPC INTERNAL (13) when ambient context metadata headers were empty, but handled the request without INTERNAL (13) when authenticated context metadata was supplied."
+                            : $"Inbound gRPC method '{method.FullName}' crashed with unhandled gRPC INTERNAL (13) / HTTP {effectiveAnonOutcome.HttpStatusCode} on anonymous default probe.",
+                        Evidence = $"Cause={cause}; Probe=AnonymousDefault; GrpcPath={method.FullName}; HttpStatus={effectiveAnonOutcome.HttpStatusCode}; GrpcStatus={effectiveAnonOutcome.GrpcStatus}; TriggerReachability={reachability}; GrpcMessage={Truncate(effectiveAnonOutcome.GrpcMessage, 180)}"
+                    });
+                    reportedCrashForMethod = true;
+                }
+            }
+
+            // Record execution ledger entry for EVERY discovered gRPC method (T5 + Wave 21 PhaseOutcomes & ExceptionSummary)
+            GrpcProbeOutcome recordedOutcome = effectiveAnonOutcome;
             string surfaceStatus;
             if (reportedCrashForMethod)
             {
@@ -406,13 +598,15 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             }
             else if (method.IsPublicOrAllowAnonymous)
             {
-                surfaceStatus = recordedOutcome?.ReachedHandler == true ? "ReachedHandler" : "NotEvaluated";
+                surfaceStatus = recordedOutcome.ReachedHandler
+                    ? "ReachedHandler"
+                    : (recordedOutcome.IsAuthRejected ? "AuthRejected" : "NotEvaluated");
             }
-            else if (effectiveAnonOutcome is not null && effectiveAnonOutcome.ReachedHandler)
+            else if (effectiveAnonOutcome.ReachedHandler)
             {
                 surfaceStatus = "ReachedHandler";
             }
-            else if (effectiveAnonOutcome is not null && effectiveAnonOutcome.IsAuthRejected)
+            else if (effectiveAnonOutcome.IsAuthRejected)
             {
                 surfaceStatus = "AuthRejected";
             }
@@ -431,19 +625,23 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 ProbesRun = methodProbesRun,
                 ObservedSqlReads = methodSqlReads,
                 ObservedSqlWrites = methodSqlWrites,
+                ExceptionSummary = methodExceptionSummary,
+                PhaseOutcomes = phaseOutcomes.AsReadOnly(),
                 Notes =
-                    $"RpcType={method.RpcType}; GrpcStatus={recordedOutcome?.GrpcStatus?.ToString(CultureInfo.InvariantCulture) ?? "none"}; " +
-                    $"HttpStatus={recordedOutcome?.HttpStatusCode.ToString(CultureInfo.InvariantCulture) ?? "none"}; " +
+                    $"RpcType={method.RpcType}; GrpcStatus={recordedOutcome.GrpcStatus?.ToString(CultureInfo.InvariantCulture) ?? "none"}; " +
+                    $"HttpStatus={recordedOutcome.HttpStatusCode.ToString(CultureInfo.InvariantCulture)}; " +
                     $"HasAuthorizeMetadata={method.HasAuthorizeMetadata}; IsPublic={method.IsPublicOrAllowAnonymous}; " +
                     $"InternalPortPosture={hasInternalPortPosture}; TenantHeaderUsed={tenantHeaderUsed ?? "none"}; TenantHeaderRoutable={tenantHeaderRoutable}"
             });
         }
 
-        // Emit MSEC309 unauthenticated-access findings calibrated by internal-port posture (T4/T6)
+        // Emit MSEC309 unauthenticated-access findings calibrated honestly for in-process posture (T4/T6/Wave 21 F2)
         EmitUnauthenticatedGrpcFindings(
             findings,
             methods,
             unauthenticatedHits,
+            serviceAnonOkCounts,
+            serviceAnonErrorCounts,
             hasInternalPortPosture,
             postureSource);
 
@@ -459,6 +657,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         List<MSecurityFinding> findings,
         List<DiscoveredGrpcMethod> allMethods,
         List<UnauthenticatedGrpcMethodHit> unauthenticatedHits,
+        Dictionary<string, int> serviceAnonOkCounts,
+        Dictionary<string, int> serviceAnonErrorCounts,
         bool hasInternalPortPosture,
         string? postureSource)
     {
@@ -479,6 +679,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 int totalNonPublicInService = allMethods.Count(m =>
                     string.Equals(m.ServiceName, serviceName, StringComparison.OrdinalIgnoreCase)
                     && !m.IsPublicOrAllowAnonymous);
+                int anonOkCount = serviceAnonOkCounts.GetValueOrDefault(serviceName);
+                int anonErrorCount = serviceAnonErrorCounts.GetValueOrDefault(serviceName);
                 bool anyTenantHeaderRoutable = hits.Any(static h => h.TenantHeaderRoutable);
                 string? tenantHeaderUsed = hits
                     .Select(static h => h.TenantHeaderUsed)
@@ -512,7 +714,9 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                         ").",
                     Evidence =
                         $"Persona=Anonymous; InternalPortPosture=True; PostureSource={postureSource ?? "Detected"}; " +
-                        $"ExploitationCondition=IfInternalGrpcPortExposed; ReachedHandlerCount={hits.Count}/{totalNonPublicInService}; " +
+                        $"ExploitationCondition=IfInternalGrpcPortExposed; ExposureAssumption=InternalPortConfigured_IfInternalGrpcPortExposed; " +
+                        $"AnonymousOkCount={anonOkCount}; AnonymousErrorCount={anonErrorCount}; " +
+                        $"ReachedHandlerCount={hits.Count}/{totalNonPublicInService}; " +
                         $"StatusBreakdown=[{statusBreakdownCsv}]; AffectedCount={hits.Count}/{totalNonPublicInService}; " +
                         $"AffectedMethods=[{affectedMethodsCsv}]; MethodOutcomes=[{methodOutcomesCsv}]; " +
                         $"TenantHeaderRoutable={anyTenantHeaderRoutable}; TenantHeaderUsed={tenantHeaderUsed ?? "none"}"
@@ -522,18 +726,21 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             return;
         }
 
-        // Publicly exposed gRPC posture (main HTTP port) -> Critical (CWE-306) for each affected method.
+        // In-process TestServer / WebApplicationFactory cannot prove whether the gRPC port is publicly exposed
+        // in production -> calibrate honestly to Medium with explicit ExposureAssumption metadata.
         foreach (UnauthenticatedGrpcMethodHit hit in unauthenticatedHits)
         {
             string statusName = FormatGrpcStatusName(hit.Outcome.GrpcStatus);
             string statusPhrase = hit.Outcome.GrpcStatus == 0
                 ? $"returned {statusName}(0)"
                 : $"reached handler logic ({statusName}={hit.Outcome.GrpcStatus})";
+            int anonOkCount = serviceAnonOkCounts.GetValueOrDefault(hit.Method.ServiceName);
+            int anonErrorCount = serviceAnonErrorCounts.GetValueOrDefault(hit.Method.ServiceName);
 
             findings.Add(new MSecurityFinding
             {
                 RuleId = MSecurityRuleIds.MSEC309,
-                Severity = MSecuritySeverity.Critical,
+                Severity = MSecuritySeverity.Medium,
                 OwaspApiCategory = "API1:2023",
                 OwaspTop10Category = "A01:2025",
                 CweId = "CWE-306",
@@ -541,15 +748,95 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 LocationType = hit.Method.ServiceType.FullName,
                 LocationMember = hit.Method.MethodName,
                 IsRuntimeFinding = true,
-                Message = $"Inbound gRPC method '{hit.Method.FullName}' allowed an unauthenticated anonymous call and {statusPhrase} without [AllowAnonymous]/[MPublicEndpoint].",
+                Message = $"Inbound gRPC method '{hit.Method.FullName}' allowed an unauthenticated anonymous call and {statusPhrase} without [AllowAnonymous]/[MPublicEndpoint] (in-process exposure unverified; treat as Critical if this gRPC port is publicly exposed).",
                 Evidence =
                     $"Persona=Anonymous; GrpcPath={hit.Method.FullName}; HttpStatus={hit.Outcome.HttpStatusCode}; " +
                     $"GrpcStatus={hit.Outcome.GrpcStatus}; GrpcStatusName={statusName}; ReachedHandlerCount=1/1; " +
                     $"StatusBreakdown=[{statusName}=1]; HasAuthorizeMetadata={hit.Method.HasAuthorizeMetadata}; " +
-                    $"InternalPortPosture=False; TenantHeaderRoutable={hit.TenantHeaderRoutable}; " +
+                    $"InternalPortPosture=False; ExposureAssumption=InProcessUnverified_IfInternalGrpcPortExposed; " +
+                    $"AnonymousOkCount={anonOkCount}; AnonymousErrorCount={anonErrorCount}; " +
+                    $"TenantHeaderRoutable={hit.TenantHeaderRoutable}; " +
                     $"TenantHeaderUsed={hit.TenantHeaderUsed ?? "none"}; PayloadJson={{}}"
             });
         }
+    }
+
+    private static void ApplyAuthenticatedContextMetadata(
+        HttpRequestMessage request,
+        SecurityAuthEnvelope ownerEnvelope)
+    {
+        ownerEnvelope.ApplyTo(request);
+
+        if (!string.IsNullOrWhiteSpace(ownerEnvelope.SubjectUserId)
+            && !request.Headers.Contains("UserIdentifier"))
+        {
+            request.Headers.TryAddWithoutValidation("UserIdentifier", ownerEnvelope.SubjectUserId);
+        }
+    }
+
+    private static string ClassifyGrpcPhaseOutcome(GrpcProbeOutcome outcome)
+    {
+        if (outcome.IsAcceptedOk)
+        {
+            return "Completed";
+        }
+
+        if (outcome.IsAuthRejected)
+        {
+            return "AuthRejected";
+        }
+
+        if (outcome.IsInternalOrServerError)
+        {
+            return "Exception";
+        }
+
+        return outcome.GrpcStatus switch
+        {
+            3 or 5 or 9 or 10 or 11 => "Rejected",
+            12 => "Unimplemented",
+            14 => "Unavailable",
+            _ => FormatGrpcStatusName(outcome.GrpcStatus)
+        };
+    }
+
+    private static string FormatPhaseDetails(GrpcProbeOutcome outcome)
+    {
+        string statusName = FormatGrpcStatusName(outcome.GrpcStatus);
+        StringBuilder sb = new();
+        sb.Append("HttpStatus=").Append(outcome.HttpStatusCode)
+            .Append("; GrpcStatus=").Append(statusName)
+            .Append('(').Append(outcome.GrpcStatus?.ToString(CultureInfo.InvariantCulture) ?? "none").Append(')');
+
+        if (!string.IsNullOrWhiteSpace(outcome.GrpcMessage))
+        {
+            sb.Append("; GrpcMessage=").Append(Truncate(outcome.GrpcMessage, 160));
+        }
+
+        if (!string.IsNullOrWhiteSpace(outcome.ServerException))
+        {
+            sb.Append("; ").Append(Truncate(outcome.ServerException, 200));
+        }
+
+        return sb.ToString();
+    }
+
+    private static string FormatGrpcExceptionSummary(string phaseName, GrpcProbeOutcome outcome)
+    {
+        string statusName = FormatGrpcStatusName(outcome.GrpcStatus);
+        string statusPart = $"gRPC {statusName}({outcome.GrpcStatus?.ToString(CultureInfo.InvariantCulture) ?? "none"}) / HTTP {outcome.HttpStatusCode}";
+
+        if (!string.IsNullOrWhiteSpace(outcome.ServerException))
+        {
+            return $"{phaseName}: {statusPart}; {Truncate(outcome.ServerException, 220)}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(outcome.GrpcMessage))
+        {
+            return $"{phaseName}: {statusPart}: {Truncate(outcome.GrpcMessage, 220)}";
+        }
+
+        return $"{phaseName}: {statusPart}";
     }
 
     internal static string FormatGrpcStatusName(int? grpcStatus)
@@ -1232,6 +1519,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         CancellationToken cancellationToken)
     {
         int outboundBefore = ScopedEfSqlAuditListener.GetOutboundHttpSnapshotCount(hostContext);
+        string probeId = MiddlewareLifecycleProbe.CreateProbeId();
 
         using HttpRequestMessage request = new(HttpMethod.Post, grpcPath)
         {
@@ -1241,6 +1529,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         };
         request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/grpc");
         request.Headers.TryAddWithoutValidation("TE", "trailers");
+        request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
         applyHeaders?.Invoke(request);
 
         try
@@ -1256,12 +1545,16 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             bool isAcceptedOk = response.StatusCode == HttpStatusCode.OK
                 && grpcStatus == 0;
 
-            // T4: Only UNAUTHENTICATED (16), PERMISSION_DENIED (7), or HTTP 401/403 (without a non-auth gRPC status)
-            // prove auth rejection. Any other gRPC status (0 OK, 3 InvalidArgument, 5 NotFound, 9 FailedPrecondition,
-            // 10 Aborted, 11 OutOfRange, 13 Internal, 14 Unavailable, etc.) proves the call bypassed auth and reached the handler.
+            // T4 + Wave 21 F2: Only UNAUTHENTICATED (16), PERMISSION_DENIED (7), or HTTP 401/403 (without a non-auth gRPC status)
+            // prove auth rejection. INTERNAL (13) and UNIMPLEMENTED (12) are server errors / unimplemented methods, NEVER
+            // unauthenticated access successes (MSEC309). Any other non-auth gRPC status (0 OK, 3 InvalidArgument, 5 NotFound,
+            // 9 FailedPrecondition, 10 Aborted, 11 OutOfRange, 14 Unavailable, etc.) proves the call bypassed auth and reached handler logic.
             bool isAuthRejected = grpcStatus is 16 or 7
                 || (grpcStatus is null && httpStatus is 401 or 403);
-            bool reachedHandler = grpcStatus.HasValue && grpcStatus.Value is not (16 or 7 or 12);
+            bool reachedHandler = grpcStatus.HasValue && grpcStatus.Value is not (16 or 7 or 12 or 13);
+            string? serverException = (grpcStatus == 13 || httpStatus >= 500)
+                ? MiddlewareLifecycleProbe.TryFindProbeException(hostContext, probeId)
+                : null;
 
             return new GrpcProbeOutcome(
                 HttpStatusCode: httpStatus,
@@ -1271,7 +1564,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 IsAcceptedOk: isAcceptedOk,
                 IsAuthRejected: isAuthRejected,
                 ReachedHandler: reachedHandler,
-                TriggeredDownstreamHttpInSandbox: outboundAfter > outboundBefore);
+                TriggeredDownstreamHttpInSandbox: outboundAfter > outboundBefore,
+                ServerException: serverException);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1285,6 +1579,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 grpcPath,
                 ex.Message);
             int outboundAfter = ScopedEfSqlAuditListener.GetOutboundHttpSnapshotCount(hostContext);
+            string? serverException = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, probeId);
             return new GrpcProbeOutcome(
                 HttpStatusCode: 500,
                 GrpcStatus: 13,
@@ -1293,7 +1588,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 IsAcceptedOk: false,
                 IsAuthRejected: false,
                 ReachedHandler: false,
-                TriggeredDownstreamHttpInSandbox: outboundAfter > outboundBefore);
+                TriggeredDownstreamHttpInSandbox: outboundAfter > outboundBefore,
+                ServerException: serverException);
         }
     }
 
@@ -1400,7 +1696,12 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         bool IsAcceptedOk,
         bool IsAuthRejected,
         bool ReachedHandler,
-        bool TriggeredDownstreamHttpInSandbox);
+        bool TriggeredDownstreamHttpInSandbox,
+        string? ServerException = null)
+    {
+        public bool IsInternalOrServerError => GrpcStatus == 13 || HttpStatusCode >= 500;
+        public bool IsErrorOrUnimplemented => GrpcStatus is 12 or 13 || HttpStatusCode >= 500;
+    }
 
     private sealed record UnauthenticatedGrpcMethodHit(
         DiscoveredGrpcMethod Method,

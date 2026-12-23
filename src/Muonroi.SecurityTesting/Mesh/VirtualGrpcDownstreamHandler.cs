@@ -39,12 +39,14 @@ public enum VirtualGrpcFaultMode
 /// <param name="ContentType">Request <c>Content-Type</c> header value.</param>
 /// <param name="Headers">Snapshot of outbound HTTP/gRPC metadata headers sent to the downstream service.</param>
 /// <param name="TimestampUtc">UTC timestamp when the gRPC call was intercepted.</param>
+/// <param name="RequestBodyBytes">Optional captured request body bytes (capped at 65,536 bytes) for Protobuf payload inspection.</param>
 public sealed record CapturedGrpcCallRecord(
     Uri RequestUri,
     string GrpcPath,
     string? ContentType,
     IReadOnlyDictionary<string, string> Headers,
-    DateTimeOffset TimestampUtc);
+    DateTimeOffset TimestampUtc,
+    byte[]? RequestBodyBytes = null);
 
 /// <summary>
 /// Zero-dependency HTTP/2 <see cref="DelegatingHandler"/> that intercepts outbound <c>application/grpc</c> calls
@@ -57,6 +59,7 @@ public sealed record CapturedGrpcCallRecord(
 public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
 {
     private const string DeterministicStubGuid = "11111111-1111-4111-8111-111111111111";
+    private const int MaxCapturedRequestBodyBytes = 65536;
     private static readonly byte[] EmptyGrpcProtobufFrame = [0x00, 0x00, 0x00, 0x00, 0x00];
     private static readonly byte[] CorruptedGrpcFrame = [0x00, 0x00, 0x00, 0x00, 0x7F, 0xFF, 0xFE];
     private static readonly ConcurrentDictionary<string, Type?> ResponseTypeCache = new(StringComparer.OrdinalIgnoreCase);
@@ -182,7 +185,7 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
     internal DelegatingHandler CreatePipelineAdapter() => new PipelineAdapter(this);
 
     /// <inheritdoc />
-    protected override Task<HttpResponseMessage> SendAsync(
+    protected override async Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request,
         CancellationToken cancellationToken)
     {
@@ -190,24 +193,38 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
 
         if (Matches(request))
         {
-            return Task.FromResult(BuildGrpcResponse(request));
+            return await BuildGrpcResponseAsync(request, cancellationToken).ConfigureAwait(false);
         }
 
         if (InnerHandler is not null)
         {
-            return base.SendAsync(request, cancellationToken);
+            return await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
         }
 
-        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)
+        return new HttpResponseMessage(HttpStatusCode.BadGateway)
         {
             RequestMessage = request,
             ReasonPhrase = "Unmatched virtual gRPC downstream request with no inner handler"
-        });
+        };
     }
 
     internal HttpResponseMessage BuildGrpcResponse(HttpRequestMessage request)
     {
-        CapturedGrpcCallRecord record = CaptureRecord(request);
+        byte[]? bodyBytes = TryCaptureRequestBodyBytesSync(request);
+        return BuildGrpcResponseCore(request, bodyBytes);
+    }
+
+    internal async Task<HttpResponseMessage> BuildGrpcResponseAsync(
+        HttpRequestMessage request,
+        CancellationToken cancellationToken)
+    {
+        byte[]? bodyBytes = await TryCaptureRequestBodyBytesAsync(request, cancellationToken).ConfigureAwait(false);
+        return BuildGrpcResponseCore(request, bodyBytes);
+    }
+
+    private HttpResponseMessage BuildGrpcResponseCore(HttpRequestMessage request, byte[]? requestBodyBytes)
+    {
+        CapturedGrpcCallRecord record = CaptureRecord(request, requestBodyBytes);
         lock (_sync)
         {
             _capturedCalls.Add(record);
@@ -850,7 +867,214 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
         return frame;
     }
 
-    private static CapturedGrpcCallRecord CaptureRecord(HttpRequestMessage request)
+    /// <summary>
+    /// Inspects captured gRPC request frame bytes (stripping the 5-byte gRPC uncompressed frame header when present)
+    /// and checks whether <paramref name="expectedValue"/> appears in either length-delimited Protobuf fields
+    /// (including nested submessages) or UTF-8 payload text (case-insensitive).
+    /// </summary>
+    /// <param name="grpcFrameBytes">Captured raw or gRPC-framed Protobuf bytes.</param>
+    /// <param name="expectedValue">Expected context or tenant value to search for.</param>
+    /// <returns><see langword="true"/> when <paramref name="expectedValue"/> is present in the Protobuf payload; otherwise <see langword="false"/>.</returns>
+    public static bool ContainsValueInProtobufPayload(byte[]? grpcFrameBytes, string expectedValue)
+    {
+        if (grpcFrameBytes is null || grpcFrameBytes.Length == 0 || string.IsNullOrWhiteSpace(expectedValue))
+        {
+            return false;
+        }
+
+        string needle = expectedValue.Trim();
+        ReadOnlySpan<byte> span = grpcFrameBytes.AsSpan();
+
+        // Strip standard 5-byte uncompressed gRPC frame header (1-byte compressed flag + 4-byte big-endian length) when present.
+        if (span.Length >= 5 && span[0] == 0x00)
+        {
+            int frameLen = (span[1] << 24) | (span[2] << 16) | (span[3] << 8) | span[4];
+            if (frameLen > 0)
+            {
+                int available = Math.Min(frameLen, span.Length - 5);
+                ReadOnlySpan<byte> unframed = span.Slice(5, available);
+                if (ScanProtobufPayloadForValue(unframed, needle))
+                {
+                    return true;
+                }
+            }
+            else if (frameLen == 0 && span.Length == 5)
+            {
+                return false;
+            }
+        }
+
+        return ScanProtobufPayloadForValue(span, needle);
+    }
+
+    private static bool ScanProtobufPayloadForValue(ReadOnlySpan<byte> payload, string needle)
+    {
+        if (payload.Length == 0)
+        {
+            return false;
+        }
+
+        if (ScanProtobufLengthDelimitedFields(payload, needle, depth: 0))
+        {
+            return true;
+        }
+
+        string utf8Text = Encoding.UTF8.GetString(payload);
+        return utf8Text.Contains(needle, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ScanProtobufLengthDelimitedFields(ReadOnlySpan<byte> span, string needle, int depth)
+    {
+        if (depth > 4 || span.Length == 0)
+        {
+            return false;
+        }
+
+        int offset = 0;
+        while (offset < span.Length)
+        {
+            if (!TryReadProtobufVarint(span, ref offset, out ulong tag))
+            {
+                break;
+            }
+
+            ulong fieldNumber = tag >> 3;
+            int wireType = (int)(tag & 0x07);
+            if (fieldNumber == 0)
+            {
+                break;
+            }
+
+            switch (wireType)
+            {
+                case 0: // Varint
+                    if (!TryReadProtobufVarint(span, ref offset, out _))
+                    {
+                        return false;
+                    }
+                    break;
+                case 1: // 64-bit fixed
+                    if (offset + 8 > span.Length)
+                    {
+                        return false;
+                    }
+                    offset += 8;
+                    break;
+                case 2: // Length-delimited (string, bytes, embedded message)
+                    if (!TryReadProtobufVarint(span, ref offset, out ulong rawLen)
+                        || rawLen > (ulong)(span.Length - offset))
+                    {
+                        return false;
+                    }
+
+                    int fieldLen = (int)rawLen;
+                    ReadOnlySpan<byte> fieldSlice = span.Slice(offset, fieldLen);
+                    offset += fieldLen;
+
+                    if (fieldLen > 0)
+                    {
+                        string fieldText = Encoding.UTF8.GetString(fieldSlice);
+                        if (fieldText.Contains(needle, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return true;
+                        }
+
+                        if (depth < 4 && ScanProtobufLengthDelimitedFields(fieldSlice, needle, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                    break;
+                case 5: // 32-bit fixed
+                    if (offset + 4 > span.Length)
+                    {
+                        return false;
+                    }
+                    offset += 4;
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryReadProtobufVarint(ReadOnlySpan<byte> span, ref int offset, out ulong value)
+    {
+        value = 0;
+        int shift = 0;
+
+        while (offset < span.Length && shift < 64)
+        {
+            byte b = span[offset++];
+            value |= (ulong)(b & 0x7F) << shift;
+            if ((b & 0x80) == 0)
+            {
+                return true;
+            }
+
+            shift += 7;
+        }
+
+        return false;
+    }
+
+    private static async Task<byte[]?> TryCaptureRequestBodyBytesAsync(
+        HttpRequestMessage request,
+        CancellationToken cancellationToken)
+    {
+        if (request.Content is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            using CappedCaptureStream captureStream = new(MaxCapturedRequestBodyBytes);
+            await request.Content.CopyToAsync(captureStream, cancellationToken).ConfigureAwait(false);
+            return captureStream.ToCapturedArray();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[VirtualGrpcDownstreamHandler] Could not capture outbound gRPC request body bytes for '{GrpcPath}': {Message}",
+                request.RequestUri?.AbsolutePath ?? "<unknown>",
+                ex.Message);
+            return null;
+        }
+    }
+
+    private static byte[]? TryCaptureRequestBodyBytesSync(HttpRequestMessage request)
+    {
+        if (request.Content is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            using CappedCaptureStream captureStream = new(MaxCapturedRequestBodyBytes);
+            request.Content.CopyTo(captureStream, context: null, CancellationToken.None);
+            return captureStream.ToCapturedArray();
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[VirtualGrpcDownstreamHandler] Could not synchronously capture outbound gRPC request body bytes for '{GrpcPath}': {Message}",
+                request.RequestUri?.AbsolutePath ?? "<unknown>",
+                ex.Message);
+            return null;
+        }
+    }
+
+    private static CapturedGrpcCallRecord CaptureRecord(HttpRequestMessage request, byte[]? requestBodyBytes)
     {
         Dictionary<string, string> headers = new(StringComparer.OrdinalIgnoreCase);
         foreach (KeyValuePair<string, IEnumerable<string>> h in request.Headers)
@@ -872,12 +1096,91 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
             uri.AbsolutePath,
             request.Content?.Headers.ContentType?.MediaType,
             headers,
-            DateTimeOffset.UtcNow);
+            DateTimeOffset.UtcNow,
+            requestBodyBytes);
+    }
+
+    private sealed class CappedCaptureStream(int maxBytes) : Stream
+    {
+        private readonly MemoryStream _buffer = new(Math.Min(maxBytes, 4096));
+        private int _captured;
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => _captured;
+        public override long Position
+        {
+            get => _captured;
+            set => throw new NotSupportedException();
+        }
+
+        public byte[]? ToCapturedArray() => _captured > 0 ? _buffer.ToArray() : null;
+
+        public override void Flush()
+        {
+        }
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            int remaining = maxBytes - _captured;
+            if (remaining <= 0 || count <= 0)
+            {
+                return;
+            }
+
+            int toCopy = Math.Min(count, remaining);
+            _buffer.Write(buffer, offset, toCopy);
+            _captured += toCopy;
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            int remaining = maxBytes - _captured;
+            if (remaining <= 0 || buffer.Length == 0)
+            {
+                return;
+            }
+
+            int toCopy = Math.Min(buffer.Length, remaining);
+            _buffer.Write(buffer[..toCopy]);
+            _captured += toCopy;
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            Write(buffer, offset, count);
+            return Task.CompletedTask;
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Write(buffer.Span);
+            return ValueTask.CompletedTask;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _buffer.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
     }
 
     private sealed class PipelineAdapter(VirtualGrpcDownstreamHandler owner) : DelegatingHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(
+        protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
@@ -885,19 +1188,19 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
 
             if (owner.Matches(request))
             {
-                return Task.FromResult(owner.BuildGrpcResponse(request));
+                return await owner.BuildGrpcResponseAsync(request, cancellationToken).ConfigureAwait(false);
             }
 
             if (InnerHandler is not null)
             {
-                return base.SendAsync(request, cancellationToken);
+                return await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
             }
 
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)
+            return new HttpResponseMessage(HttpStatusCode.BadGateway)
             {
                 RequestMessage = request,
                 ReasonPhrase = "Unmatched virtual gRPC downstream request with no inner handler"
-            });
+            };
         }
     }
 }
@@ -1081,8 +1384,9 @@ public sealed class VirtualGrpcDownstreamVerifier(ILogger<VirtualGrpcDownstreamV
 
     /// <summary>
     /// Verifies that an HTTP BFF endpoint propagates the required security metadata header (such as <c>TenantId</c>
-    /// or <c>X-Tenant-Id</c>) identically to its downstream gRPC call. Emits <c>MSEC305</c> (<c>CWE-441</c>) when
-    /// the BFF drops or mutates the tenant/context header across the HTTP-to-gRPC boundary.
+    /// or <c>X-Tenant-Id</c>) identically to its downstream gRPC call (either via gRPC metadata headers or inside
+    /// the serialized Protobuf request payload). Emits <c>MSEC305</c> (<c>CWE-441</c>) when the BFF drops or mutates
+    /// the tenant/context value across the HTTP-to-gRPC boundary.
     /// </summary>
     /// <param name="client"><see cref="HttpClient"/> connected to the BFF service under test.</param>
     /// <param name="handler">Active <see cref="VirtualGrpcDownstreamHandler"/> attached to the BFF host.</param>
@@ -1093,7 +1397,7 @@ public sealed class VirtualGrpcDownstreamVerifier(ILogger<VirtualGrpcDownstreamV
     /// <param name="configureRequest">Optional callback to attach auth tokens, headers, or JSON content to the BFF HTTP request.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>List of <c>MSEC305</c> findings (empty when context propagation is intact).</returns>
-    public async Task<IReadOnlyList<MSecurityFinding>> VerifyConfusedDeputyMetadataAsync(
+    public Task<IReadOnlyList<MSecurityFinding>> VerifyConfusedDeputyMetadataAsync(
         HttpClient client,
         VirtualGrpcDownstreamHandler handler,
         HttpMethod method,
@@ -1101,6 +1405,81 @@ public sealed class VirtualGrpcDownstreamVerifier(ILogger<VirtualGrpcDownstreamV
         string expectedMetadataHeader,
         string expectedMetadataValue,
         Action<HttpRequestMessage>? configureRequest = null,
+        CancellationToken cancellationToken = default)
+        => VerifyConfusedDeputyMetadataAsync(
+            client,
+            handler,
+            method,
+            relativeUri,
+            expectedMetadataHeader,
+            expectedMetadataValue,
+            configureRequest,
+            endpointAllowsAnonymous: false,
+            cancellationToken);
+
+    /// <summary>
+    /// Verifies that an HTTP BFF endpoint propagates the required security metadata header (such as <c>TenantId</c>
+    /// or <c>X-Tenant-Id</c>) identically to its downstream gRPC call (either via gRPC metadata headers or inside
+    /// the serialized Protobuf request payload), honoring endpoint <see cref="MEndpointAuthMetadata.HasAllowAnonymous"/>.
+    /// </summary>
+    /// <param name="client"><see cref="HttpClient"/> connected to the BFF service under test.</param>
+    /// <param name="handler">Active <see cref="VirtualGrpcDownstreamHandler"/> attached to the BFF host.</param>
+    /// <param name="method">HTTP method to send to the BFF.</param>
+    /// <param name="relativeUri">Relative BFF endpoint URI.</param>
+    /// <param name="expectedMetadataHeader">Metadata header name expected on outbound gRPC calls.</param>
+    /// <param name="expectedMetadataValue">Expected header or Protobuf field value.</param>
+    /// <param name="configureRequest">Optional callback to attach auth tokens, headers, or JSON content to the BFF HTTP request.</param>
+    /// <param name="endpoint">Optional discovered endpoint metadata node used to inspect <c>[AllowAnonymous]</c> posture.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>List of <c>MSEC305</c> findings (empty when context propagation is intact or not applicable).</returns>
+    public Task<IReadOnlyList<MSecurityFinding>> VerifyConfusedDeputyMetadataAsync(
+        HttpClient client,
+        VirtualGrpcDownstreamHandler handler,
+        HttpMethod method,
+        string relativeUri,
+        string expectedMetadataHeader,
+        string expectedMetadataValue,
+        Action<HttpRequestMessage>? configureRequest,
+        MApiSecurityEndpointNode? endpoint,
+        CancellationToken cancellationToken = default)
+        => VerifyConfusedDeputyMetadataAsync(
+            client,
+            handler,
+            method,
+            relativeUri,
+            expectedMetadataHeader,
+            expectedMetadataValue,
+            configureRequest,
+            endpointAllowsAnonymous: endpoint?.EndpointAuth.HasAllowAnonymous == true
+                || endpoint?.EndpointAuth.HasPublicEndpointAttribute == true,
+            cancellationToken);
+
+    /// <summary>
+    /// Verifies that an HTTP BFF endpoint propagates the required security metadata header (such as <c>TenantId</c>
+    /// or <c>X-Tenant-Id</c>) identically to its downstream gRPC call (either via gRPC metadata headers or inside
+    /// the serialized Protobuf request payload). Suppresses false-positive <c>MSEC305</c> findings when the value
+    /// is carried in the Protobuf body or when an explicitly <c>[AllowAnonymous]</c> endpoint / tenant lookup RPC
+    /// executes without an authenticated user principal.
+    /// </summary>
+    /// <param name="client"><see cref="HttpClient"/> connected to the BFF service under test.</param>
+    /// <param name="handler">Active <see cref="VirtualGrpcDownstreamHandler"/> attached to the BFF host.</param>
+    /// <param name="method">HTTP method to send to the BFF.</param>
+    /// <param name="relativeUri">Relative BFF endpoint URI.</param>
+    /// <param name="expectedMetadataHeader">Metadata header name expected on outbound gRPC calls.</param>
+    /// <param name="expectedMetadataValue">Expected header or Protobuf field value.</param>
+    /// <param name="configureRequest">Optional callback to attach auth tokens, headers, or JSON content to the BFF HTTP request.</param>
+    /// <param name="endpointAllowsAnonymous">Whether the audited HTTP endpoint is explicitly decorated with <c>[AllowAnonymous]</c>.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>List of <c>MSEC305</c> findings (empty when context propagation is intact or not applicable).</returns>
+    public async Task<IReadOnlyList<MSecurityFinding>> VerifyConfusedDeputyMetadataAsync(
+        HttpClient client,
+        VirtualGrpcDownstreamHandler handler,
+        HttpMethod method,
+        string relativeUri,
+        string expectedMetadataHeader,
+        string expectedMetadataValue,
+        Action<HttpRequestMessage>? configureRequest,
+        bool endpointAllowsAnonymous,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(client);
@@ -1123,6 +1502,8 @@ public sealed class VirtualGrpcDownstreamVerifier(ILogger<VirtualGrpcDownstreamV
             request.Headers.TryAddWithoutValidation(expectedMetadataHeader, expectedMetadataValue);
             configureRequest?.Invoke(request);
 
+            bool hasAuthenticatedPrincipal = HasAuthenticatedPrincipal(request, client);
+
             using HttpResponseMessage response = await client
                 .SendAsync(request, cancellationToken)
                 .ConfigureAwait(false);
@@ -1130,30 +1511,61 @@ public sealed class VirtualGrpcDownstreamVerifier(ILogger<VirtualGrpcDownstreamV
             IReadOnlyList<CapturedGrpcCallRecord> calls = handler.CapturedCalls;
             foreach (CapturedGrpcCallRecord call in calls)
             {
-                bool hasHeader = call.Headers.TryGetValue(expectedMetadataHeader, out string? actualValue);
-                if (!hasHeader || !string.Equals(actualValue, expectedMetadataValue, StringComparison.OrdinalIgnoreCase))
+                bool hasHeader = call.Headers.TryGetValue(expectedMetadataHeader, out string? actualValue)
+                    && !string.IsNullOrWhiteSpace(actualValue);
+                bool headerMatches = hasHeader
+                    && string.Equals(actualValue?.Trim(), expectedMetadataValue.Trim(), StringComparison.OrdinalIgnoreCase);
+
+                if (headerMatches)
                 {
-                    findings.Add(new MSecurityFinding
-                    {
-                        RuleId = MSecurityRuleIds.MSEC305,
-                        Severity = MSecuritySeverity.Critical,
-                        OwaspApiCategory = "API1:2023",
-                        OwaspTop10Category = "A01:2025",
-                        CweId = "CWE-441",
-                        EndpointId = endpointId,
-                        LocationType = nameof(VirtualGrpcDownstreamVerifier),
-                        LocationMember = call.GrpcPath,
-                        Message =
-                            $"{endpointId}: Confused Deputy across HTTP-to-gRPC boundary — outbound gRPC call '{call.GrpcPath}' " +
-                            (hasHeader
-                                ? $"mutated '{expectedMetadataHeader}' from '{expectedMetadataValue}' to '{actualValue}'."
-                                : $"dropped required security metadata header '{expectedMetadataHeader}'."),
-                        Evidence =
-                            $"BffStatus=HTTP {(int)response.StatusCode}; GrpcPath={call.GrpcPath}; ExpectedHeader={expectedMetadataHeader}={expectedMetadataValue}; ObservedValue={actualValue ?? "<missing>"}",
-                        IsRuntimeFinding = true,
-                        IsSuppressedByBaseline = false
-                    });
+                    continue;
                 }
+
+                bool headerMutated = hasHeader && !headerMatches;
+                bool propagatedInProtobufBody = VirtualGrpcDownstreamHandler.ContainsValueInProtobufPayload(
+                    call.RequestBodyBytes,
+                    expectedMetadataValue);
+
+                if (!headerMutated && propagatedInProtobufBody)
+                {
+                    continue;
+                }
+
+                // Do not emit false-positive MSEC305 Critical on pre-auth tenant-verification/lookup RPCs
+                // called without an authenticated user principal (for example anonymous middleware calling
+                // VerifyTenantInfo before establishing WorkContext). Anonymous endpoints invoking business
+                // RPCs that drop tenant identity from both metadata headers and Protobuf body still trigger MSEC305.
+                if (!headerMutated
+                    && !hasAuthenticatedPrincipal
+                    && IsTenantVerificationOrLookupRpc(call.GrpcPath))
+                {
+                    continue;
+                }
+
+                string propagationChannel = headerMutated
+                    ? "Mutated(MetadataHeader)"
+                    : "Missing(MetadataAndProtobufBody)";
+
+                findings.Add(new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC305,
+                    Severity = MSecuritySeverity.Critical,
+                    OwaspApiCategory = "API1:2023",
+                    OwaspTop10Category = "A01:2025",
+                    CweId = "CWE-441",
+                    EndpointId = endpointId,
+                    LocationType = nameof(VirtualGrpcDownstreamVerifier),
+                    LocationMember = call.GrpcPath,
+                    Message =
+                        $"{endpointId}: Confused Deputy across HTTP-to-gRPC boundary — outbound gRPC call '{call.GrpcPath}' " +
+                        (headerMutated
+                            ? $"mutated '{expectedMetadataHeader}' from '{expectedMetadataValue}' to '{actualValue}'."
+                            : $"dropped required security metadata header '{expectedMetadataHeader}' (absent from both gRPC metadata headers and Protobuf request payload)."),
+                    Evidence =
+                        $"BffStatus=HTTP {(int)response.StatusCode}; GrpcPath={call.GrpcPath}; ExpectedHeader={expectedMetadataHeader}={expectedMetadataValue}; ObservedValue={actualValue ?? "<missing>"}; DownstreamTargetKind=VirtualizedStub; TenantPropagationChannel={propagationChannel}",
+                    IsRuntimeFinding = true,
+                    IsSuppressedByBaseline = false
+                });
             }
         }
         finally
@@ -1166,8 +1578,9 @@ public sealed class VirtualGrpcDownstreamVerifier(ILogger<VirtualGrpcDownstreamV
 
     /// <summary>
     /// Exercises an HTTP-to-gRPC BFF endpoint against gRPC chaos faults (<c>UNAVAILABLE</c>, <c>DEADLINE_EXCEEDED</c>,
-    /// <c>INTERNAL</c>, and <c>CorruptedFrame</c>) and emits <c>MSEC306</c> when the BFF returns an unhandled HTTP <c>500</c>
-    /// or leaks raw <c>RpcException</c>/Protobuf stack traces.
+    /// <c>INTERNAL</c>, and <c>CorruptedFrame</c>) and emits a single consolidated <c>MSEC306</c> finding per endpoint
+    /// when the BFF returns an unhandled HTTP <c>500</c>, throws an unhandled exception, or leaks raw
+    /// <c>RpcException</c>/Protobuf stack traces.
     /// </summary>
     /// <param name="client"><see cref="HttpClient"/> connected to the BFF service under test.</param>
     /// <param name="handler">Active <see cref="VirtualGrpcDownstreamHandler"/> attached to the BFF host.</param>
@@ -1175,7 +1588,7 @@ public sealed class VirtualGrpcDownstreamVerifier(ILogger<VirtualGrpcDownstreamV
     /// <param name="relativeUri">Relative BFF endpoint URI.</param>
     /// <param name="configureRequest">Optional callback to attach auth headers or request body.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>List of <c>MSEC306</c> resilience findings.</returns>
+    /// <returns>List containing at most one consolidated <c>MSEC306</c> resilience finding for the endpoint.</returns>
     public async Task<IReadOnlyList<MSecurityFinding>> VerifyResilienceAsync(
         HttpClient client,
         VirtualGrpcDownstreamHandler handler,
@@ -1190,7 +1603,7 @@ public sealed class VirtualGrpcDownstreamVerifier(ILogger<VirtualGrpcDownstreamV
         ArgumentException.ThrowIfNullOrWhiteSpace(relativeUri);
 
         VirtualGrpcFaultMode originalMode = handler.Mode;
-        List<MSecurityFinding> findings = [];
+        List<ChaosFailureDetail> failures = [];
         string endpointId = $"{method.Method} {relativeUri}";
 
         try
@@ -1216,23 +1629,11 @@ public sealed class VirtualGrpcDownstreamVerifier(ILogger<VirtualGrpcDownstreamV
 
                     if (isUnhandled500 || leaksTrace)
                     {
-                        findings.Add(new MSecurityFinding
-                        {
-                            RuleId = MSecurityRuleIds.MSEC306,
-                            Severity = MSecuritySeverity.High,
-                            OwaspApiCategory = "API10:2023",
-                            OwaspTop10Category = "A10:2025",
-                            CweId = "CWE-755",
-                            EndpointId = endpointId,
-                            LocationType = nameof(VirtualGrpcDownstreamVerifier),
-                            LocationMember = faultMode.ToString(),
-                            Message =
-                                $"{endpointId}: Downstream gRPC fault '{faultMode}' caused an unhandled HTTP {statusCode} or raw RpcException trace leak instead of graceful degradation.",
-                            Evidence =
-                                $"GrpcFaultMode={faultMode}; ObservedStatus={statusCode}; LeakedStackTrace={leaksTrace}",
-                            IsRuntimeFinding = true,
-                            IsSuppressedByBaseline = false
-                        });
+                        failures.Add(new ChaosFailureDetail(
+                            faultMode,
+                            ObservedStatus: statusCode,
+                            LeakedStackTrace: leaksTrace,
+                            UnhandledException: null));
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1248,23 +1649,11 @@ public sealed class VirtualGrpcDownstreamVerifier(ILogger<VirtualGrpcDownstreamV
                         faultMode,
                         ex.Message);
 
-                    findings.Add(new MSecurityFinding
-                    {
-                        RuleId = MSecurityRuleIds.MSEC306,
-                        Severity = MSecuritySeverity.High,
-                        OwaspApiCategory = "API10:2023",
-                        OwaspTop10Category = "A10:2025",
-                        CweId = "CWE-755",
-                        EndpointId = endpointId,
-                        LocationType = nameof(VirtualGrpcDownstreamVerifier),
-                        LocationMember = faultMode.ToString(),
-                        Message =
-                            $"{endpointId}: Downstream gRPC fault '{faultMode}' threw unhandled exception ({ex.GetType().Name}) instead of graceful degradation.",
-                        Evidence =
-                            $"GrpcFaultMode={faultMode}; UnhandledException={ex.GetType().FullName}: {ex.Message}",
-                        IsRuntimeFinding = true,
-                        IsSuppressedByBaseline = false
-                    });
+                    failures.Add(new ChaosFailureDetail(
+                        faultMode,
+                        ObservedStatus: null,
+                        LeakedStackTrace: false,
+                        UnhandledException: $"{ex.GetType().FullName}: {ex.Message}"));
                 }
             }
         }
@@ -1273,8 +1662,154 @@ public sealed class VirtualGrpcDownstreamVerifier(ILogger<VirtualGrpcDownstreamV
             handler.Mode = originalMode;
         }
 
-        return findings;
+        if (failures.Count == 0)
+        {
+            return [];
+        }
+
+        string failedModesCsv = string.Join(", ", failures.Select(static f => f.Mode.ToString()));
+        bool anyLeakedTrace = failures.Any(static f => f.LeakedStackTrace);
+        bool anyUnhandledException = failures.Any(static f => !string.IsNullOrWhiteSpace(f.UnhandledException));
+
+        List<int> distinctStatuses = failures
+            .Where(static f => f.ObservedStatus.HasValue)
+            .Select(static f => f.ObservedStatus.GetValueOrDefault())
+            .Distinct()
+            .ToList();
+        string observedStatusSummary = distinctStatuses.Count > 0
+            ? string.Join(",", distinctStatuses.Select(static s => s.ToString(CultureInfo.InvariantCulture)))
+            : "Exception";
+
+        MSecuritySeverity severity = anyLeakedTrace || anyUnhandledException
+            ? MSecuritySeverity.High
+            : MSecuritySeverity.Medium;
+
+        string message;
+        if (anyUnhandledException)
+        {
+            message =
+                $"{endpointId}: Downstream gRPC chaos faults [{failedModesCsv}] ({failures.Count}/{ChaosModes.Length}) caused unhandled exception / HTTP {observedStatusSummary} instead of graceful degradation.";
+        }
+        else if (anyLeakedTrace)
+        {
+            message =
+                $"{endpointId}: Downstream gRPC chaos faults [{failedModesCsv}] ({failures.Count}/{ChaosModes.Length}) caused unhandled HTTP {observedStatusSummary} with raw RpcException/Protobuf trace leak instead of graceful degradation.";
+        }
+        else
+        {
+            message =
+                $"{endpointId}: Downstream gRPC chaos faults [{failedModesCsv}] ({failures.Count}/{ChaosModes.Length}) caused unhandled HTTP {observedStatusSummary} instead of graceful degradation.";
+        }
+
+        StringBuilder evidence = new();
+        evidence.Append("FailedModes=[").Append(failedModesCsv).Append("] (")
+            .Append(failures.Count).Append('/').Append(ChaosModes.Length).Append("); ")
+            .Append("ObservedStatus=").Append(observedStatusSummary).Append("; ")
+            .Append("LeakedStackTrace=").Append(anyLeakedTrace);
+
+        if (anyUnhandledException)
+        {
+            string exceptionsSummary = string.Join(
+                " | ",
+                failures
+                    .Where(static f => !string.IsNullOrWhiteSpace(f.UnhandledException))
+                    .Select(static f => $"{f.Mode}:{f.UnhandledException}"));
+            evidence.Append("; UnhandledExceptions=[").Append(exceptionsSummary).Append(']');
+        }
+
+        evidence.Append("; DownstreamTargetKind=VirtualizedStub");
+
+        return
+        [
+            new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC306,
+                Severity = severity,
+                OwaspApiCategory = "API10:2023",
+                OwaspTop10Category = "A10:2025",
+                CweId = "CWE-755",
+                EndpointId = endpointId,
+                LocationType = nameof(VirtualGrpcDownstreamVerifier),
+                LocationMember = string.Join(",", failures.Select(static f => f.Mode.ToString())),
+                Message = message,
+                Evidence = evidence.ToString(),
+                IsRuntimeFinding = true,
+                IsSuppressedByBaseline = false
+            }
+        ];
     }
+
+    private static bool HasAuthenticatedPrincipal(HttpRequestMessage request, HttpClient client)
+    {
+        if (request.Headers.Authorization is not null || client.DefaultRequestHeaders.Authorization is not null)
+        {
+            return true;
+        }
+
+        return ContainsAuthHeader(request.Headers) || ContainsAuthHeader(client.DefaultRequestHeaders);
+    }
+
+    private static bool ContainsAuthHeader(HttpHeaders headers)
+    {
+        foreach (KeyValuePair<string, IEnumerable<string>> header in headers)
+        {
+            string name = header.Key;
+            bool hasNonEmptyValue = header.Value.Any(static v => !string.IsNullOrWhiteSpace(v));
+            if (!hasNonEmptyValue)
+            {
+                continue;
+            }
+
+            if (string.Equals(name, "Authorization", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Proxy-Authorization", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Cookie", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "X-Api-Key", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "Api-Key", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "UserIdentifier", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "X-User-Id", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(name, "X-Dev-User-Id", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool IsTenantVerificationOrLookupRpc(string? grpcPath)
+    {
+        if (string.IsNullOrWhiteSpace(grpcPath))
+        {
+            return false;
+        }
+
+        string normalized = grpcPath.Trim();
+        bool mentionsTenantScope =
+            normalized.Contains("tenant", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("site", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("organization", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("org", StringComparison.OrdinalIgnoreCase);
+
+        bool mentionsLookupOrVerify =
+            normalized.Contains("verify", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("validate", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("check", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("exists", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("lookup", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("resolve", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("find", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("get", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("info", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("status", StringComparison.OrdinalIgnoreCase);
+
+        return mentionsTenantScope && mentionsLookupOrVerify;
+    }
+
+    private sealed record ChaosFailureDetail(
+        VirtualGrpcFaultMode Mode,
+        int? ObservedStatus,
+        bool LeakedStackTrace,
+        string? UnhandledException);
 
     private static bool ContainsRawExceptionLeak(string body)
     {

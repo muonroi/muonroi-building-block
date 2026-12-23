@@ -1000,10 +1000,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                     .ConfigureAwait(false);
             }, cancellationToken);
 
-            long grpcBeforeRace = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext);
             launchGate.TrySetResult(true);
             StepExecutionResult[] raceResults = await Task.WhenAll(transitionTask, mutateTask).ConfigureAwait(false);
-            bool hitVirtualGrpcInRace = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext) > grpcBeforeRace;
             StepExecutionResult raceTransition = raceResults[0];
             StepExecutionResult raceMutate = raceResults[1];
 
@@ -1014,12 +1012,22 @@ public sealed class CombinatorialFlowMatrixRunner(
             bool transitionCrashed = raceTransition.StatusCode >= 500
                 && !RuntimeFailureClassifier.IsDownstreamUnavailable(raceTransition.StatusCode, raceTransition.ResponseBody, transitionDiag)
                 && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(raceTransition.ResponseBody, transitionDiag, out _)
-                && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(hitVirtualGrpcInRace, raceTransition.StatusCode, raceTransition.ResponseBody, transitionDiag)
+                && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(
+                    raceTransition.HitVirtualGrpc,
+                    raceTransition.StatusCode,
+                    raceTransition.ResponseBody,
+                    transitionDiag,
+                    raceTransition.VirtualGrpcCalls)
                 && !RuntimeFailureClassifier.TryDetectServiceRegistrationGap(raceTransition.ResponseBody, transitionDiag, configuration, out _, out _);
             bool mutateCrashed = raceMutate.StatusCode >= 500
                 && !RuntimeFailureClassifier.IsDownstreamUnavailable(raceMutate.StatusCode, raceMutate.ResponseBody, mutateDiag)
                 && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(raceMutate.ResponseBody, mutateDiag, out _)
-                && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(hitVirtualGrpcInRace, raceMutate.StatusCode, raceMutate.ResponseBody, mutateDiag)
+                && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(
+                    raceMutate.HitVirtualGrpc,
+                    raceMutate.StatusCode,
+                    raceMutate.ResponseBody,
+                    mutateDiag,
+                    raceMutate.VirtualGrpcCalls)
                 && !RuntimeFailureClassifier.TryDetectServiceRegistrationGap(raceMutate.ResponseBody, mutateDiag, configuration, out _, out _);
             if (!transitionCrashed && !mutateCrashed)
             {
@@ -1126,11 +1134,21 @@ public sealed class CombinatorialFlowMatrixRunner(
         string probeId = MiddlewareLifecycleProbe.CreateProbeId();
         request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
 
+        // Snapshot outbound/virtual gRPC counters strictly around SendAsync (after auth setup).
+        int outboundBefore = GetOutboundHttpCount(state.Context.HostContext);
+        long virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext);
+
         try
         {
             using HttpResponseMessage response = await state.Context.Client
                 .SendAsync(request, cancellationToken)
                 .ConfigureAwait(false);
+
+            bool triggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
+            bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext) > virtualGrpcBefore;
+            IReadOnlyList<Mesh.CapturedGrpcCallRecord> virtualGrpcCalls = hitVirtualGrpc
+                ? RuntimeFailureClassifier.GetVirtualGrpcCallsSince(state.Context.HostContext, virtualGrpcBefore)
+                : [];
 
             int statusCode = (int)response.StatusCode;
             string responseBody = await response.Content
@@ -1148,7 +1166,15 @@ public sealed class CombinatorialFlowMatrixRunner(
                 Truncate(responseBody, 200),
                 chainLabel);
 
-            return new StepExecutionResult(record, responseBody, locationHeader, SkippedUnsupported: false, ProbeId: probeId);
+            return new StepExecutionResult(
+                record,
+                responseBody,
+                locationHeader,
+                SkippedUnsupported: false,
+                ProbeId: probeId,
+                HitVirtualGrpc: hitVirtualGrpc,
+                TriggeredOutboundBlock: triggeredOutboundBlock,
+                VirtualGrpcCalls: virtualGrpcCalls);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1156,6 +1182,12 @@ public sealed class CombinatorialFlowMatrixRunner(
         }
         catch (Exception ex)
         {
+            bool triggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
+            bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext) > virtualGrpcBefore;
+            IReadOnlyList<Mesh.CapturedGrpcCallRecord> virtualGrpcCalls = hitVirtualGrpc
+                ? RuntimeFailureClassifier.GetVirtualGrpcCallsSince(state.Context.HostContext, virtualGrpcBefore)
+                : [];
+
             state.Logger.LogWarning(
                 ex,
                 "[CombinatorialFlowMatrixRunner] Step '{ChainLabel}' failed for {Method} {Uri} as {Persona}: {Message}",
@@ -1175,7 +1207,15 @@ public sealed class CombinatorialFlowMatrixRunner(
                 ResponseExcerpt: Truncate($"Exception({ex.GetType().Name}): {ex.Message}", 200),
                 ChainLabel: chainLabel);
 
-            return new StepExecutionResult(crashRecord, ex.Message, LocationHeader: null, SkippedUnsupported: false);
+            return new StepExecutionResult(
+                crashRecord,
+                ex.Message,
+                LocationHeader: null,
+                SkippedUnsupported: false,
+                ProbeId: probeId,
+                HitVirtualGrpc: hitVirtualGrpc,
+                TriggeredOutboundBlock: triggeredOutboundBlock,
+                VirtualGrpcCalls: virtualGrpcCalls);
         }
     }
 
@@ -1899,8 +1939,6 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 string? body = BuildWalkRequestBody(state.Logger, current.Endpoint, pooledId, branchSeeds, ref prng);
 
-                int outboundBeforeStep = GetOutboundHttpCount(state.Context.HostContext);
-                long virtualGrpcBeforeStep = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext);
                 StepExecutionResult stepResult = await SendStepAsync(
                         state,
                         current.Endpoint,
@@ -1911,8 +1949,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                         chainLabel: $"TierA-Walk{walkIndex + 1}-Step{stepIdx + 1}",
                         cancellationToken)
                     .ConfigureAwait(false);
-                bool stepTriggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBeforeStep;
-                bool stepHitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext) > virtualGrpcBeforeStep;
+                bool stepTriggeredOutboundBlock = stepResult.TriggeredOutboundBlock;
+                bool stepHitVirtualGrpc = stepResult.HitVirtualGrpc;
 
                 steps.Add(stepResult.Record);
                 replayPlan.Add((current, url, persona, body));
@@ -1942,7 +1980,12 @@ public sealed class CombinatorialFlowMatrixRunner(
                     string probeMeta = string.IsNullOrWhiteSpace(stepResult.ProbeId) ? string.Empty : $"ProbeId={stepResult.ProbeId}; ";
                     string exceptionMeta = string.IsNullOrWhiteSpace(stepDiagnostics) ? string.Empty : $"; {stepDiagnostics}";
 
-                    if (!leaksStackTrace && RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(stepHitVirtualGrpc, stepResult.StatusCode, stepResult.ResponseBody, stepDiagnostics))
+                    if (!leaksStackTrace && RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(
+                        stepHitVirtualGrpc,
+                        stepResult.StatusCode,
+                        stepResult.ResponseBody,
+                        stepDiagnostics,
+                        stepResult.VirtualGrpcCalls))
                     {
                         state.AddFindingIfUnique(
                             dedupKey: $"TierA|VirtualDownstreamContractArtifact|{current.Endpoint.EndpointId}",
@@ -2156,8 +2199,6 @@ public sealed class CombinatorialFlowMatrixRunner(
                 return false;
             }
 
-            int outboundBefore = GetOutboundHttpCount(state.Context.HostContext);
-            long virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext);
             StepExecutionResult replay = await SendStepAsync(
                     state,
                     ep,
@@ -2168,8 +2209,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                     chainLabel: "ShrinkReplay",
                     cancellationToken)
                 .ConfigureAwait(false);
-            bool triggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
-            bool replayHitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext) > virtualGrpcBefore;
+            bool triggeredOutboundBlock = replay.TriggeredOutboundBlock;
+            bool replayHitVirtualGrpc = replay.HitVirtualGrpc;
 
             if (i == candidateSteps.Count - 1)
             {
@@ -2178,7 +2219,12 @@ public sealed class CombinatorialFlowMatrixRunner(
                 bool is5xx = replay.StatusCode >= 500
                     && !RuntimeFailureClassifier.IsDownstreamUnavailable(replay.StatusCode, replay.ResponseBody, replayDiagnostics)
                     && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(replay.ResponseBody, replayDiagnostics, out _)
-                    && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(replayHitVirtualGrpc, replay.StatusCode, replay.ResponseBody, replayDiagnostics)
+                    && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(
+                        replayHitVirtualGrpc,
+                        replay.StatusCode,
+                        replay.ResponseBody,
+                        replayDiagnostics,
+                        replay.VirtualGrpcCalls)
                     && !RuntimeFailureClassifier.TryDetectServiceRegistrationGap(replay.ResponseBody, replayDiagnostics, replayConfiguration, out _, out _);
                 bool leaks = !isDevelopment
                     && !string.IsNullOrWhiteSpace(replay.ResponseBody)
@@ -2365,7 +2411,10 @@ public sealed class CombinatorialFlowMatrixRunner(
         string ResponseBody,
         string? LocationHeader,
         bool SkippedUnsupported,
-        string? ProbeId = null)
+        string? ProbeId = null,
+        bool HitVirtualGrpc = false,
+        bool TriggeredOutboundBlock = false,
+        IReadOnlyList<Mesh.CapturedGrpcCallRecord>? VirtualGrpcCalls = null)
     {
         public int StatusCode => Record.StatusCode;
 

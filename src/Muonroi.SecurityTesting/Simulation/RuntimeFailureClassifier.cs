@@ -122,10 +122,62 @@ public static class RuntimeFailureClassifier
         "NullReferenceException"
     ];
 
+    private static readonly string[] LocalInputDecodeMarkers =
+    [
+        "not a valid Base-64 string",
+        "FromBase64String",
+        "FromBase64CharArray",
+        "Convert.FromBase64"
+    ];
+
+    private static readonly string[] AuthMiddlewareGrpcMethodTokens =
+    [
+        "VerifyToken",
+        "ValidateToken",
+        "Introspect",
+        "Authenticate",
+        "CheckPermission",
+        "Authorize"
+    ];
+
     internal static long GetVirtualGrpcInterceptCount(ISecurityTestHostContext hostContext)
     {
         VirtualGrpcDownstreamHandler? handler = hostContext.Services.GetService<VirtualGrpcDownstreamHandler>();
         return handler is not null ? handler.TotalInterceptedCalls : 0L;
+    }
+
+    internal static IReadOnlyList<CapturedGrpcCallRecord> GetVirtualGrpcCallsSince(
+        ISecurityTestHostContext hostContext,
+        long interceptCountBefore)
+    {
+        VirtualGrpcDownstreamHandler? handler = hostContext.Services.GetService<VirtualGrpcDownstreamHandler>();
+        if (handler is null)
+        {
+            return [];
+        }
+
+        long countAfter = handler.TotalInterceptedCalls;
+        if (countAfter <= interceptCountBefore)
+        {
+            return [];
+        }
+
+        IReadOnlyList<CapturedGrpcCallRecord> captured = handler.CapturedCalls;
+        if (captured.Count == 0)
+        {
+            return [];
+        }
+
+        long rawDelta = countAfter - interceptCountBefore;
+        int takeCount = (int)Math.Min(rawDelta, captured.Count);
+        int startIndex = captured.Count - takeCount;
+        List<CapturedGrpcCallRecord> slice = new(takeCount);
+        for (int i = startIndex; i < captured.Count; i++)
+        {
+            slice.Add(captured[i]);
+        }
+
+        return slice;
     }
 
     internal static bool IsVirtualDownstreamContractArtifact(
@@ -133,8 +185,38 @@ public static class RuntimeFailureClassifier
         int statusCode,
         string? responseBody,
         string? diagnostics)
+        => IsVirtualDownstreamContractArtifact(
+            hitVirtualGrpcDownstream,
+            statusCode,
+            responseBody,
+            diagnostics,
+            interceptedCalls: null);
+
+    internal static bool IsVirtualDownstreamContractArtifact(
+        bool hitVirtualGrpcDownstream,
+        int statusCode,
+        string? responseBody,
+        string? diagnostics,
+        IReadOnlyList<CapturedGrpcCallRecord>? interceptedCalls)
     {
+        // Strict invariant: without a virtualized downstream gRPC call during this specific request trace,
+        // a 5xx/FormatException can NEVER be attributed to a VirtualDownstreamContractArtifact.
         if (!hitVirtualGrpcDownstream || statusCode < 500)
+        {
+            return false;
+        }
+
+        if (interceptedCalls is { Count: 0 })
+        {
+            return false;
+        }
+
+        // If the failure is unmistakably a local input Base64 decode error and the only virtualized gRPC
+        // calls observed during this request were auth/token-verification middleware hops (not business
+        // downstream calls), keep it as an unhandled application error rather than a stub artifact.
+        if (IsLocalInputDecodeFailure(responseBody, diagnostics)
+            && interceptedCalls is { Count: > 0 }
+            && AreAllAuthMiddlewareGrpcCalls(interceptedCalls))
         {
             return false;
         }
@@ -149,6 +231,44 @@ public static class RuntimeFailureClassifier
         }
 
         return false;
+    }
+
+    private static bool IsLocalInputDecodeFailure(string? responseBody, string? diagnostics)
+    {
+        foreach (string marker in LocalInputDecodeMarkers)
+        {
+            if ((!string.IsNullOrWhiteSpace(diagnostics) && diagnostics.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrWhiteSpace(responseBody) && responseBody.Contains(marker, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool AreAllAuthMiddlewareGrpcCalls(IReadOnlyList<CapturedGrpcCallRecord> interceptedCalls)
+    {
+        foreach (CapturedGrpcCallRecord call in interceptedCalls)
+        {
+            string path = call.GrpcPath ?? string.Empty;
+            bool isAuthHop = false;
+            foreach (string token in AuthMiddlewareGrpcMethodTokens)
+            {
+                if (path.Contains(token, StringComparison.OrdinalIgnoreCase))
+                {
+                    isAuthHop = true;
+                    break;
+                }
+            }
+
+            if (!isAuthHop)
+            {
+                return false;
+            }
+        }
+
+        return interceptedCalls.Count > 0;
     }
 
     internal static bool IsDownstreamUnavailable(

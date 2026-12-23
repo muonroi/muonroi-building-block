@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Simulation;
 
@@ -782,7 +783,7 @@ public sealed class StaticPolicyAuditor
         });
     }
 
-    private static void AuditValidationAndPaginationDrift(MApiSecurityEndpointNode endpoint, List<MSecurityFinding> findings)
+    private void AuditValidationAndPaginationDrift(MApiSecurityEndpointNode endpoint, List<MSecurityFinding> findings)
     {
         MValidationAndStorageMetadata storage = endpoint.ValidationAndStorage;
         IlBranchSeedExtractor ilAnalyzer = new();
@@ -911,14 +912,33 @@ public sealed class StaticPolicyAuditor
             MFieldConstraintDescriptor? constraint = storage.FieldConstraints.FirstOrDefault(
                 f => string.Equals(f.FieldPath, param.Name, StringComparison.OrdinalIgnoreCase));
 
-            bool hasLowerBound = constraint is not null
+            bool hasConstraintLowerBound = constraint is not null
                 && (constraint.GreaterThan.HasValue || constraint.GreaterThanOrEqual.HasValue);
             bool requiresUpperBound = PageSizeParamNames.Contains(param.Name);
-            bool hasUpperBound = !requiresUpperBound
+            bool hasConstraintUpperBound = !requiresUpperBound
                 || (constraint is not null && (constraint.LessThan.HasValue || constraint.LessThanOrEqual.HasValue));
+
+            bool hasHandlerLowerBound = false;
+            bool hasHandlerUpperBound = false;
+            if (!hasConstraintLowerBound || !hasConstraintUpperBound)
+            {
+                PaginationBoundsHandling handlerBounds = AnalyzePaginationBoundsInHandler(endpoint, param.Name);
+                hasHandlerLowerBound = handlerBounds.HasLowerBoundNormalization;
+                hasHandlerUpperBound = handlerBounds.HasUpperBoundNormalization;
+            }
+
+            bool hasLowerBound = hasConstraintLowerBound || hasHandlerLowerBound;
+            bool hasUpperBound = hasConstraintUpperBound || hasHandlerUpperBound;
 
             if (!hasLowerBound || !hasUpperBound)
             {
+                string lowerBoundEvidence = hasHandlerLowerBound && !hasConstraintLowerBound
+                    ? "True (HandlerNormalized)"
+                    : hasLowerBound.ToString();
+                string upperBoundEvidence = hasHandlerUpperBound && !hasConstraintUpperBound
+                    ? "True (HandlerNormalized)"
+                    : hasUpperBound.ToString();
+
                 findings.Add(new MSecurityFinding
                 {
                     RuleId = MSecurityRuleIds.MSEC003,
@@ -930,12 +950,1015 @@ public sealed class StaticPolicyAuditor
                     LocationType = endpoint.Transport.ControllerTypeName,
                     LocationMember = param.Name,
                     Message = $"Pagination query parameter '{param.Name}' on {endpoint.EndpointId} lacks explicit numeric bounds validation, risking resource exhaustion or negative-offset crashes.",
-                    Evidence = $"Parameter={param.Name}; HasLowerBound={hasLowerBound}; HasUpperBound={hasUpperBound}",
+                    Evidence = $"Parameter={param.Name}; HasLowerBound={lowerBoundEvidence}; HasUpperBound={upperBoundEvidence}",
                     IsRuntimeFinding = false
                 });
             }
         }
     }
+
+    internal readonly record struct PaginationBoundsHandling(
+        bool HasLowerBoundNormalization,
+        bool HasUpperBoundNormalization);
+
+    private readonly record struct DecodedPaginationIlOp(
+        ushort OpCode,
+        int IntOperand,
+        long LongOperand);
+
+    internal PaginationBoundsHandling AnalyzePaginationBoundsInHandler(
+        MApiSecurityEndpointNode endpoint,
+        string parameterName)
+    {
+        if (string.IsNullOrWhiteSpace(parameterName))
+        {
+            return default;
+        }
+
+        List<MethodBase> roots = [];
+        HashSet<Type> inspectedDtoTypes = [];
+
+        // 1. Controller action method(s) and complex query DTOs
+        if (!string.IsNullOrWhiteSpace(endpoint.Transport.ControllerTypeName)
+            && !string.IsNullOrWhiteSpace(endpoint.Transport.ActionMethodName))
+        {
+            Type? controllerType = IlBranchSeedExtractor.ResolveTypeByFullName(endpoint.Transport.ControllerTypeName);
+            if (controllerType is not null)
+            {
+                List<MethodInfo> actionMethods = controllerType
+                    .GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+                    .Where(m => string.Equals(m.Name, endpoint.Transport.ActionMethodName, StringComparison.Ordinal))
+                    .ToList();
+                if (actionMethods.Count == 0)
+                {
+                    actionMethods = controllerType
+                        .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                        .Where(m => string.Equals(m.Name, endpoint.Transport.ActionMethodName, StringComparison.Ordinal))
+                        .ToList();
+                }
+
+                foreach (MethodInfo action in actionMethods)
+                {
+                    roots.Add(action);
+                    foreach (ParameterInfo actionParam in action.GetParameters())
+                    {
+                        Type pt = Nullable.GetUnderlyingType(actionParam.ParameterType) ?? actionParam.ParameterType;
+                        if (pt.IsClass && pt != typeof(string) && inspectedDtoTypes.Add(pt))
+                        {
+                            CollectDtoPropertyNormalizerMethods(pt, parameterName, roots);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. MediatR / Muonroi Mediator request type & handler Handle/HandleAsync method(s)
+        if (!string.IsNullOrWhiteSpace(endpoint.Mediator?.RequestTypeName))
+        {
+            Type? requestType = IlBranchSeedExtractor.ResolveTypeByFullName(endpoint.Mediator.RequestTypeName);
+            if (requestType is not null)
+            {
+                if (inspectedDtoTypes.Add(requestType))
+                {
+                    CollectDtoPropertyNormalizerMethods(requestType, parameterName, roots);
+                }
+
+                foreach (MethodInfo handlerMethod in ResolveMediatorHandlerMethodsForPagination(requestType))
+                {
+                    roots.Add(handlerMethod);
+                }
+            }
+        }
+
+        bool hasLower = false;
+        bool hasUpper = false;
+        HashSet<MethodBase> visited = [];
+
+        foreach (MethodBase root in roots)
+        {
+            InspectMethodForPaginationBounds(
+                root,
+                parameterName,
+                overrideTargetArgIndex: -1,
+                depth: 0,
+                visited,
+                ref hasLower,
+                ref hasUpper);
+
+            if (hasLower && hasUpper)
+            {
+                break;
+            }
+        }
+
+        return new PaginationBoundsHandling(hasLower, hasUpper);
+    }
+
+    private static void CollectDtoPropertyNormalizerMethods(
+        Type dtoType,
+        string parameterName,
+        List<MethodBase> sink)
+    {
+        PropertyInfo? prop = dtoType.GetProperty(
+            parameterName,
+            BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+        if (prop is not null)
+        {
+            if (prop.GetMethod is not null)
+            {
+                sink.Add(prop.GetMethod);
+            }
+
+            if (prop.SetMethod is not null)
+            {
+                sink.Add(prop.SetMethod);
+            }
+        }
+
+        foreach (ConstructorInfo ctor in dtoType.GetConstructors(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (ctor.GetParameters().Any(p => string.Equals(p.Name, parameterName, StringComparison.OrdinalIgnoreCase)))
+            {
+                sink.Add(ctor);
+            }
+        }
+    }
+
+    private IEnumerable<MethodInfo> ResolveMediatorHandlerMethodsForPagination(Type requestType)
+    {
+        HashSet<Type> handlerTypes = [];
+
+        foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (assembly.IsDynamic)
+            {
+                continue;
+            }
+
+            Type[] types;
+            try
+            {
+                types = assembly.GetTypes();
+            }
+            catch (ReflectionTypeLoadException ex)
+            {
+                _logger.LogDebug(
+                    ex,
+                    "[StaticPolicyAuditor] Partial type load while scanning assembly '{Assembly}' for pagination handler of '{RequestType}': {Message}",
+                    assembly.FullName,
+                    requestType.FullName,
+                    ex.Message);
+                types = ex.Types.Where(static t => t is not null).Cast<Type>().ToArray();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(
+                    ex,
+                    "[StaticPolicyAuditor] Failed scanning assembly '{Assembly}' for pagination handler of '{RequestType}': {Message}",
+                    assembly.FullName,
+                    requestType.FullName,
+                    ex.Message);
+                continue;
+            }
+
+            foreach (Type candidate in types)
+            {
+                if (!candidate.IsClass || candidate.IsAbstract || candidate.IsGenericTypeDefinition)
+                {
+                    continue;
+                }
+
+                bool handlesRequest = candidate.GetInterfaces().Any(iface =>
+                    iface.IsGenericType
+                    && (iface.Name.StartsWith("IRequestHandler`", StringComparison.Ordinal)
+                        || iface.Name.StartsWith("IMCommandHandler`", StringComparison.Ordinal)
+                        || iface.Name.StartsWith("IMQueryHandler`", StringComparison.Ordinal))
+                    && iface.GetGenericArguments().Length > 0
+                    && iface.GetGenericArguments()[0] == requestType);
+
+                if (handlesRequest)
+                {
+                    handlerTypes.Add(candidate);
+                }
+            }
+        }
+
+        foreach (Type handlerType in handlerTypes)
+        {
+            MethodInfo? handleMethod = handlerType
+                .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                .FirstOrDefault(m =>
+                    (string.Equals(m.Name, "Handle", StringComparison.Ordinal)
+                        || string.Equals(m.Name, "HandleAsync", StringComparison.Ordinal))
+                    && m.GetParameters().Length >= 1
+                    && m.GetParameters()[0].ParameterType == requestType);
+
+            if (handleMethod is not null)
+            {
+                yield return handleMethod;
+            }
+        }
+    }
+
+    private void InspectMethodForPaginationBounds(
+        MethodBase method,
+        string parameterName,
+        int overrideTargetArgIndex,
+        int depth,
+        HashSet<MethodBase> visited,
+        ref bool hasLowerBound,
+        ref bool hasUpperBound)
+    {
+        if (depth > 2 || !visited.Add(method))
+        {
+            return;
+        }
+
+        // Follow async state-machine MoveNext() when inspecting async controller actions or MediatR handlers.
+        if (method is MethodInfo methodInfo)
+        {
+            AsyncStateMachineAttribute? asyncAttr = methodInfo.GetCustomAttribute<AsyncStateMachineAttribute>();
+            if (asyncAttr?.StateMachineType is Type smType)
+            {
+                Type closedSm = ClosePaginationStateMachineType(smType, method);
+                MethodInfo? moveNext = closedSm.GetMethod(
+                    "MoveNext",
+                    BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                if (moveNext is not null)
+                {
+                    InspectMethodForPaginationBounds(
+                        moveNext,
+                        parameterName,
+                        overrideTargetArgIndex: -1,
+                        depth,
+                        visited,
+                        ref hasLowerBound,
+                        ref hasUpperBound);
+                }
+            }
+        }
+
+        List<DecodedPaginationIlOp>? ops = DecodePaginationIl(method);
+        if (ops is null || ops.Count == 0)
+        {
+            return;
+        }
+
+        Module module = method.Module;
+        Type[] genericTypeArgs = method.DeclaringType is { IsGenericType: true } dt ? dt.GetGenericArguments() : [];
+        Type[] genericMethodArgs = method is MethodInfo mi && mi.IsGenericMethod ? mi.GetGenericArguments() : [];
+        Type? rootOwner = ResolveNonStateMachineOwner(method.DeclaringType);
+
+        int directParamArgIndex = overrideTargetArgIndex;
+        if (directParamArgIndex < 0)
+        {
+            ParameterInfo[] parameters = method.GetParameters();
+            foreach (ParameterInfo p in parameters)
+            {
+                if (string.Equals(p.Name, parameterName, StringComparison.OrdinalIgnoreCase))
+                {
+                    directParamArgIndex = method.IsStatic ? p.Position : p.Position + 1;
+                    break;
+                }
+            }
+
+            // For a property setter `set_<ParamName>(T value)`, arg 1 is `value`.
+            if (directParamArgIndex < 0
+                && !method.IsStatic
+                && string.Equals(method.Name, $"set_{parameterName}", StringComparison.OrdinalIgnoreCase)
+                && parameters.Length == 1)
+            {
+                directParamArgIndex = 1;
+            }
+        }
+
+        string expectedGetterName = $"get_{parameterName}";
+        string expectedBackingFieldName = $"<{parameterName}>k__BackingField";
+        string expectedUnderscoreFieldName = $"_{parameterName}";
+
+        HashSet<int> taintedLocals = [];
+        HashSet<FieldInfo> taintedFields = [];
+        HashSet<int> taintedLoadIndices = [];
+
+        // Two-pass taint propagation so locals/hoisted state-machine fields derived from the pagination
+        // parameter (including Nullable<T>.GetValueOrDefault / get_Value / Math.Max / Math.Min) stay tracked.
+        for (int pass = 0; pass < 2; pass++)
+        {
+            for (int i = 0; i < ops.Count; i++)
+            {
+                bool isTaintedLoad = IsDirectPaginationLoad(
+                    ops[i],
+                    directParamArgIndex,
+                    expectedGetterName,
+                    expectedBackingFieldName,
+                    expectedUnderscoreFieldName,
+                    parameterName,
+                    taintedLocals,
+                    taintedFields,
+                    module,
+                    genericTypeArgs,
+                    genericMethodArgs);
+
+                if (!isTaintedLoad)
+                {
+                    continue;
+                }
+
+                taintedLoadIndices.Add(i);
+
+                // Propagate through Nullable<T>.GetValueOrDefault / get_Value / conv / Math.Max / Math.Min / stloc / stfld
+                int scanEnd = Math.Min(ops.Count, i + 7);
+                for (int k = i + 1; k < scanEnd; k++)
+                {
+                    ushort op = ops[k].OpCode;
+                    if (op is 0x00 or 0x25 or 0x69 or 0x6A or 0x6D or 0x6E) // nop, dup, conv.i4/i8/u4/u8
+                    {
+                        continue;
+                    }
+
+                    if (TryGetPaginationStlocIndex(ops[k], out int stLocIdx))
+                    {
+                        taintedLocals.Add(stLocIdx);
+                        break;
+                    }
+
+                    if (op == 0x7D) // stfld
+                    {
+                        FieldInfo? storedField = TryResolveFieldForPagination(module, ops[k].IntOperand, genericTypeArgs, genericMethodArgs);
+                        if (storedField is not null && storedField.DeclaringType == method.DeclaringType)
+                        {
+                            taintedFields.Add(storedField);
+                        }
+
+                        break;
+                    }
+
+                    if (op is 0x28 or 0x6F) // call / callvirt
+                    {
+                        MethodBase? callee = TryResolveMethodForPagination(module, ops[k].IntOperand, genericTypeArgs, genericMethodArgs);
+                        if (callee is null)
+                        {
+                            break;
+                        }
+
+                        if (IsNullableNumericUnwrapCall(callee) || IsMathClampOrBoundCall(callee))
+                        {
+                            taintedLoadIndices.Add(k);
+                            continue;
+                        }
+
+                        break;
+                    }
+
+                    if (TryReadIntegerConstant(ops[k], module, genericTypeArgs, genericMethodArgs, out _))
+                    {
+                        continue;
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        // Evaluate bounds checks and normalization calls anchored on every tainted load of `parameterName`.
+        foreach (int loadIdx in taintedLoadIndices)
+        {
+            // Check constant pushed immediately BEFORE the tainted load (e.g. `Math.Max(1, pageIndex)` or `1 > pageIndex`).
+            long? precedingConstant = FindPrecedingIntegerConstant(ops, loadIdx, module, genericTypeArgs, genericMethodArgs);
+            long? followingConstant = null;
+            bool sawArithmetic = false;
+
+            int windowEnd = Math.Min(ops.Count, loadIdx + 12);
+            for (int k = loadIdx + 1; k < windowEnd; k++)
+            {
+                ushort op = ops[k].OpCode;
+                if (op is 0x00 or 0x25 or 0x69 or 0x6A or 0x6D or 0x6E) // nop, dup, conv.*
+                {
+                    continue;
+                }
+
+                if (op is 0x2A or 0x7A) // ret, throw
+                {
+                    break;
+                }
+
+                if (op is 0x58 or 0x59 or 0x5A or 0x5B or 0x5C or 0xD6 or 0xD7 or 0xD8 or 0xD9) // add/sub/mul/div/rem
+                {
+                    sawArithmetic = true;
+                    break;
+                }
+
+                if (TryGetPaginationStlocIndex(ops[k], out _) || op == 0x7D) // stloc / stfld ends immediate expression
+                {
+                    break;
+                }
+
+                if (TryReadIntegerConstant(ops[k], module, genericTypeArgs, genericMethodArgs, out long constVal))
+                {
+                    followingConstant ??= constVal;
+                    continue;
+                }
+
+                if (!sawArithmetic && IsOrderedComparisonOpcode(op))
+                {
+                    long? boundValue = followingConstant ?? precedingConstant;
+                    if (boundValue.HasValue)
+                    {
+                        if (boundValue.Value is 0L or 1L)
+                        {
+                            hasLowerBound = true;
+                        }
+                        else if (boundValue.Value > 1L)
+                        {
+                            hasUpperBound = true;
+                        }
+                    }
+
+                    break;
+                }
+
+                if (op is 0x28 or 0x6F) // call / callvirt
+                {
+                    MethodBase? callee = TryResolveMethodForPagination(module, ops[k].IntOperand, genericTypeArgs, genericMethodArgs);
+                    if (callee is null)
+                    {
+                        break;
+                    }
+
+                    if (IsNullableNumericUnwrapCall(callee))
+                    {
+                        continue;
+                    }
+
+                    if (IsMathClampCall(callee))
+                    {
+                        hasLowerBound = true;
+                        hasUpperBound = true;
+                        break;
+                    }
+
+                    if (IsMathMaxCall(callee))
+                    {
+                        long? boundValue = followingConstant ?? precedingConstant;
+                        if (!boundValue.HasValue || boundValue.Value >= 0L)
+                        {
+                            hasLowerBound = true;
+                        }
+
+                        break;
+                    }
+
+                    if (IsMathMinCall(callee))
+                    {
+                        long? boundValue = followingConstant ?? precedingConstant;
+                        if (!boundValue.HasValue || boundValue.Value > 1L)
+                        {
+                            hasUpperBound = true;
+                        }
+
+                        break;
+                    }
+
+                    // Follow same-owner helper call when the tainted pagination value is passed directly
+                    if (depth < 2
+                        && callee.DeclaringType is not null
+                        && rootOwner is not null
+                        && ResolveNonStateMachineOwner(callee.DeclaringType) == rootOwner)
+                    {
+                        ParameterInfo[] helperParams = callee.GetParameters();
+                        int helperArgIndex = -1;
+                        if (helperParams.Length == 1)
+                        {
+                            helperArgIndex = callee.IsStatic ? 0 : 1;
+                        }
+
+                        InspectMethodForPaginationBounds(
+                            callee,
+                            parameterName,
+                            helperArgIndex,
+                            depth + 1,
+                            visited,
+                            ref hasLowerBound,
+                            ref hasUpperBound);
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        // Also follow same-owner helper calls taking a query/request object (e.g. `NormalizePaging(request)`).
+        if (depth < 2 && rootOwner is not null && (!hasLowerBound || !hasUpperBound))
+        {
+            for (int i = 0; i < ops.Count; i++)
+            {
+                if (ops[i].OpCode is not (0x28 or 0x6F))
+                {
+                    continue;
+                }
+
+                MethodBase? callee = TryResolveMethodForPagination(module, ops[i].IntOperand, genericTypeArgs, genericMethodArgs);
+                if (callee is null
+                    || callee.DeclaringType is null
+                    || ResolveNonStateMachineOwner(callee.DeclaringType) != rootOwner)
+                {
+                    continue;
+                }
+
+                InspectMethodForPaginationBounds(
+                    callee,
+                    parameterName,
+                    overrideTargetArgIndex: -1,
+                    depth + 1,
+                    visited,
+                    ref hasLowerBound,
+                    ref hasUpperBound);
+            }
+        }
+    }
+
+    private bool IsDirectPaginationLoad(
+        DecodedPaginationIlOp op,
+        int directParamArgIndex,
+        string expectedGetterName,
+        string expectedBackingFieldName,
+        string expectedUnderscoreFieldName,
+        string parameterName,
+        HashSet<int> taintedLocals,
+        HashSet<FieldInfo> taintedFields,
+        Module module,
+        Type[] genericTypeArgs,
+        Type[] genericMethodArgs)
+    {
+        if (directParamArgIndex >= 0 && TryGetPaginationLdargIndex(op, out int argIdx) && argIdx == directParamArgIndex)
+        {
+            return true;
+        }
+
+        if (TryGetPaginationLdlocIndex(op, out int locIdx) && taintedLocals.Contains(locIdx))
+        {
+            return true;
+        }
+
+        if (op.OpCode is 0x7B or 0x7C) // ldfld / ldflda
+        {
+            FieldInfo? field = TryResolveFieldForPagination(module, op.IntOperand, genericTypeArgs, genericMethodArgs);
+            if (field is not null)
+            {
+                if (taintedFields.Contains(field))
+                {
+                    return true;
+                }
+
+                if (string.Equals(field.Name, parameterName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(field.Name, expectedBackingFieldName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(field.Name, expectedUnderscoreFieldName, StringComparison.OrdinalIgnoreCase)
+                    || field.Name.StartsWith($"<{parameterName}>", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (op.OpCode is 0x28 or 0x6F) // call / callvirt
+        {
+            MethodBase? callee = TryResolveMethodForPagination(module, op.IntOperand, genericTypeArgs, genericMethodArgs);
+            if (callee is not null && string.Equals(callee.Name, expectedGetterName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private long? FindPrecedingIntegerConstant(
+        List<DecodedPaginationIlOp> ops,
+        int loadIdx,
+        Module module,
+        Type[] genericTypeArgs,
+        Type[] genericMethodArgs)
+    {
+        int start = Math.Max(0, loadIdx - 5);
+        for (int j = loadIdx - 1; j >= start; j--)
+        {
+            ushort op = ops[j].OpCode;
+            if (op is 0x00 or 0x69 or 0x6A or 0x6D or 0x6E) // nop, conv.*
+            {
+                continue;
+            }
+
+            // Skip receiver loads preceding `callvirt get_PageIndex` (e.g. `ldarg.0; ldfld request; callvirt get_PageIndex`)
+            if (op is 0x02 or 0x03 or 0x04 or 0x05 or 0x0E or 0x0F or 0x7B or 0x7C or 0x06 or 0x07 or 0x08 or 0x09 or 0x11 or 0x12)
+            {
+                continue;
+            }
+
+            if (TryReadIntegerConstant(ops[j], module, genericTypeArgs, genericMethodArgs, out long val))
+            {
+                return val;
+            }
+
+            break;
+        }
+
+        return null;
+    }
+
+    private bool TryReadIntegerConstant(
+        DecodedPaginationIlOp op,
+        Module module,
+        Type[] genericTypeArgs,
+        Type[] genericMethodArgs,
+        out long value)
+    {
+        switch (op.OpCode)
+        {
+            case 0x15: value = -1; return true;
+            case 0x16: value = 0; return true;
+            case 0x17: value = 1; return true;
+            case 0x18: value = 2; return true;
+            case 0x19: value = 3; return true;
+            case 0x1A: value = 4; return true;
+            case 0x1B: value = 5; return true;
+            case 0x1C: value = 6; return true;
+            case 0x1D: value = 7; return true;
+            case 0x1E: value = 8; return true;
+            case 0x1F: // ldc.i4.s
+            case 0x20: // ldc.i4
+                value = op.IntOperand;
+                return true;
+            case 0x21: // ldc.i8
+                value = op.LongOperand;
+                return true;
+            case 0x7E: // ldsfld (static readonly int/long threshold constants)
+            {
+                FieldInfo? staticField = TryResolveFieldForPagination(module, op.IntOperand, genericTypeArgs, genericMethodArgs);
+                if (staticField is { IsStatic: true }
+                    && (staticField.FieldType == typeof(int) || staticField.FieldType == typeof(long)))
+                {
+                    try
+                    {
+                        object? raw = staticField.GetValue(null);
+                        if (raw is int intVal)
+                        {
+                            value = intVal;
+                            return true;
+                        }
+
+                        if (raw is long longVal)
+                        {
+                            value = longVal;
+                            return true;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(
+                            ex,
+                            "[StaticPolicyAuditor] Unable to read static threshold field '{Type}.{Field}': {Message}",
+                            staticField.DeclaringType?.FullName,
+                            staticField.Name,
+                            ex.Message);
+                    }
+                }
+
+                break;
+            }
+        }
+
+        value = 0;
+        return false;
+    }
+
+    private static bool IsOrderedComparisonOpcode(ushort op)
+        => op is 0x2F or 0x30 or 0x31 or 0x32   // bge.s, bgt.s, ble.s, blt.s
+            or 0x3C or 0x3D or 0x3E or 0x3F     // bge, bgt, ble, blt
+            or 0xFE02 or 0xFE04;                // cgt, clt
+
+    private static bool IsNullableNumericUnwrapCall(MethodBase callee)
+        => callee.DeclaringType is { IsGenericType: true } dt
+            && dt.GetGenericTypeDefinition() == typeof(Nullable<>)
+            && (string.Equals(callee.Name, "GetValueOrDefault", StringComparison.Ordinal)
+                || string.Equals(callee.Name, "get_Value", StringComparison.Ordinal));
+
+    private static bool IsMathClampCall(MethodBase callee)
+        => (callee.DeclaringType == typeof(Math)
+            || callee.DeclaringType == typeof(int)
+            || callee.DeclaringType == typeof(long))
+            && string.Equals(callee.Name, nameof(Math.Clamp), StringComparison.Ordinal);
+
+    private static bool IsMathMaxCall(MethodBase callee)
+        => (callee.DeclaringType == typeof(Math)
+            || callee.DeclaringType == typeof(int)
+            || callee.DeclaringType == typeof(long))
+            && string.Equals(callee.Name, nameof(Math.Max), StringComparison.Ordinal);
+
+    private static bool IsMathMinCall(MethodBase callee)
+        => (callee.DeclaringType == typeof(Math)
+            || callee.DeclaringType == typeof(int)
+            || callee.DeclaringType == typeof(long))
+            && string.Equals(callee.Name, nameof(Math.Min), StringComparison.Ordinal);
+
+    private static bool IsMathClampOrBoundCall(MethodBase callee)
+        => IsMathClampCall(callee) || IsMathMaxCall(callee) || IsMathMinCall(callee);
+
+    private static bool TryGetPaginationLdargIndex(DecodedPaginationIlOp op, out int index)
+    {
+        switch (op.OpCode)
+        {
+            case 0x02: index = 0; return true;
+            case 0x03: index = 1; return true;
+            case 0x04: index = 2; return true;
+            case 0x05: index = 3; return true;
+            case 0x0E: // ldarg.s
+            case 0x0F: // ldarga.s
+            case 0xFE09: // ldarg
+            case 0xFE0A: // ldarga
+                index = op.IntOperand;
+                return true;
+            default:
+                index = -1;
+                return false;
+        }
+    }
+
+    private static bool TryGetPaginationLdlocIndex(DecodedPaginationIlOp op, out int index)
+    {
+        switch (op.OpCode)
+        {
+            case 0x06: index = 0; return true;
+            case 0x07: index = 1; return true;
+            case 0x08: index = 2; return true;
+            case 0x09: index = 3; return true;
+            case 0x11: // ldloc.s
+            case 0x12: // ldloca.s
+            case 0xFE0C: // ldloc
+            case 0xFE0D: // ldloca
+                index = op.IntOperand;
+                return true;
+            default:
+                index = -1;
+                return false;
+        }
+    }
+
+    private static bool TryGetPaginationStlocIndex(DecodedPaginationIlOp op, out int index)
+    {
+        switch (op.OpCode)
+        {
+            case 0x0A: index = 0; return true;
+            case 0x0B: index = 1; return true;
+            case 0x0C: index = 2; return true;
+            case 0x0D: index = 3; return true;
+            case 0x13: // stloc.s
+            case 0xFE0E: // stloc
+                index = op.IntOperand;
+                return true;
+            default:
+                index = -1;
+                return false;
+        }
+    }
+
+    private Type ClosePaginationStateMachineType(Type stateMachineType, MethodBase method)
+    {
+        if (!stateMachineType.IsGenericTypeDefinition)
+        {
+            return stateMachineType;
+        }
+
+        Type? declaringType = method.DeclaringType;
+        if (declaringType is { IsGenericType: true })
+        {
+            Type[] args = declaringType.GetGenericArguments();
+            if (args.Length == stateMachineType.GetGenericArguments().Length)
+            {
+                try
+                {
+                    return stateMachineType.MakeGenericType(args);
+                }
+                catch (ArgumentException ex)
+                {
+                    _logger.LogDebug(
+                        ex,
+                        "[StaticPolicyAuditor] Unable to close generic async state machine '{Type}': {Message}",
+                        stateMachineType.FullName,
+                        ex.Message);
+                }
+            }
+        }
+
+        return stateMachineType;
+    }
+
+    private static Type? ResolveNonStateMachineOwner(Type? type)
+    {
+        Type? current = type;
+        while (current is not null && current.IsNested && current.Name.Contains('<', StringComparison.Ordinal))
+        {
+            current = current.DeclaringType;
+        }
+
+        return current;
+    }
+
+    private MethodBase? TryResolveMethodForPagination(
+        Module module,
+        int token,
+        Type[] genericTypeArgs,
+        Type[] genericMethodArgs)
+    {
+        try
+        {
+            return module.ResolveMethod(token, genericTypeArgs, genericMethodArgs);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "[StaticPolicyAuditor] Skipping unresolvable method token 0x{Token:X8} during pagination IL scan: {Message}",
+                token,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private FieldInfo? TryResolveFieldForPagination(
+        Module module,
+        int token,
+        Type[] genericTypeArgs,
+        Type[] genericMethodArgs)
+    {
+        try
+        {
+            return module.ResolveField(token, genericTypeArgs, genericMethodArgs);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "[StaticPolicyAuditor] Skipping unresolvable field token 0x{Token:X8} during pagination IL scan: {Message}",
+                token,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private List<DecodedPaginationIlOp>? DecodePaginationIl(MethodBase method)
+    {
+        byte[]? il;
+        try
+        {
+            il = method.GetMethodBody()?.GetILAsByteArray();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "[StaticPolicyAuditor] Unable to read IL body of '{Type}.{Method}': {Message}",
+                method.DeclaringType?.FullName,
+                method.Name,
+                ex.Message);
+            return null;
+        }
+
+        if (il is null || il.Length == 0)
+        {
+            return null;
+        }
+
+        List<DecodedPaginationIlOp> result = new(Math.Min(il.Length, 256));
+        int offset = 0;
+
+        while (offset < il.Length)
+        {
+            byte first = il[offset++];
+            ushort op;
+            int operandSize;
+
+            if (first == 0xFE)
+            {
+                if (offset >= il.Length)
+                {
+                    break;
+                }
+
+                byte second = il[offset++];
+                op = (ushort)(0xFE00 | second);
+                operandSize = GetTwoByteIlOperandSize(second);
+            }
+            else if (first == 0x45) // switch
+            {
+                if (offset + 4 > il.Length)
+                {
+                    break;
+                }
+
+                uint count = BinaryPrimitives.ReadUInt32LittleEndian(il.AsSpan(offset, 4));
+                offset += 4;
+                long jumpBytes = (long)count * 4L;
+                if (jumpBytes < 0 || offset + jumpBytes > il.Length)
+                {
+                    break;
+                }
+
+                offset += (int)jumpBytes;
+                result.Add(new DecodedPaginationIlOp(first, (int)count, 0L));
+                continue;
+            }
+            else
+            {
+                op = first;
+                operandSize = GetSingleByteIlOperandSize(first);
+            }
+
+            if (operandSize < 0 || offset + operandSize > il.Length)
+            {
+                break;
+            }
+
+            int intOperand = 0;
+            long longOperand = 0L;
+            if (operandSize == 1)
+            {
+                intOperand = first == 0x1F ? (sbyte)il[offset] : il[offset];
+            }
+            else if (operandSize == 2)
+            {
+                intOperand = BinaryPrimitives.ReadUInt16LittleEndian(il.AsSpan(offset, 2));
+            }
+            else if (operandSize == 4)
+            {
+                intOperand = BinaryPrimitives.ReadInt32LittleEndian(il.AsSpan(offset, 4));
+            }
+            else if (operandSize == 8)
+            {
+                longOperand = BinaryPrimitives.ReadInt64LittleEndian(il.AsSpan(offset, 8));
+            }
+
+            offset += operandSize;
+            result.Add(new DecodedPaginationIlOp(op, intOperand, longOperand));
+        }
+
+        return result;
+    }
+
+    private static int GetSingleByteIlOperandSize(byte op) => op switch
+    {
+        <= 0x0D => 0,
+        >= 0x0E and <= 0x13 => 1,
+        >= 0x14 and <= 0x1E => 0,
+        0x1F => 1,
+        0x20 => 4,
+        0x21 => 8,
+        0x22 => 4,
+        0x23 => 8,
+        >= 0x25 and <= 0x26 => 0,
+        0x27 => 4,
+        0x28 => 4,
+        0x29 => 4,
+        0x2A => 0,
+        >= 0x2B and <= 0x37 => 1,
+        >= 0x38 and <= 0x44 => 4,
+        >= 0x46 and <= 0x6E => 0,
+        >= 0x6F and <= 0x75 => 4,
+        0x76 => 0,
+        >= 0x79 and <= 0x7A => 0,
+        0x7B or 0x7C or 0x7D or 0x7E or 0x7F or 0x80 => 4,
+        0x81 => 4,
+        >= 0x82 and <= 0x8B => 0,
+        0x8C or 0x8D => 4,
+        0x8E => 0,
+        0x8F => 4,
+        >= 0x90 and <= 0xA2 => 0,
+        0xA3 or 0xA4 or 0xA5 => 4,
+        >= 0xB3 and <= 0xC3 => 0,
+        0xC6 => 4,
+        0xD0 => 4,
+        >= 0xD1 and <= 0xDC => 0,
+        0xDD => 4,
+        0xDE => 1,
+        0xDF or 0xE0 => 0,
+        _ => -1
+    };
+
+    private static int GetTwoByteIlOperandSize(byte second) => second switch
+    {
+        <= 0x05 => 0,
+        0x06 or 0x07 => 4,
+        >= 0x09 and <= 0x0E => 2,
+        0x0F or 0x11 => 0,
+        0x12 => 1,
+        0x13 or 0x14 => 0,
+        0x15 or 0x16 => 4,
+        0x17 or 0x18 => 0,
+        0x19 => 1,
+        0x1A => 0,
+        0x1C => 4,
+        0x1D or 0x1E => 0,
+        _ => -1
+    };
 
     private static bool IsStandardInfrastructurePublicRoute(string? routeTemplate)
     {

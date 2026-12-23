@@ -693,6 +693,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
             string validPhaseOutcome;
             string? validPhaseDetails = null;
+            bool validHasBusinessWrites = false;
+            bool validInfraBusWritesOnly = false;
             if (delivery1SetupFailure)
             {
                 validPhaseOutcome = "InvalidProbeSetup";
@@ -730,7 +732,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             {
                 (IReadOnlyList<string> validAllTables, List<string> validBusinessTables, List<string> validInfraTables) =
                     PartitionWriteTables(delivery1.SqlCommands);
-                bool validInfraBusWritesOnly = validAllTables.Count > 0
+                validHasBusinessWrites = validBusinessTables.Count > 0;
+                validInfraBusWritesOnly = validAllTables.Count > 0
                     && validBusinessTables.Count == 0
                     && validInfraTables.Count > 0;
 
@@ -778,6 +781,12 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
+            string? idempotencyScopeTag = validHasBusinessWrites
+                ? "IdempotencyScope=BusinessWrites"
+                : validInfraBusWritesOnly
+                    ? "IdempotencyScope=InfraBusOnly"
+                    : null;
+
             string dupPhaseOutcome;
             int dupPhaseReads = 0;
             int dupPhaseWrites = 0;
@@ -813,6 +822,11 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 notes.Add("Idempotency=NotEvaluated(NoSqlWritesOnRun1)");
                 dupPhaseOutcome = "NotEvaluated";
                 dupPhaseDetails = "NoSqlWritesOnRun1";
+                if (validInfraBusWritesOnly)
+                {
+                    notes.Add("IdempotencyScope=InfraBusOnly");
+                    dupPhaseDetails = $"{dupPhaseDetails}; IdempotencyScope=InfraBusOnly";
+                }
             }
             else if (synthesizedValidPayload is not null)
             {
@@ -847,6 +861,12 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     notes.Add("Idempotency=FailedDuplicateInsert");
                     dupPhaseOutcome = "IdempotencyViolation";
                     dupPhaseDetails = $"DuplicateInserts={string.Join(",", duplicateBusinessInserts)}";
+                    if (!string.IsNullOrWhiteSpace(idempotencyScopeTag))
+                    {
+                        notes.Add(idempotencyScopeTag);
+                        dupPhaseDetails = $"{dupPhaseDetails}; {idempotencyScopeTag}";
+                    }
+
                     findings.Add(new MSecurityFinding
                     {
                         RuleId = MSecurityRuleIds.MSEC312,
@@ -866,6 +886,13 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 {
                     notes.Add("Idempotency=Verified");
                     dupPhaseOutcome = "IdempotencyVerified";
+                    if (!string.IsNullOrWhiteSpace(idempotencyScopeTag))
+                    {
+                        notes.Add(idempotencyScopeTag);
+                        dupPhaseDetails = string.IsNullOrWhiteSpace(dupPhaseDetails)
+                            ? idempotencyScopeTag
+                            : $"{dupPhaseDetails}; {idempotencyScopeTag}";
+                    }
                 }
                 else
                 {

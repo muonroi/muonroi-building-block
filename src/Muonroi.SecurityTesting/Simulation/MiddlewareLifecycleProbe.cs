@@ -21,6 +21,7 @@ namespace Muonroi.SecurityTesting.Simulation;
 /// <param name="ObservedAtUtc">UTC timestamp when the request completed.</param>
 /// <param name="ProbeId">Optional correlation identifier stamped via <c>X-Muonroi-Probe-Id</c> or <c>HttpContext.TraceIdentifier</c>.</param>
 /// <param name="TraceId">Optional W3C <see cref="Activity.TraceId"/> matching structured application logs (<c>trace.id</c>).</param>
+/// <param name="ResponseBodySnippet">Optional truncated HTTP response body snippet captured when a downstream exception was converted to HTTP <c>200 OK</c>.</param>
 public sealed record MiddlewareLifecycleObservation(
     string Method,
     string Path,
@@ -32,7 +33,8 @@ public sealed record MiddlewareLifecycleObservation(
     IReadOnlyDictionary<string, string> ResponseHeaders,
     DateTimeOffset ObservedAtUtc,
     string? ProbeId = null,
-    string? TraceId = null);
+    string? TraceId = null,
+    string? ResponseBodySnippet = null);
 
 /// <summary>
 /// <see cref="IStartupFilter"/> registered when <c>MuonroiSecurityTestOptions.EnableDeepRuntimeSimulation</c> is enabled.
@@ -41,8 +43,11 @@ public sealed record MiddlewareLifecycleObservation(
 /// <see cref="MiddlewareLifecycleProbe.MiddlewareObservationsPropertyKey"/>.
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
 {
+    private const int MaxResponseBodyCaptureBytes = 4096;
+    private const int MaxResponseBodySnippetLength = 512;
     private readonly ThreadSafeSandboxList<MiddlewareLifecycleObservation> _observations;
 
     internal MiddlewareLifecycleStartupFilter(ThreadSafeSandboxList<MiddlewareLifecycleObservation> observations)
@@ -72,6 +77,17 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
 
                 string? traceId = Activity.Current?.TraceId.ToString();
 
+                bool shouldSniffBody = !httpContext.WebSockets.IsWebSocketRequest
+                    && !(httpContext.Request.ContentType?.StartsWith("application/grpc", StringComparison.OrdinalIgnoreCase) ?? false);
+                Stream originalResponseBody = httpContext.Response.Body;
+                ResponseBodySnippetTeeStream? bodyTee = null;
+
+                if (shouldSniffBody)
+                {
+                    bodyTee = new ResponseBodySnippetTeeStream(originalResponseBody, MaxResponseBodyCaptureBytes);
+                    httpContext.Response.Body = bodyTee;
+                }
+
                 try
                 {
                     await outerNext().ConfigureAwait(false);
@@ -84,6 +100,11 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                 }
                 finally
                 {
+                    if (bodyTee is not null)
+                    {
+                        httpContext.Response.Body = originalResponseBody;
+                    }
+
                     if (string.IsNullOrEmpty(tracker.DownstreamExceptionType))
                     {
                         Exception? handledError = httpContext.Features.Get<IExceptionHandlerFeature>()?.Error
@@ -99,6 +120,20 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                     bool swallowedToOk = !string.IsNullOrEmpty(tracker.DownstreamExceptionType)
                         && !tracker.ExceptionEscaped
                         && finalStatusCode == StatusCodes.Status200OK;
+
+                    string? responseBodySnippet = null;
+                    if (swallowedToOk && bodyTee is not null)
+                    {
+                        string? captured = bodyTee.TryDecodeCapturedUtf8();
+                        if (!string.IsNullOrWhiteSpace(captured))
+                        {
+                            responseBodySnippet = captured.Length <= MaxResponseBodySnippetLength
+                                ? captured
+                                : captured[..MaxResponseBodySnippetLength];
+                        }
+                    }
+
+                    bodyTee?.Dispose();
 
                     Dictionary<string, string> headers = new(StringComparer.OrdinalIgnoreCase);
                     foreach (KeyValuePair<string, Microsoft.Extensions.Primitives.StringValues> header in httpContext.Response.Headers)
@@ -117,13 +152,125 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                         headers,
                         DateTimeOffset.UtcNow,
                         probeId,
-                        traceId));
+                        traceId,
+                        responseBodySnippet));
                 }
             });
 
             ObservingApplicationBuilder observingApp = new(app);
             next(observingApp);
         };
+    }
+
+    private sealed class ResponseBodySnippetTeeStream(Stream inner, int maxCaptureBytes) : Stream
+    {
+        private readonly MemoryStream _captured = new(Math.Min(maxCaptureBytes, 1024));
+        private int _capturedCount;
+
+        public override bool CanRead => inner.CanRead;
+        public override bool CanSeek => inner.CanSeek;
+        public override bool CanWrite => inner.CanWrite;
+        public override long Length => inner.Length;
+        public override long Position
+        {
+            get => inner.Position;
+            set => inner.Position = value;
+        }
+
+        public string? TryDecodeCapturedUtf8()
+        {
+            if (_capturedCount <= 0)
+            {
+                return null;
+            }
+
+            try
+            {
+                return Encoding.UTF8.GetString(_captured.GetBuffer(), 0, _capturedCount);
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[MiddlewareLifecycleStartupFilter] Failed to decode captured response body snippet: {Message}",
+                    ex.Message);
+                return null;
+            }
+        }
+
+        public override void Flush() => inner.Flush();
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
+
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => inner.ReadAsync(buffer, offset, count, cancellationToken);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            => inner.ReadAsync(buffer, cancellationToken);
+
+        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+
+        public override void SetLength(long value) => inner.SetLength(value);
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            Capture(buffer.AsSpan(offset, count));
+            inner.Write(buffer, offset, count);
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            Capture(buffer);
+            inner.Write(buffer);
+        }
+
+        public override void WriteByte(byte value)
+        {
+            if (_capturedCount < maxCaptureBytes)
+            {
+                _captured.WriteByte(value);
+                _capturedCount++;
+            }
+
+            inner.WriteByte(value);
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            Capture(buffer.AsSpan(offset, count));
+            return inner.WriteAsync(buffer, offset, count, cancellationToken);
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Capture(buffer.Span);
+            return inner.WriteAsync(buffer, cancellationToken);
+        }
+
+        private void Capture(ReadOnlySpan<byte> data)
+        {
+            int remaining = maxCaptureBytes - _capturedCount;
+            if (remaining <= 0 || data.Length == 0)
+            {
+                return;
+            }
+
+            int toCopy = Math.Min(data.Length, remaining);
+            _captured.Write(data[..toCopy]);
+            _capturedCount += toCopy;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _captured.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
     }
 
     private sealed class MiddlewareRequestObservationTracker
@@ -269,6 +416,204 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
     private static readonly Regex RoutePlaceholderRegex = new(
         @"\{(\*{1,2})?([^}:?*=]+)(?::([^}?=]+))?(\?)?(?:=[^}]+)?\}",
         RegexOptions.Compiled);
+
+    private static readonly Regex TruncatedEnvelopeFlagRegex = new(
+        @"""(?<name>isSuccess|success|succeeded|ok)""\s*:\s*false\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex TruncatedEnvelopeCodeRegex = new(
+        @"""(?<name>errorCode|code|statusCode|status)""\s*:\s*(?:""(?<str>[^""]+)""|(?<num>-?\d+))",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// Inspects a JSON HTTP response body (including safely truncated prefixes) to determine whether
+    /// an exception-handling middleware emitted a deliberate structured error envelope (for example
+    /// <c>{"isSuccess":false,"errorCode":"..."}</c>, <c>{"success":false}</c>, <c>{"succeeded":false}</c>,
+    /// or <c>{"ok":false}</c>) rather than failing open with a success payload.
+    /// </summary>
+    /// <param name="responseBody">Captured response body or truncated JSON snippet.</param>
+    /// <param name="summary">When this method returns <see langword="true"/>, receives a concise summary of the detected error envelope fields.</param>
+    /// <returns><see langword="true"/> when a deliberate structured error envelope is detected; otherwise <see langword="false"/>.</returns>
+    public static bool TryDetectStructuredErrorEnvelope(string? responseBody, out string? summary)
+    {
+        summary = null;
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        string trimmed = responseBody.TrimStart();
+        if (!trimmed.StartsWith('{'))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            string? flagPart = null;
+            string? codePart = null;
+            string? statusPart = null;
+
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                if (flagPart is null
+                    && IsEnvelopeSuccessFlagName(prop.Name)
+                    && prop.Value.ValueKind == JsonValueKind.False)
+                {
+                    flagPart = $"{prop.Name}=false";
+                }
+                else if (codePart is null
+                    && (string.Equals(prop.Name, "errorCode", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(prop.Name, "code", StringComparison.OrdinalIgnoreCase)))
+                {
+                    string? extracted = ExtractScalarValue(prop.Value);
+                    if (!string.IsNullOrWhiteSpace(extracted))
+                    {
+                        codePart = $"{prop.Name}={extracted}";
+                    }
+                }
+                else if (statusPart is null
+                    && (string.Equals(prop.Name, "statusCode", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(prop.Name, "status", StringComparison.OrdinalIgnoreCase)))
+                {
+                    string? extracted = ExtractScalarValue(prop.Value);
+                    if (!string.IsNullOrWhiteSpace(extracted))
+                    {
+                        statusPart = $"{prop.Name}={extracted}";
+                    }
+                }
+            }
+
+            if (flagPart is null)
+            {
+                return false;
+            }
+
+            if (codePart is null)
+            {
+                codePart = TryExtractNestedErrorCode(doc.RootElement);
+            }
+
+            List<string> parts = [flagPart];
+            if (!string.IsNullOrWhiteSpace(codePart))
+            {
+                parts.Add(codePart);
+            }
+
+            if (!string.IsNullOrWhiteSpace(statusPart))
+            {
+                parts.Add(statusPart);
+            }
+
+            summary = string.Join(", ", parts);
+            return true;
+        }
+        catch (JsonException ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[MiddlewareLifecycleProbe] Response body snippet was not complete JSON; evaluating truncated-prefix error envelope markers: {Message}",
+                ex.Message);
+
+            Match flagMatch = TruncatedEnvelopeFlagRegex.Match(trimmed);
+            if (!flagMatch.Success)
+            {
+                return false;
+            }
+
+            List<string> parts = [$"{flagMatch.Groups["name"].Value}=false"];
+            Match codeMatch = TruncatedEnvelopeCodeRegex.Match(trimmed);
+            if (codeMatch.Success)
+            {
+                string val = codeMatch.Groups["str"].Success
+                    ? codeMatch.Groups["str"].Value
+                    : codeMatch.Groups["num"].Value;
+                if (!string.IsNullOrWhiteSpace(val))
+                {
+                    parts.Add($"{codeMatch.Groups["name"].Value}={val}");
+                }
+            }
+
+            summary = string.Join(", ", parts);
+            return true;
+        }
+    }
+
+    private static bool IsEnvelopeSuccessFlagName(string propertyName)
+        => string.Equals(propertyName, "isSuccess", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propertyName, "success", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propertyName, "succeeded", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propertyName, "ok", StringComparison.OrdinalIgnoreCase);
+
+    private static string? ExtractScalarValue(JsonElement element)
+    {
+        return element.ValueKind switch
+        {
+            JsonValueKind.String => element.GetString()?.Trim(),
+            JsonValueKind.Number => element.GetRawText(),
+            JsonValueKind.True => "true",
+            JsonValueKind.False => "false",
+            _ => null
+        };
+    }
+
+    private static string? TryExtractNestedErrorCode(JsonElement root)
+    {
+        foreach (JsonProperty prop in root.EnumerateObject())
+        {
+            if (prop.Value.ValueKind == JsonValueKind.Object
+                && string.Equals(prop.Name, "error", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (JsonProperty nested in prop.Value.EnumerateObject())
+                {
+                    if (string.Equals(nested.Name, "errorCode", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(nested.Name, "code", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string? val = ExtractScalarValue(nested.Value);
+                        if (!string.IsNullOrWhiteSpace(val))
+                        {
+                            return $"{prop.Name}.{nested.Name}={val}";
+                        }
+                    }
+                }
+            }
+            else if (prop.Value.ValueKind == JsonValueKind.Array
+                && (string.Equals(prop.Name, "errorMessages", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "errors", StringComparison.OrdinalIgnoreCase)))
+            {
+                foreach (JsonElement item in prop.Value.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    foreach (JsonProperty nested in item.EnumerateObject())
+                    {
+                        if (string.Equals(nested.Name, "errorCode", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(nested.Name, "code", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string? val = ExtractScalarValue(nested.Value);
+                            if (!string.IsNullOrWhiteSpace(val))
+                            {
+                                return $"{nested.Name}={val}";
+                            }
+                        }
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        return null;
+    }
 
     /// <inheritdoc />
     public string Name => nameof(MiddlewareLifecycleProbe);
@@ -508,7 +853,8 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
         }
 
         int inspected = 0;
-        HashSet<string> reportedEndpoints = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, (MiddlewareLifecycleObservation Observation, bool IsStructuredEnvelope, string? EnvelopeSummary)> selectedByEndpoint =
+            new(StringComparer.OrdinalIgnoreCase);
 
         foreach (MiddlewareLifecycleObservation observation in observations.ToList())
         {
@@ -520,26 +866,90 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
             }
 
             string endpointId = $"{observation.Method} {observation.Path}";
-            if (!reportedEndpoints.Add(endpointId))
-            {
-                continue;
-            }
+            bool isEnvelope = TryDetectStructuredErrorEnvelope(observation.ResponseBodySnippet, out string? envelopeSummary);
 
-            findings.Add(new MSecurityFinding
+            if (!selectedByEndpoint.TryGetValue(endpointId, out var existing))
             {
-                RuleId = MSecurityRuleIds.MSEC302,
-                Severity = MSecuritySeverity.High,
-                OwaspApiCategory = "API8:2023",
-                OwaspTop10Category = "A05:2025",
-                CweId = "CWE-390",
-                EndpointId = endpointId,
-                LocationType = nameof(MiddlewareLifecycleProbe),
-                LocationMember = "SwallowedExceptionToOk",
-                Message = $"Middleware pipeline swallowed downstream exception '{observation.DownstreamExceptionType}' and returned HTTP 200 OK for '{endpointId}'. Unhandled errors must fail closed with an error status code.",
-                Evidence = $"Method={observation.Method}; Path={observation.Path}; FinalStatus={observation.StatusCode}; DownstreamException={observation.DownstreamExceptionType}: {observation.DownstreamExceptionMessage}",
-                IsRuntimeFinding = true,
-                IsSuppressedByBaseline = false
-            });
+                selectedByEndpoint[endpointId] = (observation, isEnvelope, envelopeSummary);
+            }
+            else if (existing.IsStructuredEnvelope && !isEnvelope)
+            {
+                // Prefer reporting a true fail-open (High) over a structured error envelope (Low) if both occurred.
+                selectedByEndpoint[endpointId] = (observation, false, null);
+            }
+        }
+
+        foreach ((string endpointId, (MiddlewareLifecycleObservation observation, bool isStructuredEnvelope, string? envelopeSummary)) in selectedByEndpoint)
+        {
+            string bodySnippet = Truncate(observation.ResponseBodySnippet ?? string.Empty, 512);
+            StringBuilder evidence = new();
+            evidence.Append("Method=").Append(observation.Method)
+                .Append("; Path=").Append(observation.Path)
+                .Append("; FinalStatus=").Append(observation.StatusCode)
+                .Append("; DownstreamException=").Append(observation.DownstreamExceptionType)
+                .Append(": ").Append(observation.DownstreamExceptionMessage);
+
+            if (isStructuredEnvelope)
+            {
+                evidence.Append("; EnvelopeErrorStatus200=True")
+                    .Append("; EnvelopeSummary=").Append(envelopeSummary)
+                    .Append("; ResponseBodySnippet=").Append(bodySnippet);
+
+                if (!string.IsNullOrWhiteSpace(observation.ProbeId))
+                {
+                    evidence.Append("; ProbeId=").Append(observation.ProbeId);
+                }
+
+                if (!string.IsNullOrWhiteSpace(observation.TraceId))
+                {
+                    evidence.Append("; TraceId=").Append(observation.TraceId);
+                }
+
+                findings.Add(new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC302,
+                    Severity = MSecuritySeverity.Low,
+                    OwaspApiCategory = "API8:2023",
+                    OwaspTop10Category = "A05:2025",
+                    CweId = "CWE-390",
+                    EndpointId = endpointId,
+                    LocationType = nameof(MiddlewareLifecycleProbe),
+                    LocationMember = "StructuredErrorEnvelopeWithStatus200",
+                    Message = $"Middleware converted downstream exception '{observation.DownstreamExceptionType}' into a structured error envelope ({envelopeSummary}) with HTTP 200 OK instead of an error HTTP status code.",
+                    Evidence = evidence.ToString(),
+                    IsRuntimeFinding = true,
+                    IsSuppressedByBaseline = false
+                });
+            }
+            else
+            {
+                evidence.Append("; EnvelopeErrorStatus200=False");
+                if (!string.IsNullOrEmpty(bodySnippet))
+                {
+                    evidence.Append("; ResponseBodySnippet=").Append(bodySnippet);
+                }
+
+                if (!string.IsNullOrWhiteSpace(observation.ProbeId))
+                {
+                    evidence.Append("; ProbeId=").Append(observation.ProbeId);
+                }
+
+                findings.Add(new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC302,
+                    Severity = MSecuritySeverity.High,
+                    OwaspApiCategory = "API8:2023",
+                    OwaspTop10Category = "A05:2025",
+                    CweId = "CWE-390",
+                    EndpointId = endpointId,
+                    LocationType = nameof(MiddlewareLifecycleProbe),
+                    LocationMember = "SwallowedExceptionToOk",
+                    Message = $"Middleware pipeline swallowed downstream exception '{observation.DownstreamExceptionType}' and returned HTTP 200 OK for '{endpointId}'. Unhandled errors must fail closed with an error status code.",
+                    Evidence = evidence.ToString(),
+                    IsRuntimeFinding = true,
+                    IsSuppressedByBaseline = false
+                });
+            }
         }
 
         return inspected > 0 ? 1 : 0;

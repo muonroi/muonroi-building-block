@@ -209,8 +209,12 @@ public sealed class Wave6DeepSimulationTests
 
             IReadOnlyList<MSecurityFinding> brokenResilience = await verifier.VerifyResilienceAsync(
                 client, virtualGrpc, HttpMethod.Get, "/api/bff/broken-grpc");
-            brokenResilience.Should().HaveCount(4);
-            brokenResilience.Should().OnlyContain(f => f.RuleId == MSecurityRuleIds.MSEC306 && f.Severity == MSecuritySeverity.High);
+            MSecurityFinding consolidatedMsec306 = brokenResilience.Should()
+                .ContainSingle(f => f.RuleId == MSecurityRuleIds.MSEC306 && f.Severity == MSecuritySeverity.High)
+                .Subject;
+            consolidatedMsec306.Evidence.Should().Contain("FailedModes=[Unavailable, DeadlineExceeded, InternalError, CorruptedFrame] (4/4)");
+            consolidatedMsec306.Evidence.Should().Contain("ObservedStatus=500");
+            consolidatedMsec306.Evidence.Should().Contain("LeakedStackTrace=True");
 
             IReadOnlyList<MSecurityFinding> safeResilience = await verifier.VerifyResilienceAsync(
                 client, virtualGrpc, HttpMethod.Get, "/api/bff/safe-grpc");

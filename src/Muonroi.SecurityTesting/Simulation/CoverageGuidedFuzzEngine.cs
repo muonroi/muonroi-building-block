@@ -140,8 +140,9 @@ public sealed class CoverageGuidedFuzzEngine(
 
             probesExecuted++;
             Stopwatch reqSw = Stopwatch.StartNew();
-            int outboundBefore = GetOutboundHttpCount(context.HostContext);
-            long virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
+            int outboundBefore = 0;
+            long virtualGrpcBefore = 0L;
+            bool sendAttempted = false;
             string probeId = MiddlewareLifecycleProbe.CreateProbeId();
             int statusCode = 0;
             string responseBody = string.Empty;
@@ -160,6 +161,11 @@ public sealed class CoverageGuidedFuzzEngine(
                             cancellationToken)
                         .ConfigureAwait(false);
                     request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
+
+                    // Snapshot outbound/virtual gRPC counters strictly around SendAsync (after auth request construction).
+                    outboundBefore = GetOutboundHttpCount(context.HostContext);
+                    virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
+                    sendAttempted = true;
 
                     using HttpResponseMessage response = await context.Client
                         .SendAsync(request, cancellationToken)
@@ -212,8 +218,13 @@ public sealed class CoverageGuidedFuzzEngine(
                 });
             }
 
-            bool triggeredSandboxOutboundBlock = GetOutboundHttpCount(context.HostContext) > outboundBefore;
-            bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext) > virtualGrpcBefore;
+            bool triggeredSandboxOutboundBlock = sendAttempted
+                && GetOutboundHttpCount(context.HostContext) > outboundBefore;
+            bool hitVirtualGrpc = sendAttempted
+                && RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext) > virtualGrpcBefore;
+            IReadOnlyList<Mesh.CapturedGrpcCallRecord> interceptedGrpcCalls = hitVirtualGrpc
+                ? RuntimeFailureClassifier.GetVirtualGrpcCallsSince(context.HostContext, virtualGrpcBefore)
+                : [];
             bool isCrash = statusCode >= 500 || exceptionTypeName is not null;
             bool leaksStack = !isDevelopment && ContainsStackTrace(responseBody);
             bool isLatencyAnomaly = effectiveOptions.MaxLatencyAnomalyMilliseconds > 0
@@ -234,7 +245,12 @@ public sealed class CoverageGuidedFuzzEngine(
                     bool isDownstreamSandboxFault = isCrash && triggeredSandboxOutboundBlock && !leaksStack && exceptionTypeName is null;
                     bool isVirtualDownstreamArtifact = !isDownstreamSandboxFault
                         && !leaksStack
-                        && RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(hitVirtualGrpc, statusCode, responseBody, combinedDiagnostics);
+                        && RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(
+                            hitVirtualGrpc,
+                            statusCode,
+                            responseBody,
+                            combinedDiagnostics,
+                            interceptedGrpcCalls);
                     string? missingObject = null;
                     bool isSchemaGap = !isDownstreamSandboxFault
                         && !isVirtualDownstreamArtifact

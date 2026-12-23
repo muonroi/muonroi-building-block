@@ -1035,6 +1035,7 @@ public sealed class SecurityAuditOrchestrator
                         tenantHeader,
                         tenantValue,
                         req => ownerEnvelope?.ApplyTo(req),
+                        endpoint,
                         cancellationToken)
                     .ConfigureAwait(false);
 
