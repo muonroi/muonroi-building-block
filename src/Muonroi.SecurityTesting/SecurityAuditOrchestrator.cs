@@ -673,6 +673,91 @@ public sealed class SecurityAuditOrchestrator
         return null;
     }
 
+    private async Task<(string TenantAId, string UserAId, string TenantBId, string UserBId)> ResolvePersonaIdentitiesFromAdapterAsync(
+        ISecurityAuthAdapter? authAdapter,
+        ISecurityTestHostContext hostContext,
+        MApiSecurityGraph graph,
+        CancellationToken cancellationToken)
+    {
+        string tenantA = "tenant-a";
+        string userA = "user-a";
+        string tenantB = "tenant-b";
+        string userB = "user-b";
+
+        if (authAdapter is null)
+        {
+            return (tenantA, userA, tenantB, userB);
+        }
+
+        MApiSecurityEndpointNode sampleEndpoint = graph.Endpoints.Count > 0
+            ? graph.Endpoints[0]
+            : new MApiSecurityEndpointNode { EndpointId = "GET /" };
+
+        try
+        {
+            SecurityAuthEnvelope ownerEnvelope = await authAdapter
+                .AuthenticateAsync(
+                    new SecurityPersonaAuthRequest
+                    {
+                        Persona = SecurityPersonaDescriptor.AuthorizedOwner,
+                        Endpoint = sampleEndpoint,
+                        HostServices = hostContext.Services,
+                        TenantId = tenantA,
+                        UserId = userA
+                    },
+                    cancellationToken)
+                .ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(ownerEnvelope.ClaimTenantId))
+            {
+                tenantA = ownerEnvelope.ClaimTenantId;
+            }
+            else if (!string.IsNullOrWhiteSpace(ownerEnvelope.TenantHeaderValue))
+            {
+                tenantA = ownerEnvelope.TenantHeaderValue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(ownerEnvelope.SubjectUserId))
+            {
+                userA = ownerEnvelope.SubjectUserId;
+            }
+
+            SecurityAuthEnvelope crossEnvelope = await authAdapter
+                .AuthenticateAsync(
+                    new SecurityPersonaAuthRequest
+                    {
+                        Persona = SecurityPersonaDescriptor.CrossTenantAttacker,
+                        Endpoint = sampleEndpoint,
+                        HostServices = hostContext.Services,
+                        TenantId = tenantB,
+                        UserId = userB
+                    },
+                    cancellationToken)
+                .ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(crossEnvelope.ClaimTenantId))
+            {
+                tenantB = crossEnvelope.ClaimTenantId;
+            }
+            else if (!string.IsNullOrWhiteSpace(crossEnvelope.TenantHeaderValue))
+            {
+                tenantB = crossEnvelope.TenantHeaderValue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(crossEnvelope.SubjectUserId))
+            {
+                userB = crossEnvelope.SubjectUserId;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "[SecurityAuditOrchestrator] Could not resolve persona identities from AuthAdapter: {Message}",
+                ex.Message);
+        }
+
+        return (tenantA, userA, tenantB, userB);
+    }
+
     private async Task<int> ExecutePreEnterpriseEventConsumerSimulationAsync(
         ISecurityTestHostContext hostContext,
         MApiSecurityGraph graph,
@@ -690,6 +775,9 @@ public sealed class SecurityAuditOrchestrator
         ISecurityAuthAdapter? activeAuthAdapter = effectiveOptions.AuthAdapter
             ?? hostContext.Services.GetService<ISecurityAuthAdapter>();
 
+        (string resolvedTenantAId, string resolvedUserAId, string resolvedTenantBId, string resolvedUserBId) =
+            await ResolvePersonaIdentitiesFromAdapterAsync(activeAuthAdapter, hostContext, graph, cancellationToken).ConfigureAwait(false);
+
         using HttpClient consumerClient = hostContext.CreateClient();
         SecurityScenarioContext consumerContext = new()
         {
@@ -698,7 +786,11 @@ public sealed class SecurityAuditOrchestrator
             Client = consumerClient,
             AuthAdapter = activeAuthAdapter,
             Profile = effectiveOptions.Profile,
-            SeededEntityIds = seededEntityIds
+            SeededEntityIds = seededEntityIds,
+            TenantAId = resolvedTenantAId,
+            UserAId = resolvedUserAId,
+            TenantBId = resolvedTenantBId,
+            UserBId = resolvedUserBId
         };
 
         EventConsumerSecuritySimulationModule consumerModule = new(effectiveOptions);
@@ -802,6 +894,9 @@ public sealed class SecurityAuditOrchestrator
         ISecurityAuthAdapter? activeAuthAdapter = effectiveOptions.AuthAdapter
             ?? hostContext.Services.GetService<ISecurityAuthAdapter>();
 
+        (string simTenantAId, string simUserAId, string simTenantBId, string simUserBId) =
+            await ResolvePersonaIdentitiesFromAdapterAsync(activeAuthAdapter, hostContext, graph, cancellationToken).ConfigureAwait(false);
+
         using HttpClient simulationClient = hostContext.CreateClient();
         SecurityScenarioContext simulationContext = new()
         {
@@ -810,7 +905,11 @@ public sealed class SecurityAuditOrchestrator
             Client = simulationClient,
             AuthAdapter = activeAuthAdapter,
             Profile = effectiveOptions.Profile,
-            SeededEntityIds = seededEntityIds
+            SeededEntityIds = seededEntityIds,
+            TenantAId = simTenantAId,
+            UserAId = simUserAId,
+            TenantBId = simTenantBId,
+            UserBId = simUserBId
         };
 
         int totalFlowChainsExecuted = 0;
