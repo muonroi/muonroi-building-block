@@ -37,7 +37,7 @@ public partial class LicenseVerifierTests
         File.WriteAllText(pubKeyPath, attacker.ExportRSAPublicKeyPem());
         MJsonSerializeService json = new();
         LicensePayload forged = CreateSignedPayload(attacker, json, "LIC-FORGED", ["*"], expiresAt: DateTimeOffset.UtcNow.AddDays(30));
-        ActivationProof forgedProof = CreateSignedProof(attacker, forged, LicenseTier.Enterprise, ["*"], useLegacy: false);
+        ActivationProof forgedProof = CreateSignedProof(attacker, forged, LicenseTier.Enterprise, ["*"], v1Only: false);
 
         LicenseVerifier verifier = new(new LicenseConfigs { PublicKeyPath = pubKeyPath }, null, json);
         LicenseState state = verifier.Verify(null, forgedProof, "fp");
@@ -88,7 +88,7 @@ public partial class LicenseVerifierTests
         MJsonSerializeService json = new();
         LicensePayload payload = CreateSignedPayload(keyA, json, "LIC-ROTATED", ["*"], expiresAt: DateTimeOffset.UtcNow.AddDays(30));
         payload.SigningKeyCertificate = Certify(root, keyA, "key-A");
-        ActivationProof proof = CreateSignedProof(keyB, payload, LicenseTier.Enterprise, ["*"], useLegacy: false);
+        ActivationProof proof = CreateSignedProof(keyB, payload, LicenseTier.Enterprise, ["*"], v1Only: false);
         proof.SigningKeyId = "key-B";
         proof.SigningKeyCertificate = Certify(root, keyB, "key-B");
 
@@ -181,7 +181,7 @@ public partial class LicenseVerifierTests
         MJsonSerializeService json = new();
         LicensePayload payload = CreateSignedPayload(signingKey, json, "LIC-KID", ["*"], expiresAt: DateTimeOffset.UtcNow.AddDays(30));
         payload.SigningKeyCertificate = Certify(root, signingKey, "key-1");
-        ActivationProof proof = CreateSignedProof(signingKey, payload, LicenseTier.Enterprise, ["*"], useLegacy: false);
+        ActivationProof proof = CreateSignedProof(signingKey, payload, LicenseTier.Enterprise, ["*"], v1Only: false);
         proof.SigningKeyId = "key-other";
         proof.SigningKeyCertificate = Certify(root, signingKey, "key-1");
 
@@ -201,7 +201,7 @@ public partial class LicenseVerifierTests
         MJsonSerializeService json = new();
         LicensePayload payload = CreateSignedPayload(signingKey, json, "LIC-PROOF-ROOT", ["*"], expiresAt: DateTimeOffset.UtcNow.AddDays(30));
         payload.SigningKeyCertificate = Certify(root, signingKey, "key-1");
-        ActivationProof proof = CreateSignedProof(signingKey, payload, LicenseTier.Enterprise, ["*"], useLegacy: false);
+        ActivationProof proof = CreateSignedProof(signingKey, payload, LicenseTier.Enterprise, ["*"], v1Only: false);
         proof.SigningKeyCertificate = Certify(otherRoot, signingKey, "key-1");
 
         LicenseVerifier verifier = new(new LicenseConfigs(), null, json, null, RootAnchors(root));

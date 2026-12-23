@@ -19,7 +19,7 @@
   Directory containing the .nupkg files (e.g. ./artifacts/all).
 
 .PARAMETER LicenseServerUrl
-  Base URL of the license server, e.g. https://license.truyentm.xyz:8081.
+  Base URL of the license server, e.g. https://license.muonroi.com.
 
 .PARAMETER AdminApiKey
   Admin/CI API key with the license-generate permission. Defaults to $env:LICENSE_SERVER_ADMIN_KEY.

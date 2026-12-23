@@ -280,7 +280,7 @@
 
 | File | Class | Notes |
 |------|-------|-------|
-| License/LicenseVerifier.cs | `LicenseVerifier` | Verifies payload + activation proof; signing key must chain to a compiled-in root (`PublicKeyPath` only accepted if it IS the root key) |
+| License/LicenseVerifier.cs | `LicenseVerifier` | Verifies payload + activation proof; signing key must chain to a compiled-in root (`PublicKeyPath` only accepted if it IS the root key); proof must carry a valid `MachineBoundSignature` and its `MachineFingerprint` must equal the runtime fingerprint |
 | License/LicenseTrustAnchors.cs | `LicenseTrustAnchors` (internal) | Compiled-in root public key(s), `muonroi-license-root-2026`; tests inject anchors via InternalsVisibleTo |
 
 ### Governance.Enterprise (`src/Muonroi.Governance.Enterprise/`)
@@ -289,10 +289,10 @@
 |------|-------|-------|
 | License/AntiTamperDetector.cs | `AntiTamperDetector` | x64 CONTEXT64 support, DR0-DR3 hardware breakpoint detection |
 | License/EnterpriseLicenseGuardEnhancer.cs | `EnterpriseLicenseGuardEnhancer` | Uses `ISystemExecutionContextAccessor` for tenant resolution |
-| License/LicenseActivator.cs | `LicenseActivator` | Saves JWT from activation response via `SaveActivationJwtAsync()`, `GetActivationJwtPath()` |
+| License/LicenseActivator.cs | `LicenseActivator` | Sends the runtime `ILicenseFingerprintProvider` fingerprint (proof is bound to it); saves JWT from activation response via `SaveActivationJwtAsync()`, `GetActivationJwtPath()` |
 | License/LicenseStore.cs | `LicenseStore` | Implements `ILicenseStore` — `LoadActivationJwt()`, `SaveActivationJwt(string jwt)` |
 | License/CodeIntegrityVerifier.cs | `CodeIntegrityVerifier` | Assembly checksum; paid tier without approved manifest fails closed (hashes approved by `scripts/register-assembly-hashes.ps1`) |
-| License/FingerprintProvider.cs | `FingerprintProvider` | Hardware fingerprint |
+| License/FingerprintProvider.cs | `FingerprintProvider` | Enterprise fingerprint; honours `FingerprintScope` (`ProjectOnly` = no hardware) |
 | License/LicenseHeartbeatService.cs | `LicenseHeartbeatService` | Heartbeat keep-alive |
 | License/HmacFingerprintSigner.cs | `HmacFingerprintSigner` | HMAC chain signing |
 | Endpoints/LicenseInfoEndpointExtensions.cs | Extension | `app.MapMuonroiLicenseInfoEndpoint()` → `GET /api/v1/license/info` returning tier + JWT for frontend |

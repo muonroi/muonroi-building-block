@@ -136,7 +136,7 @@ public sealed class LicenseVerifier
         ActivationProof? verifiedProof = null;
         if (activationProof != null)
         {
-            string? proofError = VerifyActivationProof(activationProof, payload);
+            string? proofError = VerifyActivationProof(activationProof, payload, runtimeFingerprint);
             if (proofError != null)
             {
                 logger?.Warn("[License] Activation proof rejected for license {LicenseId}: {Error}",
@@ -232,11 +232,13 @@ public sealed class LicenseVerifier
         return rsa.VerifyData(data, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
     }
 
-    private string? VerifyActivationProof(ActivationProof proof, LicensePayload payload)
+    private string? VerifyActivationProof(ActivationProof proof, LicensePayload payload, string runtimeFingerprint)
     {
-        if (string.IsNullOrWhiteSpace(proof.Signature))
+        // Only the machine-bound signature covers MachineFingerprint; the v1 Signature (kept for older
+        // clients) does not, so accepting it would let a proof be copied to any machine.
+        if (string.IsNullOrWhiteSpace(proof.MachineBoundSignature))
         {
-            return "Activation proof signature missing.";
+            return "Activation proof is not machine-bound. Re-activate against the current license server.";
         }
 
         if (proof.SigningKeyCertificate != null &&
@@ -257,23 +259,27 @@ public sealed class LicenseVerifier
         byte[] signatureBytes;
         try
         {
-            signatureBytes = Convert.FromBase64String(proof.Signature);
+            signatureBytes = Convert.FromBase64String(proof.MachineBoundSignature);
         }
         catch (FormatException ex)
         {
             logger?.Warn("[License] Activation proof signature is not valid base64: {Error}", ex.Message);
             return "Activation proof signature invalid.";
         }
-        byte[] currentData = Encoding.UTF8.GetBytes(proof.GetSigningData());
-        bool currentValid = rsa.VerifyData(currentData, signatureBytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        if (!currentValid)
+
+        byte[] signedData = Encoding.UTF8.GetBytes(proof.GetMachineBoundSigningData());
+        if (!rsa.VerifyData(signedData, signatureBytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1))
         {
-            byte[] legacyData = Encoding.UTF8.GetBytes(proof.GetLegacySigningData());
-            bool legacyValid = rsa.VerifyData(legacyData, signatureBytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-            if (!legacyValid)
-            {
-                return "Activation proof signature invalid.";
-            }
+            return "Activation proof signature invalid.";
+        }
+
+        // The fingerprint is signed, so it cannot be edited; it must name the machine we are running on.
+        // FingerprintScope.ProjectOnly yields a hardware-free fingerprint, keeping such licenses portable.
+        if (string.IsNullOrWhiteSpace(proof.MachineFingerprint) ||
+            !string.Equals(proof.MachineFingerprint, runtimeFingerprint, StringComparison.OrdinalIgnoreCase))
+        {
+            logger?.Warn("[License] Activation proof {ProofId} was issued for another machine fingerprint.", proof.ProofId);
+            return "Activation proof was issued for another machine. Re-activate on this machine.";
         }
 
         if (proof.SignedLicensePayload == null)

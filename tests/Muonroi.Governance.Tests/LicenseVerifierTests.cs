@@ -254,7 +254,7 @@ public partial class LicenseVerifierTests
     }
 
     [Fact]
-    public void Verify_With_ActivationProof_Succeeds_For_Current_And_Legacy_Signatures()
+    public void Verify_With_ActivationProof_Accepts_MachineBound_Proof_And_Rejects_V1_Only_Proof()
     {
         using TempDir temp = new();
         using RSA rsa = RSA.Create(2048);
@@ -263,14 +263,14 @@ public partial class LicenseVerifierTests
         MJsonSerializeService json = new();
         DateTimeOffset expiresAt = DateTimeOffset.UtcNow.AddDays(60);
 
-        // 1. Current signing data format with custom features
+        // 1. Machine-bound proof with custom features
         LicensePayload payload = CreateSignedPayload(rsa, json, "LIC-PROOF-1", ["f1"], expiresAt: expiresAt);
         ActivationProof currentProof = CreateSignedProof(
             rsa,
             payload,
             LicenseTier.Enterprise,
             features: ["*"],
-            useLegacy: false);
+            v1Only: false);
 
         LicenseVerifier verifier = new(new LicenseConfigs { PublicKeyPath = pubKeyPath }, null, json, null, RootAnchors(rsa));
         LicenseState currentState = verifier.Verify(null, currentProof, "fp");
@@ -281,18 +281,18 @@ public partial class LicenseVerifierTests
         currentState.ActivationProof.Should().BeSameAs(currentProof);
         currentState.Features.Should().Contain("*");
 
-        // 2. Legacy signing data format with null proof.Features (falls back to payload features)
-        ActivationProof legacyProof = CreateSignedProof(
-            rsa,
-            payload,
-            LicenseTier.Licensed,
-            features: null,
-            useLegacy: true);
-        LicenseState legacyState = verifier.Verify(null, legacyProof, "fp");
+        // 2. Null proof.Features falls back to payload features
+        ActivationProof noFeaturesProof = CreateSignedProof(rsa, payload, LicenseTier.Licensed, features: null, v1Only: false);
+        LicenseState noFeaturesState = verifier.Verify(null, noFeaturesProof, "fp");
+        noFeaturesState.IsValid.Should().BeTrue();
+        noFeaturesState.Tier.Should().Be(LicenseTier.Licensed);
+        noFeaturesState.Features.Should().Contain("f1");
 
-        legacyState.IsValid.Should().BeTrue();
-        legacyState.Tier.Should().Be(LicenseTier.Licensed);
-        legacyState.Features.Should().Contain("f1");
+        // 3. A proof carrying only the v1 signature (older server) does not cover the fingerprint: rejected
+        ActivationProof v1OnlyProof = CreateSignedProof(rsa, payload, LicenseTier.Licensed, features: null, v1Only: true);
+        LicenseState v1OnlyState = verifier.Verify(null, v1OnlyProof, "fp");
+        v1OnlyState.IsValid.Should().BeFalse();
+        v1OnlyState.Error.Should().Contain("not machine-bound");
     }
 
     [Fact]
@@ -309,54 +309,56 @@ public partial class LicenseVerifierTests
         LicenseVerifier verifier = new(new LicenseConfigs { PublicKeyPath = pubKeyPath }, null, json, logger, RootAnchors(rsa));
         LicensePayload validPayload = CreateSignedPayload(rsa, json, "LIC-PROOF-ERR", ["f1"], expiresAt: expiresAt);
 
-        // 1. Missing proof signature
+        // 1. Missing machine-bound signature
         ActivationProof noSigProof = new()
         {
             ProofId = "P1",
             LicenseId = "LIC-PROOF-ERR",
             ExpiresAt = expiresAt,
             SignedLicensePayload = validPayload,
-            Signature = ""
+            Signature = "",
+            MachineBoundSignature = ""
         };
         LicenseState noSig = verifier.Verify(null, noSigProof, "fp");
         noSig.IsValid.Should().BeFalse();
-        noSig.Error.Should().Contain("signature missing");
+        noSig.Error.Should().Contain("not machine-bound");
 
-        // 2. Invalid proof signature (neither current nor legacy)
+        // 2. Invalid machine-bound signature
         ActivationProof badSigProof = new()
         {
             ProofId = "P2",
             LicenseId = "LIC-PROOF-ERR",
             ExpiresAt = expiresAt,
             SignedLicensePayload = validPayload,
-            Signature = Convert.ToBase64String(new byte[256])
+            MachineFingerprint = "fp",
+            MachineBoundSignature = Convert.ToBase64String(new byte[256])
         };
         LicenseState badSig = verifier.Verify(null, badSigProof, "fp");
         badSig.IsValid.Should().BeFalse();
         badSig.Error.Should().Contain("signature invalid");
 
         // 3. Proof SignedLicensePayload is null (caller passes valid payload + signed proof with null SignedLicensePayload)
-        ActivationProof nullInnerPayloadProof = CreateSignedProof(rsa, validPayload, LicenseTier.Enterprise, ["*"], useLegacy: false);
+        ActivationProof nullInnerPayloadProof = CreateSignedProof(rsa, validPayload, LicenseTier.Enterprise, ["*"], v1Only: false);
         nullInnerPayloadProof.SignedLicensePayload = null;
         LicenseState nullInner = verifier.Verify(validPayload, nullInnerPayloadProof, "fp");
         nullInner.IsValid.Should().BeFalse();
         nullInner.Error.Should().Contain("payload missing");
 
         // 4. LicenseId mismatch
-        ActivationProof mismatchIdProof = CreateSignedProof(rsa, validPayload, LicenseTier.Enterprise, ["*"], useLegacy: false, proofLicenseId: "LIC-OTHER");
+        ActivationProof mismatchIdProof = CreateSignedProof(rsa, validPayload, LicenseTier.Enterprise, ["*"], v1Only: false, proofLicenseId: "LIC-OTHER");
         LicenseState mismatchId = verifier.Verify(null, mismatchIdProof, "fp");
         mismatchId.IsValid.Should().BeFalse();
         mismatchId.Error.Should().Contain("license mismatch");
 
         // 5. Expiry mismatch (non-null payload expiry vs different proof expiry)
-        ActivationProof mismatchExpProof = CreateSignedProof(rsa, validPayload, LicenseTier.Enterprise, ["*"], useLegacy: false, proofExpiresAt: expiresAt.AddHours(2));
+        ActivationProof mismatchExpProof = CreateSignedProof(rsa, validPayload, LicenseTier.Enterprise, ["*"], v1Only: false, proofExpiresAt: expiresAt.AddHours(2));
         LicenseState mismatchExp = verifier.Verify(null, mismatchExpProof, "fp");
         mismatchExp.IsValid.Should().BeFalse();
         mismatchExp.Error.Should().Contain("expiry mismatch");
 
         // 6. Expiry mismatch when payload.ExpiresAt is null
         LicensePayload noExpPayload = CreateSignedPayload(rsa, json, "LIC-NOEXP", ["f1"], expiresAt: null);
-        ActivationProof expOnNullPayloadProof = CreateSignedProof(rsa, noExpPayload, LicenseTier.Enterprise, ["*"], useLegacy: false, proofExpiresAt: expiresAt);
+        ActivationProof expOnNullPayloadProof = CreateSignedProof(rsa, noExpPayload, LicenseTier.Enterprise, ["*"], v1Only: false, proofExpiresAt: expiresAt);
         LicenseState mismatchNullExp = verifier.Verify(null, expOnNullPayloadProof, "fp");
         mismatchNullExp.IsValid.Should().BeFalse();
         mismatchNullExp.Error.Should().Contain("expiry mismatch");
@@ -370,7 +372,7 @@ public partial class LicenseVerifierTests
             mutatingConfigs.PublicKeyPath = null;
             return res;
         });
-        ActivationProof validProof = CreateSignedProof(rsa, validPayload, LicenseTier.Enterprise, ["*"], useLegacy: false);
+        ActivationProof validProof = CreateSignedProof(rsa, validPayload, LicenseTier.Enterprise, ["*"], v1Only: false);
         LicenseVerifier mutatingVerifier1 = new(mutatingConfigs, null, mutatingJson, null, RootAnchors(rsa));
         LicenseState keyNullState = mutatingVerifier1.Verify(null, validProof, "fp");
         keyNullState.IsValid.Should().BeFalse();
@@ -436,14 +438,20 @@ public partial class LicenseVerifierTests
         return payload;
     }
 
+    /// <summary>
+    /// Signs a proof the way the current license server does: v1 <see cref="ActivationProof.Signature"/> plus
+    /// <see cref="ActivationProof.MachineBoundSignature"/>. <paramref name="v1Only"/> mimics a proof from an older
+    /// server (no machine-bound signature).
+    /// </summary>
     private static ActivationProof CreateSignedProof(
         RSA rsa,
         LicensePayload payload,
         LicenseTier tier,
         string[]? features,
-        bool useLegacy,
+        bool v1Only,
         string? proofLicenseId = null,
-        DateTimeOffset? proofExpiresAt = null)
+        DateTimeOffset? proofExpiresAt = null,
+        string? machineFingerprint = "fp")
     {
         ActivationProof proof = new()
         {
@@ -456,14 +464,21 @@ public partial class LicenseVerifierTests
             ActivatedEnvironment = "Production",
             MaxSeats = 10,
             Features = features!,
+            MachineFingerprint = machineFingerprint,
             SignedLicensePayload = payload
         };
 
-        string signingData = useLegacy ? proof.GetLegacySigningData() : proof.GetSigningData();
-        byte[] sig = rsa.SignData(Encoding.UTF8.GetBytes(signingData), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        proof.Signature = Convert.ToBase64String(sig);
+        proof.Signature = Sign(rsa, proof.GetSigningData());
+        if (!v1Only)
+        {
+            proof.MachineBoundSignature = Sign(rsa, proof.GetMachineBoundSigningData());
+        }
+
         return proof;
     }
+
+    private static string Sign(RSA rsa, string data) =>
+        Convert.ToBase64String(rsa.SignData(Encoding.UTF8.GetBytes(data), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
 
     private static IHostEnvironment CreateEnvironment(string contentRootPath)
     {

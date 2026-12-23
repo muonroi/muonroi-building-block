@@ -12,14 +12,24 @@ public sealed class FingerprintProvider(
     /// </summary>
     public string GetFingerprint()
     {
-        string hardwareId = GetHardwareId();
-        string[] parts =
-        [
-            hardwareId,
-            Environment.OSVersion.Platform.ToString(),
-            environment?.ApplicationName ?? "MUONROI_APP",
-            configs.ProjectSeed ?? "DEFAULT_SEED"
-        ];
+        string appName = environment?.ApplicationName ?? "MUONROI_APP";
+        string projectSeed = configs.ProjectSeed ?? "DEFAULT_SEED";
+
+        // Activation proofs are bound to this value. ProjectOnly drops hardware so a proof activated in CI
+        // verifies on any machine running the same project; MachineAndProject (default) binds the host too.
+        string[] parts = configs.FingerprintScope == LicenseFingerprintScope.ProjectOnly
+            ?
+            [
+                appName,
+                projectSeed
+            ]
+            :
+            [
+                GetHardwareId(),
+                Environment.OSVersion.Platform.ToString(),
+                appName,
+                projectSeed
+            ];
 
         string raw = string.Join("|", parts) + "|" + (configs.FingerprintSalt ?? string.Empty);
         using SHA256 sha = SHA256.Create();

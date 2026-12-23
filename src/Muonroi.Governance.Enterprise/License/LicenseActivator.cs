@@ -16,6 +16,12 @@ namespace Muonroi.Governance.Enterprise.License;
 ///    - Works in air-gapped environments
 ///
 /// This leverages the natural deployment pipeline where dev/staging has internet access.
+///
+/// MACHINE BINDING: the proof is signed for the fingerprint of the activating host and only verifies where
+/// <see cref="ILicenseFingerprintProvider"/> yields the same value. With the default
+/// <c>LicenseFingerprintScope.MachineAndProject</c> the proof works only on the machine that activated; to
+/// activate in CI and ship the proof to other machines, set <c>FingerprintScope = ProjectOnly</c> (binds to
+/// application name + ProjectSeed + FingerprintSalt instead of hardware).
 /// </summary>
 public sealed class LicenseActivator(
     IHttpClientFactory httpClientFactory,
@@ -23,8 +29,13 @@ public sealed class LicenseActivator(
     IMJsonSerializeService jsonSerializeService,
     IAssemblyHashCollector assemblyHashCollector,
     IHostEnvironment? hostEnvironment = null,
-    IMLog<LicenseActivator>? logger = null)
+    IMLog<LicenseActivator>? logger = null,
+    ILicenseFingerprintProvider? fingerprintProvider = null)
 {
+    // Must be the same provider the verifier uses at runtime: the proof is bound to this fingerprint.
+    private readonly ILicenseFingerprintProvider _fingerprintProvider =
+        fingerprintProvider ?? new FingerprintProvider(configs, hostEnvironment);
+
     private readonly string _basePath = !string.IsNullOrWhiteSpace(hostEnvironment?.ContentRootPath)
         ? hostEnvironment.ContentRootPath
         : AppDomain.CurrentDomain.BaseDirectory;
@@ -66,7 +77,7 @@ public sealed class LicenseActivator(
         ActivationRequest request = new()
         {
             LicenseKey = licenseKey,
-            MachineFingerprint = GetMachineFingerprint(),
+            MachineFingerprint = _fingerprintProvider.GetFingerprint(),
             ProductVersion = GetProductVersion(),
             ActivationTime = DateTimeOffset.UtcNow,
             Environment = GetEnvironmentName(),
@@ -287,25 +298,6 @@ public sealed class LicenseActivator(
 
         // 3. No license key found
         return null;
-    }
-
-    /// <summary>
-    /// Gets the machine fingerprint for tracking (not for enforcement).
-    /// </summary>
-    private static string GetMachineFingerprint()
-    {
-        try
-        {
-            // Simple fingerprint: machine name + OS version
-            string machineInfo = $"{Environment.MachineName}|{Environment.OSVersion}";
-            using SHA256 sha256 = SHA256.Create();
-            byte[] hash = sha256.ComputeHash(Encoding.UTF8.GetBytes(machineInfo));
-            return Convert.ToBase64String(hash);
-        }
-        catch
-        {
-            return "UNKNOWN";
-        }
     }
 
     /// <summary>
