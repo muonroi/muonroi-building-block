@@ -813,6 +813,9 @@ public sealed record SecurityOracleVerificationRecord(
 /// <param name="IsVirtualized"><see langword="false"/> when served by a real in-process peer service; <see langword="true"/> when served by a synthetic stub.</param>
 /// <param name="ExceptionSummary">Optional sanitized exception summary when the hop failed or timed out.</param>
 /// <param name="ElapsedMs">Optional round-trip latency in milliseconds.</param>
+/// <param name="PeerSqlReadCount">Number of SQL <c>SELECT</c> commands executed by the target peer service during this hop.</param>
+/// <param name="PeerSqlWriteCount">Number of substantive (non-infrastructure) SQL write commands executed by the target peer service during this hop.</param>
+/// <param name="PeerSqlWriteTables">Optional distinct ordered list of substantive table names mutated by the target peer service during this hop, or <see langword="null"/> when no substantive writes occurred.</param>
 public sealed record SecurityMeshCallTelemetry(
     string SourceService,
     string TargetService,
@@ -824,7 +827,10 @@ public sealed record SecurityMeshCallTelemetry(
     string? CorrelationId,
     bool IsVirtualized,
     string? ExceptionSummary = null,
-    long? ElapsedMs = null);
+    long? ElapsedMs = null,
+    int PeerSqlReadCount = 0,
+    int PeerSqlWriteCount = 0,
+    IReadOnlyList<string>? PeerSqlWriteTables = null);
 
 /// <summary>
 /// Consolidated result of an OSS + optional Enterprise security and validation coverage audit run.

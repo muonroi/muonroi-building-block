@@ -84,6 +84,14 @@ public sealed class SecurityAuditOrchestrator
         @"Unhandled\s+(?<ex>[A-Za-z_][A-Za-z0-9_.]+Exception)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex DriftQuotedFieldOnRegex = new(
+        @"\bon\s+'([^']+)'",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex DriftQuotedFieldAnyRegex = new(
+        @"'([^']+)'",
+        RegexOptions.Compiled);
+
     private readonly IApiAnatomyScanner _scanner;
     private readonly StaticPolicyAuditor _staticAuditor;
     private readonly SecurityBaselineStore _baselineStore;
@@ -3210,6 +3218,173 @@ public sealed class SecurityAuditOrchestrator
             }
         }
 
+        // 1c. Merge static MSEC003 DTO-vs-DB MaxLength validation drift + runtime MSEC003 AboveDbColumnMaxLength
+        // findings targeting the same (EndpointId, Field) into the runtime finding while preserving distinct fields.
+        IEnumerable<IGrouping<string, MSecurityFinding>> msec003ByEndpoint = allFindings
+            .Where(f => !f.IsSuppressedByBaseline
+                && !findingsToRemove.Contains(f)
+                && string.Equals(f.RuleId, MSecurityRuleIds.MSEC003, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(f.EndpointId))
+            .GroupBy(static f => f.EndpointId.Trim(), StringComparer.OrdinalIgnoreCase);
+
+        foreach (IGrouping<string, MSecurityFinding> endpointGroup in msec003ByEndpoint)
+        {
+            List<(MSecurityFinding Finding, string Field)> staticDriftItems = [];
+            List<(MSecurityFinding Finding, string Field)> runtimeAboveMaxItems = [];
+
+            foreach (MSecurityFinding finding in endpointGroup)
+            {
+                string evidence = finding.Evidence ?? string.Empty;
+                if (!finding.IsRuntimeFinding
+                    && evidence.Contains("DtoMaxLength=", StringComparison.OrdinalIgnoreCase)
+                    && evidence.Contains("DbMaxLength=", StringComparison.OrdinalIgnoreCase))
+                {
+                    string? field = ExtractNormalizedDriftFieldName(finding);
+                    if (!string.IsNullOrWhiteSpace(field))
+                    {
+                        staticDriftItems.Add((finding, field));
+                    }
+                }
+                else if (finding.IsRuntimeFinding
+                    && string.Equals(
+                        ExtractEvidenceValue(evidence, "Mutation="),
+                        "AboveDbColumnMaxLength",
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    string? field = ExtractNormalizedDriftFieldName(finding);
+                    if (!string.IsNullOrWhiteSpace(field))
+                    {
+                        runtimeAboveMaxItems.Add((finding, field));
+                    }
+                }
+            }
+
+            if (staticDriftItems.Count == 0 || runtimeAboveMaxItems.Count == 0)
+            {
+                continue;
+            }
+
+            foreach ((MSecurityFinding staticFinding, string staticField) in staticDriftItems)
+            {
+                MSecurityFinding? matchedRuntime = runtimeAboveMaxItems
+                    .Where(rt => MatchesDriftFieldName(staticField, rt.Field))
+                    .OrderByDescending(static rt => rt.Finding.Severity)
+                    .Select(static rt => rt.Finding)
+                    .FirstOrDefault();
+
+                if (matchedRuntime is null)
+                {
+                    continue;
+                }
+
+                if (staticFinding.Severity > matchedRuntime.Severity)
+                {
+                    matchedRuntime.Severity = staticFinding.Severity;
+                }
+
+                string dtoMax = ExtractEvidenceValue(staticFinding.Evidence, "DtoMaxLength=") ?? "unknown";
+                string dbCol = ExtractEvidenceValue(staticFinding.Evidence, "DbColumn=") ?? staticField;
+                string dbMax = ExtractEvidenceValue(staticFinding.Evidence, "DbMaxLength=") ?? "unknown";
+
+                string driftMessageSuffix =
+                    $"[Confirmed static DTO/DB drift: DtoMaxLength={dtoMax}, DbColumn={dbCol}, DbMaxLength={dbMax}]";
+                if (string.IsNullOrWhiteSpace(matchedRuntime.Message))
+                {
+                    matchedRuntime.Message = driftMessageSuffix;
+                }
+                else if (!matchedRuntime.Message.Contains("Confirmed static DTO/DB drift:", StringComparison.OrdinalIgnoreCase))
+                {
+                    matchedRuntime.Message = $"{matchedRuntime.Message} {driftMessageSuffix}";
+                }
+
+                string driftEvidenceSnippet =
+                    $"StaticDriftEvidence=DtoMaxLength={dtoMax}; DbColumn={dbCol}; DbMaxLength={dbMax}; RuntimeConfirmed=True";
+                if (string.IsNullOrWhiteSpace(matchedRuntime.Evidence))
+                {
+                    matchedRuntime.Evidence = driftEvidenceSnippet;
+                }
+                else if (!matchedRuntime.Evidence.Contains("StaticDriftEvidence=", StringComparison.OrdinalIgnoreCase))
+                {
+                    matchedRuntime.Evidence = $"{matchedRuntime.Evidence}; {driftEvidenceSnippet}";
+                }
+
+                findingsToRemove.Add(staticFinding);
+            }
+        }
+
+        // 1d. Merge runtime MSEC003 JSON TypeMismatch* NullReferenceException findings into MSEC111
+        // UnboundNullBodyCrash on the same EndpointId (same root cause: JSON deserialization failure leaves
+        // [FromBody] null). Keep OmittedRequiredField, NullRequiredField, IntMaxPagination, and non-NRE
+        // crashes as separate findings.
+        Dictionary<string, MSecurityFinding> unboundNullBodyByEndpoint = new(StringComparer.OrdinalIgnoreCase);
+        foreach (MSecurityFinding finding in allFindings)
+        {
+            if (finding.IsSuppressedByBaseline
+                || findingsToRemove.Contains(finding)
+                || !string.Equals(finding.RuleId, MSecurityRuleIds.MSEC111, StringComparison.OrdinalIgnoreCase)
+                || string.IsNullOrWhiteSpace(finding.EndpointId)
+                || !(finding.Evidence?.Contains("ProbeKind=UnboundNullBodyCrash", StringComparison.OrdinalIgnoreCase) ?? false))
+            {
+                continue;
+            }
+
+            string endpointKey = finding.EndpointId.Trim();
+            if (!unboundNullBodyByEndpoint.TryGetValue(endpointKey, out MSecurityFinding? existing)
+                || (!existing.IsRuntimeFinding && finding.IsRuntimeFinding)
+                || (existing.IsRuntimeFinding == finding.IsRuntimeFinding && finding.Severity > existing.Severity))
+            {
+                unboundNullBodyByEndpoint[endpointKey] = finding;
+            }
+        }
+
+        if (unboundNullBodyByEndpoint.Count > 0)
+        {
+            foreach (MSecurityFinding finding in allFindings)
+            {
+                if (finding.IsSuppressedByBaseline
+                    || findingsToRemove.Contains(finding)
+                    || !finding.IsRuntimeFinding
+                    || !string.Equals(finding.RuleId, MSecurityRuleIds.MSEC003, StringComparison.OrdinalIgnoreCase)
+                    || string.IsNullOrWhiteSpace(finding.EndpointId))
+                {
+                    continue;
+                }
+
+                string endpointKey = finding.EndpointId.Trim();
+                if (!unboundNullBodyByEndpoint.TryGetValue(endpointKey, out MSecurityFinding? msec111Target))
+                {
+                    continue;
+                }
+
+                string? mutation = ExtractEvidenceValue(finding.Evidence, "Mutation=");
+                if (string.IsNullOrWhiteSpace(mutation)
+                    || !mutation.StartsWith("TypeMismatch", StringComparison.OrdinalIgnoreCase)
+                    || mutation.StartsWith("TypeMismatchQuery", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string? rawServerEx = ExtractEvidenceValue(finding.Evidence, "ServerException=");
+                string? shortException = ExtractShortExceptionName(rawServerEx);
+                if (!string.Equals(shortException, "NullReferenceException", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string field = ExtractEvidenceValue(finding.Evidence, "Field=")
+                    ?? (!string.IsNullOrWhiteSpace(finding.LocationMember) ? finding.LocationMember.Trim() : "unknown");
+                string traceId = ExtractEvidenceValue(finding.Evidence, "TraceId=") ?? "none";
+
+                string triggerSnippet =
+                    $"DeduplicatedBoundaryTrigger=MSEC003(Field={field}, Mutation={mutation}, TraceId={traceId})";
+                msec111Target.Evidence = string.IsNullOrWhiteSpace(msec111Target.Evidence)
+                    ? triggerSnippet
+                    : $"{msec111Target.Evidence}; {triggerSnippet}";
+
+                findingsToRemove.Add(finding);
+            }
+        }
+
         if (findingsToRemove.Count > 0)
         {
             allFindings.RemoveAll(f => findingsToRemove.Contains(f));
@@ -3605,16 +3780,30 @@ public sealed class SecurityAuditOrchestrator
             return true;
         }
 
-        // Two MSEC003 findings from ValidationCoverageRunner on distinct target fields without a proven shared
-        // ExceptionType / TopAppFrame / ErrorCode should not be collapsed together.
+        // Two MSEC003 findings from ValidationCoverageRunner on distinct target fields (or distinct boundary
+        // mutations such as NullRequiredField vs OmittedRequiredField) represent distinct validation defects
+        // and must not be collapsed together even if they throw the same exception type (for example
+        // DbUpdateException on two separate columns or NullReferenceException on two required fields).
         if (string.Equals(a.Finding.RuleId, MSecurityRuleIds.MSEC003, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(b.Finding.RuleId, MSecurityRuleIds.MSEC003, StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(a.Finding.LocationMember, b.Finding.LocationMember, StringComparison.OrdinalIgnoreCase)
-            && !sharesExOrFrame
-            && (string.IsNullOrWhiteSpace(a.ErrorCode)
-                || !string.Equals(a.ErrorCode, b.ErrorCode, StringComparison.OrdinalIgnoreCase)))
+            && string.Equals(b.Finding.RuleId, MSecurityRuleIds.MSEC003, StringComparison.OrdinalIgnoreCase))
         {
-            return true;
+            string? fieldA = !string.IsNullOrWhiteSpace(a.Field) ? a.Field : a.Finding.LocationMember;
+            string? fieldB = !string.IsNullOrWhiteSpace(b.Field) ? b.Field : b.Finding.LocationMember;
+            if (!string.IsNullOrWhiteSpace(fieldA)
+                && !string.IsNullOrWhiteSpace(fieldB)
+                && !string.Equals(fieldA, fieldB, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            string? mutationA = ExtractEvidenceValue(a.Finding.Evidence, "Mutation=");
+            string? mutationB = ExtractEvidenceValue(b.Finding.Evidence, "Mutation=");
+            if (!string.IsNullOrWhiteSpace(mutationA)
+                && !string.IsNullOrWhiteSpace(mutationB)
+                && !string.Equals(mutationA, mutationB, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
         }
 
         return false;
@@ -3910,6 +4099,56 @@ public sealed class SecurityAuditOrchestrator
         string? CausalAttribution,
         bool LeaksStackTrace,
         string ProducerKey);
+
+    private static string? ExtractNormalizedDriftFieldName(MSecurityFinding finding)
+    {
+        string? field = ExtractEvidenceValue(finding.Evidence, "Field=")
+            ?? ExtractEvidenceValue(finding.Evidence, "DbColumn=");
+
+        if (string.IsNullOrWhiteSpace(field) && !string.IsNullOrWhiteSpace(finding.Message))
+        {
+            Match onMatch = DriftQuotedFieldOnRegex.Match(finding.Message);
+            if (onMatch.Success)
+            {
+                field = onMatch.Groups[1].Value;
+            }
+            else
+            {
+                Match anyMatch = DriftQuotedFieldAnyRegex.Match(finding.Message);
+                if (anyMatch.Success)
+                {
+                    field = anyMatch.Groups[1].Value;
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(field) && !string.IsNullOrWhiteSpace(finding.LocationMember))
+        {
+            field = finding.LocationMember;
+        }
+
+        return string.IsNullOrWhiteSpace(field) ? null : field.Trim();
+    }
+
+    private static bool MatchesDriftFieldName(string a, string b)
+    {
+        if (string.Equals(a, b, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        bool aHasDot = a.Contains('.', StringComparison.Ordinal);
+        bool bHasDot = b.Contains('.', StringComparison.Ordinal);
+        if (aHasDot != bHasDot)
+        {
+            string leafA = aHasDot ? a[(a.LastIndexOf('.') + 1)..].Trim() : a;
+            string leafB = bHasDot ? b[(b.LastIndexOf('.') + 1)..].Trim() : b;
+            return !string.IsNullOrWhiteSpace(leafA)
+                && string.Equals(leafA, leafB, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return false;
+    }
 
     private static string? ExtractEvidenceValue(string? evidence, string keyPrefix)
     {
