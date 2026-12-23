@@ -3602,14 +3602,16 @@ public sealed class StatefulCrudAttackRunner
                 : null);
 
         string? crossTenantRequestBody = ownerRequestBody;
-        if (!TryExtractConcreteBodyEntityIdentifier(
-            ownerRequestBody,
-            runState.ProtectedPersonaIds,
-            _logger,
-            out string bodyFieldName,
-            out string targetEntityId))
-        {
-            if (!TryBuildUpsertBodyIdBolaPayload(
+        string bodyFieldName = string.Empty;
+        string targetEntityId = string.Empty;
+        bool resolvedBodyTarget = false;
+
+        // K1/Upsert priority: if the owner baseline JSON body contains an explicit primary entity-ID field
+        // ("id", "userId", "entityId", "accountId", "recordId") that is empty/null/default (a POST create payload),
+        // inject Tenant-A's target entity ID into that primary ID field (and refresh unique fields) BEFORE
+        // falling back to secondary/FK *Id fields like parentId/customerId.
+        if (HasEmptyPrimaryEntityIdProperty(ownerRequestBody, _logger) &&
+            TryBuildUpsertBodyIdBolaPayload(
                 endpoint,
                 ownerBaseline,
                 ownerRequestBody,
@@ -3617,12 +3619,37 @@ public sealed class StatefulCrudAttackRunner
                 _logger,
                 out bodyFieldName,
                 out targetEntityId,
-                out string upsertRequestBody))
-            {
-                return 0;
-            }
+                out string upsertPrimaryBody))
+        {
+            crossTenantRequestBody = upsertPrimaryBody;
+            resolvedBodyTarget = true;
+        }
+        else if (TryExtractConcreteBodyEntityIdentifier(
+            ownerRequestBody,
+            runState.ProtectedPersonaIds,
+            _logger,
+            out bodyFieldName,
+            out targetEntityId))
+        {
+            resolvedBodyTarget = true;
+        }
+        else if (TryBuildUpsertBodyIdBolaPayload(
+            endpoint,
+            ownerBaseline,
+            ownerRequestBody,
+            runState,
+            _logger,
+            out bodyFieldName,
+            out targetEntityId,
+            out string upsertFallbackBody))
+        {
+            crossTenantRequestBody = upsertFallbackBody;
+            resolvedBodyTarget = true;
+        }
 
-            crossTenantRequestBody = upsertRequestBody;
+        if (!resolvedBodyTarget)
+        {
+            return 0;
         }
 
         // Step 2: Send the verified (or upsert-injected) Tenant-A JSON body authenticated as CrossTenantAttacker (Tenant B).
@@ -3697,6 +3724,19 @@ public sealed class StatefulCrudAttackRunner
                             StatusCode: status,
                             Reason: "ResponseSourcedFromVirtualDownstreamStub",
                             Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; VirtualGrpcStub=True{auditSuffix}",
+                            OwnerStatusCode: ownerStatusCode,
+                            OwnerDataState: ownerDataState));
+                    }
+                    else if (bolaHit && IsPureCreateInsertWithoutTargetReadOrUpdate(endpoint, crossTenantOutcome.Scope, realBusinessMeshCalls))
+                    {
+                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC103,
+                            Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: status,
+                            Reason: "PureCreateInsertInAttackerTenant",
+                            Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; PureInsertOnly=True{auditSuffix}",
                             OwnerStatusCode: ownerStatusCode,
                             OwnerDataState: ownerDataState));
                     }
@@ -14596,7 +14636,7 @@ public sealed class StatefulCrudAttackRunner
                 return false;
             }
 
-            foreach (string wrapperKey in new[] { "data", "result" })
+            foreach (string wrapperKey in new[] { "data", "result", "payload", "value" })
             {
                 if (!TryGetJsonPropertyIgnoreCase(root, wrapperKey, out JsonElement wrapper))
                 {
@@ -14609,22 +14649,24 @@ public sealed class StatefulCrudAttackRunner
                     {
                         return true;
                     }
+
+                    return false;
                 }
-                else if (wrapper.ValueKind == JsonValueKind.Array)
+
+                if (wrapper.ValueKind == JsonValueKind.Array)
                 {
-                    if (wrapper.GetArrayLength() > 0)
-                    {
-                        return true;
-                    }
+                    return wrapper.GetArrayLength() > 0;
                 }
-                else if (wrapper.ValueKind == JsonValueKind.String)
+
+                if (wrapper.ValueKind == JsonValueKind.String)
                 {
                     string? text = wrapper.GetString()?.Trim();
-                    if (!string.IsNullOrWhiteSpace(text) && !BenignAckDataStrings.Contains(text))
-                    {
-                        return true;
-                    }
+                    return !string.IsNullOrWhiteSpace(text) && !BenignAckDataStrings.Contains(text);
                 }
+
+                // Wrapper property exists with a primitive ack/boolean/null/number value (e.g. {"isSuccess":true,"data":true}):
+                // do NOT fall through to root envelope metadata fields like "id", "utcTime", "source", or "options".
+                return false;
             }
 
             foreach (JsonProperty prop in root.EnumerateObject())
@@ -14648,6 +14690,104 @@ public sealed class StatefulCrudAttackRunner
                 ex.Message);
             return false;
         }
+    }
+
+    private static bool HasEmptyPrimaryEntityIdProperty(string? requestBodyJson, IMLog<StatefulCrudAttackRunner>? logger)
+    {
+        if (string.IsNullOrWhiteSpace(requestBodyJson))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(requestBodyJson);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                if (!string.Equals(prop.Name, "id", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(prop.Name, "userId", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(prop.Name, "entityId", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(prop.Name, "accountId", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(prop.Name, "recordId", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                bool isEmpty = prop.Value.ValueKind switch
+                {
+                    JsonValueKind.Null => true,
+                    JsonValueKind.String => string.IsNullOrWhiteSpace(prop.Value.GetString())
+                        || string.Equals(prop.Value.GetString()?.Trim(), "0", StringComparison.Ordinal)
+                        || (Guid.TryParse(prop.Value.GetString()?.Trim(), out Guid g) && g == Guid.Empty),
+                    JsonValueKind.Number => prop.Value.TryGetInt64(out long n) && n == 0,
+                    _ => false
+                };
+
+                if (isEmpty)
+                {
+                    return true;
+                }
+            }
+        }
+        catch (JsonException ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Failed to parse request body JSON while checking empty primary entity ID: {Message}",
+                ex.Message);
+        }
+
+        return false;
+    }
+
+    private static bool IsPureCreateInsertWithoutTargetReadOrUpdate(
+        MApiSecurityEndpointNode endpoint,
+        SecurityProbeCaptureScope scope,
+        IReadOnlyList<MeshHttpCallRecord> realBusinessMeshCalls)
+    {
+        if (!string.Equals(endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!scope.HasObservedSqlCommand || scope.ExecutedWriteSqlCommands.Count == 0)
+        {
+            return false;
+        }
+
+        if (realBusinessMeshCalls.Any(static c => c.PeerSqlReadCount > 0 || c.PeerSqlWriteCount > 0))
+        {
+            return false;
+        }
+
+        int totalObserved = scope.ExecutedSqlCommands.Count;
+        int totalWrites = scope.ExecutedWriteSqlCommands.Count + scope.ExecutedPassiveWriteSqlCommands.Count;
+        if (totalObserved > totalWrites)
+        {
+            // At least one SELECT read executed — do not treat as blind pure-INSERT create.
+            return false;
+        }
+
+        foreach (string writeSql in scope.ExecutedWriteSqlCommands)
+        {
+            if (string.IsNullOrWhiteSpace(writeSql))
+            {
+                return false;
+            }
+
+            bool hasInsert = Regex.IsMatch(writeSql, @"\bINSERT\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            bool hasMutateExisting = Regex.IsMatch(writeSql, @"\b(UPDATE|DELETE|MERGE)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            if (!hasInsert || hasMutateExisting)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static void RecordBodyIdBolaDenialWithPreDenialPeerCheck(
