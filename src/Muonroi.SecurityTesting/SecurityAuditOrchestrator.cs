@@ -970,6 +970,31 @@ public sealed class SecurityAuditOrchestrator
                     module.Name,
                     ex.Message);
             }
+
+            // Restore the owner session between deep-simulation modules in case a fuzz or flow-matrix
+            // module invoked a session-terminating endpoint (such as logout/revoke) before downstream
+            // modules or MSEC305/MSEC306 chaos verification run.
+            if (activeAuthAdapter is not null)
+            {
+                try
+                {
+                    await activeAuthAdapter
+                        .TryRecoverOwnerSessionAsync(hostContext.Services, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(
+                        ex,
+                        "[SecurityAuditOrchestrator] Owner session recovery after module '{ModuleName}' failed: {Message}",
+                        module.Name,
+                        ex.Message);
+                }
+            }
         }
 
         // Auto-verify HTTP-to-gRPC Confused Deputy (MSEC305) & Chaos Resilience (MSEC306) when a VirtualGrpcDownstreamHandler is registered.
