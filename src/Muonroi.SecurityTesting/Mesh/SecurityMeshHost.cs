@@ -14,6 +14,10 @@ namespace Muonroi.SecurityTesting.Mesh;
 /// <param name="HadAuthorizationHeader">Whether the outbound request carried an <c>Authorization</c> header.</param>
 /// <param name="TenantHeaderValue">Value of the inspected tenant header (for example <c>X-Tenant-Id</c>), if present.</param>
 /// <param name="StatusCode">HTTP status code returned by the downstream service.</param>
+/// <param name="GrpcStatus">Optional HTTP/2 <c>grpc-status</c> trailer or header value when the hop was a gRPC call.</param>
+/// <param name="TimestampUtc">UTC timestamp when the cross-service hop completed.</param>
+/// <param name="CorrelationId">Optional trace/correlation identifier carried on the request or response.</param>
+/// <param name="IsVirtualized"><see langword="false"/> when served by a real in-process peer service; <see langword="true"/> when served by a synthetic stub.</param>
 public sealed record MeshHttpCallRecord(
     string SourceService,
     string TargetService,
@@ -21,7 +25,11 @@ public sealed record MeshHttpCallRecord(
     string RequestUri,
     bool HadAuthorizationHeader,
     string? TenantHeaderValue,
-    int StatusCode);
+    int StatusCode,
+    string? GrpcStatus = null,
+    DateTimeOffset TimestampUtc = default,
+    string? CorrelationId = null,
+    bool IsVirtualized = false);
 
 /// <summary>
 /// Represents an integration or domain event envelope routed through <see cref="InMemoryMeshEventBridge"/>.
@@ -429,7 +437,7 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
     /// <param name="serviceName">Logical name of the registered service to audit.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The consolidated <see cref="MSecurityAuditReport"/>.</returns>
-    public Task<MSecurityAuditReport> RunDeepAuditAsync(
+    public async Task<MSecurityAuditReport> RunDeepAuditAsync(
         string serviceName,
         CancellationToken cancellationToken = default)
     {
@@ -437,7 +445,39 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(serviceName);
 
         IMeshServiceHost host = GetServiceHost(serviceName);
-        return host.RunDeepAuditAsync(cancellationToken);
+
+        int startIndex;
+        lock (_sync)
+        {
+            startIndex = _recordedCalls.Count;
+        }
+
+        MSecurityAuditReport report = await host.RunDeepAuditAsync(cancellationToken).ConfigureAwait(false);
+
+        List<MeshHttpCallRecord> auditHops;
+        lock (_sync)
+        {
+            auditHops = _recordedCalls.Skip(startIndex).ToList();
+        }
+
+        List<SecurityMeshCallTelemetry> telemetry = auditHops
+            .Select(static hop => new SecurityMeshCallTelemetry(
+                hop.SourceService,
+                hop.TargetService,
+                hop.Method,
+                hop.RequestUri,
+                hop.StatusCode,
+                hop.GrpcStatus,
+                hop.TimestampUtc,
+                hop.CorrelationId,
+                hop.IsVirtualized))
+            .ToList();
+
+        report.MeshCrossServiceCalls = report.MeshCrossServiceCalls.Count > 0
+            ? [.. report.MeshCrossServiceCalls, .. telemetry]
+            : telemetry;
+
+        return report;
     }
 
     /// <summary>
@@ -770,14 +810,26 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 cancellationToken)
             .ConfigureAwait(false);
 
+        string? grpcStatus = TryExtractResponseHeaderValue(bufferedResponse, "grpc-status");
+        string? correlationId = TryExtractHeaderValue(outboundRequest, "traceparent")
+            ?? TryExtractHeaderValue(outboundRequest, "X-Correlation-Id")
+            ?? TryExtractHeaderValue(outboundRequest, "X-Request-Id")
+            ?? TryExtractResponseHeaderValue(bufferedResponse, "X-Correlation-Id")
+            ?? TryExtractResponseHeaderValue(bufferedResponse, "X-Request-Id");
+        string sanitizedUri = SanitizeRequestUri(originalUri);
+
         MeshHttpCallRecord record = new(
             sourceService,
             targetService,
             outboundRequest.Method.Method,
-            originalUri.ToString(),
+            sanitizedUri,
             hadAuthorization,
             tenantHeaderValue,
-            (int)bufferedResponse.StatusCode);
+            (int)bufferedResponse.StatusCode,
+            grpcStatus,
+            DateTimeOffset.UtcNow,
+            correlationId,
+            IsVirtualized: false);
 
         lock (_sync)
         {
@@ -785,6 +837,88 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         }
 
         return bufferedResponse;
+    }
+
+    internal static string SanitizeRequestUri(Uri uri)
+    {
+        ArgumentNullException.ThrowIfNull(uri);
+
+        string query = uri.Query;
+        if (string.IsNullOrEmpty(query))
+        {
+            return uri.ToString();
+        }
+
+        string trimmedQuery = query.TrimStart('?');
+        if (string.IsNullOrEmpty(trimmedQuery))
+        {
+            return uri.GetLeftPart(UriPartial.Path);
+        }
+
+        string[] pairs = trimmedQuery.Split('&', StringSplitOptions.RemoveEmptyEntries);
+        List<string> sanitizedPairs = new(pairs.Length);
+        foreach (string pair in pairs)
+        {
+            int eqIndex = pair.IndexOf('=');
+            if (eqIndex < 0)
+            {
+                sanitizedPairs.Add(IsSensitiveQueryToken(pair) ? "[REDACTED]" : pair);
+                continue;
+            }
+
+            string key = pair[..eqIndex];
+            string value = pair[(eqIndex + 1)..];
+            if (IsSensitiveQueryToken(key) || IsSensitiveQueryToken(value))
+            {
+                sanitizedPairs.Add($"{key}=[REDACTED]");
+            }
+            else
+            {
+                sanitizedPairs.Add(pair);
+            }
+        }
+
+        string basePart = uri.GetLeftPart(UriPartial.Path);
+        return sanitizedPairs.Count > 0
+            ? $"{basePart}?{string.Join('&', sanitizedPairs)}"
+            : basePart;
+    }
+
+    private static bool IsSensitiveQueryToken(string segment)
+    {
+        if (string.IsNullOrWhiteSpace(segment))
+        {
+            return false;
+        }
+
+        return segment.Contains("token", StringComparison.OrdinalIgnoreCase)
+            || segment.Contains("secret", StringComparison.OrdinalIgnoreCase)
+            || segment.Contains("key", StringComparison.OrdinalIgnoreCase)
+            || segment.Contains("password", StringComparison.OrdinalIgnoreCase)
+            || segment.Contains("pwd", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? TryExtractResponseHeaderValue(HttpResponseMessage response, string headerName)
+    {
+        if (response.TrailingHeaders.TryGetValues(headerName, out IEnumerable<string>? trailingValues))
+        {
+            string joined = string.Join(",", trailingValues);
+            if (!string.IsNullOrWhiteSpace(joined))
+            {
+                return joined;
+            }
+        }
+
+        if (response.Headers.TryGetValues(headerName, out IEnumerable<string>? headerValues))
+        {
+            string joined = string.Join(",", headerValues);
+            if (!string.IsNullOrWhiteSpace(joined))
+            {
+                return joined;
+            }
+        }
+
+        return null;
     }
 
     private IMeshServiceHost GetServiceHost(string serviceName)

@@ -27,6 +27,24 @@ public sealed class SecurityFindingReproducerWriter
         @"(?:drift|risk)\s+on\s+'([A-Za-z0-9_.]+)'",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex IdentifierWordBoundaryRegex = new(
+        @"[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+",
+        RegexOptions.Compiled);
+
+    private static readonly Regex AnchoredLiteralAlternationRegex = new(
+        @"^\^?\(([A-Za-z0-9_\-]+)(?:\|[A-Za-z0-9_\-]+)+\)\$?$",
+        RegexOptions.Compiled);
+
+    private static readonly HashSet<string> RangeStartTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "start", "starts", "from", "min", "minimum", "begin", "begins", "lower", "since"
+    };
+
+    private static readonly HashSet<string> RangeEndTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "end", "ends", "to", "max", "maximum", "finish", "finishes", "upper", "until", "thru", "through"
+    };
+
     private static readonly HashSet<string> ValidHttpMethods = new(StringComparer.OrdinalIgnoreCase)
     {
         "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"
@@ -1410,6 +1428,9 @@ public sealed class SecurityFindingReproducerWriter
         if (fields is not null && fields.Count > 0)
         {
             Dictionary<string, object?> samplePayload = new(StringComparer.Ordinal);
+            Dictionary<string, decimal> numericStartValuesByStem = new(StringComparer.OrdinalIgnoreCase);
+            List<(string JsonName, string Stem, MFieldConstraintDescriptor Field, decimal Value)> numericEndFields = [];
+
             foreach (MFieldConstraintDescriptor field in fields)
             {
                 if (string.IsNullOrWhiteSpace(field.FieldPath) || field.FieldPath.Contains('.', StringComparison.Ordinal))
@@ -1418,10 +1439,51 @@ public sealed class SecurityFindingReproducerWriter
                 }
 
                 string jsonName = ToCamelCase(field.FieldPath);
-                if (!samplePayload.ContainsKey(jsonName))
+                if (samplePayload.ContainsKey(jsonName))
                 {
-                    samplePayload[jsonName] = CreateSampleFieldValue(field);
+                    continue;
                 }
+
+                (FieldRangeRole role, string stem) = ClassifyFieldRangeRole(field.FieldPath);
+                if (IsNumericTypeName(field.TypeName))
+                {
+                    decimal numericValue = SynthesizeSampleNumericDecimal(field, role);
+                    samplePayload[jsonName] = BoxNumericSampleValue(numericValue, field.TypeName ?? string.Empty);
+
+                    if (role == FieldRangeRole.Start)
+                    {
+                        numericStartValuesByStem[stem] = numericValue;
+                    }
+                    else if (role == FieldRangeRole.End)
+                    {
+                        numericEndFields.Add((jsonName, stem, field, numericValue));
+                    }
+                }
+                else
+                {
+                    samplePayload[jsonName] = CreateSampleFieldValue(field, role);
+                }
+            }
+
+            // Ensure paired numeric End/To/Max fields are strictly greater than their Start/From/Min counterpart
+            // when the Start field's explicit numeric lower bound pushes it above the default End seed.
+            foreach ((string jsonName, string stem, MFieldConstraintDescriptor endField, decimal currentEndValue) in numericEndFields)
+            {
+                if (!numericStartValuesByStem.TryGetValue(stem, out decimal startValue) || currentEndValue > startValue)
+                {
+                    continue;
+                }
+
+                string typeName = endField.TypeName ?? string.Empty;
+                bool isIntegral = IsIntegralNumericTypeName(typeName);
+                decimal bumped = startValue + (isIntegral ? 1000m : 1m);
+                (_, decimal? maxBound) = ResolveNumericBounds(endField, isIntegral);
+                if (maxBound.HasValue && bumped > maxBound.Value)
+                {
+                    bumped = maxBound.Value;
+                }
+
+                samplePayload[jsonName] = BoxNumericSampleValue(bumped, typeName);
             }
 
             if (samplePayload.Count > 0)
@@ -1584,15 +1646,20 @@ public sealed class SecurityFindingReproducerWriter
         return jsonObj.ToJsonString();
     }
 
-    private static object CreateSampleFieldValue(MFieldConstraintDescriptor field)
+    private enum FieldRangeRole
+    {
+        None = 0,
+        Start = 1,
+        End = 2
+    }
+
+    private static object CreateSampleFieldValue(MFieldConstraintDescriptor field, FieldRangeRole rangeRole = FieldRangeRole.None)
     {
         string typeName = field.TypeName ?? string.Empty;
-        if (typeName.Contains("Int", StringComparison.OrdinalIgnoreCase)
-            || typeName.Contains("Decimal", StringComparison.OrdinalIgnoreCase)
-            || typeName.Contains("Double", StringComparison.OrdinalIgnoreCase)
-            || typeName.Contains("Single", StringComparison.OrdinalIgnoreCase))
+        if (IsNumericTypeName(typeName))
         {
-            return 1;
+            decimal numericValue = SynthesizeSampleNumericDecimal(field, rangeRole);
+            return BoxNumericSampleValue(numericValue, typeName);
         }
 
         if (typeName.Contains("Boolean", StringComparison.OrdinalIgnoreCase))
@@ -1605,12 +1672,351 @@ public sealed class SecurityFindingReproducerWriter
             return "00000000-0000-0000-0000-000000000001";
         }
 
-        if (field.IsEmail)
+        if (typeName.Contains("DateTime", StringComparison.OrdinalIgnoreCase))
         {
-            return "security-test@example.invalid";
+            return rangeRole == FieldRangeRole.End
+                ? "2026-01-02T00:00:00Z"
+                : "2026-01-01T00:00:00Z";
         }
 
-        return "sample";
+        if (typeName.Contains("DateOnly", StringComparison.OrdinalIgnoreCase))
+        {
+            return rangeRole == FieldRangeRole.End
+                ? "2026-01-02"
+                : "2026-01-01";
+        }
+
+        if (typeName.Contains("TimeOnly", StringComparison.OrdinalIgnoreCase))
+        {
+            return rangeRole == FieldRangeRole.End
+                ? "10:00:00"
+                : "09:00:00";
+        }
+
+        if (string.Equals(typeName, typeof(Uri).FullName, StringComparison.Ordinal))
+        {
+            return "https://example.invalid/resource";
+        }
+
+        return SynthesizeSampleString(field);
+    }
+
+    private static bool IsNumericTypeName(string? typeName)
+    {
+        if (string.IsNullOrWhiteSpace(typeName))
+        {
+            return false;
+        }
+
+        return IsIntegralNumericTypeName(typeName)
+            || typeName.Contains("Decimal", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Double", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Single", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "float", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsIntegralNumericTypeName(string? typeName)
+    {
+        if (string.IsNullOrWhiteSpace(typeName))
+        {
+            return false;
+        }
+
+        return typeName.Contains("Int16", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Int32", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Int64", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("System.Byte", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("System.SByte", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "int", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "long", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "short", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "byte", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "sbyte", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "uint", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "ulong", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "ushort", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static (FieldRangeRole Role, string Stem) ClassifyFieldRangeRole(string? fieldPath)
+    {
+        if (string.IsNullOrWhiteSpace(fieldPath))
+        {
+            return (FieldRangeRole.None, string.Empty);
+        }
+
+        string leaf = ExtractLeafPropertyName(fieldPath);
+        MatchCollection matches = IdentifierWordBoundaryRegex.Matches(leaf);
+        if (matches.Count == 0)
+        {
+            return (FieldRangeRole.None, leaf.ToLowerInvariant());
+        }
+
+        bool hasStart = false;
+        bool hasEnd = false;
+        StringBuilder stemBuilder = new(leaf.Length);
+
+        foreach (Match match in matches)
+        {
+            string token = match.Value;
+            if (RangeStartTokens.Contains(token))
+            {
+                hasStart = true;
+            }
+            else if (RangeEndTokens.Contains(token))
+            {
+                hasEnd = true;
+            }
+            else
+            {
+                stemBuilder.Append(token.ToLowerInvariant());
+            }
+        }
+
+        if (hasStart && !hasEnd)
+        {
+            return (FieldRangeRole.Start, stemBuilder.ToString());
+        }
+
+        if (hasEnd && !hasStart)
+        {
+            return (FieldRangeRole.End, stemBuilder.ToString());
+        }
+
+        return (FieldRangeRole.None, leaf.ToLowerInvariant());
+    }
+
+    private static (decimal? MinBound, decimal? MaxBound) ResolveNumericBounds(
+        MFieldConstraintDescriptor field,
+        bool isIntegral)
+    {
+        decimal step = isIntegral ? 1m : 0.01m;
+        decimal? minBound = null;
+
+        if (field.GreaterThanOrEqual.HasValue)
+        {
+            minBound = isIntegral
+                ? Math.Ceiling(field.GreaterThanOrEqual.Value)
+                : field.GreaterThanOrEqual.Value;
+        }
+
+        if (field.GreaterThan.HasValue)
+        {
+            decimal gtMin = isIntegral
+                ? Math.Floor(field.GreaterThan.Value) + 1m
+                : field.GreaterThan.Value + step;
+            minBound = minBound.HasValue ? Math.Max(minBound.Value, gtMin) : gtMin;
+        }
+
+        decimal? maxBound = null;
+        if (field.LessThanOrEqual.HasValue)
+        {
+            maxBound = isIntegral
+                ? Math.Floor(field.LessThanOrEqual.Value)
+                : field.LessThanOrEqual.Value;
+        }
+
+        if (field.LessThan.HasValue)
+        {
+            decimal ltMax = isIntegral
+                ? Math.Ceiling(field.LessThan.Value) - 1m
+                : field.LessThan.Value - step;
+            maxBound = maxBound.HasValue ? Math.Min(maxBound.Value, ltMax) : ltMax;
+        }
+
+        if (minBound.HasValue && maxBound.HasValue && minBound.Value > maxBound.Value)
+        {
+            maxBound = minBound;
+        }
+
+        return (minBound, maxBound);
+    }
+
+    private static decimal SynthesizeSampleNumericDecimal(MFieldConstraintDescriptor field, FieldRangeRole rangeRole)
+    {
+        bool isIntegral = IsIntegralNumericTypeName(field.TypeName);
+        decimal step = isIntegral ? 1m : 0.01m;
+        (decimal? minBound, decimal? maxBound) = ResolveNumericBounds(field, isIntegral);
+
+        decimal value;
+        if (rangeRole == FieldRangeRole.Start)
+        {
+            value = 1000m;
+            if (maxBound.HasValue && value > maxBound.Value)
+            {
+                value = minBound.HasValue
+                    ? minBound.Value
+                    : (maxBound.Value > 1m ? Math.Floor(maxBound.Value / 2m) : maxBound.Value - step);
+            }
+
+            if (minBound.HasValue && value < minBound.Value)
+            {
+                value = minBound.Value;
+            }
+        }
+        else if (rangeRole == FieldRangeRole.End)
+        {
+            value = 2000m;
+            if (minBound.HasValue && value <= minBound.Value)
+            {
+                decimal bumped = minBound.Value + (isIntegral ? 1000m : 1m);
+                value = maxBound.HasValue ? Math.Min(maxBound.Value, bumped) : bumped;
+            }
+
+            if (maxBound.HasValue && value > maxBound.Value)
+            {
+                value = maxBound.Value;
+            }
+
+            if (minBound.HasValue && value < minBound.Value)
+            {
+                value = minBound.Value;
+            }
+        }
+        else
+        {
+            value = 1m;
+            if (minBound.HasValue && value < minBound.Value)
+            {
+                value = minBound.Value;
+            }
+
+            if (maxBound.HasValue && value > maxBound.Value)
+            {
+                value = maxBound.Value;
+            }
+        }
+
+        return value;
+    }
+
+    private static object BoxNumericSampleValue(decimal value, string typeName)
+    {
+        if (typeName.Contains("Int64", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "long", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "ulong", StringComparison.OrdinalIgnoreCase))
+        {
+            return (long)Math.Clamp(value, (decimal)long.MinValue, (decimal)long.MaxValue);
+        }
+
+        if (IsIntegralNumericTypeName(typeName))
+        {
+            if (value is >= int.MinValue and <= int.MaxValue)
+            {
+                return (int)value;
+            }
+
+            return (long)Math.Clamp(value, (decimal)long.MinValue, (decimal)long.MaxValue);
+        }
+
+        return value;
+    }
+
+    private static string SynthesizeSampleString(MFieldConstraintDescriptor field)
+    {
+        int? minLen = field.MinLength is int ml and > 0 ? ml : null;
+        int? maxLen = field.MaxLength is int xl and > 0 ? xl : null;
+        if (minLen.HasValue && maxLen.HasValue && minLen.Value > maxLen.Value)
+        {
+            minLen = maxLen;
+        }
+
+        if (field.IsEmail)
+        {
+            const string defaultEmail = "security-test@example.invalid";
+            if (!maxLen.HasValue || maxLen.Value >= defaultEmail.Length)
+            {
+                return defaultEmail;
+            }
+
+            if (maxLen.Value >= 7)
+            {
+                return "a@b.com";
+            }
+
+            if (maxLen.Value >= 6)
+            {
+                return "a@b.io";
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(field.RegexPattern))
+        {
+            Match altMatch = AnchoredLiteralAlternationRegex.Match(field.RegexPattern.Trim());
+            if (altMatch.Success)
+            {
+                string firstAllowed = altMatch.Groups[1].Value;
+                if ((!minLen.HasValue || firstAllowed.Length >= minLen.Value)
+                    && (!maxLen.HasValue || firstAllowed.Length <= maxLen.Value))
+                {
+                    return firstAllowed;
+                }
+            }
+        }
+
+        int lower = minLen ?? 1;
+        int upper = maxLen ?? Math.Max(6, lower);
+        int targetLength = Math.Min(Math.Clamp(6, lower, upper), 1024);
+
+        if (!string.IsNullOrWhiteSpace(field.RegexPattern))
+        {
+            string pattern = field.RegexPattern.Trim();
+            bool digitsOnlyHint = (pattern.Contains("[0-9]", StringComparison.Ordinal)
+                    || pattern.Contains("\\d", StringComparison.Ordinal))
+                && !pattern.Contains("A-Z", StringComparison.Ordinal)
+                && !pattern.Contains("a-z", StringComparison.Ordinal);
+            if (digitsOnlyHint)
+            {
+                const string digits = "1234567890";
+                StringBuilder digitBuilder = new(targetLength);
+                for (int i = 0; i < targetLength; i++)
+                {
+                    digitBuilder.Append(digits[i % digits.Length]);
+                }
+
+                return digitBuilder.ToString();
+            }
+
+            bool uppercaseOnlyHint = pattern.Contains("A-Z", StringComparison.Ordinal)
+                && !pattern.Contains("a-z", StringComparison.Ordinal);
+            if (uppercaseOnlyHint)
+            {
+                return BuildBoundedAlphaSample(targetLength, preferUppercase: true);
+            }
+        }
+
+        return BuildBoundedAlphaSample(targetLength, preferUppercase: targetLength < 6);
+    }
+
+    private static string BuildBoundedAlphaSample(int targetLength, bool preferUppercase)
+    {
+        if (targetLength <= 0)
+        {
+            return string.Empty;
+        }
+
+        if (targetLength == 6)
+        {
+            return preferUppercase ? "SAMPLE" : "sample";
+        }
+
+        if (targetLength > 6)
+        {
+            string prefix = preferUppercase ? "SAMPLE" : "sample";
+            char pad = preferUppercase ? 'A' : 'a';
+            return prefix + new string(pad, targetLength - 6);
+        }
+
+        string shortToken = targetLength switch
+        {
+            1 => "A",
+            2 => "AA",
+            3 => "AAA",
+            4 => "SAMP",
+            5 => "SAMPL",
+            _ => "SAMPLE"
+        };
+
+        return preferUppercase ? shortToken : shortToken.ToLowerInvariant();
     }
 
     private static string ToCamelCase(string name)

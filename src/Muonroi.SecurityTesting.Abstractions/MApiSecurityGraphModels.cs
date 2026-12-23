@@ -588,8 +588,23 @@ public sealed class MSecurityCoverageAxisReport
     /// <summary>Gets or sets the total number of inbound event/queue consumers discovered.</summary>
     public int EventConsumersDiscovered { get; set; }
 
-    /// <summary>Gets or sets the number of inbound event/queue consumers whose handler logic actually executed.</summary>
+    /// <summary>Gets or sets the number of inbound event/queue consumers whose handler logic completed without pre-business-logic setup/validation failure.</summary>
     public int EventConsumersReachedHandler { get; set; }
+
+    /// <summary>Gets or sets the number of inbound event/queue consumers whose valid-event probe completed without throwing an exception.</summary>
+    public int EventConsumersCompleted { get; set; }
+
+    /// <summary>Gets or sets the number of inbound event/queue consumers that entered the handler but failed before business logic (zero SQL writes with an exception, such as missing inbox/context metadata).</summary>
+    public int EventConsumersFailedBeforeBusinessLogic { get; set; }
+
+    /// <summary>Gets or sets the count of <c>MSEC103</c> BOLA oracle checks that reached an actionable verdict (<c>Pass</c> or finding) against an owner-verified target.</summary>
+    public int BolaProbesEvaluated { get; set; }
+
+    /// <summary>Gets or sets the total number of <c>MSEC103</c> BOLA oracle checks attempted (including <c>NotEvaluated</c> checks).</summary>
+    public int BolaProbesTotal { get; set; }
+
+    /// <summary>Gets or sets the count of <c>MSEC111</c> unbound null/malformed body HTTP 500 findings (counted separately from boundary/simulation <see cref="UnhandledServerErrors"/>).</summary>
+    public int DeserializationNullBody5xxCount { get; set; }
 
     /// <summary>Gets or sets the total number of background jobs/workers discovered.</summary>
     public int BackgroundJobsDiscovered { get; set; }
@@ -691,6 +706,30 @@ public sealed record SecurityOracleVerificationRecord(
     int? OwnerStatusCode = null);
 
 /// <summary>
+/// Sanitized forensic telemetry record for a single cross-service HTTP or HTTP/2 gRPC hop observed inside
+/// a multi-service <c>SecurityMeshHost</c> audit run.
+/// </summary>
+/// <param name="SourceService">Logical name of the calling service.</param>
+/// <param name="TargetService">Logical name of the peer destination service.</param>
+/// <param name="Method">HTTP method executed (for example <c>POST</c> for gRPC or <c>GET</c>).</param>
+/// <param name="RequestUri">Sanitized outbound request URI (excluding query secrets/tokens).</param>
+/// <param name="StatusCode">HTTP status code returned by the peer service.</param>
+/// <param name="GrpcStatus">Optional HTTP/2 <c>grpc-status</c> trailer or header value when the hop was a gRPC call.</param>
+/// <param name="TimestampUtc">UTC timestamp when the hop completed.</param>
+/// <param name="CorrelationId">Optional trace/correlation identifier linking the hop to its originating probe.</param>
+/// <param name="IsVirtualized"><see langword="false"/> when served by a real in-process peer service; <see langword="true"/> when served by a synthetic stub.</param>
+public sealed record SecurityMeshCallTelemetry(
+    string SourceService,
+    string TargetService,
+    string Method,
+    string RequestUri,
+    int StatusCode,
+    string? GrpcStatus,
+    DateTimeOffset TimestampUtc,
+    string? CorrelationId,
+    bool IsVirtualized);
+
+/// <summary>
 /// Consolidated result of an OSS + optional Enterprise security and validation coverage audit run.
 /// </summary>
 public sealed class MSecurityAuditReport
@@ -727,6 +766,12 @@ public sealed class MSecurityAuditReport
 
     /// <summary>Gets or sets the canonical SHA-256 digest of the finalized <see cref="Graph"/> (including <see cref="MApiSecurityGraph.AsyncSurfaces"/>).</summary>
     public string? FinalGraphSha256 { get; set; }
+
+    /// <summary>Gets or sets sanitized cross-service HTTP/gRPC hop telemetry recorded when auditing inside a multi-service mesh.</summary>
+    public IReadOnlyList<SecurityMeshCallTelemetry> MeshCrossServiceCalls { get; set; } = [];
+
+    /// <summary>Gets or sets startup environment or health-check gaps detected during host preflight (for example unhealthy readiness probes).</summary>
+    public IReadOnlyList<string> EnvironmentHealthGaps { get; set; } = [];
 
     /// <summary>
     /// Gets or sets the minimum finding severity that fails the CI gate (<see cref="HasBlockingFailures"/>).
@@ -845,4 +890,16 @@ public interface ISecuritySuiteEnterprisePlugin
         ISecurityTestHostContext hostContext,
         MApiSecurityGraph graph,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Optional post-consolidation hook invoked by the orchestrator after all OSS, Enterprise, IAST, and deep-simulation
+    /// stages finish so the compliance evidence pack seals the complete consolidated findings and exact total probe counts.
+    /// </summary>
+    /// <param name="report">The finalized consolidated audit report.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>Updated evidence pack path and SHA-256 hash.</returns>
+    Task<(string? EvidencePackFilePath, string? EvidencePackSha256)> FinalizeEvidencePackAsync(
+        MSecurityAuditReport report,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult((report.EvidencePackFilePath, report.EvidencePackSha256));
 }

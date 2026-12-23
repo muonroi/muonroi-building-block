@@ -29,6 +29,7 @@ public sealed class SecurityAuditOrchestrator
     private const string SeededEntityIdsPropertyKey = "Muonroi.EnterpriseSecurity.SeededEntityIds";
     private const string FlowTranscriptsPropertyKey = "Muonroi.SecurityTesting.FlowTranscripts";
     private const string SignalRSurfaceRecordsPropertyKey = "Muonroi.SecurityTesting.SignalRSurfaceRecords";
+    private const string EnvironmentHealthGapsPropertyKey = "Muonroi.SecurityTesting.EnvironmentHealthGaps";
 
     private static readonly JsonSerializerOptions GraphJsonOptions = new()
     {
@@ -169,9 +170,10 @@ public sealed class SecurityAuditOrchestrator
         List<string> skippedRoleGatedEndpoints = [];
         List<SecurityOracleVerificationRecord> oracleVerifications = [];
 
+        ISecuritySuiteEnterprisePlugin? enterprisePlugin = null;
         if (effectiveOptions.EnableEnterprisePluginIfRegistered)
         {
-            ISecuritySuiteEnterprisePlugin? enterprisePlugin = hostContext.Services.GetService<ISecuritySuiteEnterprisePlugin>();
+            enterprisePlugin = hostContext.Services.GetService<ISecuritySuiteEnterprisePlugin>();
             if (enterprisePlugin is not null)
             {
                 enterpriseActive = true;
@@ -307,9 +309,19 @@ public sealed class SecurityAuditOrchestrator
             asyncSurfaceRecords,
             authSchemeName,
             unsupportedPersonas,
-            skippedRoleGatedEndpoints);
+            skippedRoleGatedEndpoints,
+            oracleVerifications,
+            allFindings);
 
         IReadOnlyList<SecurityRuntimeAssemblyProvenance> runtimeProvenance = CollectRuntimeProvenance(_logger);
+        IReadOnlyList<string> environmentHealthGaps =
+            hostContext.Properties.TryGetValue(EnvironmentHealthGapsPropertyKey, out object? rawHealthGaps)
+            && rawHealthGaps is IEnumerable<string> typedHealthGaps
+                ? typedHealthGaps
+                    .Where(static g => !string.IsNullOrWhiteSpace(g))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList()
+                : [];
 
         MSecurityAuditReport report = new()
         {
@@ -323,8 +335,27 @@ public sealed class SecurityAuditOrchestrator
             AsyncSurfaceExecution = asyncSurfaceRecords,
             RuntimeProvenance = runtimeProvenance,
             OracleVerifications = oracleVerifications.AsReadOnly(),
-            FinalGraphSha256 = finalGraphSha256
+            FinalGraphSha256 = finalGraphSha256,
+            EnvironmentHealthGaps = environmentHealthGaps
         };
+
+        // 8b. Finalize Enterprise compliance evidence pack post-consolidation so it seals final findings,
+        // FinalGraphSha256, and consolidated probe totals (including OSS IAST probes) before writing reports.
+        if (enterprisePlugin is not null)
+        {
+            (string? finalPackPath, string? finalPackSha256) = await enterprisePlugin
+                .FinalizeEvidencePackAsync(report, cancellationToken)
+                .ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(finalPackPath))
+            {
+                report.EvidencePackFilePath = finalPackPath;
+                report.EvidencePackSha256 = finalPackSha256;
+            }
+            else if (!string.IsNullOrWhiteSpace(finalPackSha256))
+            {
+                report.EvidencePackSha256 = finalPackSha256;
+            }
+        }
 
         // 9. Export portable security-graph.json mindmap if requested
         if (!string.IsNullOrWhiteSpace(effectiveOptions.GraphOutputPath))
@@ -1044,12 +1075,15 @@ public sealed class SecurityAuditOrchestrator
         IReadOnlyList<SecurityAsyncSurfaceRecord> asyncSurfaceRecords,
         string? authSchemeName,
         IReadOnlyList<string> unsupportedPersonas,
-        IReadOnlyList<string> skippedRoleGatedEndpoints)
+        IReadOnlyList<string> skippedRoleGatedEndpoints,
+        IReadOnlyList<SecurityOracleVerificationRecord>? oracleVerifications = null,
+        IReadOnlyList<MSecurityFinding>? findings = null)
     {
         int grpcDiscovered = 0;
         int grpcProbed = 0;
         int consumersDiscovered = 0;
-        int consumersReachedHandler = 0;
+        int consumersCompleted = 0;
+        int consumersFailedBeforeBusinessLogic = 0;
         int jobsDiscovered = 0;
         int jobsExecuted = 0;
         HashSet<string> signalRHubKeys = new(StringComparer.OrdinalIgnoreCase);
@@ -1068,10 +1102,13 @@ public sealed class SecurityAuditOrchestrator
             else if (string.Equals(record.SurfaceKind, "EventConsumer", StringComparison.OrdinalIgnoreCase))
             {
                 consumersDiscovered++;
-                if (string.Equals(record.Status, "ReachedHandler", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(record.Status, "Executed", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(record.Status, "ReachedHandler", StringComparison.OrdinalIgnoreCase))
                 {
-                    consumersReachedHandler++;
+                    consumersCompleted++;
+                }
+                else if (string.Equals(record.Status, "HandlerFailedBeforeBusinessLogic", StringComparison.OrdinalIgnoreCase))
+                {
+                    consumersFailedBeforeBusinessLogic++;
                 }
             }
             else if (string.Equals(record.SurfaceKind, "BackgroundJob", StringComparison.OrdinalIgnoreCase))
@@ -1102,6 +1139,101 @@ public sealed class SecurityAuditOrchestrator
             }
         }
 
+        int bolaOracleTotal = 0;
+        int bolaOraclePass = 0;
+        HashSet<string> bolaOracleEndpoints = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<(string EndpointId, string Persona)> bolaOracleEndpointPersonas = [];
+        HashSet<(string EndpointId, string Persona)> bolaOraclePassEndpointPersonas = [];
+
+        if (oracleVerifications is not null)
+        {
+            foreach (SecurityOracleVerificationRecord verification in oracleVerifications)
+            {
+                if (!string.Equals(verification.RuleId, MSecurityRuleIds.MSEC103, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                bolaOracleTotal++;
+                bool isPass = string.Equals(verification.Outcome, "Pass", StringComparison.OrdinalIgnoreCase);
+                if (isPass)
+                {
+                    bolaOraclePass++;
+                }
+
+                string endpointId = verification.EndpointId ?? string.Empty;
+                string persona = verification.Persona ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(endpointId))
+                {
+                    bolaOracleEndpoints.Add(endpointId);
+                    if (!string.IsNullOrWhiteSpace(persona))
+                    {
+                        (string, string) key = (endpointId.ToUpperInvariant(), persona.ToUpperInvariant());
+                        bolaOracleEndpointPersonas.Add(key);
+                        if (isPass)
+                        {
+                            bolaOraclePassEndpointPersonas.Add(key);
+                        }
+                    }
+                }
+            }
+        }
+
+        int bolaFindingExtraTotal = 0;
+        int bolaFindingEvaluated = 0;
+        int deserializationNullBody5xxCount = 0;
+
+        if (findings is not null)
+        {
+            foreach (MSecurityFinding finding in findings)
+            {
+                if (finding.IsSuppressedByBaseline || finding.IsBehavioralVerified)
+                {
+                    continue;
+                }
+
+                if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC103, StringComparison.OrdinalIgnoreCase))
+                {
+                    string endpointId = finding.EndpointId ?? string.Empty;
+                    string? findingPersona = ExtractEvidenceValue(finding.Evidence, "Persona=");
+                    bool alreadyInOracles;
+                    bool alreadyCountedAsPass;
+
+                    if (!string.IsNullOrWhiteSpace(endpointId) && !string.IsNullOrWhiteSpace(findingPersona))
+                    {
+                        (string, string) key = (endpointId.ToUpperInvariant(), findingPersona.ToUpperInvariant());
+                        alreadyInOracles = bolaOracleEndpointPersonas.Contains(key);
+                        alreadyCountedAsPass = bolaOraclePassEndpointPersonas.Contains(key);
+                    }
+                    else
+                    {
+                        alreadyInOracles = !string.IsNullOrWhiteSpace(endpointId) && bolaOracleEndpoints.Contains(endpointId);
+                        alreadyCountedAsPass = false;
+                    }
+
+                    if (!alreadyInOracles)
+                    {
+                        bolaFindingExtraTotal++;
+                    }
+
+                    if (!alreadyCountedAsPass)
+                    {
+                        bolaFindingEvaluated++;
+                    }
+                }
+                else if (finding.IsRuntimeFinding
+                    && string.Equals(finding.RuleId, MSecurityRuleIds.MSEC111, StringComparison.OrdinalIgnoreCase)
+                    && (string.Equals(finding.CweId, "CWE-476", StringComparison.OrdinalIgnoreCase)
+                        || (finding.Evidence?.Contains("ProbeKind=UnboundNullBodyCrash", StringComparison.OrdinalIgnoreCase) ?? false)))
+                {
+                    deserializationNullBody5xxCount++;
+                }
+            }
+        }
+
+        int bolaProbesTotal = bolaOracleTotal + bolaFindingExtraTotal;
+        int bolaProbesEvaluated = Math.Min(bolaProbesTotal, bolaOraclePass + bolaFindingEvaluated);
+
         return new MSecurityCoverageAxisReport
         {
             TotalEndpoints = totalEndpoints,
@@ -1115,7 +1247,12 @@ public sealed class SecurityAuditOrchestrator
             GrpcMethodsDiscovered = grpcDiscovered,
             GrpcMethodsProbed = grpcProbed,
             EventConsumersDiscovered = consumersDiscovered,
-            EventConsumersReachedHandler = consumersReachedHandler,
+            EventConsumersReachedHandler = consumersCompleted,
+            EventConsumersCompleted = consumersCompleted,
+            EventConsumersFailedBeforeBusinessLogic = consumersFailedBeforeBusinessLogic,
+            BolaProbesEvaluated = bolaProbesEvaluated,
+            BolaProbesTotal = bolaProbesTotal,
+            DeserializationNullBody5xxCount = deserializationNullBody5xxCount,
             BackgroundJobsDiscovered = jobsDiscovered,
             BackgroundJobsExecuted = jobsExecuted,
             SignalRHubsDiscovered = signalRHubKeys.Count,

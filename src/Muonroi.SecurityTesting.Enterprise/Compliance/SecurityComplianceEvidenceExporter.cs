@@ -82,6 +82,12 @@ public sealed class SecurityComplianceEvidencePack
     /// <summary>Gets or sets the number of IAST probes executed.</summary>
     public int IastProbesExecuted { get; set; }
 
+    /// <summary>Gets or sets the number of business-logic attack scenario probes executed.</summary>
+    public int BusinessLogicProbesExecuted { get; set; }
+
+    /// <summary>Gets or sets the number of validation boundary HTTP mutations executed.</summary>
+    public int BoundaryMutationsExecuted { get; set; }
+
     /// <summary>Gets or sets the SHA-256 digest of the scanned <see cref="MApiSecurityGraph"/>.</summary>
     public string ApiGraphSha256 { get; set; } = string.Empty;
 
@@ -166,17 +172,52 @@ public sealed class SecurityComplianceEvidenceExporter
     /// <param name="iastProbesExecuted">Count of IAST sink probes executed.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The <see cref="SecurityComplianceExportResult"/> containing file path and SHA-256 digest.</returns>
+    public Task<SecurityComplianceExportResult> ExportAsync(
+        MApiSecurityGraph graph,
+        IReadOnlyList<MSecurityFinding> findings,
+        int personaProbesExecuted,
+        int iastProbesExecuted,
+        CancellationToken cancellationToken = default) =>
+        ExportAsync(
+            graph,
+            findings,
+            personaProbesExecuted,
+            iastProbesExecuted,
+            businessLogicProbesExecuted: 0,
+            boundaryMutationsExecuted: 0,
+            graphSha256Override: null,
+            targetFilePath: null,
+            cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// Writes a SHA-256 hash-chained JSON security evidence pack to disk with full consolidated probe metrics,
+    /// optional finalized graph digest, and optional target file path overwrite for post-consolidation finalization.
+    /// </summary>
+    /// <param name="graph">The finalized API security graph.</param>
+    /// <param name="findings">All consolidated unsuppressed findings produced across OSS, Enterprise, and simulation stages.</param>
+    /// <param name="personaProbesExecuted">Total count of persona probes executed.</param>
+    /// <param name="iastProbesExecuted">Total count of IAST sink probes executed.</param>
+    /// <param name="businessLogicProbesExecuted">Total count of business-logic attack scenario probes executed.</param>
+    /// <param name="boundaryMutationsExecuted">Total count of validation boundary HTTP mutations executed.</param>
+    /// <param name="graphSha256Override">Optional precomputed canonical SHA-256 digest of the finalized <paramref name="graph"/>.</param>
+    /// <param name="targetFilePath">Optional existing evidence pack file path to overwrite in place; when null or blank a new timestamped file is created.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The <see cref="SecurityComplianceExportResult"/> containing file path and SHA-256 digest.</returns>
     public async Task<SecurityComplianceExportResult> ExportAsync(
         MApiSecurityGraph graph,
         IReadOnlyList<MSecurityFinding> findings,
         int personaProbesExecuted,
         int iastProbesExecuted,
+        int businessLogicProbesExecuted,
+        int boundaryMutationsExecuted,
+        string? graphSha256Override = null,
+        string? targetFilePath = null,
         CancellationToken cancellationToken = default)
     {
         MGuard.NotNull(graph);
         MGuard.NotNull(findings);
 
-        if (_complianceExportService is { IsEnabled: true })
+        if (string.IsNullOrWhiteSpace(targetFilePath) && _complianceExportService is { IsEnabled: true })
         {
             try
             {
@@ -192,8 +233,9 @@ public sealed class SecurityComplianceEvidenceExporter
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
         string packId = $"secpack_{Guid.NewGuid().ToString("N")[..12]}";
-        string graphCanonicalJson = JsonSerializer.Serialize(graph, CanonicalJsonOptions);
-        string apiGraphSha256 = ComputeSha256Hex(graphCanonicalJson);
+        string apiGraphSha256 = !string.IsNullOrWhiteSpace(graphSha256Override)
+            ? graphSha256Override.Trim()
+            : ComputeSha256Hex(JsonSerializer.Serialize(graph, CanonicalJsonOptions));
 
         List<SecurityComplianceFindingRecord> chainedRecords = [];
         string previousHash = GenesisHash;
@@ -237,6 +279,8 @@ public sealed class SecurityComplianceEvidenceExporter
             TotalEndpoints = graph.Endpoints.Count,
             PersonaProbesExecuted = personaProbesExecuted,
             IastProbesExecuted = iastProbesExecuted,
+            BusinessLogicProbesExecuted = businessLogicProbesExecuted,
+            BoundaryMutationsExecuted = boundaryMutationsExecuted,
             ApiGraphSha256 = apiGraphSha256,
             ChainHeadHash = previousHash,
             Records = chainedRecords
@@ -244,11 +288,24 @@ public sealed class SecurityComplianceEvidenceExporter
 
         pack.PackSha256 = ComputePackSha256(pack);
 
-        string directory = ResolveEvidenceDirectory();
-        Directory.CreateDirectory(directory);
+        string fullPath;
+        if (!string.IsNullOrWhiteSpace(targetFilePath))
+        {
+            fullPath = Path.GetFullPath(targetFilePath);
+            string? targetDir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrWhiteSpace(targetDir))
+            {
+                Directory.CreateDirectory(targetDir);
+            }
+        }
+        else
+        {
+            string directory = ResolveEvidenceDirectory();
+            Directory.CreateDirectory(directory);
 
-        string fileName = $"evidence-pack-security-{now:yyyyMMdd-HHmmss}-{packId}.json";
-        string fullPath = Path.GetFullPath(Path.Combine(directory, fileName));
+            string fileName = $"evidence-pack-security-{now:yyyyMMdd-HHmmss}-{packId}.json";
+            fullPath = Path.GetFullPath(Path.Combine(directory, fileName));
+        }
 
         string formattedJson = JsonSerializer.Serialize(pack, IndentedJsonOptions);
         await File.WriteAllTextAsync(fullPath, formattedJson, Encoding.UTF8, cancellationToken);
@@ -414,6 +471,8 @@ public sealed class SecurityComplianceEvidenceExporter
             pack.TotalEndpoints,
             pack.PersonaProbesExecuted,
             pack.IastProbesExecuted,
+            pack.BusinessLogicProbesExecuted,
+            pack.BoundaryMutationsExecuted,
             pack.ApiGraphSha256,
             pack.ChainHeadHash,
             RecordHashes = recordHashes

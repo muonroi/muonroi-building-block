@@ -20,6 +20,8 @@ public sealed class InsideOutDifferentialOracle(
     MuonroiSecurityTestOptions? options = null,
     ILogger<InsideOutDifferentialOracle>? logger = null) : ISecurityDeepSimulationModule
 {
+    internal const string EnvironmentHealthGapsPropertyKey = "Muonroi.SecurityTesting.EnvironmentHealthGaps";
+
     private const string NonExistentGuidId = "00000000-0000-0000-0000-000000000000";
     private const string MalformedJsonPayload = "{\"broken\": [1, 2, ";
 
@@ -70,6 +72,7 @@ public sealed class InsideOutDifferentialOracle(
             ?? context.Graph.Posture.EnvironmentName
             ?? "Production";
         bool isDevelopment = string.Equals(environmentName, "Development", StringComparison.OrdinalIgnoreCase);
+        IReadOnlyList<string>? environmentHealthGaps = ExtractEnvironmentHealthGaps(context.HostContext.Properties);
 
         IReadOnlyList<Type> dbContextTypes = DiscoverDbContextTypes(context);
         List<MSecurityFinding> findings = [];
@@ -164,6 +167,8 @@ public sealed class InsideOutDifferentialOracle(
                         isDevelopment,
                         environmentName,
                         effectiveOptions.EnableStrictRestContractChecks,
+                        environmentHealthGaps,
+                        effectiveLogger,
                         findings,
                         reportedStackTraceEndpoints,
                         reportedStrictRestEndpoints);
@@ -219,6 +224,8 @@ public sealed class InsideOutDifferentialOracle(
                         isDevelopment,
                         environmentName,
                         effectiveOptions.EnableStrictRestContractChecks,
+                        environmentHealthGaps,
+                        effectiveLogger,
                         findings,
                         reportedStackTraceEndpoints,
                         reportedStrictRestEndpoints);
@@ -272,6 +279,8 @@ public sealed class InsideOutDifferentialOracle(
                         isDevelopment,
                         environmentName,
                         effectiveOptions.EnableStrictRestContractChecks,
+                        environmentHealthGaps,
+                        effectiveLogger,
                         findings,
                         reportedStackTraceEndpoints,
                         reportedStrictRestEndpoints);
@@ -330,6 +339,8 @@ public sealed class InsideOutDifferentialOracle(
                             isDevelopment,
                             environmentName,
                             enableStrictRestContractChecks: true,
+                            environmentHealthGaps,
+                            effectiveLogger,
                             findings,
                             reportedStackTraceEndpoints,
                             reportedStrictRestEndpoints);
@@ -368,6 +379,8 @@ public sealed class InsideOutDifferentialOracle(
         bool isDevelopment,
         string environmentName,
         bool enableStrictRestContractChecks,
+        IReadOnlyList<string>? environmentHealthGaps,
+        ILogger effectiveLogger,
         List<MSecurityFinding> findings,
         HashSet<string> reportedStackTraceEndpoints,
         HashSet<string> reportedStrictRestEndpoints)
@@ -397,6 +410,31 @@ public sealed class InsideOutDifferentialOracle(
             });
         }
 
+        // Standard ASP.NET Core MapHealthChecks endpoints intentionally return HTTP 503 with text/plain ("Unhealthy")
+        // when readiness/liveness dependencies are degraded; this is framework behavior, not a REST contract defect.
+        if (statusCode == StatusCodes.Status503ServiceUnavailable
+            && IsHealthProbeRoute(endpoint.Transport.RouteTemplate, probeUrl))
+        {
+            if (environmentHealthGaps is { Count: > 0 })
+            {
+                effectiveLogger.LogWarning(
+                    "[InsideOutDifferentialOracle] Health endpoint '{EndpointId}' ({ProbeUrl}) returned HTTP 503; suppressing MSEC304 because startup health preflight recorded {GapCount} environment gap(s): {Gaps}",
+                    endpoint.EndpointId,
+                    probeUrl,
+                    environmentHealthGaps.Count,
+                    string.Join(" | ", environmentHealthGaps));
+            }
+            else
+            {
+                effectiveLogger.LogInformation(
+                    "[InsideOutDifferentialOracle] Health endpoint '{EndpointId}' ({ProbeUrl}) returned standard ASP.NET Core HTTP 503 health response; skipping MSEC304 strict REST contract finding.",
+                    endpoint.EndpointId,
+                    probeUrl);
+            }
+
+            return;
+        }
+
         // Check 3: Opt-in Strict REST Contract Checks for 4xx/5xx error envelopes
         // Allow standard empty 401/403 auth challenges (WWW-Authenticate only) to avoid false positives on JwtBearer defaults.
         bool isEmptyAuthChallenge = (statusCode == StatusCodes.Status401Unauthorized || statusCode == StatusCodes.Status403Forbidden)
@@ -424,6 +462,75 @@ public sealed class InsideOutDifferentialOracle(
                 IsSuppressedByBaseline = false
             });
         }
+    }
+
+    internal static bool IsHealthProbeRoute(string? routeTemplate, string? probeUrl)
+    {
+        return MatchesHealthProbePath(routeTemplate) || MatchesHealthProbePath(probeUrl);
+    }
+
+    private static bool MatchesHealthProbePath(string? candidate)
+    {
+        if (string.IsNullOrWhiteSpace(candidate))
+        {
+            return false;
+        }
+
+        string path = candidate.Trim();
+        int queryIdx = path.IndexOf('?');
+        if (queryIdx >= 0)
+        {
+            path = path[..queryIdx];
+        }
+
+        string trimmed = path.Trim('/');
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return false;
+        }
+
+        if (string.Equals(trimmed, "health", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("health/", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "healthz", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("healthz/", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "ready", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("ready/", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "readyz", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("readyz/", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "live", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("live/", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "livez", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("livez/", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return trimmed.EndsWith("/health", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("/health/ready", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("/health/live", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("/healthz", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("/readyz", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("/livez", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static IReadOnlyList<string>? ExtractEnvironmentHealthGaps(IDictionary<string, object?> properties)
+    {
+        if (!properties.TryGetValue(EnvironmentHealthGapsPropertyKey, out object? raw) || raw is null)
+        {
+            return null;
+        }
+
+        if (raw is IReadOnlyList<string> list)
+        {
+            return list;
+        }
+
+        if (raw is IEnumerable<string> enumerable)
+        {
+            return [.. enumerable];
+        }
+
+        return null;
     }
 
     internal static bool ContainsRawStackTrace(string? body)

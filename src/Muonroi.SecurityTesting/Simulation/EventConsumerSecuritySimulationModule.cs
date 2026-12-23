@@ -500,7 +500,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 }
             }
 
-            // Compute canonical surface status (T11)
+            // Compute canonical surface status (T11 / Z4)
             bool delivery1SetupFailure = delivery1.DiResolutionException is not null
                 || IsDependencyOrTenantSetupException(delivery1.UnhandledException);
             string status;
@@ -516,13 +516,21 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             {
                 status = "Timeout";
             }
-            else if (anyReachedHandler)
+            else if (delivery1.ReachedHandler && delivery1.UnhandledException is not null && totalSqlWrites == 0)
+            {
+                status = "HandlerFailedBeforeBusinessLogic";
+            }
+            else if (delivery1.ReachedHandler && (delivery1.UnhandledException is null || totalSqlWrites > 0))
             {
                 status = "ReachedHandler";
             }
             else if (anyDiResolutionFailure)
             {
                 status = "InvalidProbeSetup";
+            }
+            else if (anyReachedHandler)
+            {
+                status = "ReachedHandler";
             }
             else
             {
@@ -1144,6 +1152,19 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 .ConfigureAwait(false)
             : null;
 
+        string consumerGroup = ResolveConsumerGroupName(config);
+        List<ResolvedConsumerContextInitializer> resolvedInitializers = bootstrapTenant
+            ? await ResolveConsumerContextInitializersAsync(
+                    scope.ServiceProvider,
+                    serviceDescriptors,
+                    fixedMessageId,
+                    resolvedCandidate?.EffectiveTenantId ?? preferredTenantIdentifier,
+                    resolvedCandidate?.EffectiveTenantIdentifier ?? preferredTenantIdentifier,
+                    consumerGroup,
+                    timeoutCts.Token)
+                .ConfigureAwait(false)
+            : [];
+
         // Apply tenant synchronously in InvokeConsumerSafelyAsync's own ExecutionContext so AsyncLocal<T>-backed
         // multi-tenant context accessors flow into consumer DI resolution and handler invocation.
         using BootstrappedTenantScope bootstrapped = resolvedCandidate is not null
@@ -1152,20 +1173,43 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
         List<IDisposable> inboundMessageDisposables = [];
         string? inboundMessageMechanism = null;
-        if (bootstrapTenant)
-        {
-            _ = TryBootstrapInboundMessageContextInScope(
-                scope.ServiceProvider,
-                serviceDescriptors,
-                fixedMessageId,
-                bootstrapped.TenantId,
-                bootstrapped.TenantIdentifier,
-                inboundMessageDisposables,
-                out inboundMessageMechanism);
-        }
 
         try
         {
+            if (bootstrapTenant)
+            {
+                List<string> bootstrapMechanisms = [];
+
+                if (resolvedInitializers.Count > 0
+                    && ApplyResolvedConsumerContextInitializersSynchronously(
+                        scope.ServiceProvider,
+                        resolvedInitializers,
+                        inboundMessageDisposables,
+                        out string? initializerMechanism)
+                    && !string.IsNullOrWhiteSpace(initializerMechanism))
+                {
+                    bootstrapMechanisms.Add(initializerMechanism);
+                }
+
+                if (TryBootstrapInboundMessageContextInScope(
+                        scope.ServiceProvider,
+                        serviceDescriptors,
+                        fixedMessageId,
+                        bootstrapped.TenantId,
+                        bootstrapped.TenantIdentifier,
+                        consumerGroup,
+                        inboundMessageDisposables,
+                        out string? accessorMechanism)
+                    && !string.IsNullOrWhiteSpace(accessorMechanism))
+                {
+                    bootstrapMechanisms.Add(accessorMechanism);
+                }
+
+                if (bootstrapMechanisms.Count > 0)
+                {
+                    inboundMessageMechanism = string.Join("+", bootstrapMechanisms.Distinct(StringComparer.Ordinal));
+                }
+            }
             if (!TryResolveConsumerInstance(scope.ServiceProvider, consumer, out object? instance, out Exception? resolutionException)
                 || instance is null)
             {
@@ -2088,11 +2132,783 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             || assemblyName.StartsWith("Swashbuckle", StringComparison.OrdinalIgnoreCase);
     }
 
+    internal sealed record ResolvedConsumerContextInitializer(
+        object Initializer,
+        Type ServiceType,
+        object? ResolvedState,
+        bool HasResolvedState,
+        bool WasInitializedAsync,
+        IDisposable? AsyncDisposable,
+        Dictionary<string, string?> NullableHeaders,
+        Dictionary<string, string> NonNullableHeaders);
+
+    private sealed class ActionDisposable(Action onDispose) : IDisposable
+    {
+        private Action? _onDispose = onDispose;
+
+        public void Dispose()
+        {
+            Action? action = Interlocked.Exchange(ref _onDispose, null);
+            action?.Invoke();
+        }
+    }
+
+    private static string ResolveConsumerGroupName(IConfiguration? config)
+    {
+        if (config is not null)
+        {
+            foreach (KeyValuePair<string, string?> entry in config.AsEnumerable())
+            {
+                if (string.IsNullOrWhiteSpace(entry.Key) || string.IsNullOrWhiteSpace(entry.Value))
+                {
+                    continue;
+                }
+
+                if (entry.Key.EndsWith(":DefaultGroupName", StringComparison.OrdinalIgnoreCase)
+                    || entry.Key.EndsWith(":ConsumerGroup", StringComparison.OrdinalIgnoreCase)
+                    || entry.Key.EndsWith(":GroupName", StringComparison.OrdinalIgnoreCase)
+                    || entry.Key.EndsWith(":GroupId", StringComparison.OrdinalIgnoreCase))
+                {
+                    return entry.Value.Trim();
+                }
+            }
+        }
+
+        return "security-audit";
+    }
+
+    /// <summary>
+    /// Generically discovers all registered <c>*ConsumerContextInitializer*</c> / <c>*MessageContextInitializer*</c>
+    /// services, synthesizes standard and assembly-discovered message headers, and executes their async resolution
+    /// phase (<c>ResolveAsync</c> / <c>InitializeAsync</c>) before synchronous <c>Apply</c> runs in the caller's
+    /// <see cref="ExecutionContext"/>.
+    /// </summary>
+    internal static async Task<List<ResolvedConsumerContextInitializer>> ResolveConsumerContextInitializersAsync(
+        IServiceProvider scopeServices,
+        IReadOnlyList<ServiceDescriptor> descriptors,
+        Guid messageId,
+        string? tenantId,
+        string? tenantIdentifier,
+        string consumerGroup,
+        CancellationToken ct)
+    {
+        List<ResolvedConsumerContextInitializer> resolved = [];
+        List<Type> initializerServiceTypes = [];
+        HashSet<Type> seenServiceTypes = [];
+
+        foreach (ServiceDescriptor desc in descriptors)
+        {
+            if (desc.IsKeyedService || desc.ServiceType.IsGenericTypeDefinition || IsSystemOrMicrosoftType(desc.ServiceType))
+            {
+                continue;
+            }
+
+            if (!IsConsumerContextInitializerName(desc.ServiceType.Name)
+                && !IsConsumerContextInitializerName(desc.ImplementationType?.Name))
+            {
+                continue;
+            }
+
+            if (seenServiceTypes.Add(desc.ServiceType))
+            {
+                initializerServiceTypes.Add(desc.ServiceType);
+            }
+        }
+
+        if (initializerServiceTypes.Count == 0)
+        {
+            return resolved;
+        }
+
+        List<(object Instance, Type ServiceType, int Order)> instances = [];
+        HashSet<object> seenInstances = new(ReferenceEqualityComparer.Instance);
+
+        foreach (Type serviceType in initializerServiceTypes)
+        {
+            try
+            {
+                Type enumerableType = typeof(IEnumerable<>).MakeGenericType(serviceType);
+                if (scopeServices.GetService(enumerableType) is System.Collections.IEnumerable resolvedAll)
+                {
+                    foreach (object? candidate in resolvedAll)
+                    {
+                        if (candidate is not null && seenInstances.Add(candidate))
+                        {
+                            instances.Add((candidate, serviceType, TryGetInitializerOrder(candidate)));
+                        }
+                    }
+                }
+                else
+                {
+                    object? single = scopeServices.GetService(serviceType);
+                    if (single is not null && seenInstances.Add(single))
+                    {
+                        instances.Add((single, serviceType, TryGetInitializerOrder(single)));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[EventConsumerSecuritySimulationModule] Could not resolve consumer context initializer '{ServiceType}': {Message}",
+                    serviceType.FullName,
+                    ex.Message);
+            }
+        }
+
+        if (instances.Count == 0)
+        {
+            return resolved;
+        }
+
+        foreach ((object initializer, Type serviceType, int _) in instances.OrderBy(static x => x.Order))
+        {
+            Dictionary<string, string?> nullableHeaders = BuildGenericInboundMessageHeaders(
+                [initializer.GetType().Assembly, serviceType.Assembly],
+                messageId,
+                tenantId,
+                tenantIdentifier,
+                consumerGroup);
+            Dictionary<string, string> nonNullableHeaders = new(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, string?> kv in nullableHeaders)
+            {
+                if (kv.Value is not null)
+                {
+                    nonNullableHeaders[kv.Key] = kv.Value;
+                }
+            }
+
+            object? resolvedState = null;
+            bool hasResolvedState = false;
+            bool wasInitializedAsync = false;
+            IDisposable? asyncDisposable = null;
+
+            MethodInfo? resolveMethod = FindBestInitializerResolveMethod(
+                initializer.GetType(),
+                serviceType,
+                scopeServices,
+                nullableHeaders,
+                nonNullableHeaders,
+                ct,
+                out object?[]? invokeArgs);
+
+            if (resolveMethod is not null && invokeArgs is not null)
+            {
+                try
+                {
+                    object? rawResult = resolveMethod.Invoke(initializer, invokeArgs);
+                    (object? unwrapped, bool hasValue) = await UnwrapInitializerTaskResultAsync(rawResult, ct).ConfigureAwait(false);
+                    wasInitializedAsync = true;
+                    hasResolvedState = hasValue;
+                    resolvedState = unwrapped;
+                    if (unwrapped is IDisposable disp)
+                    {
+                        asyncDisposable = disp;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    NullLogger.Instance.LogDebug(
+                        ex,
+                        "[EventConsumerSecuritySimulationModule] Consumer context initializer '{Type}.{Method}' failed during async resolution: {Message}",
+                        initializer.GetType().Name,
+                        resolveMethod.Name,
+                        (ex as TargetInvocationException)?.InnerException?.Message ?? ex.Message);
+                    continue;
+                }
+            }
+
+            resolved.Add(new ResolvedConsumerContextInitializer(
+                initializer,
+                serviceType,
+                resolvedState,
+                hasResolvedState,
+                wasInitializedAsync,
+                asyncDisposable,
+                nullableHeaders,
+                nonNullableHeaders));
+        }
+
+        return resolved;
+    }
+
+    /// <summary>
+    /// Executes the synchronous <c>Apply</c> phase of all resolved consumer context initializers directly inside the
+    /// caller's <see cref="ExecutionContext"/> so <see cref="AsyncLocal{T}"/> ambient state flows into consumer execution,
+    /// and registers <c>Cleanup</c>/<c>Clear</c>/<see cref="IDisposable"/> handles for deterministic teardown.
+    /// </summary>
+    internal static bool ApplyResolvedConsumerContextInitializersSynchronously(
+        IServiceProvider scopeServices,
+        IReadOnlyList<ResolvedConsumerContextInitializer> resolvedInitializers,
+        List<IDisposable> disposables,
+        out string? mechanism)
+    {
+        mechanism = null;
+        List<string> appliedNames = [];
+
+        foreach (ResolvedConsumerContextInitializer item in resolvedInitializers)
+        {
+            if (item.AsyncDisposable is not null)
+            {
+                disposables.Add(item.AsyncDisposable);
+            }
+
+            bool appliedThisInitializer = item.WasInitializedAsync;
+
+            MethodInfo? applyMethod = FindBestInitializerApplyMethod(
+                item.Initializer.GetType(),
+                item.ServiceType,
+                scopeServices,
+                item.ResolvedState,
+                item.HasResolvedState,
+                item.NullableHeaders,
+                item.NonNullableHeaders,
+                out object?[]? applyArgs);
+
+            if (applyMethod is not null && applyArgs is not null)
+            {
+                try
+                {
+                    object? applyResult = applyMethod.Invoke(item.Initializer, applyArgs);
+                    if (applyResult is IDisposable disp && !disposables.Contains(disp))
+                    {
+                        disposables.Add(disp);
+                    }
+
+                    appliedThisInitializer = true;
+                }
+                catch (Exception ex)
+                {
+                    NullLogger.Instance.LogDebug(
+                        ex,
+                        "[EventConsumerSecuritySimulationModule] Consumer context initializer '{Type}.{Method}' failed during synchronous Apply: {Message}",
+                        item.Initializer.GetType().Name,
+                        applyMethod.Name,
+                        (ex as TargetInvocationException)?.InnerException?.Message ?? ex.Message);
+                    continue;
+                }
+            }
+
+            if (appliedThisInitializer)
+            {
+                RegisterInitializerCleanup(item.Initializer, item.ServiceType, scopeServices, item.ResolvedState, disposables);
+                appliedNames.Add(item.Initializer.GetType().Name);
+            }
+        }
+
+        if (appliedNames.Count > 0)
+        {
+            mechanism = string.Join("+", appliedNames.Distinct(StringComparer.Ordinal));
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsConsumerContextInitializerName(string? typeName)
+    {
+        if (string.IsNullOrWhiteSpace(typeName))
+        {
+            return false;
+        }
+
+        return typeName.Contains("ConsumerContextInitializer", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("MessageContextInitializer", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static int TryGetInitializerOrder(object initializer)
+    {
+        PropertyInfo? orderProp = initializer.GetType().GetProperty("Order", BindingFlags.Public | BindingFlags.Instance);
+        if (orderProp is not null && orderProp.CanRead && orderProp.PropertyType == typeof(int))
+        {
+            try
+            {
+                if (orderProp.GetValue(initializer) is int order)
+                {
+                    return order;
+                }
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[EventConsumerSecuritySimulationModule] Could not read Order property on '{Type}': {Message}",
+                    initializer.GetType().Name,
+                    ex.Message);
+            }
+        }
+
+        return int.MaxValue;
+    }
+
+    internal static Dictionary<string, string?> BuildGenericInboundMessageHeaders(
+        IEnumerable<Assembly> assembliesToScan,
+        Guid messageId,
+        string? tenantId,
+        string? tenantIdentifier,
+        string consumerGroup)
+    {
+        string effectiveTenantId = FirstNonEmpty(tenantId, tenantIdentifier, "tenant-a") ?? "tenant-a";
+        string effectiveTenantIdentifier = FirstNonEmpty(tenantIdentifier, tenantId, "tenant-a") ?? "tenant-a";
+        string effectiveGroup = string.IsNullOrWhiteSpace(consumerGroup) ? "security-audit" : consumerGroup;
+
+        Dictionary<string, string?> headers = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["message-id"] = messageId.ToString("D"),
+            ["x-message-id"] = messageId.ToString("D"),
+            ["x-tenant-id"] = effectiveTenantId,
+            ["x-site-code"] = effectiveTenantIdentifier,
+            ["correlation-id"] = messageId.ToString("N"),
+            ["group"] = effectiveGroup
+        };
+
+        HashSet<Assembly> visitedAssemblies = [];
+        foreach (Assembly assembly in assembliesToScan)
+        {
+            if (assembly.IsDynamic || !visitedAssemblies.Add(assembly))
+            {
+                continue;
+            }
+
+            string? asmName = assembly.GetName().Name;
+            if (string.IsNullOrWhiteSpace(asmName) || IsExcludedExtensionScanAssembly(asmName))
+            {
+                continue;
+            }
+
+            Type[] types;
+            try
+            {
+                types = assembly.GetTypes();
+            }
+            catch (ReflectionTypeLoadException ex)
+            {
+                types = ex.Types.Where(static t => t is not null).Cast<Type>().ToArray();
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[EventConsumerSecuritySimulationModule] Could not scan header types in assembly '{Assembly}': {Message}",
+                    asmName,
+                    ex.Message);
+                continue;
+            }
+
+            foreach (Type type in types)
+            {
+                if (!type.Name.Contains("Header", StringComparison.OrdinalIgnoreCase)
+                    || type.Name.StartsWith('<'))
+                {
+                    continue;
+                }
+
+                foreach (FieldInfo field in type.GetFields(BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy))
+                {
+                    if (field.FieldType != typeof(string))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        if (field.GetValue(null) is string headerKey && !string.IsNullOrWhiteSpace(headerKey))
+                        {
+                            string? mappedValue = MapDiscoveredHeaderValue(
+                                field.Name,
+                                headerKey,
+                                messageId,
+                                effectiveTenantId,
+                                effectiveTenantIdentifier,
+                                effectiveGroup);
+                            if (mappedValue is not null)
+                            {
+                                headers[headerKey] = mappedValue;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        NullLogger.Instance.LogDebug(
+                            ex,
+                            "[EventConsumerSecuritySimulationModule] Could not read header field '{Type}.{Field}': {Message}",
+                            type.Name,
+                            field.Name,
+                            ex.Message);
+                    }
+                }
+
+                foreach (PropertyInfo prop in type.GetProperties(BindingFlags.Public | BindingFlags.Static | BindingFlags.FlattenHierarchy))
+                {
+                    if (prop.PropertyType != typeof(string) || !prop.CanRead || prop.GetIndexParameters().Length > 0)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        if (prop.GetValue(null) is string headerKey && !string.IsNullOrWhiteSpace(headerKey))
+                        {
+                            string? mappedValue = MapDiscoveredHeaderValue(
+                                prop.Name,
+                                headerKey,
+                                messageId,
+                                effectiveTenantId,
+                                effectiveTenantIdentifier,
+                                effectiveGroup);
+                            if (mappedValue is not null)
+                            {
+                                headers[headerKey] = mappedValue;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        NullLogger.Instance.LogDebug(
+                            ex,
+                            "[EventConsumerSecuritySimulationModule] Could not read header property '{Type}.{Prop}': {Message}",
+                            type.Name,
+                            prop.Name,
+                            ex.Message);
+                    }
+                }
+            }
+        }
+
+        return headers;
+    }
+
+    private static string? MapDiscoveredHeaderValue(
+        string memberName,
+        string headerKey,
+        Guid messageId,
+        string tenantId,
+        string tenantIdentifier,
+        string consumerGroup)
+    {
+        if (memberName.Contains("Site", StringComparison.OrdinalIgnoreCase)
+            || headerKey.Contains("site", StringComparison.OrdinalIgnoreCase)
+            || memberName.Contains("TenantIdentifier", StringComparison.OrdinalIgnoreCase))
+        {
+            return tenantIdentifier;
+        }
+
+        if (memberName.Contains("Tenant", StringComparison.OrdinalIgnoreCase)
+            || headerKey.Contains("tenant", StringComparison.OrdinalIgnoreCase))
+        {
+            return tenantId;
+        }
+
+        if (memberName.Contains("Correlation", StringComparison.OrdinalIgnoreCase)
+            || headerKey.Contains("corr", StringComparison.OrdinalIgnoreCase)
+            || memberName.Contains("Trace", StringComparison.OrdinalIgnoreCase))
+        {
+            return messageId.ToString("N");
+        }
+
+        if (memberName.Contains("Group", StringComparison.OrdinalIgnoreCase)
+            || headerKey.Contains("group", StringComparison.OrdinalIgnoreCase))
+        {
+            return consumerGroup;
+        }
+
+        bool isMessageIdToken =
+            memberName.Contains("MsgId", StringComparison.OrdinalIgnoreCase)
+            || memberName.Contains("MessageId", StringComparison.OrdinalIgnoreCase)
+            || memberName.Contains("MessageKey", StringComparison.OrdinalIgnoreCase)
+            || memberName.Contains("Uid", StringComparison.OrdinalIgnoreCase)
+            || memberName.Contains("EventId", StringComparison.OrdinalIgnoreCase)
+            || headerKey.Contains("msg-id", StringComparison.OrdinalIgnoreCase)
+            || headerKey.Contains("msg-uid", StringComparison.OrdinalIgnoreCase)
+            || headerKey.Contains("message-id", StringComparison.OrdinalIgnoreCase)
+            || headerKey.Contains("event-id", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(memberName, "Id", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(memberName, "Key", StringComparison.OrdinalIgnoreCase)
+            || (memberName.Contains("Id", StringComparison.OrdinalIgnoreCase)
+                && !memberName.Contains("User", StringComparison.OrdinalIgnoreCase)
+                && !memberName.Contains("Session", StringComparison.OrdinalIgnoreCase)
+                && !memberName.Contains("Span", StringComparison.OrdinalIgnoreCase)
+                && !memberName.Contains("Parent", StringComparison.OrdinalIgnoreCase)
+                && !memberName.Contains("Client", StringComparison.OrdinalIgnoreCase)
+                && !memberName.Contains("App", StringComparison.OrdinalIgnoreCase));
+
+        return isMessageIdToken ? messageId.ToString("D") : null;
+    }
+
+    private static List<MethodInfo> FindCandidateInitializerMethods(Type implType, Type serviceType, params string[] methodNames)
+    {
+        List<MethodInfo> matches = [];
+        HashSet<MethodInfo> seen = [];
+
+        foreach (string methodName in methodNames)
+        {
+            CollectMethodsByName(implType, methodName, matches, seen);
+            if (serviceType != implType)
+            {
+                CollectMethodsByName(serviceType, methodName, matches, seen);
+            }
+        }
+
+        return matches;
+    }
+
+    private static void CollectMethodsByName(
+        Type candidateType,
+        string methodName,
+        List<MethodInfo> matches,
+        HashSet<MethodInfo> seen)
+    {
+        foreach (MethodInfo method in candidateType.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (method.IsSpecialName || method.IsGenericMethod)
+            {
+                continue;
+            }
+
+            if (string.Equals(method.Name, methodName, StringComparison.OrdinalIgnoreCase)
+                && seen.Add(method))
+            {
+                matches.Add(method);
+            }
+        }
+    }
+
+    private static MethodInfo? FindBestInitializerResolveMethod(
+        Type implType,
+        Type serviceType,
+        IServiceProvider scopeServices,
+        Dictionary<string, string?> nullableHeaders,
+        Dictionary<string, string> nonNullableHeaders,
+        CancellationToken ct,
+        out object?[]? invokeArgs)
+    {
+        invokeArgs = null;
+        List<MethodInfo> candidates = FindCandidateInitializerMethods(
+            implType,
+            serviceType,
+            "ResolveAsync",
+            "InitializeAsync",
+            "Resolve");
+
+        foreach (MethodInfo method in candidates)
+        {
+            if (TryBindInitializerMethodArguments(
+                    method,
+                    scopeServices,
+                    nullableHeaders,
+                    nonNullableHeaders,
+                    resolvedState: null,
+                    hasResolvedState: false,
+                    ct,
+                    out object?[]? args))
+            {
+                invokeArgs = args;
+                return method;
+            }
+        }
+
+        return null;
+    }
+
+    private static MethodInfo? FindBestInitializerApplyMethod(
+        Type implType,
+        Type serviceType,
+        IServiceProvider scopeServices,
+        object? resolvedState,
+        bool hasResolvedState,
+        Dictionary<string, string?> nullableHeaders,
+        Dictionary<string, string> nonNullableHeaders,
+        out object?[]? invokeArgs)
+    {
+        invokeArgs = null;
+        List<MethodInfo> candidates = FindCandidateInitializerMethods(implType, serviceType, "Apply");
+
+        foreach (MethodInfo method in candidates)
+        {
+            if (TryBindInitializerMethodArguments(
+                    method,
+                    scopeServices,
+                    nullableHeaders,
+                    nonNullableHeaders,
+                    resolvedState,
+                    hasResolvedState,
+                    CancellationToken.None,
+                    out object?[]? args))
+            {
+                invokeArgs = args;
+                return method;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool TryBindInitializerMethodArguments(
+        MethodInfo method,
+        IServiceProvider scopeServices,
+        Dictionary<string, string?> nullableHeaders,
+        Dictionary<string, string> nonNullableHeaders,
+        object? resolvedState,
+        bool hasResolvedState,
+        CancellationToken ct,
+        out object?[]? args)
+    {
+        ParameterInfo[] parameters = method.GetParameters();
+        object?[] bound = new object?[parameters.Length];
+
+        for (int i = 0; i < parameters.Length; i++)
+        {
+            ParameterInfo p = parameters[i];
+            Type pType = p.ParameterType;
+
+            if (pType == typeof(CancellationToken))
+            {
+                bound[i] = ct;
+            }
+            else if (pType == typeof(IServiceProvider))
+            {
+                bound[i] = scopeServices;
+            }
+            else if (pType != typeof(object) && pType.IsAssignableFrom(typeof(Dictionary<string, string?>)))
+            {
+                bound[i] = nullableHeaders;
+            }
+            else if (pType != typeof(object) && pType.IsAssignableFrom(typeof(Dictionary<string, string>)))
+            {
+                bound[i] = nonNullableHeaders;
+            }
+            else if (hasResolvedState && resolvedState is not null && pType.IsAssignableFrom(resolvedState.GetType()))
+            {
+                bound[i] = resolvedState;
+            }
+            else if (hasResolvedState && resolvedState is null && (!pType.IsValueType || Nullable.GetUnderlyingType(pType) is not null))
+            {
+                bound[i] = null;
+            }
+            else if (p.HasDefaultValue)
+            {
+                bound[i] = p.DefaultValue;
+            }
+            else
+            {
+                args = null;
+                return false;
+            }
+        }
+
+        args = bound;
+        return true;
+    }
+
+    private static async Task<(object? Result, bool HasValue)> UnwrapInitializerTaskResultAsync(object? rawResult, CancellationToken ct)
+    {
+        if (rawResult is null)
+        {
+            return (null, false);
+        }
+
+        if (rawResult is Task task)
+        {
+            await task.WaitAsync(ct).ConfigureAwait(false);
+            Type taskType = task.GetType();
+            if (taskType.IsGenericType)
+            {
+                PropertyInfo? resultProp = taskType.GetProperty("Result");
+                if (resultProp is not null && !string.Equals(resultProp.PropertyType.Name, "VoidTaskResult", StringComparison.Ordinal))
+                {
+                    return (resultProp.GetValue(task), true);
+                }
+            }
+
+            return (null, false);
+        }
+
+        if (rawResult is ValueTask valueTask)
+        {
+            await valueTask.AsTask().WaitAsync(ct).ConfigureAwait(false);
+            return (null, false);
+        }
+
+        Type rawType = rawResult.GetType();
+        if (rawType.IsGenericType && rawType.GetGenericTypeDefinition() == typeof(ValueTask<>))
+        {
+            MethodInfo? asTaskMethod = rawType.GetMethod("AsTask", Type.EmptyTypes);
+            if (asTaskMethod?.Invoke(rawResult, null) is Task vtTask)
+            {
+                await vtTask.WaitAsync(ct).ConfigureAwait(false);
+                PropertyInfo? resultProp = vtTask.GetType().GetProperty("Result");
+                return (resultProp?.GetValue(vtTask), true);
+            }
+        }
+
+        return (rawResult, true);
+    }
+
+    private static void RegisterInitializerCleanup(
+        object initializer,
+        Type serviceType,
+        IServiceProvider scopeServices,
+        object? resolvedState,
+        List<IDisposable> disposables)
+    {
+        List<MethodInfo> cleanupMethods = FindCandidateInitializerMethods(initializer.GetType(), serviceType, "Cleanup", "Clear");
+        foreach (MethodInfo cleanup in cleanupMethods)
+        {
+            ParameterInfo[] ps = cleanup.GetParameters();
+            object?[]? cleanupArgs = null;
+
+            if (ps.Length == 0)
+            {
+                cleanupArgs = [];
+            }
+            else if (ps.Length == 1)
+            {
+                Type pType = ps[0].ParameterType;
+                if (pType == typeof(IServiceProvider))
+                {
+                    cleanupArgs = [scopeServices];
+                }
+                else if (resolvedState is not null && pType.IsAssignableFrom(resolvedState.GetType()))
+                {
+                    cleanupArgs = [resolvedState];
+                }
+                else if (resolvedState is null && (!pType.IsValueType || Nullable.GetUnderlyingType(pType) is not null))
+                {
+                    cleanupArgs = [null];
+                }
+            }
+
+            if (cleanupArgs is null)
+            {
+                continue;
+            }
+
+            disposables.Add(new ActionDisposable(() =>
+            {
+                try
+                {
+                    _ = cleanup.Invoke(initializer, cleanupArgs);
+                }
+                catch (Exception ex)
+                {
+                    NullLogger.Instance.LogDebug(
+                        ex,
+                        "[EventConsumerSecuritySimulationModule] Consumer context initializer '{Type}.{Method}' cleanup failed: {Message}",
+                        initializer.GetType().Name,
+                        cleanup.Name,
+                        (ex as TargetInvocationException)?.InnerException?.Message ?? ex.Message);
+                }
+            }));
+            return;
+        }
+    }
+
     /// <summary>
     /// Generically discovers and populates any registered ambient inbound-message or inbox context accessor
     /// (<c>*InboundMessage*Accessor*</c>, <c>*MessageContext*Accessor*</c>, <c>*InboxContext*</c>,
-    /// <c>*ConsumeContext*Accessor*</c>) inside a scoped <see cref="IServiceProvider"/> so inbox-guarded
-    /// consumers can proceed beyond ambient message presence checks.
+    /// <c>*ConsumeContext*Accessor*</c>, or direct scoped <c>InboundMessage</c>/<c>CurrentInboundMessage</c>/<c>InboxMessageContext</c>)
+    /// inside a scoped <see cref="IServiceProvider"/> so inbox-guarded consumers can proceed beyond ambient message presence checks.
     /// </summary>
     internal static bool TryBootstrapInboundMessageContextInScope(
         IServiceProvider scopeServices,
@@ -2102,10 +2918,30 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         string? tenantIdentifier,
         List<IDisposable> disposables,
         out string? mechanism)
+        => TryBootstrapInboundMessageContextInScope(
+            scopeServices,
+            descriptors,
+            messageId,
+            tenantId,
+            tenantIdentifier,
+            consumerGroup: "security-audit",
+            disposables,
+            out mechanism);
+
+    internal static bool TryBootstrapInboundMessageContextInScope(
+        IServiceProvider scopeServices,
+        IReadOnlyList<ServiceDescriptor> descriptors,
+        Guid messageId,
+        string? tenantId,
+        string? tenantIdentifier,
+        string consumerGroup,
+        List<IDisposable> disposables,
+        out string? mechanism)
     {
         mechanism = null;
         List<string> bootstrappedNames = [];
         HashSet<object> touched = new(ReferenceEqualityComparer.Instance);
+        string effectiveGroup = string.IsNullOrWhiteSpace(consumerGroup) ? "security-audit" : consumerGroup;
 
         foreach (ServiceDescriptor desc in descriptors)
         {
@@ -2128,7 +2964,12 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     continue;
                 }
 
-                if (TryPopulateInboundMessageAccessor(accessor, messageId, tenantId, tenantIdentifier, disposables))
+                if (HasPopulatedInboundMessage(accessor))
+                {
+                    continue;
+                }
+
+                if (TryPopulateInboundMessageAccessor(accessor, messageId, effectiveGroup, tenantId, tenantIdentifier, disposables))
                 {
                     bootstrappedNames.Add(desc.ServiceType.Name);
                 }
@@ -2152,6 +2993,44 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         return false;
     }
 
+    private static bool HasPopulatedInboundMessage(object accessor)
+    {
+        Type accessorType = accessor.GetType();
+        foreach (string keyPropName in new[] { "Key", "MessageId", "EventId" })
+        {
+            PropertyInfo? prop = accessorType.GetProperty(keyPropName, BindingFlags.Public | BindingFlags.Instance);
+            if (prop is null || !prop.CanRead || prop.GetIndexParameters().Length > 0)
+            {
+                continue;
+            }
+
+            try
+            {
+                object? val = prop.GetValue(accessor);
+                if (val is string s && !string.IsNullOrWhiteSpace(s))
+                {
+                    return true;
+                }
+
+                if (val is Guid g && g != Guid.Empty)
+                {
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[EventConsumerSecuritySimulationModule] Could not inspect '{Prop}' on '{Type}': {Message}",
+                    keyPropName,
+                    accessorType.Name,
+                    ex.Message);
+            }
+        }
+
+        return false;
+    }
+
     private static bool IsInboundMessageAccessorName(string? typeName)
     {
         if (string.IsNullOrWhiteSpace(typeName))
@@ -2159,9 +3038,31 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             return false;
         }
 
-        return (typeName.Contains("InboundMessage", StringComparison.OrdinalIgnoreCase)
+        if (typeName.Contains("Repository", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Store", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Handler", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Consumer", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Validator", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Factory", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Serializer", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Initializer", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Publisher", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return string.Equals(typeName, "InboundMessage", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "IInboundMessage", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "CurrentInboundMessage", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "ICurrentInboundMessage", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "InboxMessage", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(typeName, "IInboxMessage", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("InboxMessageContext", StringComparison.OrdinalIgnoreCase)
+            || (typeName.Contains("InboundMessage", StringComparison.OrdinalIgnoreCase)
                 && (typeName.Contains("Accessor", StringComparison.OrdinalIgnoreCase)
-                    || typeName.Contains("Context", StringComparison.OrdinalIgnoreCase)))
+                    || typeName.Contains("Context", StringComparison.OrdinalIgnoreCase)
+                    || typeName.Contains("Carrier", StringComparison.OrdinalIgnoreCase)
+                    || typeName.Contains("Holder", StringComparison.OrdinalIgnoreCase)))
             || (typeName.Contains("MessageContext", StringComparison.OrdinalIgnoreCase)
                 && typeName.Contains("Accessor", StringComparison.OrdinalIgnoreCase))
             || typeName.Contains("InboxContext", StringComparison.OrdinalIgnoreCase)
@@ -2172,13 +3073,14 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
     private static bool TryPopulateInboundMessageAccessor(
         object accessor,
         Guid messageId,
+        string consumerGroup,
         string? tenantId,
         string? tenantIdentifier,
         List<IDisposable> disposables)
     {
         Type accessorType = accessor.GetType();
         string messageKey = messageId.ToString("D");
-        const string defaultGroup = "security-audit";
+        string defaultGroup = string.IsNullOrWhiteSpace(consumerGroup) ? "security-audit" : consumerGroup;
         bool populated = false;
 
         // 1. Writable message/context properties on the accessor
@@ -2260,10 +3162,50 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     populated = true;
                     break;
                 }
+                else if (ps.Length is >= 2 and <= 4)
+                {
+                    object?[] synthesizedArgs = new object?[ps.Length];
+                    bool allSatisfied = true;
+                    for (int i = 0; i < ps.Length; i++)
+                    {
+                        object? val = SynthesizeInboundMessageValue(
+                            ps[i].Name ?? string.Empty,
+                            ps[i].ParameterType,
+                            messageId,
+                            defaultGroup,
+                            tenantId,
+                            tenantIdentifier);
+                        if (val is not null && ps[i].ParameterType.IsAssignableFrom(val.GetType()))
+                        {
+                            synthesizedArgs[i] = val;
+                        }
+                        else if (ps[i].HasDefaultValue)
+                        {
+                            synthesizedArgs[i] = ps[i].DefaultValue;
+                        }
+                        else
+                        {
+                            allSatisfied = false;
+                            break;
+                        }
+                    }
+
+                    if (allSatisfied)
+                    {
+                        object? ret = method.Invoke(accessor, synthesizedArgs);
+                        if (ret is IDisposable disp)
+                        {
+                            disposables.Add(disp);
+                        }
+
+                        populated = true;
+                        break;
+                    }
+                }
             }
         }
 
-        // 3. Direct scalar properties on the context object itself (e.g. IInboxContext with Key/MessageId/Group/TenantId)
+        // 3. Direct scalar properties on the context object itself (e.g. IInboxContext / InboundMessage with Key/MessageId/Group/TenantId)
         if (!populated)
         {
             populated = PopulateInboundMessageScalarProperties(accessor, messageId, defaultGroup, tenantId, tenantIdentifier);

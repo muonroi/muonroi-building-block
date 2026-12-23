@@ -768,6 +768,33 @@ internal static class EndpointPayloadSynthesizer
         }
     }
 
+    private enum RangeBoundKind
+    {
+        None = 0,
+        Start = 1,
+        End = 2
+    }
+
+    private static readonly HashSet<string> RangeStartTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "start",
+        "from",
+        "min",
+        "begin",
+        "lower",
+        "since"
+    };
+
+    private static readonly HashSet<string> RangeEndTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "end",
+        "to",
+        "max",
+        "finish",
+        "upper",
+        "until"
+    };
+
     private static JsonObject BuildJsonObjectForType(
         Type type,
         MApiSecurityEndpointNode endpoint,
@@ -781,6 +808,10 @@ internal static class EndpointPayloadSynthesizer
         {
             return obj;
         }
+
+        DateTimeOffset baseUtc = DateTimeOffset.UtcNow;
+        Dictionary<string, MFieldConstraintDescriptor> constraintsByJsonName = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, Type> propTypesByJsonName = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (PropertyInfo prop in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
         {
@@ -811,6 +842,13 @@ internal static class EndpointPayloadSynthesizer
             MFieldConstraintDescriptor? constraint = endpoint.ValidationAndStorage.FieldConstraints
                 .FirstOrDefault(c => string.Equals(c.FieldPath.Split('.').Last(), prop.Name, StringComparison.OrdinalIgnoreCase));
 
+            if (constraint is not null)
+            {
+                constraintsByJsonName[jsonName] = constraint;
+            }
+
+            propTypesByJsonName[jsonName] = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+
             if (sensitiveNames.Contains(prop.Name) && (prop.PropertyType == typeof(string) || prop.PropertyType == typeof(object)))
             {
                 string canary = leakSpy.TrackSensitiveCanary(prop.Name, options.SensitiveCanaryValue);
@@ -818,13 +856,14 @@ internal static class EndpointPayloadSynthesizer
                 continue;
             }
 
-            JsonNode? synthesized = SynthesizePropertyNode(prop.Name, prop.PropertyType, constraint, endpoint, options, leakSpy, sensitiveNames, depth);
+            JsonNode? synthesized = SynthesizePropertyNode(prop.Name, prop.PropertyType, constraint, endpoint, options, leakSpy, sensitiveNames, depth, baseUtc);
             if (synthesized is not null)
             {
                 obj[jsonName] = synthesized;
             }
         }
 
+        ReconcileRangePairs(obj, constraintsByJsonName, propTypesByJsonName);
         return obj;
     }
 
@@ -835,6 +874,9 @@ internal static class EndpointPayloadSynthesizer
         HashSet<string> sensitiveNames)
     {
         JsonObject obj = new();
+        DateTimeOffset baseUtc = DateTimeOffset.UtcNow;
+        Dictionary<string, MFieldConstraintDescriptor> constraintsByJsonName = new(StringComparer.OrdinalIgnoreCase);
+
         foreach (MFieldConstraintDescriptor constraint in endpoint.ValidationAndStorage.FieldConstraints)
         {
             string propName = constraint.FieldPath.Split('.').Last();
@@ -844,15 +886,18 @@ internal static class EndpointPayloadSynthesizer
             }
 
             string jsonName = JsonNamingPolicy.CamelCase.ConvertName(propName);
+            constraintsByJsonName[jsonName] = constraint;
+
             if (sensitiveNames.Contains(propName) || constraint.IsSensitive)
             {
                 obj[jsonName] = leakSpy.TrackSensitiveCanary(propName, options.SensitiveCanaryValue);
                 continue;
             }
 
-            obj[jsonName] = SynthesizeConstrainedStringOrNumber(propName, constraint, options);
+            obj[jsonName] = SynthesizeConstrainedStringOrNumber(propName, constraint, options, baseUtc);
         }
 
+        ReconcileRangePairs(obj, constraintsByJsonName, propTypesByJsonName: null);
         return obj;
     }
 
@@ -864,7 +909,8 @@ internal static class EndpointPayloadSynthesizer
         EnterpriseSecurityAuditOptions options,
         SensitiveLeakLogSpy leakSpy,
         HashSet<string> sensitiveNames,
-        int depth)
+        int depth,
+        DateTimeOffset baseUtc)
     {
         Type propType = Nullable.GetUnderlyingType(rawType) ?? rawType;
 
@@ -885,13 +931,15 @@ internal static class EndpointPayloadSynthesizer
 
         if (propType == typeof(int) || propType == typeof(long) || propType == typeof(short) || propType == typeof(byte))
         {
-            long numeric = (long)ComputeValidDecimal(constraint);
-            return numeric;
+            decimal defaultValue = ResolveDefaultNumericValue(propName, isByte: propType == typeof(byte));
+            decimal computed = ClampToClrNumericRange(ComputeValidDecimal(constraint, defaultValue), propType);
+            return (long)computed;
         }
 
         if (propType == typeof(decimal) || propType == typeof(double) || propType == typeof(float))
         {
-            decimal dec = ComputeValidDecimal(constraint);
+            decimal defaultValue = ResolveDefaultNumericValue(propName, isByte: false);
+            decimal dec = ComputeValidDecimal(constraint, defaultValue);
             return dec;
         }
 
@@ -908,7 +956,18 @@ internal static class EndpointPayloadSynthesizer
 
         if (propType == typeof(DateTime) || propType == typeof(DateTimeOffset))
         {
-            return DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+            DateTimeOffset value = ClassifyRangeBound(propName) == RangeBoundKind.End
+                ? baseUtc.AddDays(1)
+                : baseUtc;
+            return value.ToString("O", CultureInfo.InvariantCulture);
+        }
+
+        if (propType == typeof(DateOnly))
+        {
+            DateTimeOffset value = ClassifyRangeBound(propName) == RangeBoundKind.End
+                ? baseUtc.AddDays(1)
+                : baseUtc;
+            return DateOnly.FromDateTime(value.UtcDateTime).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         }
 
         if (propType == typeof(Uri))
@@ -938,13 +997,34 @@ internal static class EndpointPayloadSynthesizer
     private static JsonNode SynthesizeConstrainedStringOrNumber(
         string propName,
         MFieldConstraintDescriptor constraint,
-        EnterpriseSecurityAuditOptions options)
+        EnterpriseSecurityAuditOptions options,
+        DateTimeOffset baseUtc)
     {
         if (constraint.TypeName.Contains("Int", StringComparison.OrdinalIgnoreCase) ||
             constraint.TypeName.Contains("Decimal", StringComparison.OrdinalIgnoreCase) ||
-            constraint.TypeName.Contains("Double", StringComparison.OrdinalIgnoreCase))
+            constraint.TypeName.Contains("Double", StringComparison.OrdinalIgnoreCase) ||
+            constraint.TypeName.Contains("Single", StringComparison.OrdinalIgnoreCase) ||
+            constraint.TypeName.Contains("Byte", StringComparison.OrdinalIgnoreCase))
         {
-            return ComputeValidDecimal(constraint);
+            bool isByte = constraint.TypeName.Contains("Byte", StringComparison.OrdinalIgnoreCase);
+            decimal defaultValue = ResolveDefaultNumericValue(propName, isByte);
+            return ComputeValidDecimal(constraint, defaultValue);
+        }
+
+        if (constraint.TypeName.Contains("DateTime", StringComparison.OrdinalIgnoreCase))
+        {
+            DateTimeOffset value = ClassifyRangeBound(propName) == RangeBoundKind.End
+                ? baseUtc.AddDays(1)
+                : baseUtc;
+            return value.ToString("O", CultureInfo.InvariantCulture);
+        }
+
+        if (constraint.TypeName.Contains("DateOnly", StringComparison.OrdinalIgnoreCase))
+        {
+            DateTimeOffset value = ClassifyRangeBound(propName) == RangeBoundKind.End
+                ? baseUtc.AddDays(1)
+                : baseUtc;
+            return DateOnly.FromDateTime(value.UtcDateTime).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         }
 
         if (constraint.TypeName.Contains("Boolean", StringComparison.OrdinalIgnoreCase))
@@ -972,23 +1052,314 @@ internal static class EndpointPayloadSynthesizer
             return "https://example.invalid/webhook";
         }
 
-        string candidate = $"muonroi-{propName.ToLowerInvariant()}-seed";
-        if (constraint?.MinLength is int minLen && candidate.Length < minLen)
+        if (constraint?.MaxLength is int maxLen && maxLen > 0)
         {
-            candidate = candidate.PadRight(minLen, 'a');
+            int minLen = constraint.MinLength is int ml && ml > 0 ? ml : 1;
+            int targetLen = Math.Max(minLen, Math.Min(maxLen, maxLen <= 10 ? maxLen : 10));
+            if (targetLen > maxLen)
+            {
+                targetLen = maxLen;
+            }
+
+            if (maxLen <= 2)
+            {
+                return "AA"[..targetLen];
+            }
+
+            if (maxLen <= 10)
+            {
+                const string compactAlphanumericSeed = "SMP0123456";
+                return compactAlphanumericSeed[..targetLen];
+            }
         }
 
-        if (constraint?.MaxLength is int maxLen && maxLen > 0 && candidate.Length > maxLen)
+        string candidate = $"muonroi-{propName.ToLowerInvariant()}-seed";
+        if (constraint?.MinLength is int minLength && candidate.Length < minLength)
         {
-            candidate = candidate[..maxLen];
+            candidate = candidate.PadRight(minLength, 'a');
+        }
+
+        if (constraint?.MaxLength is int maxLength && maxLength > 0 && candidate.Length > maxLength)
+        {
+            candidate = candidate[..maxLength];
+            if (candidate.EndsWith('-'))
+            {
+                candidate = candidate[..^1] + "a";
+            }
         }
 
         return candidate;
     }
 
-    private static decimal ComputeValidDecimal(MFieldConstraintDescriptor? constraint)
+    private static decimal ResolveDefaultNumericValue(string propName, bool isByte)
     {
-        decimal value = 10m;
+        return ClassifyRangeBound(propName) switch
+        {
+            RangeBoundKind.Start => isByte ? 10m : 1000m,
+            RangeBoundKind.End => isByte ? 20m : 2000m,
+            _ => 10m
+        };
+    }
+
+    private static decimal ClampToClrNumericRange(decimal value, Type clrType)
+    {
+        if (clrType == typeof(byte))
+        {
+            return Math.Clamp(value, byte.MinValue, byte.MaxValue);
+        }
+
+        if (clrType == typeof(short))
+        {
+            return Math.Clamp(value, short.MinValue, short.MaxValue);
+        }
+
+        if (clrType == typeof(int))
+        {
+            return Math.Clamp(value, int.MinValue, int.MaxValue);
+        }
+
+        return value;
+    }
+
+    private static void ReconcileRangePairs(
+        JsonObject obj,
+        IReadOnlyDictionary<string, MFieldConstraintDescriptor> constraintsByJsonName,
+        IReadOnlyDictionary<string, Type>? propTypesByJsonName)
+    {
+        Dictionary<string, string> startKeysByCanonical = new(StringComparer.OrdinalIgnoreCase);
+        List<(string EndKey, string CanonicalKey)> endKeys = [];
+
+        foreach (KeyValuePair<string, JsonNode?> kvp in obj)
+        {
+            RangeBoundKind bound = ClassifyRangeBound(kvp.Key);
+            if (bound == RangeBoundKind.None)
+            {
+                continue;
+            }
+
+            string? canonical = BuildRangePairCanonicalKey(kvp.Key, bound);
+            if (string.IsNullOrWhiteSpace(canonical))
+            {
+                continue;
+            }
+
+            if (bound == RangeBoundKind.Start)
+            {
+                startKeysByCanonical.TryAdd(canonical, kvp.Key);
+            }
+            else if (bound == RangeBoundKind.End)
+            {
+                endKeys.Add((kvp.Key, canonical));
+            }
+        }
+
+        foreach ((string endKey, string canonical) in endKeys)
+        {
+            if (!startKeysByCanonical.TryGetValue(canonical, out string? startKey))
+            {
+                continue;
+            }
+
+            JsonNode? startNode = obj[startKey];
+            JsonNode? endNode = obj[endKey];
+            if (startNode is not JsonValue startVal || endNode is not JsonValue endVal)
+            {
+                continue;
+            }
+
+            if (TryReadDecimal(startVal, out decimal startNum) && TryReadDecimal(endVal, out decimal endNum))
+            {
+                Type? endClrType = propTypesByJsonName is not null && propTypesByJsonName.TryGetValue(endKey, out Type? t)
+                    ? t
+                    : null;
+                bool isByte = endClrType == typeof(byte);
+                decimal step = isByte ? 10m : 1000m;
+                decimal desiredEnd = startNum + step;
+
+                constraintsByJsonName.TryGetValue(endKey, out MFieldConstraintDescriptor? endConstraint);
+                if (endConstraint?.LessThan is decimal lt && desiredEnd >= lt)
+                {
+                    desiredEnd = lt - 1m;
+                }
+
+                if (endConstraint?.LessThanOrEqual is decimal lte && desiredEnd > lte)
+                {
+                    desiredEnd = lte;
+                }
+
+                if (endClrType is not null)
+                {
+                    desiredEnd = ClampToClrNumericRange(desiredEnd, endClrType);
+                }
+
+                if (desiredEnd > startNum && (endNum <= startNum || endNum != desiredEnd))
+                {
+                    bool isIntegral = endClrType == typeof(int) || endClrType == typeof(long) ||
+                        endClrType == typeof(short) || endClrType == typeof(byte);
+                    obj[endKey] = isIntegral
+                        ? JsonValue.Create((long)desiredEnd)
+                        : JsonValue.Create(desiredEnd);
+                }
+
+                continue;
+            }
+
+            if (startVal.TryGetValue(out string? startText) &&
+                endVal.TryGetValue(out string? endText) &&
+                DateTimeOffset.TryParse(startText, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset startDate) &&
+                DateTimeOffset.TryParse(endText, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset endDate) &&
+                endDate <= startDate)
+            {
+                bool isDateOnly = (propTypesByJsonName is not null &&
+                    propTypesByJsonName.TryGetValue(endKey, out Type? dateType) &&
+                    dateType == typeof(DateOnly)) ||
+                    (endText.Length == 10 && endText[4] == '-' && endText[7] == '-');
+
+                DateTimeOffset nextDay = startDate.AddDays(1);
+                obj[endKey] = isDateOnly
+                    ? DateOnly.FromDateTime(nextDay.UtcDateTime).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+                    : nextDay.ToString("O", CultureInfo.InvariantCulture);
+            }
+        }
+    }
+
+    private static bool TryReadDecimal(JsonValue node, out decimal value)
+    {
+        if (node.TryGetValue(out decimal dec))
+        {
+            value = dec;
+            return true;
+        }
+
+        if (node.TryGetValue(out long lng))
+        {
+            value = lng;
+            return true;
+        }
+
+        if (node.TryGetValue(out int i))
+        {
+            value = i;
+            return true;
+        }
+
+        if (node.TryGetValue(out double dbl) && !double.IsNaN(dbl) && !double.IsInfinity(dbl))
+        {
+            value = (decimal)dbl;
+            return true;
+        }
+
+        value = 0m;
+        return false;
+    }
+
+    internal static bool IsRangeStartFieldName(string fieldName) =>
+        ClassifyRangeBound(fieldName) == RangeBoundKind.Start;
+
+    internal static bool IsRangeEndFieldName(string fieldName) =>
+        ClassifyRangeBound(fieldName) == RangeBoundKind.End;
+
+    private static RangeBoundKind ClassifyRangeBound(string fieldName)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName))
+        {
+            return RangeBoundKind.None;
+        }
+
+        List<string> tokens = SplitIdentifierTokens(fieldName);
+        foreach (string token in tokens)
+        {
+            if (RangeEndTokens.Contains(token))
+            {
+                return RangeBoundKind.End;
+            }
+
+            if (RangeStartTokens.Contains(token))
+            {
+                return RangeBoundKind.Start;
+            }
+        }
+
+        return RangeBoundKind.None;
+    }
+
+    private static string? BuildRangePairCanonicalKey(string fieldName, RangeBoundKind bound)
+    {
+        List<string> tokens = SplitIdentifierTokens(fieldName);
+        if (tokens.Count == 0)
+        {
+            return null;
+        }
+
+        HashSet<string> targetSet = bound == RangeBoundKind.Start ? RangeStartTokens : RangeEndTokens;
+        bool replaced = false;
+        StringBuilder sb = new();
+        foreach (string token in tokens)
+        {
+            if (!replaced && targetSet.Contains(token))
+            {
+                sb.Append("<BOUND>");
+                replaced = true;
+            }
+            else
+            {
+                sb.Append(token.ToLowerInvariant());
+            }
+        }
+
+        return replaced ? sb.ToString() : null;
+    }
+
+    private static List<string> SplitIdentifierTokens(string name)
+    {
+        List<string> tokens = [];
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return tokens;
+        }
+
+        int tokenStart = -1;
+        for (int i = 0; i < name.Length; i++)
+        {
+            char ch = name[i];
+            if (!char.IsLetterOrDigit(ch))
+            {
+                if (tokenStart >= 0)
+                {
+                    tokens.Add(name[tokenStart..i]);
+                    tokenStart = -1;
+                }
+
+                continue;
+            }
+
+            if (tokenStart < 0)
+            {
+                tokenStart = i;
+                continue;
+            }
+
+            char prev = name[i - 1];
+            bool lowerToUpper = (char.IsLower(prev) || char.IsDigit(prev)) && char.IsUpper(ch);
+            bool acronymEnd = char.IsUpper(prev) && char.IsUpper(ch) && i + 1 < name.Length && char.IsLower(name[i + 1]);
+            if (lowerToUpper || acronymEnd)
+            {
+                tokens.Add(name[tokenStart..i]);
+                tokenStart = i;
+            }
+        }
+
+        if (tokenStart >= 0)
+        {
+            tokens.Add(name[tokenStart..]);
+        }
+
+        return tokens;
+    }
+
+    private static decimal ComputeValidDecimal(MFieldConstraintDescriptor? constraint, decimal defaultValue = 10m)
+    {
+        decimal value = defaultValue;
         if (constraint is null)
         {
             return value;

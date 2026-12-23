@@ -627,7 +627,7 @@ public sealed class Wave13OracleLedgerTests
             string expectedDiskGraphSha = ComputeCanonicalSha256(deserializedGraph);
             Assert.Equal(expectedDiskGraphSha, finalGraphSha256);
 
-            // 3. EvidencePack remains 100% tamper-evident valid and its ApiGraphSha256 matches pre-AsyncSurfaces graph
+            // 3. EvidencePack remains 100% tamper-evident valid and Wave 16 Z5 FinalizeEvidencePackAsync seals FinalGraphSha256 + total IastProbesExecuted
             Assert.NotNull(report.EvidencePackFilePath);
             string evidencePackPath = report.EvidencePackFilePath;
             Assert.False(string.IsNullOrWhiteSpace(evidencePackPath));
@@ -637,17 +637,8 @@ public sealed class Wave13OracleLedgerTests
             string packJson = await File.ReadAllTextAsync(evidencePackPath, Encoding.UTF8);
             SecurityComplianceEvidencePack? pack = JsonSerializer.Deserialize<SecurityComplianceEvidencePack>(packJson, CanonicalJsonOptions);
             Assert.NotNull(pack);
-            Assert.NotEqual(pack.ApiGraphSha256, finalGraphSha256);
-
-            MApiSecurityGraph preAsyncGraph = new()
-            {
-                ApplicationName = deserializedGraph.ApplicationName,
-                GeneratedAtUtc = deserializedGraph.GeneratedAtUtc,
-                Posture = deserializedGraph.Posture,
-                Endpoints = deserializedGraph.Endpoints,
-                AsyncSurfaces = []
-            };
-            Assert.Equal(ComputeCanonicalSha256(preAsyncGraph), pack.ApiGraphSha256);
+            Assert.Equal(finalGraphSha256, pack.ApiGraphSha256);
+            Assert.Equal(report.Coverage.IastProbesExecuted, pack.IastProbesExecuted);
         }
         finally
         {

@@ -279,38 +279,10 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     {
         ArgumentNullException.ThrowIfNull(builder);
 
-        EnsureDatabaseInfrastructureStarted();
-
-        Dictionary<string, string?>? earlyContainerOverrides = null;
-        if (!string.IsNullOrWhiteSpace(_containerConnectionString))
+        Dictionary<string, string?> effectiveHostOverrides = BuildEffectiveHostConfigurationOverrides();
+        foreach (KeyValuePair<string, string?> kv in effectiveHostOverrides)
         {
-            string dbType = _resolvedContainerProviderName
-                ?? (SecurityOptions.DatabaseProvider == SecurityDatabaseProvider.PostgreSqlTestcontainer
-                    ? "PostgreSql"
-                    : "SqlServer");
-            IConfiguration? overrideConfig = SecurityOptions.HostConfigurationOverrides is { Count: > 0 }
-                ? new ConfigurationBuilder().AddInMemoryCollection(SecurityOptions.HostConfigurationOverrides).Build()
-                : null;
-            earlyContainerOverrides = BuildContainerConnectionStringOverridesWithDatabases(
-                overrideConfig,
-                _containerConnectionString,
-                dbType,
-                out _);
-        }
-
-        if (SecurityOptions.HostConfigurationOverrides is { Count: > 0 })
-        {
-            foreach (KeyValuePair<string, string?> kv in SecurityOptions.HostConfigurationOverrides)
-            {
-                if (!string.IsNullOrWhiteSpace(kv.Key))
-                {
-                    string? effectiveValue = earlyContainerOverrides is not null
-                        && earlyContainerOverrides.TryGetValue(kv.Key, out string? rewritten)
-                        ? rewritten
-                        : kv.Value;
-                    builder.UseSetting(kv.Key, effectiveValue);
-                }
-            }
+            builder.UseSetting(kv.Key, kv.Value);
         }
 
         string? webContentRoot = builder.GetSetting(WebHostDefaults.ContentRootKey);
@@ -486,21 +458,10 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 });
             }
 
-            if (SecurityOptions.HostConfigurationOverrides is { Count: > 0 })
+            Dictionary<string, string?> hostOverrides = BuildEffectiveHostConfigurationOverrides(snapshot);
+            if (hostOverrides.Count > 0)
             {
-                Dictionary<string, string?> hostOverrides = new(StringComparer.OrdinalIgnoreCase);
-                foreach (KeyValuePair<string, string?> kv in SecurityOptions.HostConfigurationOverrides)
-                {
-                    if (!string.IsNullOrWhiteSpace(kv.Key))
-                    {
-                        hostOverrides[kv.Key] = kv.Value;
-                    }
-                }
-
-                if (hostOverrides.Count > 0)
-                {
-                    configBuilder.AddInMemoryCollection(hostOverrides);
-                }
+                configBuilder.AddInMemoryCollection(hostOverrides);
             }
         });
 
@@ -517,7 +478,154 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             InitializeRelationalSchemas(host.Services);
         }
 
+        RunStartupHealthPreflight(host.Services);
+
         return host;
+    }
+
+    /// <summary>
+    /// Computes the effective host configuration overrides with any relational connection strings redirected to the
+    /// active ephemeral container connection string, so both <see cref="ConfigureWebHost"/> (<c>UseSetting</c>) and
+    /// <see cref="CreateHost"/> (<c>ConfigureHostConfiguration</c>) supply live container connection strings to <c>Program.cs</c>.
+    /// </summary>
+    internal Dictionary<string, string?> BuildEffectiveHostConfigurationOverrides(IConfiguration? hostConfigurationSnapshot = null)
+    {
+        EnsureDatabaseInfrastructureStarted();
+
+        Dictionary<string, string?> effectiveOverrides = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string?>? earlyContainerOverrides = null;
+
+        if (!string.IsNullOrWhiteSpace(_containerConnectionString))
+        {
+            string dbType = _resolvedContainerProviderName
+                ?? (SecurityOptions.DatabaseProvider == SecurityDatabaseProvider.PostgreSqlTestcontainer
+                    ? "PostgreSql"
+                    : "SqlServer");
+
+            ConfigurationBuilder combinedBuilder = new();
+            if (hostConfigurationSnapshot is not null)
+            {
+                combinedBuilder.AddConfiguration(hostConfigurationSnapshot);
+            }
+
+            if (SecurityOptions.HostConfigurationOverrides is { Count: > 0 })
+            {
+                combinedBuilder.AddInMemoryCollection(SecurityOptions.HostConfigurationOverrides);
+            }
+
+            IConfigurationRoot combinedConfig = combinedBuilder.Build();
+            earlyContainerOverrides = BuildContainerConnectionStringOverridesWithDatabases(
+                combinedConfig,
+                _containerConnectionString,
+                dbType,
+                out _);
+        }
+
+        if (SecurityOptions.HostConfigurationOverrides is { Count: > 0 })
+        {
+            foreach (KeyValuePair<string, string?> kv in SecurityOptions.HostConfigurationOverrides)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key))
+                {
+                    continue;
+                }
+
+                effectiveOverrides[kv.Key] = earlyContainerOverrides is not null
+                    && earlyContainerOverrides.TryGetValue(kv.Key, out string? rewritten)
+                    ? rewritten
+                    : kv.Value;
+            }
+        }
+
+        if (hostConfigurationSnapshot is not null && earlyContainerOverrides is not null)
+        {
+            foreach (KeyValuePair<string, string?> entry in hostConfigurationSnapshot.AsEnumerable())
+            {
+                if (string.IsNullOrWhiteSpace(entry.Key)
+                    || !entry.Key.StartsWith("ConnectionStrings:", StringComparison.OrdinalIgnoreCase)
+                    || IsNonRelationalConnectionStringKey(entry.Key)
+                    || effectiveOverrides.ContainsKey(entry.Key))
+                {
+                    continue;
+                }
+
+                if (IsEmptyOrPlaceholderConnectionString(entry.Value)
+                    && earlyContainerOverrides.TryGetValue(entry.Key, out string? rewritten))
+                {
+                    effectiveOverrides[entry.Key] = rewritten;
+                }
+            }
+        }
+
+        return effectiveOverrides;
+    }
+
+    private static bool IsEmptyOrPlaceholderConnectionString(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return true;
+        }
+
+        return value.Contains("placeholder", StringComparison.OrdinalIgnoreCase)
+            || value.Contains("<", StringComparison.Ordinal)
+            || value.Contains("changeme", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void RunStartupHealthPreflight(IServiceProvider rootServices)
+    {
+        try
+        {
+            using IServiceScope scope = rootServices.CreateScope();
+            Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckService? healthCheckService =
+                scope.ServiceProvider.GetService<Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckService>();
+            if (healthCheckService is null)
+            {
+                return;
+            }
+
+            using CancellationTokenSource cts = new(TimeSpan.FromSeconds(2));
+            Task<Microsoft.Extensions.Diagnostics.HealthChecks.HealthReport> checkTask = Task.Run(
+                () => healthCheckService.CheckHealthAsync(cts.Token),
+                CancellationToken.None);
+
+            if (!checkTask.Wait(TimeSpan.FromSeconds(2.5)))
+            {
+                NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+                    "[MuonroiSecurityWebAppFactory] Startup health preflight timed out after 2.5s.");
+                return;
+            }
+
+            Microsoft.Extensions.Diagnostics.HealthChecks.HealthReport report = checkTask.GetAwaiter().GetResult();
+            List<string> gaps = [];
+            foreach (KeyValuePair<string, Microsoft.Extensions.Diagnostics.HealthChecks.HealthReportEntry> entry in report.Entries)
+            {
+                if (entry.Value.Status is Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy
+                    or Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Degraded)
+                {
+                    string description = entry.Value.Description
+                        ?? entry.Value.Exception?.Message
+                        ?? "No details provided";
+                    gaps.Add($"HealthEntry={entry.Key}; Status={entry.Value.Status}; Description={description}");
+                }
+            }
+
+            if (gaps.Count > 0)
+            {
+                _properties[InsideOutDifferentialOracle.EnvironmentHealthGapsPropertyKey] = gaps;
+                NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogWarning(
+                    "[MuonroiSecurityWebAppFactory] Startup health preflight recorded {Count} unhealthy/degraded health check(s): {Gaps}",
+                    gaps.Count,
+                    string.Join(" | ", gaps));
+            }
+        }
+        catch (Exception ex)
+        {
+            NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+                ex,
+                "[MuonroiSecurityWebAppFactory] Startup health preflight skipped due to exception: {Message}",
+                ex.Message);
+        }
     }
 
     /// <inheritdoc />

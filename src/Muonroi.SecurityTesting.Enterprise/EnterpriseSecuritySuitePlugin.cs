@@ -176,7 +176,11 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
                 deduplicatedFindings,
                 summary.PersonaProbesExecuted,
                 iastProbesExecuted,
-                cancellationToken);
+                businessLogicProbesExecuted,
+                boundaryMutationsExecuted: 0,
+                graphSha256Override: null,
+                targetFilePath: null,
+                cancellationToken: cancellationToken);
 
             evidencePackPath = exportResult.EvidencePackFilePath;
             evidencePackSha256 = exportResult.EvidencePackSha256;
@@ -217,6 +221,46 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             SkippedRoleGatedEndpoints = skippedRoleGatedEndpoints,
             OracleVerifications = oracleVerifications
         };
+    }
+
+    /// <inheritdoc />
+    public async Task<(string? EvidencePackFilePath, string? EvidencePackSha256)> FinalizeEvidencePackAsync(
+        MSecurityAuditReport report,
+        CancellationToken cancellationToken = default)
+    {
+        MGuard.NotNull(report);
+
+        EnterpriseSecurityAuditOptions cfg = _options.Value;
+        if (!cfg.ExportComplianceEvidencePack && string.IsNullOrWhiteSpace(report.EvidencePackFilePath))
+        {
+            return (report.EvidencePackFilePath, report.EvidencePackSha256);
+        }
+
+        List<MSecurityFinding> consolidatedFindings = DeduplicateFindings(
+            report.Findings.Where(static f => !f.IsSuppressedByBaseline));
+
+        SecurityComplianceExportResult exportResult = await _evidenceExporter.ExportAsync(
+            report.Graph,
+            consolidatedFindings,
+            report.Coverage.PersonaProbesExecuted,
+            report.Coverage.IastProbesExecuted,
+            report.Coverage.BusinessLogicProbesExecuted,
+            report.Coverage.BoundaryMutationsExecuted,
+            graphSha256Override: report.FinalGraphSha256,
+            targetFilePath: report.EvidencePackFilePath,
+            cancellationToken: cancellationToken);
+
+        _logger?.Info(
+            "[EnterpriseSecuritySuitePlugin] Finalized consolidated compliance evidence pack for '{ApplicationName}': Records={Records}, PersonaProbes={PersonaProbes}, IastProbes={IastProbes}, BusinessLogicProbes={BusinessLogicProbes}, BoundaryMutations={BoundaryMutations}, Sha256={Sha256}",
+            report.Graph.ApplicationName,
+            consolidatedFindings.Count,
+            report.Coverage.PersonaProbesExecuted,
+            report.Coverage.IastProbesExecuted,
+            report.Coverage.BusinessLogicProbesExecuted,
+            report.Coverage.BoundaryMutationsExecuted,
+            exportResult.EvidencePackSha256);
+
+        return (exportResult.EvidencePackFilePath, exportResult.EvidencePackSha256);
     }
 
     private static List<MSecurityFinding> DeduplicateFindings(IEnumerable<MSecurityFinding> rawFindings)
