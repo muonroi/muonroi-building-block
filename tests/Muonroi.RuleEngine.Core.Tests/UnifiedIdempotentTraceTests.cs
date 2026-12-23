@@ -196,6 +196,33 @@ public sealed class UnifiedIdempotentTraceTests
     }
 
     [Fact]
+    public async Task Unified_Timeout_IsAlwaysClassifiedAsTimeout_EvenWhenTimerFiresBeforeStopwatch()
+    {
+        // The timeout is delivered by CancelAfter (coarse OS timer); it can
+        // fire a few ms before the guard's stopwatch passes the limit. Every
+        // run must still report errorKind=timeout, never executionError.
+        DelegateAsyncRule rule = new("slow", 1, async (_, ct) =>
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return RuleResult.Applied();
+        });
+        RuleOrchestrator<Ctx> orchestrator = new([rule], []);
+
+        List<string> kinds = [];
+        for (int i = 0; i < 60; i++)
+        {
+            DecisionExecutionResult result = await orchestrator.ExecuteAsync(new Ctx(), new DecisionExecutionOptions
+            {
+                IdempotencyKey = $"timeout-race-{i}",
+                Limits = new RuleExecutionLimits { Timeout = TimeSpan.FromMilliseconds(16) }
+            });
+            kinds.Add(result.Trace.Root.Metadata[IdempotentDecisionExecution.ErrorKindMetadataKey]);
+        }
+
+        kinds.Should().AllBe(IdempotentDecisionExecution.TimeoutErrorKind);
+    }
+
+    [Fact]
     public async Task Unified_RuleError_IsNotCached_ValidationFailureIs()
     {
         bool fail = true;

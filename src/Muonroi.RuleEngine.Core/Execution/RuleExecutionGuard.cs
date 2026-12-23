@@ -14,11 +14,13 @@ internal sealed class RuleExecutionGuard : IDisposable
     private readonly RuleExecutionLimits _limits;
     private readonly Stopwatch _stopwatch = Stopwatch.StartNew();
     private readonly CancellationTokenSource? _timeoutCts;
+    private readonly CancellationToken _callerToken;
     private int _steps;
 
     public RuleExecutionGuard(RuleExecutionLimits limits, CancellationToken callerToken)
     {
         _limits = limits;
+        _callerToken = callerToken;
         if (limits.Timeout is { } timeout)
         {
             _timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
@@ -34,9 +36,16 @@ internal sealed class RuleExecutionGuard : IDisposable
     /// <summary>Token handed to rules: caller cancellation plus the timeout.</summary>
     public CancellationToken Token { get; }
 
-    /// <summary>True when the configured timeout has elapsed.</summary>
+    /// <summary>
+    /// True when the configured timeout has elapsed. The CancelAfter timer
+    /// uses the coarse OS tick and can fire a few ms before the stopwatch
+    /// passes the limit, so a fired timeout token (without caller
+    /// cancellation) also counts as timed out.
+    /// </summary>
     public bool TimedOut =>
-        _limits.Timeout is { } timeout && _stopwatch.Elapsed > timeout;
+        _limits.Timeout is { } timeout
+        && (_stopwatch.Elapsed > timeout
+            || (_timeoutCts is { IsCancellationRequested: true } && !_callerToken.IsCancellationRequested));
 
     /// <summary>Counts one rule evaluation and enforces step/timeout limits.</summary>
     public void Step()
