@@ -2366,7 +2366,11 @@ public sealed class StatefulCrudAttackRunner
         int mismatchStatus = (int)verdict.StatusCode;
         string excerpt = FormatRedactedResponseExcerpt(outcome.ResponseBody);
 
-        if (ownerBaseline is not null)
+        bool hasSameEndpointOwnerBaseline = ownerBaseline is not null
+            && (string.IsNullOrWhiteSpace(ownerBaseline.EndpointId)
+                || string.Equals(ownerBaseline.EndpointId, endpoint.EndpointId, StringComparison.OrdinalIgnoreCase));
+
+        if (hasSameEndpointOwnerBaseline && ownerBaseline is not null)
         {
             int ownerStatus = (int)ownerBaseline.StatusCode;
             bool ownerWas2xx = ownerStatus is >= 200 and < 300;
