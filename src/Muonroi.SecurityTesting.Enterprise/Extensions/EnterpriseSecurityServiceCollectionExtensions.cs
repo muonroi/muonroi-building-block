@@ -61,7 +61,12 @@ public static class EnterpriseSecurityServiceCollectionExtensions
         services.AddSingleton<EnterpriseSecurityRegistrationMarker>();
 
         // 1. License gate & persona token minter.
-        services.TryAddSingleton<SecurityEnterpriseLicenseGate>();
+        // Resolve scoped ILicenseGuard safely via IServiceScopeFactory so ASP.NET Core Development hosts
+        // with ValidateScopes=true never fail DI container construction when AddLicenseProtection() registers ILicenseGuard as Scoped.
+        services.TryAddSingleton<SecurityEnterpriseLicenseGate>(static sp =>
+            new SecurityEnterpriseLicenseGate(
+                sp.GetRequiredService<IServiceScopeFactory>(),
+                sp.GetService<IMLog<SecurityEnterpriseLicenseGate>>()));
         services.TryAddSingleton<ISecurityEnterpriseLicenseGate>(static sp => sp.GetRequiredService<SecurityEnterpriseLicenseGate>());
         services.TryAddSingleton<PersonaTokenMinter>();
         services.TryAddSingleton<ISecurityAuthAdapter>(static sp => sp.GetRequiredService<PersonaTokenMinter>());

@@ -62,24 +62,105 @@ public interface ISecurityEnterpriseLicenseGate
 /// Verifies that the active <see cref="ILicenseGuard"/> authorizes the commercial
 /// <see cref="LicenseCapabilityResolver.Capabilities.SecurityRuntimeAudit"/> capability (<c>security.runtime_audit</c>).
 /// </summary>
-public sealed class SecurityEnterpriseLicenseGate(
-    ILicenseGuard? licenseGuard = null,
-    IMLog<SecurityEnterpriseLicenseGate>? logger = null) : ISecurityEnterpriseLicenseGate
+public sealed class SecurityEnterpriseLicenseGate : ISecurityEnterpriseLicenseGate
 {
     private const string LegacyFeatureAlias = "security-runtime-audit";
 
-    private readonly ILicenseGuard? _licenseGuard = licenseGuard;
-    private readonly IMLog<SecurityEnterpriseLicenseGate>? _logger = logger;
+    private readonly ILicenseGuard? _licenseGuard;
+    private readonly IServiceScopeFactory? _scopeFactory;
+    private readonly IMLog<SecurityEnterpriseLicenseGate>? _logger;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SecurityEnterpriseLicenseGate"/> class with an optional direct <see cref="ILicenseGuard"/>.
+    /// </summary>
+    /// <param name="licenseGuard">Optional direct license guard instance.</param>
+    /// <param name="logger">Optional structured logger.</param>
+    public SecurityEnterpriseLicenseGate(
+        ILicenseGuard? licenseGuard = null,
+        IMLog<SecurityEnterpriseLicenseGate>? logger = null)
+    {
+        _licenseGuard = licenseGuard;
+        _logger = logger;
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SecurityEnterpriseLicenseGate"/> class using an
+    /// <see cref="IServiceScopeFactory"/> so scoped <see cref="ILicenseGuard"/> registrations can be safely
+    /// resolved from a singleton gate under ASP.NET Core DI scope validation (<c>ValidateScopes = true</c>).
+    /// </summary>
+    /// <param name="scopeFactory">Service scope factory used to resolve scoped <see cref="ILicenseGuard"/> instances.</param>
+    /// <param name="logger">Optional structured logger.</param>
+    public SecurityEnterpriseLicenseGate(
+        IServiceScopeFactory scopeFactory,
+        IMLog<SecurityEnterpriseLicenseGate>? logger = null)
+    {
+        _scopeFactory = MGuard.NotNull(scopeFactory);
+        _logger = logger;
+    }
 
     /// <inheritdoc />
     public bool IsLicensed(ILicenseGuard? overrideGuard = null)
     {
-        ILicenseGuard? effectiveGuard = overrideGuard ?? _licenseGuard;
-        if (effectiveGuard is null)
+        if (overrideGuard is not null)
         {
-            return false;
+            return EvaluateGuard(overrideGuard);
         }
 
+        if (_licenseGuard is not null)
+        {
+            return EvaluateGuard(_licenseGuard);
+        }
+
+        if (_scopeFactory is not null)
+        {
+            using IServiceScope scope = _scopeFactory.CreateScope();
+            ILicenseGuard? scopedGuard = scope.ServiceProvider.GetService<ILicenseGuard>();
+            return scopedGuard is not null && EvaluateGuard(scopedGuard);
+        }
+
+        return false;
+    }
+
+    /// <inheritdoc />
+    public void EnsureLicensed(ILicenseGuard? overrideGuard = null)
+    {
+        if (overrideGuard is not null)
+        {
+            if (EvaluateGuard(overrideGuard))
+            {
+                return;
+            }
+
+            ThrowUnlicensed(overrideGuard.Tier.ToString());
+        }
+
+        if (_licenseGuard is not null)
+        {
+            if (EvaluateGuard(_licenseGuard))
+            {
+                return;
+            }
+
+            ThrowUnlicensed(_licenseGuard.Tier.ToString());
+        }
+
+        if (_scopeFactory is not null)
+        {
+            using IServiceScope scope = _scopeFactory.CreateScope();
+            ILicenseGuard? scopedGuard = scope.ServiceProvider.GetService<ILicenseGuard>();
+            if (scopedGuard is not null && EvaluateGuard(scopedGuard))
+            {
+                return;
+            }
+
+            ThrowUnlicensed(scopedGuard?.Tier.ToString() ?? "Unconfigured");
+        }
+
+        ThrowUnlicensed("Unconfigured");
+    }
+
+    private static bool EvaluateGuard(ILicenseGuard effectiveGuard)
+    {
         if (effectiveGuard.HasFeature(LicenseCapabilityResolver.Capabilities.SecurityRuntimeAudit) ||
             effectiveGuard.HasFeature(LegacyFeatureAlias))
         {
@@ -95,16 +176,8 @@ public sealed class SecurityEnterpriseLicenseGate(
         return false;
     }
 
-    /// <inheritdoc />
-    public void EnsureLicensed(ILicenseGuard? overrideGuard = null)
+    private void ThrowUnlicensed(string tierName)
     {
-        ILicenseGuard? effectiveGuard = overrideGuard ?? _licenseGuard;
-        if (IsLicensed(effectiveGuard))
-        {
-            return;
-        }
-
-        string tierName = effectiveGuard?.Tier.ToString() ?? "Unconfigured";
         string message =
             $"Muonroi.SecurityTesting.Enterprise requires an Enterprise tier license or a Licensed tier entitlement for capability " +
             $"'{LicenseCapabilityResolver.Capabilities.SecurityRuntimeAudit}'. Current license tier: '{tierName}'.";
