@@ -209,7 +209,7 @@ internal static class EndpointPayloadSynthesizer
                 continue;
             }
 
-            if (parameterOverrides is not null && parameterOverrides.TryGetValue(param.Name, out string? overridden))
+            if (TryGetParameterOverrideCaseInsensitive(parameterOverrides, param.Name, out string overridden))
             {
                 queryPairs.Add($"{Uri.EscapeDataString(param.Name)}={Uri.EscapeDataString(overridden)}");
                 emittedQueryNames.Add(param.Name);
@@ -1407,7 +1407,7 @@ internal static class EndpointPayloadSynthesizer
         string? tenantRouteOverride,
         IReadOnlyDictionary<string, string>? parameterOverrides)
     {
-        if (parameterOverrides is not null && parameterOverrides.TryGetValue(paramName, out string? customVal))
+        if (TryGetParameterOverrideCaseInsensitive(parameterOverrides, paramName, out string customVal))
         {
             return customVal;
         }
@@ -1433,6 +1433,36 @@ internal static class EndpointPayloadSynthesizer
             .FirstOrDefault(p => string.Equals(p.Name, paramName, StringComparison.OrdinalIgnoreCase));
 
         return SynthesizeScalarString(paramName, constraint ?? descriptor?.TypeName);
+    }
+
+    private static bool TryGetParameterOverrideCaseInsensitive(
+        IReadOnlyDictionary<string, string>? parameterOverrides,
+        string paramName,
+        out string value)
+    {
+        if (parameterOverrides is null || parameterOverrides.Count == 0)
+        {
+            value = string.Empty;
+            return false;
+        }
+
+        if (parameterOverrides.TryGetValue(paramName, out string? direct))
+        {
+            value = direct;
+            return true;
+        }
+
+        foreach (KeyValuePair<string, string> kvp in parameterOverrides)
+        {
+            if (string.Equals(kvp.Key, paramName, StringComparison.OrdinalIgnoreCase))
+            {
+                value = kvp.Value;
+                return true;
+            }
+        }
+
+        value = string.Empty;
+        return false;
     }
 
     private static string SynthesizeScalarString(string paramName, string? typeOrConstraint)

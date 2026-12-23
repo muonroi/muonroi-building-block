@@ -61,6 +61,9 @@ public sealed class SecurityComplianceFindingRecord
 /// </summary>
 public sealed class SecurityComplianceEvidencePack
 {
+    /// <summary>Gets or sets the evidence pack schema version (<c>1</c> = pre-Wave 16 legacy digest, <c>2</c> = Wave 16+ full probe metrics digest).</summary>
+    public int SchemaVersion { get; set; } = SecurityComplianceEvidenceExporter.CurrentSchemaVersion;
+
     /// <summary>Gets or sets the unique evidence pack identifier.</summary>
     public string PackId { get; set; } = string.Empty;
 
@@ -120,6 +123,12 @@ public sealed class SecurityComplianceEvidenceExporter
 {
     /// <summary>Canonical genesis hash anchor starting every security compliance chain.</summary>
     public const string GenesisHash = "GENESIS";
+
+    /// <summary>Current evidence pack schema version written by <see cref="ExportAsync(MApiSecurityGraph, IReadOnlyList{MSecurityFinding}, int, int, CancellationToken)"/>.</summary>
+    public const int CurrentSchemaVersion = 2;
+
+    internal static string DefaultTempEvidenceDirectory =>
+        Path.Combine(Path.GetTempPath(), "muonroi-security-testing", "evidence-packs");
 
     private static readonly JsonSerializerOptions CanonicalJsonOptions = new()
     {
@@ -187,6 +196,7 @@ public sealed class SecurityComplianceEvidenceExporter
             boundaryMutationsExecuted: 0,
             graphSha256Override: null,
             targetFilePath: null,
+            outputDirectoryOverride: null,
             cancellationToken: cancellationToken);
 
     /// <summary>
@@ -201,6 +211,7 @@ public sealed class SecurityComplianceEvidenceExporter
     /// <param name="boundaryMutationsExecuted">Total count of validation boundary HTTP mutations executed.</param>
     /// <param name="graphSha256Override">Optional precomputed canonical SHA-256 digest of the finalized <paramref name="graph"/>.</param>
     /// <param name="targetFilePath">Optional existing evidence pack file path to overwrite in place; when null or blank a new timestamped file is created.</param>
+    /// <param name="outputDirectoryOverride">Optional audit output directory used when <see cref="EnterpriseSecurityAuditOptions.EvidenceOutputDirectory"/> is not explicitly configured.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The <see cref="SecurityComplianceExportResult"/> containing file path and SHA-256 digest.</returns>
     public async Task<SecurityComplianceExportResult> ExportAsync(
@@ -212,6 +223,7 @@ public sealed class SecurityComplianceEvidenceExporter
         int boundaryMutationsExecuted,
         string? graphSha256Override = null,
         string? targetFilePath = null,
+        string? outputDirectoryOverride = null,
         CancellationToken cancellationToken = default)
     {
         MGuard.NotNull(graph);
@@ -272,6 +284,7 @@ public sealed class SecurityComplianceEvidenceExporter
 
         SecurityComplianceEvidencePack pack = new()
         {
+            SchemaVersion = CurrentSchemaVersion,
             PackId = packId,
             ApplicationName = string.IsNullOrWhiteSpace(graph.ApplicationName) ? "MuonroiApplication" : graph.ApplicationName,
             GeneratedAtUtc = now,
@@ -286,7 +299,7 @@ public sealed class SecurityComplianceEvidenceExporter
             Records = chainedRecords
         };
 
-        pack.PackSha256 = ComputePackSha256(pack);
+        pack.PackSha256 = ComputePackSha256V2(pack);
 
         string fullPath;
         if (!string.IsNullOrWhiteSpace(targetFilePath))
@@ -300,7 +313,7 @@ public sealed class SecurityComplianceEvidenceExporter
         }
         else
         {
-            string directory = ResolveEvidenceDirectory();
+            string directory = ResolveEvidenceDirectory(outputDirectoryOverride);
             Directory.CreateDirectory(directory);
 
             string fileName = $"evidence-pack-security-{now:yyyyMMdd-HHmmss}-{packId}.json";
@@ -314,7 +327,8 @@ public sealed class SecurityComplianceEvidenceExporter
     }
 
     /// <summary>
-    /// Verifies the cryptographic SHA-256 hash chain and root <c>PackSha256</c> of a persisted security evidence pack file.
+    /// Verifies the cryptographic SHA-256 hash chain and root <c>PackSha256</c> of a persisted security evidence pack file,
+    /// supporting both schema v1 (pre-Wave 16 legacy packs) and schema v2 (Wave 16+ packs).
     /// </summary>
     /// <param name="evidencePackFilePath">Path to the persisted JSON evidence pack.</param>
     /// <param name="errorMessage">Populated with the first integrity error when verification fails; otherwise <see langword="null"/>.</param>
@@ -329,9 +343,23 @@ public sealed class SecurityComplianceEvidenceExporter
         }
 
         string json = File.ReadAllText(evidencePackFilePath, Encoding.UTF8);
+        bool hasExplicitSchemaVersion = false;
         SecurityComplianceEvidencePack? pack;
         try
         {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+                {
+                    if (string.Equals(prop.Name, "schemaVersion", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasExplicitSchemaVersion = true;
+                        break;
+                    }
+                }
+            }
+
             pack = JsonSerializer.Deserialize<SecurityComplianceEvidencePack>(json, CanonicalJsonOptions);
         }
         catch (JsonException ex)
@@ -343,6 +371,38 @@ public sealed class SecurityComplianceEvidenceExporter
         if (pack is null)
         {
             errorMessage = "Evidence pack deserialized to null.";
+            return false;
+        }
+
+        return VerifyPackCore(pack, hasExplicitSchemaVersion, out errorMessage);
+    }
+
+    /// <summary>
+    /// Verifies the cryptographic SHA-256 hash chain and root <c>PackSha256</c> of an in-memory <see cref="SecurityComplianceEvidencePack"/>,
+    /// supporting schema versions <c>1</c> and <c>2</c>.
+    /// </summary>
+    /// <param name="pack">The evidence pack instance to verify.</param>
+    /// <param name="errorMessage">Populated with the first integrity error when verification fails; otherwise <see langword="null"/>.</param>
+    /// <returns><see langword="true"/> when every link from <c>GENESIS</c> through <c>PackSha256</c> is intact; otherwise <see langword="false"/>.</returns>
+    public static bool VerifyPack(SecurityComplianceEvidencePack pack, out string? errorMessage)
+    {
+        if (pack is null)
+        {
+            errorMessage = "Evidence pack deserialized to null.";
+            return false;
+        }
+
+        return VerifyPackCore(pack, hasExplicitSchemaVersion: true, out errorMessage);
+    }
+
+    private static bool VerifyPackCore(
+        SecurityComplianceEvidencePack pack,
+        bool hasExplicitSchemaVersion,
+        out string? errorMessage)
+    {
+        if (hasExplicitSchemaVersion && (pack.SchemaVersion < 1 || pack.SchemaVersion > CurrentSchemaVersion))
+        {
+            errorMessage = $"Unsupported evidence pack schemaVersion '{pack.SchemaVersion}' (supported: 1..{CurrentSchemaVersion}).";
             return false;
         }
 
@@ -387,8 +447,23 @@ public sealed class SecurityComplianceEvidenceExporter
             return false;
         }
 
-        string expectedPackSha = ComputePackSha256(pack);
-        if (!string.Equals(pack.PackSha256, expectedPackSha, StringComparison.OrdinalIgnoreCase))
+        bool packDigestMatches;
+        if (hasExplicitSchemaVersion)
+        {
+            string expectedPackSha = pack.SchemaVersion == 1
+                ? ComputePackSha256V1(pack)
+                : ComputePackSha256V2(pack);
+            packDigestMatches = string.Equals(pack.PackSha256, expectedPackSha, StringComparison.OrdinalIgnoreCase);
+        }
+        else
+        {
+            // Legacy v1 packs (pre-Wave 16) and Wave 16 v2 packs omit schemaVersion; accept either canonical digest.
+            packDigestMatches =
+                string.Equals(pack.PackSha256, ComputePackSha256V2(pack), StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(pack.PackSha256, ComputePackSha256V1(pack), StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (!packDigestMatches)
         {
             errorMessage = "Root PackSha256 digest mismatch.";
             return false;
@@ -398,7 +473,7 @@ public sealed class SecurityComplianceEvidenceExporter
         return true;
     }
 
-    private string ResolveEvidenceDirectory()
+    private string ResolveEvidenceDirectory(string? outputDirectoryOverride = null)
     {
         EnterpriseSecurityAuditOptions auditOptions = _options.Value;
         if (!string.IsNullOrWhiteSpace(auditOptions.EvidenceOutputDirectory))
@@ -408,21 +483,35 @@ public sealed class SecurityComplianceEvidenceExporter
                 : Path.GetFullPath(Path.Combine(ResolveBasePath(), auditOptions.EvidenceOutputDirectory));
         }
 
-        MComplianceConfigs compliance = _licenseConfigs?.Compliance ?? new MComplianceConfigs();
-        string root = string.IsNullOrWhiteSpace(compliance.ExportRootPath)
-            ? Path.Combine("logs", "compliance")
-            : compliance.ExportRootPath;
-
-        if (!Path.IsPathRooted(root))
-        {
-            root = Path.GetFullPath(Path.Combine(ResolveBasePath(), root));
-        }
-
-        string evidenceFolder = string.IsNullOrWhiteSpace(compliance.EvidencePackFolderName)
+        MComplianceConfigs? compliance = _licenseConfigs?.Compliance;
+        string evidenceFolder = string.IsNullOrWhiteSpace(compliance?.EvidencePackFolderName)
             ? "evidence-packs"
             : compliance.EvidencePackFolderName.Trim();
 
-        return Path.Combine(root, evidenceFolder);
+        string? configuredExportRoot = compliance?.ExportRootPath;
+        if (!string.IsNullOrWhiteSpace(configuredExportRoot) && Path.IsPathRooted(configuredExportRoot))
+        {
+            return Path.Combine(configuredExportRoot, evidenceFolder);
+        }
+
+        if (!string.IsNullOrWhiteSpace(outputDirectoryOverride))
+        {
+            return Path.GetFullPath(outputDirectoryOverride);
+        }
+
+        if (!string.IsNullOrWhiteSpace(configuredExportRoot) && !IsDefaultComplianceExportRoot(configuredExportRoot))
+        {
+            string resolvedRoot = Path.GetFullPath(Path.Combine(ResolveBasePath(), configuredExportRoot));
+            return Path.Combine(resolvedRoot, evidenceFolder);
+        }
+
+        return DefaultTempEvidenceDirectory;
+    }
+
+    private static bool IsDefaultComplianceExportRoot(string path)
+    {
+        string normalized = path.Trim().Replace('\\', '/').Trim('/');
+        return string.Equals(normalized, "logs/compliance", StringComparison.OrdinalIgnoreCase);
     }
 
     private string ResolveBasePath()
@@ -459,7 +548,27 @@ public sealed class SecurityComplianceEvidenceExporter
         return ComputeSha256Hex(material);
     }
 
-    private static string ComputePackSha256(SecurityComplianceEvidencePack pack)
+    internal static string ComputePackSha256V1(SecurityComplianceEvidencePack pack)
+    {
+        string[] recordHashes = [.. pack.Records.Select(static r => r.RecordHash)];
+        string material = JsonSerializer.Serialize(new
+        {
+            pack.PackId,
+            pack.ApplicationName,
+            pack.GeneratedAtUtc,
+            pack.GenesisHash,
+            pack.TotalEndpoints,
+            pack.PersonaProbesExecuted,
+            pack.IastProbesExecuted,
+            pack.ApiGraphSha256,
+            pack.ChainHeadHash,
+            RecordHashes = recordHashes
+        }, CanonicalJsonOptions);
+
+        return ComputeSha256Hex(material);
+    }
+
+    internal static string ComputePackSha256V2(SecurityComplianceEvidencePack pack)
     {
         string[] recordHashes = [.. pack.Records.Select(static r => r.RecordHash)];
         string material = JsonSerializer.Serialize(new

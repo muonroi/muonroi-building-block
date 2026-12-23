@@ -16,6 +16,8 @@ namespace Muonroi.SecurityTesting.Simulation;
 public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulationModule
 {
     private const string EventTaintCanary = "__MUONROI_TAINT_event__?__msec_inj=1";
+    private const string SeededEntityIdsPropertyKey = "Muonroi.SecurityTesting.SeededEntityIds";
+    private const string EnterpriseSeededEntityIdsPropertyKey = "Muonroi.EnterpriseSecurity.SeededEntityIds";
 
     private static readonly string[] ConsumerInterfaceNames =
     [
@@ -97,6 +99,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
         IConfiguration? config = context.HostContext.Services.GetService<IConfiguration>();
         HashSet<string> multiTenantTables = ScopedEfSqlAuditListener.DiscoverMultiTenantTableNames(context.HostContext.Services);
+        IReadOnlyDictionary<string, string>? seededEntityIds = ResolveSeededEntityIds(context);
         using ScopedEfSqlAuditListener sqlListener = new();
 
         List<MSecurityFinding> findings = [];
@@ -115,10 +118,14 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             bool anyPoisonCrash = false;
             bool anyTimeout = false;
             bool anyDiResolutionFailure = false;
-            string? firstExceptionSummary = null;
+            string? ambientExceptionSummary = null;
+            string? poisonCrashExceptionSummary = null;
+            string? validEventExceptionSummary = null;
+            string? firstNonAmbientExceptionSummary = null;
             List<string> notes = [];
+            List<SecurityAsyncPhaseOutcome> phaseOutcomes = [];
 
-            void RecordRunTelemetry(ConsumerRunResult run, string phaseLabel)
+            (int Reads, int Writes) RecordRunTelemetry(ConsumerRunResult run, string phaseLabel)
             {
                 (int reads, int writes) = CountSqlOperations(run.SqlCommands);
                 totalSqlReads += reads;
@@ -129,33 +136,42 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     anyReachedHandler = true;
                 }
 
-                bool isBootstrappedValidPhase = string.Equals(phaseLabel, "ValidEvent", StringComparison.Ordinal);
+                bool isAmbientPhase = string.Equals(phaseLabel, "AmbientFreePoisonPill", StringComparison.Ordinal);
+                bool isValidPhase = string.Equals(phaseLabel, "ValidEvent", StringComparison.Ordinal);
 
+                string? formatted = null;
                 if (run.DiResolutionException is not null)
                 {
                     anyDiResolutionFailure = true;
-                    string formatted = FormatPhaseException(phaseLabel, run.DiResolutionException, config);
-                    if (isBootstrappedValidPhase || firstExceptionSummary is null)
-                    {
-                        firstExceptionSummary = formatted;
-                    }
+                    formatted = FormatPhaseException(phaseLabel, run.DiResolutionException, config);
                 }
                 else if (run.TimedOut)
                 {
                     anyTimeout = true;
-                    if (isBootstrappedValidPhase || firstExceptionSummary is null)
-                    {
-                        firstExceptionSummary = $"{phaseLabel}: Invocation timed out";
-                    }
+                    formatted = $"{phaseLabel}: Invocation timed out";
                 }
                 else if (run.UnhandledException is not null)
                 {
-                    string formatted = FormatPhaseException(phaseLabel, run.UnhandledException, config);
-                    if (isBootstrappedValidPhase || firstExceptionSummary is null)
+                    formatted = FormatPhaseException(phaseLabel, run.UnhandledException, config);
+                }
+
+                if (formatted is not null)
+                {
+                    if (isAmbientPhase)
                     {
-                        firstExceptionSummary = formatted;
+                        ambientExceptionSummary ??= formatted;
+                    }
+                    else
+                    {
+                        firstNonAmbientExceptionSummary ??= formatted;
+                        if (isValidPhase)
+                        {
+                            validEventExceptionSummary = formatted;
+                        }
                     }
                 }
+
+                return (reads, writes);
             }
 
             // 1. MSEC311 — Poison-Pill & Taint Resilience in Ambient-Free Scope (No HttpContext, No Tenant Bootstrap)
@@ -179,14 +195,28 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     cancellationToken)
                 .ConfigureAwait(false);
 
-            RecordRunTelemetry(poisonResult, "AmbientFreePoisonPill");
+            (int ambientPoisonReads, int ambientPoisonWrites) = RecordRunTelemetry(poisonResult, "AmbientFreePoisonPill");
 
+            string ambientPhaseOutcome;
+            string? ambientPhaseDetails = null;
             if (poisonResult.DiResolutionException is not null)
             {
+                ambientPhaseOutcome = "DiFailedWithoutTenant";
+                ambientPhaseDetails = FormatRootException(poisonResult.DiResolutionException, config);
+                notes.Add("AmbientFreePoisonPill=NotEvaluated(DiFailedWithoutTenant)");
                 notes.Add($"AmbientFreeDI=Failed({GetRootException(poisonResult.DiResolutionException).GetType().Name})");
             }
-
-            if (poisonResult.ReachedHandler)
+            else if (poisonResult.TimedOut)
+            {
+                ambientPhaseOutcome = "Timeout";
+                ambientPhaseDetails = "Invocation timed out";
+            }
+            else if (!poisonResult.PayloadSynthesized)
+            {
+                ambientPhaseOutcome = "NotEvaluated";
+                ambientPhaseDetails = "PayloadSynthesisFailed";
+            }
+            else if (poisonResult.ReachedHandler)
             {
                 // Check for raw SQL taint inside consumer execution (MSEC105)
                 ObservedSqlCommand? taintedSql = poisonResult.SqlCommands.FirstOrDefault(
@@ -209,27 +239,180 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     });
                 }
 
-                if (poisonResult.UnhandledException is not null
-                    && IsUnhandledPoisonPillCrash(poisonResult.UnhandledException)
-                    && !poisonResult.TriggeredDownstreamHttpInSandbox)
+                if (poisonResult.UnhandledException is not null)
                 {
-                    anyPoisonCrash = true;
+                    ambientPhaseDetails = FormatRootException(poisonResult.UnhandledException, config);
+                    if (IsUnhandledPoisonPillCrash(poisonResult.UnhandledException)
+                        && !poisonResult.TriggeredDownstreamHttpInSandbox)
+                    {
+                        anyPoisonCrash = true;
+                        poisonCrashExceptionSummary ??= FormatPhaseException("AmbientFreePoisonPill", poisonResult.UnhandledException, config);
+                        ambientPhaseOutcome = "Crashed";
+                        findings.Add(new MSecurityFinding
+                        {
+                            RuleId = MSecurityRuleIds.MSEC311,
+                            Severity = MSecuritySeverity.High,
+                            OwaspApiCategory = "API8:2023",
+                            OwaspTop10Category = "A10:2025",
+                            CweId = "CWE-755",
+                            EndpointId = endpointId,
+                            LocationType = consumer.ImplementationType.FullName,
+                            LocationMember = consumer.InvokeMethod.Name,
+                            IsRuntimeFinding = true,
+                            Message = $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {poisonResult.UnhandledException.GetType().Name} on poison-pill/empty event payload (risks Kafka/RabbitMQ partition stall or DLQ storm).",
+                            Evidence = $"Probe=PoisonPill; EventType={consumer.EventType.FullName}; Exception={poisonResult.UnhandledException.GetType().FullName}: {Truncate(poisonResult.UnhandledException.Message, 220)}"
+                        });
+                    }
+                    else if (IsDependencyOrTenantSetupException(poisonResult.UnhandledException))
+                    {
+                        ambientPhaseOutcome = "DiFailedWithoutTenant";
+                        notes.Add("AmbientFreePoisonPill=NotEvaluated(DiFailedWithoutTenant)");
+                    }
+                    else
+                    {
+                        ambientPhaseOutcome = "Rejected";
+                    }
+                }
+                else
+                {
+                    ambientPhaseOutcome = "Completed";
+                    if (taintedSql is not null)
+                    {
+                        ambientPhaseDetails = $"SqlTaintDetected({taintedSql.TableName})";
+                    }
+                }
+            }
+            else
+            {
+                ambientPhaseOutcome = "NotEvaluated";
+            }
+
+            phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
+                "AmbientFreePoisonPill",
+                ambientPhaseOutcome,
+                ambientPoisonReads,
+                ambientPoisonWrites,
+                ambientPhaseDetails));
+
+            // 1b. A5 — Bootstrapped Poison-Pill & SQL Taint Probe (Tenant + IConsumerContextInitializer bootstrapped)
+            probesExecuted++;
+            consumerProbesRun++;
+            ConsumerRunResult bootstrappedPoisonResult = await InvokeConsumerSafelyAsync(
+                    context.HostContext,
+                    consumer,
+                    _ => SynthesizeEventInstance(
+                        consumer.EventType,
+                        PayloadKind.PoisonPill,
+                        tenantId: string.Empty,
+                        tenantIdentifier: string.Empty,
+                        fixedId: Guid.Empty),
+                    fixedMessageId: Guid.NewGuid(),
+                    sqlListener,
+                    config,
+                    serviceDescriptors,
+                    bootstrapTenant: true,
+                    preferredTenantIdentifier: context.TenantAId,
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            (int bsPoisonReads, int bsPoisonWrites) = RecordRunTelemetry(bootstrappedPoisonResult, "BootstrappedPoisonPill");
+
+            string bsPoisonOutcome;
+            string? bsPoisonDetails = null;
+            if (bootstrappedPoisonResult.DiResolutionException is not null)
+            {
+                bsPoisonOutcome = "InvalidProbeSetup";
+                bsPoisonDetails = FormatRootException(bootstrappedPoisonResult.DiResolutionException, config);
+            }
+            else if (bootstrappedPoisonResult.TimedOut)
+            {
+                bsPoisonOutcome = "Timeout";
+                bsPoisonDetails = "Invocation timed out";
+            }
+            else if (!bootstrappedPoisonResult.PayloadSynthesized)
+            {
+                bsPoisonOutcome = "NotEvaluated";
+                bsPoisonDetails = "PayloadSynthesisFailed";
+            }
+            else if (bootstrappedPoisonResult.ReachedHandler)
+            {
+                ObservedSqlCommand? bootstrappedTaintedSql = bootstrappedPoisonResult.SqlCommands.FirstOrDefault(
+                    static cmd => cmd.CommandText.Contains(EventTaintCanary, StringComparison.Ordinal));
+                if (bootstrappedTaintedSql is not null
+                    && !findings.Any(f => string.Equals(f.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase) && f.RuleId == MSecurityRuleIds.MSEC105))
+                {
                     findings.Add(new MSecurityFinding
                     {
-                        RuleId = MSecurityRuleIds.MSEC311,
-                        Severity = MSecuritySeverity.High,
+                        RuleId = MSecurityRuleIds.MSEC105,
+                        Severity = MSecuritySeverity.Critical,
                         OwaspApiCategory = "API8:2023",
-                        OwaspTop10Category = "A10:2025",
-                        CweId = "CWE-755",
+                        OwaspTop10Category = "A05:2025",
+                        CweId = "CWE-89",
                         EndpointId = endpointId,
                         LocationType = consumer.ImplementationType.FullName,
                         LocationMember = consumer.InvokeMethod.Name,
                         IsRuntimeFinding = true,
-                        Message = $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {poisonResult.UnhandledException.GetType().Name} on poison-pill/empty event payload (risks Kafka/RabbitMQ partition stall or DLQ storm).",
-                        Evidence = $"Probe=PoisonPill; EventType={consumer.EventType.FullName}; Exception={poisonResult.UnhandledException.GetType().FullName}: {Truncate(poisonResult.UnhandledException.Message, 220)}"
+                        Message = $"Event consumer '{consumer.ImplementationType.Name}' interpolated untrusted event payload into raw SQL command on table '{bootstrappedTaintedSql.TableName}'.",
+                        Evidence = $"Probe=BootstrappedPoisonPillSqlTaint; EventType={consumer.EventType.FullName}; Sql={Truncate(bootstrappedTaintedSql.CommandText, 240)}"
                     });
                 }
+
+                if (bootstrappedPoisonResult.UnhandledException is not null)
+                {
+                    bsPoisonDetails = FormatRootException(bootstrappedPoisonResult.UnhandledException, config);
+                    if (IsUnhandledPoisonPillCrash(bootstrappedPoisonResult.UnhandledException)
+                        && !bootstrappedPoisonResult.TriggeredDownstreamHttpInSandbox)
+                    {
+                        anyPoisonCrash = true;
+                        poisonCrashExceptionSummary ??= FormatPhaseException("BootstrappedPoisonPill", bootstrappedPoisonResult.UnhandledException, config);
+                        bsPoisonOutcome = "Crashed";
+                        if (!findings.Any(f => string.Equals(f.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase) && f.RuleId == MSecurityRuleIds.MSEC311))
+                        {
+                            findings.Add(new MSecurityFinding
+                            {
+                                RuleId = MSecurityRuleIds.MSEC311,
+                                Severity = MSecuritySeverity.High,
+                                OwaspApiCategory = "API8:2023",
+                                OwaspTop10Category = "A10:2025",
+                                CweId = "CWE-755",
+                                EndpointId = endpointId,
+                                LocationType = consumer.ImplementationType.FullName,
+                                LocationMember = consumer.InvokeMethod.Name,
+                                IsRuntimeFinding = true,
+                                Message = $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {bootstrappedPoisonResult.UnhandledException.GetType().Name} on tenant-bootstrapped poison-pill event payload (risks Kafka/RabbitMQ partition stall or DLQ storm).",
+                                Evidence = $"Probe=BootstrappedPoisonPill; EventType={consumer.EventType.FullName}; Exception={bootstrappedPoisonResult.UnhandledException.GetType().FullName}: {Truncate(bootstrappedPoisonResult.UnhandledException.Message, 220)}"
+                            });
+                        }
+                    }
+                    else if (IsDependencyOrTenantSetupException(bootstrappedPoisonResult.UnhandledException))
+                    {
+                        bsPoisonOutcome = "InvalidProbeSetup";
+                    }
+                    else
+                    {
+                        bsPoisonOutcome = "Rejected";
+                    }
+                }
+                else
+                {
+                    bsPoisonOutcome = "Completed";
+                    if (bootstrappedTaintedSql is not null)
+                    {
+                        bsPoisonDetails = $"SqlTaintDetected({bootstrappedTaintedSql.TableName})";
+                    }
+                }
             }
+            else
+            {
+                bsPoisonOutcome = "NotEvaluated";
+            }
+
+            phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
+                "BootstrappedPoisonPill",
+                bsPoisonOutcome,
+                bsPoisonReads,
+                bsPoisonWrites,
+                bsPoisonDetails));
 
             // 2. MSEC311 (Tenant Isolation) & MSEC312 (Idempotency / Duplicate Redelivery) with Generic Tenant Bootstrap (T10)
             Guid deterministicEventId = Guid.NewGuid();
@@ -268,7 +451,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                             PayloadKind.ValidSample,
                             tenantId: resolvedPrimaryTenantId,
                             tenantIdentifier: resolvedPrimaryTenantIdentifier,
-                            fixedId: deterministicEventId);
+                            fixedId: deterministicEventId,
+                            seededEntityIds: seededEntityIds);
                         return synthesizedValidPayload;
                     },
                     deterministicEventId,
@@ -280,7 +464,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     cancellationToken)
                 .ConfigureAwait(false);
 
-            RecordRunTelemetry(delivery1, "ValidEvent");
+            (int validReads, int validWrites) = RecordRunTelemetry(delivery1, "ValidEvent");
 
             if (delivery1.BootstrappedTenant?.IsBootstrapped == true)
             {
@@ -292,6 +476,9 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 notes.Add($"InboundMessageBootstrap={delivery1.InboundMessageMechanism}");
             }
 
+            bool delivery1SetupFailure = delivery1.DiResolutionException is not null
+                || IsDependencyOrTenantSetupException(delivery1.UnhandledException);
+
             if (delivery1.PayloadSynthesized && delivery1.ReachedHandler)
             {
                 // Check unhandled crash on valid event
@@ -301,6 +488,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     && !findings.Any(f => string.Equals(f.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase) && f.RuleId == MSecurityRuleIds.MSEC311))
                 {
                     anyPoisonCrash = true;
+                    poisonCrashExceptionSummary ??= FormatPhaseException("ValidEvent", delivery1.UnhandledException, config);
                     findings.Add(new MSecurityFinding
                     {
                         RuleId = MSecurityRuleIds.MSEC311,
@@ -344,6 +532,66 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 }
             }
 
+            string validPhaseOutcome;
+            string? validPhaseDetails = null;
+            if (delivery1SetupFailure)
+            {
+                validPhaseOutcome = "InvalidProbeSetup";
+                Exception? setupEx = delivery1.DiResolutionException ?? delivery1.UnhandledException;
+                validPhaseDetails = setupEx is not null ? FormatRootException(setupEx, config) : null;
+            }
+            else if (delivery1.TimedOut)
+            {
+                validPhaseOutcome = "Timeout";
+                validPhaseDetails = "Invocation timed out";
+            }
+            else if (!delivery1.PayloadSynthesized)
+            {
+                validPhaseOutcome = "NotEvaluated";
+                validPhaseDetails = "PayloadSynthesisFailed";
+            }
+            else if (delivery1.UnhandledException is not null)
+            {
+                validPhaseDetails = FormatRootException(delivery1.UnhandledException, config);
+                if (IsUnhandledPoisonPillCrash(delivery1.UnhandledException)
+                    && !delivery1.TriggeredDownstreamHttpInSandbox)
+                {
+                    validPhaseOutcome = "Crashed";
+                }
+                else if (validWrites == 0)
+                {
+                    validPhaseOutcome = "FailedBeforeBusinessLogic";
+                }
+                else
+                {
+                    validPhaseOutcome = "Crashed";
+                }
+            }
+            else if (delivery1.ReachedHandler)
+            {
+                if (validWrites > 0)
+                {
+                    validPhaseOutcome = "Completed";
+                }
+                else
+                {
+                    validPhaseOutcome = "CompletedNoBusinessEffect";
+                    validPhaseDetails = "NoSqlWrites";
+                    notes.Add("BusinessEffect=NoSqlWrites");
+                }
+            }
+            else
+            {
+                validPhaseOutcome = "NotEvaluated";
+            }
+
+            phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
+                "ValidEvent",
+                validPhaseOutcome,
+                validReads,
+                validWrites,
+                validPhaseDetails));
+
             // 3. MSEC312 — Replay / Duplicate Delivery Idempotency Verification with Explicit Status (T21)
             List<string> firstBusinessInserts = delivery1.SqlCommands
                 .Where(cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
@@ -352,25 +600,40 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            if (delivery1.DiResolutionException is not null || IsDependencyOrTenantSetupException(delivery1.UnhandledException))
+            string dupPhaseOutcome;
+            int dupPhaseReads = 0;
+            int dupPhaseWrites = 0;
+            string? dupPhaseDetails = null;
+
+            if (delivery1SetupFailure)
             {
                 notes.Add("Idempotency=NotEvaluated(InvalidProbeSetup)");
+                dupPhaseOutcome = "NotEvaluated";
+                dupPhaseDetails = "InvalidProbeSetup";
             }
             else if (!delivery1.PayloadSynthesized)
             {
                 notes.Add("Idempotency=NotEvaluated(PayloadSynthesisFailed)");
+                dupPhaseOutcome = "NotEvaluated";
+                dupPhaseDetails = "PayloadSynthesisFailed";
             }
             else if (delivery1.TimedOut)
             {
                 notes.Add("Idempotency=NotEvaluated(TimeoutOnRun1)");
+                dupPhaseOutcome = "NotEvaluated";
+                dupPhaseDetails = "TimeoutOnRun1";
             }
             else if (delivery1.UnhandledException is not null)
             {
                 notes.Add($"Idempotency=NotEvaluated(ExceptionOnRun1:{delivery1.UnhandledException.GetType().Name})");
+                dupPhaseOutcome = "NotEvaluated";
+                dupPhaseDetails = $"ExceptionOnRun1:{delivery1.UnhandledException.GetType().Name}";
             }
             else if (firstBusinessInserts.Count == 0)
             {
                 notes.Add("Idempotency=NotEvaluated(NoSqlWritesOnRun1)");
+                dupPhaseOutcome = "NotEvaluated";
+                dupPhaseDetails = "NoSqlWritesOnRun1";
             }
             else if (synthesizedValidPayload is not null)
             {
@@ -389,7 +652,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                         cancellationToken)
                     .ConfigureAwait(false);
 
-                RecordRunTelemetry(delivery2, "DuplicateRedelivery");
+                (dupPhaseReads, dupPhaseWrites) = RecordRunTelemetry(delivery2, "DuplicateRedelivery");
 
                 List<string> duplicateBusinessInserts = delivery2.SqlCommands
                     .Where(cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
@@ -402,6 +665,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 if (delivery2.UnhandledException is null && !delivery2.TimedOut && duplicateBusinessInserts.Count > 0)
                 {
                     notes.Add("Idempotency=FailedDuplicateInsert");
+                    dupPhaseOutcome = "IdempotencyViolation";
+                    dupPhaseDetails = $"DuplicateInserts={string.Join(",", duplicateBusinessInserts)}";
                     findings.Add(new MSecurityFinding
                     {
                         RuleId = MSecurityRuleIds.MSEC312,
@@ -420,6 +685,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 else if (delivery2.UnhandledException is null && !delivery2.TimedOut && delivery2.DiResolutionException is null)
                 {
                     notes.Add("Idempotency=Verified");
+                    dupPhaseOutcome = "IdempotencyVerified";
                 }
                 else
                 {
@@ -427,10 +693,29 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                         ? "Timeout"
                         : (delivery2.DiResolutionException ?? delivery2.UnhandledException)?.GetType().Name ?? "Error";
                     notes.Add($"Idempotency=NotEvaluated(Run2:{reason})");
+                    dupPhaseOutcome = "NotEvaluated";
+                    dupPhaseDetails = $"Run2:{reason}";
                 }
             }
+            else
+            {
+                dupPhaseOutcome = "NotEvaluated";
+                dupPhaseDetails = "PayloadSynthesisFailed";
+            }
+
+            phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
+                "DuplicateRedelivery",
+                dupPhaseOutcome,
+                dupPhaseReads,
+                dupPhaseWrites,
+                dupPhaseDetails));
 
             // 4. Cross-Tenant Payload Mismatch Probe when Tenant Context was Bootstrapped (T10)
+            string crossPhaseOutcome = "NotEvaluated";
+            int crossPhaseReads = 0;
+            int crossPhaseWrites = 0;
+            string? crossPhaseDetails = "TenantNotBootstrappedOrNoCrossTenant";
+
             if (delivery1.BootstrappedTenant?.IsBootstrapped == true
                 && delivery1.DiResolutionException is null
                 && !string.IsNullOrWhiteSpace(resolvedCrossTenantId))
@@ -448,7 +733,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                             PayloadKind.ValidSample,
                             tenantId: crossTenantIdValue,
                             tenantIdentifier: crossTenantIdentifierValue,
-                            fixedId: crossEventId),
+                            fixedId: crossEventId,
+                            seededEntityIds: seededEntityIds),
                         crossEventId,
                         sqlListener,
                         config,
@@ -458,7 +744,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                         cancellationToken)
                     .ConfigureAwait(false);
 
-                RecordRunTelemetry(crossTenantRun, "CrossTenantPayload");
+                (crossPhaseReads, crossPhaseWrites) = RecordRunTelemetry(crossTenantRun, "CrossTenantPayload");
 
                 if (crossTenantRun.ReachedHandler)
                 {
@@ -490,19 +776,39 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
                     if (crossTenantRun.UnhandledException is not null)
                     {
+                        crossPhaseOutcome = "Rejected";
+                        crossPhaseDetails = FormatRootException(crossTenantRun.UnhandledException, config);
                         notes.Add($"CrossTenantProbe=Rejected({crossTenantRun.UnhandledException.GetType().Name})");
                     }
                     else
                     {
-                        (_, int crossWrites) = CountSqlOperations(crossTenantRun.SqlCommands);
-                        notes.Add($"CrossTenantProbe=Completed(SqlWrites={crossWrites})");
+                        crossPhaseOutcome = "Completed";
+                        crossPhaseDetails = $"SqlWrites={crossPhaseWrites}";
+                        notes.Add($"CrossTenantProbe=Completed(SqlWrites={crossPhaseWrites})");
                     }
+                }
+                else if (crossTenantRun.TimedOut)
+                {
+                    crossPhaseOutcome = "NotEvaluated";
+                    crossPhaseDetails = "Timeout";
+                }
+                else
+                {
+                    crossPhaseOutcome = "NotEvaluated";
+                    crossPhaseDetails = crossTenantRun.DiResolutionException is not null
+                        ? FormatRootException(crossTenantRun.DiResolutionException, config)
+                        : "DidNotReachHandler";
                 }
             }
 
-            // Compute canonical surface status (T11 / Z4)
-            bool delivery1SetupFailure = delivery1.DiResolutionException is not null
-                || IsDependencyOrTenantSetupException(delivery1.UnhandledException);
+            phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
+                "CrossTenantProbe",
+                crossPhaseOutcome,
+                crossPhaseReads,
+                crossPhaseWrites,
+                crossPhaseDetails));
+
+            // Compute canonical surface status (T11 / Z4 / A6)
             string status;
             if (anyPoisonCrash)
             {
@@ -516,12 +822,15 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             {
                 status = "Timeout";
             }
-            else if (delivery1.ReachedHandler && delivery1.UnhandledException is not null && totalSqlWrites == 0)
+            else if (delivery1.ReachedHandler && delivery1.UnhandledException is not null && validWrites == 0)
             {
                 status = "HandlerFailedBeforeBusinessLogic";
             }
-            else if (delivery1.ReachedHandler && (delivery1.UnhandledException is null || totalSqlWrites > 0))
+            else if (delivery1.ReachedHandler && (delivery1.UnhandledException is null || validWrites > 0))
             {
+                // Keep top-level Status = "ReachedHandler" for backward compatibility with existing suites;
+                // zero-write business-effect distinction is recorded in PhaseOutcomes ("CompletedNoBusinessEffect")
+                // and Notes ("BusinessEffect=NoSqlWrites").
                 status = "ReachedHandler";
             }
             else if (anyDiResolutionFailure)
@@ -537,6 +846,17 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 status = "NotEvaluated";
             }
 
+            // Separate ExceptionSummary: do not let an expected fail-closed AmbientFreePoisonPill DI failure
+            // pollute ExceptionSummary when ValidEvent succeeded cleanly.
+            bool validEventSucceededCleanly = delivery1.ReachedHandler
+                && delivery1.DiResolutionException is null
+                && delivery1.UnhandledException is null
+                && !delivery1.TimedOut;
+
+            string? effectiveExceptionSummary = validEventSucceededCleanly
+                ? (anyPoisonCrash ? poisonCrashExceptionSummary : null)
+                : (validEventExceptionSummary ?? poisonCrashExceptionSummary ?? firstNonAmbientExceptionSummary ?? ambientExceptionSummary);
+
             surfaceRecords.Add(new SecurityAsyncSurfaceRecord
             {
                 SurfaceKind = "EventConsumer",
@@ -547,8 +867,9 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 ProbesRun = consumerProbesRun,
                 ObservedSqlReads = totalSqlReads,
                 ObservedSqlWrites = totalSqlWrites,
-                ExceptionSummary = firstExceptionSummary,
-                Notes = notes.Count > 0 ? string.Join("; ", notes) : null
+                ExceptionSummary = effectiveExceptionSummary,
+                Notes = notes.Count > 0 ? string.Join("; ", notes) : null,
+                PhaseOutcomes = phaseOutcomes.AsReadOnly()
             });
         }
 
@@ -1385,7 +1706,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         string tenantId,
         string tenantIdentifier,
         Guid fixedId,
-        int depth = 0)
+        int depth = 0,
+        IReadOnlyDictionary<string, string>? seededEntityIds = null)
     {
         if (eventType.IsAbstract || eventType.IsInterface || depth > 2)
         {
@@ -1423,7 +1745,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                         tenantId,
                         tenantIdentifier,
                         fixedId,
-                        depth);
+                        depth,
+                        seededEntityIds);
                 }
 
                 instance = shortestCtor.Invoke(ctorArgs);
@@ -1443,7 +1766,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
                 try
                 {
-                    object? val = SynthesizeValue(prop.Name, prop.PropertyType, kind, tenantId, tenantIdentifier, fixedId, depth);
+                    object? val = SynthesizeValue(prop.Name, prop.PropertyType, kind, tenantId, tenantIdentifier, fixedId, depth, seededEntityIds);
                     if (val is not null)
                     {
                         prop.SetValue(instance, val);
@@ -1485,7 +1808,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         string tenantId,
         string tenantIdentifier,
         Guid fixedId,
-        int depth = 0)
+        int depth = 0,
+        IReadOnlyDictionary<string, string>? seededEntityIds = null)
     {
         Type effectiveType = Nullable.GetUnderlyingType(targetType) ?? targetType;
 
@@ -1528,6 +1852,11 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 return fixedId.ToString("D");
             }
 
+            if (TryResolveSeededEntityGuid(name, seededEntityIds, out Guid seededStringGuid))
+            {
+                return seededStringGuid.ToString("D");
+            }
+
             if (name.Contains("Code", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Number", StringComparison.OrdinalIgnoreCase)
                 || name.EndsWith("No", StringComparison.OrdinalIgnoreCase))
@@ -1545,6 +1874,12 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 && Guid.TryParse(tenantId, out Guid parsedTenantGuid))
             {
                 return parsedTenantGuid;
+            }
+
+            if (kind == PayloadKind.ValidSample
+                && TryResolveSeededEntityGuid(name, seededEntityIds, out Guid seededGuid))
+            {
+                return seededGuid;
             }
 
             return kind == PayloadKind.PoisonPill ? Guid.Empty : fixedId;
@@ -1604,10 +1939,171 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             && !typeof(System.Collections.IEnumerable).IsAssignableFrom(effectiveType)
             && !(effectiveType.Namespace?.StartsWith("System", StringComparison.Ordinal) ?? false))
         {
-            return SynthesizeEventInstance(effectiveType, kind, tenantId, tenantIdentifier, fixedId, depth + 1);
+            return SynthesizeEventInstance(effectiveType, kind, tenantId, tenantIdentifier, fixedId, depth + 1, seededEntityIds);
         }
 
         return targetType.IsValueType ? Activator.CreateInstance(targetType) : null;
+    }
+
+    private static IReadOnlyDictionary<string, string>? ResolveSeededEntityIds(SecurityScenarioContext context)
+    {
+        Dictionary<string, string> merged = new(StringComparer.OrdinalIgnoreCase);
+
+        if (context.SeededEntityIds is { Count: > 0 })
+        {
+            foreach (KeyValuePair<string, string> kv in context.SeededEntityIds)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                {
+                    merged[kv.Key] = kv.Value;
+                }
+            }
+        }
+
+        MergePropertySeededIds(context.HostContext.Properties, EnterpriseSeededEntityIdsPropertyKey, merged);
+        MergePropertySeededIds(context.HostContext.Properties, SeededEntityIdsPropertyKey, merged);
+
+        return merged.Count > 0 ? merged : null;
+    }
+
+    private static void MergePropertySeededIds(
+        IDictionary<string, object?> properties,
+        string propertyKey,
+        Dictionary<string, string> target)
+    {
+        if (!properties.TryGetValue(propertyKey, out object? raw)
+            || raw is not IEnumerable<KeyValuePair<string, string>> entries)
+        {
+            return;
+        }
+
+        foreach (KeyValuePair<string, string> kv in entries)
+        {
+            if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+            {
+                target[kv.Key] = kv.Value;
+            }
+        }
+    }
+
+    private static bool TryResolveSeededEntityGuid(
+        string propertyName,
+        IReadOnlyDictionary<string, string>? seededEntityIds,
+        out Guid seededGuid)
+    {
+        seededGuid = Guid.Empty;
+        if (seededEntityIds is null
+            || seededEntityIds.Count == 0
+            || string.IsNullOrWhiteSpace(propertyName)
+            || !propertyName.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Length <= 2
+            || IsMessageIdentityProperty(propertyName))
+        {
+            return false;
+        }
+
+        string rawStem = propertyName[..^2];
+        string normalizedStem = NormalizeEntityStem(rawStem);
+        if (string.IsNullOrEmpty(normalizedStem))
+        {
+            return false;
+        }
+
+        string singularStem = SingularizeStem(normalizedStem);
+
+        foreach (KeyValuePair<string, string> kv in seededEntityIds)
+        {
+            if (!Guid.TryParse(kv.Value, out Guid candidate) || candidate == Guid.Empty)
+            {
+                continue;
+            }
+
+            if (KeyMatchesEntityStem(kv.Key, normalizedStem, singularStem))
+            {
+                seededGuid = candidate;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsMessageIdentityProperty(string propertyName)
+    {
+        return string.Equals(propertyName, "EventId", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propertyName, "MessageId", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propertyName, "CorrelationId", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propertyName, "CausationId", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propertyName, "TenantId", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool KeyMatchesEntityStem(string key, string normalizedStem, string singularStem)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return false;
+        }
+
+        string[] segments = key.Split(['/', ' ', ':'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (string segment in segments)
+        {
+            if (segment.StartsWith('{') || segment.Equals("api", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string candidate = segment;
+            if (candidate.EndsWith("Id", StringComparison.OrdinalIgnoreCase) && candidate.Length > 2)
+            {
+                candidate = candidate[..^2];
+            }
+
+            string normalizedKey = NormalizeEntityStem(candidate);
+            if (string.IsNullOrEmpty(normalizedKey))
+            {
+                continue;
+            }
+
+            string singularKey = SingularizeStem(normalizedKey);
+            if (string.Equals(normalizedKey, normalizedStem, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(singularKey, singularStem, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(normalizedKey, singularStem, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(singularKey, normalizedStem, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string NormalizeEntityStem(string value)
+    {
+        StringBuilder sb = new(value.Length);
+        foreach (char c in value)
+        {
+            if (char.IsLetterOrDigit(c))
+            {
+                sb.Append(char.ToLowerInvariant(c));
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static string SingularizeStem(string normalized)
+    {
+        if (normalized.Length > 3 && normalized.EndsWith("ies", StringComparison.Ordinal))
+        {
+            return normalized[..^3] + "y";
+        }
+
+        if (normalized.Length > 2 && normalized.EndsWith('s') && !normalized.EndsWith("ss", StringComparison.Ordinal))
+        {
+            return normalized[..^1];
+        }
+
+        return normalized;
     }
 
     private static DateTime SynthesizeOrderedUtcTimestamp(string propertyName, DateTime anchorUtc)

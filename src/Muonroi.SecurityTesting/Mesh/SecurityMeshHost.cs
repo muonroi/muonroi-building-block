@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Net.Http.Headers;
+using Microsoft.AspNetCore.Builder;
 using Muonroi.SecurityTesting.Hosting;
 using Muonroi.SecurityTesting.Options;
 
@@ -13,11 +15,13 @@ namespace Muonroi.SecurityTesting.Mesh;
 /// <param name="RequestUri">Outbound request URI sent by the calling service.</param>
 /// <param name="HadAuthorizationHeader">Whether the outbound request carried an <c>Authorization</c> header.</param>
 /// <param name="TenantHeaderValue">Value of the inspected tenant header (for example <c>X-Tenant-Id</c>), if present.</param>
-/// <param name="StatusCode">HTTP status code returned by the downstream service.</param>
+/// <param name="StatusCode">HTTP status code returned by the downstream service, or <c>0</c> when the hop threw or timed out.</param>
 /// <param name="GrpcStatus">Optional HTTP/2 <c>grpc-status</c> trailer or header value when the hop was a gRPC call.</param>
 /// <param name="TimestampUtc">UTC timestamp when the cross-service hop completed.</param>
 /// <param name="CorrelationId">Optional trace/correlation identifier carried on the request or response.</param>
 /// <param name="IsVirtualized"><see langword="false"/> when served by a real in-process peer service; <see langword="true"/> when served by a synthetic stub.</param>
+/// <param name="ExceptionSummary">Optional sanitized exception summary when the hop failed or timed out.</param>
+/// <param name="ElapsedMs">Optional round-trip latency in milliseconds.</param>
 public sealed record MeshHttpCallRecord(
     string SourceService,
     string TargetService,
@@ -29,7 +33,9 @@ public sealed record MeshHttpCallRecord(
     string? GrpcStatus = null,
     DateTimeOffset TimestampUtc = default,
     string? CorrelationId = null,
-    bool IsVirtualized = false);
+    bool IsVirtualized = false,
+    string? ExceptionSummary = null,
+    long? ElapsedMs = null);
 
 /// <summary>
 /// Represents an integration or domain event envelope routed through <see cref="InMemoryMeshEventBridge"/>.
@@ -239,6 +245,7 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
     private readonly Dictionary<string, List<MeshHttpRouteEntry>> _routesBySource = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<MeshHttpCallRecord> _recordedCalls = [];
     private readonly AsyncLocal<string?> _activeTenantHeaderName = new();
+    private readonly AsyncLocal<string?> _activeCorrelationId = new();
     private readonly ILogger<SecurityMeshHost> _logger;
     private bool _disposed;
 
@@ -278,11 +285,13 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
     /// <param name="serviceName">Unique logical service identifier (for example <c>orders</c> or <c>billing</c>).</param>
     /// <param name="configureOptions">Optional callback to customize <see cref="MuonroiSecurityTestOptions"/> for this service.</param>
     /// <param name="configureServices">Optional callback to register or override test services in this service's DI container.</param>
+    /// <param name="seedPeerAsync">Optional asynchronous seeding hook invoked automatically before <see cref="RunDeepAuditAsync"/> runs.</param>
     /// <returns>This <see cref="SecurityMeshHost"/> instance for fluent chaining.</returns>
     public SecurityMeshHost AddService<TEntryPoint>(
         string serviceName,
         Action<MuonroiSecurityTestOptions>? configureOptions = null,
-        Action<IServiceCollection>? configureServices = null)
+        Action<IServiceCollection>? configureServices = null,
+        Func<IServiceProvider, CancellationToken, Task>? seedPeerAsync = null)
         where TEntryPoint : class
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -292,6 +301,7 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         configureOptions?.Invoke(options);
 
         MeshHttpMessageHandlerBuilderFilter meshFilter = new(serviceName, this);
+        MeshCorrelationStartupFilter correlationFilter = new(this);
 
         MuonroiSecurityWebAppFactory<TEntryPoint> factory = new(
             options,
@@ -300,11 +310,12 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 // Insert before SandboxHttpMessageHandlerBuilderFilter so matching mesh routes are handled in-memory
                 // before non-mesh external calls fall through to virtual gRPC or the outbound sandbox interceptor.
                 RegisterMeshFilterAtHead(services, meshFilter);
+                services.AddSingleton<IStartupFilter>(correlationFilter);
                 services.TryAddSingleton(EventBridge);
                 configureServices?.Invoke(services);
             });
 
-        MeshServiceHost<TEntryPoint> host = new(factory);
+        MeshServiceHost<TEntryPoint> host = new(factory, seedPeerAsync, _logger);
 
         lock (_sync)
         {
@@ -407,6 +418,38 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
+    /// Seeds state or database records inside the in-process microservice registered under <paramref name="serviceName"/>
+    /// by lazily starting its host, resolving its root <see cref="IServiceProvider"/>, and invoking <paramref name="seeder"/>.
+    /// </summary>
+    /// <param name="serviceName">Logical name of the registered service.</param>
+    /// <param name="seeder">Asynchronous seeding delegate receiving the service's root <see cref="IServiceProvider"/>.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    public async Task SeedServiceAsync(
+        string serviceName,
+        Func<IServiceProvider, CancellationToken, Task> seeder,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(serviceName);
+        ArgumentNullException.ThrowIfNull(seeder);
+
+        IServiceProvider serviceProvider = GetServiceProvider(serviceName);
+        try
+        {
+            await seeder(serviceProvider, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "[SecurityMeshHost] SeedServiceAsync failed for service '{ServiceName}': {Message}",
+                serviceName,
+                ex.Message);
+            throw;
+        }
+    }
+
+    /// <summary>
     /// Creates an <see cref="IServiceCollection"/> configurator that registers in-memory mesh HTTP and HTTP/2 gRPC
     /// routing for outbound calls originating from <paramref name="sourceService"/>, enabling standalone
     /// <see cref="AspNetSecurityAudit.RunDeepSimulationAsync{TEntryPoint}"/> runs to call real peer services hosted
@@ -420,10 +463,12 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceService);
 
         MeshHttpMessageHandlerBuilderFilter meshFilter = new(sourceService, this);
+        MeshCorrelationStartupFilter correlationFilter = new(this);
         return services =>
         {
             ArgumentNullException.ThrowIfNull(services);
             RegisterMeshFilterAtHead(services, meshFilter);
+            services.AddSingleton<IStartupFilter>(correlationFilter);
             services.TryAddSingleton(EventBridge);
         };
     }
@@ -445,6 +490,20 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(serviceName);
 
         IMeshServiceHost host = GetServiceHost(serviceName);
+
+        List<(string Name, IMeshServiceHost Host)> orderedHosts;
+        lock (_sync)
+        {
+            orderedHosts = _services
+                .OrderBy(kv => string.Equals(kv.Key, serviceName, StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                .Select(static kv => (kv.Key, kv.Value))
+                .ToList();
+        }
+
+        foreach ((string peerName, IMeshServiceHost peerHost) in orderedHosts)
+        {
+            await peerHost.EnsureSeededAsync(peerName, cancellationToken).ConfigureAwait(false);
+        }
 
         int startIndex;
         lock (_sync)
@@ -470,7 +529,9 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 hop.GrpcStatus,
                 hop.TimestampUtc,
                 hop.CorrelationId,
-                hop.IsVirtualized))
+                hop.IsVirtualized,
+                hop.ExceptionSummary,
+                hop.ElapsedMs))
             .ToList();
 
         report.MeshCrossServiceCalls = report.MeshCrossServiceCalls.Count > 0
@@ -788,10 +849,18 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
 
         Uri originalUri = outboundRequest.RequestUri ?? new Uri("http://localhost/");
         Uri targetUri = new(targetHost.BaseAddress, originalUri.PathAndQuery);
+        string sanitizedUri = SanitizeRequestUri(originalUri);
 
         bool hadAuthorization = outboundRequest.Headers.Authorization is not null
             || outboundRequest.Headers.Contains("Authorization");
         string? tenantHeaderValue = TryExtractHeaderValue(outboundRequest, tenantHeaderName);
+
+        string correlationId = TryExtractHeaderValue(outboundRequest, "X-Correlation-Id")
+            ?? TryExtractHeaderValue(outboundRequest, "traceparent")
+            ?? TryExtractHeaderValue(outboundRequest, "X-Request-Id")
+            ?? _activeCorrelationId.Value
+            ?? Activity.Current?.Id
+            ?? Guid.NewGuid().ToString("N");
 
         using HttpRequestMessage forwardedRequest = await CloneRequestAsync(
                 outboundRequest,
@@ -799,44 +868,113 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 cancellationToken)
             .ConfigureAwait(false);
 
-        using HttpClient targetClient = targetHost.CreateClient();
-        using HttpResponseMessage targetResponse = await targetClient
-            .SendAsync(forwardedRequest, cancellationToken)
-            .ConfigureAwait(false);
-
-        HttpResponseMessage bufferedResponse = await CloneResponseAsync(
-                targetResponse,
-                outboundRequest,
-                cancellationToken)
-            .ConfigureAwait(false);
-
-        string? grpcStatus = TryExtractResponseHeaderValue(bufferedResponse, "grpc-status");
-        string? correlationId = TryExtractHeaderValue(outboundRequest, "traceparent")
-            ?? TryExtractHeaderValue(outboundRequest, "X-Correlation-Id")
-            ?? TryExtractHeaderValue(outboundRequest, "X-Request-Id")
-            ?? TryExtractResponseHeaderValue(bufferedResponse, "X-Correlation-Id")
-            ?? TryExtractResponseHeaderValue(bufferedResponse, "X-Request-Id");
-        string sanitizedUri = SanitizeRequestUri(originalUri);
-
-        MeshHttpCallRecord record = new(
-            sourceService,
-            targetService,
-            outboundRequest.Method.Method,
-            sanitizedUri,
-            hadAuthorization,
-            tenantHeaderValue,
-            (int)bufferedResponse.StatusCode,
-            grpcStatus,
-            DateTimeOffset.UtcNow,
-            correlationId,
-            IsVirtualized: false);
-
-        lock (_sync)
+        if (!forwardedRequest.Headers.Contains("X-Correlation-Id"))
         {
-            _recordedCalls.Add(record);
+            forwardedRequest.Headers.TryAddWithoutValidation("X-Correlation-Id", correlationId);
         }
 
-        return bufferedResponse;
+        Stopwatch sw = Stopwatch.StartNew();
+        try
+        {
+            using HttpClient targetClient = targetHost.CreateClient();
+            using HttpResponseMessage targetResponse = await targetClient
+                .SendAsync(forwardedRequest, cancellationToken)
+                .ConfigureAwait(false);
+
+            HttpResponseMessage bufferedResponse = await CloneResponseAsync(
+                    targetResponse,
+                    outboundRequest,
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            sw.Stop();
+
+            string? grpcStatus = TryExtractResponseHeaderValue(bufferedResponse, "grpc-status");
+            string effectiveCorrelationId = TryExtractHeaderValue(outboundRequest, "X-Correlation-Id")
+                ?? TryExtractHeaderValue(outboundRequest, "traceparent")
+                ?? TryExtractHeaderValue(outboundRequest, "X-Request-Id")
+                ?? TryExtractResponseHeaderValue(bufferedResponse, "X-Correlation-Id")
+                ?? TryExtractResponseHeaderValue(bufferedResponse, "X-Request-Id")
+                ?? correlationId;
+
+            MeshHttpCallRecord record = new(
+                sourceService,
+                targetService,
+                outboundRequest.Method.Method,
+                sanitizedUri,
+                hadAuthorization,
+                tenantHeaderValue,
+                (int)bufferedResponse.StatusCode,
+                grpcStatus,
+                DateTimeOffset.UtcNow,
+                effectiveCorrelationId,
+                IsVirtualized: false,
+                ExceptionSummary: null,
+                ElapsedMs: sw.ElapsedMilliseconds);
+
+            lock (_sync)
+            {
+                _recordedCalls.Add(record);
+            }
+
+            return bufferedResponse;
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+
+            string exceptionSummary = $"{ex.GetType().Name}: {Truncate(ex.Message, 200)}";
+            _logger.LogWarning(
+                ex,
+                "[SecurityMeshHost] Cross-service hop '{SourceService}' -> '{TargetService}' ({Method} {RequestUri}, CorrelationId={CorrelationId}) failed after {ElapsedMs}ms: {ExceptionSummary}",
+                sourceService,
+                targetService,
+                outboundRequest.Method.Method,
+                sanitizedUri,
+                correlationId,
+                sw.ElapsedMilliseconds,
+                exceptionSummary);
+
+            MeshHttpCallRecord failureRecord = new(
+                sourceService,
+                targetService,
+                outboundRequest.Method.Method,
+                sanitizedUri,
+                hadAuthorization,
+                tenantHeaderValue,
+                StatusCode: 0,
+                GrpcStatus: null,
+                TimestampUtc: DateTimeOffset.UtcNow,
+                CorrelationId: correlationId,
+                IsVirtualized: false,
+                ExceptionSummary: exceptionSummary,
+                ElapsedMs: sw.ElapsedMilliseconds);
+
+            lock (_sync)
+            {
+                _recordedCalls.Add(failureRecord);
+            }
+
+            throw;
+        }
+    }
+
+    private static string Truncate(string? value, int maxLength)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        string normalized = value.ReplaceLineEndings(" ").Trim();
+        if (normalized.Length <= maxLength)
+        {
+            return normalized;
+        }
+
+        return maxLength > 3
+            ? string.Concat(normalized.AsSpan(0, maxLength - 3), "...")
+            : normalized[..maxLength];
     }
 
     internal static string SanitizeRequestUri(Uri uri)
@@ -1198,6 +1336,61 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         }
     }
 
+    private sealed class MeshCorrelationStartupFilter(SecurityMeshHost meshHost) : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next)
+        {
+            ArgumentNullException.ThrowIfNull(next);
+
+            return app =>
+            {
+                app.Use(async (context, nextMiddleware) =>
+                {
+                    string? previous = meshHost._activeCorrelationId.Value;
+                    string? inboundCorrelation = TryExtractInboundCorrelationId(context);
+                    if (!string.IsNullOrWhiteSpace(inboundCorrelation))
+                    {
+                        meshHost._activeCorrelationId.Value = inboundCorrelation;
+                    }
+
+                    try
+                    {
+                        await nextMiddleware().ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        meshHost._activeCorrelationId.Value = previous;
+                    }
+                });
+
+                next(app);
+            };
+        }
+
+        private static string? TryExtractInboundCorrelationId(HttpContext context)
+        {
+            if (context.Request.Headers.TryGetValue("X-Correlation-Id", out Microsoft.Extensions.Primitives.StringValues corr)
+                && !string.IsNullOrWhiteSpace(corr.ToString()))
+            {
+                return corr.ToString();
+            }
+
+            if (context.Request.Headers.TryGetValue("traceparent", out Microsoft.Extensions.Primitives.StringValues tp)
+                && !string.IsNullOrWhiteSpace(tp.ToString()))
+            {
+                return tp.ToString();
+            }
+
+            if (context.Request.Headers.TryGetValue("X-Request-Id", out Microsoft.Extensions.Primitives.StringValues reqId)
+                && !string.IsNullOrWhiteSpace(reqId.ToString()))
+            {
+                return reqId.ToString();
+            }
+
+            return Activity.Current?.Id;
+        }
+    }
+
     private interface IMeshServiceHost : IAsyncDisposable, IDisposable
     {
         Uri BaseAddress { get; }
@@ -1206,18 +1399,61 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
 
         HttpClient CreateClient();
 
+        Task EnsureSeededAsync(string serviceName, CancellationToken cancellationToken);
+
         Task<MSecurityAuditReport> RunDeepAuditAsync(CancellationToken cancellationToken);
     }
 
     private sealed class MeshServiceHost<TEntryPoint>(
-        MuonroiSecurityWebAppFactory<TEntryPoint> factory) : IMeshServiceHost
+        MuonroiSecurityWebAppFactory<TEntryPoint> factory,
+        Func<IServiceProvider, CancellationToken, Task>? seedPeerAsync,
+        ILogger<SecurityMeshHost> logger) : IMeshServiceHost
         where TEntryPoint : class
     {
+        private readonly SemaphoreSlim _seedLock = new(1, 1);
+        private bool _seeded;
+
         public Uri BaseAddress => factory.ClientOptions.BaseAddress;
 
         public IServiceProvider Services => factory.Services;
 
         public HttpClient CreateClient() => factory.CreateSecurityClient();
+
+        public async Task EnsureSeededAsync(string serviceName, CancellationToken cancellationToken)
+        {
+            if (seedPeerAsync is null || _seeded)
+            {
+                return;
+            }
+
+            await _seedLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (_seeded)
+                {
+                    return;
+                }
+
+                try
+                {
+                    await seedPeerAsync(factory.Services, cancellationToken).ConfigureAwait(false);
+                    _seeded = true;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(
+                        ex,
+                        "[SecurityMeshHost] Registered seedPeerAsync hook failed for service '{ServiceName}': {Message}",
+                        serviceName,
+                        ex.Message);
+                    throw;
+                }
+            }
+            finally
+            {
+                _seedLock.Release();
+            }
+        }
 
         public Task<MSecurityAuditReport> RunDeepAuditAsync(CancellationToken cancellationToken)
         {
@@ -1231,8 +1467,16 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
             return orchestrator.RunAuditAsync(factory, factory.SecurityOptions, cancellationToken);
         }
 
-        public void Dispose() => factory.Dispose();
+        public void Dispose()
+        {
+            _seedLock.Dispose();
+            factory.Dispose();
+        }
 
-        public ValueTask DisposeAsync() => factory.DisposeAsync();
+        public async ValueTask DisposeAsync()
+        {
+            _seedLock.Dispose();
+            await factory.DisposeAsync().ConfigureAwait(false);
+        }
     }
 }

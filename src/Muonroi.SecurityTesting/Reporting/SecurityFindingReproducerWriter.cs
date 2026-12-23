@@ -213,6 +213,11 @@ public sealed class SecurityFindingReproducerWriter
                 sb.AppendLine(spec.JsonBody);
             }
 
+            if (!string.IsNullOrWhiteSpace(spec.FollowUpHttpComment))
+            {
+                sb.AppendLine(spec.FollowUpHttpComment);
+            }
+
             sb.AppendLine();
         }
 
@@ -352,6 +357,11 @@ public sealed class SecurityFindingReproducerWriter
             if (!string.IsNullOrEmpty(spec.JsonBody))
             {
                 sb.Append(" \\\n  -d ").Append(EscapeBashSingleQuoted(spec.JsonBody));
+            }
+
+            if (!string.IsNullOrWhiteSpace(spec.FollowUpCurlComment))
+            {
+                sb.Append('\n').Append(spec.FollowUpCurlComment);
             }
 
             sb.Append("\n\n");
@@ -679,6 +689,11 @@ public sealed class SecurityFindingReproducerWriter
             singleHttp.AppendLine(spec.JsonBody);
         }
 
+        if (!string.IsNullOrWhiteSpace(spec.FollowUpHttpComment))
+        {
+            singleHttp.AppendLine(spec.FollowUpHttpComment);
+        }
+
         StringBuilder singleCurl = new();
         if (!string.IsNullOrWhiteSpace(spec.MultipartFileName))
         {
@@ -708,6 +723,11 @@ public sealed class SecurityFindingReproducerWriter
             {
                 singleCurl.Append(" \\\n  -d '").Append(EscapeSingleQuotes(spec.JsonBody)).Append('\'');
             }
+        }
+
+        if (!string.IsNullOrWhiteSpace(spec.FollowUpCurlComment))
+        {
+            singleCurl.Append('\n').Append(spec.FollowUpCurlComment);
         }
 
         return new ReproducerCardModel(
@@ -866,10 +886,26 @@ public sealed class SecurityFindingReproducerWriter
         }
         else if (hasBody)
         {
-            body = TryExtractEvidencePayload(finding, evidence) ?? BuildSampleJsonBody(finding, endpoint);
+            body = TryExtractEvidencePayload(finding, evidence) ?? BuildSampleJsonBody(finding, endpoint, method);
         }
 
-        return new ReproducerRequestSpec(method, url, headers, body, personaLabel, multipartFieldName, multipartFileName);
+        (string? followUpHttpComment, string? followUpCurlComment) = BuildMsec003TruncationFollowUpComments(
+            finding,
+            endpoint,
+            method,
+            url,
+            evidence);
+
+        return new ReproducerRequestSpec(
+            method,
+            url,
+            headers,
+            body,
+            personaLabel,
+            multipartFieldName,
+            multipartFileName,
+            followUpHttpComment,
+            followUpCurlComment);
     }
 
     private static string? ExtractEvidenceToken(string evidence, string keyPrefix)
@@ -1401,7 +1437,10 @@ public sealed class SecurityFindingReproducerWriter
         });
     }
 
-    private static string BuildSampleJsonBody(MSecurityFinding finding, MApiSecurityEndpointNode? endpoint)
+    private static string BuildSampleJsonBody(
+        MSecurityFinding finding,
+        MApiSecurityEndpointNode? endpoint,
+        string method)
     {
         if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC104, StringComparison.OrdinalIgnoreCase))
         {
@@ -1423,6 +1462,12 @@ public sealed class SecurityFindingReproducerWriter
             return "{\"items\":[1,2,3]}";
         }
 
+        bool isMsec003Post = string.Equals(finding.RuleId, MSecurityRuleIds.MSEC003, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase);
+        string? msec003TargetProp = isMsec003Post
+            ? ResolveMsec003PropertyName(finding, endpoint, finding.Evidence ?? string.Empty)
+            : null;
+
         string baseJson = "{}";
         IReadOnlyList<MFieldConstraintDescriptor>? fields = endpoint?.ValidationAndStorage?.FieldConstraints;
         if (fields is not null && fields.Count > 0)
@@ -1442,6 +1487,24 @@ public sealed class SecurityFindingReproducerWriter
                 if (samplePayload.ContainsKey(jsonName))
                 {
                     continue;
+                }
+
+                // Y2: On POST MSEC003 reproducers, avoid hardcoding a static client-supplied 'id' UUID
+                // (00000000-0000-0000-0000-000000000001) that triggers primary-key collisions on repeat runs.
+                if (isMsec003Post
+                    && string.Equals(field.FieldPath, "Id", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(field.FieldPath, msec003TargetProp, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!field.IsNotEmpty && !field.IsNotNull)
+                    {
+                        continue;
+                    }
+
+                    if ((field.TypeName ?? string.Empty).Contains("Guid", StringComparison.OrdinalIgnoreCase))
+                    {
+                        samplePayload[jsonName] = Guid.NewGuid().ToString("D");
+                        continue;
+                    }
                 }
 
                 (FieldRangeRole role, string stem) = ClassifyFieldRangeRole(field.FieldPath);
@@ -2639,6 +2702,45 @@ public sealed class SecurityFindingReproducerWriter
         string PersonaLabel,
         bool IsMultiStep);
 
+    private static (string? HttpComment, string? CurlComment) BuildMsec003TruncationFollowUpComments(
+        MSecurityFinding finding,
+        MApiSecurityEndpointNode? endpoint,
+        string method,
+        string url,
+        string evidence)
+    {
+        if (!string.Equals(finding.RuleId, MSecurityRuleIds.MSEC003, StringComparison.OrdinalIgnoreCase)
+            || !BodyHttpMethods.Contains(method))
+        {
+            return (null, null);
+        }
+
+        string? rawDbMaxLength = ExtractEvidenceToken(evidence, "DbMaxLength=");
+        bool hasDbMaxLength = int.TryParse(rawDbMaxLength, NumberStyles.Integer, CultureInfo.InvariantCulture, out int dbMaxLength)
+            && dbMaxLength > 0;
+        bool isTruncationFinding = hasDbMaxLength
+            || evidence.Contains("DomainTruncationDetected=True", StringComparison.OrdinalIgnoreCase)
+            || (finding.Message?.Contains("truncat", StringComparison.OrdinalIgnoreCase) ?? false);
+
+        if (!isTruncationFinding)
+        {
+            return (null, null);
+        }
+
+        string? propName = ResolveMsec003PropertyName(finding, endpoint, evidence);
+        string fieldLabel = !string.IsNullOrWhiteSpace(propName) ? ToCamelCase(propName) : "target field";
+        string followUpUrl = string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
+            ? $"{url.TrimEnd('/')}/<created-id>"
+            : url;
+        string limitClause = hasDbMaxLength
+            ? $"truncated to {dbMaxLength.ToString(CultureInfo.InvariantCulture)} chars (DB column max length)"
+            : "silently truncated in storage";
+
+        string httpComment = $"# Follow-up verification: GET {followUpUrl} and inspect '{fieldLabel}' to observe persisted value {limitClause}.";
+        string curlComment = $"# Follow-up verification: curl -i -X GET {EscapeBashSingleQuoted(followUpUrl)}  # inspect '{fieldLabel}' to observe value {limitClause}";
+        return (httpComment, curlComment);
+    }
+
     private sealed record ReproducerRequestSpec(
         string Method,
         string Url,
@@ -2646,5 +2748,7 @@ public sealed class SecurityFindingReproducerWriter
         string? JsonBody,
         string PersonaLabel = "AuthorizedOwner",
         string? MultipartFieldName = null,
-        string? MultipartFileName = null);
+        string? MultipartFileName = null,
+        string? FollowUpHttpComment = null,
+        string? FollowUpCurlComment = null);
 }

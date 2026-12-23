@@ -303,8 +303,9 @@ public sealed class Wave16ReproducerAndCoverageTests
 
         coverage.EventConsumersDiscovered.Should().Be(4);
         coverage.EventConsumersCompleted.Should().Be(2);
-        coverage.EventConsumersReachedHandler.Should().Be(2);
+        coverage.EventConsumersReachedHandler.Should().Be(3);
         coverage.EventConsumersFailedBeforeBusinessLogic.Should().Be(1);
+        coverage.EventConsumersInvalidSetup.Should().Be(1);
 
         // 3 MSEC103 oracles (2 Pass + 1 NotEvaluated) + 1 unsuppressed MSEC103 finding not in oracles = 4 total, 3 evaluated
         coverage.BolaProbesTotal.Should().Be(4);

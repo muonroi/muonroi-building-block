@@ -30,6 +30,8 @@ public sealed class SecurityAuditOrchestrator
     private const string FlowTranscriptsPropertyKey = "Muonroi.SecurityTesting.FlowTranscripts";
     private const string SignalRSurfaceRecordsPropertyKey = "Muonroi.SecurityTesting.SignalRSurfaceRecords";
     private const string EnvironmentHealthGapsPropertyKey = "Muonroi.SecurityTesting.EnvironmentHealthGaps";
+    private const string AuditOutputDirectoryPropertyKey = "Muonroi.SecurityTesting.AuditOutputDirectory";
+    private const string StartupReadinessStatusPropertyKey = "Muonroi.SecurityTesting.StartupReadinessStatus";
 
     private static readonly JsonSerializerOptions GraphJsonOptions = new()
     {
@@ -112,6 +114,18 @@ public sealed class SecurityAuditOrchestrator
             hostContext.Properties[AuthAdapterPropertyKey] = effectiveOptions.AuthAdapter;
         }
 
+        // A8: Propagate resolved audit output directory to hostContext.Properties before Enterprise plugin or evidence sealing.
+        if (!hostContext.Properties.TryGetValue(AuditOutputDirectoryPropertyKey, out object? existingAuditDir)
+            || existingAuditDir is not string existingDirStr
+            || string.IsNullOrWhiteSpace(existingDirStr))
+        {
+            string? resolvedAuditDir = ResolveAuditOutputDirectory(effectiveOptions);
+            if (!string.IsNullOrWhiteSpace(resolvedAuditDir))
+            {
+                hostContext.Properties[AuditOutputDirectoryPropertyKey] = resolvedAuditDir;
+            }
+        }
+
         // 1. Extract 5-layer security anatomy graph
         MApiSecurityGraph graph = _scanner is ApiAnatomyScanner concreteScanner
             ? concreteScanner.Scan(hostContext.Services, effectiveOptions)
@@ -163,12 +177,15 @@ public sealed class SecurityAuditOrchestrator
         int personaProbesExecuted = 0;
         int iastProbesExecuted = 0;
         int enterpriseBusinessLogicProbes = 0;
+        int preEnterpriseConsumerProbes = 0;
+        bool eventConsumerSimulationExecuted = false;
         string? evidencePackPath = null;
         string? evidencePackSha256 = null;
         bool enterpriseActive = false;
         List<string> unsupportedPersonas = [];
         List<string> skippedRoleGatedEndpoints = [];
         List<SecurityOracleVerificationRecord> oracleVerifications = [];
+        List<SecurityAsyncSurfaceRecord> asyncSurfaceRecords = [];
 
         ISecuritySuiteEnterprisePlugin? enterprisePlugin = null;
         if (effectiveOptions.EnableEnterprisePluginIfRegistered)
@@ -176,6 +193,21 @@ public sealed class SecurityAuditOrchestrator
             enterprisePlugin = hostContext.Services.GetService<ISecuritySuiteEnterprisePlugin>();
             if (enterprisePlugin is not null)
             {
+                // A4: Run EventConsumerSecuritySimulationModule BEFORE Enterprise BOLA so consumer-persisted SQL rows
+                // are present in the database before stateful BOLA/BFLA probes execute (deduplicated in Phase 8).
+                if (effectiveOptions.EnableEventConsumerSimulation)
+                {
+                    eventConsumerSimulationExecuted = true;
+                    preEnterpriseConsumerProbes = await ExecutePreEnterpriseEventConsumerSimulationAsync(
+                            hostContext,
+                            graph,
+                            effectiveOptions,
+                            allFindings,
+                            asyncSurfaceRecords,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
                 enterpriseActive = true;
                 _logger.LogInformation(
                     "[SecurityAuditOrchestrator] Executing Enterprise security plugin {PluginType}.",
@@ -217,7 +249,7 @@ public sealed class SecurityAuditOrchestrator
                 cancellationToken)
             .ConfigureAwait(false);
 
-        int businessLogicProbesExecuted = enterpriseBusinessLogicProbes + ossScenarioProbes;
+        int businessLogicProbesExecuted = enterpriseBusinessLogicProbes + preEnterpriseConsumerProbes + ossScenarioProbes;
 
         // 7. Pluggable IAST Sink Probes (custom probes, DI-registered probes, and built-in OSS sink probes MSEC111-MSEC113)
         int ossIastProbes = await ExecuteIastProbesAsync(
@@ -233,7 +265,6 @@ public sealed class SecurityAuditOrchestrator
         // 8. Deep Runtime Simulation (DI integrity, middleware lifecycle, combinatorial flows, inside-out oracle, custom modules)
         int simulationFlowChainsExecuted = 0;
         IReadOnlyList<SecurityFlowTranscript> flowTranscripts = [];
-        List<SecurityAsyncSurfaceRecord> asyncSurfaceRecords = [];
         if (effectiveOptions.EnableDeepRuntimeSimulation)
         {
             (
@@ -246,6 +277,7 @@ public sealed class SecurityAuditOrchestrator
                     graph,
                     effectiveOptions,
                     allFindings,
+                    skipEventConsumerSimulation: eventConsumerSimulationExecuted,
                     cancellationToken)
                 .ConfigureAwait(false);
 
@@ -322,6 +354,12 @@ public sealed class SecurityAuditOrchestrator
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList()
                 : [];
+        string? startupReadinessStatus =
+            hostContext.Properties.TryGetValue(StartupReadinessStatusPropertyKey, out object? rawReadinessStatus)
+            && rawReadinessStatus is string readinessString
+            && !string.IsNullOrWhiteSpace(readinessString)
+                ? readinessString
+                : null;
 
         MSecurityAuditReport report = new()
         {
@@ -336,7 +374,8 @@ public sealed class SecurityAuditOrchestrator
             RuntimeProvenance = runtimeProvenance,
             OracleVerifications = oracleVerifications.AsReadOnly(),
             FinalGraphSha256 = finalGraphSha256,
-            EnvironmentHealthGaps = environmentHealthGaps
+            EnvironmentHealthGaps = environmentHealthGaps,
+            StartupReadinessStatus = startupReadinessStatus
         };
 
         // 8b. Finalize Enterprise compliance evidence pack post-consolidation so it seals final findings,
@@ -602,6 +641,99 @@ public sealed class SecurityAuditOrchestrator
         return totalProbesExecuted;
     }
 
+    private static string? ResolveAuditOutputDirectory(MuonroiSecurityTestOptions options)
+    {
+        if (!string.IsNullOrWhiteSpace(options.ReproducerOutputDirectory))
+        {
+            string full = Path.GetFullPath(options.ReproducerOutputDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return Path.GetDirectoryName(full) ?? full;
+        }
+
+        if (!string.IsNullOrWhiteSpace(options.SimulationCheckpointOutputPath))
+        {
+            return Path.GetDirectoryName(Path.GetFullPath(options.SimulationCheckpointOutputPath));
+        }
+
+        if (!string.IsNullOrWhiteSpace(options.HtmlReportOutputPath))
+        {
+            return Path.GetDirectoryName(Path.GetFullPath(options.HtmlReportOutputPath));
+        }
+
+        if (!string.IsNullOrWhiteSpace(options.SarifOutputPath))
+        {
+            return Path.GetDirectoryName(Path.GetFullPath(options.SarifOutputPath));
+        }
+
+        if (!string.IsNullOrWhiteSpace(options.GraphOutputPath))
+        {
+            return Path.GetDirectoryName(Path.GetFullPath(options.GraphOutputPath));
+        }
+
+        return null;
+    }
+
+    private async Task<int> ExecutePreEnterpriseEventConsumerSimulationAsync(
+        ISecurityTestHostContext hostContext,
+        MApiSecurityGraph graph,
+        MuonroiSecurityTestOptions effectiveOptions,
+        List<MSecurityFinding> allFindings,
+        List<SecurityAsyncSurfaceRecord> asyncSurfaceRecords,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyDictionary<string, string> seededEntityIds =
+            hostContext.Properties.TryGetValue(SeededEntityIdsPropertyKey, out object? rawSeeded)
+            && rawSeeded is IReadOnlyDictionary<string, string> typedSeeded
+                ? typedSeeded
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        ISecurityAuthAdapter? activeAuthAdapter = effectiveOptions.AuthAdapter
+            ?? hostContext.Services.GetService<ISecurityAuthAdapter>();
+
+        using HttpClient consumerClient = hostContext.CreateClient();
+        SecurityScenarioContext consumerContext = new()
+        {
+            HostContext = hostContext,
+            Graph = graph,
+            Client = consumerClient,
+            AuthAdapter = activeAuthAdapter,
+            Profile = effectiveOptions.Profile,
+            SeededEntityIds = seededEntityIds
+        };
+
+        EventConsumerSecuritySimulationModule consumerModule = new(effectiveOptions);
+        try
+        {
+            SecurityDeepSimulationModuleResult result = await consumerModule
+                .ExecuteAsync(consumerContext, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (result is not null)
+            {
+                allFindings.AddRange(result.Findings);
+                if (result.SurfaceRecords.Count > 0)
+                {
+                    asyncSurfaceRecords.AddRange(result.SurfaceRecords);
+                }
+
+                return result.ProbesExecuted;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "[SecurityAuditOrchestrator] Pre-Enterprise EventConsumerSecuritySimulationModule failed: {Message}",
+                ex.Message);
+        }
+
+        return 0;
+    }
+
     private async Task<(
         int FlowChainsExecuted,
         int ProbesExecuted,
@@ -612,6 +744,7 @@ public sealed class SecurityAuditOrchestrator
         MApiSecurityGraph graph,
         MuonroiSecurityTestOptions effectiveOptions,
         List<MSecurityFinding> allFindings,
+        bool skipEventConsumerSimulation,
         CancellationToken cancellationToken)
     {
         List<ISecurityDeepSimulationModule> modules = [];
@@ -620,6 +753,12 @@ public sealed class SecurityAuditOrchestrator
         void AddModuleIfUnique(ISecurityDeepSimulationModule? module)
         {
             if (module is null || string.IsNullOrWhiteSpace(module.Name))
+            {
+                return;
+            }
+
+            if (skipEventConsumerSimulation
+                && string.Equals(module.Name, "EventConsumerSecuritySimulationModule", StringComparison.OrdinalIgnoreCase))
             {
                 return;
             }
@@ -637,7 +776,11 @@ public sealed class SecurityAuditOrchestrator
         AddModuleIfUnique(new CombinatorialFlowMatrixRunner(effectiveOptions));
         AddModuleIfUnique(new InsideOutDifferentialOracle(effectiveOptions));
         AddModuleIfUnique(new GrpcServerSecuritySimulationModule(effectiveOptions));
-        AddModuleIfUnique(new EventConsumerSecuritySimulationModule(effectiveOptions));
+        if (!skipEventConsumerSimulation)
+        {
+            AddModuleIfUnique(new EventConsumerSecuritySimulationModule(effectiveOptions));
+        }
+
         AddModuleIfUnique(new BackgroundJobSecuritySimulationModule(effectiveOptions));
 
         foreach (ISecurityDeepSimulationModule customModule in effectiveOptions.CustomSimulationModules)
@@ -1082,8 +1225,12 @@ public sealed class SecurityAuditOrchestrator
         int grpcDiscovered = 0;
         int grpcProbed = 0;
         int consumersDiscovered = 0;
+        int consumersReachedHandler = 0;
         int consumersCompleted = 0;
+        int consumersCompletedWithWrites = 0;
         int consumersFailedBeforeBusinessLogic = 0;
+        int consumersInvalidSetup = 0;
+        int consumersCrashed = 0;
         int jobsDiscovered = 0;
         int jobsExecuted = 0;
         HashSet<string> signalRHubKeys = new(StringComparer.OrdinalIgnoreCase);
@@ -1102,13 +1249,50 @@ public sealed class SecurityAuditOrchestrator
             else if (string.Equals(record.SurfaceKind, "EventConsumer", StringComparison.OrdinalIgnoreCase))
             {
                 consumersDiscovered++;
-                if (string.Equals(record.Status, "ReachedHandler", StringComparison.OrdinalIgnoreCase))
+
+                if (string.Equals(record.Status, "ReachedHandler", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(record.Status, "CompletedNoBusinessEffect", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(record.Status, "HandlerFailedBeforeBusinessLogic", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(record.Status, "Crashed", StringComparison.OrdinalIgnoreCase))
+                {
+                    consumersReachedHandler++;
+                }
+
+                SecurityAsyncPhaseOutcome? validPhase = record.PhaseOutcomes?.FirstOrDefault(
+                    static p => string.Equals(p.Phase, "ValidEvent", StringComparison.OrdinalIgnoreCase));
+
+                bool validCompleted = validPhase is not null
+                    ? (string.Equals(validPhase.Outcome, "Completed", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(validPhase.Outcome, "CompletedNoBusinessEffect", StringComparison.OrdinalIgnoreCase))
+                    : (string.Equals(record.Status, "ReachedHandler", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(record.Status, "CompletedNoBusinessEffect", StringComparison.OrdinalIgnoreCase));
+
+                if (validCompleted)
                 {
                     consumersCompleted++;
+
+                    bool completedWithWrites = validPhase is not null
+                        ? (string.Equals(validPhase.Outcome, "Completed", StringComparison.OrdinalIgnoreCase)
+                            && (validPhase.SqlWrites > 0 || record.ObservedSqlWrites > 0))
+                        : record.ObservedSqlWrites > 0;
+
+                    if (completedWithWrites)
+                    {
+                        consumersCompletedWithWrites++;
+                    }
                 }
-                else if (string.Equals(record.Status, "HandlerFailedBeforeBusinessLogic", StringComparison.OrdinalIgnoreCase))
+
+                if (string.Equals(record.Status, "HandlerFailedBeforeBusinessLogic", StringComparison.OrdinalIgnoreCase))
                 {
                     consumersFailedBeforeBusinessLogic++;
+                }
+                else if (string.Equals(record.Status, "InvalidProbeSetup", StringComparison.OrdinalIgnoreCase))
+                {
+                    consumersInvalidSetup++;
+                }
+                else if (string.Equals(record.Status, "Crashed", StringComparison.OrdinalIgnoreCase))
+                {
+                    consumersCrashed++;
                 }
             }
             else if (string.Equals(record.SurfaceKind, "BackgroundJob", StringComparison.OrdinalIgnoreCase))
@@ -1247,9 +1431,12 @@ public sealed class SecurityAuditOrchestrator
             GrpcMethodsDiscovered = grpcDiscovered,
             GrpcMethodsProbed = grpcProbed,
             EventConsumersDiscovered = consumersDiscovered,
-            EventConsumersReachedHandler = consumersCompleted,
+            EventConsumersReachedHandler = consumersReachedHandler,
             EventConsumersCompleted = consumersCompleted,
+            EventConsumersCompletedWithWrites = consumersCompletedWithWrites,
             EventConsumersFailedBeforeBusinessLogic = consumersFailedBeforeBusinessLogic,
+            EventConsumersInvalidSetup = consumersInvalidSetup,
+            EventConsumersCrashed = consumersCrashed,
             BolaProbesEvaluated = bolaProbesEvaluated,
             BolaProbesTotal = bolaProbesTotal,
             DeserializationNullBody5xxCount = deserializationNullBody5xxCount,

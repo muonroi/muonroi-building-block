@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -155,6 +156,11 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     private const string TestcontainersAssemblyName = "Muonroi.SecurityTesting.Testcontainers";
     private const string EnterpriseAssemblyName = "Muonroi.SecurityTesting.Enterprise";
     private const string DatabaseFallbackReasonPropertyKey = "Muonroi.SecurityTesting.DatabaseFallbackReason";
+
+    /// <summary>
+    /// Host <see cref="Properties"/> key storing a concise summary of the startup readiness health preflight outcome.
+    /// </summary>
+    public const string StartupReadinessStatusPropertyKey = "Muonroi.SecurityTesting.StartupReadinessStatus";
 
     private readonly SandboxOutboundHttpSpy _outboundHttpSpy = new();
     private readonly SandboxMessageRouterSpy _messageRouterSpy = new();
@@ -319,6 +325,15 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                     dbType,
                     out List<(string DatabaseName, string ConnectionString)> distinctDatabases);
                 _distinctContainerDatabases = distinctDatabases;
+                if (distinctDatabases.Count >= 2)
+                {
+                    EnsureDistinctContainerDatabasesCreated(
+                        dbType,
+                        connStr,
+                        distinctDatabases,
+                        NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance);
+                }
+
                 configBuilder.AddInMemoryCollection(overrides);
             });
         }
@@ -583,6 +598,15 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
     private void RunStartupHealthPreflight(IServiceProvider rootServices)
     {
+        const int PreflightTimeoutMs = 2500;
+        const int PerAttemptCancellationMs = 2000;
+
+        ILogger logger = rootServices.GetService<ILoggerFactory>()
+            ?.CreateLogger(typeof(MuonroiSecurityWebAppFactory<TEntryPoint>))
+            ?? NullLogger.Instance;
+
+        Stopwatch totalSw = Stopwatch.StartNew();
+
         try
         {
             using IServiceScope scope = rootServices.CreateScope();
@@ -590,27 +614,54 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 scope.ServiceProvider.GetService<Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckService>();
             if (healthCheckService is null)
             {
+                RunHttpReadyFallbackPreflight(rootServices, logger, totalSw, PreflightTimeoutMs);
                 return;
             }
 
             Microsoft.Extensions.Diagnostics.HealthChecks.HealthReport? report = null;
             for (int attempt = 0; attempt < 6; attempt++)
             {
-                using CancellationTokenSource cts = new(TimeSpan.FromSeconds(2));
+                using CancellationTokenSource cts = new(TimeSpan.FromMilliseconds(PerAttemptCancellationMs));
                 Task<Microsoft.Extensions.Diagnostics.HealthChecks.HealthReport> checkTask = Task.Run(
                     () => healthCheckService.CheckHealthAsync(cts.Token),
                     CancellationToken.None);
 
-                if (!checkTask.Wait(TimeSpan.FromSeconds(2.5)))
+                bool completedInTime;
+                try
                 {
-                    NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
-                        "[MuonroiSecurityWebAppFactory] Startup health preflight timed out after 2.5s.");
+                    completedInTime = checkTask.Wait(TimeSpan.FromMilliseconds(PreflightTimeoutMs));
+                }
+                catch (AggregateException aggEx) when (IsCancellationException(aggEx))
+                {
+                    RecordPreflightTimeout(logger, PreflightTimeoutMs, aggEx.InnerException ?? aggEx);
                     return;
                 }
 
-                report = checkTask.GetAwaiter().GetResult();
+                if (!completedInTime)
+                {
+                    RecordPreflightTimeout(logger, PreflightTimeoutMs, exception: null);
+                    return;
+                }
+
+                try
+                {
+                    report = checkTask.GetAwaiter().GetResult();
+                }
+                catch (OperationCanceledException oce)
+                {
+                    RecordPreflightTimeout(logger, PreflightTimeoutMs, oce);
+                    return;
+                }
+
                 if (report.Status == Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy)
                 {
+                    totalSw.Stop();
+                    string entriesSummary = FormatHealthReportEntries(report);
+                    string healthyStatus = $"Healthy (Entries={entriesSummary}; ElapsedMs={totalSw.ElapsedMilliseconds})";
+                    _properties[StartupReadinessStatusPropertyKey] = healthyStatus;
+                    logger.LogInformation(
+                        "[MuonroiSecurityWebAppFactory] Startup health preflight passed: {Status}",
+                        healthyStatus);
                     return;
                 }
 
@@ -620,10 +671,21 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 }
             }
 
+            totalSw.Stop();
             if (report is null)
             {
+                string emptyStatus = $"Unhealthy (Entries=none; ElapsedMs={totalSw.ElapsedMilliseconds})";
+                _properties[StartupReadinessStatusPropertyKey] = emptyStatus;
+                AppendEnvironmentHealthGap("StartupHealthPreflight=NoReport");
+                logger.LogWarning(
+                    "[MuonroiSecurityWebAppFactory] Startup health preflight completed without a health report: {Status}",
+                    emptyStatus);
                 return;
             }
+
+            string finalEntries = FormatHealthReportEntries(report);
+            string finalStatus = $"{report.Status} (Entries={finalEntries}; ElapsedMs={totalSw.ElapsedMilliseconds})";
+            _properties[StartupReadinessStatusPropertyKey] = finalStatus;
 
             List<string> gaps = [];
             foreach (KeyValuePair<string, Microsoft.Extensions.Diagnostics.HealthChecks.HealthReportEntry> entry in report.Entries)
@@ -640,20 +702,178 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
             if (gaps.Count > 0)
             {
-                _properties[InsideOutDifferentialOracle.EnvironmentHealthGapsPropertyKey] = gaps;
-                NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogWarning(
-                    "[MuonroiSecurityWebAppFactory] Startup health preflight recorded {Count} unhealthy/degraded health check(s): {Gaps}",
+                AppendEnvironmentHealthGaps(gaps);
+                logger.LogWarning(
+                    "[MuonroiSecurityWebAppFactory] Startup health preflight recorded {Count} unhealthy/degraded health check(s) ({Status}): {Gaps}",
                     gaps.Count,
+                    finalStatus,
                     string.Join(" | ", gaps));
             }
+            else
+            {
+                logger.LogWarning(
+                    "[MuonroiSecurityWebAppFactory] Startup health preflight returned non-healthy status without entries: {Status}",
+                    finalStatus);
+            }
+        }
+        catch (OperationCanceledException oce)
+        {
+            RecordPreflightTimeout(logger, PreflightTimeoutMs, oce);
         }
         catch (Exception ex)
         {
-            NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+            totalSw.Stop();
+            string errorStatus = $"Error ({ex.GetType().Name}: {ex.Message}; ElapsedMs={totalSw.ElapsedMilliseconds})";
+            _properties[StartupReadinessStatusPropertyKey] = errorStatus;
+            AppendEnvironmentHealthGap($"StartupHealthPreflight=Error({ex.GetType().Name}: {ex.Message})");
+            logger.LogWarning(
                 ex,
-                "[MuonroiSecurityWebAppFactory] Startup health preflight skipped due to exception: {Message}",
-                ex.Message);
+                "[MuonroiSecurityWebAppFactory] Startup health preflight failed with exception: {Status}",
+                errorStatus);
         }
+    }
+
+    private void RunHttpReadyFallbackPreflight(
+        IServiceProvider rootServices,
+        ILogger logger,
+        Stopwatch totalSw,
+        int timeoutMs)
+    {
+        EndpointDataSource? endpointDataSource = rootServices.GetService<EndpointDataSource>();
+        bool hasHealthReadyRoute = endpointDataSource?.Endpoints
+            .OfType<RouteEndpoint>()
+            .Any(static e => string.Equals(
+                e.RoutePattern.RawText?.Trim('/'),
+                "health/ready",
+                StringComparison.OrdinalIgnoreCase)) == true;
+
+        if (!hasHealthReadyRoute || rootServices.GetService<IServer>() is not TestServer testServer)
+        {
+            totalSw.Stop();
+            string notConfigured = $"NotConfigured (NoHealthCheckService; ElapsedMs={totalSw.ElapsedMilliseconds})";
+            _properties[StartupReadinessStatusPropertyKey] = notConfigured;
+            logger.LogInformation(
+                "[MuonroiSecurityWebAppFactory] Startup health preflight skipped (no HealthCheckService or /health/ready route): {Status}",
+                notConfigured);
+            return;
+        }
+
+        using CancellationTokenSource cts = new(TimeSpan.FromMilliseconds(timeoutMs));
+        Task<HttpResponseMessage> probeTask = Task.Run(
+            async () =>
+            {
+                using HttpClient client = testServer.CreateClient();
+                return await client.GetAsync("/health/ready", cts.Token).ConfigureAwait(false);
+            },
+            CancellationToken.None);
+
+        bool completed;
+        try
+        {
+            completed = probeTask.Wait(TimeSpan.FromMilliseconds(timeoutMs));
+        }
+        catch (AggregateException aggEx) when (IsCancellationException(aggEx))
+        {
+            RecordPreflightTimeout(logger, timeoutMs, aggEx.InnerException ?? aggEx);
+            return;
+        }
+
+        if (!completed)
+        {
+            RecordPreflightTimeout(logger, timeoutMs, exception: null);
+            return;
+        }
+
+        using HttpResponseMessage response = probeTask.GetAwaiter().GetResult();
+        totalSw.Stop();
+        int statusCode = (int)response.StatusCode;
+        if (response.IsSuccessStatusCode)
+        {
+            string status = $"Healthy (Http=/health/ready:{statusCode}; ElapsedMs={totalSw.ElapsedMilliseconds})";
+            _properties[StartupReadinessStatusPropertyKey] = status;
+            logger.LogInformation(
+                "[MuonroiSecurityWebAppFactory] Startup HTTP /health/ready preflight passed: {Status}",
+                status);
+        }
+        else
+        {
+            string status = $"Unhealthy (Http=/health/ready:{statusCode}; ElapsedMs={totalSw.ElapsedMilliseconds})";
+            _properties[StartupReadinessStatusPropertyKey] = status;
+            AppendEnvironmentHealthGap($"HttpHealthReady=/health/ready; Status={statusCode}");
+            logger.LogWarning(
+                "[MuonroiSecurityWebAppFactory] Startup HTTP /health/ready preflight failed: {Status}",
+                status);
+        }
+    }
+
+    private void RecordPreflightTimeout(ILogger logger, int timeoutMs, Exception? exception)
+    {
+        string timeoutStatus = $"TimedOut ({timeoutMs}ms)";
+        string timeoutGap = $"StartupHealthPreflight=TimedOut({timeoutMs}ms)";
+        _properties[StartupReadinessStatusPropertyKey] = timeoutStatus;
+        AppendEnvironmentHealthGap(timeoutGap);
+
+        if (exception is not null)
+        {
+            logger.LogWarning(
+                exception,
+                "[MuonroiSecurityWebAppFactory] Startup health preflight timed out after {TimeoutMs}ms: {Gap}",
+                timeoutMs,
+                timeoutGap);
+        }
+        else
+        {
+            logger.LogWarning(
+                "[MuonroiSecurityWebAppFactory] Startup health preflight timed out after {TimeoutMs}ms: {Gap}",
+                timeoutMs,
+                timeoutGap);
+        }
+    }
+
+    private void AppendEnvironmentHealthGap(string gap)
+        => AppendEnvironmentHealthGaps([gap]);
+
+    private void AppendEnvironmentHealthGaps(IEnumerable<string> newGaps)
+    {
+        List<string> merged = [];
+        if (_properties.TryGetValue(InsideOutDifferentialOracle.EnvironmentHealthGapsPropertyKey, out object? existing)
+            && existing is IEnumerable<string> existingGaps)
+        {
+            merged.AddRange(existingGaps);
+        }
+
+        foreach (string gap in newGaps)
+        {
+            if (!string.IsNullOrWhiteSpace(gap)
+                && !merged.Contains(gap, StringComparer.OrdinalIgnoreCase))
+            {
+                merged.Add(gap);
+            }
+        }
+
+        if (merged.Count > 0)
+        {
+            _properties[InsideOutDifferentialOracle.EnvironmentHealthGapsPropertyKey] = merged;
+        }
+    }
+
+    private static bool IsCancellationException(AggregateException aggregateException)
+    {
+        AggregateException flattened = aggregateException.Flatten();
+        return flattened.InnerExceptions.Count > 0
+            && flattened.InnerExceptions.All(static ex => ex is OperationCanceledException);
+    }
+
+    private static string FormatHealthReportEntries(Microsoft.Extensions.Diagnostics.HealthChecks.HealthReport report)
+    {
+        if (report.Entries.Count == 0)
+        {
+            return "none";
+        }
+
+        return string.Join(
+            ", ",
+            report.Entries.Select(static kv => $"{kv.Key}:{kv.Value.Status}"));
     }
 
     /// <inheritdoc />
@@ -979,26 +1199,77 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         // multiple config keys (e.g., Persistence:ConnectionString + ConfigurationStore:ConnectionString)
         // unify cleanly to containerConnectionString so EF Core provider rebinding stays active.
         bool preserveDistinctDatabases = distinctMultiTenantDbNames.Count >= 2;
+        bool isSqlServer = string.Equals(dbType, "SqlServer", StringComparison.OrdinalIgnoreCase);
         HashSet<string> emittedDatabases = new(StringComparer.OrdinalIgnoreCase);
 
         foreach ((string key, string _, string? sanitizedDbName, bool _) in relationalEntries)
         {
-            if (preserveDistinctDatabases && !string.IsNullOrWhiteSpace(sanitizedDbName))
+            if (preserveDistinctDatabases)
             {
-                string rewritten = RewriteConnectionStringDatabase(containerConnectionString, sanitizedDbName);
-                overrides[key] = rewritten;
-                if (emittedDatabases.Add(sanitizedDbName))
+                string? effectiveDbName = !string.IsNullOrWhiteSpace(sanitizedDbName)
+                    ? sanitizedDbName
+                    : (isSqlServer ? DeriveDedicatedDatabaseNameFromKey(key) : null);
+
+                if (!string.IsNullOrWhiteSpace(effectiveDbName))
                 {
-                    distinctDatabases.Add((sanitizedDbName, rewritten));
+                    string rewritten = RewriteConnectionStringDatabase(containerConnectionString, effectiveDbName);
+                    overrides[key] = rewritten;
+                    if (emittedDatabases.Add(effectiveDbName))
+                    {
+                        distinctDatabases.Add((effectiveDbName, rewritten));
+                    }
+
+                    continue;
                 }
             }
-            else
-            {
-                overrides[key] = containerConnectionString;
-            }
+
+            overrides[key] = containerConnectionString;
         }
 
         return overrides;
+    }
+
+    private static string DeriveDedicatedDatabaseNameFromKey(string configKey)
+    {
+        if (string.IsNullOrWhiteSpace(configKey))
+        {
+            return "muonroi_appdb";
+        }
+
+        string[] segments = configKey.Split(':', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        string? rawSegment = null;
+        for (int i = segments.Length - 1; i >= 0; i--)
+        {
+            string candidate = segments[i];
+            if (candidate.Equals("ConnectionString", StringComparison.OrdinalIgnoreCase)
+                || candidate.Equals("ConnectionStrings", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            rawSegment = candidate;
+            break;
+        }
+
+        if (string.IsNullOrWhiteSpace(rawSegment))
+        {
+            return "muonroi_appdb";
+        }
+
+        StringBuilder sb = new(rawSegment.Length);
+        foreach (char c in rawSegment)
+        {
+            sb.Append(char.IsLetterOrDigit(c) || c == '_' ? char.ToLowerInvariant(c) : '_');
+        }
+
+        string cleaned = sb.ToString().Trim('_');
+        if (string.IsNullOrWhiteSpace(cleaned))
+        {
+            return "muonroi_appdb";
+        }
+
+        string derived = "muonroi_" + cleaned;
+        return derived.Length > 63 ? derived[..63] : derived;
     }
 
     private static bool IsMultiTenantConnectionStringKey(string key)

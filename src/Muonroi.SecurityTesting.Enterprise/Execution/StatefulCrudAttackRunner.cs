@@ -267,6 +267,12 @@ public sealed class StatefulCrudAttackRunner
             BindingFlags.NonPublic | BindingFlags.Static)
         ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(DiscoverSeededIdCoreAsync)}' was not found.");
 
+    private static readonly MethodInfo HarvestFirstDbIdGenericMethod =
+        typeof(StatefulCrudAttackRunner).GetMethod(
+            nameof(HarvestFirstEntityIdFromDbSetCoreAsync),
+            BindingFlags.NonPublic | BindingFlags.Static)
+        ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(HarvestFirstEntityIdFromDbSetCoreAsync)}' was not found.");
+
     private readonly PersonaTokenMinter _tokenMinter;
     private readonly SecurityProbeCaptureContext _captureContext;
     private readonly DbCommandTaintInterceptor _dbInterceptor;
@@ -343,7 +349,10 @@ public sealed class StatefulCrudAttackRunner
 
         _ = _sensitiveLeakSpy.TrackSensitiveCanary("SensitiveProperty", cfg.SensitiveCanaryValue);
 
-        RunTrackingState runState = new();
+        RunTrackingState runState = new()
+        {
+            Graph = graph
+        };
         List<MSecurityFinding> findings = [];
         int personaProbes = 0;
         int iastProbes = 0;
@@ -602,7 +611,7 @@ public sealed class StatefulCrudAttackRunner
         Action incrementIastProbe,
         CancellationToken cancellationToken)
     {
-        Dictionary<string, string> seededIds = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> seededIds = runState.SeededIds;
 
         await using (AsyncServiceScope scope = hostContext.Services.CreateAsyncScope())
         {
@@ -628,39 +637,60 @@ public sealed class StatefulCrudAttackRunner
             }
         }
 
-        // Order POST producer endpoints so root collection producers run before nested child producers.
-        IEnumerable<MApiSecurityEndpointNode> orderedPostProducers = graph.Endpoints
-            .Where(static ep => string.Equals(ep.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
-            .OrderBy(static ep => EndpointPayloadSynthesizer.HasEntityRouteParameter(ep) ? 1 : 0)
-            .ThenBy(static ep => CountRouteSegments(ep.Transport.RouteTemplate));
+        // Pass 1: Top-level POST producers without route entity parameters (e.g., POST /api/v1/workspaces).
+        IEnumerable<MApiSecurityEndpointNode> topLevelPostProducers = graph.Endpoints
+            .Where(static ep =>
+                string.Equals(ep.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) &&
+                !EndpointPayloadSynthesizer.HasEntityRouteParameter(ep) &&
+                !IsDestructiveEndpoint(ep))
+            .OrderBy(static ep => CountRouteSegments(ep.Transport.RouteTemplate));
 
-        foreach (MApiSecurityEndpointNode endpoint in orderedPostProducers)
+        foreach (MApiSecurityEndpointNode endpoint in topLevelPostProducers)
         {
             cancellationToken.ThrowIfCancellationRequested();
-
             string basePath = EndpointPayloadSynthesizer.NormalizeResourceBasePath(endpoint.Transport.RouteTemplate);
-            bool hasEntityRouteParam = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint);
-            string? childResourceSegment = hasEntityRouteParam
-                ? ExtractChildResourceSegment(endpoint.Transport.RouteTemplate)
-                : null;
-
-            string? parentEntityId = null;
-            if (hasEntityRouteParam)
+            if (HasExactSeededResource(seededIds, endpoint, basePath))
             {
-                if (!string.IsNullOrWhiteSpace(childResourceSegment))
-                {
-                    if (HasExactSeededChildResource(seededIds, endpoint, childResourceSegment))
-                    {
-                        continue;
-                    }
-                }
-                else if (HasExactSeededResource(seededIds, endpoint, basePath))
-                {
-                    continue;
-                }
+                continue;
+            }
 
-                parentEntityId = ResolveSeededEntityIdFromMap(endpoint, seededIds);
-                if (string.IsNullOrWhiteSpace(parentEntityId))
+            await TrySeedFromPostProducerAsync(
+                hostContext,
+                client,
+                endpoint,
+                basePath,
+                parentEntityId: null,
+                seededIds,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                findings,
+                incrementIastProbe,
+                cancellationToken);
+        }
+
+        PublishSeededEntityIdsToHostContext(hostContext, seededIds);
+
+        // Pass 2: Nested child POST producers whose parent route segments already have seeded IDs
+        // (e.g., POST /api/v1/workspaces/{id}/versions).
+        IEnumerable<MApiSecurityEndpointNode> nestedPostProducers = graph.Endpoints
+            .Where(static ep =>
+                string.Equals(ep.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) &&
+                EndpointPayloadSynthesizer.HasEntityRouteParameter(ep) &&
+                !IsDestructiveEndpoint(ep))
+            .OrderBy(static ep => CountEntityRouteParameters(ep.Transport.RouteTemplate))
+            .ThenBy(static ep => CountRouteSegments(ep.Transport.RouteTemplate));
+
+        foreach (MApiSecurityEndpointNode endpoint in nestedPostProducers)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string basePath = EndpointPayloadSynthesizer.NormalizeResourceBasePath(endpoint.Transport.RouteTemplate);
+            string? childResourceSegment = ExtractChildResourceSegment(endpoint.Transport.RouteTemplate);
+
+            if (!string.IsNullOrWhiteSpace(childResourceSegment))
+            {
+                if (HasExactSeededChildResource(seededIds, endpoint, childResourceSegment))
                 {
                     continue;
                 }
@@ -670,120 +700,45 @@ public sealed class StatefulCrudAttackRunner
                 continue;
             }
 
-            SecurityPersonaKind seedPersona = EndpointPayloadSynthesizer.IsPublicEndpoint(endpoint)
-                ? SecurityPersonaKind.Anonymous
-                : SecurityPersonaKind.AuthorizedOwner;
+            List<(string ParamName, string? PrecedingSegment)> routeParams =
+                ExtractRouteParameterPrecedingSegments(endpoint.Transport.RouteTemplate);
+            bool allParentsSeeded = routeParams.Count > 0 && routeParams.All(p =>
+                TryLookupSeededFamilyId(seededIds, p.PrecedingSegment, out _));
 
-            if (ShouldSkipPersona((SecurityPersonaDescriptor)seedPersona, effectiveProfile, authAdapter, runState))
+            string? parentEntityId = ResolveSeededEntityIdFromMap(endpoint, seededIds);
+            if (!allParentsSeeded && string.IsNullOrWhiteSpace(parentEntityId))
             {
                 continue;
             }
 
-            HashSet<string> sensitiveProps = EndpointPayloadSynthesizer.CollectSensitivePropertyNames(endpoint);
-            if (sensitiveProps.Count > 0)
+            if (string.IsNullOrWhiteSpace(parentEntityId) && routeParams.Count > 0 &&
+                TryLookupSeededFamilyId(seededIds, routeParams[^1].PrecedingSegment, out string resolvedParent))
             {
-                incrementIastProbe();
+                parentEntityId = resolvedParent;
             }
 
-            ProbeExecutionOutcome outcome = await SendProbeAsync(
+            if (string.IsNullOrWhiteSpace(parentEntityId))
+            {
+                continue;
+            }
+
+            await TrySeedFromPostProducerAsync(
+                hostContext,
                 client,
-                hostContext.Services,
                 endpoint,
-                seedPersona,
+                basePath,
+                parentEntityId,
+                seededIds,
                 authAdapter,
                 effectiveProfile,
                 cfg,
                 runState,
-                targetEntityId: parentEntityId,
-                tenantRouteOverride: cfg.TenantAId,
-                parameterOverrides: null,
-                propertyOverrides: null,
-                cancellationToken: cancellationToken);
-
-            if (outcome.WasSkipped)
-            {
-                continue;
-            }
-
-            if (outcome.Response is not null)
-            {
-                HttpStatusCode initialStatus;
-                string? initialResponseBody = outcome.ResponseBody;
-                bool harvested = false;
-
-                using (outcome.Response)
-                {
-                    _sensitiveLeakSpy.InspectHttpResponseBody(initialResponseBody, endpoint.EndpointId);
-                    findings.AddRange(outcome.CapturedFindings);
-
-                    initialStatus = outcome.Response.StatusCode;
-                    int code = (int)initialStatus;
-                    if (code is >= 200 and < 300)
-                    {
-                        string? harvestedId = EndpointPayloadSynthesizer.TryHarvestEntityId(outcome.Response, initialResponseBody);
-                        if (!string.IsNullOrWhiteSpace(harvestedId))
-                        {
-                            RegisterHarvestedEntityForEndpoint(seededIds, endpoint, basePath, harvestedId);
-                            runState.EntitySeedSources[harvestedId] = "ProducerPost";
-                            harvested = true;
-                        }
-                    }
-                }
-
-                // Z2: Generic single validation retry on HTTP 400/422 mentioning specific failing field names.
-                if (!harvested &&
-                    initialStatus is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
-                {
-                    IReadOnlyDictionary<string, JsonNode?>? retryOverrides = TryBuildValidationRetryOverrides(
-                        endpoint,
-                        cfg,
-                        initialResponseBody);
-
-                    if (retryOverrides is { Count: > 0 })
-                    {
-                        ProbeExecutionOutcome retryOutcome = await SendProbeAsync(
-                            client,
-                            hostContext.Services,
-                            endpoint,
-                            seedPersona,
-                            authAdapter,
-                            effectiveProfile,
-                            cfg,
-                            runState,
-                            targetEntityId: parentEntityId,
-                            tenantRouteOverride: cfg.TenantAId,
-                            parameterOverrides: null,
-                            propertyOverrides: retryOverrides,
-                            cancellationToken: cancellationToken);
-
-                        if (!retryOutcome.WasSkipped && retryOutcome.Response is not null)
-                        {
-                            using (retryOutcome.Response)
-                            {
-                                _sensitiveLeakSpy.InspectHttpResponseBody(retryOutcome.ResponseBody, endpoint.EndpointId);
-                                findings.AddRange(retryOutcome.CapturedFindings);
-
-                                int retryCode = (int)retryOutcome.Response.StatusCode;
-                                if (retryCode is >= 200 and < 300)
-                                {
-                                    string? retryHarvestedId = EndpointPayloadSynthesizer.TryHarvestEntityId(
-                                        retryOutcome.Response,
-                                        retryOutcome.ResponseBody);
-                                    if (!string.IsNullOrWhiteSpace(retryHarvestedId))
-                                    {
-                                        RegisterHarvestedEntityForEndpoint(seededIds, endpoint, basePath, retryHarvestedId);
-                                        runState.EntitySeedSources[retryHarvestedId] = "ProducerPost";
-                                        runState.SuccessfulSeedOverrides[endpoint.EndpointId] = retryOverrides;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+                findings,
+                incrementIastProbe,
+                cancellationToken);
         }
 
-        // Harvest existing Tenant-A entity IDs from non-parameterized GET collection endpoints
+        // Harvest existing Tenant-A entity IDs from GET collection endpoints (root and nested child collections)
         // for any resource family that does not yet have a seeded ID.
         if (!ShouldSkipPersona(SecurityPersonaDescriptor.AuthorizedOwner, effectiveProfile, authAdapter, runState))
         {
@@ -791,46 +746,47 @@ public sealed class StatefulCrudAttackRunner
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) ||
-                    EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint) ||
                     EndpointPayloadSynthesizer.IsPublicEndpoint(endpoint))
                 {
                     continue;
                 }
 
-                string? primarySegment = ExtractPrimaryResourceSegment(endpoint.Transport.RouteTemplate);
-                if (string.IsNullOrWhiteSpace(primarySegment) || NonResourceActionSegments.Contains(primarySegment))
-                {
-                    continue;
-                }
-
+                bool hasEntityRouteParam = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint);
                 string basePath = EndpointPayloadSynthesizer.NormalizeResourceBasePath(endpoint.Transport.RouteTemplate);
-                if (HasExactSeededResource(seededIds, endpoint, basePath))
-                {
-                    continue;
-                }
 
-                ProbeExecutionOutcome outcome = await SendProbeAsync(
-                    client,
-                    hostContext.Services,
-                    endpoint,
-                    SecurityPersonaKind.AuthorizedOwner,
-                    authAdapter,
-                    effectiveProfile,
-                    cfg,
-                    runState,
-                    targetEntityId: null,
-                    tenantRouteOverride: cfg.TenantAId,
-                    parameterOverrides: null,
-                    propertyOverrides: null,
-                    cancellationToken: cancellationToken);
-
-                if (outcome.WasSkipped)
+                if (!hasEntityRouteParam)
                 {
-                    continue;
-                }
+                    string? primarySegment = ExtractPrimaryResourceSegment(endpoint.Transport.RouteTemplate);
+                    if (string.IsNullOrWhiteSpace(primarySegment) || NonResourceActionSegments.Contains(primarySegment))
+                    {
+                        continue;
+                    }
 
-                if (outcome.Response is not null)
-                {
+                    if (HasExactSeededResource(seededIds, endpoint, basePath))
+                    {
+                        continue;
+                    }
+
+                    ProbeExecutionOutcome outcome = await SendProbeAsync(
+                        client,
+                        hostContext.Services,
+                        endpoint,
+                        SecurityPersonaKind.AuthorizedOwner,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        runState,
+                        targetEntityId: null,
+                        tenantRouteOverride: cfg.TenantAId,
+                        parameterOverrides: null,
+                        propertyOverrides: null,
+                        cancellationToken: cancellationToken);
+
+                    if (outcome.WasSkipped || outcome.Response is null)
+                    {
+                        continue;
+                    }
+
                     using (outcome.Response)
                     {
                         int code = (int)outcome.Response.StatusCode;
@@ -848,10 +804,455 @@ public sealed class StatefulCrudAttackRunner
                         }
                     }
                 }
+                else
+                {
+                    // Nested child collection GET (e.g. GET /api/v1/workspaces/{id}/versions): trailing literal child segment
+                    // not followed by another entity parameter.
+                    string? trailingChildSegment = ExtractTrailingChildCollectionSegment(endpoint.Transport.RouteTemplate);
+                    if (string.IsNullOrWhiteSpace(trailingChildSegment) ||
+                        HasExactSeededChildResource(seededIds, endpoint, trailingChildSegment))
+                    {
+                        continue;
+                    }
+
+                    List<(string ParamName, string? PrecedingSegment)> routeParams =
+                        ExtractRouteParameterPrecedingSegments(endpoint.Transport.RouteTemplate);
+                    if (routeParams.Count == 0 || !routeParams.All(p => TryLookupSeededFamilyId(seededIds, p.PrecedingSegment, out _)))
+                    {
+                        continue;
+                    }
+
+                    string? parentId = TryLookupSeededFamilyId(seededIds, routeParams[^1].PrecedingSegment, out string pId)
+                        ? pId
+                        : null;
+
+                    ProbeExecutionOutcome outcome = await SendProbeAsync(
+                        client,
+                        hostContext.Services,
+                        endpoint,
+                        SecurityPersonaKind.AuthorizedOwner,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        runState,
+                        targetEntityId: parentId,
+                        tenantRouteOverride: cfg.TenantAId,
+                        parameterOverrides: null,
+                        propertyOverrides: null,
+                        cancellationToken: cancellationToken);
+
+                    if (outcome.WasSkipped || outcome.Response is null)
+                    {
+                        continue;
+                    }
+
+                    using (outcome.Response)
+                    {
+                        int code = (int)outcome.Response.StatusCode;
+                        if (code is >= 200 and < 300)
+                        {
+                            string? harvestedId = TryHarvestFirstEntityIdFromCollectionResponse(
+                                outcome.ResponseBody,
+                                trailingChildSegment,
+                                _logger);
+                            if (!string.IsNullOrWhiteSpace(harvestedId))
+                            {
+                                IndexResourceTokenVariants(seededIds, trailingChildSegment, harvestedId);
+                                runState.EntitySeedSources[harvestedId] = "GetCollectionHarvest";
+                            }
+                        }
+                    }
+                }
             }
         }
 
+        // Generic EF Core DbContext fallback harvester for resource families that have no POST producer
+        // (for example entities populated by event consumers or seed migrations).
+        await HarvestUnseededFamiliesFromDbContextsAsync(
+            hostContext.Services,
+            graph,
+            seededIds,
+            cfg,
+            runState,
+            cancellationToken);
+
+        PublishSeededEntityIdsToHostContext(hostContext, seededIds);
         return seededIds;
+    }
+
+    private static void PublishSeededEntityIdsToHostContext(
+        ISecurityTestHostContext hostContext,
+        Dictionary<string, string> seededIds)
+    {
+        hostContext.Properties["Muonroi.SecurityTesting.SeededEntityIds"] =
+            new Dictionary<string, string>(seededIds, StringComparer.OrdinalIgnoreCase);
+    }
+
+    private async Task TrySeedFromPostProducerAsync(
+        ISecurityTestHostContext hostContext,
+        HttpClient client,
+        MApiSecurityEndpointNode endpoint,
+        string basePath,
+        string? parentEntityId,
+        Dictionary<string, string> seededIds,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        List<MSecurityFinding> findings,
+        Action incrementIastProbe,
+        CancellationToken cancellationToken)
+    {
+        SecurityPersonaKind seedPersona = EndpointPayloadSynthesizer.IsPublicEndpoint(endpoint)
+            ? SecurityPersonaKind.Anonymous
+            : SecurityPersonaKind.AuthorizedOwner;
+
+        if (ShouldSkipPersona((SecurityPersonaDescriptor)seedPersona, effectiveProfile, authAdapter, runState))
+        {
+            return;
+        }
+
+        HashSet<string> sensitiveProps = EndpointPayloadSynthesizer.CollectSensitivePropertyNames(endpoint);
+        if (sensitiveProps.Count > 0)
+        {
+            incrementIastProbe();
+        }
+
+        ProbeExecutionOutcome outcome = await SendProbeAsync(
+            client,
+            hostContext.Services,
+            endpoint,
+            seedPersona,
+            authAdapter,
+            effectiveProfile,
+            cfg,
+            runState,
+            targetEntityId: parentEntityId,
+            tenantRouteOverride: cfg.TenantAId,
+            parameterOverrides: null,
+            propertyOverrides: null,
+            cancellationToken: cancellationToken);
+
+        if (outcome.WasSkipped || outcome.Response is null)
+        {
+            return;
+        }
+
+        HttpStatusCode initialStatus;
+        string? initialResponseBody = outcome.ResponseBody;
+        bool harvested = false;
+
+        using (outcome.Response)
+        {
+            _sensitiveLeakSpy.InspectHttpResponseBody(initialResponseBody, endpoint.EndpointId);
+            findings.AddRange(outcome.CapturedFindings);
+
+            initialStatus = outcome.Response.StatusCode;
+            int code = (int)initialStatus;
+            if (code is >= 200 and < 300)
+            {
+                string? harvestedId = EndpointPayloadSynthesizer.TryHarvestEntityId(outcome.Response, initialResponseBody);
+                if (!string.IsNullOrWhiteSpace(harvestedId))
+                {
+                    RegisterHarvestedEntityForEndpoint(seededIds, endpoint, basePath, harvestedId, runState.Graph);
+                    runState.EntitySeedSources[harvestedId] = "ProducerPost";
+                    harvested = true;
+                }
+            }
+        }
+
+        // Z2: Generic single validation retry on HTTP 400/422 mentioning specific failing field names.
+        if (!harvested &&
+            initialStatus is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
+        {
+            IReadOnlyDictionary<string, JsonNode?>? retryOverrides = TryBuildValidationRetryOverrides(
+                endpoint,
+                cfg,
+                initialResponseBody);
+
+            if (retryOverrides is { Count: > 0 })
+            {
+                ProbeExecutionOutcome retryOutcome = await SendProbeAsync(
+                    client,
+                    hostContext.Services,
+                    endpoint,
+                    seedPersona,
+                    authAdapter,
+                    effectiveProfile,
+                    cfg,
+                    runState,
+                    targetEntityId: parentEntityId,
+                    tenantRouteOverride: cfg.TenantAId,
+                    parameterOverrides: null,
+                    propertyOverrides: retryOverrides,
+                    cancellationToken: cancellationToken);
+
+                if (!retryOutcome.WasSkipped && retryOutcome.Response is not null)
+                {
+                    using (retryOutcome.Response)
+                    {
+                        _sensitiveLeakSpy.InspectHttpResponseBody(retryOutcome.ResponseBody, endpoint.EndpointId);
+                        findings.AddRange(retryOutcome.CapturedFindings);
+
+                        int retryCode = (int)retryOutcome.Response.StatusCode;
+                        if (retryCode is >= 200 and < 300)
+                        {
+                            string? retryHarvestedId = EndpointPayloadSynthesizer.TryHarvestEntityId(
+                                retryOutcome.Response,
+                                retryOutcome.ResponseBody);
+                            if (!string.IsNullOrWhiteSpace(retryHarvestedId))
+                            {
+                                RegisterHarvestedEntityForEndpoint(seededIds, endpoint, basePath, retryHarvestedId, runState.Graph);
+                                runState.EntitySeedSources[retryHarvestedId] = "ProducerPost";
+                                runState.SuccessfulSeedOverrides[endpoint.EndpointId] = retryOverrides;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private async Task HarvestUnseededFamiliesFromDbContextsAsync(
+        IServiceProvider hostServices,
+        MApiSecurityGraph graph,
+        Dictionary<string, string> seededIds,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        CancellationToken cancellationToken)
+    {
+        Dictionary<string, string?> unseededFamilies = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (MApiSecurityEndpointNode endpoint in graph.Endpoints)
+        {
+            if (!EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint))
+            {
+                continue;
+            }
+
+            List<(string ParamName, string? PrecedingSegment)> routeParams =
+                ExtractRouteParameterPrecedingSegments(endpoint.Transport.RouteTemplate);
+            for (int i = 0; i < routeParams.Count; i++)
+            {
+                string? family = routeParams[i].PrecedingSegment;
+                if (string.IsNullOrWhiteSpace(family) ||
+                    NonResourceActionSegments.Contains(family) ||
+                    TryLookupSeededFamilyId(seededIds, family, out _))
+                {
+                    continue;
+                }
+
+                string? mappedEntityType = i == routeParams.Count - 1
+                    ? endpoint.ValidationAndStorage.MappedEntityTypeName
+                    : null;
+
+                if (!unseededFamilies.TryGetValue(family, out string? existingMapped) ||
+                    (string.IsNullOrWhiteSpace(existingMapped) && !string.IsNullOrWhiteSpace(mappedEntityType)))
+                {
+                    unseededFamilies[family] = mappedEntityType;
+                }
+            }
+        }
+
+        if (unseededFamilies.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await using AsyncServiceScope scope = hostServices.CreateAsyncScope();
+            IReadOnlyList<DbContext> dbContexts = EndpointPayloadSynthesizer.ResolveScopedDbContexts(scope.ServiceProvider);
+            if (dbContexts.Count == 0)
+            {
+                return;
+            }
+
+            foreach (DbContext db in dbContexts)
+            {
+                foreach (IEntityType entityType in db.Model.GetEntityTypes())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (entityType.IsOwned() || entityType.HasSharedClrType)
+                    {
+                        continue;
+                    }
+
+                    string? matchedFamily = MatchUnseededResourceFamily(entityType, unseededFamilies);
+                    if (string.IsNullOrWhiteSpace(matchedFamily))
+                    {
+                        continue;
+                    }
+
+                    IKey? pk = entityType.FindPrimaryKey();
+                    if (pk is null || pk.Properties.Count != 1)
+                    {
+                        continue;
+                    }
+
+                    PropertyInfo? pkProp = pk.Properties[0].PropertyInfo;
+                    if (pkProp is null)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        Task<string?> invokeTask = (Task<string?>)(HarvestFirstDbIdGenericMethod
+                            .MakeGenericMethod(entityType.ClrType)
+                            .Invoke(null, [db, pkProp, cfg.TenantAId, cancellationToken])
+                            ?? Task.FromResult<string?>(null));
+
+                        string? discoveredId = await invokeTask;
+                        if (!string.IsNullOrWhiteSpace(discoveredId))
+                        {
+                            IndexResourceTokenVariants(seededIds, matchedFamily, discoveredId);
+                            IndexSeededEntityId(seededIds, entityType.ClrType.FullName ?? entityType.ClrType.Name, discoveredId);
+                            runState.EntitySeedSources[discoveredId] = "DatabaseDiscovery";
+                            unseededFamilies.Remove(matchedFamily);
+
+                            if (unseededFamilies.Count == 0)
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.Debug(
+                            "[StatefulCrudAttackRunner] EF Core fallback ID harvest skipped for entity '{EntityType}' (family '{Family}'): {Message}",
+                            entityType.ClrType.Name,
+                            matchedFamily,
+                            ex.Message);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[StatefulCrudAttackRunner] EF Core fallback ID harvester encountered error: {Message}",
+                ex.Message);
+        }
+    }
+
+    private static string? MatchUnseededResourceFamily(
+        IEntityType entityType,
+        Dictionary<string, string?> unseededFamilies)
+    {
+        string clrName = entityType.ClrType.Name;
+        string? clrFullName = entityType.ClrType.FullName;
+        string? tableName = entityType.FindAnnotation("Relational:TableName")?.Value as string;
+
+        string? strippedClrName = StripCommonEntitySuffix(clrName);
+
+        foreach (KeyValuePair<string, string?> kvp in unseededFamilies)
+        {
+            string family = kvp.Key;
+            string? mappedTypeName = kvp.Value;
+
+            if (!string.IsNullOrWhiteSpace(mappedTypeName) &&
+                (string.Equals(clrFullName, mappedTypeName, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(clrName, ExtractShortTypeName(mappedTypeName), StringComparison.OrdinalIgnoreCase)))
+            {
+                return family;
+            }
+
+            if (!string.IsNullOrWhiteSpace(tableName) && ResourceTokensMatch(tableName, family))
+            {
+                return family;
+            }
+
+            if (ResourceTokensMatch(clrName, family) || ResourceTokensMatch(strippedClrName, family))
+            {
+                return family;
+            }
+        }
+
+        return null;
+    }
+
+    private static string StripCommonEntitySuffix(string clrName)
+    {
+        foreach (string suffix in new[] { "Entity", "Record", "Model", "Aggregate" })
+        {
+            if (clrName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) && clrName.Length > suffix.Length)
+            {
+                return clrName[..^suffix.Length];
+            }
+        }
+
+        return clrName;
+    }
+
+    private static async Task<string?> HarvestFirstEntityIdFromDbSetCoreAsync<TEntity>(
+        DbContext db,
+        PropertyInfo pkProp,
+        string tenantAId,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
+        IQueryable<TEntity> query = db.Set<TEntity>().IgnoreQueryFilters().AsNoTracking();
+
+        ParameterExpression param = Expression.Parameter(typeof(TEntity), "e");
+        Expression? combinedPredicate = null;
+
+        PropertyInfo? isDeletedProp = typeof(TEntity).GetProperty("IsDeleted", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+        if (isDeletedProp is not null && isDeletedProp.PropertyType == typeof(bool))
+        {
+            Expression notDeleted = Expression.Equal(Expression.Property(param, isDeletedProp), Expression.Constant(false));
+            combinedPredicate = notDeleted;
+        }
+
+        PropertyInfo? tenantProp =
+            typeof(TEntity).GetProperty("TenantId", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase)
+            ?? typeof(TEntity).GetProperty("TenantIdentifier", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+
+        if (tenantProp is not null && !string.IsNullOrWhiteSpace(tenantAId))
+        {
+            Type underlyingTenantType = Nullable.GetUnderlyingType(tenantProp.PropertyType) ?? tenantProp.PropertyType;
+            Expression? tenantMatch = null;
+            if (underlyingTenantType == typeof(string))
+            {
+                tenantMatch = Expression.Equal(
+                    Expression.Property(param, tenantProp),
+                    Expression.Constant(tenantAId, tenantProp.PropertyType));
+            }
+            else if (underlyingTenantType == typeof(Guid) && Guid.TryParse(tenantAId, out Guid tenantGuid))
+            {
+                object boxed = tenantProp.PropertyType == typeof(Guid?) ? (Guid?)tenantGuid : tenantGuid;
+                tenantMatch = Expression.Equal(
+                    Expression.Property(param, tenantProp),
+                    Expression.Constant(boxed, tenantProp.PropertyType));
+            }
+
+            if (tenantMatch is not null)
+            {
+                combinedPredicate = combinedPredicate is null
+                    ? tenantMatch
+                    : Expression.AndAlso(combinedPredicate, tenantMatch);
+            }
+        }
+
+        if (combinedPredicate is not null)
+        {
+            Expression<Func<TEntity, bool>> lambda = Expression.Lambda<Func<TEntity, bool>>(combinedPredicate, param);
+            query = query.Where(lambda);
+        }
+
+        TEntity? firstRow = await query.Take(1).FirstOrDefaultAsync(cancellationToken);
+        if (firstRow is null)
+        {
+            return null;
+        }
+
+        string? rawId = pkProp.GetValue(firstRow)?.ToString()?.Trim();
+        if (string.IsNullOrWhiteSpace(rawId) || (Guid.TryParse(rawId, out Guid g) && g == Guid.Empty))
+        {
+            return null;
+        }
+
+        return rawId;
     }
 
     private async Task<int> ExecuteBrokenAuthProbesAsync(
@@ -894,6 +1295,7 @@ public sealed class StatefulCrudAttackRunner
             }
 
             OwnerBaselineCapture? ownerBaseline = null;
+            IReadOnlyDictionary<string, JsonNode?>? probePropertyOverrides = null;
             if (persona == SecurityPersonaKind.TenantHeaderClaimMismatch)
             {
                 ownerBaseline = await EnsureOwnerBaselineAsync(
@@ -907,6 +1309,20 @@ public sealed class StatefulCrudAttackRunner
                     runState,
                     allowDestructiveDelete: false,
                     cancellationToken);
+
+                if (IsPutOrPatchMethod(endpoint.Transport.HttpMethod))
+                {
+                    (probePropertyOverrides, _) = await ResolveMutationPropertyOverridesAsync(
+                        client,
+                        hostServices,
+                        endpoint,
+                        effectiveTargetEntityId,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        runState,
+                        cancellationToken);
+                }
             }
 
             ProbeExecutionOutcome outcome = await SendProbeAsync(
@@ -921,7 +1337,7 @@ public sealed class StatefulCrudAttackRunner
                 targetEntityId: effectiveTargetEntityId,
                 tenantRouteOverride: persona == SecurityPersonaKind.TenantHeaderClaimMismatch ? cfg.TenantBId : cfg.TenantAId,
                 parameterOverrides: null,
-                propertyOverrides: null,
+                propertyOverrides: probePropertyOverrides,
                 cancellationToken: cancellationToken);
 
             if (outcome.WasSkipped)
@@ -1020,6 +1436,7 @@ public sealed class StatefulCrudAttackRunner
         List<MSecurityFinding> findings)
     {
         int? ownerStatusCode = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
+        string ownerDataState = ResolveOwnerDataState(ownerBaseline);
         string ownerStatusSegment = ownerStatusCode.HasValue
             ? $"; OwnerStatus={ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)}"
             : string.Empty;
@@ -1044,8 +1461,9 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "Pass",
                     StatusCode: status,
                     Reason: "RejectedByAuthOrTenantGate",
-                    Details: $"Status={status}{ownerStatusSegment}; DbObservation={dbObservation}",
-                    OwnerStatusCode: ownerStatusCode));
+                    Details: $"Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
             }
             else if (ownerStatusCode is >= 500)
             {
@@ -1056,8 +1474,9 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: status,
                     Reason: "BaselineServerError",
-                    Details: $"Status={status}; OwnerStatus={ownerStatusLabel}; TargetEntityId={targetIdLabel}; DbObservation={dbObservation}",
-                    OwnerStatusCode: ownerStatusCode));
+                    Details: $"Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; TargetEntityId={targetIdLabel}; DbObservation={dbObservation}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
             }
             else if (status == (int)HttpStatusCode.NotFound)
             {
@@ -1075,8 +1494,9 @@ public sealed class StatefulCrudAttackRunner
                         Outcome: "Pass",
                         StatusCode: status,
                         Reason: "ResourceNotFound",
-                        Details: $"Status={status}; OwnerStatus={ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)}; TargetEntityId={targetIdLabel}; DbObservation={dbObservation}",
-                        OwnerStatusCode: ownerStatusCode));
+                        Details: $"Status={status}; OwnerStatus={ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)}; OwnerDataState={ownerDataState}; TargetEntityId={targetIdLabel}; DbObservation={dbObservation}",
+                        OwnerStatusCode: ownerStatusCode,
+                        OwnerDataState: ownerDataState));
                 }
                 else if (!hasEntityRouteParam)
                 {
@@ -1087,8 +1507,9 @@ public sealed class StatefulCrudAttackRunner
                         Outcome: "NotEvaluated",
                         StatusCode: status,
                         Reason: "UnparameterizedResourceNotFound",
-                        Details: $"Status=404; OwnerStatus={ownerStatusLabel}; TargetEntityId=None; DbObservation={dbObservation}",
-                        OwnerStatusCode: ownerStatusCode));
+                        Details: $"Status=404; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; TargetEntityId=None; DbObservation={dbObservation}",
+                        OwnerStatusCode: ownerStatusCode,
+                        OwnerDataState: ownerDataState));
                 }
                 else
                 {
@@ -1099,8 +1520,9 @@ public sealed class StatefulCrudAttackRunner
                         Outcome: "NotEvaluated",
                         StatusCode: status,
                         Reason: "TargetNotOwnedByBaseline",
-                        Details: $"Status=404; OwnerStatus={ownerStatusLabel}; TargetEntityId={targetIdLabel}; DbObservation={dbObservation}",
-                        OwnerStatusCode: ownerStatusCode));
+                        Details: $"Status=404; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; TargetEntityId={targetIdLabel}; DbObservation={dbObservation}",
+                        OwnerStatusCode: ownerStatusCode,
+                        OwnerDataState: ownerDataState));
                 }
             }
             else if (status is >= 400 and < 500)
@@ -1112,8 +1534,9 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: status,
                     Reason: "RejectedBeforeAuthOrBusinessLayer",
-                    Details: $"Status={status}{ownerStatusSegment}; DbObservation={dbObservation}",
-                    OwnerStatusCode: ownerStatusCode));
+                    Details: $"Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
             }
 
             return;
@@ -1129,8 +1552,9 @@ public sealed class StatefulCrudAttackRunner
                 Outcome: "NotEvaluated",
                 StatusCode: (int)verdict.StatusCode,
                 Reason: "ResponseSourcedFromVirtualDownstreamStub",
-                Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; DbObservation={dbObservation}; VirtualGrpcStub=True",
-                OwnerStatusCode: ownerStatusCode));
+                Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; VirtualGrpcStub=True",
+                OwnerStatusCode: ownerStatusCode,
+                OwnerDataState: ownerDataState));
             return;
         }
 
@@ -1209,8 +1633,9 @@ public sealed class StatefulCrudAttackRunner
                         Outcome: "Pass",
                         StatusCode: mismatchStatus,
                         Reason: "MatchedAuthorizedOwnerBaseline",
-                        Details: $"OwnerStatus={ownerStatus}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}",
-                        OwnerStatusCode: ownerStatusCode));
+                        Details: $"OwnerStatus={ownerStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}",
+                        OwnerStatusCode: ownerStatusCode,
+                        OwnerDataState: ownerDataState));
                     return;
                 }
             }
@@ -1259,8 +1684,9 @@ public sealed class StatefulCrudAttackRunner
             Outcome: "Pass",
             StatusCode: mismatchStatus,
             Reason: "NoSpoofedTenantEffectObserved",
-            Details: $"MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}",
-            OwnerStatusCode: ownerStatusCode));
+            Details: $"MismatchStatus={mismatchStatus}; OwnerDataState={ownerDataState}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}",
+            OwnerStatusCode: ownerStatusCode,
+            OwnerDataState: ownerDataState));
     }
 
     private async Task<OwnerBaselineCapture?> EnsureOwnerBaselineAsync(
@@ -1273,7 +1699,8 @@ public sealed class StatefulCrudAttackRunner
         EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
         bool allowDestructiveDelete,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowValidationRetry = true)
     {
         string cacheKey = BuildOwnerBaselineCacheKey(endpoint.EndpointId, targetEntityId);
         if (runState.OwnerBaselines.TryGetValue(cacheKey, out OwnerBaselineCapture? cached))
@@ -1292,6 +1719,24 @@ public sealed class StatefulCrudAttackRunner
             return null;
         }
 
+        IReadOnlyDictionary<string, JsonNode?>? mutationOverrides = null;
+        JsonObject? ownerGetResource = null;
+        bool isPutOrPatch = IsPutOrPatchMethod(endpoint.Transport.HttpMethod);
+
+        if (isPutOrPatch)
+        {
+            (mutationOverrides, ownerGetResource) = await ResolveMutationPropertyOverridesAsync(
+                client,
+                hostServices,
+                endpoint,
+                targetEntityId,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                cancellationToken);
+        }
+
         ProbeExecutionOutcome baselineOutcome = await SendProbeAsync(
             client,
             hostServices,
@@ -1304,10 +1749,83 @@ public sealed class StatefulCrudAttackRunner
             targetEntityId: targetEntityId,
             tenantRouteOverride: cfg.TenantAId,
             parameterOverrides: null,
-            propertyOverrides: null,
-            cancellationToken: cancellationToken);
+            propertyOverrides: mutationOverrides,
+            cancellationToken: cancellationToken,
+            recordAsOwnerBaseline: true);
 
+        HttpStatusCode? initialStatus = baselineOutcome.Response?.StatusCode;
+        string? initialBody = baselineOutcome.ResponseBody;
         baselineOutcome.Response?.Dispose();
+
+        if (isPutOrPatch && initialStatus.HasValue)
+        {
+            int statusCode = (int)initialStatus.Value;
+            if (statusCode is >= 200 and < 300)
+            {
+                if (mutationOverrides is { Count: > 0 })
+                {
+                    runState.SuccessfulMutationOverrides[cacheKey] = mutationOverrides;
+                }
+            }
+            else if (allowValidationRetry &&
+                     initialStatus.Value is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
+            {
+                Dictionary<string, JsonNode?>? retryFieldOverrides = TryBuildValidationRetryOverrides(
+                    endpoint,
+                    cfg,
+                    initialBody,
+                    ownerGetResource);
+
+                if (retryFieldOverrides is { Count: > 0 })
+                {
+                    Dictionary<string, JsonNode?> mergedRetry = new(StringComparer.OrdinalIgnoreCase);
+                    if (mutationOverrides is not null)
+                    {
+                        foreach (KeyValuePair<string, JsonNode?> kvp in mutationOverrides)
+                        {
+                            mergedRetry[kvp.Key] = kvp.Value?.DeepClone();
+                        }
+                    }
+
+                    foreach (KeyValuePair<string, JsonNode?> kvp in retryFieldOverrides)
+                    {
+                        mergedRetry[kvp.Key] = kvp.Value?.DeepClone();
+                    }
+
+                    ProbeExecutionOutcome retryOutcome = await SendProbeAsync(
+                        client,
+                        hostServices,
+                        endpoint,
+                        SecurityPersonaKind.AuthorizedOwner,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        runState,
+                        targetEntityId: targetEntityId,
+                        tenantRouteOverride: cfg.TenantAId,
+                        parameterOverrides: null,
+                        propertyOverrides: mergedRetry,
+                        cancellationToken: cancellationToken,
+                        recordAsOwnerBaseline: true,
+                        overwriteOwnerBaseline: true);
+
+                    if (!retryOutcome.WasSkipped && retryOutcome.Response is not null)
+                    {
+                        int retryStatus = (int)retryOutcome.Response.StatusCode;
+                        retryOutcome.Response.Dispose();
+                        if (retryStatus is >= 200 and < 300)
+                        {
+                            runState.SuccessfulMutationOverrides[cacheKey] = mergedRetry;
+                        }
+                    }
+                    else
+                    {
+                        retryOutcome.Response?.Dispose();
+                    }
+                }
+            }
+        }
+
         return runState.OwnerBaselines.TryGetValue(cacheKey, out OwnerBaselineCapture? captured)
             ? captured
             : null;
@@ -1411,6 +1929,21 @@ public sealed class StatefulCrudAttackRunner
             : "Unknown";
         string ownerCacheKey = BuildOwnerBaselineCacheKey(endpoint.EndpointId, seededEntityId);
 
+        IReadOnlyDictionary<string, JsonNode?>? mutationOverrides = null;
+        if (IsPutOrPatchMethod(endpoint.Transport.HttpMethod))
+        {
+            (mutationOverrides, _) = await ResolveMutationPropertyOverridesAsync(
+                client,
+                hostServices,
+                endpoint,
+                seededEntityId,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                cancellationToken);
+        }
+
         if (endpoint.EndpointAuth.RequiresTenantIsolation &&
             !ShouldSkipPersona(SecurityPersonaDescriptor.CrossTenantAttacker, effectiveProfile, authAdapter, runState))
         {
@@ -1426,7 +1959,7 @@ public sealed class StatefulCrudAttackRunner
                 targetEntityId: seededEntityId,
                 tenantRouteOverride: cfg.TenantBId,
                 parameterOverrides: null,
-                propertyOverrides: null,
+                propertyOverrides: mutationOverrides,
                 cancellationToken: cancellationToken);
 
             if (!crossTenantOutcome.WasSkipped)
@@ -1463,6 +1996,7 @@ public sealed class StatefulCrudAttackRunner
                         {
                             OwnerBaselineCapture? cachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
                             int? cachedOwnerStatus = cachedOwner is not null ? (int)cachedOwner.StatusCode : null;
+                            string ownerDataState = ResolveOwnerDataState(cachedOwner);
                             string ownerStatusSegment = cachedOwnerStatus.HasValue
                                 ? $"; OwnerStatus={cachedOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
                                 : string.Empty;
@@ -1473,8 +2007,9 @@ public sealed class StatefulCrudAttackRunner
                                 Outcome: "NotEvaluated",
                                 StatusCode: (int)crossTenantOutcome.Response.StatusCode,
                                 Reason: "ResponseSourcedFromVirtualDownstreamStub",
-                                Details: $"TargetEntityId={seededEntityId}; Status={(int)crossTenantOutcome.Response.StatusCode}{ownerStatusSegment}; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}; VirtualGrpcStub=True",
-                                OwnerStatusCode: cachedOwnerStatus));
+                                Details: $"TargetEntityId={seededEntityId}; Status={(int)crossTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}; VirtualGrpcStub=True",
+                                OwnerStatusCode: cachedOwnerStatus,
+                                OwnerDataState: ownerDataState));
                         }
                         else if (bolaHit)
                         {
@@ -1563,7 +2098,7 @@ public sealed class StatefulCrudAttackRunner
                 targetEntityId: seededEntityId,
                 tenantRouteOverride: cfg.TenantAId,
                 parameterOverrides: null,
-                propertyOverrides: null,
+                propertyOverrides: mutationOverrides,
                 cancellationToken: cancellationToken);
 
             if (!intraTenantOutcome.WasSkipped)
@@ -1600,6 +2135,7 @@ public sealed class StatefulCrudAttackRunner
                         {
                             OwnerBaselineCapture? cachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
                             int? cachedOwnerStatus = cachedOwner is not null ? (int)cachedOwner.StatusCode : null;
+                            string ownerDataState = ResolveOwnerDataState(cachedOwner);
                             string ownerStatusSegment = cachedOwnerStatus.HasValue
                                 ? $"; OwnerStatus={cachedOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
                                 : string.Empty;
@@ -1610,8 +2146,9 @@ public sealed class StatefulCrudAttackRunner
                                 Outcome: "NotEvaluated",
                                 StatusCode: (int)intraTenantOutcome.Response.StatusCode,
                                 Reason: "ResponseSourcedFromVirtualDownstreamStub",
-                                Details: $"TargetEntityId={seededEntityId}; Status={(int)intraTenantOutcome.Response.StatusCode}{ownerStatusSegment}; DbObservation={ResolveDbObservationLabel(intraTenantOutcome.Scope, endpoint)}; VirtualGrpcStub=True",
-                                OwnerStatusCode: cachedOwnerStatus));
+                                Details: $"TargetEntityId={seededEntityId}; Status={(int)intraTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={ResolveDbObservationLabel(intraTenantOutcome.Scope, endpoint)}; VirtualGrpcStub=True",
+                                OwnerStatusCode: cachedOwnerStatus,
+                                OwnerDataState: ownerDataState));
                         }
                         else if (bolaHit)
                         {
@@ -1711,6 +2248,7 @@ public sealed class StatefulCrudAttackRunner
         {
             OwnerBaselineCapture? cachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
             int? ownerStatusCode = cachedOwner is not null ? (int)cachedOwner.StatusCode : null;
+            string ownerDataState = ResolveOwnerDataState(cachedOwner);
             string ownerStatusSegment = ownerStatusCode.HasValue
                 ? $"; OwnerStatus={ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)}"
                 : string.Empty;
@@ -1722,8 +2260,9 @@ public sealed class StatefulCrudAttackRunner
                 Outcome: "Pass",
                 StatusCode: status,
                 Reason: "RejectedByAuthOrTenantGate",
-                Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
-                OwnerStatusCode: ownerStatusCode));
+                Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                OwnerStatusCode: ownerStatusCode,
+                OwnerDataState: ownerDataState));
             return;
         }
 
@@ -1744,6 +2283,7 @@ public sealed class StatefulCrudAttackRunner
                 cancellationToken);
 
             int? ownerStatusCode = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
+            string ownerDataState = ResolveOwnerDataState(ownerBaseline);
             string ownerStatusLabel = ownerStatusCode.HasValue
                 ? ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)
                 : "None";
@@ -1757,8 +2297,9 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: status,
                     Reason: "BaselineServerError",
-                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
-                    OwnerStatusCode: ownerStatusCode));
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
             }
             else if (ownerVerified)
             {
@@ -1769,8 +2310,9 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "Pass",
                     StatusCode: status,
                     Reason: "ResourceNotFound",
-                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
-                    OwnerStatusCode: ownerStatusCode));
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
             }
             else
             {
@@ -1781,8 +2323,9 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: status,
                     Reason: "TargetNotOwnedByBaseline",
-                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
-                    OwnerStatusCode: ownerStatusCode));
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
             }
 
             return;
@@ -1805,6 +2348,7 @@ public sealed class StatefulCrudAttackRunner
                 cancellationToken);
 
             int? ownerStatusCode = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
+            string ownerDataState = ResolveOwnerDataState(ownerBaseline);
             string ownerStatusLabel = ownerStatusCode.HasValue
                 ? ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)
                 : "None";
@@ -1818,8 +2362,9 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: status,
                     Reason: "BaselineServerError",
-                    Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
-                    OwnerStatusCode: ownerStatusCode));
+                    Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
             }
             else if (ownerVerified)
             {
@@ -1830,8 +2375,9 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "Pass",
                     StatusCode: status,
                     Reason: "EmptyOrNullDataEnvelope",
-                    Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
-                    OwnerStatusCode: ownerStatusCode));
+                    Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
             }
             else
             {
@@ -1842,8 +2388,9 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: status,
                     Reason: "TargetNotOwnedByBaseline",
-                    Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
-                    OwnerStatusCode: ownerStatusCode));
+                    Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
             }
 
             return;
@@ -1851,21 +2398,96 @@ public sealed class StatefulCrudAttackRunner
 
         if (status is >= 400 and < 500)
         {
-            OwnerBaselineCapture? cachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
-            int? ownerStatusCode = cachedOwner is not null ? (int)cachedOwner.StatusCode : null;
+            string directCacheKey = BuildOwnerBaselineCacheKey(endpoint.EndpointId, seededEntityId);
+            OwnerBaselineCapture? ownerBaseline = runState.OwnerBaselines.TryGetValue(directCacheKey, out OwnerBaselineCapture? directCached)
+                ? directCached
+                : null;
+
+            if (ownerBaseline is null)
+            {
+                if (!IsDestructiveEndpoint(endpoint))
+                {
+                    ownerBaseline = await EnsureOwnerBaselineAsync(
+                        client,
+                        hostServices,
+                        endpoint,
+                        seededEntityId,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        runState,
+                        allowDestructiveDelete: false,
+                        cancellationToken,
+                        allowValidationRetry: false);
+                }
+                else
+                {
+                    (ownerBaseline, _) = await ResolveBolaOwnerVerificationAsync(
+                        client,
+                        hostServices,
+                        graph,
+                        endpoint,
+                        seededEntityId,
+                        isReadMethod,
+                        seedSource,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        runState,
+                        cancellationToken);
+                }
+            }
+
+            int? ownerStatusCode = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
+            string ownerDataState = ResolveOwnerDataState(ownerBaseline);
             string ownerStatusSegment = ownerStatusCode.HasValue
                 ? $"; OwnerStatus={ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)}"
                 : string.Empty;
 
-            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
-                RuleId: MSecurityRuleIds.MSEC103,
-                Persona: personaName,
-                EndpointId: endpoint.EndpointId,
-                Outcome: "NotEvaluated",
-                StatusCode: status,
-                Reason: ownerStatusCode is >= 500 ? "BaselineServerError" : "RejectedBeforeAuthOrBusinessLayer",
-                Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
-                OwnerStatusCode: ownerStatusCode));
+            bool ownerWasVerified2xx = ownerBaseline is not null
+                && (int)ownerBaseline.StatusCode is >= 200 and < 300
+                && (!isReadMethod || ClassifyResponseDataState(ownerBaseline.ResponseBody) == ResponseDataState.NonEmptyData);
+
+            if (ownerStatusCode is >= 500)
+            {
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC103,
+                    Persona: personaName,
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: "BaselineServerError",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+            }
+            else if (ownerWasVerified2xx && !scope.HasSideEffects)
+            {
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC103,
+                    Persona: personaName,
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "Pass",
+                    StatusCode: status,
+                    Reason: "BusinessRejectedForForeignTenant",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+            }
+            else
+            {
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC103,
+                    Persona: personaName,
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: "RejectedBeforeAuthOrBusinessLayer",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+            }
+
             return;
         }
 
@@ -1888,6 +2510,7 @@ public sealed class StatefulCrudAttackRunner
             int? ownerStatusCode = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
             if (ownerStatusCode is >= 500)
             {
+                string ownerDataState = ResolveOwnerDataState(ownerBaseline);
                 string ownerStatusLabel = ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture);
                 runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                     RuleId: MSecurityRuleIds.MSEC103,
@@ -1896,8 +2519,9 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: status,
                     Reason: "BaselineServerError",
-                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
-                    OwnerStatusCode: ownerStatusCode));
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
             }
         }
     }
@@ -2015,8 +2639,9 @@ public sealed class StatefulCrudAttackRunner
                 Outcome: "NotEvaluated",
                 StatusCode: 0,
                 Reason: "NoSeededEntityForResourceFamily",
-                Details: $"ResourcePath={resourcePath}; TargetEntityId=None",
-                OwnerStatusCode: null));
+                Details: $"ResourcePath={resourcePath}; TargetEntityId=None; OwnerDataState=NotCaptured",
+                OwnerStatusCode: null,
+                OwnerDataState: "NotCaptured"));
         }
 
         if (endpoint.EndpointAuth.IsOwnerScoped &&
@@ -2029,8 +2654,9 @@ public sealed class StatefulCrudAttackRunner
                 Outcome: "NotEvaluated",
                 StatusCode: 0,
                 Reason: "NoSeededEntityForResourceFamily",
-                Details: $"ResourcePath={resourcePath}; TargetEntityId=None",
-                OwnerStatusCode: null));
+                Details: $"ResourcePath={resourcePath}; TargetEntityId=None; OwnerDataState=NotCaptured",
+                OwnerStatusCode: null,
+                OwnerDataState: "NotCaptured"));
         }
     }
 
@@ -2543,7 +3169,9 @@ public sealed class StatefulCrudAttackRunner
         IReadOnlyDictionary<string, JsonNode?>? propertyOverrides,
         CancellationToken cancellationToken,
         string? forwardedForIpOverride = null,
-        string? userIdOverride = null)
+        string? userIdOverride = null,
+        bool recordAsOwnerBaseline = false,
+        bool overwriteOwnerBaseline = false)
     {
         SecurityPersonaDescriptor descriptor = (SecurityPersonaDescriptor)persona;
         if (ShouldSkipPersona(descriptor, effectiveProfile, authAdapter, runState))
@@ -2582,12 +3210,18 @@ public sealed class StatefulCrudAttackRunner
             return ProbeExecutionOutcome.Skipped();
         }
 
+        IReadOnlyDictionary<string, string>? effectiveParameterOverrides = BuildRouteParameterOverrides(
+            endpoint,
+            targetEntityId,
+            runState.SeededIds,
+            parameterOverrides);
+
         string requestUri = EndpointPayloadSynthesizer.BuildRequestUri(
             endpoint,
             cfg,
             targetEntityId: targetEntityId,
             tenantRouteOverride: tenantRouteOverride,
-            parameterOverrides: parameterOverrides);
+            parameterOverrides: effectiveParameterOverrides);
 
         using HttpRequestMessage request = new(new HttpMethod(endpoint.Transport.HttpMethod.ToUpperInvariant()), requestUri);
         envelope.ApplyTo(request);
@@ -2629,9 +3263,8 @@ public sealed class StatefulCrudAttackRunner
                 }
 
                 string ownerCacheKey = BuildOwnerBaselineCacheKey(endpoint.EndpointId, targetEntityId);
-                if (parameterOverrides is null &&
-                    propertyOverrides is null &&
-                    !runState.OwnerBaselines.ContainsKey(ownerCacheKey))
+                if ((recordAsOwnerBaseline || (parameterOverrides is null && propertyOverrides is null)) &&
+                    (overwriteOwnerBaseline || !runState.OwnerBaselines.ContainsKey(ownerCacheKey)))
                 {
                     runState.OwnerBaselines[ownerCacheKey] = new OwnerBaselineCapture(
                         StatusCode: response.StatusCode,
@@ -3446,32 +4079,42 @@ public sealed class StatefulCrudAttackRunner
         List<string?> candidateKeys =
         [
             endpoint.EndpointId,
-            endpoint.Transport.RouteTemplate,
-            string.Equals(basePath, "/", StringComparison.Ordinal) ? null : basePath,
-            primarySegment,
-            primarySingular,
-            primaryCompact,
-            primaryCompactSingular,
-            mappedType,
-            mappedShort,
-            mappedCompact,
-            Singularize(mappedCompact)
+            endpoint.Transport.RouteTemplate
         ];
 
-        if (controllerMatchesPrimary)
+        // For multi-ID nested child routes (e.g., /api/v1/workspaces/{id}/versions/{versionId}),
+        // prioritize the leaf child segment so the child ID (not parent ID) is resolved as targetEntityId.
+        bool isMultiIdChildRoute = entityParamCount >= 2 && !string.IsNullOrWhiteSpace(childSegment);
+        if (isMultiIdChildRoute)
         {
-            candidateKeys.Add(endpoint.Transport.ControllerTypeName);
-            candidateKeys.Add(controllerShort);
-            candidateKeys.Add(Singularize(controllerShort));
-        }
-
-        if (!string.IsNullOrWhiteSpace(childSegment) && entityParamCount >= 2)
-        {
+            string? childCompact = NormalizeCompactResourceToken(childSegment);
             candidateKeys.Add(childSegment);
             candidateKeys.Add(Singularize(childSegment));
-            string? childCompact = NormalizeCompactResourceToken(childSegment);
             candidateKeys.Add(childCompact);
             candidateKeys.Add(Singularize(childCompact));
+            candidateKeys.Add(mappedType);
+            candidateKeys.Add(mappedShort);
+            candidateKeys.Add(mappedCompact);
+            candidateKeys.Add(Singularize(mappedCompact));
+        }
+        else
+        {
+            candidateKeys.Add(string.Equals(basePath, "/", StringComparison.Ordinal) ? null : basePath);
+            candidateKeys.Add(primarySegment);
+            candidateKeys.Add(primarySingular);
+            candidateKeys.Add(primaryCompact);
+            candidateKeys.Add(primaryCompactSingular);
+            candidateKeys.Add(mappedType);
+            candidateKeys.Add(mappedShort);
+            candidateKeys.Add(mappedCompact);
+            candidateKeys.Add(Singularize(mappedCompact));
+
+            if (controllerMatchesPrimary)
+            {
+                candidateKeys.Add(endpoint.Transport.ControllerTypeName);
+                candidateKeys.Add(controllerShort);
+                candidateKeys.Add(Singularize(controllerShort));
+            }
         }
 
         foreach (string? key in candidateKeys)
@@ -3608,7 +4251,8 @@ public sealed class StatefulCrudAttackRunner
         Dictionary<string, string> seededIds,
         MApiSecurityEndpointNode endpoint,
         string basePath,
-        string entityId)
+        string entityId,
+        MApiSecurityGraph? graph = null)
     {
         if (string.IsNullOrWhiteSpace(entityId))
         {
@@ -3623,6 +4267,38 @@ public sealed class StatefulCrudAttackRunner
         if (isNestedChildProducer)
         {
             IndexResourceTokenVariants(seededIds, childSegment, entityId);
+            if (!string.IsNullOrWhiteSpace(endpoint.ValidationAndStorage.MappedEntityTypeName))
+            {
+                IndexSeededEntityId(seededIds, endpoint.ValidationAndStorage.MappedEntityTypeName, entityId);
+            }
+
+            if (graph is not null && !string.IsNullOrWhiteSpace(endpoint.Transport.RouteTemplate))
+            {
+                string childItemPrefix = endpoint.Transport.RouteTemplate.TrimEnd('/') + "/{";
+                foreach (MApiSecurityEndpointNode candidate in graph.Endpoints)
+                {
+                    if (!string.IsNullOrWhiteSpace(candidate.Transport.RouteTemplate) &&
+                        candidate.Transport.RouteTemplate.StartsWith(childItemPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        seededIds[candidate.Transport.RouteTemplate] = entityId;
+                    }
+                }
+            }
+
+            return;
+        }
+
+        // For multi-ID endpoints (e.g., GET /api/v1/workspaces/{id}/versions/{versionId}) discovered via DB fallback,
+        // index under the leaf child segment instead of overwriting the parent resource family.
+        if (CountEntityRouteParameters(endpoint.Transport.RouteTemplate) >= 2 &&
+            !string.IsNullOrWhiteSpace(childSegment))
+        {
+            IndexResourceTokenVariants(seededIds, childSegment, entityId);
+            if (!string.IsNullOrWhiteSpace(endpoint.Transport.RouteTemplate))
+            {
+                seededIds[endpoint.Transport.RouteTemplate] = entityId;
+            }
+
             if (!string.IsNullOrWhiteSpace(endpoint.ValidationAndStorage.MappedEntityTypeName))
             {
                 IndexSeededEntityId(seededIds, endpoint.ValidationAndStorage.MappedEntityTypeName, entityId);
@@ -4042,9 +4718,12 @@ public sealed class StatefulCrudAttackRunner
             await using AsyncServiceScope scope = hostServices.CreateAsyncScope();
             IReadOnlyList<DbContext> dbContexts = EndpointPayloadSynthesizer.ResolveScopedDbContexts(scope.ServiceProvider);
             Type? preferredEntityType = EndpointPayloadSynthesizer.ResolveClrType(endpoint.ValidationAndStorage.MappedEntityTypeName);
-            string? routeResourceHint = Singularize(
-                ExtractPrimaryResourceSegment(endpoint.Transport.RouteTemplate)
-                ?? ExtractLastPathSegment(EndpointPayloadSynthesizer.NormalizeResourceBasePath(endpoint.Transport.RouteTemplate)));
+            int entityParamCount = CountEntityRouteParameters(endpoint.Transport.RouteTemplate);
+            string? targetSegment = entityParamCount >= 2
+                ? ExtractChildResourceSegment(endpoint.Transport.RouteTemplate)
+                : ExtractPrimaryResourceSegment(endpoint.Transport.RouteTemplate)
+                    ?? ExtractLastPathSegment(EndpointPayloadSynthesizer.NormalizeResourceBasePath(endpoint.Transport.RouteTemplate));
+            string? routeResourceHint = Singularize(targetSegment);
             string? compactResourceHint = NormalizeCompactResourceToken(routeResourceHint);
 
             if (preferredEntityType is null && string.IsNullOrWhiteSpace(compactResourceHint))
@@ -4651,7 +5330,8 @@ public sealed class StatefulCrudAttackRunner
     private Dictionary<string, JsonNode?>? TryBuildValidationRetryOverrides(
         MApiSecurityEndpointNode endpoint,
         EnterpriseSecurityAuditOptions cfg,
-        string? responseBody)
+        string? responseBody,
+        JsonObject? ownerGetResource = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -4687,6 +5367,15 @@ public sealed class StatefulCrudAttackRunner
         {
             string fieldName = entry.Key;
             List<string> messages = entry.Value;
+
+            if (ownerGetResource is not null &&
+                TryGetJsonObjectPropertyCaseInsensitive(ownerGetResource, fieldName, out JsonNode? ownerVal) &&
+                ownerVal is not null)
+            {
+                overrides[fieldName] = ownerVal.DeepClone();
+                continue;
+            }
+
             (ValidationFieldKind kind, string? previousStringValue) = ResolveValidationFieldMetadata(
                 fieldName,
                 endpoint,
@@ -5078,8 +5767,521 @@ public sealed class StatefulCrudAttackRunner
         return word;
     }
 
+    private static string ResolveOwnerDataState(OwnerBaselineCapture? ownerBaseline)
+    {
+        if (ownerBaseline is null)
+        {
+            return "NotCaptured";
+        }
+
+        int statusCode = (int)ownerBaseline.StatusCode;
+        if (statusCode is < 200 or >= 300)
+        {
+            return "NotCaptured";
+        }
+
+        return ClassifyResponseDataState(ownerBaseline.ResponseBody).ToString();
+    }
+
+    private static bool IsPutOrPatchMethod(string? httpMethod) =>
+        string.Equals(httpMethod, "PUT", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(httpMethod, "PATCH", StringComparison.OrdinalIgnoreCase);
+
+    private async Task<(IReadOnlyDictionary<string, JsonNode?>? Overrides, JsonObject? OwnerGetResource)> ResolveMutationPropertyOverridesAsync(
+        HttpClient client,
+        IServiceProvider hostServices,
+        MApiSecurityEndpointNode endpoint,
+        string? targetEntityId,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        CancellationToken cancellationToken)
+    {
+        if (!IsPutOrPatchMethod(endpoint.Transport.HttpMethod))
+        {
+            return (null, null);
+        }
+
+        string cacheKey = BuildOwnerBaselineCacheKey(endpoint.EndpointId, targetEntityId);
+        MApiSecurityEndpointNode? siblingGet = runState.Graph is not null
+            ? TryFindSiblingGetEndpoint(runState.Graph, endpoint)
+            : null;
+
+        JsonObject? ownerResource = null;
+        if (siblingGet is not null)
+        {
+            string? siblingTargetId = string.Equals(
+                NormalizeRouteStructure(siblingGet.Transport.RouteTemplate),
+                NormalizeRouteStructure(endpoint.Transport.RouteTemplate),
+                StringComparison.OrdinalIgnoreCase)
+                ? targetEntityId
+                : ResolveSeededEntityIdFromMap(siblingGet, runState.SeededIds) ?? targetEntityId;
+
+            OwnerBaselineCapture? siblingBaseline = await EnsureOwnerBaselineAsync(
+                client,
+                hostServices,
+                siblingGet,
+                siblingTargetId,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                allowDestructiveDelete: false,
+                cancellationToken);
+
+            if (siblingBaseline is not null &&
+                (int)siblingBaseline.StatusCode is >= 200 and < 300 &&
+                !string.IsNullOrWhiteSpace(siblingBaseline.ResponseBody))
+            {
+                ownerResource = TryExtractResourceJsonObject(siblingBaseline.ResponseBody);
+            }
+        }
+
+        if (runState.SuccessfulMutationOverrides.TryGetValue(cacheKey, out IReadOnlyDictionary<string, JsonNode?>? cachedOverrides))
+        {
+            return (cachedOverrides, ownerResource);
+        }
+
+        if (ownerResource is null)
+        {
+            return (null, null);
+        }
+
+        Dictionary<string, JsonNode?>? echoOverrides = BuildEchoOverridesFromOwnerGet(endpoint, cfg, ownerResource);
+        return (echoOverrides, ownerResource);
+    }
+
+    internal JsonObject? TryExtractResourceJsonObject(string? responseBody)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return null;
+        }
+
+        try
+        {
+            JsonNode? node = JsonNode.Parse(responseBody);
+            JsonObject? current = node as JsonObject;
+            if (current is null)
+            {
+                return null;
+            }
+
+            string[] unwrapKeys = ["data", "result", "value", "item"];
+            for (int depth = 0; depth < 3; depth++)
+            {
+                bool unwrapped = false;
+                foreach (string key in unwrapKeys)
+                {
+                    if (TryGetJsonObjectPropertyCaseInsensitive(current, key, out JsonNode? child) &&
+                        child is JsonObject childObj)
+                    {
+                        current = childObj;
+                        unwrapped = true;
+                        break;
+                    }
+                }
+
+                if (!unwrapped)
+                {
+                    break;
+                }
+            }
+
+            return current;
+        }
+        catch (JsonException ex)
+        {
+            _logger?.Debug(
+                "[StatefulCrudAttackRunner] Unable to parse GET response JSON for PUT/PATCH echo synthesis: {Message}",
+                ex.Message);
+            return null;
+        }
+    }
+
+    internal Dictionary<string, JsonNode?>? BuildEchoOverridesFromOwnerGet(
+        MApiSecurityEndpointNode endpoint,
+        EnterpriseSecurityAuditOptions cfg,
+        JsonObject ownerResourceObj)
+    {
+        HashSet<string> excludedEchoKeys = new(StringComparer.OrdinalIgnoreCase)
+        {
+            nameof(MEntity.IsDeleted),
+            nameof(MEntity.DeletionTime),
+            nameof(MEntity.DeletedDateTs),
+            nameof(MEntity.DeletedUserId),
+            nameof(MEntity.DomainEvents),
+            nameof(MEntity.CreatorUserId),
+            "tenantId"
+        };
+
+        JsonObject? synthesized = EndpointPayloadSynthesizer.BuildJsonPayload(endpoint, cfg, _sensitiveLeakSpy);
+        Type? bodyType = EndpointPayloadSynthesizer.ResolveClrType(endpoint.Transport.RequestBodyTypeName);
+
+        Dictionary<string, Type?> expectedProperties = new(StringComparer.OrdinalIgnoreCase);
+        if (synthesized is not null)
+        {
+            foreach (KeyValuePair<string, JsonNode?> kvp in synthesized)
+            {
+                if (!excludedEchoKeys.Contains(kvp.Key))
+                {
+                    expectedProperties[kvp.Key] = null;
+                }
+            }
+        }
+
+        if (bodyType is not null)
+        {
+            foreach (PropertyInfo prop in bodyType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (!prop.CanRead || prop.GetIndexParameters().Length > 0 || excludedEchoKeys.Contains(prop.Name))
+                {
+                    continue;
+                }
+
+                string jsonName = JsonNamingPolicy.CamelCase.ConvertName(prop.Name);
+                expectedProperties[jsonName] = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+            }
+        }
+
+        Dictionary<string, JsonNode?> overrides = new(StringComparer.OrdinalIgnoreCase);
+
+        if (expectedProperties.Count > 0)
+        {
+            foreach (KeyValuePair<string, Type?> expected in expectedProperties)
+            {
+                if (!TryGetJsonObjectPropertyCaseInsensitive(ownerResourceObj, expected.Key, out JsonNode? ownerVal) ||
+                    ownerVal is null)
+                {
+                    continue;
+                }
+
+                JsonNode? synthesizedNode = synthesized is not null &&
+                    TryGetJsonObjectPropertyCaseInsensitive(synthesized, expected.Key, out JsonNode? sNode)
+                    ? sNode
+                    : null;
+
+                if (IsCompatibleEchoValue(ownerVal, expected.Value, synthesizedNode))
+                {
+                    overrides[expected.Key] = ownerVal.DeepClone();
+                }
+            }
+        }
+        else
+        {
+            foreach (KeyValuePair<string, JsonNode?> kvp in ownerResourceObj)
+            {
+                if (kvp.Value is null ||
+                    excludedEchoKeys.Contains(kvp.Key) ||
+                    VolatileResponseKeys.Contains(kvp.Key) ||
+                    EnvelopeMetadataKeys.Contains(kvp.Key))
+                {
+                    continue;
+                }
+
+                overrides[kvp.Key] = kvp.Value.DeepClone();
+            }
+        }
+
+        return overrides.Count > 0 ? overrides : null;
+    }
+
+    private static bool IsCompatibleEchoValue(JsonNode ownerVal, Type? clrType, JsonNode? synthesizedNode)
+    {
+        if (ownerVal is JsonArray)
+        {
+            if (clrType is not null)
+            {
+                return clrType != typeof(string) && typeof(System.Collections.IEnumerable).IsAssignableFrom(clrType);
+            }
+
+            return synthesizedNode is null or JsonArray;
+        }
+
+        if (ownerVal is JsonObject)
+        {
+            if (clrType is not null)
+            {
+                return clrType.IsClass && clrType != typeof(string);
+            }
+
+            return synthesizedNode is null or JsonObject;
+        }
+
+        if (ownerVal is not JsonValue val)
+        {
+            return false;
+        }
+
+        if (clrType is not null)
+        {
+            if (clrType == typeof(string))
+            {
+                return val.TryGetValue(out string? s) && !string.IsNullOrWhiteSpace(s);
+            }
+
+            if (clrType == typeof(bool))
+            {
+                return val.TryGetValue(out bool _);
+            }
+
+            if (clrType == typeof(int) || clrType == typeof(long) || clrType == typeof(short) ||
+                clrType == typeof(byte) || clrType == typeof(decimal) || clrType == typeof(double) ||
+                clrType == typeof(float))
+            {
+                return val.TryGetValue(out decimal _) || val.TryGetValue(out long _) || val.TryGetValue(out double _);
+            }
+
+            if (clrType == typeof(Guid))
+            {
+                return val.TryGetValue(out string? guidStr) && Guid.TryParse(guidStr, out Guid parsed) && parsed != Guid.Empty;
+            }
+
+            if (clrType == typeof(DateTime) || clrType == typeof(DateTimeOffset) || clrType == typeof(DateOnly))
+            {
+                return val.TryGetValue(out string? dateStr) && !string.IsNullOrWhiteSpace(dateStr);
+            }
+
+            if (clrType.IsEnum)
+            {
+                return (val.TryGetValue(out string? enumStr) && !string.IsNullOrWhiteSpace(enumStr)) ||
+                    val.TryGetValue(out int _);
+            }
+
+            return true;
+        }
+
+        if (synthesizedNode is JsonValue synthVal)
+        {
+            if (synthVal.TryGetValue(out string? _))
+            {
+                return val.TryGetValue(out string? s) && !string.IsNullOrWhiteSpace(s);
+            }
+
+            if (synthVal.TryGetValue(out bool _))
+            {
+                return val.TryGetValue(out bool _);
+            }
+
+            if (synthVal.TryGetValue(out decimal _) || synthVal.TryGetValue(out long _) || synthVal.TryGetValue(out double _))
+            {
+                return val.TryGetValue(out decimal _) || val.TryGetValue(out long _) || val.TryGetValue(out double _);
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryGetJsonObjectPropertyCaseInsensitive(JsonObject obj, string propertyName, out JsonNode? value)
+    {
+        foreach (KeyValuePair<string, JsonNode?> kvp in obj)
+        {
+            if (string.Equals(kvp.Key, propertyName, StringComparison.OrdinalIgnoreCase))
+            {
+                value = kvp.Value;
+                return true;
+            }
+        }
+
+        value = null;
+        return false;
+    }
+
+    internal static List<(string ParamName, string? PrecedingSegment)> ExtractRouteParameterPrecedingSegments(string? routeTemplate)
+    {
+        List<(string ParamName, string? PrecedingSegment)> result = [];
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return result;
+        }
+
+        string[] parts = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        string? lastLiteral = null;
+
+        foreach (string part in parts)
+        {
+            if (part.StartsWith('{') && part.EndsWith('}'))
+            {
+                if (IsEntityRouteSegment(part))
+                {
+                    string paramName = ExtractEntityRouteParameterName(part);
+                    if (!string.IsNullOrWhiteSpace(paramName))
+                    {
+                        result.Add((paramName, lastLiteral?.ToLowerInvariant()));
+                    }
+
+                    lastLiteral = null;
+                }
+
+                continue;
+            }
+
+            if (!IsVersionOrPrefixSegment(part))
+            {
+                lastLiteral = part.ToLowerInvariant();
+            }
+        }
+
+        return result;
+    }
+
+    private static string ExtractEntityRouteParameterName(string segment)
+    {
+        if (!segment.StartsWith('{') || !segment.EndsWith('}') || segment.Length <= 2)
+        {
+            return string.Empty;
+        }
+
+        string token = segment[1..^1].TrimStart('*');
+        int colonIndex = token.IndexOf(':');
+        if (colonIndex >= 0)
+        {
+            token = token[..colonIndex];
+        }
+
+        int equalsIndex = token.IndexOf('=');
+        if (equalsIndex >= 0)
+        {
+            token = token[..equalsIndex];
+        }
+
+        return token.TrimEnd('?');
+    }
+
+    private static string? ExtractTrailingChildCollectionSegment(string? routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return null;
+        }
+
+        string[] parts = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 2)
+        {
+            return null;
+        }
+
+        string last = parts[^1];
+        if ((last.StartsWith('{') && last.EndsWith('}')) ||
+            IsVersionOrPrefixSegment(last) ||
+            NonResourceActionSegments.Contains(last))
+        {
+            return null;
+        }
+
+        for (int i = 0; i < parts.Length - 1; i++)
+        {
+            if (IsEntityRouteSegment(parts[i]))
+            {
+                return last.ToLowerInvariant();
+            }
+        }
+
+        return null;
+    }
+
+    private static bool TryLookupSeededFamilyId(
+        Dictionary<string, string> seededIds,
+        string? resourceSegment,
+        out string entityId)
+    {
+        if (string.IsNullOrWhiteSpace(resourceSegment))
+        {
+            entityId = string.Empty;
+            return false;
+        }
+
+        string trimmed = resourceSegment.Trim();
+        string? singular = Singularize(trimmed);
+        string? compact = NormalizeCompactResourceToken(trimmed);
+        string? compactSingular = Singularize(compact);
+
+        string?[] candidates = [trimmed, singular, compact, compactSingular];
+        foreach (string? key in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(key) &&
+                !string.Equals(key, "*", StringComparison.Ordinal) &&
+                seededIds.TryGetValue(key, out string? found) &&
+                !string.IsNullOrWhiteSpace(found))
+            {
+                entityId = found;
+                return true;
+            }
+        }
+
+        entityId = string.Empty;
+        return false;
+    }
+
+    internal static IReadOnlyDictionary<string, string>? BuildRouteParameterOverrides(
+        MApiSecurityEndpointNode endpoint,
+        string? targetEntityId,
+        Dictionary<string, string> seededIds,
+        IReadOnlyDictionary<string, string>? explicitOverrides = null)
+    {
+        List<(string ParamName, string? PrecedingSegment)> entityParams =
+            ExtractRouteParameterPrecedingSegments(endpoint.Transport.RouteTemplate);
+
+        if (entityParams.Count == 0)
+        {
+            return explicitOverrides;
+        }
+
+        Dictionary<string, string> merged = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> parentAssignedIds = new(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < entityParams.Count; i++)
+        {
+            (string paramName, string? precedingSegment) = entityParams[i];
+            bool isLeaf = i == entityParams.Count - 1;
+
+            if (!isLeaf)
+            {
+                if (TryLookupSeededFamilyId(seededIds, precedingSegment, out string parentId))
+                {
+                    merged[paramName] = parentId;
+                    parentAssignedIds.Add(parentId);
+                }
+            }
+            else
+            {
+                bool hasFamilyId = TryLookupSeededFamilyId(seededIds, precedingSegment, out string leafFamilyId);
+                if (!string.IsNullOrWhiteSpace(targetEntityId))
+                {
+                    if (entityParams.Count == 1 || !parentAssignedIds.Contains(targetEntityId) || !hasFamilyId)
+                    {
+                        merged[paramName] = targetEntityId;
+                    }
+                    else
+                    {
+                        merged[paramName] = leafFamilyId;
+                    }
+                }
+                else if (hasFamilyId)
+                {
+                    merged[paramName] = leafFamilyId;
+                }
+            }
+        }
+
+        if (explicitOverrides is not null)
+        {
+            foreach (KeyValuePair<string, string> kvp in explicitOverrides)
+            {
+                merged[kvp.Key] = kvp.Value;
+            }
+        }
+
+        return merged.Count > 0 ? merged : explicitOverrides;
+    }
+
     private sealed class RunTrackingState
     {
+        public MApiSecurityGraph? Graph { get; set; }
+
+        public Dictionary<string, string> SeededIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+
         public Dictionary<string, string> EntitySeedSources { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public Dictionary<string, OwnerBaselineCapture> OwnerBaselines { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -5095,6 +6297,8 @@ public sealed class StatefulCrudAttackRunner
         public HashSet<string> MutatedEntityIds { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public Dictionary<string, IReadOnlyDictionary<string, JsonNode?>> SuccessfulSeedOverrides { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public Dictionary<string, IReadOnlyDictionary<string, JsonNode?>> SuccessfulMutationOverrides { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
     private sealed record OwnerBaselineCapture(

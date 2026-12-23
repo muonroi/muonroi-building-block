@@ -171,6 +171,17 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
 
         if (cfg.ExportComplianceEvidencePack)
         {
+            string? outputDirectoryOverride = null;
+            if (string.IsNullOrWhiteSpace(cfg.EvidenceOutputDirectory))
+            {
+                outputDirectoryOverride =
+                    hostContext.Properties.TryGetValue("Muonroi.SecurityTesting.AuditOutputDirectory", out object? auditDirObj) &&
+                    auditDirObj is string auditDir &&
+                    !string.IsNullOrWhiteSpace(auditDir)
+                        ? auditDir.Trim()
+                        : SecurityComplianceEvidenceExporter.DefaultTempEvidenceDirectory;
+            }
+
             SecurityComplianceExportResult exportResult = await _evidenceExporter.ExportAsync(
                 graph,
                 deduplicatedFindings,
@@ -180,6 +191,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
                 boundaryMutationsExecuted: 0,
                 graphSha256Override: null,
                 targetFilePath: null,
+                outputDirectoryOverride: outputDirectoryOverride,
                 cancellationToken: cancellationToken);
 
             evidencePackPath = exportResult.EvidencePackFilePath;

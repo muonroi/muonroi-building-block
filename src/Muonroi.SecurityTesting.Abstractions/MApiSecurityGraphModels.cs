@@ -588,14 +588,23 @@ public sealed class MSecurityCoverageAxisReport
     /// <summary>Gets or sets the total number of inbound event/queue consumers discovered.</summary>
     public int EventConsumersDiscovered { get; set; }
 
-    /// <summary>Gets or sets the number of inbound event/queue consumers whose handler logic completed without pre-business-logic setup/validation failure.</summary>
+    /// <summary>Gets or sets the number of inbound event/queue consumers whose handler was actually entered during <c>ValidEvent</c> execution.</summary>
     public int EventConsumersReachedHandler { get; set; }
 
-    /// <summary>Gets or sets the number of inbound event/queue consumers whose valid-event probe completed without throwing an exception.</summary>
+    /// <summary>Gets or sets the number of inbound event/queue consumers whose <c>ValidEvent</c> probe completed without throwing an exception.</summary>
     public int EventConsumersCompleted { get; set; }
+
+    /// <summary>Gets or sets the number of inbound event/queue consumers whose <c>ValidEvent</c> probe completed and performed at least one substantive SQL write.</summary>
+    public int EventConsumersCompletedWithWrites { get; set; }
 
     /// <summary>Gets or sets the number of inbound event/queue consumers that entered the handler but failed before business logic (zero SQL writes with an exception, such as missing inbox/context metadata).</summary>
     public int EventConsumersFailedBeforeBusinessLogic { get; set; }
+
+    /// <summary>Gets or sets the number of inbound event/queue consumers that could not be resolved or invoked because of DI or probe setup failure (<c>InvalidProbeSetup</c>).</summary>
+    public int EventConsumersInvalidSetup { get; set; }
+
+    /// <summary>Gets or sets the number of inbound event/queue consumers that threw an unhandled exception during <c>ValidEvent</c> execution (<c>Crashed</c>).</summary>
+    public int EventConsumersCrashed { get; set; }
 
     /// <summary>Gets or sets the count of <c>MSEC103</c> BOLA oracle checks that reached an actionable verdict (<c>Pass</c> or finding) against an owner-verified target.</summary>
     public int BolaProbesEvaluated { get; set; }
@@ -670,7 +679,25 @@ public sealed class SecurityAsyncSurfaceRecord
 
     /// <summary>Gets or sets diagnostic notes (for example idempotency evaluation status or internal-port posture).</summary>
     public string? Notes { get; set; }
+
+    /// <summary>Gets or sets structured per-phase execution outcomes (for example <c>AmbientFreePoisonPill</c>, <c>BootstrappedPoisonPill</c>, <c>ValidEvent</c>, <c>DuplicateRedelivery</c>, <c>CrossTenantProbe</c>).</summary>
+    public IReadOnlyList<SecurityAsyncPhaseOutcome>? PhaseOutcomes { get; set; }
 }
+
+/// <summary>
+/// Structured outcome of an individual probe phase executed against an async surface (for example an event consumer).
+/// </summary>
+/// <param name="Phase">Logical phase name (for example <c>ValidEvent</c>, <c>AmbientFreePoisonPill</c>, <c>BootstrappedPoisonPill</c>, <c>DuplicateRedelivery</c>, <c>CrossTenantProbe</c>).</param>
+/// <param name="Outcome">Machine-readable phase verdict (for example <c>Completed</c>, <c>CompletedNoBusinessEffect</c>, <c>Rejected</c>, <c>NotEvaluated</c>, <c>DiFailedWithoutTenant</c>, <c>Exception</c>).</param>
+/// <param name="SqlReads">Number of SQL read commands observed during this phase.</param>
+/// <param name="SqlWrites">Number of substantive SQL write commands observed during this phase.</param>
+/// <param name="Details">Optional diagnostic context (for example exception type or tenant rejection detail).</param>
+public sealed record SecurityAsyncPhaseOutcome(
+    string Phase,
+    string Outcome,
+    int SqlReads = 0,
+    int SqlWrites = 0,
+    string? Details = null);
 
 /// <summary>
 /// Runtime provenance record identifying an exact loaded <c>Muonroi.SecurityTesting*</c> binary.
@@ -695,6 +722,7 @@ public sealed record SecurityRuntimeAssemblyProvenance(
 /// <param name="Reason">The machine-readable reason code explaining the verification outcome.</param>
 /// <param name="Details">Optional diagnostic details (for example <c>OwnerStatus</c>, <c>TargetEntityId</c>, <c>EntitySeedSource</c>, and <c>DbObservation</c>).</param>
 /// <param name="OwnerStatusCode">Optional HTTP status code observed for the <c>AuthorizedOwner</c> baseline on the same resource and target entity, when captured.</param>
+/// <param name="OwnerDataState">Optional classification of the <c>AuthorizedOwner</c> baseline response body (<c>NonEmptyData</c>, <c>EmptyOrNull</c>, <c>NonJson</c>, or <c>NotCaptured</c>) so empty-response PASS vs NotEvaluated verdicts are transparent.</param>
 public sealed record SecurityOracleVerificationRecord(
     string RuleId,
     string Persona,
@@ -703,7 +731,8 @@ public sealed record SecurityOracleVerificationRecord(
     int StatusCode,
     string Reason,
     string? Details = null,
-    int? OwnerStatusCode = null);
+    int? OwnerStatusCode = null,
+    string? OwnerDataState = null);
 
 /// <summary>
 /// Sanitized forensic telemetry record for a single cross-service HTTP or HTTP/2 gRPC hop observed inside
@@ -713,11 +742,13 @@ public sealed record SecurityOracleVerificationRecord(
 /// <param name="TargetService">Logical name of the peer destination service.</param>
 /// <param name="Method">HTTP method executed (for example <c>POST</c> for gRPC or <c>GET</c>).</param>
 /// <param name="RequestUri">Sanitized outbound request URI (excluding query secrets/tokens).</param>
-/// <param name="StatusCode">HTTP status code returned by the peer service.</param>
+/// <param name="StatusCode">HTTP status code returned by the peer service, or <c>0</c> when the hop threw an exception or timed out.</param>
 /// <param name="GrpcStatus">Optional HTTP/2 <c>grpc-status</c> trailer or header value when the hop was a gRPC call.</param>
 /// <param name="TimestampUtc">UTC timestamp when the hop completed.</param>
 /// <param name="CorrelationId">Optional trace/correlation identifier linking the hop to its originating probe.</param>
 /// <param name="IsVirtualized"><see langword="false"/> when served by a real in-process peer service; <see langword="true"/> when served by a synthetic stub.</param>
+/// <param name="ExceptionSummary">Optional sanitized exception summary when the hop failed or timed out.</param>
+/// <param name="ElapsedMs">Optional round-trip latency in milliseconds.</param>
 public sealed record SecurityMeshCallTelemetry(
     string SourceService,
     string TargetService,
@@ -727,7 +758,9 @@ public sealed record SecurityMeshCallTelemetry(
     string? GrpcStatus,
     DateTimeOffset TimestampUtc,
     string? CorrelationId,
-    bool IsVirtualized);
+    bool IsVirtualized,
+    string? ExceptionSummary = null,
+    long? ElapsedMs = null);
 
 /// <summary>
 /// Consolidated result of an OSS + optional Enterprise security and validation coverage audit run.
@@ -772,6 +805,9 @@ public sealed class MSecurityAuditReport
 
     /// <summary>Gets or sets startup environment or health-check gaps detected during host preflight (for example unhealthy readiness probes).</summary>
     public IReadOnlyList<string> EnvironmentHealthGaps { get; set; } = [];
+
+    /// <summary>Gets or sets a structured summary of the startup readiness preflight probe (for example <c>Healthy (HTTP 200; Checks=eventbus-outbox:Healthy)</c> or <c>TimedOut</c>).</summary>
+    public string? StartupReadinessStatus { get; set; }
 
     /// <summary>
     /// Gets or sets the minimum finding severity that fails the CI gate (<see cref="HasBlockingFailures"/>).
