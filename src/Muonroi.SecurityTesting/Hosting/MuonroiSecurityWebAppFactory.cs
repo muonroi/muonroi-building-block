@@ -518,7 +518,16 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 combinedConfig,
                 _containerConnectionString,
                 dbType,
-                out _);
+                out List<(string DatabaseName, string ConnectionString)> earlyDistinctDatabases);
+
+            if (earlyDistinctDatabases.Count >= 2)
+            {
+                EnsureDistinctContainerDatabasesCreated(
+                    dbType,
+                    _containerConnectionString,
+                    earlyDistinctDatabases,
+                    NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance);
+            }
         }
 
         if (SecurityOptions.HostConfigurationOverrides is { Count: > 0 })
@@ -584,19 +593,38 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 return;
             }
 
-            using CancellationTokenSource cts = new(TimeSpan.FromSeconds(2));
-            Task<Microsoft.Extensions.Diagnostics.HealthChecks.HealthReport> checkTask = Task.Run(
-                () => healthCheckService.CheckHealthAsync(cts.Token),
-                CancellationToken.None);
-
-            if (!checkTask.Wait(TimeSpan.FromSeconds(2.5)))
+            Microsoft.Extensions.Diagnostics.HealthChecks.HealthReport? report = null;
+            for (int attempt = 0; attempt < 6; attempt++)
             {
-                NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
-                    "[MuonroiSecurityWebAppFactory] Startup health preflight timed out after 2.5s.");
+                using CancellationTokenSource cts = new(TimeSpan.FromSeconds(2));
+                Task<Microsoft.Extensions.Diagnostics.HealthChecks.HealthReport> checkTask = Task.Run(
+                    () => healthCheckService.CheckHealthAsync(cts.Token),
+                    CancellationToken.None);
+
+                if (!checkTask.Wait(TimeSpan.FromSeconds(2.5)))
+                {
+                    NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+                        "[MuonroiSecurityWebAppFactory] Startup health preflight timed out after 2.5s.");
+                    return;
+                }
+
+                report = checkTask.GetAwaiter().GetResult();
+                if (report.Status == Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy)
+                {
+                    return;
+                }
+
+                if (attempt < 5)
+                {
+                    Thread.Sleep(250);
+                }
+            }
+
+            if (report is null)
+            {
                 return;
             }
 
-            Microsoft.Extensions.Diagnostics.HealthChecks.HealthReport report = checkTask.GetAwaiter().GetResult();
             List<string> gaps = [];
             foreach (KeyValuePair<string, Microsoft.Extensions.Diagnostics.HealthChecks.HealthReportEntry> entry in report.Entries)
             {
@@ -1980,7 +2008,7 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             {
                 if (scope.ServiceProvider.GetService(ctxType) is DbContext dbContext)
                 {
-                    dbContext.Database.EnsureCreated();
+                    EnsureDbContextTablesCreated(dbContext, logger);
                 }
             }
             catch (Exception ex)
@@ -2115,7 +2143,7 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                     {
                         using (dbContext)
                         {
-                            dbContext.Database.EnsureCreated();
+                            EnsureDbContextTablesCreated(dbContext, logger);
                         }
                     }
                 }
@@ -2129,6 +2157,122 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                         ex.Message);
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Ensures EF Core entity tables exist for <paramref name="dbContext"/> even when another startup bootstrapper
+    /// (for example EventBus outbox/inbox, CAP, Hangfire, or Quartz) already created unrelated tables in the same
+    /// database before <see cref="Microsoft.EntityFrameworkCore.Infrastructure.DatabaseFacade.EnsureCreated"/> ran.
+    /// </summary>
+    internal static void EnsureDbContextTablesCreated(DbContext dbContext, ILogger logger)
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+
+        if (dbContext.Database.EnsureCreated())
+        {
+            return;
+        }
+
+        // EF Core's EnsureCreated() returns false and skips table creation whenever ANY table already exists
+        // in the database (such as [tcis_bus].* / cap.* / HangFire.* created by an IHostedService bootstrapper).
+        // Verify whether the first mapped entity table actually exists; if missing, invoke IRelationalDatabaseCreator.CreateTables().
+        IEntityType? firstMappedEntity = dbContext.Model
+            .GetEntityTypes()
+            .FirstOrDefault(static e => !e.IsOwned() && !string.IsNullOrWhiteSpace(e.GetTableName()));
+
+        if (firstMappedEntity is null)
+        {
+            return;
+        }
+
+        string? tableName = firstMappedEntity.GetTableName();
+        if (string.IsNullOrWhiteSpace(tableName) || RelationalTableExists(dbContext, tableName, firstMappedEntity.GetSchema()))
+        {
+            return;
+        }
+
+        Microsoft.EntityFrameworkCore.Storage.IRelationalDatabaseCreator? creator =
+            dbContext.Database.GetService<Microsoft.EntityFrameworkCore.Storage.IRelationalDatabaseCreator>();
+        if (creator is null)
+        {
+            return;
+        }
+
+        try
+        {
+            creator.CreateTables();
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[MuonroiSecurityWebAppFactory] IRelationalDatabaseCreator.CreateTables fallback for {ContextType} reported: {Message}",
+                dbContext.GetType().FullName,
+                ex.Message);
+        }
+    }
+
+    private static bool RelationalTableExists(DbContext dbContext, string tableName, string? schemaName)
+    {
+        try
+        {
+            System.Data.Common.DbConnection connection = dbContext.Database.GetDbConnection();
+            bool shouldClose = connection.State != System.Data.ConnectionState.Open;
+            if (shouldClose)
+            {
+                connection.Open();
+            }
+
+            try
+            {
+                using System.Data.Common.DbCommand cmd = connection.CreateCommand();
+                string provider = dbContext.Database.ProviderName ?? string.Empty;
+                if (provider.Contains("Sqlite", StringComparison.OrdinalIgnoreCase))
+                {
+                    cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND lower(name) = lower(@t) LIMIT 1";
+                    System.Data.Common.DbParameter p = cmd.CreateParameter();
+                    p.ParameterName = "@t";
+                    p.Value = tableName;
+                    cmd.Parameters.Add(p);
+                }
+                else
+                {
+                    cmd.CommandText = string.IsNullOrWhiteSpace(schemaName)
+                        ? "SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE LOWER(TABLE_NAME) = LOWER(@t)"
+                        : "SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE LOWER(TABLE_NAME) = LOWER(@t) AND LOWER(TABLE_SCHEMA) = LOWER(@s)";
+                    System.Data.Common.DbParameter pt = cmd.CreateParameter();
+                    pt.ParameterName = "@t";
+                    pt.Value = tableName;
+                    cmd.Parameters.Add(pt);
+                    if (!string.IsNullOrWhiteSpace(schemaName))
+                    {
+                        System.Data.Common.DbParameter ps = cmd.CreateParameter();
+                        ps.ParameterName = "@s";
+                        ps.Value = schemaName;
+                        cmd.Parameters.Add(ps);
+                    }
+                }
+
+                object? scalar = cmd.ExecuteScalar();
+                return scalar is not null && scalar != DBNull.Value;
+            }
+            finally
+            {
+                if (shouldClose && connection.State == System.Data.ConnectionState.Open)
+                {
+                    connection.Close();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+                ex,
+                "[MuonroiSecurityWebAppFactory] Could not verify existence of table '{Table}': {Message}",
+                tableName,
+                ex.Message);
+            return true;
         }
     }
 

@@ -22,6 +22,37 @@ namespace Muonroi.SecurityTesting.Tests;
 [Collection("SqlDiagnosticListenerSequential")]
 public sealed class Wave16HostConsumerAndMeshTests
 {
+    [Fact]
+    public void EnsureDbContextTablesCreated_CreatesEfTables_WhenUnrelatedBusTablesAlreadyExistInDatabase()
+    {
+        using Microsoft.Data.Sqlite.SqliteConnection connection = new("DataSource=:memory:");
+        connection.Open();
+
+        // Simulate an EventBus / Hangfire / Quartz bootstrapper creating its own table BEFORE EF Core EnsureCreated()
+        using (Microsoft.Data.Sqlite.SqliteCommand seedCmd = connection.CreateCommand())
+        {
+            seedCmd.CommandText = "CREATE TABLE tcis_bus_outbox (Id INTEGER PRIMARY KEY, Payload TEXT);";
+            _ = seedCmd.ExecuteNonQuery();
+        }
+
+        DbContextOptions<Wave16ConsumerDbContext> dbOptions = new DbContextOptionsBuilder<Wave16ConsumerDbContext>()
+            .UseSqlite(connection)
+            .Options;
+
+        using Wave16ConsumerDbContext db = new(dbOptions);
+        // Plain EnsureCreated() returns false because tcis_bus_outbox already exists!
+        db.Database.EnsureCreated().Should().BeFalse();
+
+        MuonroiSecurityWebAppFactory<Wave16InitializerAndInboundConsumerStartup>.EnsureDbContextTablesCreated(
+            db,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+
+        // EF Core entity tables must now exist and accept real inserts
+        db.Orders.Add(new Wave16OrderEntity { SiteCode = "CTL", MessageKey = "msg-1" });
+        db.SaveChanges().Should().Be(1);
+        db.Orders.Count().Should().Be(1);
+    }
+
     // =========================================================================
     // Z1-A: CreateHost Must Apply Rewritten Container Connection Strings
     //       (Not Raw HostConfigurationOverrides Placeholder Strings)
