@@ -38,25 +38,30 @@ public sealed class AsyncAndGrpcSecuritySimulationTests
         SecurityAuditOrchestrator orchestrator = new();
         MSecurityAuditReport report = await orchestrator.RunAuditAsync(factory, factory.SecurityOptions);
 
-        // 1. Vulnerable unauthenticated gRPC method on in-process TestServer must trigger MSEC309 Medium
-        //    with explicit ExposureAssumption=InProcessUnverified_IfInternalGrpcPortExposed (Wave 21 F2)
+        // 1. Vulnerable unauthenticated gRPC service on in-process TestServer must trigger 1 consolidated MSEC309 Medium
+        //    with explicit ExposureAssumption=InProcessUnverified_IfInternalGrpcPortExposed (Wave 22 H2)
         Assert.Contains(report.Findings, f =>
             f.RuleId == MSecurityRuleIds.MSEC309
             && f.Severity == MSecuritySeverity.Medium
-            && f.EndpointId == "GRPC /acme.orders.v1.OrderGrpc/GetOrder"
+            && f.EndpointId == "GRPC /acme.orders.v1.OrderGrpc/*"
             && f.Evidence != null
+            && f.Evidence.Contains("AnonymousOkRpcs=[GetOrder]", StringComparison.Ordinal)
             && f.Evidence.Contains("ExposureAssumption=InProcessUnverified_IfInternalGrpcPortExposed", StringComparison.Ordinal));
 
-        // 2. Vulnerable crashing gRPC method leaking stack trace must trigger MSEC310 Critical
+        // 2. Vulnerable crashing gRPC method leaking stack trace must trigger MSEC310 High with LeakedStackTrace=True (Wave 22 H4)
         Assert.Contains(report.Findings, f =>
             f.RuleId == MSecurityRuleIds.MSEC310
-            && f.Severity == MSecuritySeverity.Critical
-            && f.EndpointId == "GRPC /acme.orders.v1.OrderGrpc/CrashWithLeak");
+            && f.Severity == MSecuritySeverity.High
+            && f.EndpointId == "GRPC /acme.orders.v1.OrderGrpc/CrashWithLeak"
+            && f.Evidence != null
+            && f.Evidence.Contains("LeakedStackTrace=True", StringComparison.Ordinal)
+            && f.Evidence.Contains("ExposureAssumption=InProcessUnverified_IfInternalGrpcPortExposed", StringComparison.Ordinal));
 
         // 3. Hardened gRPC method returning UNAUTHENTICATED (16) and INVALID_ARGUMENT (3) must have 0 findings
         Assert.DoesNotContain(report.Findings, f =>
             (f.RuleId == MSecurityRuleIds.MSEC309 || f.RuleId == MSecurityRuleIds.MSEC310)
-            && f.EndpointId == "GRPC /acme.orders.v1.OrderGrpc/HardenedProtected");
+            && (f.EndpointId == "GRPC /acme.orders.v1.OrderGrpc/HardenedProtected"
+                || (f.Evidence != null && f.Evidence.Contains("HardenedProtected", StringComparison.Ordinal))));
 
         // 4. Reproducer, SARIF, and HTML must render GRPC findings cleanly
         SecurityFindingReproducerWriter reproWriter = new();

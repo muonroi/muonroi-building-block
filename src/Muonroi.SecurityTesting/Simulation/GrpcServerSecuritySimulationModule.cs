@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Net.Http.Headers;
+using System.Runtime.ExceptionServices;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Routing;
 using Muonroi.SecurityTesting.Options;
@@ -38,6 +40,18 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         "   at ",
         ":line "
     ];
+
+    private static readonly Regex BearerOrBasicTokenRegex = new(
+        @"\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex JwtTokenRegex = new(
+        @"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+        RegexOptions.Compiled);
+
+    private static readonly Regex SensitiveKeyValueRegex = new(
+        @"\b(password|passwd|pwd|secret|client[_-]?secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|token|private[_-]?key|signing[_-]?key|auth[_-]?key|sas[_-]?token|authorization)\s*([=:])\s*(""[^""]*""|'[^']*'|[^\s;,\]\}\)]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private readonly MuonroiSecurityTestOptions _options;
     private readonly ILogger<GrpcServerSecuritySimulationModule> _logger;
@@ -81,6 +95,9 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         (bool hasInternalPortPosture, string? postureSource) = DetectInternalGrpcPortPosture(
             context.HostContext.Services,
             context.HostContext);
+        string exposureAssumption = hasInternalPortPosture
+            ? "InternalPortConfigured_IfInternalGrpcPortExposed"
+            : "InProcessUnverified_IfInternalGrpcPortExposed";
 
         (string HeaderName, string HeaderValue)? tenantRoutingHeader = await TryDiscoverNonAuthTenantRoutingHeaderAsync(
                 context,
@@ -91,8 +108,6 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         List<MSecurityFinding> findings = [];
         List<SecurityAsyncSurfaceRecord> surfaceRecords = [];
         List<UnauthenticatedGrpcMethodHit> unauthenticatedHits = [];
-        Dictionary<string, int> serviceAnonOkCounts = new(StringComparer.OrdinalIgnoreCase);
-        Dictionary<string, int> serviceAnonErrorCounts = new(StringComparer.OrdinalIgnoreCase);
         int probesExecuted = 0;
 
         using HttpClient anonymousClient = context.HostContext.CreateClient();
@@ -139,10 +154,11 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             methodSqlWrites += anonPhaseWrites;
             GrpcProbeOutcome effectiveAnonOutcome = bareAnonOutcome;
 
-            // If bare anonymous call did NOT reach handler cleanly (e.g., HTTP 403/400 from multi-tenant middleware)
-            // and a non-auth tenant routing header is known, re-probe with ONLY that tenant header (NO auth!).
+            // If bare anonymous call did NOT reach handler cleanly (e.g., HTTP 403/400 from multi-tenant middleware
+            // or INTERNAL 13 caused by missing tenant routing header) and a non-auth tenant routing header is known,
+            // re-probe with ONLY that tenant header (NO auth!).
             if (!method.IsPublicOrAllowAnonymous
-                && !bareAnonOutcome.ReachedHandler
+                && (!bareAnonOutcome.ReachedHandler || bareAnonOutcome.IsInternalOrServerError)
                 && tenantRoutingHeader is { } tenantHeader)
             {
                 probesExecuted++;
@@ -178,6 +194,13 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                     tenantHeaderRoutable = true;
                     effectiveAnonOutcome = tenantHeaderAnonOutcome;
                 }
+                else if (bareAnonOutcome.GrpcStatus is null
+                    && tenantHeaderAnonOutcome.GrpcStatus.HasValue
+                    && tenantHeaderAnonOutcome.GrpcStatus.Value is not (16 or 7 or 12))
+                {
+                    tenantHeaderRoutable = true;
+                    effectiveAnonOutcome = tenantHeaderAnonOutcome;
+                }
                 else if (bareAnonOutcome.GrpcStatus is null && tenantHeaderAnonOutcome.GrpcStatus is not null)
                 {
                     effectiveAnonOutcome = tenantHeaderAnonOutcome;
@@ -191,19 +214,17 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 SqlWrites: anonPhaseWrites,
                 Details: FormatPhaseDetails(effectiveAnonOutcome)));
 
+            // Wave 22 (H2): Any non-public anonymous call whose gRPC status is NOT UNAUTHENTICATED (16),
+            // NOT PERMISSION_DENIED (7), and NOT UNIMPLEMENTED (12) — INCLUDING INTERNAL (13) when
+            // HasAuthorizeMetadata == false — reached handler logic without authentication.
+            bool reachedWithoutAuth = !method.IsPublicOrAllowAnonymous
+                && effectiveAnonOutcome.GrpcStatus.HasValue
+                && effectiveAnonOutcome.GrpcStatus.Value is not (16 or 7 or 12)
+                && (effectiveAnonOutcome.GrpcStatus.Value != 13 || !method.HasAuthorizeMetadata);
+
             if (!method.IsPublicOrAllowAnonymous)
             {
-                if (effectiveAnonOutcome.IsAcceptedOk)
-                {
-                    serviceAnonOkCounts[method.ServiceName] = serviceAnonOkCounts.GetValueOrDefault(method.ServiceName) + 1;
-                }
-                else if (effectiveAnonOutcome.IsErrorOrUnimplemented)
-                {
-                    serviceAnonErrorCounts[method.ServiceName] = serviceAnonErrorCounts.GetValueOrDefault(method.ServiceName) + 1;
-                }
-
-                // NEVER emit MSEC309 for INTERNAL (13) or Unimplemented (12) — ReachedHandler excludes 16, 7, 12, and 13.
-                if (effectiveAnonOutcome.ReachedHandler)
+                if (reachedWithoutAuth)
                 {
                     unauthenticatedHits.Add(new UnauthenticatedGrpcMethodHit(
                         Method: method,
@@ -239,7 +260,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
 
                 CountSqlCommands(forgedSql, ref methodSqlReads, ref methodSqlWrites);
 
-                if (forgedOutcome.ReachedHandler && !effectiveAnonOutcome.ReachedHandler)
+                if (forgedOutcome.ReachedHandler && !reachedWithoutAuth)
                 {
                     findings.Add(new MSecurityFinding
                     {
@@ -253,7 +274,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                         LocationMember = method.MethodName,
                         IsRuntimeFinding = true,
                         Message = $"Inbound gRPC method '{method.FullName}' allowed a forged Bearer JWT token to reach handler logic ({FormatGrpcStatusName(forgedOutcome.GrpcStatus)}({forgedOutcome.GrpcStatus})) instead of returning UNAUTHENTICATED (16).",
-                        Evidence = $"Persona=ForgedJwt; GrpcPath={method.FullName}; HttpStatus={forgedOutcome.HttpStatusCode}; GrpcStatus={forgedOutcome.GrpcStatus}; GrpcStatusName={FormatGrpcStatusName(forgedOutcome.GrpcStatus)}; ReachedHandlerCount=1/1; StatusBreakdown=[{FormatGrpcStatusName(forgedOutcome.GrpcStatus)}=1]; InternalPortPosture={hasInternalPortPosture}; PayloadJson={{}}"
+                        Evidence = $"Persona=ForgedJwt; GrpcPath={method.FullName}; HttpStatus={forgedOutcome.HttpStatusCode}; GrpcStatus={forgedOutcome.GrpcStatus}; GrpcStatusName={FormatGrpcStatusName(forgedOutcome.GrpcStatus)}; ReachedHandlerCount=1/1; StatusBreakdown=[{FormatGrpcStatusName(forgedOutcome.GrpcStatus)}=1]; InternalPortPosture={hasInternalPortPosture}; ExposureAssumption={exposureAssumption}; PayloadJson={{}}"
                     });
                 }
             }
@@ -436,22 +457,46 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
 
                 if (leakedStack && !reportedStackLeakForMethod)
                 {
-                    if (!reportedCrashForMethod)
+                    MSecurityFinding stackLeakFinding = new()
                     {
-                        findings.Add(new MSecurityFinding
+                        RuleId = MSecurityRuleIds.MSEC310,
+                        Severity = MSecuritySeverity.High,
+                        OwaspApiCategory = "API8:2023",
+                        OwaspTop10Category = "A10:2025",
+                        CweId = "CWE-209",
+                        EndpointId = endpointId,
+                        LocationType = method.ServiceType.FullName,
+                        LocationMember = method.MethodName,
+                        IsRuntimeFinding = true,
+                        Message = $"Inbound gRPC method '{method.FullName}' leaked internal exception or stack-trace details in response during '{label}' probe.",
+                        Evidence = BuildMsec310Evidence(
+                            cause: "StackTraceLeak",
+                            probeLabel: label,
+                            grpcPath: method.FullName,
+                            outcome: fuzzOutcome,
+                            triggerReachability: "DirectClientInput",
+                            leakedStackTrace: true,
+                            exposureAssumption: exposureAssumption,
+                            grpcMessageMaxLen: 240)
+                    };
+
+                    if (reportedCrashForMethod)
+                    {
+                        int existingIdx = findings.FindLastIndex(f =>
+                            string.Equals(f.RuleId, MSecurityRuleIds.MSEC310, StringComparison.Ordinal)
+                            && string.Equals(f.EndpointId, endpointId, StringComparison.Ordinal));
+                        if (existingIdx >= 0)
                         {
-                            RuleId = MSecurityRuleIds.MSEC310,
-                            Severity = MSecuritySeverity.Critical,
-                            OwaspApiCategory = "API8:2023",
-                            OwaspTop10Category = "A10:2025",
-                            CweId = "CWE-209",
-                            EndpointId = endpointId,
-                            LocationType = method.ServiceType.FullName,
-                            LocationMember = method.MethodName,
-                            IsRuntimeFinding = true,
-                            Message = $"Inbound gRPC method '{method.FullName}' leaked internal exception or stack-trace details in response during '{label}' probe.",
-                            Evidence = $"Probe={label}; GrpcPath={method.FullName}; HttpStatus={fuzzOutcome.HttpStatusCode}; GrpcStatus={fuzzOutcome.GrpcStatus}; TriggerReachability=DirectClientInput; GrpcMessage={Truncate(fuzzOutcome.GrpcMessage, 240)}"
-                        });
+                            findings[existingIdx] = stackLeakFinding;
+                        }
+                        else
+                        {
+                            findings.Add(stackLeakFinding);
+                        }
+                    }
+                    else
+                    {
+                        findings.Add(stackLeakFinding);
                     }
 
                     reportedCrashForMethod = true;
@@ -481,7 +526,15 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                             LocationMember = method.MethodName,
                             IsRuntimeFinding = true,
                             Message = $"Inbound gRPC method '{method.FullName}' propagated a sandbox-blocked downstream HTTP failure as gRPC INTERNAL (13) / HTTP {fuzzOutcome.HttpStatusCode} instead of UNAVAILABLE (14).",
-                            Evidence = $"Cause=DownstreamHttpBlockedInSandbox; Probe={label}; GrpcPath={method.FullName}; HttpStatus={fuzzOutcome.HttpStatusCode}; GrpcStatus={fuzzOutcome.GrpcStatus}; TriggerReachability=DirectClientInput; GrpcMessage={Truncate(fuzzOutcome.GrpcMessage, 180)}"
+                            Evidence = BuildMsec310Evidence(
+                                cause: "DownstreamHttpBlockedInSandbox",
+                                probeLabel: label,
+                                grpcPath: method.FullName,
+                                outcome: fuzzOutcome,
+                                triggerReachability: "DirectClientInput",
+                                leakedStackTrace: false,
+                                exposureAssumption: exposureAssumption,
+                                grpcMessageMaxLen: 180)
                         });
                     }
                     else
@@ -489,7 +542,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                         findings.Add(new MSecurityFinding
                         {
                             RuleId = MSecurityRuleIds.MSEC310,
-                            Severity = MSecuritySeverity.High,
+                            Severity = MSecuritySeverity.Medium,
                             OwaspApiCategory = "API8:2023",
                             OwaspTop10Category = "A10:2025",
                             CweId = "CWE-755",
@@ -498,7 +551,15 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                             LocationMember = method.MethodName,
                             IsRuntimeFinding = true,
                             Message = $"Inbound gRPC method '{method.FullName}' crashed with unhandled gRPC INTERNAL (13) / HTTP {fuzzOutcome.HttpStatusCode} on '{label}' Protobuf fuzz probe.",
-                            Evidence = $"Cause=ApplicationUnhandledError; Probe={label}; GrpcPath={method.FullName}; HttpStatus={fuzzOutcome.HttpStatusCode}; GrpcStatus={fuzzOutcome.GrpcStatus}; TriggerReachability=DirectClientInput; GrpcMessage={Truncate(fuzzOutcome.GrpcMessage, 180)}"
+                            Evidence = BuildMsec310Evidence(
+                                cause: "ApplicationUnhandledError",
+                                probeLabel: label,
+                                grpcPath: method.FullName,
+                                outcome: fuzzOutcome,
+                                triggerReachability: "DirectClientInput",
+                                leakedStackTrace: false,
+                                exposureAssumption: exposureAssumption,
+                                grpcMessageMaxLen: 180)
                         });
                     }
 
@@ -506,9 +567,12 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 }
             }
 
-            // 5. MSEC310 Context-Dependency Calibration:
-            // If fuzz probes did not report a crash, inspect AuthenticatedContext (DirectClientInput -> High)
-            // and AnonymousDefault (EmptyAmbientContextOnly -> Medium when AuthenticatedContext did NOT crash!).
+            // 5. MSEC310 Context-Dependency & Posture Calibration (Wave 22 H4):
+            // Align severity with MSEC309's in-process exposure assumption:
+            //   - High: LeakedStackTrace=True
+            //   - Medium: DirectClientInput unhandled INTERNAL (13) without stack trace leak
+            //   - Low: EmptyAmbientContextOnly crash (handled cleanly when AuthenticatedContext metadata is supplied)
+            //   - Info: DownstreamHttpBlockedInSandbox
             if (!reportedCrashForMethod)
             {
                 if (authContextOutcome is { IsInternalOrServerError: true })
@@ -518,11 +582,13 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                     methodExceptionSummary ??= FormatGrpcExceptionSummary("AuthenticatedContext", authContextOutcome);
 
                     MSecuritySeverity severity = authLeakedStack
-                        ? MSecuritySeverity.Critical
-                        : (authContextOutcome.TriggeredDownstreamHttpInSandbox ? MSecuritySeverity.Info : MSecuritySeverity.High);
-                    string cause = authContextOutcome.TriggeredDownstreamHttpInSandbox
-                        ? "DownstreamHttpBlockedInSandbox"
-                        : "ApplicationUnhandledError";
+                        ? MSecuritySeverity.High
+                        : (authContextOutcome.TriggeredDownstreamHttpInSandbox ? MSecuritySeverity.Info : MSecuritySeverity.Medium);
+                    string cause = authLeakedStack
+                        ? "StackTraceLeak"
+                        : (authContextOutcome.TriggeredDownstreamHttpInSandbox
+                            ? "DownstreamHttpBlockedInSandbox"
+                            : "ApplicationUnhandledError");
 
                     findings.Add(new MSecurityFinding
                     {
@@ -536,7 +602,15 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                         LocationMember = method.MethodName,
                         IsRuntimeFinding = true,
                         Message = $"Inbound gRPC method '{method.FullName}' crashed with unhandled gRPC INTERNAL (13) / HTTP {authContextOutcome.HttpStatusCode} even with valid authenticated context metadata.",
-                        Evidence = $"Cause={cause}; Probe=AuthenticatedContext; GrpcPath={method.FullName}; HttpStatus={authContextOutcome.HttpStatusCode}; GrpcStatus={authContextOutcome.GrpcStatus}; TriggerReachability=DirectClientInput; GrpcMessage={Truncate(authContextOutcome.GrpcMessage, 180)}"
+                        Evidence = BuildMsec310Evidence(
+                            cause: cause,
+                            probeLabel: "AuthenticatedContext",
+                            grpcPath: method.FullName,
+                            outcome: authContextOutcome,
+                            triggerReachability: "DirectClientInput",
+                            leakedStackTrace: authLeakedStack,
+                            exposureAssumption: exposureAssumption,
+                            grpcMessageMaxLen: authLeakedStack ? 240 : 180)
                     });
                     reportedCrashForMethod = true;
                 }
@@ -551,7 +625,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                     MSecuritySeverity severity;
                     if (anonLeakedStack)
                     {
-                        severity = MSecuritySeverity.Critical;
+                        severity = MSecuritySeverity.High;
                     }
                     else if (effectiveAnonOutcome.TriggeredDownstreamHttpInSandbox)
                     {
@@ -559,15 +633,17 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                     }
                     else
                     {
-                        severity = emptyAmbientContextOnly ? MSecuritySeverity.Medium : MSecuritySeverity.High;
+                        severity = emptyAmbientContextOnly ? MSecuritySeverity.Low : MSecuritySeverity.Medium;
                     }
 
                     string reachability = emptyAmbientContextOnly
                         ? "EmptyAmbientContextOnly"
                         : "DirectClientInput";
-                    string cause = effectiveAnonOutcome.TriggeredDownstreamHttpInSandbox
-                        ? "DownstreamHttpBlockedInSandbox"
-                        : (emptyAmbientContextOnly ? "EmptyAmbientContextUnhandledError" : "ApplicationUnhandledError");
+                    string cause = anonLeakedStack
+                        ? "StackTraceLeak"
+                        : (effectiveAnonOutcome.TriggeredDownstreamHttpInSandbox
+                            ? "DownstreamHttpBlockedInSandbox"
+                            : (emptyAmbientContextOnly ? "EmptyAmbientContextUnhandledError" : "ApplicationUnhandledError"));
 
                     findings.Add(new MSecurityFinding
                     {
@@ -583,7 +659,15 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                         Message = emptyAmbientContextOnly
                             ? $"Inbound gRPC method '{method.FullName}' crashed with unhandled gRPC INTERNAL (13) when ambient context metadata headers were empty, but handled the request without INTERNAL (13) when authenticated context metadata was supplied."
                             : $"Inbound gRPC method '{method.FullName}' crashed with unhandled gRPC INTERNAL (13) / HTTP {effectiveAnonOutcome.HttpStatusCode} on anonymous default probe.",
-                        Evidence = $"Cause={cause}; Probe=AnonymousDefault; GrpcPath={method.FullName}; HttpStatus={effectiveAnonOutcome.HttpStatusCode}; GrpcStatus={effectiveAnonOutcome.GrpcStatus}; TriggerReachability={reachability}; GrpcMessage={Truncate(effectiveAnonOutcome.GrpcMessage, 180)}"
+                        Evidence = BuildMsec310Evidence(
+                            cause: cause,
+                            probeLabel: "AnonymousDefault",
+                            grpcPath: method.FullName,
+                            outcome: effectiveAnonOutcome,
+                            triggerReachability: reachability,
+                            leakedStackTrace: anonLeakedStack,
+                            exposureAssumption: exposureAssumption,
+                            grpcMessageMaxLen: anonLeakedStack ? 240 : 180)
                     });
                     reportedCrashForMethod = true;
                 }
@@ -635,15 +719,14 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             });
         }
 
-        // Emit MSEC309 unauthenticated-access findings calibrated honestly for in-process posture (T4/T6/Wave 21 F2)
+        // Emit consolidated service-level MSEC309 unauthenticated-access findings (Wave 22 H2)
         EmitUnauthenticatedGrpcFindings(
             findings,
             methods,
             unauthenticatedHits,
-            serviceAnonOkCounts,
-            serviceAnonErrorCounts,
             hasInternalPortPosture,
-            postureSource);
+            postureSource,
+            exposureAssumption);
 
         return new SecurityDeepSimulationModuleResult
         {
@@ -657,85 +740,72 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         List<MSecurityFinding> findings,
         List<DiscoveredGrpcMethod> allMethods,
         List<UnauthenticatedGrpcMethodHit> unauthenticatedHits,
-        Dictionary<string, int> serviceAnonOkCounts,
-        Dictionary<string, int> serviceAnonErrorCounts,
         bool hasInternalPortPosture,
-        string? postureSource)
+        string? postureSource,
+        string exposureAssumption)
     {
         if (unauthenticatedHits.Count == 0)
         {
             return;
         }
 
-        if (hasInternalPortPosture)
+        // Consolidate unauthenticated gRPC methods into ONE Medium finding per gRPC service
+        // (both for explicit internal-port configs and unverified in-process TestServer hosts),
+        // explicitly separating AnonymousOkRpcs, AnonymousInternalCrashRpcs, and AnonymousOtherHandlerStatusRpcs.
+        foreach (IGrouping<string, UnauthenticatedGrpcMethodHit> serviceGroup in unauthenticatedHits
+            .GroupBy(static h => h.Method.ServiceName, StringComparer.OrdinalIgnoreCase))
         {
-            // Group by gRPC service and emit ONE Medium defense-in-depth finding listing ALL affected RPC methods.
-            foreach (IGrouping<string, UnauthenticatedGrpcMethodHit> serviceGroup in unauthenticatedHits
-                .GroupBy(static h => h.Method.ServiceName, StringComparer.OrdinalIgnoreCase))
-            {
-                List<UnauthenticatedGrpcMethodHit> hits = [.. serviceGroup];
-                DiscoveredGrpcMethod firstMethod = hits[0].Method;
-                string serviceName = firstMethod.ServiceName;
-                int totalNonPublicInService = allMethods.Count(m =>
-                    string.Equals(m.ServiceName, serviceName, StringComparison.OrdinalIgnoreCase)
-                    && !m.IsPublicOrAllowAnonymous);
-                int anonOkCount = serviceAnonOkCounts.GetValueOrDefault(serviceName);
-                int anonErrorCount = serviceAnonErrorCounts.GetValueOrDefault(serviceName);
-                bool anyTenantHeaderRoutable = hits.Any(static h => h.TenantHeaderRoutable);
-                string? tenantHeaderUsed = hits
-                    .Select(static h => h.TenantHeaderUsed)
-                    .FirstOrDefault(static h => !string.IsNullOrWhiteSpace(h));
+            List<UnauthenticatedGrpcMethodHit> hits = [.. serviceGroup];
+            DiscoveredGrpcMethod firstMethod = hits[0].Method;
+            string serviceName = firstMethod.ServiceName;
+            int totalNonPublicInService = allMethods.Count(m =>
+                string.Equals(m.ServiceName, serviceName, StringComparison.OrdinalIgnoreCase)
+                && !m.IsPublicOrAllowAnonymous);
 
-                string affectedMethodsCsv = string.Join(", ", hits.Select(static h => h.Method.MethodName));
-                string statusBreakdownCsv = string.Join(
-                    ", ",
-                    hits.GroupBy(static h => h.Outcome.GrpcStatus)
-                        .OrderBy(static g => g.Key ?? int.MaxValue)
-                        .Select(static g => $"{FormatGrpcStatusName(g.Key)}={g.Count()}"));
-                string methodOutcomesCsv = string.Join(
-                    ", ",
-                    hits.Select(static h => $"{h.Method.MethodName}({FormatGrpcStatusName(h.Outcome.GrpcStatus)}={h.Outcome.GrpcStatus},http={h.Outcome.HttpStatusCode})"));
+            List<string> anonOkRpcs = hits
+                .Where(static h => h.Outcome.GrpcStatus == 0)
+                .Select(static h => h.Method.MethodName)
+                .ToList();
+            List<string> anonInternalCrashRpcs = hits
+                .Where(static h => h.Outcome.GrpcStatus == 13)
+                .Select(static h => h.Method.MethodName)
+                .ToList();
+            List<string> anonOtherHandlerStatusRpcs = hits
+                .Where(static h => h.Outcome.GrpcStatus is not (0 or 13))
+                .Select(static h => h.Method.MethodName)
+                .ToList();
 
-                findings.Add(new MSecurityFinding
-                {
-                    RuleId = MSecurityRuleIds.MSEC309,
-                    Severity = MSecuritySeverity.Medium,
-                    OwaspApiCategory = "API1:2023",
-                    OwaspTop10Category = "A01:2025",
-                    CweId = "CWE-306",
-                    EndpointId = $"GRPC /{serviceName}/*",
-                    LocationType = firstMethod.ServiceType.FullName,
-                    LocationMember = "*",
-                    IsRuntimeFinding = true,
-                    Message =
-                        $"Internal-port gRPC service '/{serviceName}' allowed unauthenticated calls to reach handler logic on {hits.Count}/{totalNonPublicInService} method(s) ({statusBreakdownCsv}) without [Authorize]/[AllowAnonymous] " +
-                        $"(defense-in-depth; relies on network-layer isolation of the internal gRPC port" +
-                        (anyTenantHeaderRoutable ? $" and allows caller-selected tenant routing via '{tenantHeaderUsed}'" : string.Empty) +
-                        ").",
-                    Evidence =
-                        $"Persona=Anonymous; InternalPortPosture=True; PostureSource={postureSource ?? "Detected"}; " +
-                        $"ExploitationCondition=IfInternalGrpcPortExposed; ExposureAssumption=InternalPortConfigured_IfInternalGrpcPortExposed; " +
-                        $"AnonymousOkCount={anonOkCount}; AnonymousErrorCount={anonErrorCount}; " +
-                        $"ReachedHandlerCount={hits.Count}/{totalNonPublicInService}; " +
-                        $"StatusBreakdown=[{statusBreakdownCsv}]; AffectedCount={hits.Count}/{totalNonPublicInService}; " +
-                        $"AffectedMethods=[{affectedMethodsCsv}]; MethodOutcomes=[{methodOutcomesCsv}]; " +
-                        $"TenantHeaderRoutable={anyTenantHeaderRoutable}; TenantHeaderUsed={tenantHeaderUsed ?? "none"}"
-                });
-            }
+            bool anyTenantHeaderRoutable = hits.Any(static h => h.TenantHeaderRoutable);
+            string? tenantHeaderUsed = hits
+                .Select(static h => h.TenantHeaderUsed)
+                .FirstOrDefault(static h => !string.IsNullOrWhiteSpace(h));
 
-            return;
-        }
+            string affectedMethodsCsv = string.Join(", ", hits.Select(static h => h.Method.MethodName));
+            string anonOkRpcsCsv = string.Join(", ", anonOkRpcs);
+            string anonInternalCrashRpcsCsv = string.Join(", ", anonInternalCrashRpcs);
+            string anonOtherHandlerStatusRpcsCsv = string.Join(", ", anonOtherHandlerStatusRpcs);
+            string statusBreakdownCsv = string.Join(
+                ", ",
+                hits.GroupBy(static h => h.Outcome.GrpcStatus)
+                    .OrderBy(static g => g.Key ?? int.MaxValue)
+                    .Select(static g => $"{FormatGrpcStatusName(g.Key)}={g.Count()}"));
+            string methodOutcomesCsv = string.Join(
+                ", ",
+                hits.Select(static h => $"{h.Method.MethodName}({FormatGrpcStatusName(h.Outcome.GrpcStatus)}={h.Outcome.GrpcStatus},http={h.Outcome.HttpStatusCode})"));
 
-        // In-process TestServer / WebApplicationFactory cannot prove whether the gRPC port is publicly exposed
-        // in production -> calibrate honestly to Medium with explicit ExposureAssumption metadata.
-        foreach (UnauthenticatedGrpcMethodHit hit in unauthenticatedHits)
-        {
-            string statusName = FormatGrpcStatusName(hit.Outcome.GrpcStatus);
-            string statusPhrase = hit.Outcome.GrpcStatus == 0
-                ? $"returned {statusName}(0)"
-                : $"reached handler logic ({statusName}={hit.Outcome.GrpcStatus})";
-            int anonOkCount = serviceAnonOkCounts.GetValueOrDefault(hit.Method.ServiceName);
-            int anonErrorCount = serviceAnonErrorCounts.GetValueOrDefault(hit.Method.ServiceName);
+            string message = hasInternalPortPosture
+                ? $"Internal-port gRPC service '/{serviceName}' allowed unauthenticated calls to reach handler logic on {hits.Count}/{totalNonPublicInService} method(s) ({statusBreakdownCsv}) without [Authorize]/[AllowAnonymous] " +
+                  $"(defense-in-depth; relies on network-layer isolation of the internal gRPC port" +
+                  (anyTenantHeaderRoutable ? $" and allows caller-selected tenant routing via '{tenantHeaderUsed}'" : string.Empty) +
+                  ")."
+                : $"Inbound gRPC service '/{serviceName}' allowed unauthenticated calls to reach handler logic on {hits.Count}/{totalNonPublicInService} method(s) ({statusBreakdownCsv}; OK={anonOkRpcs.Count}, InternalCrash={anonInternalCrashRpcs.Count}, OtherHandlerStatus={anonOtherHandlerStatusRpcs.Count}) without [Authorize]/[AllowAnonymous] " +
+                  $"(in-process exposure unverified; treat as Critical if this gRPC port is publicly exposed" +
+                  (anyTenantHeaderRoutable ? $"; allows caller-selected tenant routing via '{tenantHeaderUsed}'" : string.Empty) +
+                  ").";
+
+            string posturePrefix = hasInternalPortPosture
+                ? $"InternalPortPosture=True; PostureSource={postureSource ?? "Detected"}; "
+                : "InternalPortPosture=False; ";
 
             findings.Add(new MSecurityFinding
             {
@@ -744,21 +814,62 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 OwaspApiCategory = "API1:2023",
                 OwaspTop10Category = "A01:2025",
                 CweId = "CWE-306",
-                EndpointId = $"GRPC {hit.Method.FullName}",
-                LocationType = hit.Method.ServiceType.FullName,
-                LocationMember = hit.Method.MethodName,
+                EndpointId = $"GRPC /{serviceName}/*",
+                LocationType = firstMethod.ServiceType.FullName,
+                LocationMember = "*",
                 IsRuntimeFinding = true,
-                Message = $"Inbound gRPC method '{hit.Method.FullName}' allowed an unauthenticated anonymous call and {statusPhrase} without [AllowAnonymous]/[MPublicEndpoint] (in-process exposure unverified; treat as Critical if this gRPC port is publicly exposed).",
+                Message = message,
                 Evidence =
-                    $"Persona=Anonymous; GrpcPath={hit.Method.FullName}; HttpStatus={hit.Outcome.HttpStatusCode}; " +
-                    $"GrpcStatus={hit.Outcome.GrpcStatus}; GrpcStatusName={statusName}; ReachedHandlerCount=1/1; " +
-                    $"StatusBreakdown=[{statusName}=1]; HasAuthorizeMetadata={hit.Method.HasAuthorizeMetadata}; " +
-                    $"InternalPortPosture=False; ExposureAssumption=InProcessUnverified_IfInternalGrpcPortExposed; " +
-                    $"AnonymousOkCount={anonOkCount}; AnonymousErrorCount={anonErrorCount}; " +
-                    $"TenantHeaderRoutable={hit.TenantHeaderRoutable}; " +
-                    $"TenantHeaderUsed={hit.TenantHeaderUsed ?? "none"}; PayloadJson={{}}"
+                    $"Persona=Anonymous; {posturePrefix}" +
+                    $"ExploitationCondition=IfInternalGrpcPortExposed; ExposureAssumption={exposureAssumption}; " +
+                    $"ReachedWithoutAuthCount={hits.Count}/{totalNonPublicInService}; " +
+                    $"ReachedHandlerCount={hits.Count}/{totalNonPublicInService}; " +
+                    $"AnonymousOkCount={anonOkRpcs.Count}; " +
+                    $"AnonymousInternalCrashCount={anonInternalCrashRpcs.Count}; " +
+                    $"AnonymousOtherHandlerStatusCount={anonOtherHandlerStatusRpcs.Count}; " +
+                    $"AnonymousOkRpcs=[{anonOkRpcsCsv}]; " +
+                    $"AnonymousInternalCrashRpcs=[{anonInternalCrashRpcsCsv}]; " +
+                    $"AnonymousOtherHandlerStatusRpcs=[{anonOtherHandlerStatusRpcsCsv}]; " +
+                    $"StatusBreakdown=[{statusBreakdownCsv}]; AffectedCount={hits.Count}/{totalNonPublicInService}; " +
+                    $"AffectedMethods=[{affectedMethodsCsv}]; MethodOutcomes=[{methodOutcomesCsv}]; " +
+                    $"TenantHeaderRoutable={anyTenantHeaderRoutable}; TenantHeaderUsed={tenantHeaderUsed ?? "none"}"
             });
         }
+    }
+
+    private static string BuildMsec310Evidence(
+        string? cause,
+        string probeLabel,
+        string grpcPath,
+        GrpcProbeOutcome outcome,
+        string triggerReachability,
+        bool leakedStackTrace,
+        string exposureAssumption,
+        int grpcMessageMaxLen)
+    {
+        StringBuilder sb = new();
+        if (!string.IsNullOrWhiteSpace(cause))
+        {
+            sb.Append("Cause=").Append(cause).Append("; ");
+        }
+
+        sb.Append("Probe=").Append(probeLabel)
+            .Append("; GrpcPath=").Append(grpcPath)
+            .Append("; HttpStatus=").Append(outcome.HttpStatusCode.ToString(CultureInfo.InvariantCulture))
+            .Append("; GrpcStatus=").Append(outcome.GrpcStatus?.ToString(CultureInfo.InvariantCulture) ?? "none")
+            .Append("; TriggerReachability=").Append(triggerReachability)
+            .Append("; LeakedStackTrace=").Append(leakedStackTrace)
+            .Append("; GrpcMessage=").Append(Truncate(ScrubSensitiveText(outcome.GrpcMessage), grpcMessageMaxLen));
+
+        if (!string.IsNullOrWhiteSpace(outcome.RootExceptionType))
+        {
+            sb.Append("; RootExceptionType=").Append(outcome.RootExceptionType);
+            sb.Append("; RootExceptionMessage=").Append(Truncate(SanitizeAndScrubExceptionMessage(outcome.RootExceptionMessage), 240));
+            sb.Append("; TopAppFrame=").Append(string.IsNullOrWhiteSpace(outcome.TopAppFrame) ? "none" : outcome.TopAppFrame);
+        }
+
+        sb.Append("; ExposureAssumption=").Append(exposureAssumption);
+        return sb.ToString();
     }
 
     private static void ApplyAuthenticatedContextMetadata(
@@ -810,12 +921,25 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
 
         if (!string.IsNullOrWhiteSpace(outcome.GrpcMessage))
         {
-            sb.Append("; GrpcMessage=").Append(Truncate(outcome.GrpcMessage, 160));
+            sb.Append("; GrpcMessage=").Append(Truncate(ScrubSensitiveText(outcome.GrpcMessage), 160));
         }
 
-        if (!string.IsNullOrWhiteSpace(outcome.ServerException))
+        if (!string.IsNullOrWhiteSpace(outcome.RootExceptionType))
         {
-            sb.Append("; ").Append(Truncate(outcome.ServerException, 200));
+            sb.Append("; RootExceptionType=").Append(outcome.RootExceptionType);
+            if (!string.IsNullOrWhiteSpace(outcome.RootExceptionMessage))
+            {
+                sb.Append("; RootExceptionMessage=").Append(Truncate(SanitizeAndScrubExceptionMessage(outcome.RootExceptionMessage), 160));
+            }
+
+            if (!string.IsNullOrWhiteSpace(outcome.TopAppFrame))
+            {
+                sb.Append("; TopAppFrame=").Append(outcome.TopAppFrame);
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(outcome.ServerException))
+        {
+            sb.Append("; ").Append(Truncate(ScrubSensitiveText(outcome.ServerException), 200));
         }
 
         return sb.ToString();
@@ -826,14 +950,22 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         string statusName = FormatGrpcStatusName(outcome.GrpcStatus);
         string statusPart = $"gRPC {statusName}({outcome.GrpcStatus?.ToString(CultureInfo.InvariantCulture) ?? "none"}) / HTTP {outcome.HttpStatusCode}";
 
+        if (!string.IsNullOrWhiteSpace(outcome.RootExceptionType))
+        {
+            string scrubbedMsg = Truncate(SanitizeAndScrubExceptionMessage(outcome.RootExceptionMessage), 240);
+            string msgPart = !string.IsNullOrWhiteSpace(scrubbedMsg) ? $": {scrubbedMsg}" : string.Empty;
+            string framePart = !string.IsNullOrWhiteSpace(outcome.TopAppFrame) ? $" at {outcome.TopAppFrame}" : string.Empty;
+            return $"{phaseName}: {statusPart}; {outcome.RootExceptionType}{msgPart}{framePart}";
+        }
+
         if (!string.IsNullOrWhiteSpace(outcome.ServerException))
         {
-            return $"{phaseName}: {statusPart}; {Truncate(outcome.ServerException, 220)}";
+            return $"{phaseName}: {statusPart}; {Truncate(ScrubSensitiveText(outcome.ServerException), 220)}";
         }
 
         if (!string.IsNullOrWhiteSpace(outcome.GrpcMessage))
         {
-            return $"{phaseName}: {statusPart}: {Truncate(outcome.GrpcMessage, 220)}";
+            return $"{phaseName}: {statusPart}: {Truncate(ScrubSensitiveText(outcome.GrpcMessage), 220)}";
         }
 
         return $"{phaseName}: {statusPart}";
@@ -1532,6 +1664,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
         applyHeaders?.Invoke(request);
 
+        using GrpcProbeFirstChanceScope firstChanceScope = new(probeId);
+
         try
         {
             using HttpResponseMessage response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
@@ -1545,15 +1679,16 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             bool isAcceptedOk = response.StatusCode == HttpStatusCode.OK
                 && grpcStatus == 0;
 
-            // T4 + Wave 21 F2: Only UNAUTHENTICATED (16), PERMISSION_DENIED (7), or HTTP 401/403 (without a non-auth gRPC status)
-            // prove auth rejection. INTERNAL (13) and UNIMPLEMENTED (12) are server errors / unimplemented methods, NEVER
-            // unauthenticated access successes (MSEC309). Any other non-auth gRPC status (0 OK, 3 InvalidArgument, 5 NotFound,
-            // 9 FailedPrecondition, 10 Aborted, 11 OutOfRange, 14 Unavailable, etc.) proves the call bypassed auth and reached handler logic.
             bool isAuthRejected = grpcStatus is 16 or 7
                 || (grpcStatus is null && httpStatus is 401 or 403);
             bool reachedHandler = grpcStatus.HasValue && grpcStatus.Value is not (16 or 7 or 12 or 13);
-            string? serverException = (grpcStatus == 13 || httpStatus >= 500)
+            bool isInternalOrServerError = grpcStatus == 13 || httpStatus >= 500;
+            string? serverException = isInternalOrServerError
                 ? MiddlewareLifecycleProbe.TryFindProbeException(hostContext, probeId)
+                : null;
+
+            CapturedRootException? capturedRoot = isInternalOrServerError
+                ? firstChanceScope.TryGetBestRootException() ?? TryParseServerExceptionFallback(serverException)
                 : null;
 
             return new GrpcProbeOutcome(
@@ -1565,7 +1700,10 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 IsAuthRejected: isAuthRejected,
                 ReachedHandler: reachedHandler,
                 TriggeredDownstreamHttpInSandbox: outboundAfter > outboundBefore,
-                ServerException: serverException);
+                ServerException: serverException,
+                RootExceptionType: capturedRoot?.RootExceptionType,
+                RootExceptionMessage: capturedRoot?.RootExceptionMessage,
+                TopAppFrame: capturedRoot?.TopAppFrame);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1580,6 +1718,10 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 ex.Message);
             int outboundAfter = ScopedEfSqlAuditListener.GetOutboundHttpSnapshotCount(hostContext);
             string? serverException = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, probeId);
+            CapturedRootException? capturedRoot = firstChanceScope.TryGetBestRootException()
+                ?? CaptureFromException(ex)
+                ?? TryParseServerExceptionFallback(serverException);
+
             return new GrpcProbeOutcome(
                 HttpStatusCode: 500,
                 GrpcStatus: 13,
@@ -1589,7 +1731,10 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 IsAuthRejected: false,
                 ReachedHandler: false,
                 TriggeredDownstreamHttpInSandbox: outboundAfter > outboundBefore,
-                ServerException: serverException);
+                ServerException: serverException,
+                RootExceptionType: capturedRoot?.RootExceptionType,
+                RootExceptionMessage: capturedRoot?.RootExceptionMessage,
+                TopAppFrame: capturedRoot?.TopAppFrame);
         }
     }
 
@@ -1659,6 +1804,30 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         return false;
     }
 
+    internal static string ScrubSensitiveText(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return string.Empty;
+        }
+
+        string singleLine = value.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        string scrubbed = JwtTokenRegex.Replace(singleLine, "[REDACTED_JWT]");
+        scrubbed = BearerOrBasicTokenRegex.Replace(scrubbed, "$1 [REDACTED]");
+        scrubbed = SensitiveKeyValueRegex.Replace(scrubbed, "$1$2[REDACTED]");
+        return scrubbed;
+    }
+
+    private static string SanitizeAndScrubExceptionMessage(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return string.Empty;
+        }
+
+        return ScrubSensitiveText(value).Replace(';', ',');
+    }
+
     private static string Truncate(string? value, int maxLen)
     {
         if (string.IsNullOrEmpty(value))
@@ -1666,7 +1835,368 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             return string.Empty;
         }
 
-        return value.Length <= maxLen ? value : value[..maxLen] + "...";
+        if (value.Length <= maxLen)
+        {
+            return value;
+        }
+
+        return maxLen > 3 ? value[..(maxLen - 3)] + "..." : value[..maxLen];
+    }
+
+    private static bool IsGrpcWrapperException(Exception ex)
+    {
+        Type exType = ex.GetType();
+        string fullName = exType.FullName ?? exType.Name;
+        return string.Equals(fullName, "Grpc.Core.RpcException", StringComparison.Ordinal)
+            || string.Equals(exType.Name, "RpcException", StringComparison.Ordinal);
+    }
+
+    private static Exception? UnwrapDeepestNonWrapperException(Exception ex)
+    {
+        Exception? deepest = null;
+        Exception? current = ex;
+        int depth = 0;
+
+        while (current is not null && depth++ < 16)
+        {
+            if (current is AggregateException agg && agg.InnerExceptions.Count > 0)
+            {
+                current = agg.InnerExceptions[0];
+                continue;
+            }
+
+            if (current is not OperationCanceledException && !IsGrpcWrapperException(current))
+            {
+                deepest = current;
+            }
+
+            current = current.InnerException;
+        }
+
+        return deepest;
+    }
+
+    private static CapturedRootException? CaptureFromException(Exception ex)
+    {
+        Exception? root = UnwrapDeepestNonWrapperException(ex);
+        if (root is null)
+        {
+            return null;
+        }
+
+        string? topAppFrame = TryExtractTopAppFrameFromStackTrace(new StackTrace(root, fNeedFileInfo: true));
+        return new CapturedRootException(
+            RootExceptionType: root.GetType().FullName ?? root.GetType().Name,
+            RootExceptionMessage: Truncate(SanitizeAndScrubExceptionMessage(root.Message), 240),
+            TopAppFrame: topAppFrame);
+    }
+
+    private static CapturedRootException? TryParseServerExceptionFallback(string? serverException)
+    {
+        if (string.IsNullOrWhiteSpace(serverException))
+        {
+            return null;
+        }
+
+        int colonIdx = serverException.IndexOf(": ", StringComparison.Ordinal);
+        if (colonIdx > 0)
+        {
+            string exType = serverException[..colonIdx].Trim();
+            string exMsg = serverException[(colonIdx + 2)..].Trim();
+            return new CapturedRootException(
+                RootExceptionType: exType,
+                RootExceptionMessage: Truncate(SanitizeAndScrubExceptionMessage(exMsg), 240),
+                TopAppFrame: null);
+        }
+
+        return new CapturedRootException(
+            RootExceptionType: serverException.Trim(),
+            RootExceptionMessage: string.Empty,
+            TopAppFrame: null);
+    }
+
+    private static string? TryExtractTopAppFrameFromStackTrace(StackTrace? stackTrace)
+    {
+        if (stackTrace is null)
+        {
+            return null;
+        }
+
+        StackFrame[]? frames = stackTrace.GetFrames();
+        if (frames is null || frames.Length == 0)
+        {
+            return null;
+        }
+
+        foreach (StackFrame frame in frames)
+        {
+            MethodBase? method = frame.GetMethod();
+            if (method is null)
+            {
+                continue;
+            }
+
+            Type? declaringType = method.DeclaringType;
+            if (declaringType is null)
+            {
+                continue;
+            }
+
+            string displayMethodName = method.Name;
+            Type effectiveType = declaringType;
+
+            if (effectiveType.Name.StartsWith('<') && effectiveType.DeclaringType is { } outerType)
+            {
+                int endAngle = effectiveType.Name.IndexOf('>');
+                if (endAngle > 1)
+                {
+                    displayMethodName = effectiveType.Name[1..endAngle];
+                }
+
+                effectiveType = outerType;
+            }
+            else if (displayMethodName.StartsWith('<'))
+            {
+                int endAngle = displayMethodName.IndexOf('>');
+                if (endAngle > 1)
+                {
+                    displayMethodName = displayMethodName[1..endAngle];
+                }
+            }
+
+            while (effectiveType.Name.StartsWith("<>", StringComparison.Ordinal) && effectiveType.DeclaringType is { } parentType)
+            {
+                effectiveType = parentType;
+            }
+
+            string typeFullName = effectiveType.FullName ?? effectiveType.Name;
+            if (IsExcludedStackFrameNamespace(typeFullName))
+            {
+                continue;
+            }
+
+            string formattedType = typeFullName.Replace('+', '.');
+            string? filePath = frame.GetFileName();
+            int lineNumber = frame.GetFileLineNumber();
+            if (!string.IsNullOrWhiteSpace(filePath) && lineNumber > 0)
+            {
+                string fileName = Path.GetFileName(filePath);
+                if (!string.IsNullOrWhiteSpace(fileName))
+                {
+                    return $"{formattedType}.{displayMethodName} ({fileName}:{lineNumber})";
+                }
+            }
+
+            return $"{formattedType}.{displayMethodName}";
+        }
+
+        return null;
+    }
+
+    private static bool IsExcludedStackFrameNamespace(string typeFullName)
+    {
+        if (string.IsNullOrWhiteSpace(typeFullName))
+        {
+            return true;
+        }
+
+        // Preserve test fixture frames inside Muonroi.SecurityTesting.Tests.* while excluding library internals.
+        if (typeFullName.StartsWith("Muonroi.SecurityTesting.Tests.", StringComparison.Ordinal)
+            || typeFullName.StartsWith("Muonroi.SecurityTesting.Enterprise.Tests.", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return typeFullName.StartsWith("System.", StringComparison.Ordinal)
+            || typeFullName.StartsWith("Microsoft.", StringComparison.Ordinal)
+            || typeFullName.StartsWith("Grpc.", StringComparison.Ordinal)
+            || typeFullName.StartsWith("Calzolari.", StringComparison.Ordinal)
+            || typeFullName.StartsWith("Muonroi.SecurityTesting.", StringComparison.Ordinal)
+            || typeFullName.StartsWith("Xunit.", StringComparison.Ordinal)
+            || typeFullName.StartsWith("Internal.", StringComparison.Ordinal);
+    }
+
+    private sealed record CapturedRootException(
+        string RootExceptionType,
+        string RootExceptionMessage,
+        string? TopAppFrame);
+
+    private sealed class GrpcProbeFirstChanceScope : IDisposable
+    {
+        private const int MaxCapturedCandidates = 32;
+        private static readonly AsyncLocal<string?> ActiveProbeToken = new();
+        private static int s_activeScopeCount;
+
+        [ThreadStatic]
+        private static bool s_inFirstChanceHandler;
+
+        private readonly string _probeToken;
+        private readonly string? _previousToken;
+        private readonly EventHandler<FirstChanceExceptionEventArgs> _handler;
+        private readonly object _sync = new();
+        private readonly List<CandidateEntry> _candidates = [];
+        private int _disposed;
+
+        public GrpcProbeFirstChanceScope(string probeToken)
+        {
+            _probeToken = probeToken;
+            _previousToken = ActiveProbeToken.Value;
+            ActiveProbeToken.Value = probeToken;
+            Interlocked.Increment(ref s_activeScopeCount);
+
+            _handler = OnFirstChanceException;
+            AppDomain.CurrentDomain.FirstChanceException += _handler;
+        }
+
+        public CapturedRootException? TryGetBestRootException()
+        {
+            lock (_sync)
+            {
+                if (_candidates.Count == 0)
+                {
+                    return null;
+                }
+
+                // Prefer exceptions captured on the exact AsyncLocal probe token; fall back to single-scope window matches.
+                bool hasLocal = _candidates.Any(static c => c.FromLocalToken);
+                IEnumerable<CandidateEntry> pool = hasLocal
+                    ? _candidates.Where(static c => c.FromLocalToken)
+                    : _candidates;
+
+                CandidateEntry? bestWithFrame = null;
+                CandidateEntry? bestOverall = null;
+                foreach (CandidateEntry entry in pool)
+                {
+                    bestOverall = entry;
+                    if (!string.IsNullOrWhiteSpace(entry.TopAppFrame))
+                    {
+                        bestWithFrame = entry;
+                    }
+                }
+
+                CandidateEntry? chosen = bestWithFrame ?? bestOverall;
+                return chosen is null
+                    ? null
+                    : new CapturedRootException(
+                        chosen.RootExceptionType,
+                        chosen.RootExceptionMessage,
+                        chosen.TopAppFrame);
+            }
+        }
+
+        private void OnFirstChanceException(object? sender, FirstChanceExceptionEventArgs e)
+        {
+            if (s_inFirstChanceHandler || Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            s_inFirstChanceHandler = true;
+            try
+            {
+                string? currentToken = ActiveProbeToken.Value;
+                bool fromLocalToken = string.Equals(currentToken, _probeToken, StringComparison.Ordinal);
+                bool matchesFallbackWindow = currentToken is null && Volatile.Read(ref s_activeScopeCount) == 1;
+                if (!fromLocalToken && !matchesFallbackWindow)
+                {
+                    return;
+                }
+
+                Exception ex = e.Exception;
+                if (ex is OperationCanceledException)
+                {
+                    return;
+                }
+
+                if (IsGrpcWrapperException(ex) && ex.InnerException is null)
+                {
+                    return;
+                }
+
+                Exception? root = UnwrapDeepestNonWrapperException(ex);
+                if (root is null)
+                {
+                    return;
+                }
+
+                string? topAppFrame = TryExtractTopAppFrameFromStackTrace(new StackTrace(root, fNeedFileInfo: true))
+                    ?? TryExtractTopAppFrameFromStackTrace(new StackTrace(skipFrames: 1, fNeedFileInfo: true));
+
+                string rootType = root.GetType().FullName ?? root.GetType().Name;
+                string rootMessage = Truncate(SanitizeAndScrubExceptionMessage(root.Message), 240);
+
+                lock (_sync)
+                {
+                    int existingIdx = -1;
+                    for (int i = 0; i < _candidates.Count; i++)
+                    {
+                        if (ReferenceEquals(_candidates[i].RootException, root))
+                        {
+                            existingIdx = i;
+                            break;
+                        }
+                    }
+
+                    if (existingIdx >= 0)
+                    {
+                        CandidateEntry existing = _candidates[existingIdx];
+                        string? mergedFrame = !string.IsNullOrWhiteSpace(existing.TopAppFrame)
+                            ? existing.TopAppFrame
+                            : topAppFrame;
+                        _candidates.RemoveAt(existingIdx);
+                        _candidates.Add(existing with
+                        {
+                            TopAppFrame = mergedFrame,
+                            FromLocalToken = existing.FromLocalToken || fromLocalToken
+                        });
+                    }
+                    else
+                    {
+                        if (_candidates.Count >= MaxCapturedCandidates)
+                        {
+                            _candidates.RemoveAt(0);
+                        }
+
+                        _candidates.Add(new CandidateEntry(
+                            root,
+                            rootType,
+                            rootMessage,
+                            topAppFrame,
+                            fromLocalToken));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[GrpcServerSecuritySimulationModule] FirstChanceException observer error ignored: {Message}",
+                    ex.Message);
+            }
+            finally
+            {
+                s_inFirstChanceHandler = false;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            AppDomain.CurrentDomain.FirstChanceException -= _handler;
+            Interlocked.Decrement(ref s_activeScopeCount);
+            ActiveProbeToken.Value = _previousToken;
+        }
+
+        private sealed record CandidateEntry(
+            Exception RootException,
+            string RootExceptionType,
+            string RootExceptionMessage,
+            string? TopAppFrame,
+            bool FromLocalToken);
     }
 
     private enum ProtobufMutationKind
@@ -1697,10 +2227,12 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         bool IsAuthRejected,
         bool ReachedHandler,
         bool TriggeredDownstreamHttpInSandbox,
-        string? ServerException = null)
+        string? ServerException = null,
+        string? RootExceptionType = null,
+        string? RootExceptionMessage = null,
+        string? TopAppFrame = null)
     {
         public bool IsInternalOrServerError => GrpcStatus == 13 || HttpStatusCode >= 500;
-        public bool IsErrorOrUnimplemented => GrpcStatus is 12 or 13 || HttpStatusCode >= 500;
     }
 
     private sealed record UnauthenticatedGrpcMethodHit(

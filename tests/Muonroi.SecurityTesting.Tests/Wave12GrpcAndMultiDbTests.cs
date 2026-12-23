@@ -112,26 +112,21 @@ public sealed class Wave12GrpcAndMultiDbTests
         SecurityAuditOrchestrator orchestrator = new();
         MSecurityAuditReport report = await orchestrator.RunAuditAsync(factory, factory.SecurityOptions);
 
-        // T4 + Wave 21 F2: InvalidArgument (3) and NotFound (5) on unauthenticated calls prove handler was reached ->
-        // MSEC309 calibrated to Medium on in-process TestServer with explicit ExposureAssumption metadata
-        Assert.Contains(report.Findings, f =>
-            f.RuleId == MSecurityRuleIds.MSEC309
-            && f.Severity == MSecuritySeverity.Medium
-            && f.EndpointId == "GRPC /acme.catalog.v1.CatalogQueries/GetItemByCode"
-            && f.Evidence != null
-            && f.Evidence.Contains("ExposureAssumption=InProcessUnverified_IfInternalGrpcPortExposed", StringComparison.Ordinal));
+        // T4 + Wave 22 H2: InvalidArgument (3) and NotFound (5) on unauthenticated calls prove handler was reached ->
+        // consolidated into 1 service-level Medium MSEC309 finding on in-process TestServer with explicit ExposureAssumption metadata
+        MSecurityFinding catalogMsec309 = Assert.Single(report.Findings, f => f.RuleId == MSecurityRuleIds.MSEC309);
+        Assert.Equal(MSecuritySeverity.Medium, catalogMsec309.Severity);
+        Assert.Equal("GRPC /acme.catalog.v1.CatalogQueries/*", catalogMsec309.EndpointId);
+        Assert.NotNull(catalogMsec309.Evidence);
+        Assert.Contains("ExposureAssumption=InProcessUnverified_IfInternalGrpcPortExposed", catalogMsec309.Evidence, StringComparison.Ordinal);
+        Assert.Contains("ReachedWithoutAuthCount=2/4", catalogMsec309.Evidence, StringComparison.Ordinal);
+        Assert.Contains("AnonymousOtherHandlerStatusCount=2", catalogMsec309.Evidence, StringComparison.Ordinal);
+        Assert.Contains("GetItemByCode", catalogMsec309.Evidence, StringComparison.Ordinal);
+        Assert.Contains("GetItemById", catalogMsec309.Evidence, StringComparison.Ordinal);
 
-        Assert.Contains(report.Findings, f =>
-            f.RuleId == MSecurityRuleIds.MSEC309
-            && f.Severity == MSecuritySeverity.Medium
-            && f.EndpointId == "GRPC /acme.catalog.v1.CatalogQueries/GetItemById"
-            && f.Evidence != null
-            && f.Evidence.Contains("ExposureAssumption=InProcessUnverified_IfInternalGrpcPortExposed", StringComparison.Ordinal));
-
-        // Hardened method returning Unauthenticated (16) must have 0 MSEC309 findings
-        Assert.DoesNotContain(report.Findings, f =>
-            f.RuleId == MSecurityRuleIds.MSEC309
-            && f.EndpointId == "GRPC /acme.catalog.v1.CatalogQueries/ProtectedAdminRpc");
+        // Hardened method returning Unauthenticated (16) must NOT appear in MSEC309
+        Assert.DoesNotContain("ProtectedAdminRpc", catalogMsec309.Evidence, StringComparison.Ordinal);
+        Assert.DoesNotContain("UploadStream", catalogMsec309.Evidence, StringComparison.Ordinal);
 
         // Verify direct module result emits SecurityAsyncSurfaceRecord for ALL discovered methods (including ClientStreaming)
         using HttpClient client = factory.CreateSecurityClient();

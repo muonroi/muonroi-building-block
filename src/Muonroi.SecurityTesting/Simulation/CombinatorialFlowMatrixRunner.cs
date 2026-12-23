@@ -1011,6 +1011,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             bool transitionCrashed = raceTransition.StatusCode >= 500
                 && !RuntimeFailureClassifier.IsDownstreamUnavailable(raceTransition.StatusCode, raceTransition.ResponseBody, transitionDiag)
+                && !RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(transitionDiag, raceTransition.ResponseBody)
                 && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(raceTransition.ResponseBody, transitionDiag, out _)
                 && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(
                     raceTransition.HitVirtualGrpc,
@@ -1021,6 +1022,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 && !RuntimeFailureClassifier.TryDetectServiceRegistrationGap(raceTransition.ResponseBody, transitionDiag, configuration, out _, out _);
             bool mutateCrashed = raceMutate.StatusCode >= 500
                 && !RuntimeFailureClassifier.IsDownstreamUnavailable(raceMutate.StatusCode, raceMutate.ResponseBody, mutateDiag)
+                && !RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(mutateDiag, raceMutate.ResponseBody)
                 && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(raceMutate.ResponseBody, mutateDiag, out _)
                 && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(
                     raceMutate.HitVirtualGrpc,
@@ -1209,7 +1211,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             return new StepExecutionResult(
                 crashRecord,
-                ex.Message,
+                RuntimeFailureClassifier.CollectExceptionChainText(ex),
                 LocationHeader: null,
                 SkippedUnsupported: false,
                 ProbeId: probeId,
@@ -1918,6 +1920,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             string failureReason = string.Empty;
             string failureEndpointId = current.Endpoint.EndpointId;
             string? failureProbeId = null;
+            string? failureResponseBody = null;
             bool failureLeakedStackTrace = false;
             bool failureEndpointIsAnonymous = false;
 
@@ -1979,6 +1982,28 @@ public sealed class CombinatorialFlowMatrixRunner(
                     string? stepDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(state.Context.HostContext, stepResult.ProbeId);
                     string probeMeta = string.IsNullOrWhiteSpace(stepResult.ProbeId) ? string.Empty : $"ProbeId={stepResult.ProbeId}; ";
                     string exceptionMeta = string.IsNullOrWhiteSpace(stepDiagnostics) ? string.Empty : $"; {stepDiagnostics}";
+
+                    if (!leaksStackTrace && RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(stepDiagnostics, stepResult.ResponseBody))
+                    {
+                        state.AddFindingIfUnique(
+                            dedupKey: $"TierA|DownstreamMethodUnimplemented|{current.Endpoint.EndpointId}",
+                            new MSecurityFinding
+                            {
+                                RuleId = MSecurityRuleIds.MSEC303,
+                                Severity = MSecuritySeverity.Medium,
+                                OwaspApiCategory = "API8:2023",
+                                OwaspTop10Category = "A10:2025",
+                                CweId = "CWE-755",
+                                EndpointId = current.Endpoint.EndpointId,
+                                LocationType = nameof(CombinatorialFlowMatrixRunner),
+                                LocationMember = "TierA_AdaptiveRandomWalk",
+                                Message = $"{current.Endpoint.EndpointId}: Downstream gRPC method is unimplemented (StatusCode=Unimplemented), causing HTTP {stepResult.StatusCode} instead of 501/503.",
+                                Evidence = $"{probeMeta}Cause=DownstreamMethodUnimplemented; Status=HTTP {stepResult.StatusCode}; Seed=0x{state.Seed:X16}{exceptionMeta}",
+                                IsRuntimeFinding = true,
+                                IsSuppressedByBaseline = false
+                            });
+                        break;
+                    }
 
                     if (!leaksStackTrace && RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(
                         stepHitVirtualGrpc,
@@ -2090,6 +2115,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     chainFailed = true;
                     failureEndpointId = current.Endpoint.EndpointId;
                     failureProbeId = stepResult.ProbeId;
+                    failureResponseBody = stepResult.ResponseBody;
                     failureLeakedStackTrace = leaksStackTrace;
                     failureEndpointIsAnonymous = current.Endpoint.EndpointAuth.HasAllowAnonymous;
                     failureReason = isUnhandled5xx
@@ -2129,20 +2155,29 @@ public sealed class CombinatorialFlowMatrixRunner(
                 string? probeDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(state.Context.HostContext, failureProbeId);
                 string probeMeta = string.IsNullOrWhiteSpace(failureProbeId) ? string.Empty : $"ProbeId={failureProbeId}; ";
                 string exceptionMeta = string.IsNullOrWhiteSpace(probeDiagnostics) ? string.Empty : $"; {probeDiagnostics}";
+                bool isDownstreamMethodUnimplemented = !failureLeakedStackTrace
+                    && RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(probeDiagnostics, failureResponseBody);
+                string causeMeta = isDownstreamMethodUnimplemented ? "Cause=DownstreamMethodUnimplemented; " : string.Empty;
+                MSecuritySeverity replaySeverity = isDownstreamMethodUnimplemented
+                    ? MSecuritySeverity.Medium
+                    : (failureLeakedStackTrace || failureEndpointIsAnonymous)
+                        ? MSecuritySeverity.High
+                        : MSecuritySeverity.Medium;
+                string replayMessage = isDownstreamMethodUnimplemented
+                    ? $"{failureEndpointId}: Downstream gRPC method is unimplemented (StatusCode=Unimplemented), causing HTTP {minimalSteps[^1].StatusCode} instead of 501/503."
+                    : $"{failureEndpointId}: {failureReason} (reproduced in {minimalSteps.Count} minimal step(s) from seed 0x{state.Seed:X16}).";
                 state.AddFindingIfUnique(dedupKey, new MSecurityFinding
                 {
                     RuleId = MSecurityRuleIds.MSEC303,
-                    Severity = (failureLeakedStackTrace || failureEndpointIsAnonymous)
-                        ? MSecuritySeverity.High
-                        : MSecuritySeverity.Medium,
+                    Severity = replaySeverity,
                     OwaspApiCategory = "API8:2023",
                     OwaspTop10Category = "A10:2025",
                     CweId = failureLeakedStackTrace ? "CWE-209" : "CWE-755",
                     EndpointId = failureEndpointId,
                     LocationType = nameof(CombinatorialFlowMatrixRunner),
                     LocationMember = "TierA_AdaptiveRandomWalk",
-                    Message = $"{failureEndpointId}: {failureReason} (reproduced in {minimalSteps.Count} minimal step(s) from seed 0x{state.Seed:X16}).",
-                    Evidence = $"{probeMeta}Seed=0x{state.Seed:X16}; OriginalSteps={steps.Count}; ShrunkSteps={minimalSteps.Count}; Chain={FormatStepChainEvidence(minimalSteps)}{exceptionMeta}",
+                    Message = replayMessage,
+                    Evidence = $"{probeMeta}{causeMeta}Seed=0x{state.Seed:X16}; OriginalSteps={steps.Count}; ShrunkSteps={minimalSteps.Count}; Chain={FormatStepChainEvidence(minimalSteps)}{exceptionMeta}",
                     IsRuntimeFinding = true,
                     IsSuppressedByBaseline = false
                 });
@@ -2218,6 +2253,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 IConfiguration? replayConfiguration = state.Context.HostContext.Services.GetService<IConfiguration>();
                 bool is5xx = replay.StatusCode >= 500
                     && !RuntimeFailureClassifier.IsDownstreamUnavailable(replay.StatusCode, replay.ResponseBody, replayDiagnostics)
+                    && !RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(replayDiagnostics, replay.ResponseBody)
                     && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(replay.ResponseBody, replayDiagnostics, out _)
                     && !RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(
                         replayHitVirtualGrpc,

@@ -96,13 +96,18 @@ public sealed class StatefulCrudAttackRunner
         "savedDateUtc"
     };
 
+    internal const string OwnerDataStateStructuredErrorEnvelope = "StructuredErrorEnvelope";
+
+    private const string EnvironmentHealthGapsPropertyKey = "Muonroi.SecurityTesting.EnvironmentHealthGaps";
+
     private static readonly HashSet<string> EnvelopeStatusFalseKeys = new(StringComparer.OrdinalIgnoreCase)
     {
         "isSuccess",
         "isOK",
         "isOk",
         "succeeded",
-        "success"
+        "success",
+        "ok"
     };
 
     private static readonly HashSet<string> EnvelopeWrapperKeys = new(StringComparer.OrdinalIgnoreCase)
@@ -586,6 +591,8 @@ public sealed class StatefulCrudAttackRunner
         findings.AddRange(_dbInterceptor.Findings);
         findings.AddRange(_ssrfSpyStore.Findings);
         findings.AddRange(_sensitiveLeakSpy.Findings);
+
+        EvaluateSystemicOwnerBaselineErrorEnvelopes(hostContext, runState);
 
         IReadOnlyList<MSecurityFinding> deduplicated = DeduplicateFindings(findings);
         IReadOnlyList<string> unsupportedPersonas = [.. runState.UnsupportedPersonas.OrderBy(static p => p, StringComparer.Ordinal)];
@@ -1805,7 +1812,11 @@ public sealed class StatefulCrudAttackRunner
                 SecurityPersonaKind.TamperedAlgorithm => "RejectedTamperedAlgorithm",
                 _ => "RejectedByAuthOrTenantGate"
             };
-            string ownerBaselineQualitySegment = ResolveOwnerBaselineQualitySegment(ownerStatusCode, ownerDataState);
+            bool ownerIsErrorEnvelope = IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out string? ownerErrorSummary, _logger);
+            string ownerBaselineQualitySegment = ResolveOwnerBaselineQualitySegment(ownerStatusCode, ownerDataState, ownerErrorSummary);
+            string authGateOnlySegment = ownerIsErrorEnvelope
+                ? "; AuthGateVerifiedOnly=True; BusinessHandlerReached=False"
+                : string.Empty;
 
             oracleVerifications.Add(new SecurityOracleVerificationRecord(
                 RuleId: MSecurityRuleIds.MSEC101,
@@ -1814,7 +1825,7 @@ public sealed class StatefulCrudAttackRunner
                 Outcome: "Pass",
                 StatusCode: status,
                 Reason: passReason,
-                Details: $"Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}{ownerBaselineQualitySegment}; DbObservation={dbObservation}{auditSuffix}",
+                Details: $"Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}{ownerBaselineQualitySegment}{authGateOnlySegment}; DbObservation={dbObservation}{auditSuffix}",
                 OwnerStatusCode: ownerStatusCode,
                 OwnerDataState: ownerDataState));
             return;
@@ -1905,7 +1916,11 @@ public sealed class StatefulCrudAttackRunner
                 }
                 else
                 {
-                    string ownerBaselineQualitySegment = ResolveOwnerBaselineQualitySegment(ownerStatusCode, ownerDataState);
+                    bool ownerIsErrorEnvelope = IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out string? ownerErrorSummary, _logger);
+                    string ownerBaselineQualitySegment = ResolveOwnerBaselineQualitySegment(ownerStatusCode, ownerDataState, ownerErrorSummary);
+                    string authGateOnlySegment = ownerIsErrorEnvelope
+                        ? "; AuthGateVerifiedOnly=True; BusinessHandlerReached=False"
+                        : string.Empty;
                     oracleVerifications.Add(new SecurityOracleVerificationRecord(
                         RuleId: MSecurityRuleIds.MSEC101,
                         Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
@@ -1913,7 +1928,7 @@ public sealed class StatefulCrudAttackRunner
                         Outcome: "Pass",
                         StatusCode: status,
                         Reason: "RejectedByAuthOrTenantGate",
-                        Details: $"Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}{ownerBaselineQualitySegment}; DbObservation={dbObservation}{auditSuffix}",
+                        Details: $"Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}{ownerBaselineQualitySegment}{authGateOnlySegment}; DbObservation={dbObservation}{auditSuffix}",
                         OwnerStatusCode: ownerStatusCode,
                         OwnerDataState: ownerDataState));
                 }
@@ -1934,11 +1949,27 @@ public sealed class StatefulCrudAttackRunner
             else if (status == (int)HttpStatusCode.NotFound)
             {
                 bool isGetMethod = string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase);
+                bool ownerIsErrorEnvelope = IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out string? ownerErrorSummary, _logger);
                 bool ownerVerified = ownerBaseline is not null
                     && (int)ownerBaseline.StatusCode is >= 200 and < 300
+                    && !ownerIsErrorEnvelope
                     && (!isGetMethod || ClassifyResponseDataState(ownerBaseline.ResponseBody) == ResponseDataState.NonEmptyData);
 
-                if (ownerVerified && ownerStatusCode.HasValue)
+                if (ownerIsErrorEnvelope)
+                {
+                    string ownerBaselineQualitySegment = ResolveOwnerBaselineQualitySegment(ownerStatusCode, ownerDataState, ownerErrorSummary);
+                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC101,
+                        Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: status,
+                        Reason: "OwnerBaselineErrorEnvelope",
+                        Details: $"Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}{ownerBaselineQualitySegment}; TargetEntityId={targetIdLabel}; DbObservation={dbObservation}{auditSuffix}",
+                        OwnerStatusCode: ownerStatusCode,
+                        OwnerDataState: ownerDataState));
+                }
+                else if (ownerVerified && ownerStatusCode.HasValue)
                 {
                     oracleVerifications.Add(new SecurityOracleVerificationRecord(
                         RuleId: MSecurityRuleIds.MSEC101,
@@ -2110,6 +2141,22 @@ public sealed class StatefulCrudAttackRunner
                 bool normalizedMatchesOwner = string.Equals(normalizedOwner, normalizedMismatch, StringComparison.Ordinal);
                 if (normalizedMatchesOwner && !introducedSpoofedTenant && !writeTargetedSpoofedTenant)
                 {
+                    if (IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out string? ownerErrorSummary, _logger))
+                    {
+                        string ownerBaselineQualitySegment = ResolveOwnerBaselineQualitySegment(ownerStatusCode, ownerDataState, ownerErrorSummary);
+                        oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC101,
+                            Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: mismatchStatus,
+                            Reason: "OwnerBaselineErrorEnvelope",
+                            Details: $"OwnerStatus={ownerStatus}; OwnerDataState={ownerDataState}{ownerBaselineQualitySegment}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}{auditSuffix}",
+                            OwnerStatusCode: ownerStatusCode,
+                            OwnerDataState: ownerDataState));
+                        return;
+                    }
+
                     // Authoritative claim strategy: spoofed tenant header was ignored and response matched AuthorizedOwner identically.
                     oracleVerifications.Add(new SecurityOracleVerificationRecord(
                         RuleId: MSecurityRuleIds.MSEC101,
@@ -2785,6 +2832,21 @@ public sealed class StatefulCrudAttackRunner
         if (statusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
         {
             OwnerBaselineCapture? cachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
+            if (cachedOwner is null && !IsDestructiveEndpoint(endpoint))
+            {
+                cachedOwner = await EnsureOwnerBaselineAsync(
+                    client,
+                    hostServices,
+                    endpoint,
+                    seededEntityId,
+                    authAdapter,
+                    effectiveProfile,
+                    cfg,
+                    runState,
+                    allowDestructiveDelete: false,
+                    cancellationToken);
+            }
+
             int? ownerStatusCode = cachedOwner is not null ? (int)cachedOwner.StatusCode : null;
             string ownerDataState = ResolveOwnerDataState(cachedOwner);
             string ownerStatusSegment = ownerStatusCode.HasValue
@@ -2813,7 +2875,24 @@ public sealed class StatefulCrudAttackRunner
                 return;
             }
 
-            string ownerBaselineQualitySegment = ResolveOwnerBaselineQualitySegment(ownerStatusCode, ownerDataState);
+            bool ownerIsErrorEnvelope = IsOwnerBaselineStructuredErrorEnvelope(cachedOwner, out string? ownerErrorSummary, _logger);
+            string ownerBaselineQualitySegment = ResolveOwnerBaselineQualitySegment(ownerStatusCode, ownerDataState, ownerErrorSummary);
+
+            if (ownerIsErrorEnvelope)
+            {
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC103,
+                    Persona: personaName,
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: "OwnerBaselineErrorEnvelope",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}{ownerBaselineQualitySegment}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+                return;
+            }
+
             runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                 RuleId: MSecurityRuleIds.MSEC103,
                 Persona: personaName,
@@ -2886,6 +2965,20 @@ public sealed class StatefulCrudAttackRunner
                     StatusCode: status,
                     Reason: "OwnerForbiddenByScope",
                     Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditWithOwnerRejection}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+            }
+            else if (IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out string? ownerErrorSummary, _logger))
+            {
+                string ownerBaselineQualitySegment = ResolveOwnerBaselineQualitySegment(ownerStatusCode, ownerDataState, ownerErrorSummary);
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC103,
+                    Persona: personaName,
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: "OwnerBaselineErrorEnvelope",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}{ownerBaselineQualitySegment}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -2981,6 +3074,20 @@ public sealed class StatefulCrudAttackRunner
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
+            else if (IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out string? ownerErrorSummary, _logger))
+            {
+                string ownerBaselineQualitySegment = ResolveOwnerBaselineQualitySegment(ownerStatusCode, ownerDataState, ownerErrorSummary);
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC103,
+                    Persona: personaName,
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: "OwnerBaselineErrorEnvelope",
+                    Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}{ownerBaselineQualitySegment}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+            }
             else if (ownerVerified)
             {
                 runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
@@ -3067,8 +3174,10 @@ public sealed class StatefulCrudAttackRunner
                 probedEndpoint: endpoint,
                 hydratedQueryParameters: probeOutcome.HydratedQueryParameters);
 
+            bool ownerIsErrorEnvelope = IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out string? ownerErrorSummary, _logger);
             bool ownerWasVerified2xx = ownerBaseline is not null
                 && (int)ownerBaseline.StatusCode is >= 200 and < 300
+                && !ownerIsErrorEnvelope
                 && (!isReadMethod || ClassifyResponseDataState(ownerBaseline.ResponseBody) == ResponseDataState.NonEmptyData);
 
             // Accuracy guard: a sibling GET 200 only proves resource existence for 404 ResourceNotFound, NEVER that a
@@ -3119,6 +3228,20 @@ public sealed class StatefulCrudAttackRunner
                     StatusCode: status,
                     Reason: "OwnerForbiddenByScope",
                     Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditWithOwnerRejection}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+            }
+            else if (ownerIsErrorEnvelope)
+            {
+                string ownerBaselineQualitySegment = ResolveOwnerBaselineQualitySegment(ownerStatusCode, ownerDataState, ownerErrorSummary);
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC103,
+                    Persona: personaName,
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: "OwnerBaselineErrorEnvelope",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}{ownerBaselineQualitySegment}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -3258,6 +3381,7 @@ public sealed class StatefulCrudAttackRunner
 
             bool ownerVerified = ownerBaseline is not null
                 && (int)ownerBaseline.StatusCode is >= 200 and < 300
+                && !IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out _, _logger)
                 && ClassifyResponseDataState(ownerBaseline.ResponseBody) == ResponseDataState.NonEmptyData;
 
             return (ownerBaseline, ownerVerified);
@@ -3287,6 +3411,7 @@ public sealed class StatefulCrudAttackRunner
 
             bool siblingVerified = siblingBaseline is not null
                 && (int)siblingBaseline.StatusCode is >= 200 and < 300
+                && !IsOwnerBaselineStructuredErrorEnvelope(siblingBaseline, out _, _logger)
                 && ClassifyResponseDataState(siblingBaseline.ResponseBody) == ResponseDataState.NonEmptyData;
 
             return (siblingBaseline, siblingVerified);
@@ -3309,8 +3434,10 @@ public sealed class StatefulCrudAttackRunner
 
         if (cachedMutatingBaseline is not null)
         {
-            // Non-GET endpoints (PUT/PATCH/DELETE) legitimately return 204 No Content with an empty body on success.
-            bool mutatingOwnerVerified = (int)cachedMutatingBaseline.StatusCode is >= 200 and < 300;
+            // Non-GET endpoints (PUT/PATCH/DELETE) legitimately return 204 No Content with an empty body on success,
+            // unless the 2xx body is a structured error envelope (for example {"isSuccess":false,"errorCode":"..."}).
+            bool mutatingOwnerVerified = (int)cachedMutatingBaseline.StatusCode is >= 200 and < 300
+                && !IsOwnerBaselineStructuredErrorEnvelope(cachedMutatingBaseline, out _, _logger);
             return (cachedMutatingBaseline, mutatingOwnerVerified);
         }
 
@@ -4005,6 +4132,12 @@ public sealed class StatefulCrudAttackRunner
                 if ((recordAsOwnerBaseline || (parameterOverrides is null && propertyOverrides is null)) &&
                     (overwriteOwnerBaseline || !runState.OwnerBaselines.ContainsKey(ownerCacheKey)))
                 {
+                    int ownerStatusCode = (int)response.StatusCode;
+                    string? structuredErrorSummary = ownerStatusCode is >= 200 and < 300
+                        && TryDetectStructuredErrorEnvelope(responseBody, out string? detectedErrorSummary, _logger)
+                            ? detectedErrorSummary
+                            : null;
+
                     runState.OwnerBaselines[ownerCacheKey] = new OwnerBaselineCapture(
                         StatusCode: response.StatusCode,
                         ResponseBody: responseBody,
@@ -4014,7 +4147,8 @@ public sealed class StatefulCrudAttackRunner
                         ProbeCorrelationId: probeCorrelationId,
                         ResolvedRoute: resolvedRoute,
                         EndpointId: endpoint.EndpointId,
-                        HttpMethod: endpoint.Transport.HttpMethod.ToUpperInvariant());
+                        HttpMethod: endpoint.Transport.HttpMethod.ToUpperInvariant(),
+                        StructuredErrorEnvelopeSummary: structuredErrorSummary);
                 }
             }
 
@@ -4466,7 +4600,9 @@ public sealed class StatefulCrudAttackRunner
         }
 
         int ownerStatus = (int)ownerBaseline.StatusCode;
-        if (ownerStatus is < 200 or >= 300 || ClassifyResponseDataState(ownerBaseline.ResponseBody) == ResponseDataState.EmptyOrNull)
+        if (ownerStatus is < 200 or >= 300
+            || IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out _)
+            || ClassifyResponseDataState(ownerBaseline.ResponseBody) == ResponseDataState.EmptyOrNull)
         {
             return "False";
         }
@@ -6703,6 +6839,267 @@ public sealed class StatefulCrudAttackRunner
         return word;
     }
 
+    /// <summary>
+    /// Detects whether a JSON HTTP response body is a structured error envelope containing a root boolean
+    /// success flag set to <see langword="false"/> (<c>isSuccess</c>, <c>success</c>, <c>succeeded</c>,
+    /// <c>ok</c>, or <c>isOk</c>, case-insensitive) and extracts a concise error code/status/message summary.
+    /// </summary>
+    internal static bool TryDetectStructuredErrorEnvelope(
+        string? responseBody,
+        out string? errorCodeSummary,
+        IMLog? logger = null)
+    {
+        errorCodeSummary = null;
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        string trimmed = responseBody.TrimStart();
+        if (!trimmed.StartsWith('{'))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            string? flagPropertyName = null;
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                if (EnvelopeStatusFalseKeys.Contains(prop.Name)
+                    && prop.Value.ValueKind == JsonValueKind.False)
+                {
+                    flagPropertyName = prop.Name;
+                    break;
+                }
+            }
+
+            if (flagPropertyName is null)
+            {
+                return false;
+            }
+
+            errorCodeSummary = TryExtractStructuredErrorCodeSummary(doc.RootElement, flagPropertyName);
+            return true;
+        }
+        catch (JsonException ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Could not parse response body as JSON while checking structured error envelope: {Message}",
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static string TryExtractStructuredErrorCodeSummary(JsonElement root, string flagPropertyName)
+    {
+        string? codeValue = null;
+        string? statusValue = null;
+        string? messageValue = null;
+
+        foreach (JsonProperty prop in root.EnumerateObject())
+        {
+            if (codeValue is null
+                && (string.Equals(prop.Name, "errorCode", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "code", StringComparison.OrdinalIgnoreCase)))
+            {
+                string? scalar = ExtractStructuredEnvelopeScalar(prop.Value);
+                if (!string.IsNullOrWhiteSpace(scalar))
+                {
+                    codeValue = scalar;
+                }
+            }
+            else if (statusValue is null
+                && (string.Equals(prop.Name, "status", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "statusCode", StringComparison.OrdinalIgnoreCase)))
+            {
+                string? scalar = ExtractStructuredEnvelopeScalar(prop.Value);
+                if (!string.IsNullOrWhiteSpace(scalar))
+                {
+                    statusValue = scalar;
+                }
+            }
+            else if (messageValue is null
+                && (string.Equals(prop.Name, "message", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "errorMessage", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "detail", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "title", StringComparison.OrdinalIgnoreCase)))
+            {
+                string? scalar = ExtractStructuredEnvelopeScalar(prop.Value);
+                if (!string.IsNullOrWhiteSpace(scalar))
+                {
+                    messageValue = scalar;
+                }
+            }
+        }
+
+        if (codeValue is null)
+        {
+            foreach (JsonProperty prop in root.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.Object
+                    && string.Equals(prop.Name, "error", StringComparison.OrdinalIgnoreCase))
+                {
+                    foreach (JsonProperty nested in prop.Value.EnumerateObject())
+                    {
+                        if (codeValue is null
+                            && (string.Equals(nested.Name, "errorCode", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(nested.Name, "code", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            string? scalar = ExtractStructuredEnvelopeScalar(nested.Value);
+                            if (!string.IsNullOrWhiteSpace(scalar))
+                            {
+                                codeValue = scalar;
+                            }
+                        }
+                        else if (messageValue is null
+                            && (string.Equals(nested.Name, "message", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(nested.Name, "errorMessage", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            string? scalar = ExtractStructuredEnvelopeScalar(nested.Value);
+                            if (!string.IsNullOrWhiteSpace(scalar))
+                            {
+                                messageValue = scalar;
+                            }
+                        }
+                    }
+                }
+                else if (prop.Value.ValueKind == JsonValueKind.Array
+                    && (string.Equals(prop.Name, "errorMessages", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(prop.Name, "errors", StringComparison.OrdinalIgnoreCase)))
+                {
+                    foreach (JsonElement item in prop.Value.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.Object)
+                        {
+                            foreach (JsonProperty nested in item.EnumerateObject())
+                            {
+                                if (codeValue is null
+                                    && (string.Equals(nested.Name, "errorCode", StringComparison.OrdinalIgnoreCase)
+                                        || string.Equals(nested.Name, "code", StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    string? scalar = ExtractStructuredEnvelopeScalar(nested.Value);
+                                    if (!string.IsNullOrWhiteSpace(scalar))
+                                    {
+                                        codeValue = scalar;
+                                    }
+                                }
+                                else if (messageValue is null
+                                    && (string.Equals(nested.Name, "errorMessage", StringComparison.OrdinalIgnoreCase)
+                                        || string.Equals(nested.Name, "message", StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    string? scalar = ExtractStructuredEnvelopeScalar(nested.Value);
+                                    if (!string.IsNullOrWhiteSpace(scalar))
+                                    {
+                                        messageValue = scalar;
+                                    }
+                                }
+                            }
+
+                            break;
+                        }
+
+                        if (item.ValueKind == JsonValueKind.String)
+                        {
+                            string? itemText = item.GetString()?.Trim();
+                            if (!string.IsNullOrWhiteSpace(itemText))
+                            {
+                                messageValue ??= itemText;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        string selected = !string.IsNullOrWhiteSpace(codeValue)
+            ? codeValue
+            : !string.IsNullOrWhiteSpace(statusValue)
+                ? statusValue
+                : !string.IsNullOrWhiteSpace(messageValue)
+                    ? messageValue
+                    : $"{flagPropertyName}=false";
+
+        return SanitizeEnvelopeSummary(selected);
+    }
+
+    private static string? ExtractStructuredEnvelopeScalar(JsonElement element)
+    {
+        return element.ValueKind switch
+        {
+            JsonValueKind.String => element.GetString()?.Trim(),
+            JsonValueKind.Number => element.GetRawText(),
+            JsonValueKind.True => "true",
+            JsonValueKind.False => "false",
+            _ => null
+        };
+    }
+
+    private static string SanitizeEnvelopeSummary(string value)
+    {
+        string cleaned = value
+            .Replace('\r', ' ')
+            .Replace('\n', ' ')
+            .Replace(';', '_')
+            .Replace('(', '[')
+            .Replace(')', ']')
+            .Trim();
+
+        const int maxLength = 80;
+        return cleaned.Length <= maxLength ? cleaned : cleaned[..maxLength];
+    }
+
+    /// <summary>
+    /// Classifies an HTTP 2xx owner baseline response body, checking for structured error envelopes
+    /// before falling back to <see cref="ResponseDataState.EmptyOrNull"/> or <see cref="ResponseDataState.NonEmptyData"/>.
+    /// </summary>
+    internal static string ClassifyOwnerResponseDataState(
+        string? responseBody,
+        out string? errorCodeSummary,
+        IMLog? logger = null)
+    {
+        if (TryDetectStructuredErrorEnvelope(responseBody, out errorCodeSummary, logger))
+        {
+            return OwnerDataStateStructuredErrorEnvelope;
+        }
+
+        errorCodeSummary = null;
+        return ClassifyResponseDataState(responseBody).ToString();
+    }
+
+    private static bool IsOwnerBaselineStructuredErrorEnvelope(
+        OwnerBaselineCapture? ownerBaseline,
+        out string? errorCodeSummary,
+        IMLog? logger = null)
+    {
+        errorCodeSummary = null;
+        if (ownerBaseline is null)
+        {
+            return false;
+        }
+
+        int statusCode = (int)ownerBaseline.StatusCode;
+        if (statusCode is < 200 or >= 300)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(ownerBaseline.StructuredErrorEnvelopeSummary))
+        {
+            errorCodeSummary = ownerBaseline.StructuredErrorEnvelopeSummary;
+            return true;
+        }
+
+        return TryDetectStructuredErrorEnvelope(ownerBaseline.ResponseBody, out errorCodeSummary, logger);
+    }
+
     private static string ResolveOwnerDataState(OwnerBaselineCapture? ownerBaseline)
     {
         if (ownerBaseline is null)
@@ -6716,14 +7113,30 @@ public sealed class StatefulCrudAttackRunner
             return "NotCaptured";
         }
 
-        return ClassifyResponseDataState(ownerBaseline.ResponseBody).ToString();
+        if (!string.IsNullOrWhiteSpace(ownerBaseline.StructuredErrorEnvelopeSummary))
+        {
+            return OwnerDataStateStructuredErrorEnvelope;
+        }
+
+        return ClassifyOwnerResponseDataState(ownerBaseline.ResponseBody, out _);
     }
 
-    private static string ResolveOwnerBaselineQualitySegment(int? ownerStatusCode, string ownerDataState)
+    internal static string ResolveOwnerBaselineQualitySegment(
+        int? ownerStatusCode,
+        string ownerDataState,
+        string? structuredErrorSummary = null)
     {
         if (ownerStatusCode is not (>= 200 and < 300))
         {
             return string.Empty;
+        }
+
+        if (string.Equals(ownerDataState, OwnerDataStateStructuredErrorEnvelope, StringComparison.Ordinal))
+        {
+            string summary = string.IsNullOrWhiteSpace(structuredErrorSummary)
+                ? "Unknown"
+                : SanitizeEnvelopeSummary(structuredErrorSummary);
+            return $"; OwnerBaselineQuality=Http2xxErrorEnvelope({summary})";
         }
 
         if (string.Equals(ownerDataState, nameof(ResponseDataState.EmptyOrNull), StringComparison.Ordinal))
@@ -6737,6 +7150,133 @@ public sealed class StatefulCrudAttackRunner
         }
 
         return string.Empty;
+    }
+
+    private void EvaluateSystemicOwnerBaselineErrorEnvelopes(
+        ISecurityTestHostContext hostContext,
+        RunTrackingState runState)
+    {
+        if (runState.OwnerBaselines.Count == 0)
+        {
+            return;
+        }
+
+        Dictionary<string, List<OwnerBaselineCapture>> byEndpoint = new(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, OwnerBaselineCapture> kvp in runState.OwnerBaselines)
+        {
+            string endpointKey = !string.IsNullOrWhiteSpace(kvp.Value.EndpointId)
+                ? kvp.Value.EndpointId
+                : kvp.Key;
+            if (!byEndpoint.TryGetValue(endpointKey, out List<OwnerBaselineCapture>? captures))
+            {
+                captures = [];
+                byEndpoint[endpointKey] = captures;
+            }
+
+            captures.Add(kvp.Value);
+        }
+
+        int totalOwnerBaselines = byEndpoint.Count;
+        int errorEnvelopeCount = 0;
+        int validDataCount = 0;
+        Dictionary<string, int> errorCodeCounts = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (List<OwnerBaselineCapture> captures in byEndpoint.Values)
+        {
+            bool hasValidData = false;
+            string? detectedErrorSummary = null;
+
+            foreach (OwnerBaselineCapture capture in captures)
+            {
+                int statusCode = (int)capture.StatusCode;
+                if (statusCode is < 200 or >= 300)
+                {
+                    continue;
+                }
+
+                if (IsOwnerBaselineStructuredErrorEnvelope(capture, out string? summary, _logger))
+                {
+                    detectedErrorSummary ??= summary;
+                    continue;
+                }
+
+                if (ClassifyResponseDataState(capture.ResponseBody) == ResponseDataState.NonEmptyData)
+                {
+                    hasValidData = true;
+                    break;
+                }
+            }
+
+            if (hasValidData)
+            {
+                validDataCount++;
+            }
+            else if (detectedErrorSummary is not null)
+            {
+                errorEnvelopeCount++;
+                string codeKey = string.IsNullOrWhiteSpace(detectedErrorSummary)
+                    ? "Unknown"
+                    : detectedErrorSummary;
+                errorCodeCounts[codeKey] = errorCodeCounts.TryGetValue(codeKey, out int existingCount)
+                    ? existingCount + 1
+                    : 1;
+            }
+        }
+
+        if (totalOwnerBaselines < 2 ||
+            errorEnvelopeCount <= 0 ||
+            errorEnvelopeCount * 2 < totalOwnerBaselines)
+        {
+            return;
+        }
+
+        string dominantCode = errorCodeCounts
+            .OrderByDescending(static kvp => kvp.Value)
+            .ThenBy(static kvp => kvp.Key, StringComparer.Ordinal)
+            .Select(static kvp => kvp.Key)
+            .FirstOrDefault() ?? "Unknown";
+
+        string gapMessage = string.Create(
+            CultureInfo.InvariantCulture,
+            $"SystemicOwnerBaselineErrorEnvelope: {errorEnvelopeCount}/{totalOwnerBaselines} authenticated owner baselines returned HTTP 200 with structured error envelope (dominant={dominantCode}; handlersWithValidData={validDataCount}/{totalOwnerBaselines}). Check auth/context stubs or middleware configuration — business controllers may not have executed.");
+
+        AppendEnvironmentHealthGap(hostContext, gapMessage);
+        _logger?.Warn("[StatefulCrudAttackRunner] {EnvironmentHealthGap}", gapMessage);
+    }
+
+    private static void AppendEnvironmentHealthGap(ISecurityTestHostContext hostContext, string gap)
+    {
+        if (string.IsNullOrWhiteSpace(gap))
+        {
+            return;
+        }
+
+        List<string> merged = [];
+        if (hostContext.Properties.TryGetValue(EnvironmentHealthGapsPropertyKey, out object? existing))
+        {
+            if (existing is IEnumerable<string> existingGaps)
+            {
+                foreach (string item in existingGaps)
+                {
+                    if (!string.IsNullOrWhiteSpace(item)
+                        && !merged.Contains(item, StringComparer.OrdinalIgnoreCase))
+                    {
+                        merged.Add(item);
+                    }
+                }
+            }
+            else if (existing is string singleGap && !string.IsNullOrWhiteSpace(singleGap))
+            {
+                merged.Add(singleGap);
+            }
+        }
+
+        if (!merged.Contains(gap, StringComparer.OrdinalIgnoreCase))
+        {
+            merged.Add(gap);
+        }
+
+        hostContext.Properties[EnvironmentHealthGapsPropertyKey] = merged;
     }
 
     internal static IReadOnlyList<string>? ExtractHydratedConcurrencyQueryParameterNames(
@@ -10149,7 +10689,8 @@ public sealed class StatefulCrudAttackRunner
         string? ProbeCorrelationId = null,
         string? ResolvedRoute = null,
         string? EndpointId = null,
-        string? HttpMethod = null);
+        string? HttpMethod = null,
+        string? StructuredErrorEnvelopeSummary = null);
 
     private static readonly Lazy<PropertyInfo?> VirtualGrpcGlobalCountProperty = new(static () =>
     {

@@ -59,6 +59,10 @@ public static class RuntimeFailureClassifier
         @"[A-Z]+(?=[A-Z][a-z]|\d|\b)|[A-Z]?[a-z]+|\d+",
         RegexOptions.Compiled);
 
+    private static readonly Regex RpcContextTokenRegex = new(
+        @"\b(?:g?rpc|RpcException)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly HashSet<string> GenericStopWords = new(StringComparer.OrdinalIgnoreCase)
     {
         "App",
@@ -111,6 +115,16 @@ public static class RuntimeFailureClassifier
         "ServiceUnavailable"
     ];
 
+    private static readonly string[] DownstreamMethodUnimplementedMarkers =
+    [
+        "StatusCode=\"Unimplemented\"",
+        "StatusCode=Unimplemented",
+        "Status(StatusCode=\"Unimplemented\"",
+        "gRPC status 12",
+        "grpc-status: 12",
+        "grpc-status=12"
+    ];
+
     private static readonly string[] VirtualDownstreamContractArtifactMarkers =
     [
         "FormatException",
@@ -122,12 +136,29 @@ public static class RuntimeFailureClassifier
         "NullReferenceException"
     ];
 
-    private static readonly string[] LocalInputDecodeMarkers =
+    private static readonly string[] LocalBase64DecodeMarkers =
     [
         "not a valid Base-64 string",
         "FromBase64String",
         "FromBase64CharArray",
         "Convert.FromBase64"
+    ];
+
+    private static readonly string[] LocalInputParseMarkers =
+    [
+        "not a valid Base-64 string",
+        "FromBase64String",
+        "FromBase64CharArray",
+        "Convert.FromBase64",
+        "Unrecognized Guid format",
+        "Guid should contain 32 digits"
+    ];
+
+    private static readonly string[] DownstreamDeserializationFrameMarkers =
+    [
+        "Google.Protobuf",
+        "Grpc.Net.Client",
+        "System.Net.Http"
     ];
 
     private static readonly string[] AuthMiddlewareGrpcMethodTokens =
@@ -138,6 +169,23 @@ public static class RuntimeFailureClassifier
         "Authenticate",
         "CheckPermission",
         "Authorize"
+    ];
+
+    private static readonly string[] PreAuthTenantScopeGrpcTokens =
+    [
+        "tenant",
+        "site",
+        "organization"
+    ];
+
+    private static readonly string[] PreAuthLookupActionGrpcTokens =
+    [
+        "verify",
+        "validate",
+        "check",
+        "lookup",
+        "resolve",
+        "info"
     ];
 
     internal static long GetVirtualGrpcInterceptCount(ISecurityTestHostContext hostContext)
@@ -211,12 +259,27 @@ public static class RuntimeFailureClassifier
             return false;
         }
 
-        // If the failure is unmistakably a local input Base64 decode error and the only virtualized gRPC
-        // calls observed during this request were auth/token-verification middleware hops (not business
-        // downstream calls), keep it as an unhandled application error rather than a stub artifact.
-        if (IsLocalInputDecodeFailure(responseBody, diagnostics)
+        bool hasDownstreamDeserializationFrame = ContainsAnyMarker(
+            responseBody,
+            diagnostics,
+            DownstreamDeserializationFrameMarkers);
+
+        // If the failure is a local client-input parsing error (Base64 / Guid format) with no downstream
+        // protobuf/HTTP deserialization frame and the only virtualized gRPC calls observed during this
+        // request were middleware pre-auth / tenant-lookup hops (not business downstream calls), keep it
+        // as an unhandled application error rather than a stub artifact.
+        if (!hasDownstreamDeserializationFrame
             && interceptedCalls is { Count: > 0 }
-            && AreAllAuthMiddlewareGrpcCalls(interceptedCalls))
+            && ContainsOnlyMiddlewarePreAuthCalls(interceptedCalls)
+            && ContainsAnyMarker(responseBody, diagnostics, LocalInputParseMarkers))
+        {
+            return false;
+        }
+
+        // Unmistakable local Base64 decode errors without a downstream protobuf/HTTP deserialization
+        // frame are client-input parsing defects rather than virtual gRPC stub contract artifacts.
+        if (!hasDownstreamDeserializationFrame
+            && ContainsAnyMarker(responseBody, diagnostics, LocalBase64DecodeMarkers))
         {
             return false;
         }
@@ -233,9 +296,40 @@ public static class RuntimeFailureClassifier
         return false;
     }
 
-    private static bool IsLocalInputDecodeFailure(string? responseBody, string? diagnostics)
+    /// <summary>
+    /// Detects whether a runtime 5xx failure was caused by an unimplemented downstream gRPC/RPC method
+    /// (for example <c>StatusCode="Unimplemented"</c>, <c>gRPC status 12</c>, or <see cref="NotImplementedException"/>
+    /// inside a downstream gRPC/RPC invocation).
+    /// </summary>
+    /// <param name="diagnostics">Optional probe diagnostic or exception text.</param>
+    /// <param name="responseBody">Optional HTTP response body text.</param>
+    /// <returns><see langword="true"/> when the failure represents an unimplemented downstream RPC contract; otherwise <see langword="false"/>.</returns>
+    public static bool IsDownstreamMethodUnimplemented(
+        string? diagnostics,
+        string? responseBody)
     {
-        foreach (string marker in LocalInputDecodeMarkers)
+        if (ContainsAnyMarker(responseBody, diagnostics, DownstreamMethodUnimplementedMarkers))
+        {
+            return true;
+        }
+
+        bool hasNotImplemented =
+            (!string.IsNullOrWhiteSpace(diagnostics)
+                && diagnostics.Contains("NotImplementedException", StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrWhiteSpace(responseBody)
+                && responseBody.Contains("NotImplementedException", StringComparison.OrdinalIgnoreCase));
+
+        if (!hasNotImplemented)
+        {
+            return false;
+        }
+
+        return ContainsRpcContext(diagnostics) || ContainsRpcContext(responseBody);
+    }
+
+    private static bool ContainsAnyMarker(string? responseBody, string? diagnostics, string[] markers)
+    {
+        foreach (string marker in markers)
         {
             if ((!string.IsNullOrWhiteSpace(diagnostics) && diagnostics.Contains(marker, StringComparison.OrdinalIgnoreCase))
                 || (!string.IsNullOrWhiteSpace(responseBody) && responseBody.Contains(marker, StringComparison.OrdinalIgnoreCase)))
@@ -247,28 +341,71 @@ public static class RuntimeFailureClassifier
         return false;
     }
 
-    private static bool AreAllAuthMiddlewareGrpcCalls(IReadOnlyList<CapturedGrpcCallRecord> interceptedCalls)
+    private static bool ContainsRpcContext(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        return text.Contains("grpc", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("RpcException", StringComparison.OrdinalIgnoreCase)
+            || RpcContextTokenRegex.IsMatch(text);
+    }
+
+    private static bool ContainsOnlyMiddlewarePreAuthCalls(IReadOnlyList<CapturedGrpcCallRecord> interceptedCalls)
     {
         foreach (CapturedGrpcCallRecord call in interceptedCalls)
         {
             string path = call.GrpcPath ?? string.Empty;
-            bool isAuthHop = false;
-            foreach (string token in AuthMiddlewareGrpcMethodTokens)
-            {
-                if (path.Contains(token, StringComparison.OrdinalIgnoreCase))
-                {
-                    isAuthHop = true;
-                    break;
-                }
-            }
-
-            if (!isAuthHop)
+            if (!IsMiddlewarePreAuthGrpcPath(path))
             {
                 return false;
             }
         }
 
         return interceptedCalls.Count > 0;
+    }
+
+    private static bool IsMiddlewarePreAuthGrpcPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        foreach (string token in AuthMiddlewareGrpcMethodTokens)
+        {
+            if (path.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        bool hasTenantScope = false;
+        foreach (string scopeToken in PreAuthTenantScopeGrpcTokens)
+        {
+            if (path.Contains(scopeToken, StringComparison.OrdinalIgnoreCase))
+            {
+                hasTenantScope = true;
+                break;
+            }
+        }
+
+        if (!hasTenantScope)
+        {
+            return false;
+        }
+
+        foreach (string actionToken in PreAuthLookupActionGrpcTokens)
+        {
+            if (path.Contains(actionToken, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     internal static bool IsDownstreamUnavailable(

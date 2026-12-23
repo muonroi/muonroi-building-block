@@ -335,37 +335,42 @@ public sealed class Wave21GrpcAndMiddlewarePrecisionTests
 
         SecurityDeepSimulationModuleResult result = await module.ExecuteAsync(ctx);
 
-        // 1. MSEC309 emitted ONLY for AnonOkMethod (Medium in-process calibrated), NEVER for Internal(13) or Unimplemented(12)
+        // 1. Wave 22 H2: 1 consolidated Medium MSEC309 per service listing BOTH OK (0) and INTERNAL (13) unauthenticated RPCs,
+        //    while excluding Unimplemented (12) and Protected (16).
         List<MSecurityFinding> msec309 = result.Findings.Where(static f => f.RuleId == MSecurityRuleIds.MSEC309).ToList();
-        MSecurityFinding okFinding = msec309.Should().ContainSingle().Subject;
-        okFinding.EndpointId.Should().Be("GRPC /acme.wave21.v1.PrecisionGrpc/AnonOkMethod");
-        okFinding.Severity.Should().Be(MSecuritySeverity.Medium);
-        okFinding.Evidence.Should().Contain("ExposureAssumption=InProcessUnverified_IfInternalGrpcPortExposed");
-        okFinding.Evidence.Should().Contain("AnonymousOkCount=1");
-        okFinding.Evidence.Should().Contain("AnonymousErrorCount=3");
+        MSecurityFinding serviceFinding = msec309.Should().ContainSingle().Subject;
+        serviceFinding.EndpointId.Should().Be("GRPC /acme.wave21.v1.PrecisionGrpc/*");
+        serviceFinding.Severity.Should().Be(MSecuritySeverity.Medium);
+        serviceFinding.Evidence.Should().Contain("ExposureAssumption=InProcessUnverified_IfInternalGrpcPortExposed");
+        serviceFinding.Evidence.Should().Contain("ReachedWithoutAuthCount=3/5");
+        serviceFinding.Evidence.Should().Contain("AnonymousOkCount=1");
+        serviceFinding.Evidence.Should().Contain("AnonymousInternalCrashCount=2");
+        serviceFinding.Evidence.Should().Contain("AnonymousOkRpcs=[AnonOkMethod]");
+        serviceFinding.Evidence.Should().Contain("AnonymousInternalCrashRpcs=[EmptyContextOnlyCrash, DirectInputCrash]");
+        serviceFinding.Evidence.Should().NotContain("UnimplementedMethod");
+        serviceFinding.Evidence.Should().NotContain("ProtectedMethod");
 
-        msec309.Should().NotContain(f => f.EndpointId.Contains("EmptyContextOnlyCrash", StringComparison.Ordinal));
-        msec309.Should().NotContain(f => f.EndpointId.Contains("DirectInputCrash", StringComparison.Ordinal));
-        msec309.Should().NotContain(f => f.EndpointId.Contains("UnimplementedMethod", StringComparison.Ordinal));
-        msec309.Should().NotContain(f => f.EndpointId.Contains("ProtectedMethod", StringComparison.Ordinal));
-
-        // 2. MSEC310 for EmptyContextOnlyCrash -> Medium with TriggerReachability=EmptyAmbientContextOnly
+        // 2. Wave 22 H4: MSEC310 for EmptyContextOnlyCrash -> Low with TriggerReachability=EmptyAmbientContextOnly
         MSecurityFinding ambientCrash = result.Findings.Should()
             .ContainSingle(f =>
                 f.RuleId == MSecurityRuleIds.MSEC310
                 && f.EndpointId == "GRPC /acme.wave21.v1.PrecisionGrpc/EmptyContextOnlyCrash")
             .Subject;
-        ambientCrash.Severity.Should().Be(MSecuritySeverity.Medium);
+        ambientCrash.Severity.Should().Be(MSecuritySeverity.Low);
         ambientCrash.Evidence.Should().Contain("TriggerReachability=EmptyAmbientContextOnly");
+        ambientCrash.Evidence.Should().Contain("LeakedStackTrace=False");
+        ambientCrash.Evidence.Should().Contain("ExposureAssumption=InProcessUnverified_IfInternalGrpcPortExposed");
 
-        // 3. MSEC310 for DirectInputCrash -> High with TriggerReachability=DirectClientInput
+        // 3. Wave 22 H4: MSEC310 for DirectInputCrash -> Medium (no stack trace leak) with TriggerReachability=DirectClientInput
         MSecurityFinding directCrash = result.Findings.Should()
             .ContainSingle(f =>
                 f.RuleId == MSecurityRuleIds.MSEC310
                 && f.EndpointId == "GRPC /acme.wave21.v1.PrecisionGrpc/DirectInputCrash")
             .Subject;
-        directCrash.Severity.Should().Be(MSecuritySeverity.High);
+        directCrash.Severity.Should().Be(MSecuritySeverity.Medium);
         directCrash.Evidence.Should().Contain("TriggerReachability=DirectClientInput");
+        directCrash.Evidence.Should().Contain("LeakedStackTrace=False");
+        directCrash.Evidence.Should().Contain("ExposureAssumption=InProcessUnverified_IfInternalGrpcPortExposed");
 
         // 4. AsyncSurfaceExecution records MUST populate PhaseOutcomes (all 4 required phases) and ExceptionSummary
         result.SurfaceRecords.Should().HaveCount(5);
