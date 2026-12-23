@@ -161,6 +161,9 @@ public sealed class LicenseConfigs
     /// <summary>
     /// Skip assembly whitelist verification during activation.
     /// WARNING: Only set to true for development/testing. Never in production!
+    /// The license server rejects an empty manifest for paid tiers (unless its
+    /// <c>AllowEmptyAssemblyManifest</c> is enabled), and <c>CodeIntegrityVerifier</c> fails a
+    /// Licensed/Enterprise proof without an approved manifest.
     /// </summary>
     public bool SkipAssemblyWhitelist { get; set; } = false;
 

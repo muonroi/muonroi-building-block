@@ -47,6 +47,12 @@ public sealed class ActivationProof
     /// <summary>Signing key identifier.</summary>
     public string? SigningKeyId { get; set; }
 
+    /// <summary>
+    /// Root-signed certificate of the key that signed this proof. Not part of <see cref="GetSigningData"/>:
+    /// it is verified independently against the root keys compiled into <c>Muonroi.Governance</c>.
+    /// </summary>
+    public SigningKeyCertificate? SigningKeyCertificate { get; set; }
+
     /// <summary>Allowed assembly hash whitelist.</summary>
     public AssemblyManifestEntry[] AllowedAssemblyHashes { get; set; } = [];
 

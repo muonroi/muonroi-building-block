@@ -1,12 +1,18 @@
 namespace Muonroi.Governance.Tests;
 
-public class LicenseVerifierTests
+public partial class LicenseVerifierTests
 {
     private static LicenseVerifier CreateVerifier()
     {
         LicenseConfigs configs = new();
         IMJsonSerializeService json = Substitute.For<IMJsonSerializeService>();
         return new LicenseVerifier(configs, null, json);
+    }
+
+    /// <summary>Treats the test key as a trusted root (the production root key is compiled in).</summary>
+    private static LicenseTrustAnchors RootAnchors(RSA rsa)
+    {
+        return new LicenseTrustAnchors(new Dictionary<string, string> { ["test-root"] = rsa.ExportSubjectPublicKeyInfoPem() });
     }
 
     [Fact]
@@ -204,7 +210,7 @@ public class LicenseVerifierTests
         string pubKeyPath = Path.Combine(temp.Path, "pub.pem");
         File.WriteAllText(pubKeyPath, rsa.ExportRSAPublicKeyPem());
 
-        LicenseVerifier badSigVerifier = new(new LicenseConfigs { PublicKeyPath = pubKeyPath }, null, json);
+        LicenseVerifier badSigVerifier = new(new LicenseConfigs { PublicKeyPath = pubKeyPath }, null, json, null, RootAnchors(rsa));
         LicenseState badSigResult = badSigVerifier.Verify(
             new LicensePayload { LicenseId = "LIC-1", Signature = Convert.ToBase64String(new byte[256]) },
             null,
@@ -236,7 +242,7 @@ public class LicenseVerifierTests
             notBefore: DateTimeOffset.UtcNow.AddDays(-1),
             expiresAt: DateTimeOffset.UtcNow.AddDays(30));
 
-        LicenseVerifier verifier = new(new LicenseConfigs { PublicKeyPath = pubKeyPath }, null, json, logger);
+        LicenseVerifier verifier = new(new LicenseConfigs { PublicKeyPath = pubKeyPath }, null, json, logger, RootAnchors(rsa));
         LicenseState state = verifier.Verify(payload, null, "fp-match");
 
         state.IsValid.Should().BeTrue();
@@ -266,7 +272,7 @@ public class LicenseVerifierTests
             features: ["*"],
             useLegacy: false);
 
-        LicenseVerifier verifier = new(new LicenseConfigs { PublicKeyPath = pubKeyPath }, null, json);
+        LicenseVerifier verifier = new(new LicenseConfigs { PublicKeyPath = pubKeyPath }, null, json, null, RootAnchors(rsa));
         LicenseState currentState = verifier.Verify(null, currentProof, "fp");
 
         currentState.IsValid.Should().BeTrue();
@@ -300,7 +306,7 @@ public class LicenseVerifierTests
         IMLog<LicenseVerifier> logger = Substitute.For<IMLog<LicenseVerifier>>();
         DateTimeOffset expiresAt = DateTimeOffset.UtcNow.AddDays(60);
 
-        LicenseVerifier verifier = new(new LicenseConfigs { PublicKeyPath = pubKeyPath }, null, json, logger);
+        LicenseVerifier verifier = new(new LicenseConfigs { PublicKeyPath = pubKeyPath }, null, json, logger, RootAnchors(rsa));
         LicensePayload validPayload = CreateSignedPayload(rsa, json, "LIC-PROOF-ERR", ["f1"], expiresAt: expiresAt);
 
         // 1. Missing proof signature
@@ -365,7 +371,7 @@ public class LicenseVerifierTests
             return res;
         });
         ActivationProof validProof = CreateSignedProof(rsa, validPayload, LicenseTier.Enterprise, ["*"], useLegacy: false);
-        LicenseVerifier mutatingVerifier1 = new(mutatingConfigs, null, mutatingJson);
+        LicenseVerifier mutatingVerifier1 = new(mutatingConfigs, null, mutatingJson, null, RootAnchors(rsa));
         LicenseState keyNullState = mutatingVerifier1.Verify(null, validProof, "fp");
         keyNullState.IsValid.Should().BeFalse();
         keyNullState.Error.Should().Contain("public key not found");
@@ -384,7 +390,7 @@ public class LicenseVerifierTests
             }
             return res;
         });
-        LicenseVerifier mutatingVerifier2 = new(deletingConfigs, null, deletingJson);
+        LicenseVerifier mutatingVerifier2 = new(deletingConfigs, null, deletingJson, null, RootAnchors(rsa));
         LicenseState keyDeletedState = mutatingVerifier2.Verify(null, validProof, "fp");
         keyDeletedState.IsValid.Should().BeFalse();
         keyDeletedState.Error.Should().Contain("public key not found");

@@ -248,6 +248,18 @@ jobs:
             --source "https://api.nuget.org/v3/index.json" \
             --skip-duplicate
 
+      # ── Approve published assembly hashes on the license server ──
+      # Paid-tier activation requires an approved assembly manifest (license server rejects empty
+      # manifests; CodeIntegrityVerifier fails closed without one). Fails the run when the secrets are
+      # missing, because a release without approved hashes cannot be activated by customers.
+      - name: Register assembly hashes with license server
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run == false }}
+        shell: pwsh
+        env:
+          LICENSE_SERVER_URL: ${{ secrets.LICENSE_SERVER_URL }}
+          LICENSE_SERVER_ADMIN_KEY: ${{ secrets.LICENSE_SERVER_ADMIN_KEY }}
+        run: ./scripts/register-assembly-hashes.ps1 -PackagesDir ./artifacts/all -Source "publish-all ${{ github.ref_name }}"
+
       # ── Push commercial packages to GitHub Packages ──
       - name: Push commercial packages to GitHub Packages
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run == false }}

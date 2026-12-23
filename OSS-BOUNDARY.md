@@ -16,8 +16,10 @@ Why source is public:
 - The real monetization moat is the SaaS Control Plane (private repos: `muonroi-control-plane`, `muonroi-license-server`), not the package source code.
 
 What protects Commercial revenue:
-1. RSA-signed ActivationProof - tier and capabilities are server-signed; you cannot forge them without the License Server private key.
-2. Assembly hash verification - `CodeIntegrityVerifier` checks that all Muonroi.* assemblies in the process match the hashes approved at activation time. A fork that removes `EnsureFeatureOrThrow()` calls will fail integrity verification.
+1. Root-of-trust license signatures - the license server signs payloads and activation proofs with a rotating signing key, and each signing key carries a `SigningKeyCertificate` signed by the Muonroi license root key. Clients trust only the root public key compiled into `Muonroi.Governance` (`LicenseTrustAnchors`); `LicenseConfigs.PublicKeyPath` is honoured only when it holds that root key. A host can therefore no longer self-sign an Enterprise license by pointing `PublicKeyPath` at its own key — it would have to modify the shipped assemblies (see 2).
+2. Assembly hash verification - `CodeIntegrityVerifier` checks that all Muonroi.* assemblies in the process match the hashes approved at activation time. Licensed/Enterprise tiers fail closed when the proof has no approved manifest, and the license server refuses empty manifests for paid tiers. The release pipeline (`scripts/register-assembly-hashes.ps1`, run by `publish-all.yml`) approves the hashes of every published assembly. Note: a failed check throws only when the effective `FailMode` is not `Soft`; in `Soft` mode it is logged.
+
+Limits (managed code): anyone can still patch the IL of the shipped assemblies or call internals by reflection. These controls turn "change a config value" into "tamper with signed product binaries", which is a clear license violation; they are not DRM.
 3. Heartbeat + grace period - revoked licenses degrade to Free tier after the configured grace period (24h Enterprise / 72h Licensed).
 4. SaaS lock-in - hot-reload, approval workflows, canary rollout, and audit trail all require the private `muonroi-control-plane` service. These cannot be replicated by forking OSS packages.
 

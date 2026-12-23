@@ -8,6 +8,18 @@
     <Description>OSS license governance implementation: basic license verification, capability resolution, and no-op implementations for free-tier usage.</Description>
   </PropertyGroup>
   <ItemGroup>
+    <!-- Test-only access to LicenseTrustAnchors / the anchor-injecting LicenseVerifier ctor. -->
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
+      <_Parameter1>Muonroi.Governance.Tests</_Parameter1>
+    </AssemblyAttribute>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
+      <_Parameter1>Muonroi.Governance.Enterprise.Tests</_Parameter1>
+    </AssemblyAttribute>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
+      <_Parameter1>Muonroi.LicenseServer.Tests</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+  <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
   <ItemGroup>
