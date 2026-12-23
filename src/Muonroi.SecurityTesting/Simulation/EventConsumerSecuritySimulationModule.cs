@@ -1,3 +1,4 @@
+using Muonroi.SecurityTesting.Internal;
 using Muonroi.SecurityTesting.Options;
 
 namespace Muonroi.SecurityTesting.Simulation;
@@ -57,6 +58,69 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
     private static readonly ConcurrentDictionary<Assembly, CachedTenantExtensionMethods> TenantExtensionCache = new();
 
+    private static readonly Regex InsertSchemaTableRegex = new(
+        @"\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+(?:[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex UpdateSchemaTableRegex = new(
+        @"\bUPDATE\s+(?:TOP\s*\([^)]*\)\s+)?(?:[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex DeleteSchemaTableRegex = new(
+        @"\bDELETE\s+(?:TOP\s*\([^)]*\)\s+)?FROM\s+(?:[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex MergeSchemaTableRegex = new(
+        @"\bMERGE\s+(?:TOP\s*\([^)]*\)\s+)?(?:INTO\s+)?(?:[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ReplaceSchemaTableRegex = new(
+        @"\bREPLACE\s+INTO\s+(?:[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex[] WriteSqlTableRegexes =
+    [
+        InsertSchemaTableRegex,
+        ReplaceSchemaTableRegex,
+        MergeSchemaTableRegex,
+        UpdateSchemaTableRegex,
+        DeleteSchemaTableRegex
+    ];
+
+    private static readonly Regex AsyncStateMachineFrameRegex = new(
+        @"\.<([^>]+)>d__\d+\.MoveNext\b",
+        RegexOptions.Compiled);
+
+    private static readonly Regex StackFrameFileLineRegex = new(
+        @"^(?<file>.+):line\s+(?<line>\d+)$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly MethodInfo? DbContextSetGenericMethod = typeof(DbContext)
+        .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+        .FirstOrDefault(static m => string.Equals(m.Name, nameof(DbContext.Set), StringComparison.Ordinal)
+            && m.IsGenericMethodDefinition
+            && m.GetParameters().Length == 0);
+
+    private static readonly MethodInfo? AsNoTrackingGenericMethod = typeof(EntityFrameworkQueryableExtensions)
+        .GetMethods(BindingFlags.Public | BindingFlags.Static)
+        .FirstOrDefault(static m => string.Equals(m.Name, nameof(EntityFrameworkQueryableExtensions.AsNoTracking), StringComparison.Ordinal)
+            && m.IsGenericMethodDefinition
+            && m.GetParameters().Length == 1);
+
+    private static readonly MethodInfo? QueryableTakeGenericMethod = typeof(Queryable)
+        .GetMethods(BindingFlags.Public | BindingFlags.Static)
+        .FirstOrDefault(static m => string.Equals(m.Name, nameof(Queryable.Take), StringComparison.Ordinal)
+            && m.IsGenericMethodDefinition
+            && m.GetParameters().Length == 2
+            && m.GetParameters()[1].ParameterType == typeof(int));
+
+    private static readonly JsonSerializerOptions SanitizedPayloadJsonOptions = new()
+    {
+        WriteIndented = false,
+        ReferenceHandler = ReferenceHandler.IgnoreCycles,
+        DefaultIgnoreCondition = JsonIgnoreCondition.Never
+    };
+
     private readonly MuonroiSecurityTestOptions _options;
     private readonly ILogger<EventConsumerSecuritySimulationModule> _logger;
 
@@ -99,7 +163,16 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
         IConfiguration? config = context.HostContext.Services.GetService<IConfiguration>();
         HashSet<string> multiTenantTables = ScopedEfSqlAuditListener.DiscoverMultiTenantTableNames(context.HostContext.Services);
-        IReadOnlyDictionary<string, string>? seededEntityIds = ResolveSeededEntityIds(context);
+        (bool HasDurableBoundedRetry, string Summary) retryPosture = InspectEventBusRetryPosture(
+            context.HostContext.Services,
+            config,
+            serviceDescriptors);
+        IReadOnlyDictionary<string, string>? seededEntityIds = await ResolveSeededEntityIdsAsync(
+                context,
+                config,
+                serviceDescriptors,
+                cancellationToken)
+            .ConfigureAwait(false);
         using ScopedEfSqlAuditListener sqlListener = new();
 
         List<MSecurityFinding> findings = [];
@@ -122,6 +195,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             string? poisonCrashExceptionSummary = null;
             string? validEventExceptionSummary = null;
             string? firstNonAmbientExceptionSummary = null;
+            PendingPoisonCrash? pendingPoisonCrash = null;
             List<string> notes = [];
             List<SecurityAsyncPhaseOutcome> phaseOutcomes = [];
 
@@ -248,20 +322,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                         anyPoisonCrash = true;
                         poisonCrashExceptionSummary ??= FormatPhaseException("AmbientFreePoisonPill", poisonResult.UnhandledException, config);
                         ambientPhaseOutcome = "Crashed";
-                        findings.Add(new MSecurityFinding
-                        {
-                            RuleId = MSecurityRuleIds.MSEC311,
-                            Severity = MSecuritySeverity.High,
-                            OwaspApiCategory = "API8:2023",
-                            OwaspTop10Category = "A10:2025",
-                            CweId = "CWE-755",
-                            EndpointId = endpointId,
-                            LocationType = consumer.ImplementationType.FullName,
-                            LocationMember = consumer.InvokeMethod.Name,
-                            IsRuntimeFinding = true,
-                            Message = $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {poisonResult.UnhandledException.GetType().Name} on poison-pill/empty event payload (risks Kafka/RabbitMQ partition stall or DLQ storm).",
-                            Evidence = $"Probe=PoisonPill; EventType={consumer.EventType.FullName}; Exception={poisonResult.UnhandledException.GetType().FullName}: {Truncate(poisonResult.UnhandledException.Message, 220)}"
-                        });
+                        pendingPoisonCrash ??= new PendingPoisonCrash("PoisonPill", poisonResult, poisonResult.UnhandledException);
                     }
                     else if (IsDependencyOrTenantSetupException(poisonResult.UnhandledException))
                     {
@@ -286,6 +347,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             {
                 ambientPhaseOutcome = "NotEvaluated";
             }
+
+            ambientPhaseDetails = AppendWriteTablesDetail(ambientPhaseDetails, ambientPoisonWrites, poisonResult.SqlCommands);
 
             phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
                 "AmbientFreePoisonPill",
@@ -376,23 +439,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                         anyPoisonCrash = true;
                         poisonCrashExceptionSummary ??= FormatPhaseException("BootstrappedPoisonPill", bootstrappedPoisonResult.UnhandledException, config);
                         bsPoisonOutcome = "Crashed";
-                        if (!findings.Any(f => string.Equals(f.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase) && f.RuleId == MSecurityRuleIds.MSEC311))
-                        {
-                            findings.Add(new MSecurityFinding
-                            {
-                                RuleId = MSecurityRuleIds.MSEC311,
-                                Severity = MSecuritySeverity.High,
-                                OwaspApiCategory = "API8:2023",
-                                OwaspTop10Category = "A10:2025",
-                                CweId = "CWE-755",
-                                EndpointId = endpointId,
-                                LocationType = consumer.ImplementationType.FullName,
-                                LocationMember = consumer.InvokeMethod.Name,
-                                IsRuntimeFinding = true,
-                                Message = $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {bootstrappedPoisonResult.UnhandledException.GetType().Name} on tenant-bootstrapped poison-pill event payload (risks Kafka/RabbitMQ partition stall or DLQ storm).",
-                                Evidence = $"Probe=BootstrappedPoisonPill; EventType={consumer.EventType.FullName}; Exception={bootstrappedPoisonResult.UnhandledException.GetType().FullName}: {Truncate(bootstrappedPoisonResult.UnhandledException.Message, 220)}"
-                            });
-                        }
+                        pendingPoisonCrash ??= new PendingPoisonCrash("BootstrappedPoisonPill", bootstrappedPoisonResult, bootstrappedPoisonResult.UnhandledException);
                     }
                     else if (IsDependencyOrTenantSetupException(bootstrappedPoisonResult.UnhandledException))
                     {
@@ -424,6 +471,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             {
                 bsPoisonOutcome = "NotEvaluated";
             }
+
+            bsPoisonDetails = AppendWriteTablesDetail(bsPoisonDetails, bsPoisonWrites, bootstrappedPoisonResult.SqlCommands);
 
             phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
                 "BootstrappedPoisonPill",
@@ -470,7 +519,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                             tenantId: resolvedPrimaryTenantId,
                             tenantIdentifier: resolvedPrimaryTenantIdentifier,
                             fixedId: deterministicEventId,
-                            seededEntityIds: seededEntityIds);
+                            seededEntityIds: seededEntityIds,
+                            userAId: context.UserAId);
                         return synthesizedValidPayload;
                     },
                     deterministicEventId,
@@ -497,32 +547,74 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             bool delivery1SetupFailure = delivery1.DiResolutionException is not null
                 || IsDependencyOrTenantSetupException(delivery1.UnhandledException);
 
-            if (delivery1.PayloadSynthesized && delivery1.ReachedHandler)
+            bool validEventCrashed = delivery1.PayloadSynthesized
+                && delivery1.ReachedHandler
+                && delivery1.UnhandledException is not null
+                && IsUnhandledPoisonPillCrash(delivery1.UnhandledException)
+                && !delivery1.TriggeredDownstreamHttpInSandbox;
+
+            if ((pendingPoisonCrash is not null || validEventCrashed)
+                && !findings.Any(f => string.Equals(f.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase) && f.RuleId == MSecurityRuleIds.MSEC311))
             {
-                // Check unhandled crash on valid event
-                if (delivery1.UnhandledException is not null
-                    && IsUnhandledPoisonPillCrash(delivery1.UnhandledException)
-                    && !delivery1.TriggeredDownstreamHttpInSandbox
-                    && !findings.Any(f => string.Equals(f.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase) && f.RuleId == MSecurityRuleIds.MSEC311))
+                bool fromPoisonProbe = pendingPoisonCrash is not null;
+                string probeName = pendingPoisonCrash?.ProbeName ?? "AmbientFreeValidEvent";
+                ConsumerRunResult crashRun = pendingPoisonCrash?.Run ?? delivery1;
+                Exception crashException = pendingPoisonCrash?.Exception
+                    ?? delivery1.UnhandledException
+                    ?? new InvalidOperationException("Unhandled consumer crash.");
+                Exception rootCrashEx = GetRootException(crashException);
+                Exception displayEx = IsUnhandledPoisonPillCrash(crashException) ? crashException : rootCrashEx;
+
+                if (validEventCrashed && delivery1.UnhandledException is not null)
                 {
                     anyPoisonCrash = true;
                     poisonCrashExceptionSummary ??= FormatPhaseException("ValidEvent", delivery1.UnhandledException, config);
-                    findings.Add(new MSecurityFinding
-                    {
-                        RuleId = MSecurityRuleIds.MSEC311,
-                        Severity = MSecuritySeverity.High,
-                        OwaspApiCategory = "API8:2023",
-                        OwaspTop10Category = "A10:2025",
-                        CweId = "CWE-755",
-                        EndpointId = endpointId,
-                        LocationType = consumer.ImplementationType.FullName,
-                        LocationMember = consumer.InvokeMethod.Name,
-                        IsRuntimeFinding = true,
-                        Message = $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {delivery1.UnhandledException.GetType().Name} in an ambient-free worker scope (no HttpContext).",
-                        Evidence = $"Probe=AmbientFreeValidEvent; EventType={consumer.EventType.FullName}; Exception={delivery1.UnhandledException.GetType().FullName}: {Truncate(delivery1.UnhandledException.Message, 220)}"
-                    });
                 }
 
+                string topFrame = ExtractTopApplicationStackFrame(crashException);
+                IReadOnlyList<string> nullFields = CollectNullNullableReferenceProperties(crashRun.SynthesizedPayload);
+                string nullFieldsText = nullFields.Count > 0 ? string.Join(",", nullFields) : "none";
+                string payloadJson = SerializeSanitizedEventPayload(crashRun.SynthesizedPayload);
+                string headersText = FormatHeadersForEvidence(crashRun.CapturedHeaders);
+
+                MSecuritySeverity crashSeverity;
+                string crashMessage;
+                if (validEventCrashed)
+                {
+                    crashSeverity = MSecuritySeverity.High;
+                    crashMessage = fromPoisonProbe
+                        ? $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {displayEx.GetType().Name} on both poison-pill and valid event payloads at {topFrame} ({retryPosture.Summary})."
+                        : $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {displayEx.GetType().Name} on valid event payload at {topFrame} ({retryPosture.Summary}).";
+                }
+                else if (retryPosture.HasDurableBoundedRetry)
+                {
+                    crashSeverity = MSecuritySeverity.Low;
+                    crashMessage = $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {displayEx.GetType().Name} on contract-nullable/poison payload at {topFrame} (valid events succeed; {retryPosture.Summary} marks message Failed after bounded retries rather than stalling broker partition).";
+                }
+                else
+                {
+                    crashSeverity = MSecuritySeverity.Medium;
+                    crashMessage = $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {displayEx.GetType().Name} on contract-nullable/poison payload at {topFrame} (valid events succeed; {retryPosture.Summary} — unbounded broker retry/DLQ risk if no retry cap is configured).";
+                }
+
+                findings.Add(new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC311,
+                    Severity = crashSeverity,
+                    OwaspApiCategory = "API8:2023",
+                    OwaspTop10Category = "A10:2025",
+                    CweId = "CWE-755",
+                    EndpointId = endpointId,
+                    LocationType = consumer.ImplementationType.FullName,
+                    LocationMember = consumer.InvokeMethod.Name,
+                    IsRuntimeFinding = true,
+                    Message = crashMessage,
+                    Evidence = $"Probe={probeName}; EventType={consumer.EventType.FullName}; TopAppFrame={topFrame}; NullContractFields={nullFieldsText}; BusRetryPolicy={retryPosture.Summary}; Headers=[{headersText}]; PayloadJson={payloadJson}; Exception={displayEx.GetType().FullName}: {Truncate(displayEx.Message, 220)}"
+                });
+            }
+
+            if (delivery1.PayloadSynthesized && delivery1.ReachedHandler)
+            {
                 // Check unscoped cross-tenant UPDATE/DELETE on multi-tenant tables
                 ObservedSqlCommand? unscopedTenantMutation = delivery1.SqlCommands.FirstOrDefault(cmd =>
                     (string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
@@ -603,6 +695,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 validPhaseOutcome = "NotEvaluated";
             }
 
+            validPhaseDetails = AppendWriteTablesDetail(validPhaseDetails, validWrites, delivery1.SqlCommands);
+
             phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
                 "ValidEvent",
                 validPhaseOutcome,
@@ -622,6 +716,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             int dupPhaseReads = 0;
             int dupPhaseWrites = 0;
             string? dupPhaseDetails = null;
+            IReadOnlyList<ObservedSqlCommand> dupSqlCommands = [];
 
             if (delivery1SetupFailure)
             {
@@ -671,6 +766,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     .ConfigureAwait(false);
 
                 (dupPhaseReads, dupPhaseWrites) = RecordRunTelemetry(delivery2, "DuplicateRedelivery");
+                dupSqlCommands = delivery2.SqlCommands;
 
                 List<string> duplicateBusinessInserts = delivery2.SqlCommands
                     .Where(cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
@@ -721,6 +817,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 dupPhaseDetails = "PayloadSynthesisFailed";
             }
 
+            dupPhaseDetails = AppendWriteTablesDetail(dupPhaseDetails, dupPhaseWrites, dupSqlCommands);
+
             phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
                 "DuplicateRedelivery",
                 dupPhaseOutcome,
@@ -733,6 +831,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             int crossPhaseReads = 0;
             int crossPhaseWrites = 0;
             string? crossPhaseDetails = "TenantNotBootstrappedOrNoCrossTenant";
+            IReadOnlyList<ObservedSqlCommand> crossSqlCommands = [];
 
             if (delivery1.BootstrappedTenant?.IsBootstrapped == true
                 && delivery1.DiResolutionException is null
@@ -752,7 +851,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                             tenantId: crossTenantIdValue,
                             tenantIdentifier: crossTenantIdentifierValue,
                             fixedId: crossEventId,
-                            seededEntityIds: seededEntityIds),
+                            seededEntityIds: seededEntityIds,
+                            userAId: context.UserAId),
                         crossEventId,
                         sqlListener,
                         config,
@@ -763,6 +863,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     .ConfigureAwait(false);
 
                 (crossPhaseReads, crossPhaseWrites) = RecordRunTelemetry(crossTenantRun, "CrossTenantPayload");
+                crossSqlCommands = crossTenantRun.SqlCommands;
 
                 if (crossTenantRun.ReachedHandler)
                 {
@@ -818,6 +919,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                         : "DidNotReachHandler";
                 }
             }
+
+            crossPhaseDetails = AppendWriteTablesDetail(crossPhaseDetails, crossPhaseWrites, crossSqlCommands);
 
             phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
                 "CrossTenantProbe",
@@ -1512,11 +1615,19 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
         List<IDisposable> inboundMessageDisposables = [];
         string? inboundMessageMechanism = null;
+        Dictionary<string, string>? capturedHeaders = null;
 
         try
         {
             if (bootstrapTenant)
             {
+                capturedHeaders = BuildCapturedProbeHeaders(
+                    fixedMessageId,
+                    bootstrapped.TenantId ?? preferredTenantIdentifier,
+                    bootstrapped.TenantIdentifier ?? bootstrapped.TenantId ?? preferredTenantIdentifier,
+                    consumerGroup,
+                    resolvedInitializers);
+
                 List<string> bootstrapMechanisms = [];
 
                 if (resolvedInitializers.Count > 0
@@ -1626,7 +1737,9 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 ReachedHandler: true,
                 PayloadSynthesized: true,
                 BootstrappedTenant: bootstrapped,
-                InboundMessageMechanism: inboundMessageMechanism);
+                InboundMessageMechanism: inboundMessageMechanism,
+                SynthesizedPayload: eventPayload,
+                CapturedHeaders: capturedHeaders);
         }
         finally
         {
@@ -1725,7 +1838,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         string tenantIdentifier,
         Guid fixedId,
         int depth = 0,
-        IReadOnlyDictionary<string, string>? seededEntityIds = null)
+        IReadOnlyDictionary<string, string>? seededEntityIds = null,
+        string? userAId = null)
     {
         if (eventType.IsAbstract || eventType.IsInterface || depth > 2)
         {
@@ -1764,7 +1878,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                         tenantIdentifier,
                         fixedId,
                         depth,
-                        seededEntityIds);
+                        seededEntityIds,
+                        userAId);
                 }
 
                 instance = shortestCtor.Invoke(ctorArgs);
@@ -1784,7 +1899,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
                 try
                 {
-                    object? val = SynthesizeValue(prop.Name, prop.PropertyType, kind, tenantId, tenantIdentifier, fixedId, depth, seededEntityIds);
+                    object? val = SynthesizeValue(prop.Name, prop.PropertyType, kind, tenantId, tenantIdentifier, fixedId, depth, seededEntityIds, userAId);
                     if (val is not null)
                     {
                         prop.SetValue(instance, val);
@@ -1827,7 +1942,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         string tenantIdentifier,
         Guid fixedId,
         int depth = 0,
-        IReadOnlyDictionary<string, string>? seededEntityIds = null)
+        IReadOnlyDictionary<string, string>? seededEntityIds = null,
+        string? userAId = null)
     {
         Type effectiveType = Nullable.GetUnderlyingType(targetType) ?? targetType;
 
@@ -1911,10 +2027,20 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 return parsedTenantGuid;
             }
 
-            if (kind == PayloadKind.ValidSample
-                && TryResolveSeededEntityGuid(name, seededEntityIds, out Guid seededGuid))
+            if (kind == PayloadKind.ValidSample)
             {
-                return seededGuid;
+                if (IsActorOrRecipientProperty(name)
+                    && !string.IsNullOrWhiteSpace(userAId)
+                    && Guid.TryParse(userAId, out Guid userAGuid)
+                    && userAGuid != Guid.Empty)
+                {
+                    return userAGuid;
+                }
+
+                if (TryResolveSeededEntityGuid(name, seededEntityIds, out Guid seededGuid))
+                {
+                    return seededGuid;
+                }
             }
 
             return kind == PayloadKind.PoisonPill ? Guid.Empty : fixedId;
@@ -1974,13 +2100,33 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             && !typeof(System.Collections.IEnumerable).IsAssignableFrom(effectiveType)
             && !(effectiveType.Namespace?.StartsWith("System", StringComparison.Ordinal) ?? false))
         {
-            return SynthesizeEventInstance(effectiveType, kind, tenantId, tenantIdentifier, fixedId, depth + 1, seededEntityIds);
+            return SynthesizeEventInstance(effectiveType, kind, tenantId, tenantIdentifier, fixedId, depth + 1, seededEntityIds, userAId);
         }
 
         return targetType.IsValueType ? Activator.CreateInstance(targetType) : null;
     }
 
-    private static IReadOnlyDictionary<string, string>? ResolveSeededEntityIds(SecurityScenarioContext context)
+    private static bool IsActorOrRecipientProperty(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        return name.Contains("UserId", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Recipient", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("ApprovedBy", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("RequestedBy", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("CreatedBy", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("ActorId", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("SubmittedBy", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task<IReadOnlyDictionary<string, string>?> ResolveSeededEntityIdsAsync(
+        SecurityScenarioContext context,
+        IConfiguration? config,
+        IReadOnlyList<ServiceDescriptor> serviceDescriptors,
+        CancellationToken cancellationToken)
     {
         Dictionary<string, string> merged = new(StringComparer.OrdinalIgnoreCase);
 
@@ -1996,9 +2142,972 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         }
 
         MergePropertySeededIds(context.HostContext.Properties, EnterpriseSeededEntityIdsPropertyKey, merged);
+        bool hostAlreadyHasSeededIds = HasPopulatedSeededIds(context.HostContext.Properties, SeededEntityIdsPropertyKey);
         MergePropertySeededIds(context.HostContext.Properties, SeededEntityIdsPropertyKey, merged);
 
+        if (!hostAlreadyHasSeededIds)
+        {
+            Dictionary<string, string> harvested = await AutoHarvestSeededEntityIdsFromDbAsync(
+                    context,
+                    config,
+                    serviceDescriptors,
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            foreach (KeyValuePair<string, string> kv in harvested)
+            {
+                merged.TryAdd(kv.Key, kv.Value);
+            }
+
+            if (merged.Count > 0)
+            {
+                context.HostContext.Properties[SeededEntityIdsPropertyKey] =
+                    new Dictionary<string, string>(merged, StringComparer.OrdinalIgnoreCase);
+            }
+        }
+
         return merged.Count > 0 ? merged : null;
+    }
+
+    private static bool HasPopulatedSeededIds(IDictionary<string, object?> properties, string propertyKey)
+    {
+        if (!properties.TryGetValue(propertyKey, out object? raw)
+            || raw is not IEnumerable<KeyValuePair<string, string>> entries)
+        {
+            return false;
+        }
+
+        return entries.Any(static kv => !string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value));
+    }
+
+    private async Task<Dictionary<string, string>> AutoHarvestSeededEntityIdsFromDbAsync(
+        SecurityScenarioContext context,
+        IConfiguration? config,
+        IReadOnlyList<ServiceDescriptor> serviceDescriptors,
+        CancellationToken cancellationToken)
+    {
+        Dictionary<string, string> harvested = new(StringComparer.OrdinalIgnoreCase);
+        if (DbContextSetGenericMethod is null)
+        {
+            return harvested;
+        }
+
+        IReadOnlyList<Type> dbContextTypes = DiscoverDbContextTypes(context.HostContext.Services, serviceDescriptors);
+        if (dbContextTypes.Count == 0)
+        {
+            return harvested;
+        }
+
+        using CancellationTokenSource harvestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        harvestCts.CancelAfter(TimeSpan.FromSeconds(5));
+
+        try
+        {
+            await using AsyncServiceScope scope = context.HostContext.Services.CreateAsyncScope();
+            ResolvedTenantCandidate candidate = await ResolveTenantCandidateInScopeAsync(
+                    scope.ServiceProvider,
+                    config,
+                    context.TenantAId,
+                    harvestCts.Token,
+                    serviceDescriptors.ToList())
+                .ConfigureAwait(false);
+
+            using BootstrappedTenantScope bootstrapped = ApplyResolvedTenantSynchronouslyInScope(
+                scope.ServiceProvider,
+                candidate,
+                serviceDescriptors);
+
+            HashSet<string> allowedTenants = new(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(bootstrapped.TenantId))
+            {
+                allowedTenants.Add(bootstrapped.TenantId);
+            }
+
+            if (!string.IsNullOrWhiteSpace(bootstrapped.TenantIdentifier))
+            {
+                allowedTenants.Add(bootstrapped.TenantIdentifier);
+            }
+
+            if (!string.IsNullOrWhiteSpace(context.TenantAId))
+            {
+                allowedTenants.Add(context.TenantAId);
+            }
+
+            string? disallowedTenant = !string.IsNullOrWhiteSpace(context.TenantBId)
+                && !allowedTenants.Contains(context.TenantBId)
+                ? context.TenantBId
+                : null;
+
+            foreach (Type dbContextType in dbContextTypes)
+            {
+                harvestCts.Token.ThrowIfCancellationRequested();
+
+                DbContext? dbContext;
+                try
+                {
+                    dbContext = scope.ServiceProvider.GetService(dbContextType) as DbContext;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(
+                        ex,
+                        "[EventConsumerSecuritySimulationModule] Could not resolve DbContext '{DbContextType}' during seeded entity ID harvest: {Message}",
+                        dbContextType.FullName,
+                        ex.Message);
+                    continue;
+                }
+
+                if (dbContext is null)
+                {
+                    continue;
+                }
+
+                foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
+                {
+                    Type clrType = entityType.ClrType;
+                    if (clrType.IsAbstract
+                        || clrType.IsValueType
+                        || entityType.IsOwned()
+                        || typeof(IDictionary<string, object>).IsAssignableFrom(clrType))
+                    {
+                        continue;
+                    }
+
+                    string? tableName = entityType.GetTableName();
+                    if (!string.IsNullOrWhiteSpace(tableName)
+                        && ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(
+                            tableName,
+                            _options.AdditionalPassiveWriteTablePatterns,
+                            _options.SubstantiveWriteTableNames))
+                    {
+                        continue;
+                    }
+
+                    IKey? primaryKey = entityType.FindPrimaryKey();
+                    if (primaryKey is null || primaryKey.Properties.Count != 1)
+                    {
+                        continue;
+                    }
+
+                    IProperty pkProperty = primaryKey.Properties[0];
+                    PropertyInfo? pkClrProperty = pkProperty.PropertyInfo
+                        ?? clrType.GetProperty(pkProperty.Name, BindingFlags.Public | BindingFlags.Instance);
+                    if (pkClrProperty is null || !pkClrProperty.CanRead)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        object? query = DbContextSetGenericMethod.MakeGenericMethod(clrType).Invoke(dbContext, null);
+                        if (query is null)
+                        {
+                            continue;
+                        }
+
+                        if (AsNoTrackingGenericMethod is not null)
+                        {
+                            query = AsNoTrackingGenericMethod.MakeGenericMethod(clrType).Invoke(null, [query]) ?? query;
+                        }
+
+                        if (QueryableTakeGenericMethod is not null)
+                        {
+                            query = QueryableTakeGenericMethod.MakeGenericMethod(clrType).Invoke(null, [query, 50]) ?? query;
+                        }
+
+                        if (query is not System.Collections.IEnumerable enumerable)
+                        {
+                            continue;
+                        }
+
+                        string? bestId = null;
+                        int bestScore = int.MinValue;
+
+                        foreach (object? row in enumerable)
+                        {
+                            if (row is null || IsSoftDeletedEntity(row, clrType))
+                            {
+                                continue;
+                            }
+
+                            if (!MatchesTenantAEntity(row, clrType, allowedTenants, disallowedTenant))
+                            {
+                                continue;
+                            }
+
+                            string? idValue = ExtractScalarEntityId(row, pkClrProperty);
+                            if (string.IsNullOrWhiteSpace(idValue))
+                            {
+                                continue;
+                            }
+
+                            int score = ScoreSeededEntityActionability(row, clrType);
+                            if (score > bestScore)
+                            {
+                                bestScore = score;
+                                bestId = idValue;
+                                if (bestScore >= 3)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(bestId))
+                        {
+                            harvested.TryAdd(clrType.Name, bestId);
+                            if (clrType.Name.Length > 6 && clrType.Name.EndsWith("Entity", StringComparison.OrdinalIgnoreCase))
+                            {
+                                harvested.TryAdd(clrType.Name[..^6], bestId);
+                            }
+
+                            if (!string.IsNullOrWhiteSpace(tableName))
+                            {
+                                harvested.TryAdd(tableName, bestId);
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(
+                            ex,
+                            "[EventConsumerSecuritySimulationModule] Skipped auto-harvesting seeded IDs from '{DbContext}.{Entity}': {Message}",
+                            dbContextType.Name,
+                            clrType.Name,
+                            ex.Message);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "[EventConsumerSecuritySimulationModule] Auto-harvesting seeded entity IDs failed gracefully: {Message}",
+                ex.Message);
+        }
+
+        return harvested;
+    }
+
+    private static IReadOnlyList<Type> DiscoverDbContextTypes(
+        IServiceProvider rootServices,
+        IReadOnlyList<ServiceDescriptor> serviceDescriptors)
+    {
+        HashSet<Type> types = [];
+
+        RegisteredHostServiceCatalog? catalog = rootServices.GetService<RegisteredHostServiceCatalog>();
+        if (catalog is not null)
+        {
+            foreach (Type ctxType in catalog.DbContextTypes)
+            {
+                types.Add(ctxType);
+            }
+        }
+
+        foreach (ServiceDescriptor descriptor in serviceDescriptors)
+        {
+            if (descriptor.IsKeyedService)
+            {
+                continue;
+            }
+
+            Type st = descriptor.ServiceType;
+            if (!st.IsAbstract
+                && !st.IsGenericTypeDefinition
+                && typeof(DbContext).IsAssignableFrom(st)
+                && st != typeof(DbContext))
+            {
+                types.Add(st);
+            }
+        }
+
+        return [.. types];
+    }
+
+    private static bool IsSoftDeletedEntity(object entity, Type clrType)
+    {
+        foreach (string flagName in new[] { "IsDeleted", "Deleted", "IsArchived" })
+        {
+            PropertyInfo? prop = clrType.GetProperty(flagName, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+            if (prop is not null && prop.CanRead && prop.PropertyType == typeof(bool))
+            {
+                if (prop.GetValue(entity) is true)
+                {
+                    return true;
+                }
+            }
+        }
+
+        foreach (string tsName in new[] { "DeletedAt", "DeletedAtUtc", "DeletedTime", "DeletionTime" })
+        {
+            PropertyInfo? prop = clrType.GetProperty(tsName, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+            if (prop is not null && prop.CanRead && prop.GetValue(entity) is not null)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchesTenantAEntity(
+        object entity,
+        Type clrType,
+        HashSet<string> allowedTenants,
+        string? disallowedTenant)
+    {
+        if (allowedTenants.Count == 0 && string.IsNullOrWhiteSpace(disallowedTenant))
+        {
+            return true;
+        }
+
+        string? entityTenant = ReadStringProperty(entity, clrType, "TenantId", "SiteCode", "TenantCode", "TerminalCode", "TenantIdentifier");
+        if (string.IsNullOrWhiteSpace(entityTenant))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(disallowedTenant)
+            && string.Equals(entityTenant, disallowedTenant, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return allowedTenants.Count == 0 || allowedTenants.Contains(entityTenant);
+    }
+
+    private static string? ExtractScalarEntityId(object entity, PropertyInfo pkProp)
+    {
+        object? raw = pkProp.GetValue(entity);
+        if (raw is null)
+        {
+            return null;
+        }
+
+        if (raw is Guid guid)
+        {
+            return guid == Guid.Empty ? null : guid.ToString("D");
+        }
+
+        if (raw is string s)
+        {
+            return string.IsNullOrWhiteSpace(s) ? null : s.Trim();
+        }
+
+        return Convert.ToString(raw, CultureInfo.InvariantCulture);
+    }
+
+    private static int ScoreSeededEntityActionability(object entity, Type clrType)
+    {
+        int best = 1;
+        bool sawStatus = false;
+
+        foreach (PropertyInfo prop in clrType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (!prop.CanRead || prop.GetIndexParameters().Length > 0)
+            {
+                continue;
+            }
+
+            if (!prop.Name.Contains("Status", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string? rawStatus = prop.GetValue(entity)?.ToString()?.Trim();
+            if (string.IsNullOrWhiteSpace(rawStatus))
+            {
+                continue;
+            }
+
+            sawStatus = true;
+            if (string.Equals(rawStatus, "PENDING", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rawStatus, "DRAFT", StringComparison.OrdinalIgnoreCase))
+            {
+                return 3;
+            }
+
+            if (rawStatus.Contains("PENDING", StringComparison.OrdinalIgnoreCase)
+                || rawStatus.Contains("DRAFT", StringComparison.OrdinalIgnoreCase))
+            {
+                best = Math.Max(best, 2);
+            }
+            else if (string.Equals(rawStatus, "ACCEPTED", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rawStatus, "APPROVED", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rawStatus, "COMPLETED", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rawStatus, "CLOSED", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rawStatus, "CANCELLED", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rawStatus, "CANCELED", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rawStatus, "REJECTED", StringComparison.OrdinalIgnoreCase))
+            {
+                if (best <= 1)
+                {
+                    best = 0;
+                }
+            }
+        }
+
+        return sawStatus ? best : 1;
+    }
+
+    internal static (bool HasDurableBoundedRetry, string Summary) InspectEventBusRetryPosture(
+        IServiceProvider rootServices,
+        IConfiguration? config,
+        IReadOnlyList<ServiceDescriptor> descriptors)
+    {
+        bool hasDurableStore = false;
+        int? failedRetryCount = null;
+        int? failedRetryInterval = null;
+        HashSet<Type> inspectedOptionTypes = [];
+
+        foreach (ServiceDescriptor desc in descriptors)
+        {
+            if (desc.IsKeyedService)
+            {
+                continue;
+            }
+
+            string serviceName = desc.ServiceType.Name;
+            string implName = desc.ImplementationType?.Name ?? desc.ImplementationInstance?.GetType().Name ?? string.Empty;
+
+            if (!IsSystemOrMicrosoftType(desc.ServiceType)
+                && (MatchesDurableBusDescriptorName(serviceName) || MatchesDurableBusDescriptorName(implName)))
+            {
+                hasDurableStore = true;
+            }
+
+            foreach (Type candidateOptionsType in ExtractBusOptionsCandidateTypes(desc))
+            {
+                if (!inspectedOptionTypes.Add(candidateOptionsType))
+                {
+                    continue;
+                }
+
+                hasDurableStore = true;
+                (int? retryCount, int? retryInterval) = TryReadRetrySettingsFromOptions(rootServices, candidateOptionsType);
+                if (retryCount is > 0 && failedRetryCount is null)
+                {
+                    failedRetryCount = retryCount;
+                }
+
+                if (retryInterval is > 0 && failedRetryInterval is null)
+                {
+                    failedRetryInterval = retryInterval;
+                }
+            }
+        }
+
+        if (config is not null)
+        {
+            if (failedRetryCount is null)
+            {
+                failedRetryCount = TryReadPositiveIntConfig(
+                    config,
+                    "EventBus:FailedRetryCount",
+                    "Cap:FailedRetryCount",
+                    ":FailedRetryCount");
+            }
+
+            if (failedRetryInterval is null)
+            {
+                failedRetryInterval = TryReadPositiveIntConfig(
+                    config,
+                    "EventBus:FailedRetryInterval",
+                    "Cap:FailedRetryInterval",
+                    ":FailedRetryInterval");
+            }
+        }
+
+        if (failedRetryCount is > 0)
+        {
+            string summary = failedRetryInterval is > 0
+                ? $"DurableStoreBoundedRetry(FailedRetryCount={failedRetryCount.Value.ToString(CultureInfo.InvariantCulture)}, IntervalSec={failedRetryInterval.Value.ToString(CultureInfo.InvariantCulture)})"
+                : $"DurableStoreBoundedRetry(FailedRetryCount={failedRetryCount.Value.ToString(CultureInfo.InvariantCulture)})";
+            return (true, summary);
+        }
+
+        if (hasDurableStore)
+        {
+            return (true, "DurableInboxDetected");
+        }
+
+        return (false, "UnknownRetryPolicy");
+    }
+
+    private static bool MatchesDurableBusDescriptorName(string typeName)
+    {
+        if (string.IsNullOrWhiteSpace(typeName))
+        {
+            return false;
+        }
+
+        return string.Equals(typeName, "IInbox", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Inbox", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Outbox", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("DataStorage", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("ReceivedMessage", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("CapOptions", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("EventBusOptions", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static IEnumerable<Type> ExtractBusOptionsCandidateTypes(ServiceDescriptor desc)
+    {
+        Type serviceType = desc.ServiceType;
+        if (serviceType.IsGenericType && !serviceType.IsGenericTypeDefinition)
+        {
+            string genDefName = serviceType.GetGenericTypeDefinition().Name;
+            if (genDefName is "IOptions`1" or "IConfigureOptions`1" or "IPostConfigureOptions`1"
+                or "IOptionsMonitor`1" or "IOptionsSnapshot`1" or "IValidateOptions`1")
+            {
+                Type arg = serviceType.GetGenericArguments()[0];
+                if (IsBusOptionsType(arg))
+                {
+                    yield return arg;
+                }
+            }
+        }
+
+        if (IsBusOptionsType(serviceType))
+        {
+            yield return serviceType;
+        }
+
+        if (desc.ImplementationType is not null && IsBusOptionsType(desc.ImplementationType))
+        {
+            yield return desc.ImplementationType;
+        }
+    }
+
+    private static bool IsBusOptionsType(Type type)
+    {
+        if (type.IsAbstract || type.IsInterface || type.IsGenericTypeDefinition || IsSystemOrMicrosoftType(type))
+        {
+            return false;
+        }
+
+        return type.Name.Contains("EventBusOptions", StringComparison.OrdinalIgnoreCase)
+            || type.Name.Contains("CapOptions", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static (int? RetryCount, int? RetryInterval) TryReadRetrySettingsFromOptions(
+        IServiceProvider rootServices,
+        Type optionsType)
+    {
+        try
+        {
+            object? optionsInstance = null;
+            Type iOptionsType = typeof(IOptions<>).MakeGenericType(optionsType);
+            object? wrapper = rootServices.GetService(iOptionsType);
+            if (wrapper is not null)
+            {
+                PropertyInfo? valueProp = iOptionsType.GetProperty("Value", BindingFlags.Public | BindingFlags.Instance);
+                optionsInstance = valueProp?.GetValue(wrapper);
+            }
+
+            optionsInstance ??= rootServices.GetService(optionsType);
+            if (optionsInstance is null)
+            {
+                return (null, null);
+            }
+
+            int? retryCount = ReadPositiveIntProperty(optionsInstance, optionsType, "FailedRetryCount");
+            int? retryInterval = ReadPositiveIntProperty(optionsInstance, optionsType, "FailedRetryInterval");
+            return (retryCount, retryInterval);
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[EventConsumerSecuritySimulationModule] Failed reading retry posture from options '{OptionsType}': {Message}",
+                optionsType.FullName,
+                ex.Message);
+            return (null, null);
+        }
+    }
+
+    private static int? ReadPositiveIntProperty(object instance, Type type, string propertyName)
+    {
+        PropertyInfo? prop = type.GetProperty(propertyName, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+        if (prop is null || !prop.CanRead || prop.GetIndexParameters().Length > 0)
+        {
+            return null;
+        }
+
+        object? raw = prop.GetValue(instance);
+        if (raw is int intVal && intVal > 0)
+        {
+            return intVal;
+        }
+
+        if (raw is long longVal && longVal is > 0 and <= int.MaxValue)
+        {
+            return (int)longVal;
+        }
+
+        if (raw is TimeSpan ts && ts.TotalSeconds >= 1 && ts.TotalSeconds <= int.MaxValue)
+        {
+            return (int)Math.Round(ts.TotalSeconds);
+        }
+
+        return null;
+    }
+
+    private static int? TryReadPositiveIntConfig(
+        IConfiguration config,
+        string primaryKey,
+        string secondaryKey,
+        string suffix)
+    {
+        foreach (string key in new[] { primaryKey, secondaryKey })
+        {
+            string? raw = config[key];
+            if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) && parsed > 0)
+            {
+                return parsed;
+            }
+        }
+
+        try
+        {
+            foreach (KeyValuePair<string, string?> entry in config.AsEnumerable())
+            {
+                if (string.IsNullOrWhiteSpace(entry.Key) || string.IsNullOrWhiteSpace(entry.Value))
+                {
+                    continue;
+                }
+
+                if (entry.Key.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
+                    && int.TryParse(entry.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
+                    && parsed > 0)
+                {
+                    return parsed;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[EventConsumerSecuritySimulationModule] Failed scanning IConfiguration for '{Suffix}': {Message}",
+                suffix,
+                ex.Message);
+        }
+
+        return null;
+    }
+
+    internal static string ExtractTopApplicationStackFrame(Exception ex)
+    {
+        List<Exception> chain = [];
+        Exception? current = ex;
+        int depth = 0;
+        while (current is not null && depth++ < 16)
+        {
+            chain.Add(current);
+            current = current.InnerException;
+        }
+
+        // Prefer innermost exception stack trace first so wrapped exceptions point to the real crashing line.
+        for (int i = chain.Count - 1; i >= 0; i--)
+        {
+            string? trace = chain[i].StackTrace;
+            if (string.IsNullOrWhiteSpace(trace))
+            {
+                continue;
+            }
+
+            string[] lines = trace.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+            foreach (string rawLine in lines)
+            {
+                string trimmed = rawLine.Trim();
+                if (trimmed.StartsWith("at ", StringComparison.Ordinal))
+                {
+                    trimmed = trimmed[3..].Trim();
+                }
+
+                if (string.IsNullOrWhiteSpace(trimmed) || trimmed.StartsWith("---", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                string methodPart = trimmed;
+                string? fileLineFormatted = null;
+
+                int inIdx = trimmed.LastIndexOf(" in ", StringComparison.Ordinal);
+                if (inIdx > 0)
+                {
+                    string locationCandidate = trimmed[(inIdx + 4)..].Trim();
+                    Match fileMatch = StackFrameFileLineRegex.Match(locationCandidate);
+                    if (fileMatch.Success)
+                    {
+                        methodPart = trimmed[..inIdx].Trim();
+                        string filePath = fileMatch.Groups["file"].Value.Trim();
+                        string fileName = Path.GetFileName(filePath);
+                        string lineNum = fileMatch.Groups["line"].Value;
+                        if (!string.IsNullOrWhiteSpace(fileName))
+                        {
+                            fileLineFormatted = $"({fileName}:{lineNum})";
+                        }
+                    }
+                }
+
+                // Strip parameter list (...) to produce a clean Type.Method symbol.
+                int parenIdx = methodPart.IndexOf('(');
+                if (parenIdx > 0)
+                {
+                    methodPart = methodPart[..parenIdx].Trim();
+                }
+
+                // Normalize compiler-generated async state machine frames: Namespace.Type.<HandleAsync>d__4.MoveNext -> Namespace.Type.HandleAsync
+                methodPart = AsyncStateMachineFrameRegex.Replace(methodPart, ".$1");
+
+                if (string.IsNullOrWhiteSpace(methodPart) || IsFrameworkStackFrame(methodPart))
+                {
+                    continue;
+                }
+
+                return fileLineFormatted is not null
+                    ? $"{methodPart}{fileLineFormatted}"
+                    : methodPart;
+            }
+        }
+
+        MethodBase? targetSite = chain[^1].TargetSite ?? ex.TargetSite;
+        if (targetSite?.DeclaringType is not null)
+        {
+            string symbol = $"{targetSite.DeclaringType.FullName}.{targetSite.Name}";
+            if (!IsFrameworkStackFrame(symbol))
+            {
+                return symbol;
+            }
+        }
+
+        return "UnknownFrame";
+    }
+
+    private static bool IsFrameworkStackFrame(string methodSymbol)
+    {
+        if (methodSymbol.StartsWith("Muonroi.SecurityTesting.Tests.", StringComparison.Ordinal)
+            || methodSymbol.StartsWith("Muonroi.SecurityTesting.Enterprise.Tests.", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return methodSymbol.StartsWith("System.", StringComparison.Ordinal)
+            || methodSymbol.StartsWith("Microsoft.", StringComparison.Ordinal)
+            || methodSymbol.StartsWith("Muonroi.SecurityTesting.", StringComparison.Ordinal)
+            || methodSymbol.StartsWith("Castle.", StringComparison.Ordinal)
+            || methodSymbol.StartsWith("Autofac.", StringComparison.Ordinal)
+            || methodSymbol.StartsWith("Internal.", StringComparison.Ordinal)
+            || methodSymbol.StartsWith("InvokeStub_", StringComparison.Ordinal)
+            || methodSymbol.StartsWith("lambda_method", StringComparison.Ordinal);
+    }
+
+    internal static IReadOnlyList<string> CollectNullNullableReferenceProperties(object? payload)
+    {
+        List<string> nullProps = [];
+        if (payload is null)
+        {
+            return nullProps;
+        }
+
+        Type payloadType = payload.GetType();
+        foreach (PropertyInfo prop in payloadType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (!prop.CanRead || prop.GetIndexParameters().Length > 0 || prop.PropertyType.IsValueType)
+            {
+                continue;
+            }
+
+            try
+            {
+                if (prop.GetValue(payload) is null)
+                {
+                    nullProps.Add(prop.Name);
+                }
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[EventConsumerSecuritySimulationModule] Could not inspect property '{Prop}' on '{Type}' for null-field evidence: {Message}",
+                    prop.Name,
+                    payloadType.Name,
+                    ex.Message);
+            }
+        }
+
+        return nullProps;
+    }
+
+    internal static string SerializeSanitizedEventPayload(object? payload)
+    {
+        if (payload is null)
+        {
+            return "null";
+        }
+
+        try
+        {
+            string json = JsonSerializer.Serialize(payload, SanitizedPayloadJsonOptions);
+            return Truncate(json, 500);
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[EventConsumerSecuritySimulationModule] Could not serialize event payload '{Type}' for evidence: {Message}",
+                payload.GetType().FullName,
+                ex.Message);
+            return "{}";
+        }
+    }
+
+    internal static IReadOnlyList<string> ExtractWriteTableNames(IReadOnlyList<ObservedSqlCommand> commands)
+    {
+        List<string> tables = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (ObservedSqlCommand cmd in commands)
+        {
+            if (!ScopedEfSqlAuditListener.IsWriteOperation(cmd.Operation))
+            {
+                continue;
+            }
+
+            bool matchedAny = false;
+            if (!string.IsNullOrWhiteSpace(cmd.CommandText))
+            {
+                foreach (Regex regex in WriteSqlTableRegexes)
+                {
+                    foreach (Match match in regex.Matches(cmd.CommandText))
+                    {
+                        string schema = match.Groups[1].Value.Trim();
+                        string table = match.Groups[2].Value.Trim();
+                        if (string.IsNullOrWhiteSpace(table)
+                            || string.Equals(table, "SET", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(table, "WHERE", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(table, "VALUES", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(table, "SELECT", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        string qualified = !string.IsNullOrWhiteSpace(schema) ? $"{schema}.{table}" : table;
+                        matchedAny = true;
+                        if (seen.Add(qualified))
+                        {
+                            tables.Add(qualified);
+                        }
+                    }
+                }
+            }
+
+            if (!matchedAny && !string.IsNullOrWhiteSpace(cmd.TableName) && seen.Add(cmd.TableName))
+            {
+                tables.Add(cmd.TableName);
+            }
+        }
+
+        return tables;
+    }
+
+    private static string? AppendWriteTablesDetail(
+        string? existingDetails,
+        int sqlWrites,
+        IReadOnlyList<ObservedSqlCommand> commands)
+    {
+        if (sqlWrites <= 0)
+        {
+            return existingDetails;
+        }
+
+        IReadOnlyList<string> writeTables = ExtractWriteTableNames(commands);
+        if (writeTables.Count == 0)
+        {
+            return existingDetails;
+        }
+
+        string segment = $"WriteTables=[{string.Join(", ", writeTables)}]";
+        return string.IsNullOrWhiteSpace(existingDetails)
+            ? segment
+            : $"{existingDetails}; {segment}";
+    }
+
+    private static Dictionary<string, string> BuildCapturedProbeHeaders(
+        Guid messageId,
+        string? tenantId,
+        string? tenantIdentifier,
+        string consumerGroup,
+        IReadOnlyList<ResolvedConsumerContextInitializer> resolvedInitializers)
+    {
+        Dictionary<string, string> headers = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["message-id"] = messageId.ToString("D")
+        };
+
+        if (!string.IsNullOrWhiteSpace(tenantId))
+        {
+            headers["x-tenant-id"] = tenantId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(tenantIdentifier))
+        {
+            headers["x-site-code"] = tenantIdentifier;
+        }
+
+        if (!string.IsNullOrWhiteSpace(consumerGroup))
+        {
+            headers["group"] = consumerGroup;
+        }
+
+        foreach (ResolvedConsumerContextInitializer initializer in resolvedInitializers)
+        {
+            foreach (KeyValuePair<string, string> kv in initializer.NonNullableHeaders)
+            {
+                if (headers.Count >= 8)
+                {
+                    break;
+                }
+
+                if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                {
+                    headers.TryAdd(kv.Key, kv.Value);
+                }
+            }
+        }
+
+        return headers;
+    }
+
+    private static string FormatHeadersForEvidence(IReadOnlyDictionary<string, string>? headers)
+    {
+        if (headers is null || headers.Count == 0)
+        {
+            return "none";
+        }
+
+        List<string> parts = [];
+        foreach (KeyValuePair<string, string> kv in headers)
+        {
+            string cleanKey = kv.Key.Replace(";", string.Empty, StringComparison.Ordinal).Trim();
+            string cleanVal = kv.Value.Replace(";", string.Empty, StringComparison.Ordinal).Trim();
+            if (!string.IsNullOrWhiteSpace(cleanKey))
+            {
+                parts.Add($"{cleanKey}={cleanVal}");
+            }
+        }
+
+        return parts.Count > 0 ? string.Join(", ", parts) : "none";
     }
 
     private static void MergePropertySeededIds(
@@ -4632,6 +5741,11 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         MethodInfo InvokeMethod,
         bool UsesMassTransitConsumeContext);
 
+    private sealed record PendingPoisonCrash(
+        string ProbeName,
+        ConsumerRunResult Run,
+        Exception Exception);
+
     private sealed record ConsumerRunResult(
         List<ObservedSqlCommand> SqlCommands,
         Exception? UnhandledException,
@@ -4641,7 +5755,9 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         bool ReachedHandler,
         bool PayloadSynthesized,
         BootstrappedTenantScope? BootstrappedTenant,
-        string? InboundMessageMechanism = null);
+        string? InboundMessageMechanism = null,
+        object? SynthesizedPayload = null,
+        IReadOnlyDictionary<string, string>? CapturedHeaders = null);
 
     /// <summary>
     /// Tracks tenant context bootstrapped into a scoped <see cref="IServiceProvider"/> and restores/disposes it on exit.

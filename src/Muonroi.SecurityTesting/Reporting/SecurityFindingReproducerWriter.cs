@@ -2559,6 +2559,13 @@ public sealed class SecurityFindingReproducerWriter
                 IsMultiStep: false);
         }
 
+        if (finding.EndpointId.StartsWith("EVENT ", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC311, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC312, StringComparison.OrdinalIgnoreCase))
+        {
+            return BuildEventConsumerReproducerCard(finding);
+        }
+
         string target = SanitizeSingleLine(finding.EndpointId);
         string evidence = SanitizeSingleLine(finding.Evidence ?? string.Empty);
         string snippet = $"# In-Process Async Audit Reproducer ({target})\n# Rule: {SanitizeSingleLine(finding.RuleId)}\n# Evidence: {evidence}\ndotnet test --filter FullyQualifiedName~Security";
@@ -2568,6 +2575,280 @@ public sealed class SecurityFindingReproducerWriter
             HttpRequest: snippet,
             PersonaLabel: "AmbientFreeWorkerScope",
             IsMultiStep: false);
+    }
+
+    private static ReproducerCardModel BuildEventConsumerReproducerCard(MSecurityFinding finding)
+    {
+        string evidence = finding.Evidence ?? string.Empty;
+        string handler = ResolveEventHandlerLabel(finding);
+        string? probe = ExtractEvidenceSegmentUntilSemicolon(evidence, "Probe=");
+        string? eventType = ExtractEvidenceSegmentUntilSemicolon(evidence, "EventType=");
+        string? topAppFrame = ExtractEvidenceSegmentUntilSemicolon(evidence, "TopAppFrame=");
+        string? nullContractFields = ExtractEvidenceSegmentUntilSemicolon(evidence, "NullContractFields=");
+        string? busRetryPolicy = ExtractEvidenceSegmentUntilSemicolon(evidence, "BusRetryPolicy=");
+        string? headers = ExtractEvidenceSegmentUntilSemicolon(evidence, "Headers=");
+        string? payloadJson = ExtractEvidenceJsonField(evidence, "PayloadJson=");
+        string? exception = ExtractEvidenceSegmentUntilSemicolon(evidence, "Exception=");
+        string? sql = ExtractEvidenceSegmentUntilSemicolon(evidence, "Sql=");
+        string? tables = ExtractEvidenceSegmentUntilSemicolon(evidence, "Tables=")
+            ?? ExtractEvidenceSegmentUntilSemicolon(evidence, "Table=");
+
+        bool hasStructuredDetails = !string.IsNullOrWhiteSpace(eventType)
+            || !string.IsNullOrWhiteSpace(topAppFrame)
+            || !string.IsNullOrWhiteSpace(nullContractFields)
+            || !string.IsNullOrWhiteSpace(busRetryPolicy)
+            || !string.IsNullOrWhiteSpace(headers)
+            || !string.IsNullOrWhiteSpace(payloadJson);
+
+        StringBuilder httpSb = new();
+        httpSb.AppendLine("# Event Consumer In-Process Reproducer (Non-HTTP)");
+        httpSb.Append("# Rule: ").Append(SanitizeSingleLine(finding.RuleId));
+        if (!string.IsNullOrWhiteSpace(probe))
+        {
+            httpSb.Append(" | Probe: ").Append(SanitizeSingleLine(probe));
+        }
+
+        httpSb.AppendLine();
+        httpSb.Append("# Handler: ").AppendLine(handler);
+
+        if (!string.IsNullOrWhiteSpace(eventType))
+        {
+            httpSb.Append("# EventType: ").AppendLine(SanitizeSingleLine(eventType));
+        }
+
+        if (!string.IsNullOrWhiteSpace(topAppFrame))
+        {
+            httpSb.Append("# TopAppFrame: ").AppendLine(SanitizeSingleLine(topAppFrame));
+        }
+
+        if (!string.IsNullOrWhiteSpace(nullContractFields))
+        {
+            httpSb.Append("# NullContractFields: ").AppendLine(SanitizeSingleLine(nullContractFields));
+        }
+
+        if (!string.IsNullOrWhiteSpace(busRetryPolicy))
+        {
+            httpSb.Append("# BusRetryPolicy: ").AppendLine(SanitizeSingleLine(busRetryPolicy));
+        }
+
+        if (!string.IsNullOrWhiteSpace(headers))
+        {
+            httpSb.Append("# Headers: ").AppendLine(SanitizeSingleLine(headers));
+        }
+
+        if (!string.IsNullOrWhiteSpace(tables))
+        {
+            httpSb.Append("# Tables: ").AppendLine(SanitizeSingleLine(tables));
+        }
+
+        if (!string.IsNullOrWhiteSpace(sql))
+        {
+            httpSb.Append("# Sql: ").AppendLine(SanitizeSingleLine(sql));
+        }
+
+        if (!string.IsNullOrWhiteSpace(payloadJson))
+        {
+            httpSb.AppendLine("# PayloadJson:");
+            httpSb.Append("#   ").AppendLine(SanitizeSingleLine(payloadJson));
+        }
+
+        if (!string.IsNullOrWhiteSpace(exception))
+        {
+            httpSb.Append("# Exception: ").AppendLine(SanitizeSingleLine(exception));
+        }
+
+        if (!hasStructuredDetails && !string.IsNullOrWhiteSpace(evidence))
+        {
+            httpSb.Append("# Evidence: ").AppendLine(SanitizeSingleLine(evidence));
+        }
+
+        httpSb.AppendLine("# Reproduce locally by dispatching the payload & headers above to the consumer, or re-run:");
+        httpSb.Append("#   dotnet test --filter FullyQualifiedName~Security");
+
+        StringBuilder curlSb = new();
+        curlSb.Append("# Event Consumer In-Process Reproducer (Non-HTTP)\n");
+        curlSb.Append("# Rule: ").Append(SanitizeSingleLine(finding.RuleId));
+        if (!string.IsNullOrWhiteSpace(probe))
+        {
+            curlSb.Append(" | Probe: ").Append(SanitizeSingleLine(probe));
+        }
+
+        curlSb.Append('\n');
+        curlSb.Append("# Handler: ").Append(handler).Append('\n');
+
+        if (!string.IsNullOrWhiteSpace(eventType))
+        {
+            curlSb.Append("# EventType: ").Append(SanitizeSingleLine(eventType)).Append('\n');
+        }
+
+        if (!string.IsNullOrWhiteSpace(topAppFrame))
+        {
+            curlSb.Append("# TopAppFrame: ").Append(SanitizeSingleLine(topAppFrame)).Append('\n');
+        }
+
+        if (!string.IsNullOrWhiteSpace(nullContractFields))
+        {
+            curlSb.Append("# NullContractFields: ").Append(SanitizeSingleLine(nullContractFields)).Append('\n');
+        }
+
+        if (!string.IsNullOrWhiteSpace(busRetryPolicy))
+        {
+            curlSb.Append("# BusRetryPolicy: ").Append(SanitizeSingleLine(busRetryPolicy)).Append('\n');
+        }
+
+        if (!string.IsNullOrWhiteSpace(headers))
+        {
+            curlSb.Append("# Headers: ").Append(SanitizeSingleLine(headers)).Append('\n');
+        }
+
+        if (!string.IsNullOrWhiteSpace(tables))
+        {
+            curlSb.Append("# Tables: ").Append(SanitizeSingleLine(tables)).Append('\n');
+        }
+
+        if (!string.IsNullOrWhiteSpace(sql))
+        {
+            curlSb.Append("# Sql: ").Append(SanitizeSingleLine(sql)).Append('\n');
+        }
+
+        if (!string.IsNullOrWhiteSpace(payloadJson))
+        {
+            curlSb.Append("# PayloadJson: ").Append(SanitizeSingleLine(payloadJson)).Append('\n');
+        }
+
+        if (!string.IsNullOrWhiteSpace(exception))
+        {
+            curlSb.Append("# Exception: ").Append(SanitizeSingleLine(exception)).Append('\n');
+        }
+
+        if (!hasStructuredDetails && !string.IsNullOrWhiteSpace(evidence))
+        {
+            curlSb.Append("# Evidence: ").Append(SanitizeSingleLine(evidence)).Append('\n');
+        }
+
+        curlSb.Append("dotnet test --filter 'FullyQualifiedName~Security'");
+
+        string personaLabel = !string.IsNullOrWhiteSpace(probe)
+            ? $"EventConsumer ({SanitizeSingleLine(probe)})"
+            : "AmbientFreeWorkerScope";
+
+        return new ReproducerCardModel(
+            CurlCommand: curlSb.ToString(),
+            HttpRequest: httpSb.ToString().TrimEnd(),
+            PersonaLabel: personaLabel,
+            IsMultiStep: false);
+    }
+
+    private static string ResolveEventHandlerLabel(MSecurityFinding finding)
+    {
+        string typeName = SanitizeSingleLine(finding.LocationType);
+        string memberName = SanitizeSingleLine(finding.LocationMember);
+        if (!string.IsNullOrWhiteSpace(typeName) && !string.IsNullOrWhiteSpace(memberName))
+        {
+            return $"{typeName}.{memberName}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(typeName))
+        {
+            return typeName;
+        }
+
+        if (!string.IsNullOrWhiteSpace(memberName))
+        {
+            return memberName;
+        }
+
+        string endpointId = SanitizeSingleLine(finding.EndpointId);
+        return endpointId.StartsWith("EVENT ", StringComparison.OrdinalIgnoreCase)
+            ? endpointId[6..].Trim()
+            : endpointId;
+    }
+
+    private static string? ExtractEvidenceSegmentUntilSemicolon(string evidence, string keyPrefix)
+    {
+        if (string.IsNullOrWhiteSpace(evidence))
+        {
+            return null;
+        }
+
+        int idx = evidence.IndexOf(keyPrefix, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            return null;
+        }
+
+        int start = idx + keyPrefix.Length;
+        int end = start;
+        int bracketDepth = 0;
+        int parenDepth = 0;
+        while (end < evidence.Length)
+        {
+            char c = evidence[end];
+            if (c is '\r' or '\n')
+            {
+                break;
+            }
+
+            if (c == '[')
+            {
+                bracketDepth++;
+            }
+            else if (c == ']' && bracketDepth > 0)
+            {
+                bracketDepth--;
+            }
+            else if (c == '(')
+            {
+                parenDepth++;
+            }
+            else if (c == ')' && parenDepth > 0)
+            {
+                parenDepth--;
+            }
+            else if (c == ';' && bracketDepth == 0 && parenDepth == 0)
+            {
+                break;
+            }
+
+            end++;
+        }
+
+        string value = evidence[start..end].Trim();
+        return string.IsNullOrWhiteSpace(value) ? null : value;
+    }
+
+    private static string? ExtractEvidenceJsonField(string evidence, string keyPrefix)
+    {
+        if (string.IsNullOrWhiteSpace(evidence))
+        {
+            return null;
+        }
+
+        int idx = evidence.IndexOf(keyPrefix, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            return null;
+        }
+
+        string rawAfter = evidence[(idx + keyPrefix.Length)..].Trim();
+        if (string.IsNullOrWhiteSpace(rawAfter))
+        {
+            return null;
+        }
+
+        int endIdx = FindEvidenceFieldEnd(rawAfter);
+        if (endIdx < 0)
+        {
+            // Handle payloads truncated mid-JSON (e.g. "...; Exception=...") so trailing evidence fields are not swallowed.
+            int exceptionSep = rawAfter.IndexOf("; Exception=", StringComparison.OrdinalIgnoreCase);
+            if (exceptionSep >= 0)
+            {
+                endIdx = exceptionSep;
+            }
+        }
+
+        string candidate = (endIdx >= 0 ? rawAfter[..endIdx] : rawAfter).Trim();
+        return string.IsNullOrWhiteSpace(candidate) ? null : candidate;
     }
 
     private static string ResolveGrpcHostPort(string evidenceText, string normalizedBaseUrl)
