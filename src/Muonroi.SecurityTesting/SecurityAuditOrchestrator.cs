@@ -4,6 +4,7 @@ using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Probes;
 using Muonroi.SecurityTesting.Reporting;
 using Muonroi.SecurityTesting.Runtime;
+using Muonroi.SecurityTesting.Sandbox;
 using Muonroi.SecurityTesting.Scanner;
 using Muonroi.SecurityTesting.Scenarios;
 using Muonroi.SecurityTesting.Simulation;
@@ -32,6 +33,31 @@ public sealed class SecurityAuditOrchestrator
     private const string EnvironmentHealthGapsPropertyKey = "Muonroi.SecurityTesting.EnvironmentHealthGaps";
     private const string AuditOutputDirectoryPropertyKey = "Muonroi.SecurityTesting.AuditOutputDirectory";
     private const string StartupReadinessStatusPropertyKey = "Muonroi.SecurityTesting.StartupReadinessStatus";
+
+    /// <summary>
+    /// Property bag key under <see cref="ISecurityTestHostContext.Properties"/> storing live cross-service
+    /// mesh call telemetry (<see cref="IEnumerable{T}"/> of <see cref="SecurityMeshCallTelemetry"/> or
+    /// <see cref="MeshHttpCallRecord"/>) inspected during post-phase 5xx and gRPC 13/2 reconciliation.
+    /// </summary>
+    public const string MeshCrossServiceCallsPropertyKey = "Muonroi.SecurityTesting.MeshCrossServiceCalls";
+
+    private static readonly string[] ReconciledStackTraceMarkers =
+    [
+        "   at ",
+        "System.NullReferenceException",
+        "System.InvalidOperationException",
+        "System.ArgumentException",
+        "System.FormatException",
+        "System.DivideByZeroException",
+        "System.IndexOutOfRangeException",
+        "StackTrace",
+        "Microsoft.AspNetCore.",
+        "Grpc.Core.RpcException"
+    ];
+
+    private static readonly Regex W3cTraceParentRegex = new(
+        @"^[0-9a-f]{2}-(?<traceId>[0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly JsonSerializerOptions GraphJsonOptions = new()
     {
@@ -112,6 +138,8 @@ public sealed class SecurityAuditOrchestrator
     {
         ArgumentNullException.ThrowIfNull(hostContext);
 
+        Dictionary<SecurityMeshHost, int> meshCallsBaselineByHost = CaptureActiveMeshCallBaselines(hostContext, _logger);
+
         MuonroiSecurityTestOptions effectiveOptions = options
             ?? hostContext.Services.GetService<MuonroiSecurityTestOptions>()
             ?? new MuonroiSecurityTestOptions();
@@ -168,6 +196,9 @@ public sealed class SecurityAuditOrchestrator
 
         // 4. Run 1-at-a-time boundary mutation validation coverage runner
         int boundaryMutationsExecuted = 0;
+        int boundaryMutationsPassedAuth = 0;
+        int boundaryMutationsReachedValidation = 0;
+        int boundaryMutationsReachedHandler = 0;
         int unhandledServerErrors = 0;
 
         if (effectiveOptions.EnableBoundaryValidationRunner)
@@ -177,6 +208,9 @@ public sealed class SecurityAuditOrchestrator
                 .ConfigureAwait(false);
 
             boundaryMutationsExecuted = boundaryResult.BoundaryMutationsExecuted;
+            boundaryMutationsPassedAuth = boundaryResult.BoundaryMutationsPassedAuth;
+            boundaryMutationsReachedValidation = boundaryResult.BoundaryMutationsReachedValidation;
+            boundaryMutationsReachedHandler = boundaryResult.BoundaryMutationsReachedHandler;
             unhandledServerErrors = boundaryResult.UnhandledServerErrors;
             allFindings.AddRange(boundaryResult.Findings);
         }
@@ -308,6 +342,10 @@ public sealed class SecurityAuditOrchestrator
         graph.AsyncSurfaces = asyncSurfaceRecords;
         string finalGraphSha256 = ComputeCanonicalGraphSha256(graph);
 
+        // Reconcile any unreported HTTP 5xx middleware observations and live peer gRPC 13/2 calls
+        // BEFORE consolidation so reconciled findings participate in cross-rule deduplication.
+        ReconcileUnreportedServerErrors(hostContext, graph, allFindings, meshCallsBaselineByHost, _logger);
+
         // Deduplicate static+runtime MSEC202/MSEC111, deduplicate SchemaProvisioningGap across MSEC303+MSEC307,
         // and collapse repeated sandbox-blocked / DownstreamUnavailable Info findings.
         ConsolidateFindings(allFindings);
@@ -358,7 +396,10 @@ public sealed class SecurityAuditOrchestrator
             skippedRoleGatedEndpoints,
             oracleVerifications,
             allFindings,
-            ownerBaselineTelemetry);
+            ownerBaselineTelemetry,
+            boundaryMutationsPassedAuth,
+            boundaryMutationsReachedValidation,
+            boundaryMutationsReachedHandler);
 
         IReadOnlyList<SecurityRuntimeAssemblyProvenance> runtimeProvenance = CollectRuntimeProvenance(_logger);
         IReadOnlyList<string> environmentHealthGaps =
@@ -1085,19 +1126,23 @@ public sealed class SecurityAuditOrchestrator
                 if (virtualGrpc.CapturedCalls.Count > 0)
                 {
                     probes += 4;
-                    IReadOnlyList<MSecurityFinding> resilienceFindings = await verifier
-                        .VerifyResilienceAsync(
-                            context.Client,
-                            virtualGrpc,
-                            HttpMethod.Get,
-                            relativeUri,
-                            req =>
-                            {
-                                req.Headers.TryAddWithoutValidation(tenantHeader, tenantValue);
-                                ownerEnvelope?.ApplyTo(req);
-                            },
-                            cancellationToken)
-                        .ConfigureAwait(false);
+                    IReadOnlyList<MSecurityFinding> resilienceFindings;
+                    using (MiddlewareLifecycleProbe.BeginChaosFaultInjectionScope())
+                    {
+                        resilienceFindings = await verifier
+                            .VerifyResilienceAsync(
+                                context.Client,
+                                virtualGrpc,
+                                HttpMethod.Get,
+                                relativeUri,
+                                req =>
+                                {
+                                    req.Headers.TryAddWithoutValidation(tenantHeader, tenantValue);
+                                    ownerEnvelope?.ApplyTo(req);
+                                },
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                    }
 
                     allFindings.AddRange(resilienceFindings);
                 }
@@ -1361,7 +1406,10 @@ public sealed class SecurityAuditOrchestrator
         IReadOnlyList<string> skippedRoleGatedEndpoints,
         IReadOnlyList<SecurityOracleVerificationRecord>? oracleVerifications = null,
         IReadOnlyList<MSecurityFinding>? findings = null,
-        SecurityOwnerBaselineTelemetry? ownerBaselineTelemetry = null)
+        SecurityOwnerBaselineTelemetry? ownerBaselineTelemetry = null,
+        int boundaryMutationsPassedAuth = 0,
+        int boundaryMutationsReachedValidation = 0,
+        int boundaryMutationsReachedHandler = 0)
     {
         int grpcDiscovered = 0;
         int grpcProbed = 0;
@@ -1570,6 +1618,9 @@ public sealed class SecurityAuditOrchestrator
             TotalEndpoints = totalEndpoints,
             StaticAuditedEndpoints = totalEndpoints,
             BoundaryMutationsExecuted = boundaryMutationsExecuted,
+            BoundaryMutationsPassedAuth = boundaryMutationsPassedAuth,
+            BoundaryMutationsReachedValidation = boundaryMutationsReachedValidation,
+            BoundaryMutationsReachedHandler = boundaryMutationsReachedHandler,
             UnhandledServerErrors = unhandledServerErrors,
             PersonaProbesExecuted = personaProbesExecuted,
             IastProbesExecuted = iastProbesExecuted,
@@ -1739,6 +1790,1282 @@ public sealed class SecurityAuditOrchestrator
             return "unavailable";
         }
     }
+
+    internal static void ReconcileUnreportedServerErrors(
+        ISecurityTestHostContext hostContext,
+        MApiSecurityGraph graph,
+        List<MSecurityFinding> allFindings)
+        => ReconcileUnreportedServerErrors(
+            hostContext,
+            graph,
+            allFindings,
+            meshCallsBaselineByHost: null,
+            logger: null);
+
+    internal static void ReconcileUnreportedServerErrors(
+        ISecurityTestHostContext hostContext,
+        MApiSecurityGraph graph,
+        List<MSecurityFinding> allFindings,
+        IReadOnlyDictionary<SecurityMeshHost, int>? meshCallsBaselineByHost,
+        ILogger? logger)
+    {
+        ArgumentNullException.ThrowIfNull(hostContext);
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(allFindings);
+
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        IServiceProvider? services = hostContext.Services;
+        bool isDevelopment = services?.GetService<IHostEnvironment>()?.IsDevelopment() ?? false;
+        IConfiguration? configuration = services?.GetService<IConfiguration>();
+
+        List<MiddlewareLifecycleObservation> observations = ReadMiddlewareObservations(hostContext);
+        List<NormalizedMeshCall> allMeshCalls = CollectLiveAndRecordedMeshCalls(hostContext, meshCallsBaselineByHost, effectiveLogger);
+        List<NormalizedMeshCall> livePeerGrpcInternalCalls = allMeshCalls
+            .Where(static c => !c.IsVirtualized && IsGrpcInternalOrUnknownStatus(c.GrpcStatus))
+            .ToList();
+        List<SandboxOutboundHttpRequestRecord> sandboxOutboundRequests = ReadSandboxOutboundHttpRequests(hostContext);
+        IReadOnlyList<CapturedGrpcCallRecord> virtualGrpcCalls =
+            services?.GetService<VirtualGrpcDownstreamHandler>()?.CapturedCalls ?? [];
+
+        // Step A: Reconcile all HTTP >= 500 observations from MiddlewareLifecycleProbe.
+        List<Unreported5xxCandidate> stepACandidates = [];
+
+        foreach (MiddlewareLifecycleObservation obs in observations)
+        {
+            if (obs.StatusCode < StatusCodes.Status500InternalServerError
+                || obs.IsIntentionalFaultInjectionWindow)
+            {
+                continue;
+            }
+
+            // If an existing finding already triaged this exact ProbeId or TraceId (including Info causes),
+            // do not re-emit it as an unreported crash.
+            if (HasExistingFindingForProbeOrTrace(allFindings, obs.ProbeId, obs.TraceId))
+            {
+                continue;
+            }
+
+            List<NormalizedMeshCall> correlatedLiveMeshCalls = FindCorrelatedMeshCalls(obs, allMeshCalls);
+            NormalizedMeshCall? correlatedLiveGrpcInternal = correlatedLiveMeshCalls
+                .FirstOrDefault(static c => !c.IsVirtualized && IsGrpcInternalOrUnknownStatus(c.GrpcStatus));
+            bool correlatedLiveGrpcUnimplemented = correlatedLiveMeshCalls
+                .Any(static c => !c.IsVirtualized && IsGrpcUnimplementedStatus(c.GrpcStatus));
+
+            string responseBody = obs.ResponseBodySnippet ?? string.Empty;
+            string diagnostics = BuildObservationDiagnostics(obs);
+            bool leaksStack = !isDevelopment && ContainsReconciledStackTrace(responseBody);
+
+            bool isSandboxBlocked = !leaksStack
+                && correlatedLiveGrpcInternal is null
+                && IsObservationSandboxBlocked(obs, diagnostics, responseBody, sandboxOutboundRequests);
+            if (isSandboxBlocked)
+            {
+                continue;
+            }
+
+            bool isUnimplemented = !leaksStack
+                && (correlatedLiveGrpcUnimplemented
+                    || RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(diagnostics, responseBody));
+            if (isUnimplemented)
+            {
+                continue;
+            }
+
+            if (!leaksStack && correlatedLiveGrpcInternal is null && virtualGrpcCalls.Count > 0)
+            {
+                List<CapturedGrpcCallRecord> nearbyVirtualGrpc = FindNearbyVirtualGrpcCalls(obs, virtualGrpcCalls);
+                if (nearbyVirtualGrpc.Count > 0
+                    && RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(
+                        hitVirtualGrpcDownstream: true,
+                        obs.StatusCode,
+                        responseBody,
+                        diagnostics,
+                        nearbyVirtualGrpc))
+                {
+                    continue;
+                }
+            }
+
+            if (!leaksStack && RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(responseBody, diagnostics, out _))
+            {
+                continue;
+            }
+
+            if (!leaksStack && RuntimeFailureClassifier.IsDownstreamUnavailable(obs.StatusCode, responseBody, diagnostics))
+            {
+                continue;
+            }
+
+            if (!leaksStack
+                && RuntimeFailureClassifier.TryDetectServiceRegistrationGap(
+                    responseBody,
+                    diagnostics,
+                    configuration,
+                    out _,
+                    out _))
+            {
+                continue;
+            }
+
+            MApiSecurityEndpointNode? matchedEndpoint = TryMatchEndpoint(graph, obs.Method, obs.Path);
+            string normalizedPath = NormalizeRequestPath(obs.Path);
+            string endpointId = matchedEndpoint?.EndpointId
+                ?? $"{obs.Method.Trim().ToUpperInvariant()} {normalizedPath}";
+
+            string? shortExceptionType = ExtractShortExceptionName(obs.DownstreamExceptionType);
+            string? normalizedErrorCode = ExtractNormalizedErrorCode(responseBody);
+            string groupErrorKey = !string.IsNullOrWhiteSpace(shortExceptionType)
+                ? shortExceptionType
+                : (!string.IsNullOrWhiteSpace(normalizedErrorCode)
+                    ? normalizedErrorCode
+                    : $"HTTP_{obs.StatusCode}");
+
+            stepACandidates.Add(new Unreported5xxCandidate(
+                Observation: obs,
+                MatchedEndpoint: matchedEndpoint,
+                EndpointId: endpointId,
+                ShortExceptionType: shortExceptionType,
+                NormalizedErrorCode: normalizedErrorCode,
+                GroupErrorKey: groupErrorKey,
+                LeaksStackTrace: leaksStack,
+                CorrelatedLiveGrpcError: correlatedLiveGrpcInternal));
+        }
+
+        int stepAReconciledCount = 0;
+        foreach (IGrouping<(string EndpointId, string GroupErrorKey), Unreported5xxCandidate> group in stepACandidates
+            .GroupBy(static c => (
+                EndpointId: c.EndpointId.ToUpperInvariant(),
+                GroupErrorKey: c.GroupErrorKey.ToUpperInvariant())))
+        {
+            List<Unreported5xxCandidate> items = [.. group];
+            Unreported5xxCandidate representative = items
+                .OrderByDescending(static c => c.LeaksStackTrace)
+                .ThenByDescending(static c => c.CorrelatedLiveGrpcError is not null)
+                .ThenByDescending(static c => !string.IsNullOrWhiteSpace(c.Observation.TopAppFrame))
+                .ThenByDescending(static c => !string.IsNullOrWhiteSpace(c.ShortExceptionType))
+                .First();
+
+            if (HasExistingCoveringRuntimeCrashFinding(
+                allFindings,
+                representative.EndpointId,
+                representative.ShortExceptionType,
+                representative.NormalizedErrorCode,
+                items))
+            {
+                continue;
+            }
+
+            bool anyLeakedStack = items.Any(static c => c.LeaksStackTrace);
+            MiddlewareLifecycleObservation obs = representative.Observation;
+            string exceptionSummary = BuildReconciledExceptionSummary(
+                obs.StatusCode,
+                representative.ShortExceptionType,
+                obs.DownstreamExceptionMessage,
+                representative.NormalizedErrorCode);
+
+            List<string> evidenceParts =
+            [
+                "Cause=ApplicationUnhandledError",
+                "ReconciledFrom=MiddlewareLifecycleProbe"
+            ];
+
+            if (!string.IsNullOrWhiteSpace(obs.ProbeId))
+            {
+                evidenceParts.Add($"ProbeId={obs.ProbeId}");
+            }
+
+            if (!string.IsNullOrWhiteSpace(obs.TraceId))
+            {
+                evidenceParts.Add($"TraceId={obs.TraceId}");
+            }
+
+            evidenceParts.Add($"Path={obs.Path}");
+            evidenceParts.Add($"Status=HTTP {obs.StatusCode}");
+            evidenceParts.Add($"LeakedStackTrace={anyLeakedStack}");
+
+            if (!string.IsNullOrWhiteSpace(representative.ShortExceptionType))
+            {
+                string exMsg = SanitizeSingleLine(obs.DownstreamExceptionMessage, 240);
+                string serverEx = string.IsNullOrWhiteSpace(exMsg)
+                    ? representative.ShortExceptionType
+                    : $"{representative.ShortExceptionType}: {exMsg}";
+                evidenceParts.Add($"ServerException={serverEx}");
+            }
+
+            evidenceParts.Add($"ObservedCount={items.Count}");
+
+            if (!string.IsNullOrWhiteSpace(obs.TopAppFrame))
+            {
+                evidenceParts.Add($"TopAppFrame={obs.TopAppFrame}");
+            }
+
+            if (representative.CorrelatedLiveGrpcError is { } meshErr)
+            {
+                string grpcMethod = ExtractGrpcMethodPath(meshErr.RequestUri);
+                string grpcStatus = NormalizeGrpcStatusValue(meshErr.GrpcStatus);
+                evidenceParts.Add($"MatchedMeshGrpcError={grpcMethod}(GrpcStatus={grpcStatus})");
+            }
+
+            allFindings.Add(new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC307,
+                Severity = anyLeakedStack ? MSecuritySeverity.High : MSecuritySeverity.Medium,
+                OwaspApiCategory = "API8:2023",
+                OwaspTop10Category = "A10:2025",
+                CweId = anyLeakedStack ? "CWE-209" : "CWE-755",
+                EndpointId = representative.EndpointId,
+                LocationType = representative.MatchedEndpoint?.Transport.ControllerTypeName ?? nameof(MiddlewareLifecycleProbe),
+                LocationMember = representative.MatchedEndpoint?.Transport.ActionMethodName ?? "MiddlewareReconciled5xx",
+                Message =
+                    $"{representative.EndpointId}: Unhandled HTTP {obs.StatusCode} server error observed during runtime audit and reconciled from middleware telemetry ({exceptionSummary}).",
+                Evidence = string.Join("; ", evidenceParts),
+                IsRuntimeFinding = true,
+                IsSuppressedByBaseline = false
+            });
+
+            stepAReconciledCount++;
+        }
+
+        // Step B: Reconcile live peer mesh calls with gRPC Internal (13) or Unknown (2).
+        int stepBReconciledCount = ReconcileLiveMeshGrpcInternalErrors(
+            graph,
+            allFindings,
+            observations,
+            livePeerGrpcInternalCalls);
+
+        if (stepAReconciledCount > 0 || stepBReconciledCount > 0)
+        {
+            effectiveLogger.LogInformation(
+                "[SecurityAuditOrchestrator] Reconciled {HttpReconciled} unreported HTTP 5xx middleware observation(s) and {MeshReconciled} live peer gRPC 13/2 call(s).",
+                stepAReconciledCount,
+                stepBReconciledCount);
+        }
+    }
+
+    private static int ReconcileLiveMeshGrpcInternalErrors(
+        MApiSecurityGraph graph,
+        List<MSecurityFinding> allFindings,
+        List<MiddlewareLifecycleObservation> observations,
+        List<NormalizedMeshCall> livePeerGrpcInternalCalls)
+    {
+        if (livePeerGrpcInternalCalls.Count == 0)
+        {
+            return 0;
+        }
+
+        int emitted = 0;
+        List<(NormalizedMeshCall Call, MiddlewareLifecycleObservation Observation, MApiSecurityEndpointNode? Endpoint, string EndpointId)> callerCorrelatedPending = [];
+        List<NormalizedMeshCall> unmatchedPending = [];
+
+        foreach (NormalizedMeshCall call in livePeerGrpcInternalCalls)
+        {
+            if (RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(call.ExceptionSummary, null))
+            {
+                continue;
+            }
+
+            string grpcMethod = ExtractGrpcMethodPath(call.RequestUri);
+            string grpcStatus = NormalizeGrpcStatusValue(call.GrpcStatus);
+            string normalizedTraceId = NormalizeTraceId(call.CorrelationId) ?? call.CorrelationId ?? string.Empty;
+
+            // Check whether this live peer call occurred during an intentional chaos fault-injection window.
+            MiddlewareLifecycleObservation? correlatedObs = FindCorrelatedObservation(call, observations);
+            if (correlatedObs is { IsIntentionalFaultInjectionWindow: true })
+            {
+                continue;
+            }
+
+            // 1. Check if an existing finding (including Step-A reconciled findings) already correlates by TraceId.
+            MSecurityFinding? traceMatchedFinding = FindFindingByCorrelatedTraceId(allFindings, call.CorrelationId);
+            if (traceMatchedFinding is not null)
+            {
+                AppendMeshGrpcErrorToFinding(traceMatchedFinding, grpcMethod, grpcStatus, normalizedTraceId);
+                continue;
+            }
+
+            // 2. If an HTTP caller observation correlates by TraceId (even if HTTP caller swallowed it or returned 500),
+            // ensure that caller endpoint has a finding or enrich its existing finding's Evidence.
+            if (correlatedObs is not null)
+            {
+                MApiSecurityEndpointNode? matchedEndpoint = TryMatchEndpoint(graph, correlatedObs.Method, correlatedObs.Path);
+                string normalizedPath = NormalizeRequestPath(correlatedObs.Path);
+                string callerEndpointId = matchedEndpoint?.EndpointId
+                    ?? $"{correlatedObs.Method.Trim().ToUpperInvariant()} {normalizedPath}";
+
+                MSecurityFinding? existingEndpointFinding = allFindings.FirstOrDefault(f =>
+                    f.IsRuntimeFinding
+                    && !string.IsNullOrWhiteSpace(f.EndpointId)
+                    && string.Equals(f.EndpointId, callerEndpointId, StringComparison.OrdinalIgnoreCase)
+                    && IsCrashCoveringRule(f));
+
+                if (existingEndpointFinding is not null)
+                {
+                    AppendMeshGrpcErrorToFinding(existingEndpointFinding, grpcMethod, grpcStatus, normalizedTraceId);
+                }
+                else
+                {
+                    callerCorrelatedPending.Add((call, correlatedObs, matchedEndpoint, callerEndpointId));
+                }
+
+                continue;
+            }
+
+            // 3. If no HTTP observation matched, check if an MSEC310 finding on the peer service already reported this gRPC method.
+            if (HasExistingMsec310ForGrpcMethod(allFindings, grpcMethod))
+            {
+                continue;
+            }
+
+            unmatchedPending.Add(call);
+        }
+
+        // Emit deduplicated caller-correlated live mesh gRPC 13/2 findings.
+        foreach (var group in callerCorrelatedPending.GroupBy(static item => (
+            EndpointId: item.EndpointId.ToUpperInvariant(),
+            GrpcMethod: ExtractGrpcMethodPath(item.Call.RequestUri).ToUpperInvariant(),
+            GrpcStatus: NormalizeGrpcStatusValue(item.Call.GrpcStatus).ToUpperInvariant())))
+        {
+            var items = group.ToList();
+            var rep = items[0];
+            string grpcMethod = ExtractGrpcMethodPath(rep.Call.RequestUri);
+            string grpcStatus = NormalizeGrpcStatusValue(rep.Call.GrpcStatus);
+            string? traceId = NormalizeTraceId(rep.Observation.TraceId)
+                ?? NormalizeTraceId(rep.Call.CorrelationId)
+                ?? rep.Call.CorrelationId;
+
+            List<string> evidenceParts =
+            [
+                "Cause=ApplicationUnhandledError",
+                "ReconciledFrom=LiveMeshGrpcInternal"
+            ];
+
+            if (!string.IsNullOrWhiteSpace(traceId))
+            {
+                evidenceParts.Add($"TraceId={traceId}");
+            }
+
+            evidenceParts.Add($"Path={rep.Observation.Path}");
+            evidenceParts.Add($"Status=HTTP {rep.Observation.StatusCode}");
+            evidenceParts.Add($"MeshGrpcError={grpcMethod}(GrpcStatus={grpcStatus})");
+            evidenceParts.Add($"SourceService={rep.Call.SourceService}");
+            evidenceParts.Add($"TargetService={rep.Call.TargetService}");
+            evidenceParts.Add($"GrpcMethod={grpcMethod}");
+            evidenceParts.Add($"GrpcStatus={grpcStatus}");
+            evidenceParts.Add($"ObservedCount={items.Count}");
+
+            if (!string.IsNullOrWhiteSpace(rep.Call.ExceptionSummary))
+            {
+                evidenceParts.Add($"ServerException={SanitizeSingleLine(rep.Call.ExceptionSummary, 240)}");
+            }
+
+            allFindings.Add(new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC307,
+                Severity = MSecuritySeverity.Medium,
+                OwaspApiCategory = "API8:2023",
+                OwaspTop10Category = "A10:2025",
+                CweId = "CWE-755",
+                EndpointId = rep.EndpointId,
+                LocationType = rep.Endpoint?.Transport.ControllerTypeName ?? rep.Call.SourceService,
+                LocationMember = rep.Endpoint?.Transport.ActionMethodName ?? grpcMethod,
+                Message =
+                    $"{rep.EndpointId}: Live peer gRPC call '{grpcMethod}' on '{rep.Call.TargetService}' returned gRPC status {grpcStatus} during request execution (HTTP {rep.Observation.StatusCode}) and was reconciled from mesh telemetry.",
+                Evidence = string.Join("; ", evidenceParts),
+                IsRuntimeFinding = true,
+                IsSuppressedByBaseline = false
+            });
+
+            emitted++;
+        }
+
+        // Emit deduplicated unmatched live peer gRPC 13/2 findings targeting the mesh RPC path.
+        foreach (var group in unmatchedPending.GroupBy(static call => (
+            TargetService: (call.TargetService ?? string.Empty).Trim().ToUpperInvariant(),
+            GrpcMethod: ExtractGrpcMethodPath(call.RequestUri).ToUpperInvariant(),
+            GrpcStatus: NormalizeGrpcStatusValue(call.GrpcStatus).ToUpperInvariant())))
+        {
+            List<NormalizedMeshCall> items = [.. group];
+            NormalizedMeshCall rep = items[0];
+            string grpcMethod = ExtractGrpcMethodPath(rep.RequestUri);
+            string grpcStatus = NormalizeGrpcStatusValue(rep.GrpcStatus);
+            string? traceId = NormalizeTraceId(rep.CorrelationId) ?? rep.CorrelationId;
+            string endpointId = $"GRPC {grpcMethod}";
+
+            List<string> evidenceParts =
+            [
+                "Cause=ApplicationUnhandledError",
+                "ReconciledFrom=LiveMeshGrpcInternal"
+            ];
+
+            if (!string.IsNullOrWhiteSpace(traceId))
+            {
+                evidenceParts.Add($"TraceId={traceId}");
+            }
+
+            evidenceParts.Add($"SourceService={rep.SourceService}");
+            evidenceParts.Add($"TargetService={rep.TargetService}");
+            evidenceParts.Add($"GrpcMethod={grpcMethod}");
+            evidenceParts.Add($"GrpcStatus={grpcStatus}");
+            evidenceParts.Add($"ObservedCount={items.Count}");
+
+            if (!string.IsNullOrWhiteSpace(rep.ExceptionSummary))
+            {
+                evidenceParts.Add($"ServerException={SanitizeSingleLine(rep.ExceptionSummary, 240)}");
+            }
+
+            allFindings.Add(new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC307,
+                Severity = MSecuritySeverity.Medium,
+                OwaspApiCategory = "API8:2023",
+                OwaspTop10Category = "A10:2025",
+                CweId = "CWE-755",
+                EndpointId = endpointId,
+                LocationType = string.IsNullOrWhiteSpace(rep.TargetService) ? nameof(SecurityMeshHost) : rep.TargetService,
+                LocationMember = grpcMethod,
+                Message =
+                    $"{endpointId}: Live peer gRPC call from '{rep.SourceService}' to '{rep.TargetService}' returned gRPC status {grpcStatus} and was reconciled from mesh telemetry.",
+                Evidence = string.Join("; ", evidenceParts),
+                IsRuntimeFinding = true,
+                IsSuppressedByBaseline = false
+            });
+
+            emitted++;
+        }
+
+        return emitted;
+    }
+
+    private static Dictionary<SecurityMeshHost, int> CaptureActiveMeshCallBaselines(
+        ISecurityTestHostContext hostContext,
+        ILogger logger)
+    {
+        Dictionary<SecurityMeshHost, int> baselines = new(ReferenceEqualityComparer.Instance);
+        foreach (SecurityMeshHost meshHost in DiscoverActiveMeshHosts(hostContext, logger))
+        {
+            baselines[meshHost] = meshHost.RecordedCrossServiceCalls.Count;
+        }
+
+        return baselines;
+    }
+
+    private static List<SecurityMeshHost> DiscoverActiveMeshHosts(
+        ISecurityTestHostContext hostContext,
+        ILogger logger)
+    {
+        List<SecurityMeshHost> meshHosts = [];
+        HashSet<SecurityMeshHost> seen = new(ReferenceEqualityComparer.Instance);
+        IServiceProvider? services = hostContext.Services;
+        if (services is null)
+        {
+            return meshHosts;
+        }
+
+        try
+        {
+            SecurityMeshHost? directHost = services.GetService<SecurityMeshHost>();
+            if (directHost is not null && seen.Add(directHost))
+            {
+                meshHosts.Add(directHost);
+            }
+
+            foreach (IHttpMessageHandlerBuilderFilter filter in services.GetServices<IHttpMessageHandlerBuilderFilter>())
+            {
+                if (filter is null)
+                {
+                    continue;
+                }
+
+                Type filterType = filter.GetType();
+                if (filterType.DeclaringType == typeof(SecurityMeshHost))
+                {
+                    PropertyInfo? meshProp = filterType.GetProperty(
+                        "MeshHost",
+                        BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                    if (meshProp?.GetValue(filter) is SecurityMeshHost discoveredHost && seen.Add(discoveredHost))
+                    {
+                        meshHosts.Add(discoveredHost);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[SecurityAuditOrchestrator] Could not discover active SecurityMeshHost instances from host DI: {Message}",
+                ex.Message);
+        }
+
+        return meshHosts;
+    }
+
+    private static List<NormalizedMeshCall> CollectLiveAndRecordedMeshCalls(
+        ISecurityTestHostContext hostContext,
+        IReadOnlyDictionary<SecurityMeshHost, int>? meshCallsBaselineByHost,
+        ILogger logger)
+    {
+        List<NormalizedMeshCall> calls = [];
+        HashSet<string> dedupKeys = new(StringComparer.OrdinalIgnoreCase);
+
+        void TryAddCall(NormalizedMeshCall call)
+        {
+            string key = $"{call.SourceService}|{call.TargetService}|{call.RequestUri}|{call.CorrelationId}|{call.GrpcStatus}|{call.TimestampUtc.ToUnixTimeMilliseconds()}";
+            if (dedupKeys.Add(key))
+            {
+                calls.Add(call);
+            }
+        }
+
+        if (hostContext.Properties.TryGetValue(MeshCrossServiceCallsPropertyKey, out object? rawMeshCalls))
+        {
+            if (rawMeshCalls is IEnumerable<SecurityMeshCallTelemetry> telemetryCalls)
+            {
+                foreach (SecurityMeshCallTelemetry t in telemetryCalls)
+                {
+                    TryAddCall(new NormalizedMeshCall(
+                        t.SourceService,
+                        t.TargetService,
+                        t.Method,
+                        t.RequestUri,
+                        t.StatusCode,
+                        t.GrpcStatus,
+                        t.TimestampUtc,
+                        t.CorrelationId,
+                        t.IsVirtualized,
+                        t.ExceptionSummary));
+                }
+            }
+            else if (rawMeshCalls is IEnumerable<MeshHttpCallRecord> recordCalls)
+            {
+                foreach (MeshHttpCallRecord r in recordCalls)
+                {
+                    TryAddCall(new NormalizedMeshCall(
+                        r.SourceService,
+                        r.TargetService,
+                        r.Method,
+                        r.RequestUri,
+                        r.StatusCode,
+                        r.GrpcStatus,
+                        r.TimestampUtc,
+                        r.CorrelationId,
+                        r.IsVirtualized,
+                        r.ExceptionSummary));
+                }
+            }
+        }
+
+        foreach (SecurityMeshHost meshHost in DiscoverActiveMeshHosts(hostContext, logger))
+        {
+            IReadOnlyList<MeshHttpCallRecord> recorded = meshHost.RecordedCrossServiceCalls;
+            int startIndex = 0;
+            if (meshCallsBaselineByHost is not null
+                && meshCallsBaselineByHost.TryGetValue(meshHost, out int baseline)
+                && baseline >= 0
+                && baseline <= recorded.Count)
+            {
+                startIndex = baseline;
+            }
+
+            for (int i = startIndex; i < recorded.Count; i++)
+            {
+                MeshHttpCallRecord r = recorded[i];
+                TryAddCall(new NormalizedMeshCall(
+                    r.SourceService,
+                    r.TargetService,
+                    r.Method,
+                    r.RequestUri,
+                    r.StatusCode,
+                    r.GrpcStatus,
+                    r.TimestampUtc,
+                    r.CorrelationId,
+                    r.IsVirtualized,
+                    r.ExceptionSummary));
+            }
+        }
+
+        return calls;
+    }
+
+    private static List<MiddlewareLifecycleObservation> ReadMiddlewareObservations(ISecurityTestHostContext hostContext)
+    {
+        if (hostContext.Properties.TryGetValue(MiddlewareLifecycleProbe.MiddlewareObservationsPropertyKey, out object? raw)
+            && raw is IEnumerable<MiddlewareLifecycleObservation> observations)
+        {
+            return [.. observations];
+        }
+
+        return [];
+    }
+
+    private static List<SandboxOutboundHttpRequestRecord> ReadSandboxOutboundHttpRequests(ISecurityTestHostContext hostContext)
+    {
+        if (hostContext.Properties.TryGetValue(SandboxPropertyKeys.OutboundHttpRequests, out object? raw)
+            && raw is IEnumerable<SandboxOutboundHttpRequestRecord> records)
+        {
+            return [.. records];
+        }
+
+        return [];
+    }
+
+    private static bool IsObservationSandboxBlocked(
+        MiddlewareLifecycleObservation obs,
+        string diagnostics,
+        string responseBody,
+        List<SandboxOutboundHttpRequestRecord> sandboxOutboundRequests)
+    {
+        if (diagnostics.Contains("Blocked by Muonroi SecurityTesting Outbound Sandbox", StringComparison.OrdinalIgnoreCase)
+            || diagnostics.Contains("DownstreamHttpBlockedInSandbox", StringComparison.OrdinalIgnoreCase)
+            || responseBody.Contains("\"sandboxBlocked\":true", StringComparison.OrdinalIgnoreCase)
+            || responseBody.Contains("Blocked by Muonroi SecurityTesting Outbound Sandbox", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (sandboxOutboundRequests.Count == 0 || obs.ObservedAtUtc == default)
+        {
+            return false;
+        }
+
+        bool hasNearbySandboxBlock = sandboxOutboundRequests.Any(r =>
+            r.InterceptedAtUtc != default
+            && r.InterceptedAtUtc <= obs.ObservedAtUtc.AddMilliseconds(100)
+            && r.InterceptedAtUtc >= obs.ObservedAtUtc.AddSeconds(-2));
+
+        if (!hasNearbySandboxBlock)
+        {
+            return false;
+        }
+
+        return string.IsNullOrWhiteSpace(obs.DownstreamExceptionType)
+            || diagnostics.Contains("HttpRequestException", StringComparison.OrdinalIgnoreCase)
+            || diagnostics.Contains("BadGateway", StringComparison.OrdinalIgnoreCase)
+            || diagnostics.Contains("502", StringComparison.OrdinalIgnoreCase)
+            || responseBody.Contains("BadGateway", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static List<CapturedGrpcCallRecord> FindNearbyVirtualGrpcCalls(
+        MiddlewareLifecycleObservation obs,
+        IReadOnlyList<CapturedGrpcCallRecord> virtualGrpcCalls)
+    {
+        List<CapturedGrpcCallRecord> matched = [];
+        foreach (CapturedGrpcCallRecord call in virtualGrpcCalls)
+        {
+            bool traceMatched = false;
+            if (!string.IsNullOrWhiteSpace(obs.TraceId))
+            {
+                if (call.Headers.TryGetValue("traceparent", out string? tp)
+                    && TraceIdsCorrelate(obs.TraceId, tp))
+                {
+                    traceMatched = true;
+                }
+                else if (call.Headers.TryGetValue("X-Correlation-Id", out string? corr)
+                    && TraceIdsCorrelate(obs.TraceId, corr))
+                {
+                    traceMatched = true;
+                }
+            }
+
+            if (traceMatched)
+            {
+                matched.Add(call);
+                continue;
+            }
+
+            if (obs.ObservedAtUtc != default
+                && call.TimestampUtc != default
+                && call.TimestampUtc <= obs.ObservedAtUtc.AddMilliseconds(100)
+                && call.TimestampUtc >= obs.ObservedAtUtc.AddSeconds(-2))
+            {
+                matched.Add(call);
+            }
+        }
+
+        return matched;
+    }
+
+    private static List<NormalizedMeshCall> FindCorrelatedMeshCalls(
+        MiddlewareLifecycleObservation obs,
+        List<NormalizedMeshCall> meshCalls)
+    {
+        if (meshCalls.Count == 0)
+        {
+            return [];
+        }
+
+        List<NormalizedMeshCall> matched = [];
+        foreach (NormalizedMeshCall call in meshCalls)
+        {
+            if (TraceIdsCorrelate(obs.TraceId, call.CorrelationId)
+                || TraceIdsCorrelate(obs.ProbeId, call.CorrelationId))
+            {
+                matched.Add(call);
+            }
+        }
+
+        return matched;
+    }
+
+    private static MiddlewareLifecycleObservation? FindCorrelatedObservation(
+        NormalizedMeshCall call,
+        List<MiddlewareLifecycleObservation> observations)
+    {
+        if (observations.Count == 0 || string.IsNullOrWhiteSpace(call.CorrelationId))
+        {
+            return null;
+        }
+
+        MiddlewareLifecycleObservation? fallback = null;
+        foreach (MiddlewareLifecycleObservation obs in observations)
+        {
+            if (!TraceIdsCorrelate(obs.TraceId, call.CorrelationId)
+                && !TraceIdsCorrelate(obs.ProbeId, call.CorrelationId))
+            {
+                continue;
+            }
+
+            if (obs.StatusCode >= StatusCodes.Status500InternalServerError)
+            {
+                return obs;
+            }
+
+            fallback ??= obs;
+        }
+
+        return fallback;
+    }
+
+    private static MSecurityFinding? FindFindingByCorrelatedTraceId(
+        List<MSecurityFinding> allFindings,
+        string? correlationId)
+    {
+        if (string.IsNullOrWhiteSpace(correlationId))
+        {
+            return null;
+        }
+
+        foreach (MSecurityFinding finding in allFindings)
+        {
+            if (!finding.IsRuntimeFinding || string.IsNullOrWhiteSpace(finding.Evidence))
+            {
+                continue;
+            }
+
+            string? findingTraceId = ExtractEvidenceValue(finding.Evidence, "TraceId=");
+            if (TraceIdsCorrelate(findingTraceId, correlationId))
+            {
+                return finding;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool HasExistingFindingForProbeOrTrace(
+        List<MSecurityFinding> allFindings,
+        string? probeId,
+        string? traceId)
+    {
+        if (string.IsNullOrWhiteSpace(probeId) && string.IsNullOrWhiteSpace(traceId))
+        {
+            return false;
+        }
+
+        foreach (MSecurityFinding finding in allFindings)
+        {
+            if (!finding.IsRuntimeFinding || string.IsNullOrWhiteSpace(finding.Evidence))
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(probeId))
+            {
+                string? findingProbeId = ExtractEvidenceValue(finding.Evidence, "ProbeId=");
+                if (string.Equals(findingProbeId, probeId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(traceId))
+            {
+                string? findingTraceId = ExtractEvidenceValue(finding.Evidence, "TraceId=");
+                if (TraceIdsCorrelate(findingTraceId, traceId))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasExistingCoveringRuntimeCrashFinding(
+        List<MSecurityFinding> allFindings,
+        string endpointId,
+        string? obsExceptionType,
+        string? obsErrorCode,
+        List<Unreported5xxCandidate> groupItems)
+    {
+        foreach (MSecurityFinding finding in allFindings)
+        {
+            if (!finding.IsRuntimeFinding || !IsCrashCoveringRule(finding))
+            {
+                continue;
+            }
+
+            // Never treat latency anomalies (CWE-400) or concurrent tenant bleed (CWE-362) as covering a 5xx crash.
+            if (string.Equals(finding.CweId, "CWE-400", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(finding.CweId, "CWE-362", StringComparison.OrdinalIgnoreCase)
+                || (finding.Evidence?.Contains("ElapsedMs=", StringComparison.OrdinalIgnoreCase) ?? false))
+            {
+                continue;
+            }
+
+            if (!string.Equals(finding.EndpointId?.Trim(), endpointId.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            CrashFingerprint existingFp = ExtractCrashFingerprint(finding);
+
+            // Check exact TraceId/ProbeId match first.
+            foreach (Unreported5xxCandidate item in groupItems)
+            {
+                if (TraceIdsCorrelate(existingFp.TraceId, item.Observation.TraceId))
+                {
+                    return true;
+                }
+            }
+
+            // Distinct known exception types on the same endpoint are separate bugs.
+            if (!string.IsNullOrWhiteSpace(existingFp.ExceptionType)
+                && !string.IsNullOrWhiteSpace(obsExceptionType)
+                && !string.Equals(existingFp.ExceptionType, obsExceptionType, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            // Distinct known error codes without matching exception type are separate bugs.
+            bool matchingException = !string.IsNullOrWhiteSpace(existingFp.ExceptionType)
+                && string.Equals(existingFp.ExceptionType, obsExceptionType, StringComparison.OrdinalIgnoreCase);
+
+            if (!matchingException
+                && !string.IsNullOrWhiteSpace(existingFp.ErrorCode)
+                && !string.IsNullOrWhiteSpace(obsErrorCode)
+                && !string.Equals(existingFp.ErrorCode, obsErrorCode, StringComparison.OrdinalIgnoreCase)
+                && !ExceptionMatchesErrorCode(obsExceptionType, existingFp.ErrorCode)
+                && !ExceptionMatchesErrorCode(existingFp.ExceptionType, obsErrorCode))
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsCrashCoveringRule(MSecurityFinding finding)
+        => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC003, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC307, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC111, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC306, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC302, StringComparison.OrdinalIgnoreCase);
+
+    private static bool HasExistingMsec310ForGrpcMethod(List<MSecurityFinding> allFindings, string grpcMethod)
+    {
+        if (string.IsNullOrWhiteSpace(grpcMethod))
+        {
+            return false;
+        }
+
+        string trimmedMethod = grpcMethod.TrimStart('/');
+        foreach (MSecurityFinding finding in allFindings)
+        {
+            if (!finding.IsRuntimeFinding
+                || !string.Equals(finding.RuleId, MSecurityRuleIds.MSEC310, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if ((!string.IsNullOrWhiteSpace(finding.EndpointId)
+                    && finding.EndpointId.Contains(trimmedMethod, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrWhiteSpace(finding.LocationMember)
+                    && finding.LocationMember.Contains(trimmedMethod, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrWhiteSpace(finding.Evidence)
+                    && finding.Evidence.Contains(trimmedMethod, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void AppendMeshGrpcErrorToFinding(
+        MSecurityFinding finding,
+        string grpcMethod,
+        string grpcStatus,
+        string? traceId)
+    {
+        string evidence = finding.Evidence ?? string.Empty;
+        string marker = $"{grpcMethod}(GrpcStatus={grpcStatus})";
+        if (evidence.Contains($"MatchedMeshGrpcError={marker}", StringComparison.OrdinalIgnoreCase)
+            || evidence.Contains($"MeshGrpcError={marker}", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        List<string> appended = [$"MeshGrpcError={marker}"];
+        if (!string.IsNullOrWhiteSpace(traceId)
+            && !evidence.Contains("TraceId=", StringComparison.OrdinalIgnoreCase))
+        {
+            appended.Add($"TraceId={traceId}");
+        }
+
+        string extra = string.Join("; ", appended);
+        finding.Evidence = string.IsNullOrWhiteSpace(evidence)
+            ? extra
+            : $"{evidence}; {extra}";
+    }
+
+    private static MApiSecurityEndpointNode? TryMatchEndpoint(
+        MApiSecurityGraph graph,
+        string method,
+        string path)
+    {
+        if (graph.Endpoints.Count == 0 || string.IsNullOrWhiteSpace(method))
+        {
+            return null;
+        }
+
+        string normalizedMethod = method.Trim();
+        string normalizedPath = NormalizeRequestPath(path);
+        string[] pathSegments = SplitPathSegments(normalizedPath);
+
+        MApiSecurityEndpointNode? bestMatch = null;
+        int bestLiteralScore = -1;
+
+        foreach (MApiSecurityEndpointNode endpoint in graph.Endpoints)
+        {
+            if (!string.Equals(endpoint.Transport.HttpMethod, normalizedMethod, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string normalizedTemplate = NormalizeRequestPath(endpoint.Transport.RouteTemplate);
+            if (string.Equals(normalizedTemplate, normalizedPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return endpoint;
+            }
+
+            string[] templateSegments = SplitPathSegments(normalizedTemplate);
+            if (TryMatchRouteTemplateSegments(templateSegments, pathSegments, out int literalScore)
+                && literalScore > bestLiteralScore)
+            {
+                bestLiteralScore = literalScore;
+                bestMatch = endpoint;
+            }
+        }
+
+        return bestMatch;
+    }
+
+    private static bool TryMatchRouteTemplateSegments(
+        string[] templateSegments,
+        string[] pathSegments,
+        out int literalScore)
+    {
+        literalScore = 0;
+        int ti = 0;
+        int pi = 0;
+
+        while (ti < templateSegments.Length && pi < pathSegments.Length)
+        {
+            string tSeg = templateSegments[ti];
+            string pSeg = pathSegments[pi];
+
+            if (IsCatchAllPlaceholder(tSeg))
+            {
+                return true;
+            }
+
+            if (IsRoutePlaceholderSegment(tSeg))
+            {
+                ti++;
+                pi++;
+                continue;
+            }
+
+            if (string.Equals(tSeg, pSeg, StringComparison.OrdinalIgnoreCase))
+            {
+                literalScore++;
+                ti++;
+                pi++;
+                continue;
+            }
+
+            return false;
+        }
+
+        if (pi < pathSegments.Length)
+        {
+            return false;
+        }
+
+        while (ti < templateSegments.Length)
+        {
+            if (IsOptionalOrCatchAllPlaceholder(templateSegments[ti]))
+            {
+                ti++;
+                continue;
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsRoutePlaceholderSegment(string segment)
+        => segment.Length >= 3 && segment[0] == '{' && segment[^1] == '}';
+
+    private static bool IsCatchAllPlaceholder(string segment)
+        => IsRoutePlaceholderSegment(segment) && segment.Length >= 4 && segment[1] == '*';
+
+    private static bool IsOptionalOrCatchAllPlaceholder(string segment)
+        => IsRoutePlaceholderSegment(segment)
+            && (segment[1] == '*' || segment.Contains('?', StringComparison.Ordinal) || segment.Contains('=', StringComparison.Ordinal));
+
+    private static string NormalizeRequestPath(string? rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return "/";
+        }
+
+        string trimmed = rawPath.Trim();
+        int queryIdx = trimmed.IndexOf('?');
+        if (queryIdx >= 0)
+        {
+            trimmed = trimmed[..queryIdx];
+        }
+
+        if (!trimmed.StartsWith('/'))
+        {
+            trimmed = "/" + trimmed;
+        }
+
+        return trimmed.Length > 1 ? trimmed.TrimEnd('/') : trimmed;
+    }
+
+    private static string[] SplitPathSegments(string normalizedPath)
+        => normalizedPath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+
+    private static bool TraceIdsCorrelate(string? a, string? b)
+    {
+        if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b))
+        {
+            return false;
+        }
+
+        string trimmedA = a.Trim();
+        string trimmedB = b.Trim();
+        if (string.Equals(trimmedA, trimmedB, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string? normA = NormalizeTraceId(trimmedA);
+        string? normB = NormalizeTraceId(trimmedB);
+        if (!string.IsNullOrWhiteSpace(normA)
+            && !string.IsNullOrWhiteSpace(normB)
+            && string.Equals(normA, normB, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string? NormalizeTraceId(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        string trimmed = value.Trim();
+        Match w3cMatch = W3cTraceParentRegex.Match(trimmed);
+        if (w3cMatch.Success)
+        {
+            return w3cMatch.Groups["traceId"].Value;
+        }
+
+        return trimmed;
+    }
+
+    private static bool IsGrpcInternalOrUnknownStatus(string? grpcStatus)
+    {
+        if (string.IsNullOrWhiteSpace(grpcStatus))
+        {
+            return false;
+        }
+
+        string trimmed = grpcStatus.Trim();
+        return string.Equals(trimmed, "13", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Internal", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "2", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Unknown", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsGrpcUnimplementedStatus(string? grpcStatus)
+    {
+        if (string.IsNullOrWhiteSpace(grpcStatus))
+        {
+            return false;
+        }
+
+        string trimmed = grpcStatus.Trim();
+        return string.Equals(trimmed, "12", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Unimplemented", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string NormalizeGrpcStatusValue(string? grpcStatus)
+    {
+        if (string.IsNullOrWhiteSpace(grpcStatus))
+        {
+            return "unknown";
+        }
+
+        string trimmed = grpcStatus.Trim();
+        if (string.Equals(trimmed, "Internal", StringComparison.OrdinalIgnoreCase))
+        {
+            return "13";
+        }
+
+        if (string.Equals(trimmed, "Unknown", StringComparison.OrdinalIgnoreCase))
+        {
+            return "2";
+        }
+
+        return trimmed;
+    }
+
+    private static string ExtractGrpcMethodPath(string? requestUri)
+    {
+        if (string.IsNullOrWhiteSpace(requestUri))
+        {
+            return "/unknown";
+        }
+
+        string trimmed = requestUri.Trim();
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? absUri))
+        {
+            return string.IsNullOrWhiteSpace(absUri.AbsolutePath) ? "/" : absUri.AbsolutePath;
+        }
+
+        return NormalizeRequestPath(trimmed);
+    }
+
+    private static string BuildObservationDiagnostics(MiddlewareLifecycleObservation obs)
+    {
+        List<string> parts = [];
+        if (!string.IsNullOrWhiteSpace(obs.DownstreamExceptionType))
+        {
+            parts.Add(obs.DownstreamExceptionType);
+        }
+
+        if (!string.IsNullOrWhiteSpace(obs.DownstreamExceptionMessage))
+        {
+            parts.Add(obs.DownstreamExceptionMessage);
+        }
+
+        if (!string.IsNullOrWhiteSpace(obs.TopAppFrame))
+        {
+            parts.Add(obs.TopAppFrame);
+        }
+
+        return string.Join(": ", parts);
+    }
+
+    private static string BuildReconciledExceptionSummary(
+        int statusCode,
+        string? shortExceptionType,
+        string? exceptionMessage,
+        string? normalizedErrorCode)
+    {
+        if (!string.IsNullOrWhiteSpace(shortExceptionType))
+        {
+            string cleanMsg = SanitizeSingleLine(exceptionMessage, 140);
+            return string.IsNullOrWhiteSpace(cleanMsg)
+                ? shortExceptionType
+                : $"{shortExceptionType}: {cleanMsg}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(normalizedErrorCode))
+        {
+            return $"HTTP {statusCode}, ErrorCode={normalizedErrorCode}";
+        }
+
+        return $"HTTP {statusCode}";
+    }
+
+    private static string SanitizeSingleLine(string? value, int maxLength)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return string.Empty;
+        }
+
+        string normalized = value.ReplaceLineEndings(" ").Trim();
+        return normalized.Length <= maxLength
+            ? normalized
+            : normalized[..maxLength] + "...";
+    }
+
+    private static bool ContainsReconciledStackTrace(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return false;
+        }
+
+        foreach (string marker in ReconciledStackTraceMarkers)
+        {
+            if (body.Contains(marker, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private sealed record NormalizedMeshCall(
+        string SourceService,
+        string TargetService,
+        string Method,
+        string RequestUri,
+        int StatusCode,
+        string? GrpcStatus,
+        DateTimeOffset TimestampUtc,
+        string? CorrelationId,
+        bool IsVirtualized,
+        string? ExceptionSummary);
+
+    private sealed record Unreported5xxCandidate(
+        MiddlewareLifecycleObservation Observation,
+        MApiSecurityEndpointNode? MatchedEndpoint,
+        string EndpointId,
+        string? ShortExceptionType,
+        string? NormalizedErrorCode,
+        string GroupErrorKey,
+        bool LeaksStackTrace,
+        NormalizedMeshCall? CorrelatedLiveGrpcError);
 
     internal static void ConsolidateFindings(List<MSecurityFinding> allFindings)
     {
@@ -2490,6 +3817,16 @@ public sealed class SecurityAuditOrchestrator
             || evidence.Contains("UniqueEdges=", StringComparison.OrdinalIgnoreCase))
         {
             return "MSEC307:CoverageGuidedFuzz";
+        }
+
+        if (evidence.Contains("ReconciledFrom=MiddlewareLifecycleProbe", StringComparison.OrdinalIgnoreCase))
+        {
+            return "MSEC307:MiddlewareReconciled";
+        }
+
+        if (evidence.Contains("ReconciledFrom=LiveMeshGrpcInternal", StringComparison.OrdinalIgnoreCase))
+        {
+            return "MSEC307:LiveMeshReconciled";
         }
 
         return $"{finding.RuleId}:{finding.LocationType}";

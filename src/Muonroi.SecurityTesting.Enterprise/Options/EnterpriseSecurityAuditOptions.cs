@@ -156,4 +156,11 @@ public sealed class EnterpriseSecurityAuditOptions
     /// built-in patterns and <see cref="AdditionalPassiveWriteTablePatterns"/>.
     /// </summary>
     public IList<string> SubstantiveWriteTableNames { get; } = [];
+
+    /// <summary>
+    /// Gets optional per-endpoint sample JSON request payloads (<c>EndpointId -&gt; JSON body</c>)
+    /// used as the baseline request payload for owner baseline capture and Body-ID BOLA probing.
+    /// Merged with <see cref="SecurityOwnerBaselineTelemetry.OwnerBaselinePayloadOverridesPropertyKey"/> when both are configured.
+    /// </summary>
+    public Dictionary<string, string> OwnerBaselinePayloadOverrides { get; } = new(StringComparer.OrdinalIgnoreCase);
 }

@@ -21,7 +21,10 @@ namespace Muonroi.SecurityTesting.Simulation;
 /// <param name="ObservedAtUtc">UTC timestamp when the request completed.</param>
 /// <param name="ProbeId">Optional correlation identifier stamped via <c>X-Muonroi-Probe-Id</c> or <c>HttpContext.TraceIdentifier</c>.</param>
 /// <param name="TraceId">Optional W3C <see cref="Activity.TraceId"/> matching structured application logs (<c>trace.id</c>).</param>
-/// <param name="ResponseBodySnippet">Optional truncated HTTP response body snippet captured when a downstream exception was converted to HTTP <c>200 OK</c>.</param>
+/// <param name="ResponseBodySnippet">Optional truncated HTTP response body snippet captured when a downstream exception was converted to HTTP <c>200 OK</c> or when the final HTTP status code is <c>5xx</c>.</param>
+/// <param name="TopAppFrame">Optional first non-framework stack frame extracted from the caught downstream exception.</param>
+/// <param name="RequestBodySnippet">Optional bounded UTF-8 request body snippet captured when the request stream is seekable and the final HTTP status code is <c>5xx</c>.</param>
+/// <param name="IsIntentionalFaultInjectionWindow">Whether this request executed inside an intentional chaos fault-injection scope (such as <c>MSEC306</c> downstream resilience probes).</param>
 public sealed record MiddlewareLifecycleObservation(
     string Method,
     string Path,
@@ -34,7 +37,10 @@ public sealed record MiddlewareLifecycleObservation(
     DateTimeOffset ObservedAtUtc,
     string? ProbeId = null,
     string? TraceId = null,
-    string? ResponseBodySnippet = null);
+    string? ResponseBodySnippet = null,
+    string? TopAppFrame = null,
+    string? RequestBodySnippet = null,
+    bool IsIntentionalFaultInjectionWindow = false);
 
 /// <summary>
 /// <see cref="IStartupFilter"/> registered when <c>MuonroiSecurityTestOptions.EnableDeepRuntimeSimulation</c> is enabled.
@@ -48,6 +54,8 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
 {
     private const int MaxResponseBodyCaptureBytes = 4096;
     private const int MaxResponseBodySnippetLength = 512;
+    private const int MaxRequestBodyCaptureBytes = 4096;
+    private const int MaxRequestBodySnippetLength = 512;
     private readonly ThreadSafeSandboxList<MiddlewareLifecycleObservation> _observations;
 
     internal MiddlewareLifecycleStartupFilter(ThreadSafeSandboxList<MiddlewareLifecycleObservation> observations)
@@ -66,6 +74,7 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
             {
                 MiddlewareRequestObservationTracker tracker = new();
                 httpContext.Items[MiddlewareRequestObservationTracker.ItemKey] = tracker;
+                bool isIntentionalFaultInjection = MiddlewareLifecycleProbe.IsInChaosFaultInjectionScope;
                 string? probeId = httpContext.Request.Headers.TryGetValue(MiddlewareLifecycleProbe.ProbeIdHeaderName, out Microsoft.Extensions.Primitives.StringValues rawProbeId)
                     && !string.IsNullOrWhiteSpace(rawProbeId.ToString())
                         ? rawProbeId.ToString().Trim()
@@ -79,6 +88,28 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
 
                 bool shouldSniffBody = !httpContext.WebSockets.IsWebSocketRequest
                     && !(httpContext.Request.ContentType?.StartsWith("application/grpc", StringComparison.OrdinalIgnoreCase) ?? false);
+
+                if (shouldSniffBody
+                    && !httpContext.Request.Body.CanSeek
+                    && IsBodyBearingMethod(httpContext.Request.Method)
+                    && httpContext.Request.ContentLength is > 0 and <= MaxRequestBodyCaptureBytes
+                    && IsTextualRequestContentType(httpContext.Request.ContentType))
+                {
+                    try
+                    {
+                        httpContext.Request.EnableBuffering();
+                    }
+                    catch (Exception ex)
+                    {
+                        NullLogger.Instance.LogDebug(
+                            ex,
+                            "[MiddlewareLifecycleStartupFilter] Failed to enable request buffering for {Method} {Path}: {Message}",
+                            httpContext.Request.Method,
+                            httpContext.Request.Path.Value ?? "/",
+                            ex.Message);
+                    }
+                }
+
                 Stream originalResponseBody = httpContext.Response.Body;
                 ResponseBodySnippetTeeStream? bodyTee = null;
 
@@ -115,6 +146,7 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                         }
                     }
 
+                    isIntentionalFaultInjection |= MiddlewareLifecycleProbe.IsInChaosFaultInjectionScope;
                     traceId ??= Activity.Current?.TraceId.ToString();
                     int finalStatusCode = httpContext.Response.StatusCode;
                     bool swallowedToOk = !string.IsNullOrEmpty(tracker.DownstreamExceptionType)
@@ -122,7 +154,7 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                         && finalStatusCode == StatusCodes.Status200OK;
 
                     string? responseBodySnippet = null;
-                    if (swallowedToOk && bodyTee is not null)
+                    if ((swallowedToOk || finalStatusCode >= StatusCodes.Status500InternalServerError) && bodyTee is not null)
                     {
                         string? captured = bodyTee.TryDecodeCapturedUtf8();
                         if (!string.IsNullOrWhiteSpace(captured))
@@ -134,6 +166,13 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                     }
 
                     bodyTee?.Dispose();
+
+                    string? requestBodySnippet = null;
+                    if (finalStatusCode >= StatusCodes.Status500InternalServerError)
+                    {
+                        requestBodySnippet = await TryReadSeekableRequestBodySnippetAsync(httpContext.Request)
+                            .ConfigureAwait(false);
+                    }
 
                     Dictionary<string, string> headers = new(StringComparer.OrdinalIgnoreCase);
                     foreach (KeyValuePair<string, Microsoft.Extensions.Primitives.StringValues> header in httpContext.Response.Headers)
@@ -153,13 +192,112 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                         DateTimeOffset.UtcNow,
                         probeId,
                         traceId,
-                        responseBodySnippet));
+                        responseBodySnippet,
+                        tracker.TopAppFrame,
+                        requestBodySnippet,
+                        isIntentionalFaultInjection));
                 }
             });
 
             ObservingApplicationBuilder observingApp = new(app);
             next(observingApp);
         };
+    }
+
+    private static bool IsBodyBearingMethod(string method)
+        => string.Equals(method, HttpMethods.Post, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(method, HttpMethods.Put, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(method, HttpMethods.Patch, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(method, HttpMethods.Delete, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsTextualRequestContentType(string? contentType)
+    {
+        if (string.IsNullOrWhiteSpace(contentType))
+        {
+            return true;
+        }
+
+        return contentType.Contains("json", StringComparison.OrdinalIgnoreCase)
+            || contentType.StartsWith("text/", StringComparison.OrdinalIgnoreCase)
+            || contentType.Contains("xml", StringComparison.OrdinalIgnoreCase)
+            || contentType.Contains("x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static async Task<string?> TryReadSeekableRequestBodySnippetAsync(HttpRequest request)
+    {
+        Stream? body = request.Body;
+        if (body is null || !body.CanRead || !body.CanSeek)
+        {
+            return null;
+        }
+
+        long savedPosition = 0;
+        try
+        {
+            savedPosition = body.Position;
+            body.Position = 0;
+
+            byte[] buffer = new byte[MaxRequestBodyCaptureBytes];
+            int totalRead = 0;
+            while (totalRead < buffer.Length)
+            {
+                int bytesRead = await body
+                    .ReadAsync(buffer.AsMemory(totalRead, buffer.Length - totalRead))
+                    .ConfigureAwait(false);
+                if (bytesRead <= 0)
+                {
+                    break;
+                }
+
+                totalRead += bytesRead;
+            }
+
+            if (totalRead <= 0)
+            {
+                return null;
+            }
+
+            string decoded = Encoding.UTF8.GetString(buffer, 0, totalRead)
+                .ReplaceLineEndings(" ")
+                .Trim();
+            if (string.IsNullOrWhiteSpace(decoded))
+            {
+                return null;
+            }
+
+            return decoded.Length <= MaxRequestBodySnippetLength
+                ? decoded
+                : decoded[..MaxRequestBodySnippetLength];
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[MiddlewareLifecycleStartupFilter] Failed to capture seekable request body snippet for {Method} {Path}: {Message}",
+                request.Method,
+                request.Path.Value ?? "/",
+                ex.Message);
+            return null;
+        }
+        finally
+        {
+            try
+            {
+                if (body.CanSeek)
+                {
+                    body.Position = savedPosition;
+                }
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[MiddlewareLifecycleStartupFilter] Failed to restore request stream position for {Method} {Path}: {Message}",
+                    request.Method,
+                    request.Path.Value ?? "/",
+                    ex.Message);
+            }
+        }
     }
 
     private sealed class ResponseBodySnippetTeeStream(Stream inner, int maxCaptureBytes) : Stream
@@ -281,6 +419,8 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
 
         public string? DownstreamExceptionMessage { get; private set; }
 
+        public string? TopAppFrame { get; private set; }
+
         public bool ExceptionEscaped { get; set; }
 
         public void RecordException(Exception exception)
@@ -296,6 +436,8 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
 
                 DownstreamExceptionMessage = msg.Length <= 280 ? msg : msg[..280] + "...";
             }
+
+            TopAppFrame ??= TryExtractTopAppFrame(exception);
         }
 
         public static void RecordDownstreamException(HttpContext context, Exception exception)
@@ -305,6 +447,170 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
             {
                 tracker.RecordException(exception);
             }
+        }
+
+        private static string? TryExtractTopAppFrame(Exception exception)
+        {
+            try
+            {
+                Exception root = GetRootException(exception);
+                string? frame = TryExtractTopAppFrameFromStackTrace(new StackTrace(root, fNeedFileInfo: true));
+                if (string.IsNullOrWhiteSpace(frame) && !ReferenceEquals(root, exception))
+                {
+                    frame = TryExtractTopAppFrameFromStackTrace(new StackTrace(exception, fNeedFileInfo: true));
+                }
+
+                return frame;
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[MiddlewareLifecycleStartupFilter] Failed to extract TopAppFrame from exception {ExceptionType}: {Message}",
+                    exception.GetType().Name,
+                    ex.Message);
+                return null;
+            }
+        }
+
+        private static Exception GetRootException(Exception exception)
+        {
+            Exception current = exception;
+            int depth = 0;
+            while (depth++ < 12)
+            {
+                if (current is AggregateException agg && agg.InnerExceptions.Count > 0)
+                {
+                    current = agg.InnerExceptions[0];
+                }
+                else if (current.InnerException is not null)
+                {
+                    current = current.InnerException;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            return current;
+        }
+
+        private static string? TryExtractTopAppFrameFromStackTrace(StackTrace stackTrace)
+        {
+            StackFrame[]? frames = stackTrace.GetFrames();
+            if (frames is null || frames.Length == 0)
+            {
+                return null;
+            }
+
+            foreach (StackFrame frame in frames)
+            {
+                if (!TryNormalizeStackFrame(frame, out string typeFullName, out string displayMethodName))
+                {
+                    continue;
+                }
+
+                if (IsExcludedFrameworkNamespace(typeFullName))
+                {
+                    continue;
+                }
+
+                string formattedType = typeFullName.Replace('+', '.');
+                string? filePath = frame.GetFileName();
+                int lineNumber = frame.GetFileLineNumber();
+                if (!string.IsNullOrWhiteSpace(filePath) && lineNumber > 0)
+                {
+                    string fileName = Path.GetFileName(filePath);
+                    if (!string.IsNullOrWhiteSpace(fileName))
+                    {
+                        return $"{formattedType}.{displayMethodName} ({fileName}:{lineNumber})";
+                    }
+                }
+
+                return $"{formattedType}.{displayMethodName}";
+            }
+
+            return null;
+        }
+
+        private static bool TryNormalizeStackFrame(
+            StackFrame frame,
+            out string typeFullName,
+            out string displayMethodName)
+        {
+            typeFullName = string.Empty;
+            displayMethodName = string.Empty;
+
+            MethodBase? method = frame.GetMethod();
+            if (method is null)
+            {
+                return false;
+            }
+
+            Type? declaringType = method.DeclaringType;
+            if (declaringType is null)
+            {
+                return false;
+            }
+
+            displayMethodName = method.Name;
+            Type effectiveType = declaringType;
+
+            if (effectiveType.Name.StartsWith('<') && effectiveType.DeclaringType is { } outerType)
+            {
+                int endAngle = effectiveType.Name.IndexOf('>');
+                if (endAngle > 1)
+                {
+                    displayMethodName = effectiveType.Name[1..endAngle];
+                }
+
+                effectiveType = outerType;
+            }
+            else if (displayMethodName.StartsWith('<'))
+            {
+                int endAngle = displayMethodName.IndexOf('>');
+                if (endAngle > 1)
+                {
+                    displayMethodName = displayMethodName[1..endAngle];
+                }
+            }
+
+            while (effectiveType.Name.StartsWith("<>", StringComparison.Ordinal) && effectiveType.DeclaringType is { } parentType)
+            {
+                effectiveType = parentType;
+            }
+
+            typeFullName = effectiveType.FullName ?? effectiveType.Name;
+            return !string.IsNullOrWhiteSpace(typeFullName);
+        }
+
+        private static bool IsExcludedFrameworkNamespace(string typeFullName)
+        {
+            if (string.IsNullOrWhiteSpace(typeFullName))
+            {
+                return true;
+            }
+
+            // Preserve test fixture frames inside Muonroi.SecurityTesting.Tests.* while excluding library internals.
+            if (typeFullName.StartsWith("Muonroi.SecurityTesting.Tests.", StringComparison.Ordinal)
+                || typeFullName.StartsWith("Muonroi.SecurityTesting.Enterprise.Tests.", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            return typeFullName.StartsWith("System.", StringComparison.Ordinal)
+                || typeFullName.StartsWith("Microsoft.", StringComparison.Ordinal)
+                || typeFullName.StartsWith("Grpc.", StringComparison.Ordinal)
+                || typeFullName.StartsWith("Calzolari.", StringComparison.Ordinal)
+                || typeFullName.StartsWith("Muonroi.SecurityTesting.", StringComparison.Ordinal)
+                || typeFullName.StartsWith("Xunit.", StringComparison.Ordinal)
+                || typeFullName.StartsWith("Internal.", StringComparison.Ordinal)
+                || typeFullName.StartsWith("Autofac.", StringComparison.Ordinal)
+                || typeFullName.StartsWith("MediatR.", StringComparison.Ordinal)
+                || typeFullName.StartsWith("Serilog.", StringComparison.Ordinal)
+                || typeFullName.StartsWith("Newtonsoft.", StringComparison.Ordinal)
+                || typeFullName.StartsWith("Castle.", StringComparison.Ordinal);
         }
     }
 
@@ -369,6 +675,39 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
     /// to its server-side exception observation and application log entry.
     /// </summary>
     public const string ProbeIdHeaderName = "X-Muonroi-Probe-Id";
+
+    private static readonly AsyncLocal<bool> ChaosFaultInjectionScopeFlag = new();
+
+    /// <summary>
+    /// Gets a value indicating whether the current asynchronous execution flow is inside an intentional
+    /// chaos fault-injection window (for example <c>MSEC306</c> downstream resilience probes).
+    /// </summary>
+    public static bool IsInChaosFaultInjectionScope => ChaosFaultInjectionScopeFlag.Value;
+
+    /// <summary>
+    /// Marks the current asynchronous execution scope as an intentional chaos fault-injection window so
+    /// recorded HTTP 5xx observations are flagged and excluded from unreported-crash reconciliation.
+    /// </summary>
+    /// <returns>An <see cref="IDisposable"/> handle restoring the prior scope state when disposed.</returns>
+    public static IDisposable BeginChaosFaultInjectionScope()
+    {
+        bool previous = ChaosFaultInjectionScopeFlag.Value;
+        ChaosFaultInjectionScopeFlag.Value = true;
+        return new ChaosFaultInjectionScopeHandle(previous);
+    }
+
+    private sealed class ChaosFaultInjectionScopeHandle(bool previous) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                ChaosFaultInjectionScopeFlag.Value = previous;
+            }
+        }
+    }
 
     internal static string CreateProbeId() => $"msec-{Guid.NewGuid():N}"[..13];
 

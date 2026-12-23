@@ -143,6 +143,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                         validFrame,
                         applyHeaders: null,
                         context.HostContext,
+                        method.ServiceType.Assembly,
+                        method.ServiceType.FullName,
                         cancellationToken)
                     .ConfigureAwait(false);
             }
@@ -176,6 +178,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                                 req.Headers.TryAddWithoutValidation(tenantHeader.HeaderName, tenantHeader.HeaderValue);
                             },
                             context.HostContext,
+                            method.ServiceType.Assembly,
+                            method.ServiceType.FullName,
                             cancellationToken)
                         .ConfigureAwait(false);
                 }
@@ -254,6 +258,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                                 req.Headers.TryAddWithoutValidation("Authorization", "Bearer invalid.forged.token");
                             },
                             context.HostContext,
+                            method.ServiceType.Assembly,
+                            method.ServiceType.FullName,
                             cancellationToken)
                         .ConfigureAwait(false);
                 }
@@ -298,6 +304,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                             validFrame,
                             req => ApplyAuthenticatedContextMetadata(req, activeAuthContextEnvelope),
                             context.HostContext,
+                            method.ServiceType.Assembly,
+                            method.ServiceType.FullName,
                             cancellationToken)
                         .ConfigureAwait(false);
                 }
@@ -358,6 +366,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                                 req.Headers.TryAddWithoutValidation(spoofHeaderName, context.TenantBId);
                             },
                             context.HostContext,
+                            method.ServiceType.Assembly,
+                            method.ServiceType.FullName,
                             cancellationToken)
                         .ConfigureAwait(false);
                 }
@@ -430,6 +440,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                                 }
                             },
                             context.HostContext,
+                            method.ServiceType.Assembly,
+                            method.ServiceType.FullName,
                             cancellationToken)
                         .ConfigureAwait(false);
                 }
@@ -866,6 +878,10 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             sb.Append("; RootExceptionType=").Append(outcome.RootExceptionType);
             sb.Append("; RootExceptionMessage=").Append(Truncate(SanitizeAndScrubExceptionMessage(outcome.RootExceptionMessage), 240));
             sb.Append("; TopAppFrame=").Append(string.IsNullOrWhiteSpace(outcome.TopAppFrame) ? "none" : outcome.TopAppFrame);
+            if (!string.IsNullOrWhiteSpace(outcome.HandlerFrame))
+            {
+                sb.Append("; HandlerFrame=").Append(outcome.HandlerFrame);
+            }
         }
 
         sb.Append("; ExposureAssumption=").Append(exposureAssumption);
@@ -935,6 +951,11 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             if (!string.IsNullOrWhiteSpace(outcome.TopAppFrame))
             {
                 sb.Append("; TopAppFrame=").Append(outcome.TopAppFrame);
+            }
+
+            if (!string.IsNullOrWhiteSpace(outcome.HandlerFrame))
+            {
+                sb.Append("; HandlerFrame=").Append(outcome.HandlerFrame);
             }
         }
         else if (!string.IsNullOrWhiteSpace(outcome.ServerException))
@@ -1649,6 +1670,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         byte[] frame,
         Action<HttpRequestMessage>? applyHeaders,
         ISecurityTestHostContext hostContext,
+        Assembly? targetServiceAssembly,
+        string? targetServiceTypeFullName,
         CancellationToken cancellationToken)
     {
         int outboundBefore = ScopedEfSqlAuditListener.GetOutboundHttpSnapshotCount(hostContext);
@@ -1666,7 +1689,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         applyHeaders?.Invoke(request);
 
         using GrpcRootExceptionCaptureStore.CaptureScope interceptorScope = GrpcRootExceptionCaptureStore.BeginScope(probeId, grpcPath);
-        using GrpcProbeFirstChanceScope firstChanceScope = new(probeId);
+        using GrpcProbeFirstChanceScope firstChanceScope = new(probeId, targetServiceAssembly, targetServiceTypeFullName);
 
         try
         {
@@ -1693,7 +1716,9 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             if (isInternalOrServerError)
             {
                 Exception? interceptorException = interceptorScope.TryGetCapturedException();
-                capturedRoot = (interceptorException is not null ? CaptureFromException(interceptorException) : null)
+                capturedRoot = (interceptorException is not null
+                        ? CaptureFromException(interceptorException, targetServiceAssembly, targetServiceTypeFullName)
+                        : null)
                     ?? firstChanceScope.TryGetBestRootException()
                     ?? TryParseServerExceptionFallback(serverException)
                     ?? UnknownCapturedRootException;
@@ -1711,7 +1736,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 ServerException: serverException,
                 RootExceptionType: capturedRoot?.RootExceptionType,
                 RootExceptionMessage: capturedRoot?.RootExceptionMessage,
-                TopAppFrame: capturedRoot?.TopAppFrame);
+                TopAppFrame: capturedRoot?.TopAppFrame,
+                HandlerFrame: capturedRoot?.HandlerFrame);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1727,9 +1753,11 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             int outboundAfter = ScopedEfSqlAuditListener.GetOutboundHttpSnapshotCount(hostContext);
             string? serverException = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, probeId);
             Exception? interceptorException = interceptorScope.TryGetCapturedException();
-            CapturedRootException capturedRoot = (interceptorException is not null ? CaptureFromException(interceptorException) : null)
+            CapturedRootException capturedRoot = (interceptorException is not null
+                    ? CaptureFromException(interceptorException, targetServiceAssembly, targetServiceTypeFullName)
+                    : null)
                 ?? firstChanceScope.TryGetBestRootException()
-                ?? CaptureFromException(ex)
+                ?? CaptureFromException(ex, targetServiceAssembly, targetServiceTypeFullName)
                 ?? TryParseServerExceptionFallback(serverException)
                 ?? UnknownCapturedRootException;
 
@@ -1745,7 +1773,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 ServerException: serverException,
                 RootExceptionType: capturedRoot.RootExceptionType,
                 RootExceptionMessage: capturedRoot.RootExceptionMessage,
-                TopAppFrame: capturedRoot.TopAppFrame);
+                TopAppFrame: capturedRoot.TopAppFrame,
+                HandlerFrame: capturedRoot.HandlerFrame);
         }
     }
 
@@ -1865,7 +1894,10 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
     private static Exception? UnwrapDeepestNonWrapperException(Exception ex) =>
         GrpcRootExceptionCaptureStore.UnwrapDeepestNonWrapperException(ex);
 
-    internal static CapturedRootException? CaptureFromException(Exception ex)
+    internal static CapturedRootException? CaptureFromException(
+        Exception ex,
+        Assembly? targetServiceAssembly = null,
+        string? targetServiceTypeFullName = null)
     {
         Exception? root = UnwrapDeepestNonWrapperException(ex);
         if (root is null)
@@ -1873,15 +1905,26 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             return null;
         }
 
-        string? topAppFrame = TryExtractTopAppFrameFromStackTrace(new StackTrace(root, fNeedFileInfo: true))
-            ?? (!ReferenceEquals(root, ex)
-                ? TryExtractTopAppFrameFromStackTrace(new StackTrace(ex, fNeedFileInfo: true))
-                : null);
+        (string? topAppFrame, string? handlerFrame) = TryExtractFramesFromStackTrace(
+            new StackTrace(root, fNeedFileInfo: true),
+            targetServiceAssembly,
+            targetServiceTypeFullName);
+
+        if (!ReferenceEquals(root, ex) && (topAppFrame is null || handlerFrame is null))
+        {
+            (string? outerTop, string? outerHandler) = TryExtractFramesFromStackTrace(
+                new StackTrace(ex, fNeedFileInfo: true),
+                targetServiceAssembly,
+                targetServiceTypeFullName);
+            topAppFrame ??= outerTop;
+            handlerFrame ??= outerHandler;
+        }
 
         return new CapturedRootException(
             RootExceptionType: root.GetType().FullName ?? root.GetType().Name,
             RootExceptionMessage: Truncate(SanitizeAndScrubExceptionMessage(root.Message), 240),
-            TopAppFrame: topAppFrame);
+            TopAppFrame: topAppFrame,
+            HandlerFrame: handlerFrame);
     }
 
     private static CapturedRootException? TryParseServerExceptionFallback(string? serverException)
@@ -1946,22 +1989,30 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             TopAppFrame: null);
     }
 
-    private static string? TryExtractTopAppFrameFromStackTrace(StackTrace? stackTrace)
+    private static (string? TopAppFrame, string? HandlerFrame) TryExtractFramesFromStackTrace(
+        StackTrace? stackTrace,
+        Assembly? targetServiceAssembly = null,
+        string? targetServiceTypeFullName = null)
     {
         if (stackTrace is null)
         {
-            return null;
+            return (null, null);
         }
 
         StackFrame[]? frames = stackTrace.GetFrames();
         if (frames is null || frames.Length == 0)
         {
-            return null;
+            return (null, null);
         }
+
+        string? topAppFrame = null;
+        string? firstTargetServiceTypeFrame = null;
+        string? firstTargetAssemblyFrame = null;
+        bool hasTargetServiceFilter = targetServiceAssembly is not null || !string.IsNullOrWhiteSpace(targetServiceTypeFullName);
 
         foreach (StackFrame frame in frames)
         {
-            if (!TryNormalizeStackFrame(frame, out string typeFullName, out string displayMethodName))
+            if (!TryNormalizeStackFrame(frame, out string typeFullName, out string displayMethodName, out Type? effectiveType))
             {
                 continue;
             }
@@ -1971,31 +2022,66 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 continue;
             }
 
-            string formattedType = typeFullName.Replace('+', '.');
-            string? filePath = frame.GetFileName();
-            int lineNumber = frame.GetFileLineNumber();
-            if (!string.IsNullOrWhiteSpace(filePath) && lineNumber > 0)
+            string formattedFrame = FormatNormalizedStackFrame(typeFullName, displayMethodName, frame);
+            topAppFrame ??= formattedFrame;
+
+            if (hasTargetServiceFilter)
             {
-                string fileName = Path.GetFileName(filePath);
-                if (!string.IsNullOrWhiteSpace(fileName))
+                if (firstTargetServiceTypeFrame is null
+                    && !string.IsNullOrWhiteSpace(targetServiceTypeFullName)
+                    && string.Equals(typeFullName, targetServiceTypeFullName, StringComparison.Ordinal))
                 {
-                    return $"{formattedType}.{displayMethodName} ({fileName}:{lineNumber})";
+                    firstTargetServiceTypeFrame = formattedFrame;
+                }
+
+                if (firstTargetAssemblyFrame is null
+                    && targetServiceAssembly is not null
+                    && effectiveType is not null
+                    && effectiveType.Assembly == targetServiceAssembly)
+                {
+                    firstTargetAssemblyFrame = formattedFrame;
                 }
             }
 
-            return $"{formattedType}.{displayMethodName}";
+            if (topAppFrame is not null
+                && (!hasTargetServiceFilter
+                    || firstTargetServiceTypeFrame is not null
+                    || (string.IsNullOrWhiteSpace(targetServiceTypeFullName) && firstTargetAssemblyFrame is not null)))
+            {
+                break;
+            }
         }
 
-        return null;
+        string? handlerFrame = firstTargetServiceTypeFrame ?? firstTargetAssemblyFrame;
+        return (topAppFrame, handlerFrame);
+    }
+
+    private static string FormatNormalizedStackFrame(string typeFullName, string displayMethodName, StackFrame frame)
+    {
+        string formattedType = typeFullName.Replace('+', '.');
+        string? filePath = frame.GetFileName();
+        int lineNumber = frame.GetFileLineNumber();
+        if (!string.IsNullOrWhiteSpace(filePath) && lineNumber > 0)
+        {
+            string fileName = Path.GetFileName(filePath);
+            if (!string.IsNullOrWhiteSpace(fileName))
+            {
+                return $"{formattedType}.{displayMethodName} ({fileName}:{lineNumber})";
+            }
+        }
+
+        return $"{formattedType}.{displayMethodName}";
     }
 
     private static bool TryNormalizeStackFrame(
         StackFrame frame,
         out string typeFullName,
-        out string displayMethodName)
+        out string displayMethodName,
+        out Type? effectiveDeclaringType)
     {
         typeFullName = string.Empty;
         displayMethodName = string.Empty;
+        effectiveDeclaringType = null;
 
         MethodBase? method = frame.GetMethod();
         if (method is null)
@@ -2036,6 +2122,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             effectiveType = parentType;
         }
 
+        effectiveDeclaringType = effectiveType;
         typeFullName = effectiveType.FullName ?? effectiveType.Name;
         return !string.IsNullOrWhiteSpace(typeFullName);
     }
@@ -2158,7 +2245,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 break;
             }
 
-            if (!TryNormalizeStackFrame(frame, out string typeFullName, out string displayMethodName))
+            if (!TryNormalizeStackFrame(frame, out string typeFullName, out string displayMethodName, out _))
             {
                 continue;
             }
@@ -2202,7 +2289,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
     internal sealed record CapturedRootException(
         string RootExceptionType,
         string RootExceptionMessage,
-        string? TopAppFrame);
+        string? TopAppFrame,
+        string? HandlerFrame = null);
 
     internal sealed class GrpcProbeFirstChanceScope : IDisposable
     {
@@ -2215,14 +2303,21 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
 
         private readonly string _probeToken;
         private readonly string? _previousToken;
+        private readonly Assembly? _targetServiceAssembly;
+        private readonly string? _targetServiceTypeFullName;
         private readonly EventHandler<FirstChanceExceptionEventArgs> _handler;
         private readonly object _sync = new();
         private readonly List<CandidateEntry> _candidates = [];
         private int _disposed;
 
-        public GrpcProbeFirstChanceScope(string probeToken)
+        public GrpcProbeFirstChanceScope(
+            string probeToken,
+            Assembly? targetServiceAssembly = null,
+            string? targetServiceTypeFullName = null)
         {
             _probeToken = probeToken;
+            _targetServiceAssembly = targetServiceAssembly;
+            _targetServiceTypeFullName = targetServiceTypeFullName;
             _previousToken = ActiveProbeToken.Value;
             ActiveProbeToken.Value = probeToken;
             Interlocked.Increment(ref s_activeScopeCount);
@@ -2265,7 +2360,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                     : new CapturedRootException(
                         chosen.RootExceptionType,
                         chosen.RootExceptionMessage,
-                        chosen.TopAppFrame);
+                        chosen.TopAppFrame,
+                        chosen.HandlerFrame);
             }
         }
 
@@ -2324,8 +2420,20 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                     return;
                 }
 
-                string? topAppFrame = TryExtractTopAppFrameFromStackTrace(rootStackTrace)
-                    ?? TryExtractTopAppFrameFromStackTrace(liveThrowSiteTrace);
+                (string? topAppFrame, string? handlerFrame) = TryExtractFramesFromStackTrace(
+                    rootStackTrace,
+                    _targetServiceAssembly,
+                    _targetServiceTypeFullName);
+
+                if (topAppFrame is null || handlerFrame is null)
+                {
+                    (string? liveTopAppFrame, string? liveHandlerFrame) = TryExtractFramesFromStackTrace(
+                        liveThrowSiteTrace,
+                        _targetServiceAssembly,
+                        _targetServiceTypeFullName);
+                    topAppFrame ??= liveTopAppFrame;
+                    handlerFrame ??= liveHandlerFrame;
+                }
 
                 string rootType = root.GetType().FullName ?? root.GetType().Name;
                 string rootMessage = Truncate(SanitizeAndScrubExceptionMessage(root.Message), 240);
@@ -2348,10 +2456,14 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                         string? mergedFrame = !string.IsNullOrWhiteSpace(existing.TopAppFrame)
                             ? existing.TopAppFrame
                             : topAppFrame;
+                        string? mergedHandlerFrame = !string.IsNullOrWhiteSpace(existing.HandlerFrame)
+                            ? existing.HandlerFrame
+                            : handlerFrame;
                         // Preserve original chronological position so earlier handler exceptions stay first.
                         _candidates[existingIdx] = existing with
                         {
                             TopAppFrame = mergedFrame,
+                            HandlerFrame = mergedHandlerFrame,
                             FromLocalToken = existing.FromLocalToken || fromLocalToken
                         };
                     }
@@ -2367,6 +2479,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                             rootType,
                             rootMessage,
                             topAppFrame,
+                            handlerFrame,
                             fromLocalToken));
                     }
                 }
@@ -2428,6 +2541,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             string RootExceptionType,
             string RootExceptionMessage,
             string? TopAppFrame,
+            string? HandlerFrame,
             bool FromLocalToken);
     }
 
@@ -2462,7 +2576,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         string? ServerException = null,
         string? RootExceptionType = null,
         string? RootExceptionMessage = null,
-        string? TopAppFrame = null)
+        string? TopAppFrame = null,
+        string? HandlerFrame = null)
     {
         public bool IsInternalOrServerError => GrpcStatus == 13 || HttpStatusCode >= 500;
     }

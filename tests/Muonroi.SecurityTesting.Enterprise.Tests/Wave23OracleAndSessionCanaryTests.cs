@@ -471,6 +471,17 @@ public sealed class Wave23OracleAndSessionCanaryTests
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
             }
 
+            // Simulate an unreached body-ID endpoint (owner baseline 400 validation) so Body-ID BOLA cannot evaluate it
+            // and BodyIdBolaScopeGap must be reported for the unprobed candidate while excluding TenantId/SiteId-only DTOs.
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            if (path.Contains("/update-profile", StringComparison.OrdinalIgnoreCase))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
+                {
+                    Content = new StringContent("""{"message":"Missing domain precondition"}""", Encoding.UTF8, "application/json")
+                });
+            }
+
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent("""{"ok":true}""", Encoding.UTF8, "application/json")

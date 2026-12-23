@@ -564,8 +564,20 @@ public sealed class MSecurityCoverageAxisReport
     /// <summary>Gets or sets the number of 1-at-a-time validation boundary HTTP mutations executed.</summary>
     public int BoundaryMutationsExecuted { get; set; }
 
+    /// <summary>Gets or sets the number of boundary mutations that passed authentication and authorization gates.</summary>
+    public int BoundaryMutationsPassedAuth { get; set; }
+
+    /// <summary>Gets or sets the number of boundary mutations that reached input validation (for example HTTP 400/422).</summary>
+    public int BoundaryMutationsReachedValidation { get; set; }
+
+    /// <summary>Gets or sets the number of boundary mutations that reached the application handler.</summary>
+    public int BoundaryMutationsReachedHandler { get; set; }
+
     /// <summary>Gets or sets the number of unhandled 5xx responses observed during boundary or fuzz execution.</summary>
     public int UnhandledServerErrors { get; set; }
+
+    /// <summary>Gets or sets the number of HTTP 5xx server errors that could not be reconciled to a specific known finding category.</summary>
+    public int UnreconciledServerErrorsCount { get; set; }
 
     /// <summary>Gets or sets the number of authenticated/unauthenticated persona BOLA/BFLA probes executed.</summary>
     public int PersonaProbesExecuted { get; set; }
@@ -663,6 +675,15 @@ public sealed class SecurityOwnerBaselineTelemetry
 {
     /// <summary>Well-known host context property key for owner-baseline telemetry.</summary>
     public const string PropertyKey = "Muonroi.SecurityTesting.OwnerBaselineTelemetry";
+
+    /// <summary>Well-known host context property key for per-endpoint owner-baseline JSON payload overrides (<c>IReadOnlyDictionary&lt;string, string&gt;</c> mapping <c>EndpointId -&gt; JSON body</c>).</summary>
+    public const string OwnerBaselinePayloadOverridesPropertyKey = "Muonroi.SecurityTesting.OwnerBaselinePayloadOverrides";
+
+    /// <summary>Well-known host context property key publishing protected security persona subject IDs that must not be targeted by destructive probes.</summary>
+    public const string ProtectedPersonaIdsPropertyKey = "Muonroi.SecurityTesting.ProtectedPersonaIds";
+
+    /// <summary>Well-known host context property key for disposable Tenant-A target entity IDs (<c>IReadOnlyDictionary&lt;string, string&gt;</c> mapping field/entity hint such as <c>"userId"</c> to a disposable non-persona ID).</summary>
+    public const string DisposableTargetEntityIdsPropertyKey = "Muonroi.SecurityTesting.DisposableTargetEntityIds";
 
     /// <summary>Gets or sets the total number of authenticated endpoints whose owner baseline was evaluated.</summary>
     public int AuthenticatedOwnerEndpointsTotal { get; set; }

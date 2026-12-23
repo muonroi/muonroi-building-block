@@ -282,7 +282,9 @@ public sealed class FluentValidationBoundaryExtractor
             probes =
             [
                 (string.Empty, "EmptyQueryString"),
-                ("' OR 1=1; -- \" \\ \0", "SpecialCharsQueryInjection"),
+                // Omit embedded NUL (\0) from SQL-injection boundary probes because Microsoft.Data.Sqlite's
+                // sqlite3_prepare_v2 loop hangs indefinitely when CommandText contains an interior NUL byte.
+                ("' OR 1=1; -- \" \\ \r\n", "SpecialCharsQueryInjection"),
                 ("<script>alert(1)</script>../../etc/passwd", "XssAndTraversalQuery")
             ];
         }

@@ -12,6 +12,15 @@ public sealed class ValidationCoverageRunResult
     /// <summary>Gets or sets the total number of 1-at-a-time boundary HTTP mutations sent.</summary>
     public int BoundaryMutationsExecuted { get; set; }
 
+    /// <summary>Gets or sets the number of boundary mutations that passed authentication/authorization (HTTP status != 401 and != 403, or unhandled server exception).</summary>
+    public int BoundaryMutationsPassedAuth { get; set; }
+
+    /// <summary>Gets or sets the number of boundary mutations rejected at validation (HTTP status == 400 or 422).</summary>
+    public int BoundaryMutationsReachedValidation { get; set; }
+
+    /// <summary>Gets or sets the number of boundary mutations that reached handler execution (HTTP 2xx, 404, 409, >= 500, or unhandled server exception).</summary>
+    public int BoundaryMutationsReachedHandler { get; set; }
+
     /// <summary>Gets or sets the number of unhandled 5xx responses or unhandled server exceptions observed.</summary>
     public int UnhandledServerErrors { get; set; }
 
@@ -70,6 +79,24 @@ public sealed class ValidationCoverageRunner
         "error"
     ];
 
+    private static readonly HashSet<string> SessionTerminatingRouteSegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "logout",
+        "log-out",
+        "logout-all",
+        "signout",
+        "sign-out",
+        "signout-all",
+        "logoff",
+        "log-off",
+        "end-session",
+        "endsession",
+        "invalidate-session",
+        "invalidatesession",
+        "revoke-session",
+        "revokesession"
+    };
+
     private readonly FluentValidationBoundaryExtractor _extractor;
     private readonly ILogger<ValidationCoverageRunner> _logger;
 
@@ -111,20 +138,61 @@ public sealed class ValidationCoverageRunner
             ?? "Production";
         bool isDevelopment = string.Equals(environmentName, "Development", StringComparison.OrdinalIgnoreCase);
 
+        ISecurityAuthAdapter? authAdapter = effectiveOptions.AuthAdapter
+            ?? hostContext.Services?.GetService<ISecurityAuthAdapter>();
+
         using HttpClient client = hostContext.CreateClient();
         ApplyDefaultHeaders(client, effectiveOptions.DefaultHeaders);
 
         int mutationsExecuted = 0;
+        int mutationsPassedAuth = 0;
+        int mutationsReachedValidation = 0;
+        int mutationsReachedHandler = 0;
         int unhandledServerErrors = 0;
+        bool anyMutatingAuthenticatedEndpointProbed = false;
+        bool mutatingRequestRanSinceLastRecovery = false;
+        bool attemptedRecoverySinceLastMutation = false;
+        string? verifiedReadOnlyCanaryUrl = null;
         List<MSecurityFinding> runtimeFindings = [];
         HashSet<string> reportedCrashKeys = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (MApiSecurityEndpointNode endpoint in graph.Endpoints)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (IsSessionTerminatingEndpoint(endpoint))
+            {
+                _logger.LogInformation(
+                    "[ValidationCoverageRunner] Skipping session-terminating endpoint '{EndpointId}' during boundary fuzzing to preserve active owner session.",
+                    endpoint.EndpointId);
+                continue;
+            }
+
             IReadOnlyList<BoundaryMutationCase> cases = _extractor.ExtractMutations(
                 endpoint,
                 maxMutations,
                 effectiveOptions.EnablePairwiseMultiFieldMutations);
+
+            if (cases.Count == 0)
+            {
+                continue;
+            }
+
+            bool requiresAuth = !endpoint.EndpointAuth.HasAllowAnonymous
+                && !endpoint.EndpointAuth.HasPublicEndpointAttribute;
+            bool isMutatingEndpoint = IsMutatingHttpMethod(endpoint.Transport.HttpMethod);
+
+            SecurityAuthEnvelope? ownerEnvelope = null;
+            if (requiresAuth && authAdapter is not null && hostContext.Services is not null)
+            {
+                ownerEnvelope = await TryAuthenticateOwnerAsync(
+                        authAdapter,
+                        endpoint,
+                        hostContext.Services,
+                        client,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
 
             List<ObservedBoundaryCrash> endpointCrashes = [];
 
@@ -133,21 +201,99 @@ public sealed class ValidationCoverageRunner
                 cancellationToken.ThrowIfCancellationRequested();
                 mutationsExecuted++;
 
+                if (requiresAuth && isMutatingEndpoint && ownerEnvelope is not null)
+                {
+                    anyMutatingAuthenticatedEndpointProbed = true;
+                }
+
                 string probeId = MiddlewareLifecycleProbe.CreateProbeId();
-                using HttpRequestMessage request = BuildHttpRequest(mutation, probeId);
                 try
                 {
-                    using HttpResponseMessage response = await client
-                        .SendAsync(request, cancellationToken)
+                    MutationAttemptOutcome attempt = await SendBoundaryMutationAsync(
+                            client,
+                            mutation,
+                            probeId,
+                            ownerEnvelope,
+                            cancellationToken)
                         .ConfigureAwait(false);
 
-                    int statusCode = (int)response.StatusCode;
+                    // If an authenticated endpoint flipped to 401 right after a mutating endpoint ran,
+                    // attempt a single owner-session recovery and retry the request once.
+                    if (attempt.StatusCode == StatusCodes.Status401Unauthorized
+                        && requiresAuth
+                        && ownerEnvelope is not null
+                        && authAdapter is not null
+                        && hostContext.Services is not null
+                        && mutatingRequestRanSinceLastRecovery
+                        && !attemptedRecoverySinceLastMutation)
+                    {
+                        attemptedRecoverySinceLastMutation = true;
+                        bool recovered = await TryRecoverOwnerSessionSafeAsync(
+                                authAdapter,
+                                hostContext.Services,
+                                $"HTTP 401 on {endpoint.EndpointId}",
+                                cancellationToken)
+                            .ConfigureAwait(false);
+
+                        if (recovered)
+                        {
+                            mutatingRequestRanSinceLastRecovery = false;
+                            attemptedRecoverySinceLastMutation = false;
+                            SecurityAuthEnvelope? refreshedEnvelope = await TryAuthenticateOwnerAsync(
+                                    authAdapter,
+                                    endpoint,
+                                    hostContext.Services,
+                                    client,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+                            if (refreshedEnvelope is not null)
+                            {
+                                ownerEnvelope = refreshedEnvelope;
+                            }
+
+                            probeId = MiddlewareLifecycleProbe.CreateProbeId();
+                            attempt = await SendBoundaryMutationAsync(
+                                    client,
+                                    mutation,
+                                    probeId,
+                                    ownerEnvelope,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+                    }
+
+                    int statusCode = attempt.StatusCode;
+                    RecordHttpStatusCounters(
+                        statusCode,
+                        ref mutationsPassedAuth,
+                        ref mutationsReachedValidation,
+                        ref mutationsReachedHandler);
+
+                    if (requiresAuth && ownerEnvelope is not null)
+                    {
+                        if (!isMutatingEndpoint
+                            && string.Equals(mutation.HttpMethod, HttpMethod.Get.Method, StringComparison.OrdinalIgnoreCase)
+                            && statusCode is >= 200 and < 300
+                            && verifiedReadOnlyCanaryUrl is null)
+                        {
+                            verifiedReadOnlyCanaryUrl = mutation.RequestPathAndQuery;
+                        }
+
+                        if (isMutatingEndpoint && statusCode != StatusCodes.Status401Unauthorized)
+                        {
+                            mutatingRequestRanSinceLastRecovery = true;
+                            attemptedRecoverySinceLastMutation = false;
+                        }
+                        else if (statusCode != StatusCodes.Status401Unauthorized)
+                        {
+                            attemptedRecoverySinceLastMutation = false;
+                        }
+                    }
+
                     if (statusCode >= 500)
                     {
                         unhandledServerErrors++;
-                        string rawBody = await response.Content
-                            .ReadAsStringAsync(cancellationToken)
-                            .ConfigureAwait(false);
+                        string rawBody = attempt.RawBody;
                         bool leaksTrace = !isDevelopment && ContainsStackTrace(rawBody);
                         string responseBody = Truncate(rawBody, 400);
                         string? probeDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, probeId);
@@ -159,7 +305,7 @@ public sealed class ValidationCoverageRunner
                             _logger);
                         endpointCrashes.Add(new ObservedBoundaryCrash(
                             mutation,
-                            $"HTTP {statusCode} ({response.StatusCode})",
+                            $"HTTP {statusCode} ({attempt.StatusCodeEnum})",
                             responseBody,
                             failureSignature,
                             probeId,
@@ -175,7 +321,15 @@ public sealed class ValidationCoverageRunner
                 }
                 catch (Exception ex)
                 {
+                    mutationsPassedAuth++;
+                    mutationsReachedHandler++;
                     unhandledServerErrors++;
+                    if (requiresAuth && isMutatingEndpoint && ownerEnvelope is not null)
+                    {
+                        mutatingRequestRanSinceLastRecovery = true;
+                        attemptedRecoverySinceLastMutation = false;
+                    }
+
                     _logger.LogWarning(
                         ex,
                         "[ValidationCoverageRunner] Unhandled server exception on {EndpointId} field '{TargetField}' ({MutationKind}): {ExceptionType}: {Message}",
@@ -221,26 +375,282 @@ public sealed class ValidationCoverageRunner
                         hostContext,
                         endpoint,
                         endpointCrashes,
+                        ownerEnvelope,
                         cancellationToken)
                     .ConfigureAwait(false);
             }
 
             EmitAttributedEndpointFindings(endpoint, endpointCrashes, reportedCrashKeys, runtimeFindings);
+
+            // If we have a verified 2xx read-only owner canary and this mutating authenticated endpoint ran,
+            // verify the owner session is still alive and proactively recover if it flipped to 401.
+            if (requiresAuth
+                && isMutatingEndpoint
+                && ownerEnvelope is not null
+                && authAdapter is not null
+                && hostContext.Services is not null
+                && verifiedReadOnlyCanaryUrl is not null)
+            {
+                bool canaryAlive = await IsReadOnlyOwnerCanaryAliveAsync(
+                        client,
+                        verifiedReadOnlyCanaryUrl,
+                        ownerEnvelope,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                if (!canaryAlive)
+                {
+                    bool recovered = await TryRecoverOwnerSessionSafeAsync(
+                            authAdapter,
+                            hostContext.Services,
+                            $"canary 401 after {endpoint.EndpointId}",
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    if (recovered)
+                    {
+                        mutatingRequestRanSinceLastRecovery = false;
+                        attemptedRecoverySinceLastMutation = false;
+                    }
+                }
+            }
+        }
+
+        if (authAdapter is not null && hostContext.Services is not null && anyMutatingAuthenticatedEndpointProbed)
+        {
+            _ = await TryRecoverOwnerSessionSafeAsync(
+                    authAdapter,
+                    hostContext.Services,
+                    "end-of-run handoff",
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
 
         _logger.LogInformation(
-            "[ValidationCoverageRunner] Executed {MutationsExecuted} boundary mutations; observed {ServerErrors} 5xx/unhandled errors and emitted {FindingCount} runtime findings.",
+            "[ValidationCoverageRunner] Executed {MutationsExecuted} boundary mutations (PassedAuth={PassedAuth}, ReachedValidation={ReachedValidation}, ReachedHandler={ReachedHandler}); observed {ServerErrors} 5xx/unhandled errors and emitted {FindingCount} runtime findings.",
             mutationsExecuted,
+            mutationsPassedAuth,
+            mutationsReachedValidation,
+            mutationsReachedHandler,
             unhandledServerErrors,
             runtimeFindings.Count);
 
         return new ValidationCoverageRunResult
         {
             BoundaryMutationsExecuted = mutationsExecuted,
+            BoundaryMutationsPassedAuth = mutationsPassedAuth,
+            BoundaryMutationsReachedValidation = mutationsReachedValidation,
+            BoundaryMutationsReachedHandler = mutationsReachedHandler,
             UnhandledServerErrors = unhandledServerErrors,
             Findings = runtimeFindings
         };
     }
+
+    internal static bool IsSessionTerminatingEndpoint(MApiSecurityEndpointNode endpoint)
+    {
+        string method = endpoint.Transport.HttpMethod;
+        if (string.Equals(method, HttpMethod.Get.Method, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(method, HttpMethod.Head.Method, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(method, HttpMethod.Options.Method, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string route = endpoint.Transport.RouteTemplate ?? string.Empty;
+        int queryIdx = route.IndexOf('?', StringComparison.Ordinal);
+        if (queryIdx >= 0)
+        {
+            route = route[..queryIdx];
+        }
+
+        foreach (string rawSegment in route.Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string segment = rawSegment.Trim('{', '}');
+            if (SessionTerminatingRouteSegments.Contains(segment))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsMutatingHttpMethod(string? httpMethod)
+    {
+        if (string.IsNullOrWhiteSpace(httpMethod))
+        {
+            return false;
+        }
+
+        return !string.Equals(httpMethod, HttpMethod.Get.Method, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(httpMethod, HttpMethod.Head.Method, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(httpMethod, HttpMethod.Options.Method, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void RecordHttpStatusCounters(
+        int statusCode,
+        ref int passedAuth,
+        ref int reachedValidation,
+        ref int reachedHandler)
+    {
+        if (statusCode != StatusCodes.Status401Unauthorized && statusCode != StatusCodes.Status403Forbidden)
+        {
+            passedAuth++;
+        }
+
+        if (statusCode is StatusCodes.Status400BadRequest or StatusCodes.Status422UnprocessableEntity)
+        {
+            reachedValidation++;
+        }
+
+        if (statusCode is (>= 200 and < 300) or StatusCodes.Status404NotFound or StatusCodes.Status409Conflict or >= 500)
+        {
+            reachedHandler++;
+        }
+    }
+
+    private async Task<SecurityAuthEnvelope?> TryAuthenticateOwnerAsync(
+        ISecurityAuthAdapter authAdapter,
+        MApiSecurityEndpointNode endpoint,
+        IServiceProvider hostServices,
+        HttpClient client,
+        CancellationToken cancellationToken)
+    {
+        if (!authAdapter.SupportsPersona(SecurityPersonaDescriptor.AuthorizedOwner))
+        {
+            return null;
+        }
+
+        try
+        {
+            IReadOnlyList<string> requiredPermissions = endpoint.EndpointAuth.Permissions.Count > 0
+                ? endpoint.EndpointAuth.Permissions
+                    .Select(static p => p.PermissionName)
+                    .Where(static n => !string.IsNullOrWhiteSpace(n))
+                    .ToList()
+                : [];
+
+            SecurityAuthEnvelope envelope = await authAdapter
+                .AuthenticateAsync(
+                    new SecurityPersonaAuthRequest
+                    {
+                        Persona = SecurityPersonaDescriptor.AuthorizedOwner,
+                        Endpoint = endpoint,
+                        HostServices = hostServices,
+                        TenantId = "tenant-a",
+                        HeaderTenantId = "tenant-a",
+                        UserId = "user-a",
+                        HttpClient = client,
+                        RequiredRoles = endpoint.EndpointAuth.Roles,
+                        RequiredPermissions = requiredPermissions
+                    },
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            return envelope.IsSupported ? envelope : null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "[ValidationCoverageRunner] Failed to authenticate AuthorizedOwner for '{EndpointId}' via '{Scheme}': {Message}",
+                endpoint.EndpointId,
+                authAdapter.SchemeName,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private async Task<bool> TryRecoverOwnerSessionSafeAsync(
+        ISecurityAuthAdapter authAdapter,
+        IServiceProvider hostServices,
+        string reason,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            bool recovered = await authAdapter
+                .TryRecoverOwnerSessionAsync(hostServices, cancellationToken)
+                .ConfigureAwait(false);
+            _logger.LogDebug(
+                "[ValidationCoverageRunner] Owner session recovery ({Reason}) via '{Scheme}' returned {Recovered}.",
+                reason,
+                authAdapter.SchemeName,
+                recovered);
+            return recovered;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "[ValidationCoverageRunner] Owner session recovery ({Reason}) via '{Scheme}' failed: {Message}",
+                reason,
+                authAdapter.SchemeName,
+                ex.Message);
+            return false;
+        }
+    }
+
+    private async Task<bool> IsReadOnlyOwnerCanaryAliveAsync(
+        HttpClient client,
+        string canaryUrl,
+        SecurityAuthEnvelope ownerEnvelope,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using HttpRequestMessage canaryRequest = new(HttpMethod.Get, canaryUrl);
+            ownerEnvelope.ApplyTo(canaryRequest);
+            using HttpResponseMessage response = await client
+                .SendAsync(canaryRequest, cancellationToken)
+                .ConfigureAwait(false);
+            return response.StatusCode != HttpStatusCode.Unauthorized;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "[ValidationCoverageRunner] Read-only owner canary probe '{CanaryUrl}' failed: {Message}",
+                canaryUrl,
+                ex.Message);
+            return true;
+        }
+    }
+
+    private static async Task<MutationAttemptOutcome> SendBoundaryMutationAsync(
+        HttpClient client,
+        BoundaryMutationCase mutation,
+        string probeId,
+        SecurityAuthEnvelope? ownerEnvelope,
+        CancellationToken cancellationToken)
+    {
+        using HttpRequestMessage request = BuildHttpRequest(mutation, probeId, ownerEnvelope);
+        using HttpResponseMessage response = await client
+            .SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+
+        int statusCode = (int)response.StatusCode;
+        string rawBody = statusCode >= 500
+            ? await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)
+            : string.Empty;
+
+        return new MutationAttemptOutcome(statusCode, response.StatusCode, rawBody);
+    }
+
+    private readonly record struct MutationAttemptOutcome(
+        int StatusCode,
+        HttpStatusCode StatusCodeEnum,
+        string RawBody);
 
     private void EmitAttributedEndpointFindings(
         MApiSecurityEndpointNode endpoint,
@@ -461,6 +871,7 @@ public sealed class ValidationCoverageRunner
         ISecurityTestHostContext hostContext,
         MApiSecurityEndpointNode endpoint,
         List<ObservedBoundaryCrash> endpointCrashes,
+        SecurityAuthEnvelope? ownerEnvelope,
         CancellationToken cancellationToken)
     {
         List<ObservedBoundaryCrash> singleBodyCrashes = endpointCrashes
@@ -500,6 +911,7 @@ public sealed class ValidationCoverageRunner
                 Content = new StringContent(baselinePayload, Encoding.UTF8, "application/json")
             };
             baseReq.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, baselineProbeId);
+            ownerEnvelope?.ApplyTo(baseReq);
             using HttpResponseMessage baseResp = await client.SendAsync(baseReq, cancellationToken).ConfigureAwait(false);
             int baseStatus = (int)baseResp.StatusCode;
             if (baseStatus >= 500)
@@ -565,6 +977,7 @@ public sealed class ValidationCoverageRunner
                     {
                         Content = new StringContent(clone.ToJsonString(), Encoding.UTF8, "application/json")
                     };
+                    ownerEnvelope?.ApplyTo(ablationReq);
                     using HttpResponseMessage ablationResp = await client
                         .SendAsync(ablationReq, cancellationToken)
                         .ConfigureAwait(false);
@@ -662,7 +1075,10 @@ public sealed class ValidationCoverageRunner
         bool EscapedUnhandled,
         string? CausalAttribution = null);
 
-    private static HttpRequestMessage BuildHttpRequest(BoundaryMutationCase mutation, string probeId)
+    private static HttpRequestMessage BuildHttpRequest(
+        BoundaryMutationCase mutation,
+        string probeId,
+        SecurityAuthEnvelope? ownerEnvelope = null)
     {
         HttpMethod method = new(mutation.HttpMethod);
         HttpRequestMessage request = new(method, mutation.RequestPathAndQuery);
@@ -672,6 +1088,7 @@ public sealed class ValidationCoverageRunner
             request.Content = new StringContent(mutation.JsonPayload, Encoding.UTF8, "application/json");
         }
 
+        ownerEnvelope?.ApplyTo(request);
         return request;
     }
 

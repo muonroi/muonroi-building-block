@@ -289,8 +289,8 @@ public sealed class EndpointPayloadSynthesizerTests
         Assert.True(payload.ContainsKey("nullableOverride"));
         Assert.Null(payload["nullableOverride"]);
         Assert.Equal("tenant-a", payload["tenantId"]?.GetValue<string>());
-        Assert.Equal("security.audit@muonroi.test", payload["contactEmail"]?.GetValue<string>());
-        Assert.Equal("security.audit@muonroi.test", payload["emailConstraint"]?.GetValue<string>());
+        Assert.Equal("owner.probe@example.com", payload["contactEmail"]?.GetValue<string>());
+        Assert.Equal("owner.probe@example.com", payload["emailConstraint"]?.GetValue<string>());
         Assert.Equal("https://example.invalid/webhook", payload["callbackUrl"]?.GetValue<string>());
         Assert.Equal("https://example.invalid/callback", payload["endpointUri"]?.GetValue<string>());
         Assert.Equal(5, payload["truncatedCode"]!.GetValue<string>().Length);
