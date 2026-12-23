@@ -437,4 +437,75 @@ public sealed class Wave22GrpcPostureAndCrashTests
             });
         }
     }
+
+    [Fact]
+    public async Task SecurityMeshHost_InProcessPeerHop_IsolatesExecutionContext_AndPreservesCallerHttpContextAccessor()
+    {
+        await using Muonroi.SecurityTesting.Mesh.SecurityMeshHost mesh = new();
+        mesh.AddService<MeshPeerEchoStartup>(
+                "peer",
+                o => o.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault)
+            .AddService<MeshCallerHttpContextStartup>(
+                "caller",
+                o => o.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault)
+            .RouteGrpc("caller", "http://peer.wave22.local", "peer");
+
+        using HttpClient client = mesh.CreateClient("caller");
+        using HttpResponseMessage response = await client.GetAsync("/api/caller/ping-peer");
+        string body = await response.Content.ReadAsStringAsync();
+
+        response.StatusCode.Should().Be(System.Net.HttpStatusCode.OK, because: body);
+        body.Should().Contain("\"httpContextPreserved\":true");
+        body.Should().Contain("\"sameInstance\":true");
+    }
+
+    public sealed class MeshPeerEchoStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddHttpContextAccessor();
+            services.AddRouting();
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(endpoints =>
+            {
+                endpoints.MapGet("/peer/echo", (IHttpContextAccessor accessor) =>
+                    Results.Ok(new { peerHasContext = accessor.HttpContext is not null }));
+            });
+        }
+    }
+
+    public sealed class MeshCallerHttpContextStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddHttpContextAccessor();
+            services.AddRouting();
+            services.AddHttpClient("PeerClient", c => c.BaseAddress = new Uri("http://peer.wave22.local"));
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(endpoints =>
+            {
+                endpoints.MapGet("/api/caller/ping-peer", async (HttpContext ctx, IHttpContextAccessor accessor, IHttpClientFactory factory) =>
+                {
+                    HttpContext? before = accessor.HttpContext;
+                    HttpClient peer = factory.CreateClient("PeerClient");
+                    using HttpResponseMessage peerRes = await peer.GetAsync("/peer/echo");
+                    peerRes.EnsureSuccessStatusCode();
+                    HttpContext? after = accessor.HttpContext;
+                    return Results.Ok(new
+                    {
+                        httpContextPreserved = after is not null,
+                        sameInstance = ReferenceEquals(before, after) && ReferenceEquals(ctx, after)
+                    });
+                });
+            });
+        }
+    }
 }

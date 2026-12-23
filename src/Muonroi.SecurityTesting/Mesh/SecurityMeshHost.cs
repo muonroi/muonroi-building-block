@@ -882,8 +882,10 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         try
         {
             using HttpClient targetClient = targetHost.CreateClient();
-            using HttpResponseMessage targetResponse = await targetClient
-                .SendAsync(forwardedRequest, cancellationToken)
+            using HttpResponseMessage targetResponse = await SendInIsolatedExecutionContextAsync(
+                    targetClient,
+                    forwardedRequest,
+                    cancellationToken)
                 .ConfigureAwait(false);
 
             HttpResponseMessage bufferedResponse = await CloneResponseAsync(
@@ -1062,6 +1064,26 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         }
 
         return null;
+    }
+
+    private static Task<HttpResponseMessage> SendInIsolatedExecutionContextAsync(
+        HttpClient targetClient,
+        HttpRequestMessage forwardedRequest,
+        CancellationToken cancellationToken)
+    {
+        // Isolate the in-process peer TestServer hop from the caller's ExecutionContext so static
+        // AsyncLocal<T> state (especially ASP.NET Core's HttpContextAccessor.HttpContextHolder, whose
+        // mutable Context reference is nulled when the peer TestServer disposes its request, as well as
+        // AsyncLocal tenant/work-context accessors) cannot leak into or clobber the caller's request.
+        Task<HttpResponseMessage> peerTask;
+        using (ExecutionContext.SuppressFlow())
+        {
+            peerTask = Task.Run(
+                () => targetClient.SendAsync(forwardedRequest, cancellationToken),
+                cancellationToken);
+        }
+
+        return peerTask;
     }
 
     private IMeshServiceHost GetServiceHost(string serviceName)
