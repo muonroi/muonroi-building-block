@@ -185,25 +185,25 @@ public sealed class Wave22ClassifierAndUnimplementedTests
             Profile = SecurityAuditProfile.StandardAspNetCore
         };
 
-        // 1. BranchGuidedFuzzSimulationModule -> MSEC307 High ApplicationUnhandledError (NOT VirtualDownstreamContractArtifact Info)
+        // 1. BranchGuidedFuzzSimulationModule -> MSEC307 Medium ApplicationUnhandledError (controlled 500, no stack leak; NOT VirtualDownstreamContractArtifact Info)
         BranchGuidedFuzzSimulationModule branchModule = new(factory.SecurityOptions);
         SecurityDeepSimulationModuleResult branchResult = await branchModule.ExecuteAsync(context);
 
         MSecurityFinding branchFinding = branchResult.Findings.Should().ContainSingle(f =>
             f.RuleId == MSecurityRuleIds.MSEC307
             && f.EndpointId == "POST /api/w22/challenge-token").Subject;
-        branchFinding.Severity.Should().Be(MSecuritySeverity.High);
+        branchFinding.Severity.Should().Be(MSecuritySeverity.Medium);
         branchFinding.Evidence.Should().Contain("Cause=ApplicationUnhandledError");
         branchFinding.Evidence.Should().NotContain("VirtualDownstreamContractArtifact");
 
-        // 2. CoverageGuidedFuzzEngine -> MSEC307 High ApplicationUnhandledError (NOT VirtualDownstreamContractArtifact Info)
+        // 2. CoverageGuidedFuzzEngine -> MSEC307 Medium ApplicationUnhandledError (controlled 500, no stack leak; NOT VirtualDownstreamContractArtifact Info)
         CoverageGuidedFuzzEngine coverageEngine = new(factory.SecurityOptions);
         SecurityDeepSimulationModuleResult coverageResult = await coverageEngine.ExecuteAsync(context);
 
         MSecurityFinding coverageFinding = coverageResult.Findings.Should().ContainSingle(f =>
             f.RuleId == MSecurityRuleIds.MSEC307
             && f.EndpointId == "POST /api/w22/challenge-token").Subject;
-        coverageFinding.Severity.Should().Be(MSecuritySeverity.High);
+        coverageFinding.Severity.Should().Be(MSecuritySeverity.Medium);
         coverageFinding.Evidence.Should().Contain("Cause=ApplicationUnhandledError");
         coverageFinding.Evidence.Should().NotContain("VirtualDownstreamContractArtifact");
 

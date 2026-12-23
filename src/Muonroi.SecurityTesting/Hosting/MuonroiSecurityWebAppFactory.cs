@@ -417,6 +417,18 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 TryAutoWireEnterpriseAssembly(services);
             }
 
+            try
+            {
+                _ = GrpcRootExceptionCaptureInterceptorFactory.TryRegisterInnermostInterceptor(services);
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[MuonroiSecurityWebAppFactory] Could not register innermost gRPC root exception capture interceptor: {Message}",
+                    ex.Message);
+            }
+
             if (SecurityOptions.AutoVirtualizeGrpcDownstreams)
             {
                 if (!services.Any(static d => d.ServiceType == typeof(VirtualGrpcDownstreamHandler)))

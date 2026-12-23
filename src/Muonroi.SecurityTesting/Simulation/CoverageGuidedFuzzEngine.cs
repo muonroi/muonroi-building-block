@@ -58,7 +58,17 @@ public sealed class CoverageGuidedFuzzEngine(
         "System.FormatException",
         "System.DivideByZeroException",
         "System.IndexOutOfRangeException",
-        "StackTrace"
+        "StackTrace",
+        "Microsoft.AspNetCore."
+    ];
+
+    private static readonly string[] SafeAblationCandidates =
+    [
+        "dGVzdA==",
+        "11111111-1111-1111-1111-111111111111",
+        "{}",
+        "1",
+        string.Empty
     ];
 
     private readonly FluentValidationBoundaryExtractor _boundaryExtractor = new();
@@ -293,13 +303,38 @@ public sealed class CoverageGuidedFuzzEngine(
                         ? $"unhandled {exceptionTypeName}: {Truncate(exceptionMessage, 220)}"
                         : $"HTTP {statusCode}";
 
+                    bool escapedUnhandledException = exceptionTypeName is not null;
                     MSecuritySeverity severity = (isDownstreamSandboxFault || isVirtualDownstreamArtifact || isDownstreamUnavailable || isSchemaGap)
                         ? MSecuritySeverity.Info
                         : isDownstreamMethodUnimplemented
                             ? MSecuritySeverity.Medium
-                            : (leaksStack || target.Endpoint.EndpointAuth.HasAllowAnonymous)
+                            : (leaksStack || (escapedUnhandledException && target.Endpoint.EndpointAuth.HasAllowAnonymous))
                                 ? MSecuritySeverity.High
                                 : MSecuritySeverity.Medium;
+
+                    string causalAttributionSegment = string.Empty;
+                    if (string.Equals(cause, "ApplicationUnhandledError", StringComparison.Ordinal)
+                        && !string.IsNullOrWhiteSpace(mutated.JsonBody)
+                        && target.Corpus.Count > 0
+                        && !string.IsNullOrWhiteSpace(target.Corpus[0].JsonBody))
+                    {
+                        (string? attributedField, string? attributionTag, int extraProbes) =
+                            await ResolveBaselineCausalAttributionAsync(
+                                    context,
+                                    target,
+                                    statusCode,
+                                    exceptionTypeName,
+                                    responseBody,
+                                    combinedDiagnostics,
+                                    effectiveLogger,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+                        probesExecuted += extraProbes;
+                        if (!string.IsNullOrWhiteSpace(attributedField) && !string.IsNullOrWhiteSpace(attributionTag))
+                        {
+                            causalAttributionSegment = $"; Field={attributedField}; CausalAttribution={attributionTag}";
+                        }
+                    }
 
                     string message = isDownstreamSandboxFault
                         ? $"{target.Endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as {failureDetail} instead of 502 Bad Gateway / 503 Service Unavailable."
@@ -321,13 +356,13 @@ public sealed class CoverageGuidedFuzzEngine(
                         Severity = severity,
                         OwaspApiCategory = "API8:2023",
                         OwaspTop10Category = "A10:2025",
-                        CweId = "CWE-755",
+                        CweId = leaksStack ? "CWE-209" : "CWE-755",
                         EndpointId = target.Endpoint.EndpointId,
                         LocationType = target.Endpoint.Transport.ControllerTypeName ?? nameof(CoverageGuidedFuzzEngine),
                         LocationMember = target.Endpoint.Transport.ActionMethodName ?? Name,
                         Message = message,
                         Evidence =
-                            $"ProbeId={probeId}; Cause={cause}{schemaSegment}; Mutation={mutated.MutationTrace}; Url={mutated.Url}; Body={Truncate(mutated.JsonBody, 260)}; Status={statusCode}; HitBranches={hitBranches.Count}; UniqueEdges={target.SeenBranchIds.Count + target.SeenBehavioralEdges.Count}; LeakedStackTrace={leaksStack}{exceptionSegment}",
+                            $"ProbeId={probeId}; Cause={cause}{schemaSegment}{causalAttributionSegment}; Mutation={mutated.MutationTrace}; Url={mutated.Url}; Body={Truncate(mutated.JsonBody, 260)}; Status={statusCode}; HitBranches={hitBranches.Count}; UniqueEdges={target.SeenBranchIds.Count + target.SeenBehavioralEdges.Count}; LeakedStackTrace={leaksStack}{exceptionSegment}",
                         IsRuntimeFinding = true,
                         IsSuppressedByBaseline = false
                     });
@@ -967,6 +1002,188 @@ public sealed class CoverageGuidedFuzzEngine(
         state ^= state << 25;
         state ^= state >> 27;
         return state * 0x2545F4914F6CDD1DUL;
+    }
+
+    private static async Task<(string? Field, string? AttributionTag, int ExtraProbes)> ResolveBaselineCausalAttributionAsync(
+        SecurityScenarioContext context,
+        EndpointFuzzTarget target,
+        int probeStatusCode,
+        string? probeExceptionTypeName,
+        string probeResponseBody,
+        string probeCombinedDiagnostics,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        CorpusSeed baselineSeed = target.Corpus[0];
+        if (string.IsNullOrWhiteSpace(baselineSeed.JsonBody))
+        {
+            return (null, null, 0);
+        }
+
+        int extraProbes = 1;
+        string baselineProbeId = MiddlewareLifecycleProbe.CreateProbeId();
+        bool baselineCrashed = false;
+        int baselineStatusCode = 0;
+        string baselineBody = string.Empty;
+        string? baselineExceptionType = null;
+        string? baselineDiagnostics = null;
+
+        try
+        {
+            using HttpRequestMessage baseReq = await BuildRequestAsync(
+                    context,
+                    target.Endpoint,
+                    baselineSeed,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            baseReq.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, baselineProbeId);
+
+            using HttpResponseMessage baseResp = await context.Client
+                .SendAsync(baseReq, cancellationToken)
+                .ConfigureAwait(false);
+            baselineStatusCode = (int)baseResp.StatusCode;
+            baselineBody = await baseResp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            baselineCrashed = baselineStatusCode >= 500;
+            if (baselineCrashed)
+            {
+                baselineDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(context.HostContext, baselineProbeId);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[CoverageGuidedFuzzEngine] Unmutated baseline check threw {ExceptionType} on {EndpointId}: {Message}",
+                ex.GetType().Name,
+                target.Endpoint.EndpointId,
+                ex.Message);
+            baselineCrashed = true;
+            baselineStatusCode = 500;
+            baselineExceptionType = ex.GetType().Name;
+            baselineBody = ex.Message;
+            baselineDiagnostics = $"ServerException={ex.GetType().Name}: {ex.Message}";
+        }
+
+        if (!baselineCrashed)
+        {
+            return (null, null, extraProbes);
+        }
+
+        string? probeEx = ExtractShortExceptionType(probeCombinedDiagnostics, probeExceptionTypeName);
+        string? baseEx = ExtractShortExceptionType(baselineDiagnostics, baselineExceptionType);
+        string probeSig = ValidationCoverageRunner.ComputeFailureSignature(probeStatusCode, probeEx, probeResponseBody, logger);
+        string baseSig = ValidationCoverageRunner.ComputeFailureSignature(baselineStatusCode, baseEx, baselineBody, logger);
+
+        bool sameRootCause = (!string.IsNullOrWhiteSpace(probeEx) && !string.IsNullOrWhiteSpace(baseEx))
+            ? string.Equals(probeEx, baseEx, StringComparison.OrdinalIgnoreCase)
+            : string.Equals(probeSig, baseSig, StringComparison.OrdinalIgnoreCase);
+
+        if (!sameRootCause)
+        {
+            return (null, null, extraProbes);
+        }
+
+        JsonObject? baselineObj = JsonNode.Parse(baselineSeed.JsonBody)?.AsObject();
+        if (baselineObj is not null)
+        {
+            foreach (FuzzFieldSpec field in target.BodyFields)
+            {
+                if (field.Kind != FuzzFieldKind.String)
+                {
+                    continue;
+                }
+
+                string currentVal = baselineObj[field.JsonKey]?.ToString() ?? string.Empty;
+                foreach (string candidate in SafeAblationCandidates)
+                {
+                    if (string.Equals(currentVal, candidate, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    JsonObject? clone = JsonNode.Parse(baselineSeed.JsonBody)?.AsObject();
+                    if (clone is null)
+                    {
+                        continue;
+                    }
+
+                    clone[field.JsonKey] = candidate;
+                    CorpusSeed ablationSeed = baselineSeed with
+                    {
+                        JsonBody = clone.ToJsonString(),
+                        MutationTrace = $"Ablation:{field.Name}"
+                    };
+
+                    extraProbes++;
+                    try
+                    {
+                        using HttpRequestMessage req = await BuildRequestAsync(
+                                context,
+                                target.Endpoint,
+                                ablationSeed,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                        using HttpResponseMessage resp = await context.Client
+                            .SendAsync(req, cancellationToken)
+                            .ConfigureAwait(false);
+
+                        if ((int)resp.StatusCode < 500)
+                        {
+                            return (field.Name, "VerifiedByBaselineAblation", extraProbes);
+                        }
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogDebug(
+                            ex,
+                            "[CoverageGuidedFuzzEngine] Ablation candidate for {EndpointId} field '{Field}' still threw {ExceptionType}: {Message}",
+                            target.Endpoint.EndpointId,
+                            field.Name,
+                            ex.GetType().Name,
+                            ex.Message);
+                    }
+                }
+            }
+        }
+
+        return ("BaselinePayload", "UnmutatedBaselineCrashed", extraProbes);
+    }
+
+    private static string? ExtractShortExceptionType(string? diagnostics, string? fallback)
+    {
+        if (!string.IsNullOrWhiteSpace(diagnostics))
+        {
+            const string marker = "ServerException=";
+            int idx = diagnostics.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+            {
+                string rest = diagnostics[(idx + marker.Length)..].Trim();
+                int endIdx = rest.IndexOfAny([':', ';', '\r', '\n']);
+                string token = (endIdx >= 0 ? rest[..endIdx] : rest).Trim();
+                int dotIdx = token.LastIndexOf('.');
+                string shortName = dotIdx >= 0 ? token[(dotIdx + 1)..] : token;
+                if (!string.IsNullOrWhiteSpace(shortName))
+                {
+                    return shortName;
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(fallback))
+        {
+            int dotIdx = fallback.LastIndexOf('.');
+            return dotIdx >= 0 ? fallback[(dotIdx + 1)..].Trim() : fallback.Trim();
+        }
+
+        return null;
     }
 
     private static string ToCamelCase(string name)

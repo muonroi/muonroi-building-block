@@ -466,22 +466,22 @@ public sealed class Wave21ClassifierAndPaginationTests
         ValidationCoverageRunResult result = await runner.RunAsync(factory, graph, factory.SecurityOptions);
 
         // 1. Shadowed pairwise (Code crashes alone with ERR_NUL_BYTE; Quantity never crashes alone):
-        //    Only ONE MSEC003 High finding on Code, with transparent primary-trigger attribution — NO duplicate Code+Quantity finding!
+        //    Only ONE MSEC003 Medium finding (controlled 500, no stack leak) on Code, with transparent primary-trigger attribution — NO duplicate Code+Quantity finding!
         MSecurityFinding shadowedFinding = result.Findings.Should().ContainSingle(f =>
             f.RuleId == MSecurityRuleIds.MSEC003
             && f.EndpointId == "POST /api/w21/shadowed").Subject;
-        shadowedFinding.Severity.Should().Be(MSecuritySeverity.High);
+        shadowedFinding.Severity.Should().Be(MSecuritySeverity.Medium);
         shadowedFinding.LocationMember.Should().Be("Code");
         shadowedFinding.Evidence.Should().Contain("PrimaryTriggerField=Code");
         shadowedFinding.Evidence.Should().Contain("IndependentSecondFieldFailure=False");
         shadowedFinding.Evidence.Should().Contain("ShadowedPairwise=Code+Quantity");
 
         // 2. Genuine cross-field pairwise bug (MinAmount > MaxAmount only crashes together):
-        //    Pairwise MSEC003 High finding MUST still be emitted!
+        //    Pairwise MSEC003 Medium finding (controlled 500, no stack leak) MUST still be emitted!
         MSecurityFinding genuinePairwise = result.Findings.Should().ContainSingle(f =>
             f.RuleId == MSecurityRuleIds.MSEC003
             && f.EndpointId == "POST /api/w21/genuine-pairwise").Subject;
-        genuinePairwise.Severity.Should().Be(MSecuritySeverity.High);
+        genuinePairwise.Severity.Should().Be(MSecuritySeverity.Medium);
         genuinePairwise.LocationMember.Should().Be("MinAmount+MaxAmount");
         genuinePairwise.Evidence.Should().Contain("PairwiseInvertedNumericRange");
 

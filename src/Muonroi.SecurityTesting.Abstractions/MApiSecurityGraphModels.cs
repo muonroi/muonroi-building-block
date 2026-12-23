@@ -638,6 +638,46 @@ public sealed class MSecurityCoverageAxisReport
 
     /// <summary>Gets or sets endpoints skipped or downgraded in coverage because the baseline owner persona lacked required roles (HTTP 403).</summary>
     public IReadOnlyList<string> SkippedRoleGatedEndpoints { get; set; } = [];
+
+    /// <summary>Gets or sets the total number of authenticated endpoints whose owner baseline was evaluated.</summary>
+    public int AuthenticatedOwnerEndpointsTotal { get; set; }
+
+    /// <summary>Gets or sets the number of authenticated endpoints where the owner baseline returned HTTP 2xx without a structured error envelope.</summary>
+    public int AuthenticatedOwnerEndpointsReached { get; set; }
+
+    /// <summary>Gets or sets the HTTP status code distribution across evaluated owner baselines (for example <c>"200" -&gt; 12</c>, <c>"400" -&gt; 3</c>).</summary>
+    public Dictionary<string, int> OwnerBaselineStatusDistribution { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gets or sets per-endpoint diagnostic reasons for owner baselines that did not return a clean HTTP 2xx response.</summary>
+    public Dictionary<string, string> OwnerBaselineNon2xxReasons { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gets or sets non-public write endpoints without route entity parameters whose request body DTO accepts writable entity-identifier properties.</summary>
+    public List<string> BodyIdBolaCandidateEndpoints { get; set; } = [];
+}
+
+/// <summary>
+/// Structured owner-baseline reachability and Body-ID BOLA scope telemetry published into
+/// <c>ISecurityTestHostContext.Properties</c> under <see cref="PropertyKey"/>.
+/// </summary>
+public sealed class SecurityOwnerBaselineTelemetry
+{
+    /// <summary>Well-known host context property key for owner-baseline telemetry.</summary>
+    public const string PropertyKey = "Muonroi.SecurityTesting.OwnerBaselineTelemetry";
+
+    /// <summary>Gets or sets the total number of authenticated endpoints whose owner baseline was evaluated.</summary>
+    public int AuthenticatedOwnerEndpointsTotal { get; set; }
+
+    /// <summary>Gets or sets the number of authenticated endpoints where the owner baseline returned HTTP 2xx without a structured error envelope.</summary>
+    public int AuthenticatedOwnerEndpointsReached { get; set; }
+
+    /// <summary>Gets or sets the HTTP status code distribution across evaluated owner baselines.</summary>
+    public Dictionary<string, int> OwnerBaselineStatusDistribution { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gets or sets per-endpoint diagnostic reasons for owner baselines that did not return a clean HTTP 2xx response.</summary>
+    public Dictionary<string, string> OwnerBaselineNon2xxReasons { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gets or sets non-public write endpoints without route entity parameters whose request body DTO accepts writable entity-identifier properties.</summary>
+    public List<string> BodyIdBolaCandidateEndpoints { get; set; } = [];
 }
 
 /// <summary>

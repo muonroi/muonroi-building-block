@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using Muonroi.SecurityTesting.Options;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Runtime;
 
@@ -31,6 +33,32 @@ public sealed class ValidationCoverageRunner
         RegexOptions.Compiled);
 
     private static readonly Regex WhitespaceCollapseRegex = new(@"\s+", RegexOptions.Compiled);
+
+    private static readonly Regex StackFrameLineRegex = new(
+        @"^\s*at\s+(?<frame>[^\r\n]+)",
+        RegexOptions.Multiline | RegexOptions.Compiled);
+
+    private static readonly string[] StackTraceMarkers =
+    [
+        "   at ",
+        "System.NullReferenceException",
+        "System.InvalidOperationException",
+        "System.ArgumentException",
+        "System.FormatException",
+        "System.DivideByZeroException",
+        "System.IndexOutOfRangeException",
+        "StackTrace",
+        "Microsoft.AspNetCore."
+    ];
+
+    private static readonly string[] SafeAblationStringCandidates =
+    [
+        "dGVzdA==",
+        "11111111-1111-1111-1111-111111111111",
+        "{}",
+        "1",
+        string.Empty
+    ];
 
     private static readonly string[] StableJsonErrorKeys =
     [
@@ -78,6 +106,11 @@ public sealed class ValidationCoverageRunner
         MuonroiSecurityTestOptions effectiveOptions = options ?? new MuonroiSecurityTestOptions();
         int maxMutations = Math.Max(1, effectiveOptions.MaxBoundaryMutationsPerEndpoint);
 
+        string environmentName = hostContext.Services?.GetService<IHostEnvironment>()?.EnvironmentName
+            ?? graph.Posture.EnvironmentName
+            ?? "Production";
+        bool isDevelopment = string.Equals(environmentName, "Development", StringComparison.OrdinalIgnoreCase);
+
         using HttpClient client = hostContext.CreateClient();
         ApplyDefaultHeaders(client, effectiveOptions.DefaultHeaders);
 
@@ -100,7 +133,8 @@ public sealed class ValidationCoverageRunner
                 cancellationToken.ThrowIfCancellationRequested();
                 mutationsExecuted++;
 
-                using HttpRequestMessage request = BuildHttpRequest(mutation);
+                string probeId = MiddlewareLifecycleProbe.CreateProbeId();
+                using HttpRequestMessage request = BuildHttpRequest(mutation, probeId);
                 try
                 {
                     using HttpResponseMessage response = await client
@@ -111,7 +145,13 @@ public sealed class ValidationCoverageRunner
                     if (statusCode >= 500)
                     {
                         unhandledServerErrors++;
-                        string responseBody = await ReadTruncatedBodyAsync(response, cancellationToken).ConfigureAwait(false);
+                        string rawBody = await response.Content
+                            .ReadAsStringAsync(cancellationToken)
+                            .ConfigureAwait(false);
+                        bool leaksTrace = !isDevelopment && ContainsStackTrace(rawBody);
+                        string responseBody = Truncate(rawBody, 400);
+                        string? probeDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, probeId);
+                        string? topAppFrame = leaksTrace ? TryExtractTopAppFrameFromBody(rawBody) : null;
                         string failureSignature = ComputeFailureSignature(
                             statusCode,
                             exceptionTypeName: null,
@@ -121,7 +161,12 @@ public sealed class ValidationCoverageRunner
                             mutation,
                             $"HTTP {statusCode} ({response.StatusCode})",
                             responseBody,
-                            failureSignature));
+                            failureSignature,
+                            probeId,
+                            probeDiagnostics,
+                            topAppFrame,
+                            leaksTrace,
+                            EscapedUnhandled: false));
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -140,6 +185,17 @@ public sealed class ValidationCoverageRunner
                         ex.GetType().Name,
                         ex.Message);
 
+                    string? probeDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, probeId);
+                    if (string.IsNullOrWhiteSpace(probeDiagnostics)
+                        || !probeDiagnostics.Contains("ServerException=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string exSegment = $"ServerException={ex.GetType().Name}: {Truncate(ex.Message, 280)}";
+                        probeDiagnostics = string.IsNullOrWhiteSpace(probeDiagnostics)
+                            ? exSegment
+                            : $"{probeDiagnostics}; {exSegment}";
+                    }
+
+                    string? topAppFrame = TryExtractTopAppFrame(ex);
                     string failureSignature = ComputeFailureSignature(
                         statusCode: 500,
                         exceptionTypeName: ex.GetType().Name,
@@ -149,8 +205,24 @@ public sealed class ValidationCoverageRunner
                         mutation,
                         $"Unhandled {ex.GetType().Name} (HTTP 500 equivalent)",
                         ex.Message,
-                        failureSignature));
+                        failureSignature,
+                        probeId,
+                        probeDiagnostics,
+                        topAppFrame,
+                        LeaksStackTrace: false,
+                        EscapedUnhandled: true));
                 }
+            }
+
+            if (endpointCrashes.Count > 1)
+            {
+                endpointCrashes = await ApplyBaselineAblationIfNeededAsync(
+                        client,
+                        hostContext,
+                        endpoint,
+                        endpointCrashes,
+                        cancellationToken)
+                    .ConfigureAwait(false);
             }
 
             EmitAttributedEndpointFindings(endpoint, endpointCrashes, reportedCrashKeys, runtimeFindings);
@@ -206,11 +278,7 @@ public sealed class ValidationCoverageRunner
             string dedupKey = $"{endpoint.EndpointId}|{crash.Mutation.TargetField}";
             if (reportedCrashKeys.Add(dedupKey))
             {
-                MSecurityFinding finding = CreateRuntimeFinding(
-                    endpoint,
-                    crash.Mutation,
-                    crash.StatusSummary,
-                    crash.ResponseSnippet);
+                MSecurityFinding finding = CreateRuntimeFinding(endpoint, crash);
                 runtimeFindings.Add(finding);
                 singleFieldFindings[crash.Mutation.TargetField] = finding;
             }
@@ -245,11 +313,7 @@ public sealed class ValidationCoverageRunner
                     string rangeDedupKey = $"{endpoint.EndpointId}|{pairwise.Mutation.TargetField}";
                     if (reportedCrashKeys.Add(rangeDedupKey))
                     {
-                        MSecurityFinding rangeFinding = CreateRuntimeFinding(
-                            endpoint,
-                            pairwise.Mutation,
-                            pairwise.StatusSummary,
-                            pairwise.ResponseSnippet);
+                        MSecurityFinding rangeFinding = CreateRuntimeFinding(endpoint, pairwise);
                         string attributionTag = singlePrimaryTrigger
                             ? $"PrimaryTriggerField={primaryField}; IndependentSecondFieldFailure=False"
                             : $"PrimaryTriggerField={string.Join(",", matchingSingleFields)}";
@@ -264,7 +328,7 @@ public sealed class ValidationCoverageRunner
 
                 // Orthogonal pairwise combos (e.g. PairwiseStringAndNumericExtreme): a constituent single-field
                 // mutation already reproduced this exact failure signature on the same endpoint; suppress the
-                // redundant shadowed pairwise MSEC003 High finding so the uninvolved second field is never
+                // redundant shadowed pairwise MSEC003 finding so the uninvolved second field is never
                 // misattributed as an independent crash cause.
                 _logger.LogInformation(
                     "[ValidationCoverageRunner] Suppressed shadowed pairwise crash '{PairwiseField}' ({MutationKind}) on {EndpointId}: constituent single-field trigger '{PrimaryTrigger}' already reproduced failure signature '{FailureSignature}'.",
@@ -301,11 +365,7 @@ public sealed class ValidationCoverageRunner
             string dedupKey = $"{endpoint.EndpointId}|{pairwise.Mutation.TargetField}";
             if (reportedCrashKeys.Add(dedupKey))
             {
-                runtimeFindings.Add(CreateRuntimeFinding(
-                    endpoint,
-                    pairwise.Mutation,
-                    pairwise.StatusSummary,
-                    pairwise.ResponseSnippet));
+                runtimeFindings.Add(CreateRuntimeFinding(endpoint, pairwise));
             }
         }
     }
@@ -396,16 +456,217 @@ public sealed class ValidationCoverageRunner
         return WhitespaceCollapseRegex.Replace(scrubbed, " ").Trim();
     }
 
+    private async Task<List<ObservedBoundaryCrash>> ApplyBaselineAblationIfNeededAsync(
+        HttpClient client,
+        ISecurityTestHostContext hostContext,
+        MApiSecurityEndpointNode endpoint,
+        List<ObservedBoundaryCrash> endpointCrashes,
+        CancellationToken cancellationToken)
+    {
+        List<ObservedBoundaryCrash> singleBodyCrashes = endpointCrashes
+            .Where(static c => !IsPairwiseMutation(c.Mutation)
+                && string.Equals(c.Mutation.TargetSource, "Body", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(c.Mutation.JsonPayload))
+            .ToList();
+
+        HashSet<string> distinctSingleBodyFields = singleBodyCrashes
+            .Select(static c => c.Mutation.TargetField)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        if (distinctSingleBodyFields.Count < 2)
+        {
+            return endpointCrashes;
+        }
+
+        JsonObject? baselineObj = _extractor.BuildBaselinePayload(endpoint);
+        if (baselineObj is null || baselineObj.Count == 0)
+        {
+            return endpointCrashes;
+        }
+
+        string requestUrl = singleBodyCrashes[0].Mutation.RequestPathAndQuery;
+        string httpMethod = endpoint.Transport.HttpMethod;
+        string baselineProbeId = MiddlewareLifecycleProbe.CreateProbeId();
+        string baselinePayload = baselineObj.ToJsonString();
+
+        string? baselineSignature = null;
+        string? baselineDiagnostics = null;
+        bool baselineCrashed = false;
+
+        try
+        {
+            using HttpRequestMessage baseReq = new(new HttpMethod(httpMethod), requestUrl)
+            {
+                Content = new StringContent(baselinePayload, Encoding.UTF8, "application/json")
+            };
+            baseReq.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, baselineProbeId);
+            using HttpResponseMessage baseResp = await client.SendAsync(baseReq, cancellationToken).ConfigureAwait(false);
+            int baseStatus = (int)baseResp.StatusCode;
+            if (baseStatus >= 500)
+            {
+                baselineCrashed = true;
+                string baseBody = await ReadTruncatedBodyAsync(baseResp, cancellationToken).ConfigureAwait(false);
+                baselineDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, baselineProbeId);
+                baselineSignature = ComputeFailureSignature(baseStatus, exceptionTypeName: null, baseBody, _logger);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "[ValidationCoverageRunner] Baseline causal check crashed on {EndpointId}: {Message}",
+                endpoint.EndpointId,
+                ex.Message);
+            baselineCrashed = true;
+            baselineDiagnostics = $"ServerException={ex.GetType().Name}: {Truncate(ex.Message, 280)}";
+            baselineSignature = ComputeFailureSignature(500, ex.GetType().Name, ex.Message, _logger);
+        }
+
+        if (!baselineCrashed || string.IsNullOrWhiteSpace(baselineSignature))
+        {
+            return endpointCrashes;
+        }
+
+        // Baseline itself crashed: isolate single causal string field via generic ablation.
+        List<string> stringKeys = [];
+        foreach (KeyValuePair<string, JsonNode?> kv in baselineObj)
+        {
+            if (kv.Value is JsonValue jv && jv.TryGetValue<string>(out _))
+            {
+                stringKeys.Add(kv.Key);
+            }
+        }
+
+        string? isolatedField = null;
+        foreach (string key in stringKeys)
+        {
+            string currentVal = baselineObj[key]?.ToString() ?? string.Empty;
+            foreach (string candidate in SafeAblationStringCandidates)
+            {
+                if (string.Equals(currentVal, candidate, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                JsonObject? clone = JsonNode.Parse(baselinePayload)?.AsObject();
+                if (clone is null)
+                {
+                    continue;
+                }
+
+                clone[key] = candidate;
+                try
+                {
+                    using HttpRequestMessage ablationReq = new(new HttpMethod(httpMethod), requestUrl)
+                    {
+                        Content = new StringContent(clone.ToJsonString(), Encoding.UTF8, "application/json")
+                    };
+                    using HttpResponseMessage ablationResp = await client
+                        .SendAsync(ablationReq, cancellationToken)
+                        .ConfigureAwait(false);
+                    if ((int)ablationResp.StatusCode < 500)
+                    {
+                        isolatedField = ResolveFieldDisplayName(endpoint, key);
+                        break;
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(
+                        ex,
+                        "[ValidationCoverageRunner] Ablation probe for field '{Field}' on {EndpointId} still threw {ExceptionType}: {Message}",
+                        key,
+                        endpoint.EndpointId,
+                        ex.GetType().Name,
+                        ex.Message);
+                }
+            }
+
+            if (isolatedField is not null)
+            {
+                break;
+            }
+        }
+
+        List<ObservedBoundaryCrash> filtered = [];
+        bool addedFallbackBaseline = false;
+        foreach (ObservedBoundaryCrash crash in endpointCrashes)
+        {
+            bool matchesBaseline = string.Equals(crash.FailureSignature, baselineSignature, StringComparison.OrdinalIgnoreCase);
+            if (!matchesBaseline)
+            {
+                filtered.Add(crash);
+                continue;
+            }
+
+            if (isolatedField is not null)
+            {
+                if (string.Equals(crash.Mutation.TargetField, isolatedField, StringComparison.OrdinalIgnoreCase))
+                {
+                    filtered.Add(crash with { CausalAttribution = "VerifiedByBaselineAblation" });
+                }
+
+                continue;
+            }
+
+            if (!addedFallbackBaseline)
+            {
+                addedFallbackBaseline = true;
+                BoundaryMutationCase baselineMutation = new()
+                {
+                    EndpointId = crash.Mutation.EndpointId,
+                    HttpMethod = crash.Mutation.HttpMethod,
+                    RequestPathAndQuery = crash.Mutation.RequestPathAndQuery,
+                    MutationKind = "BaselinePayload",
+                    TargetField = "BaselinePayload",
+                    TargetSource = "Body",
+                    JsonPayload = baselinePayload,
+                    Description = "Unmutated baseline payload triggered HTTP 5xx"
+                };
+                filtered.Add(crash with
+                {
+                    Mutation = baselineMutation,
+                    ProbeDiagnostics = crash.ProbeDiagnostics ?? baselineDiagnostics,
+                    CausalAttribution = "UnmutatedBaselineCrashed"
+                });
+            }
+        }
+
+        return filtered.Count > 0 ? filtered : endpointCrashes;
+    }
+
+    private static string ResolveFieldDisplayName(MApiSecurityEndpointNode endpoint, string jsonKey)
+    {
+        MFieldConstraintDescriptor? matched = endpoint.ValidationAndStorage.FieldConstraints
+            .FirstOrDefault(f => string.Equals(f.FieldPath, jsonKey, StringComparison.OrdinalIgnoreCase));
+        return matched?.FieldPath ?? (jsonKey.Length > 0 ? char.ToUpperInvariant(jsonKey[0]) + jsonKey[1..] : jsonKey);
+    }
+
     private sealed record ObservedBoundaryCrash(
         BoundaryMutationCase Mutation,
         string StatusSummary,
         string ResponseSnippet,
-        string FailureSignature);
+        string FailureSignature,
+        string ProbeId,
+        string? ProbeDiagnostics,
+        string? TopAppFrame,
+        bool LeaksStackTrace,
+        bool EscapedUnhandled,
+        string? CausalAttribution = null);
 
-    private static HttpRequestMessage BuildHttpRequest(BoundaryMutationCase mutation)
+    private static HttpRequestMessage BuildHttpRequest(BoundaryMutationCase mutation, string probeId)
     {
         HttpMethod method = new(mutation.HttpMethod);
         HttpRequestMessage request = new(method, mutation.RequestPathAndQuery);
+        request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
         if (mutation.JsonPayload is not null)
         {
             request.Content = new StringContent(mutation.JsonPayload, Encoding.UTF8, "application/json");
@@ -438,30 +699,132 @@ public sealed class ValidationCoverageRunner
 
     private static MSecurityFinding CreateRuntimeFinding(
         MApiSecurityEndpointNode endpoint,
-        BoundaryMutationCase mutation,
-        string statusSummary,
-        string responseSnippet)
+        ObservedBoundaryCrash crash)
     {
+        BoundaryMutationCase mutation = crash.Mutation;
         string payloadPreview = mutation.JsonPayload is not null
             ? Truncate(mutation.JsonPayload, 240)
             : "(none)";
 
+        MSecuritySeverity severity = (crash.LeaksStackTrace || crash.EscapedUnhandled)
+            ? MSecuritySeverity.High
+            : MSecuritySeverity.Medium;
+
+        List<string> evidenceParts =
+        [
+            $"ProbeId={crash.ProbeId}",
+            "Cause=ApplicationUnhandledError",
+            $"Field={mutation.TargetField}",
+            $"Mutation={mutation.MutationKind}",
+            $"Url={mutation.RequestPathAndQuery}",
+            $"Payload={payloadPreview}",
+            $"Failure={crash.StatusSummary}",
+            $"Detail={crash.ResponseSnippet}",
+            $"LeakedStackTrace={crash.LeaksStackTrace}"
+        ];
+
+        if (!string.IsNullOrWhiteSpace(crash.CausalAttribution))
+        {
+            evidenceParts.Add($"CausalAttribution={crash.CausalAttribution}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(crash.ProbeDiagnostics))
+        {
+            evidenceParts.Add(crash.ProbeDiagnostics);
+        }
+
+        if (!string.IsNullOrWhiteSpace(crash.TopAppFrame))
+        {
+            evidenceParts.Add($"TopAppFrame={crash.TopAppFrame}");
+        }
+
         return new MSecurityFinding
         {
             RuleId = MSecurityRuleIds.MSEC003,
-            Severity = MSecuritySeverity.High,
+            Severity = severity,
             OwaspApiCategory = "API4:2023",
             OwaspTop10Category = "A10:2025",
-            CweId = "CWE-20",
+            CweId = crash.LeaksStackTrace ? "CWE-209" : "CWE-20",
             EndpointId = endpoint.EndpointId,
             LocationType = endpoint.Transport.ControllerTypeName,
             LocationMember = mutation.TargetField,
-            Message = $"Boundary mutation '{mutation.MutationKind}' on '{mutation.TargetField}' caused {statusSummary} at '{mutation.HttpMethod} {mutation.RequestPathAndQuery}'.",
-            Evidence = $"Field={mutation.TargetField}; Mutation={mutation.MutationKind}; Url={mutation.RequestPathAndQuery}; Payload={payloadPreview}; Failure={statusSummary}; Detail={responseSnippet}",
+            Message = $"Boundary mutation '{mutation.MutationKind}' on '{mutation.TargetField}' caused {crash.StatusSummary} at '{mutation.HttpMethod} {mutation.RequestPathAndQuery}'.",
+            Evidence = string.Join("; ", evidenceParts),
             IsRuntimeFinding = true,
             IsSuppressedByBaseline = false
         };
     }
+
+    private static bool ContainsStackTrace(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return false;
+        }
+
+        foreach (string marker in StackTraceMarkers)
+        {
+            if (body.Contains(marker, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string? TryExtractTopAppFrame(Exception ex)
+    {
+        StackTrace trace = new(ex, fNeedFileInfo: true);
+        StackFrame[]? frames = trace.GetFrames();
+        if (frames is null || frames.Length == 0)
+        {
+            return null;
+        }
+
+        foreach (StackFrame frame in frames)
+        {
+            MethodBase? method = frame.GetMethod();
+            string? typeName = method?.DeclaringType?.FullName;
+            if (string.IsNullOrWhiteSpace(typeName) || IsFrameworkNamespace(typeName))
+            {
+                continue;
+            }
+
+            string? fileName = frame.GetFileName();
+            int line = frame.GetFileLineNumber();
+            string methodLabel = $"{typeName}.{method?.Name}";
+            return !string.IsNullOrWhiteSpace(fileName) && line > 0
+                ? $"{methodLabel} ({Path.GetFileName(fileName)}:{line})"
+                : methodLabel;
+        }
+
+        return null;
+    }
+
+    private static string? TryExtractTopAppFrameFromBody(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return null;
+        }
+
+        foreach (Match match in StackFrameLineRegex.Matches(body))
+        {
+            string frame = match.Groups["frame"].Value.Trim();
+            if (!string.IsNullOrWhiteSpace(frame) && !IsFrameworkNamespace(frame))
+            {
+                return Truncate(frame, 180);
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsFrameworkNamespace(string name)
+        => name.StartsWith("System.", StringComparison.Ordinal)
+            || name.StartsWith("Microsoft.", StringComparison.Ordinal)
+            || name.StartsWith("Muonroi.SecurityTesting.", StringComparison.Ordinal);
 
     private static string Truncate(string? input, int maxChars)
     {

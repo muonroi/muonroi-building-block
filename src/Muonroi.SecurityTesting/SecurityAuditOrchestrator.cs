@@ -50,6 +50,14 @@ public sealed class SecurityAuditOrchestrator
         @"\{(\*{1,2})?([^}:?*=]+)(?::([^}?=]+))?(\?)?(?:=[^}]+)?\}",
         RegexOptions.Compiled);
 
+    private static readonly Regex JsonErrorCodeRegex = new(
+        @"""(?:errorCode|error_code|code)""\s*:\s*""(?<code>[^""]+)""",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex UnhandledFailureExceptionRegex = new(
+        @"Unhandled\s+(?<ex>[A-Za-z_][A-Za-z0-9_.]+Exception)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private readonly IApiAnatomyScanner _scanner;
     private readonly StaticPolicyAuditor _staticAuditor;
     private readonly SecurityBaselineStore _baselineStore;
@@ -330,6 +338,12 @@ public sealed class SecurityAuditOrchestrator
             ? resolvedAuthAdapter.SchemeName
             : (enterpriseActive ? "PersonaTokenMinter" : "Default");
 
+        SecurityOwnerBaselineTelemetry? ownerBaselineTelemetry =
+            hostContext.Properties.TryGetValue(SecurityOwnerBaselineTelemetry.PropertyKey, out object? rawOwnerTelemetry)
+            && rawOwnerTelemetry is SecurityOwnerBaselineTelemetry typedOwnerTelemetry
+                ? typedOwnerTelemetry
+                : null;
+
         MSecurityCoverageAxisReport coverage = BuildCoverageAxisReport(
             graph.Endpoints.Count,
             boundaryMutationsExecuted,
@@ -343,7 +357,8 @@ public sealed class SecurityAuditOrchestrator
             unsupportedPersonas,
             skippedRoleGatedEndpoints,
             oracleVerifications,
-            allFindings);
+            allFindings,
+            ownerBaselineTelemetry);
 
         IReadOnlyList<SecurityRuntimeAssemblyProvenance> runtimeProvenance = CollectRuntimeProvenance(_logger);
         IReadOnlyList<string> environmentHealthGaps =
@@ -1320,7 +1335,8 @@ public sealed class SecurityAuditOrchestrator
         IReadOnlyList<string> unsupportedPersonas,
         IReadOnlyList<string> skippedRoleGatedEndpoints,
         IReadOnlyList<SecurityOracleVerificationRecord>? oracleVerifications = null,
-        IReadOnlyList<MSecurityFinding>? findings = null)
+        IReadOnlyList<MSecurityFinding>? findings = null,
+        SecurityOwnerBaselineTelemetry? ownerBaselineTelemetry = null)
     {
         int grpcDiscovered = 0;
         int grpcProbed = 0;
@@ -1561,7 +1577,18 @@ public sealed class SecurityAuditOrchestrator
                 .Where(static e => !string.IsNullOrWhiteSpace(e))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(static e => e, StringComparer.OrdinalIgnoreCase)
-                .ToList()
+                .ToList(),
+            AuthenticatedOwnerEndpointsTotal = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsTotal ?? 0,
+            AuthenticatedOwnerEndpointsReached = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsReached ?? 0,
+            OwnerBaselineStatusDistribution = ownerBaselineTelemetry is not null
+                ? new Dictionary<string, int>(ownerBaselineTelemetry.OwnerBaselineStatusDistribution, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
+            OwnerBaselineNon2xxReasons = ownerBaselineTelemetry is not null
+                ? new Dictionary<string, string>(ownerBaselineTelemetry.OwnerBaselineNon2xxReasons, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+            BodyIdBolaCandidateEndpoints = ownerBaselineTelemetry is not null
+                ? [.. ownerBaselineTelemetry.BodyIdBolaCandidateEndpoints]
+                : []
         };
     }
 
@@ -1978,7 +2005,515 @@ public sealed class SecurityAuditOrchestrator
 
             allFindings.RemoveAll(f => duplicates.Contains(f));
         }
+
+        // 5. Cross-rule runtime crash deduplication across MSEC003 and MSEC307 (including multiple MSEC307
+        // modules such as BranchGuidedFuzzSimulationModule + CoverageGuidedFuzzEngine) targeting the same
+        // EndpointId and same crash root cause, preserving all forensic evidence and keeping distinct bugs separate.
+        DeduplicateCrossRuleRuntimeCrashes(allFindings);
     }
+
+    private static void DeduplicateCrossRuleRuntimeCrashes(List<MSecurityFinding> allFindings)
+    {
+        List<MSecurityFinding> eligible = allFindings
+            .Where(IsEligibleRuntimeApplicationCrash)
+            .ToList();
+
+        if (eligible.Count <= 1)
+        {
+            return;
+        }
+
+        HashSet<MSecurityFinding> duplicatesToRemove = new(ReferenceEqualityComparer.Instance);
+
+        foreach (IGrouping<string, MSecurityFinding> endpointGroup in eligible.GroupBy(
+            static f => (f.EndpointId ?? string.Empty).Trim(),
+            StringComparer.OrdinalIgnoreCase))
+        {
+            List<CrashFingerprint> fingerprints = endpointGroup
+                .Select(ExtractCrashFingerprint)
+                .ToList();
+
+            if (fingerprints.Count <= 1)
+            {
+                continue;
+            }
+
+            List<List<CrashFingerprint>> clusters = [];
+            foreach (CrashFingerprint candidate in fingerprints)
+            {
+                List<CrashFingerprint>? matchedCluster = null;
+                foreach (List<CrashFingerprint> cluster in clusters)
+                {
+                    bool contradictsAny = cluster.Any(existing => ContradictsCrashRootCause(existing, candidate));
+                    if (contradictsAny)
+                    {
+                        continue;
+                    }
+
+                    if (cluster.Any(existing => MatchesCrashRootCause(existing, candidate)))
+                    {
+                        matchedCluster = cluster;
+                        break;
+                    }
+                }
+
+                if (matchedCluster is not null)
+                {
+                    matchedCluster.Add(candidate);
+                }
+                else
+                {
+                    clusters.Add([candidate]);
+                }
+            }
+
+            foreach (List<CrashFingerprint> cluster in clusters)
+            {
+                if (cluster.Count <= 1)
+                {
+                    continue;
+                }
+
+                CrashFingerprint winnerFp = cluster
+                    .OrderByDescending(ComputeCanonicalWinnerScore)
+                    .First();
+                MSecurityFinding winner = winnerFp.Finding;
+
+                List<CrashFingerprint> mergedOthers = cluster
+                    .Where(fp => !ReferenceEquals(fp.Finding, winner))
+                    .ToList();
+
+                MergeForensicEvidenceIntoWinner(winner, winnerFp, mergedOthers);
+                foreach (CrashFingerprint other in mergedOthers)
+                {
+                    duplicatesToRemove.Add(other.Finding);
+                }
+            }
+        }
+
+        if (duplicatesToRemove.Count > 0)
+        {
+            allFindings.RemoveAll(f => duplicatesToRemove.Contains(f));
+        }
+    }
+
+    private static bool IsEligibleRuntimeApplicationCrash(MSecurityFinding finding)
+    {
+        if (finding.IsSuppressedByBaseline
+            || !finding.IsRuntimeFinding
+            || string.IsNullOrWhiteSpace(finding.EndpointId))
+        {
+            return false;
+        }
+
+        bool isCrashRule = string.Equals(finding.RuleId, MSecurityRuleIds.MSEC003, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC307, StringComparison.OrdinalIgnoreCase);
+        if (!isCrashRule)
+        {
+            return false;
+        }
+
+        // Never merge latency anomaly (CWE-400) findings with crash findings.
+        if (string.Equals(finding.CweId, "CWE-400", StringComparison.OrdinalIgnoreCase)
+            || (finding.Evidence?.Contains("ElapsedMs=", StringComparison.OrdinalIgnoreCase) ?? false))
+        {
+            return false;
+        }
+
+        string? cause = ExtractEvidenceValue(finding.Evidence, "Cause=");
+        if (!string.IsNullOrWhiteSpace(cause)
+            && !string.Equals(cause, "ApplicationUnhandledError", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static CrashFingerprint ExtractCrashFingerprint(MSecurityFinding finding)
+    {
+        string evidence = finding.Evidence ?? string.Empty;
+        string? rawServerEx = ExtractEvidenceValue(evidence, "ServerException=")
+            ?? ExtractEvidenceValue(evidence, "Exception=");
+        string? exceptionType = ExtractShortExceptionName(rawServerEx);
+
+        if (string.IsNullOrWhiteSpace(exceptionType))
+        {
+            string? failure = ExtractEvidenceValue(evidence, "Failure=");
+            if (!string.IsNullOrWhiteSpace(failure))
+            {
+                Match m = UnhandledFailureExceptionRegex.Match(failure);
+                if (m.Success)
+                {
+                    exceptionType = ExtractShortExceptionName(m.Groups["ex"].Value);
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(exceptionType) && !string.IsNullOrWhiteSpace(finding.Message))
+        {
+            Match m = UnhandledFailureExceptionRegex.Match(finding.Message);
+            if (m.Success)
+            {
+                exceptionType = ExtractShortExceptionName(m.Groups["ex"].Value);
+            }
+        }
+
+        string? topAppFrame = ExtractEvidenceValue(evidence, "TopAppFrame=");
+        string? traceId = ExtractEvidenceValue(evidence, "TraceId=");
+        string? errorCode = ExtractNormalizedErrorCode(evidence);
+        string? primaryTriggerField = ExtractEvidenceValue(evidence, "PrimaryTriggerField=");
+        string? field = ExtractEvidenceValue(evidence, "Field=");
+        string? causalAttribution = ExtractEvidenceValue(evidence, "CausalAttribution=");
+        bool leaksStackTrace = string.Equals(
+            ExtractEvidenceValue(evidence, "LeakedStackTrace="),
+            "True",
+            StringComparison.OrdinalIgnoreCase);
+
+        string producerKey = DetermineCrashProducerKey(finding, evidence);
+
+        return new CrashFingerprint(
+            Finding: finding,
+            ExceptionType: exceptionType,
+            RawServerException: rawServerEx,
+            TopAppFrame: topAppFrame,
+            TraceId: traceId,
+            ErrorCode: errorCode,
+            PrimaryTriggerField: primaryTriggerField,
+            Field: field,
+            CausalAttribution: causalAttribution,
+            LeaksStackTrace: leaksStackTrace,
+            ProducerKey: producerKey);
+    }
+
+    private static bool ContradictsCrashRootCause(CrashFingerprint a, CrashFingerprint b)
+    {
+        // Distinct exception types on the same endpoint represent genuinely distinct bugs.
+        if (!string.IsNullOrWhiteSpace(a.ExceptionType)
+            && !string.IsNullOrWhiteSpace(b.ExceptionType)
+            && !string.Equals(a.ExceptionType, b.ExceptionType, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Distinct TopAppFrame locations represent genuinely distinct crash sites.
+        if (!string.IsNullOrWhiteSpace(a.TopAppFrame)
+            && !string.IsNullOrWhiteSpace(b.TopAppFrame)
+            && !string.Equals(a.TopAppFrame, b.TopAppFrame, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Distinct JSON ErrorCodes without a shared ExceptionType or TopAppFrame represent distinct failures.
+        bool sharesExOrFrame =
+            (!string.IsNullOrWhiteSpace(a.ExceptionType)
+                && string.Equals(a.ExceptionType, b.ExceptionType, StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrWhiteSpace(a.TopAppFrame)
+                && string.Equals(a.TopAppFrame, b.TopAppFrame, StringComparison.OrdinalIgnoreCase));
+
+        if (!sharesExOrFrame
+            && !string.IsNullOrWhiteSpace(a.ErrorCode)
+            && !string.IsNullOrWhiteSpace(b.ErrorCode)
+            && !string.Equals(a.ErrorCode, b.ErrorCode, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Two MSEC003 findings from ValidationCoverageRunner on distinct target fields without a proven shared
+        // ExceptionType / TopAppFrame / ErrorCode should not be collapsed together.
+        if (string.Equals(a.Finding.RuleId, MSecurityRuleIds.MSEC003, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(b.Finding.RuleId, MSecurityRuleIds.MSEC003, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(a.Finding.LocationMember, b.Finding.LocationMember, StringComparison.OrdinalIgnoreCase)
+            && !sharesExOrFrame
+            && (string.IsNullOrWhiteSpace(a.ErrorCode)
+                || !string.Equals(a.ErrorCode, b.ErrorCode, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool MatchesCrashRootCause(CrashFingerprint a, CrashFingerprint b)
+    {
+        // 1. Same normalized ExceptionType on the same EndpointId.
+        if (!string.IsNullOrWhiteSpace(a.ExceptionType)
+            && string.Equals(a.ExceptionType, b.ExceptionType, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // 2. Same TopAppFrame on the same EndpointId.
+        if (!string.IsNullOrWhiteSpace(a.TopAppFrame)
+            && string.Equals(a.TopAppFrame, b.TopAppFrame, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // 3. ExceptionType stem matches ErrorCode (e.g. ServerException=FormatException <-> ErrorCode=DEV:Format).
+        if (ExceptionMatchesErrorCode(a.ExceptionType, b.ErrorCode)
+            || ExceptionMatchesErrorCode(b.ExceptionType, a.ErrorCode))
+        {
+            return true;
+        }
+
+        // 4. Same ErrorCode on the same EndpointId.
+        if (!string.IsNullOrWhiteSpace(a.ErrorCode)
+            && string.Equals(a.ErrorCode, b.ErrorCode, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // 5. Cross-rule or cross-module runtime crashes on the same EndpointId with no contradicting
+        // ExceptionType, TopAppFrame, or ErrorCode (e.g. one side lacks ServerException metadata).
+        if (!string.Equals(a.ProducerKey, b.ProducerKey, StringComparison.OrdinalIgnoreCase)
+            && (string.IsNullOrWhiteSpace(a.ExceptionType) || string.IsNullOrWhiteSpace(b.ExceptionType)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool ExceptionMatchesErrorCode(string? exceptionType, string? errorCode)
+    {
+        if (string.IsNullOrWhiteSpace(exceptionType) || string.IsNullOrWhiteSpace(errorCode))
+        {
+            return false;
+        }
+
+        string stem = exceptionType.EndsWith("Exception", StringComparison.OrdinalIgnoreCase)
+            ? exceptionType[..^"Exception".Length]
+            : exceptionType;
+
+        if (stem.Length < 4)
+        {
+            return false;
+        }
+
+        string[] tokens = errorCode.Split(
+            [':', '.', '_', '-', '/', ' '],
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        foreach (string token in tokens)
+        {
+            if (string.Equals(token, stem, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(token, exceptionType, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static int ComputeCanonicalWinnerScore(CrashFingerprint fp)
+    {
+        int score = 0;
+
+        bool hasVerifiedSingleField = !string.IsNullOrWhiteSpace(fp.PrimaryTriggerField)
+            || string.Equals(fp.CausalAttribution, "VerifiedByBaselineAblation", StringComparison.OrdinalIgnoreCase);
+        if (hasVerifiedSingleField)
+        {
+            score += 100;
+        }
+
+        bool isSingleConcreteField = !string.IsNullOrWhiteSpace(fp.Field)
+            && !string.Equals(fp.Field, "BaselinePayload", StringComparison.OrdinalIgnoreCase)
+            && !fp.Field.Contains('+', StringComparison.Ordinal);
+        if (isSingleConcreteField)
+        {
+            score += 30;
+        }
+
+        if (string.Equals(fp.Finding.RuleId, MSecurityRuleIds.MSEC003, StringComparison.OrdinalIgnoreCase)
+            && isSingleConcreteField)
+        {
+            score += 25;
+        }
+
+        if (!string.IsNullOrWhiteSpace(fp.TopAppFrame))
+        {
+            score += 15;
+        }
+
+        if (!string.IsNullOrWhiteSpace(fp.RawServerException))
+        {
+            score += 10;
+        }
+
+        if (!string.IsNullOrWhiteSpace(fp.TraceId))
+        {
+            score += 5;
+        }
+
+        if (fp.LeaksStackTrace)
+        {
+            score += 4;
+        }
+
+        score += (int)fp.Finding.Severity;
+        return score;
+    }
+
+    private static void MergeForensicEvidenceIntoWinner(
+        MSecurityFinding winner,
+        CrashFingerprint winnerFp,
+        List<CrashFingerprint> mergedOthers)
+    {
+        List<string> appendedParts = [];
+
+        foreach (CrashFingerprint other in mergedOthers)
+        {
+            if (other.Finding.Severity > winner.Severity)
+            {
+                winner.Severity = other.Finding.Severity;
+            }
+
+            if (other.LeaksStackTrace && !winnerFp.LeaksStackTrace)
+            {
+                winner.CweId = "CWE-209";
+                if (!(winner.Evidence?.Contains("LeakedStackTrace=True", StringComparison.OrdinalIgnoreCase) ?? false))
+                {
+                    appendedParts.Add("LeakedStackTrace=True");
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(winnerFp.RawServerException))
+        {
+            string? bestEx = mergedOthers
+                .Select(static o => o.RawServerException)
+                .FirstOrDefault(static s => !string.IsNullOrWhiteSpace(s));
+            if (!string.IsNullOrWhiteSpace(bestEx))
+            {
+                appendedParts.Add($"ServerException={bestEx}");
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(winnerFp.TopAppFrame))
+        {
+            string? bestFrame = mergedOthers
+                .Select(static o => o.TopAppFrame)
+                .FirstOrDefault(static s => !string.IsNullOrWhiteSpace(s));
+            if (!string.IsNullOrWhiteSpace(bestFrame))
+            {
+                appendedParts.Add($"TopAppFrame={bestFrame}");
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(winnerFp.TraceId))
+        {
+            string? bestTrace = mergedOthers
+                .Select(static o => o.TraceId)
+                .FirstOrDefault(static s => !string.IsNullOrWhiteSpace(s));
+            if (!string.IsNullOrWhiteSpace(bestTrace))
+            {
+                appendedParts.Add($"TraceId={bestTrace}");
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(winnerFp.CausalAttribution))
+        {
+            CrashFingerprint? verifiedOther = mergedOthers.FirstOrDefault(static o =>
+                string.Equals(o.CausalAttribution, "VerifiedByBaselineAblation", StringComparison.OrdinalIgnoreCase));
+            if (verifiedOther is not null)
+            {
+                appendedParts.Add($"CausalAttribution={verifiedOther.CausalAttribution}");
+                if (string.IsNullOrWhiteSpace(winnerFp.Field)
+                    && !string.IsNullOrWhiteSpace(verifiedOther.Field))
+                {
+                    appendedParts.Add($"Field={verifiedOther.Field}");
+                }
+            }
+        }
+
+        List<string> alsoTriggeredBy = mergedOthers
+            .Select(static o => o.Finding.RuleId)
+            .Where(static r => !string.IsNullOrWhiteSpace(r))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(static r => r, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (alsoTriggeredBy.Count > 0)
+        {
+            appendedParts.Add($"AlsoTriggeredBy=[{string.Join(",", alsoTriggeredBy)}]");
+        }
+
+        if (appendedParts.Count > 0)
+        {
+            string mergedSegment = string.Join("; ", appendedParts);
+            winner.Evidence = string.IsNullOrWhiteSpace(winner.Evidence)
+                ? mergedSegment
+                : $"{winner.Evidence}; {mergedSegment}";
+        }
+    }
+
+    private static string DetermineCrashProducerKey(MSecurityFinding finding, string evidence)
+    {
+        if (string.Equals(finding.RuleId, MSecurityRuleIds.MSEC003, StringComparison.OrdinalIgnoreCase))
+        {
+            return "MSEC003:ValidationCoverageRunner";
+        }
+
+        if (evidence.Contains("SeedKind=", StringComparison.OrdinalIgnoreCase))
+        {
+            return "MSEC307:BranchGuidedFuzz";
+        }
+
+        if (evidence.Contains("HitBranches=", StringComparison.OrdinalIgnoreCase)
+            || evidence.Contains("UniqueEdges=", StringComparison.OrdinalIgnoreCase))
+        {
+            return "MSEC307:CoverageGuidedFuzz";
+        }
+
+        return $"{finding.RuleId}:{finding.LocationType}";
+    }
+
+    private static string? ExtractShortExceptionName(string? rawException)
+    {
+        if (string.IsNullOrWhiteSpace(rawException))
+        {
+            return null;
+        }
+
+        string trimmed = rawException.Trim();
+        int sepIdx = trimmed.IndexOfAny([':', ' ', ';', '\r', '\n']);
+        string token = (sepIdx >= 0 ? trimmed[..sepIdx] : trimmed).Trim();
+        int dotIdx = token.LastIndexOf('.');
+        string shortName = dotIdx >= 0 ? token[(dotIdx + 1)..] : token;
+        return string.IsNullOrWhiteSpace(shortName) ? null : shortName;
+    }
+
+    private static string? ExtractNormalizedErrorCode(string evidence)
+    {
+        if (string.IsNullOrWhiteSpace(evidence))
+        {
+            return null;
+        }
+
+        Match match = JsonErrorCodeRegex.Match(evidence);
+        if (match.Success)
+        {
+            string code = match.Groups["code"].Value.Trim();
+            return string.IsNullOrWhiteSpace(code) ? null : code;
+        }
+
+        return null;
+    }
+
+    private sealed record CrashFingerprint(
+        MSecurityFinding Finding,
+        string? ExceptionType,
+        string? RawServerException,
+        string? TopAppFrame,
+        string? TraceId,
+        string? ErrorCode,
+        string? PrimaryTriggerField,
+        string? Field,
+        string? CausalAttribution,
+        bool LeaksStackTrace,
+        string ProducerKey);
 
     private static string? ExtractEvidenceValue(string? evidence, string keyPrefix)
     {

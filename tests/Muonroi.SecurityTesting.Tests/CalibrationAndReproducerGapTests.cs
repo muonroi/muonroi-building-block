@@ -461,7 +461,7 @@ public sealed class CalibrationAndReproducerGapTests
         report.Findings.Should().Contain(f =>
             f.RuleId == MSecurityRuleIds.MSEC307
             && f.EndpointId == "GET /api/v1/calibration/anon-crash"
-            && f.Severity == MSecuritySeverity.High);
+            && f.Severity == MSecuritySeverity.Medium);
 
         report.Findings.Should().Contain(f =>
             f.RuleId == MSecurityRuleIds.MSEC307
@@ -506,7 +506,7 @@ public sealed class CalibrationAndReproducerGapTests
         report.Findings.Should().Contain(f =>
             f.RuleId == MSecurityRuleIds.MSEC307
             && f.EndpointId == "GET /api/v1/calibration/anon-crash"
-            && f.Severity == MSecuritySeverity.High);
+            && f.Severity == MSecuritySeverity.Medium);
 
         report.Findings.Should().Contain(f =>
             f.RuleId == MSecurityRuleIds.MSEC307

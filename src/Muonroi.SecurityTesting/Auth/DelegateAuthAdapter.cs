@@ -52,6 +52,12 @@ public sealed class DelegateAuthAdapter : ISecurityAuthAdapter
     /// <inheritdoc />
     public string SchemeName { get; }
 
+    /// <summary>
+    /// Gets or initializes an optional callback invoked when dynamic session-canary detection observes
+    /// that a mutating probe (for example logout/revoke) invalidated the owner session.
+    /// </summary>
+    public Func<IServiceProvider, CancellationToken, Task<bool>>? OwnerSessionRecoveryAsync { get; init; }
+
     /// <inheritdoc />
     public bool SupportsPersona(SecurityPersonaDescriptor persona)
         => _supportsPersona is null || _supportsPersona(persona);
@@ -63,6 +69,17 @@ public sealed class DelegateAuthAdapter : ISecurityAuthAdapter
     {
         ArgumentNullException.ThrowIfNull(request);
         return _authenticateAsync(request, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public Task<bool> TryRecoverOwnerSessionAsync(
+        IServiceProvider hostServices,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(hostServices);
+        return OwnerSessionRecoveryAsync is not null
+            ? OwnerSessionRecoveryAsync(hostServices, cancellationToken)
+            : Task.FromResult(false);
     }
 
     private static Func<SecurityPersonaAuthRequest, CancellationToken, Task<SecurityAuthEnvelope>> CreateAsyncDelegate(

@@ -257,4 +257,15 @@ public interface ISecurityAuthAdapter
     Task<SecurityAuthEnvelope> AuthenticateAsync(
         SecurityPersonaAuthRequest request,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Attempts to re-establish or refresh the <see cref="SecurityPersonaDescriptor.AuthorizedOwner"/> session
+    /// after a session-terminating endpoint (for example logout or session invalidation) revoked it during probing.
+    /// </summary>
+    /// <param name="hostServices">The target in-process host <see cref="IServiceProvider"/>.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns><see langword="true"/> when the owner session was recovered; otherwise <see langword="false"/>.</returns>
+    Task<bool> TryRecoverOwnerSessionAsync(
+        IServiceProvider hostServices,
+        CancellationToken cancellationToken = default) => Task.FromResult(false);
 }

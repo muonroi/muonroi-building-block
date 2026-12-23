@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Muonroi.SecurityTesting.Options;
+using Muonroi.SecurityTesting.Runtime;
 
 namespace Muonroi.SecurityTesting.Simulation;
 
@@ -24,10 +25,20 @@ public sealed class BranchGuidedFuzzSimulationModule(
         "System.NullReferenceException",
         "System.InvalidOperationException",
         "System.ArgumentException",
+        "System.FormatException",
         "System.DivideByZeroException",
         "System.IndexOutOfRangeException",
         "StackTrace",
         "Microsoft.AspNetCore."
+    ];
+
+    private static readonly string[] DefaultAblationCandidates =
+    [
+        "dGVzdA==",
+        "11111111-1111-1111-1111-111111111111",
+        "{}",
+        "1",
+        string.Empty
     ];
 
     private readonly IlBranchSeedExtractor _extractor = new();
@@ -97,7 +108,10 @@ public sealed class BranchGuidedFuzzSimulationModule(
                 continue;
             }
 
-            IReadOnlyList<BranchProbePlan> plans = BuildProbePlans(endpoint, corpus, maxPerEndpoint);
+            (IReadOnlyList<BranchProbePlan> plans, BaselineBodyContext? baselineContext) =
+                BuildProbePlans(endpoint, corpus, maxPerEndpoint);
+            BaselineProbeOutcome? cachedBaselineOutcome = null;
+
             foreach (BranchProbePlan plan in plans)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -221,12 +235,41 @@ public sealed class BranchGuidedFuzzSimulationModule(
                                 ? MSecuritySeverity.Low
                                 : isDownstreamMethodUnimplemented
                                     ? MSecuritySeverity.Medium
-                                    : (leaksTrace || endpoint.EndpointAuth.HasAllowAnonymous)
+                                    : leaksTrace
                                         ? MSecuritySeverity.High
                                         : MSecuritySeverity.Medium;
 
+                        string attributedField = plan.TargetField;
+                        string attributedSeedValue = plan.SeedValue;
+                        string? causalAttribution = null;
+
+                        if (string.Equals(cause, "ApplicationUnhandledError", StringComparison.Ordinal)
+                            && plan.JsonBody is not null
+                            && baselineContext is not null)
+                        {
+                            (CausalAttributionResult attribution, BaselineProbeOutcome baselineOutcome, int extraProbes) =
+                                await ResolveCausalAttributionAsync(
+                                        context,
+                                        endpoint,
+                                        baselineContext,
+                                        cachedBaselineOutcome,
+                                        plan,
+                                        statusCode,
+                                        exceptionTypeName: null,
+                                        responseBody,
+                                        probeDiagnostics,
+                                        effectiveLogger,
+                                        cancellationToken)
+                                    .ConfigureAwait(false);
+                            cachedBaselineOutcome = baselineOutcome;
+                            probesExecuted += extraProbes;
+                            attributedField = attribution.TargetField;
+                            attributedSeedValue = attribution.SeedValue;
+                            causalAttribution = attribution.AttributionTag;
+                        }
+
                         string message = isDownstreamSandboxFault
-                            ? $"{endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as HTTP {statusCode} instead of 502 Bad Gateway / 503 Service Unavailable (seed {plan.TargetField}='{plan.SeedValue}')."
+                            ? $"{endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as HTTP {statusCode} instead of 502 Bad Gateway / 503 Service Unavailable (seed {attributedField}='{attributedSeedValue}')."
                             : isDownstreamMethodUnimplemented
                                 ? $"{endpoint.EndpointId}: Downstream gRPC method is unimplemented (StatusCode=Unimplemented), causing HTTP {statusCode} instead of 501/503."
                                 : isVirtualDownstreamArtifact
@@ -237,13 +280,16 @@ public sealed class BranchGuidedFuzzSimulationModule(
                                             ? $"{endpoint.EndpointId}: database schema provisioning gap — missing object '{missingLabel}' caused HTTP {statusCode} (environment/migration gap, not an input-validation or security defect)."
                                             : isServiceRegistrationGap
                                                 ? $"{endpoint.EndpointId}: DI/module service registration gap — missing service '{missingServiceLabel}'{disabledFlagsClause} caused HTTP {statusCode} (configuration/module-mode defect, not an input-validation crash)."
-                                                : $"{endpoint.EndpointId}: IL branch-seeded payload ({plan.TargetField}='{plan.SeedValue}') reached an internal code branch that threw HTTP {statusCode}" +
+                                                : $"{endpoint.EndpointId}: IL branch-seeded payload ({attributedField}='{attributedSeedValue}') reached an internal code branch that threw HTTP {statusCode}" +
                                                   (leaksTrace ? " and exposed a raw stack trace." : ".");
 
                         string schemaSegment = isSchemaGap ? $"; MissingObject={missingLabel}" : string.Empty;
                         string diGapSegment = isServiceRegistrationGap
                             ? $"; MissingService={missingServiceLabel}{(string.IsNullOrWhiteSpace(disabledConfigFlags) ? string.Empty : $"; DisabledConfigFlags={disabledConfigFlags}")}"
                             : string.Empty;
+                        string causalSegment = string.IsNullOrWhiteSpace(causalAttribution)
+                            ? string.Empty
+                            : $"; CausalAttribution={causalAttribution}";
 
                         findings.Add(new MSecurityFinding
                         {
@@ -254,10 +300,10 @@ public sealed class BranchGuidedFuzzSimulationModule(
                             CweId = leaksTrace ? "CWE-209" : "CWE-755",
                             EndpointId = endpoint.EndpointId,
                             LocationType = endpoint.Transport.ControllerTypeName ?? nameof(BranchGuidedFuzzSimulationModule),
-                            LocationMember = endpoint.Transport.ActionMethodName ?? plan.TargetField,
+                            LocationMember = endpoint.Transport.ActionMethodName ?? attributedField,
                             Message = message,
                             Evidence =
-                                $"ProbeId={probeId}; ProbeUrl={plan.Url}; Cause={cause}{schemaSegment}{diGapSegment}; Field={plan.TargetField}; SeedValue={plan.SeedValue}; SeedKind={plan.SeedKind}; InspectedIlMethods={corpus.InspectedMethodCount}; Status=HTTP {statusCode}; LeakedStackTrace={leaksTrace}{exceptionSegment}",
+                                $"ProbeId={probeId}; ProbeUrl={plan.Url}; Cause={cause}{schemaSegment}{diGapSegment}; Field={attributedField}; SeedValue={attributedSeedValue}; SeedKind={plan.SeedKind}{causalSegment}; InspectedIlMethods={corpus.InspectedMethodCount}; Status=HTTP {statusCode}; LeakedStackTrace={leaksTrace}{exceptionSegment}",
                             IsRuntimeFinding = true,
                             IsSuppressedByBaseline = false
                         });
@@ -339,6 +385,39 @@ public sealed class BranchGuidedFuzzSimulationModule(
                                             ? "ServiceRegistrationGap"
                                             : "ApplicationUnhandledError";
 
+                        string attributedField = plan.TargetField;
+                        string attributedSeedValue = plan.SeedValue;
+                        string? causalAttribution = null;
+
+                        if (string.Equals(cause, "ApplicationUnhandledError", StringComparison.Ordinal)
+                            && plan.JsonBody is not null
+                            && baselineContext is not null)
+                        {
+                            (CausalAttributionResult attribution, BaselineProbeOutcome baselineOutcome, int extraProbes) =
+                                await ResolveCausalAttributionAsync(
+                                        context,
+                                        endpoint,
+                                        baselineContext,
+                                        cachedBaselineOutcome,
+                                        plan,
+                                        statusCode: 500,
+                                        exceptionTypeName: ex.GetType().Name,
+                                        responseBody: ex.Message,
+                                        probeDiagnostics: $"ServerException={ex.GetType().Name}: {ex.Message}",
+                                        effectiveLogger,
+                                        cancellationToken)
+                                    .ConfigureAwait(false);
+                            cachedBaselineOutcome = baselineOutcome;
+                            probesExecuted += extraProbes;
+                            attributedField = attribution.TargetField;
+                            attributedSeedValue = attribution.SeedValue;
+                            causalAttribution = attribution.AttributionTag;
+                        }
+
+                        string causalSegment = string.IsNullOrWhiteSpace(causalAttribution)
+                            ? string.Empty
+                            : $"; CausalAttribution={causalAttribution}";
+
                         findings.Add(new MSecurityFinding
                         {
                             RuleId = MSecurityRuleIds.MSEC307,
@@ -356,7 +435,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
                             CweId = "CWE-755",
                             EndpointId = endpoint.EndpointId,
                             LocationType = endpoint.Transport.ControllerTypeName ?? nameof(BranchGuidedFuzzSimulationModule),
-                            LocationMember = endpoint.Transport.ActionMethodName ?? plan.TargetField,
+                            LocationMember = endpoint.Transport.ActionMethodName ?? attributedField,
                             Message = isDownstreamMethodUnimplemented
                                 ? $"{endpoint.EndpointId}: Downstream gRPC method is unimplemented (StatusCode=Unimplemented), causing HTTP 500 instead of 501/503."
                                 : isVirtualDownstreamArtifact
@@ -367,9 +446,9 @@ public sealed class BranchGuidedFuzzSimulationModule(
                                             ? $"{endpoint.EndpointId}: database schema provisioning gap — missing object '{missingLabel}' ({ex.GetType().Name})."
                                             : isServiceRegistrationGap
                                                 ? $"{endpoint.EndpointId}: DI/module service registration gap — missing service '{missingServiceLabel}'{disabledFlagsClause} ({ex.GetType().Name}; configuration/module-mode defect, not an input-validation crash)."
-                                                : $"{endpoint.EndpointId}: IL branch-seeded payload ({plan.TargetField}='{plan.SeedValue}') caused an unhandled server exception ({ex.GetType().Name}).",
+                                                : $"{endpoint.EndpointId}: IL branch-seeded payload ({attributedField}='{attributedSeedValue}') caused an unhandled server exception ({ex.GetType().Name}).",
                             Evidence =
-                                $"ProbeUrl={plan.Url}; Cause={cause}{(isSchemaGap ? $"; MissingObject={missingLabel}" : string.Empty)}{diGapSegment}; Field={plan.TargetField}; SeedValue={plan.SeedValue}; SeedKind={plan.SeedKind}; Exception={ex.GetType().FullName}: {ex.Message}",
+                                $"ProbeUrl={plan.Url}; Cause={cause}{(isSchemaGap ? $"; MissingObject={missingLabel}" : string.Empty)}{diGapSegment}; Field={attributedField}; SeedValue={attributedSeedValue}; SeedKind={plan.SeedKind}{causalSegment}; Exception={ex.GetType().FullName}: {ex.Message}",
                             IsRuntimeFinding = true,
                             IsSuppressedByBaseline = false
                         });
@@ -391,12 +470,13 @@ public sealed class BranchGuidedFuzzSimulationModule(
         };
     }
 
-    private static IReadOnlyList<BranchProbePlan> BuildProbePlans(
+    private static (IReadOnlyList<BranchProbePlan> Plans, BaselineBodyContext? BaselineContext) BuildProbePlans(
         MApiSecurityEndpointNode endpoint,
         EndpointBranchSeedCorpus corpus,
         int maxPerEndpoint)
     {
         List<BranchProbePlan> plans = [];
+        BaselineBodyContext? baselineContext = null;
         string baseUrl = MaterializeRoute(endpoint.Transport.RouteTemplate);
         string verb = (endpoint.Transport.HttpMethod ?? "GET").Trim().ToUpperInvariant();
         bool supportsBody = verb is "POST" or "PUT" or "PATCH";
@@ -480,6 +560,17 @@ public sealed class BranchGuidedFuzzSimulationModule(
                     .ToArray();
 
                 JsonObject baseline = BuildBaselineJsonObject(writableProps, endpoint.ValidationAndStorage.FieldConstraints);
+                List<(string PropertyName, string JsonKey)> stringFields = [];
+                foreach (PropertyInfo prop in writableProps)
+                {
+                    Type unwrappedProp = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+                    if (unwrappedProp == typeof(string))
+                    {
+                        stringFields.Add((prop.Name, ToCamelCase(prop.Name)));
+                    }
+                }
+
+                baselineContext = new BaselineBodyContext(baseUrl, baseline, stringFields);
 
                 foreach (PropertyInfo prop in writableProps)
                 {
@@ -565,7 +656,238 @@ public sealed class BranchGuidedFuzzSimulationModule(
             }
         }
 
-        return plans;
+        return (plans, baselineContext);
+    }
+
+    private static async Task<(CausalAttributionResult Attribution, BaselineProbeOutcome BaselineOutcome, int ExtraProbes)>
+        ResolveCausalAttributionAsync(
+            SecurityScenarioContext context,
+            MApiSecurityEndpointNode endpoint,
+            BaselineBodyContext baselineContext,
+            BaselineProbeOutcome? cachedBaseline,
+            BranchProbePlan plan,
+            int statusCode,
+            string? exceptionTypeName,
+            string responseBody,
+            string? probeDiagnostics,
+            ILogger logger,
+            CancellationToken cancellationToken)
+    {
+        int extraProbes = 0;
+        BaselineProbeOutcome baselineOutcome;
+
+        if (cachedBaseline is not null)
+        {
+            baselineOutcome = cachedBaseline;
+        }
+        else
+        {
+            baselineOutcome = await ProbeUnmutatedBaselineAsync(
+                    context,
+                    endpoint,
+                    baselineContext,
+                    logger,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            extraProbes++;
+        }
+
+        if (!baselineOutcome.Crashed)
+        {
+            return (new CausalAttributionResult(plan.TargetField, plan.SeedValue, null), baselineOutcome, extraProbes);
+        }
+
+        string? probeExType = ExtractExceptionShortName(probeDiagnostics, exceptionTypeName);
+        string? baselineExType = ExtractExceptionShortName(baselineOutcome.Diagnostics, baselineOutcome.ExceptionTypeName);
+        string probeSig = ValidationCoverageRunner.ComputeFailureSignature(statusCode, probeExType, responseBody, logger);
+        string baselineSig = ValidationCoverageRunner.ComputeFailureSignature(
+            baselineOutcome.StatusCode,
+            baselineExType,
+            baselineOutcome.ResponseBody,
+            logger);
+
+        bool sameRootCause = (!string.IsNullOrWhiteSpace(probeExType) && !string.IsNullOrWhiteSpace(baselineExType))
+            ? string.Equals(probeExType, baselineExType, StringComparison.OrdinalIgnoreCase)
+            : string.Equals(probeSig, baselineSig, StringComparison.OrdinalIgnoreCase);
+
+        if (!sameRootCause)
+        {
+            return (new CausalAttributionResult(plan.TargetField, plan.SeedValue, null), baselineOutcome, extraProbes);
+        }
+
+        // Unmutated baseline itself crashed with the same root cause — do NOT blame an unrelated mutated field.
+        // Run fast generic single-field ablation over the baseline's string fields to isolate the true causal field.
+        string[] candidates = OrderAblationCandidates(probeDiagnostics, responseBody);
+        foreach ((string propertyName, string jsonKey) in baselineContext.StringFields)
+        {
+            string originalValue = baselineContext.BaselineJson[jsonKey]?.ToString() ?? "valid-sample-value";
+            foreach (string candidate in candidates)
+            {
+                if (string.Equals(originalValue, candidate, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                JsonObject ablated = CloneJsonObject(baselineContext.BaselineJson);
+                ablated[jsonKey] = candidate;
+                BranchProbePlan ablationPlan = new(
+                    baselineContext.BaseUrl,
+                    ablated.ToJsonString(),
+                    propertyName,
+                    candidate,
+                    "BaselineAblation");
+
+                extraProbes++;
+                try
+                {
+                    using HttpRequestMessage ablationRequest = await BuildRequestAsync(
+                            context,
+                            endpoint,
+                            ablationPlan,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    using HttpResponseMessage ablationResponse = await context.Client
+                        .SendAsync(ablationRequest, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if ((int)ablationResponse.StatusCode < 500)
+                    {
+                        logger.LogInformation(
+                            "[BranchGuidedFuzzSimulationModule] Baseline ablation on {EndpointId} isolated causal field '{Field}' (substituting '{Candidate}' resolved HTTP 5xx; suppressed misattribution to '{OriginalField}').",
+                            endpoint.EndpointId,
+                            propertyName,
+                            candidate,
+                            plan.TargetField);
+                        return (
+                            new CausalAttributionResult(propertyName, originalValue, "VerifiedByBaselineAblation"),
+                            baselineOutcome,
+                            extraProbes);
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogDebug(
+                        ex,
+                        "[BranchGuidedFuzzSimulationModule] Ablation candidate for {EndpointId} field '{Field}' still threw {ExceptionType}: {Message}",
+                        endpoint.EndpointId,
+                        propertyName,
+                        ex.GetType().Name,
+                        ex.Message);
+                }
+            }
+        }
+
+        logger.LogInformation(
+            "[BranchGuidedFuzzSimulationModule] Unmutated baseline on {EndpointId} crashed with the same signature and ablation did not isolate a single field; attributing to BaselinePayload instead of '{OriginalField}'.",
+            endpoint.EndpointId,
+            plan.TargetField);
+
+        return (
+            new CausalAttributionResult("BaselinePayload", "(unmutated-baseline)", "UnmutatedBaselineCrashed"),
+            baselineOutcome,
+            extraProbes);
+    }
+
+    private static async Task<BaselineProbeOutcome> ProbeUnmutatedBaselineAsync(
+        SecurityScenarioContext context,
+        MApiSecurityEndpointNode endpoint,
+        BaselineBodyContext baselineContext,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        string baselineProbeId = MiddlewareLifecycleProbe.CreateProbeId();
+        BranchProbePlan baselinePlan = new(
+            baselineContext.BaseUrl,
+            baselineContext.BaselineJson.ToJsonString(),
+            "BaselinePayload",
+            "(unmutated-baseline)",
+            "Baseline");
+
+        try
+        {
+            using HttpRequestMessage baselineRequest = await BuildRequestAsync(
+                    context,
+                    endpoint,
+                    baselinePlan,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            baselineRequest.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, baselineProbeId);
+
+            using HttpResponseMessage response = await context.Client
+                .SendAsync(baselineRequest, cancellationToken)
+                .ConfigureAwait(false);
+            int statusCode = (int)response.StatusCode;
+            string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            string? diagnostics = statusCode >= 500
+                ? MiddlewareLifecycleProbe.TryFindProbeException(context.HostContext, baselineProbeId)
+                : null;
+            return new BaselineProbeOutcome(statusCode >= 500, statusCode, null, body, diagnostics);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[BranchGuidedFuzzSimulationModule] Unmutated baseline probe threw {ExceptionType} on {EndpointId}: {Message}",
+                ex.GetType().Name,
+                endpoint.EndpointId,
+                ex.Message);
+            string? diagnostics = MiddlewareLifecycleProbe.TryFindProbeException(context.HostContext, baselineProbeId)
+                ?? $"ServerException={ex.GetType().Name}: {ex.Message}";
+            return new BaselineProbeOutcome(true, 500, ex.GetType().Name, ex.Message, diagnostics);
+        }
+    }
+
+    private static string[] OrderAblationCandidates(string? diagnostics, string? responseBody)
+    {
+        string combined = $"{diagnostics} {responseBody}";
+        if (combined.Contains("Guid", StringComparison.OrdinalIgnoreCase))
+        {
+            return ["11111111-1111-1111-1111-111111111111", "dGVzdA==", "{}", "1", string.Empty];
+        }
+
+        if (combined.Contains("Json", StringComparison.OrdinalIgnoreCase))
+        {
+            return ["{}", "dGVzdA==", "11111111-1111-1111-1111-111111111111", "1", string.Empty];
+        }
+
+        return DefaultAblationCandidates;
+    }
+
+    private static string? ExtractExceptionShortName(string? diagnostics, string? fallbackTypeName)
+    {
+        if (!string.IsNullOrWhiteSpace(diagnostics))
+        {
+            const string marker = "ServerException=";
+            int idx = diagnostics.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+            {
+                string rest = diagnostics[(idx + marker.Length)..].Trim();
+                int endIdx = rest.IndexOfAny([':', ';', '\r', '\n']);
+                string token = (endIdx >= 0 ? rest[..endIdx] : rest).Trim();
+                int dotIdx = token.LastIndexOf('.');
+                string shortName = dotIdx >= 0 ? token[(dotIdx + 1)..] : token;
+                if (!string.IsNullOrWhiteSpace(shortName))
+                {
+                    return shortName;
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(fallbackTypeName))
+        {
+            int dotIdx = fallbackTypeName.LastIndexOf('.');
+            return dotIdx >= 0 ? fallbackTypeName[(dotIdx + 1)..].Trim() : fallbackTypeName.Trim();
+        }
+
+        return null;
     }
 
     private static JsonObject BuildBaselineJsonObject(
@@ -744,4 +1066,21 @@ public sealed class BranchGuidedFuzzSimulationModule(
         string TargetField,
         string SeedValue,
         string SeedKind);
+
+    private sealed record BaselineBodyContext(
+        string BaseUrl,
+        JsonObject BaselineJson,
+        IReadOnlyList<(string PropertyName, string JsonKey)> StringFields);
+
+    private sealed record BaselineProbeOutcome(
+        bool Crashed,
+        int StatusCode,
+        string? ExceptionTypeName,
+        string ResponseBody,
+        string? Diagnostics);
+
+    private sealed record CausalAttributionResult(
+        string TargetField,
+        string SeedValue,
+        string? AttributionTag);
 }

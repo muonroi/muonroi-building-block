@@ -950,7 +950,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         string statusName = FormatGrpcStatusName(outcome.GrpcStatus);
         string statusPart = $"gRPC {statusName}({outcome.GrpcStatus?.ToString(CultureInfo.InvariantCulture) ?? "none"}) / HTTP {outcome.HttpStatusCode}";
 
-        if (!string.IsNullOrWhiteSpace(outcome.RootExceptionType))
+        if (!string.IsNullOrWhiteSpace(outcome.RootExceptionType)
+            && !string.Equals(outcome.RootExceptionType, "Unknown", StringComparison.Ordinal))
         {
             string scrubbedMsg = Truncate(SanitizeAndScrubExceptionMessage(outcome.RootExceptionMessage), 240);
             string msgPart = !string.IsNullOrWhiteSpace(scrubbedMsg) ? $": {scrubbedMsg}" : string.Empty;
@@ -1664,6 +1665,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
         applyHeaders?.Invoke(request);
 
+        using GrpcRootExceptionCaptureStore.CaptureScope interceptorScope = GrpcRootExceptionCaptureStore.BeginScope(probeId, grpcPath);
         using GrpcProbeFirstChanceScope firstChanceScope = new(probeId);
 
         try
@@ -1687,9 +1689,15 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 ? MiddlewareLifecycleProbe.TryFindProbeException(hostContext, probeId)
                 : null;
 
-            CapturedRootException? capturedRoot = isInternalOrServerError
-                ? firstChanceScope.TryGetBestRootException() ?? TryParseServerExceptionFallback(serverException)
-                : null;
+            CapturedRootException? capturedRoot = null;
+            if (isInternalOrServerError)
+            {
+                Exception? interceptorException = interceptorScope.TryGetCapturedException();
+                capturedRoot = (interceptorException is not null ? CaptureFromException(interceptorException) : null)
+                    ?? firstChanceScope.TryGetBestRootException()
+                    ?? TryParseServerExceptionFallback(serverException)
+                    ?? UnknownCapturedRootException;
+            }
 
             return new GrpcProbeOutcome(
                 HttpStatusCode: httpStatus,
@@ -1718,9 +1726,12 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 ex.Message);
             int outboundAfter = ScopedEfSqlAuditListener.GetOutboundHttpSnapshotCount(hostContext);
             string? serverException = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, probeId);
-            CapturedRootException? capturedRoot = firstChanceScope.TryGetBestRootException()
+            Exception? interceptorException = interceptorScope.TryGetCapturedException();
+            CapturedRootException capturedRoot = (interceptorException is not null ? CaptureFromException(interceptorException) : null)
+                ?? firstChanceScope.TryGetBestRootException()
                 ?? CaptureFromException(ex)
-                ?? TryParseServerExceptionFallback(serverException);
+                ?? TryParseServerExceptionFallback(serverException)
+                ?? UnknownCapturedRootException;
 
             return new GrpcProbeOutcome(
                 HttpStatusCode: 500,
@@ -1732,9 +1743,9 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 ReachedHandler: false,
                 TriggeredDownstreamHttpInSandbox: outboundAfter > outboundBefore,
                 ServerException: serverException,
-                RootExceptionType: capturedRoot?.RootExceptionType,
-                RootExceptionMessage: capturedRoot?.RootExceptionMessage,
-                TopAppFrame: capturedRoot?.TopAppFrame);
+                RootExceptionType: capturedRoot.RootExceptionType,
+                RootExceptionMessage: capturedRoot.RootExceptionMessage,
+                TopAppFrame: capturedRoot.TopAppFrame);
         }
     }
 
@@ -1843,40 +1854,18 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         return maxLen > 3 ? value[..(maxLen - 3)] + "..." : value[..maxLen];
     }
 
-    private static bool IsGrpcWrapperException(Exception ex)
-    {
-        Type exType = ex.GetType();
-        string fullName = exType.FullName ?? exType.Name;
-        return string.Equals(fullName, "Grpc.Core.RpcException", StringComparison.Ordinal)
-            || string.Equals(exType.Name, "RpcException", StringComparison.Ordinal);
-    }
+    private static readonly CapturedRootException UnknownCapturedRootException = new(
+        RootExceptionType: "Unknown",
+        RootExceptionMessage: string.Empty,
+        TopAppFrame: null);
 
-    private static Exception? UnwrapDeepestNonWrapperException(Exception ex)
-    {
-        Exception? deepest = null;
-        Exception? current = ex;
-        int depth = 0;
+    private static bool IsGrpcWrapperException(Exception ex) =>
+        GrpcRootExceptionCaptureStore.IsGrpcWrapperException(ex);
 
-        while (current is not null && depth++ < 16)
-        {
-            if (current is AggregateException agg && agg.InnerExceptions.Count > 0)
-            {
-                current = agg.InnerExceptions[0];
-                continue;
-            }
+    private static Exception? UnwrapDeepestNonWrapperException(Exception ex) =>
+        GrpcRootExceptionCaptureStore.UnwrapDeepestNonWrapperException(ex);
 
-            if (current is not OperationCanceledException && !IsGrpcWrapperException(current))
-            {
-                deepest = current;
-            }
-
-            current = current.InnerException;
-        }
-
-        return deepest;
-    }
-
-    private static CapturedRootException? CaptureFromException(Exception ex)
+    internal static CapturedRootException? CaptureFromException(Exception ex)
     {
         Exception? root = UnwrapDeepestNonWrapperException(ex);
         if (root is null)
@@ -1884,7 +1873,11 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             return null;
         }
 
-        string? topAppFrame = TryExtractTopAppFrameFromStackTrace(new StackTrace(root, fNeedFileInfo: true));
+        string? topAppFrame = TryExtractTopAppFrameFromStackTrace(new StackTrace(root, fNeedFileInfo: true))
+            ?? (!ReferenceEquals(root, ex)
+                ? TryExtractTopAppFrameFromStackTrace(new StackTrace(ex, fNeedFileInfo: true))
+                : null);
+
         return new CapturedRootException(
             RootExceptionType: root.GetType().FullName ?? root.GetType().Name,
             RootExceptionMessage: Truncate(SanitizeAndScrubExceptionMessage(root.Message), 240),
@@ -1898,20 +1891,58 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             return null;
         }
 
-        int colonIdx = serverException.IndexOf(": ", StringComparison.Ordinal);
+        string payload = serverException.Trim();
+
+        // MiddlewareLifecycleProbe.TryFindProbeException formats entries as
+        // "TraceId=<id>" or "TraceId=<id>; ServerException=<Type>: <Message>".
+        const string ServerExceptionPrefix = "ServerException=";
+        int serverExIdx = payload.IndexOf(ServerExceptionPrefix, StringComparison.OrdinalIgnoreCase);
+        if (serverExIdx >= 0)
+        {
+            payload = payload[(serverExIdx + ServerExceptionPrefix.Length)..].Trim();
+            int nextSepIdx = payload.IndexOf("; ", StringComparison.Ordinal);
+            if (nextSepIdx >= 0)
+            {
+                payload = payload[..nextSepIdx].Trim();
+            }
+        }
+        else if (payload.StartsWith("TraceId=", StringComparison.OrdinalIgnoreCase))
+        {
+            // Only a TraceId was recorded with no captured server exception.
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(payload))
+        {
+            return null;
+        }
+
+        string exType;
+        string exMsg;
+        int colonIdx = payload.IndexOf(": ", StringComparison.Ordinal);
         if (colonIdx > 0)
         {
-            string exType = serverException[..colonIdx].Trim();
-            string exMsg = serverException[(colonIdx + 2)..].Trim();
-            return new CapturedRootException(
-                RootExceptionType: exType,
-                RootExceptionMessage: Truncate(SanitizeAndScrubExceptionMessage(exMsg), 240),
-                TopAppFrame: null);
+            exType = payload[..colonIdx].Trim();
+            exMsg = payload[(colonIdx + 2)..].Trim();
+        }
+        else
+        {
+            exType = payload.Trim();
+            exMsg = string.Empty;
+        }
+
+        if (string.IsNullOrWhiteSpace(exType)
+            || exType.Contains('=', StringComparison.Ordinal)
+            || string.Equals(exType, "Grpc.Core.RpcException", StringComparison.Ordinal)
+            || exType.EndsWith(".RpcException", StringComparison.Ordinal)
+            || string.Equals(exType, "RpcException", StringComparison.Ordinal))
+        {
+            return null;
         }
 
         return new CapturedRootException(
-            RootExceptionType: serverException.Trim(),
-            RootExceptionMessage: string.Empty,
+            RootExceptionType: exType,
+            RootExceptionMessage: Truncate(SanitizeAndScrubExceptionMessage(exMsg), 240),
             TopAppFrame: null);
     }
 
@@ -1930,47 +1961,12 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
 
         foreach (StackFrame frame in frames)
         {
-            MethodBase? method = frame.GetMethod();
-            if (method is null)
+            if (!TryNormalizeStackFrame(frame, out string typeFullName, out string displayMethodName))
             {
                 continue;
             }
 
-            Type? declaringType = method.DeclaringType;
-            if (declaringType is null)
-            {
-                continue;
-            }
-
-            string displayMethodName = method.Name;
-            Type effectiveType = declaringType;
-
-            if (effectiveType.Name.StartsWith('<') && effectiveType.DeclaringType is { } outerType)
-            {
-                int endAngle = effectiveType.Name.IndexOf('>');
-                if (endAngle > 1)
-                {
-                    displayMethodName = effectiveType.Name[1..endAngle];
-                }
-
-                effectiveType = outerType;
-            }
-            else if (displayMethodName.StartsWith('<'))
-            {
-                int endAngle = displayMethodName.IndexOf('>');
-                if (endAngle > 1)
-                {
-                    displayMethodName = displayMethodName[1..endAngle];
-                }
-            }
-
-            while (effectiveType.Name.StartsWith("<>", StringComparison.Ordinal) && effectiveType.DeclaringType is { } parentType)
-            {
-                effectiveType = parentType;
-            }
-
-            string typeFullName = effectiveType.FullName ?? effectiveType.Name;
-            if (IsExcludedStackFrameNamespace(typeFullName))
+            if (IsExcludedStackFrameNamespace(typeFullName, displayMethodName))
             {
                 continue;
             }
@@ -1993,9 +1989,69 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         return null;
     }
 
-    private static bool IsExcludedStackFrameNamespace(string typeFullName)
+    private static bool TryNormalizeStackFrame(
+        StackFrame frame,
+        out string typeFullName,
+        out string displayMethodName)
+    {
+        typeFullName = string.Empty;
+        displayMethodName = string.Empty;
+
+        MethodBase? method = frame.GetMethod();
+        if (method is null)
+        {
+            return false;
+        }
+
+        Type? declaringType = method.DeclaringType;
+        if (declaringType is null)
+        {
+            return false;
+        }
+
+        displayMethodName = method.Name;
+        Type effectiveType = declaringType;
+
+        if (effectiveType.Name.StartsWith('<') && effectiveType.DeclaringType is { } outerType)
+        {
+            int endAngle = effectiveType.Name.IndexOf('>');
+            if (endAngle > 1)
+            {
+                displayMethodName = effectiveType.Name[1..endAngle];
+            }
+
+            effectiveType = outerType;
+        }
+        else if (displayMethodName.StartsWith('<'))
+        {
+            int endAngle = displayMethodName.IndexOf('>');
+            if (endAngle > 1)
+            {
+                displayMethodName = displayMethodName[1..endAngle];
+            }
+        }
+
+        while (effectiveType.Name.StartsWith("<>", StringComparison.Ordinal) && effectiveType.DeclaringType is { } parentType)
+        {
+            effectiveType = parentType;
+        }
+
+        typeFullName = effectiveType.FullName ?? effectiveType.Name;
+        return !string.IsNullOrWhiteSpace(typeFullName);
+    }
+
+    private static bool IsExcludedStackFrameNamespace(string typeFullName, string? methodName = null)
     {
         if (string.IsNullOrWhiteSpace(typeFullName))
+        {
+            return true;
+        }
+
+        // Always exclude logging, telemetry, masking, serializer, and gRPC interceptor infrastructure frames
+        // even inside test fixtures so TopAppFrame lands directly on the application service/handler method.
+        if (IsLoggingOrMaskingInfrastructureFrame(typeFullName, methodName)
+            || IsInterceptorInfrastructureType(typeFullName)
+            || IsSerializerLibraryNamespace(typeFullName))
         {
             return true;
         }
@@ -2016,12 +2072,139 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             || typeFullName.StartsWith("Internal.", StringComparison.Ordinal);
     }
 
-    private sealed record CapturedRootException(
+    private static bool IsLoggingOrMaskingInfrastructureFrame(string typeFullName, string? methodName)
+    {
+        string simpleTypeName = ExtractSimpleTypeName(typeFullName);
+
+        if (typeFullName.Contains(".Logging.", StringComparison.OrdinalIgnoreCase)
+            || typeFullName.EndsWith(".Logging", StringComparison.OrdinalIgnoreCase)
+            || typeFullName.Contains(".Telemetry.", StringComparison.OrdinalIgnoreCase)
+            || typeFullName.Contains(".Observability.", StringComparison.OrdinalIgnoreCase)
+            || typeFullName.StartsWith("Serilog.", StringComparison.Ordinal)
+            || typeFullName.StartsWith("NLog.", StringComparison.Ordinal)
+            || typeFullName.StartsWith("log4net.", StringComparison.OrdinalIgnoreCase)
+            || typeFullName.StartsWith("OpenTelemetry.", StringComparison.Ordinal)
+            || typeFullName.StartsWith("Sentry.", StringComparison.Ordinal)
+            || typeFullName.StartsWith("Datadog.", StringComparison.Ordinal)
+            || simpleTypeName.EndsWith("LogWriter", StringComparison.OrdinalIgnoreCase)
+            || simpleTypeName.EndsWith("LogArgumentResolver", StringComparison.OrdinalIgnoreCase)
+            || simpleTypeName.EndsWith("LogMasker", StringComparison.OrdinalIgnoreCase)
+            || simpleTypeName.EndsWith("LogFormatter", StringComparison.OrdinalIgnoreCase)
+            || simpleTypeName.EndsWith("LogEnricher", StringComparison.OrdinalIgnoreCase)
+            || simpleTypeName.EndsWith("DataMasker", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(methodName)
+            && (methodName.Contains("MaskJwt", StringComparison.OrdinalIgnoreCase)
+                || methodName.Contains("MaskSecret", StringComparison.OrdinalIgnoreCase)
+                || methodName.Contains("MaskSensitive", StringComparison.OrdinalIgnoreCase)
+                || methodName.Contains("LogException", StringComparison.OrdinalIgnoreCase)
+                || methodName.Contains("WriteLog", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsInterceptorInfrastructureType(string typeFullName)
+    {
+        string simpleTypeName = ExtractSimpleTypeName(typeFullName);
+        return simpleTypeName.EndsWith("Interceptor", StringComparison.Ordinal)
+            || simpleTypeName.StartsWith("GrpcRootExceptionCaptureInterceptor", StringComparison.Ordinal);
+    }
+
+    private static bool IsSerializerLibraryNamespace(string typeFullName)
+    {
+        return typeFullName.StartsWith("Newtonsoft.Json.", StringComparison.Ordinal)
+            || typeFullName.StartsWith("System.Text.Json.", StringComparison.Ordinal);
+    }
+
+    private static bool IsJsonSerializationException(Exception ex)
+    {
+        Type exType = ex.GetType();
+        string fullName = exType.FullName ?? exType.Name;
+        return ex is JsonException
+            || string.Equals(fullName, "Newtonsoft.Json.JsonReaderException", StringComparison.Ordinal)
+            || string.Equals(fullName, "Newtonsoft.Json.JsonSerializationException", StringComparison.Ordinal)
+            || string.Equals(fullName, "Newtonsoft.Json.JsonException", StringComparison.Ordinal)
+            || exType.Name.EndsWith("JsonReaderException", StringComparison.Ordinal)
+            || exType.Name.EndsWith("JsonException", StringComparison.Ordinal);
+    }
+
+    private static bool IsLoggingOrMaskingNoiseException(Exception root, StackTrace? throwSiteTrace)
+    {
+        if (throwSiteTrace is null)
+        {
+            return false;
+        }
+
+        StackFrame[]? frames = throwSiteTrace.GetFrames();
+        if (frames is null || frames.Length == 0)
+        {
+            return false;
+        }
+
+        bool isJsonEx = IsJsonSerializationException(root);
+        bool sawAppFrame = false;
+        int inspected = 0;
+
+        foreach (StackFrame frame in frames)
+        {
+            if (inspected++ >= 32)
+            {
+                break;
+            }
+
+            if (!TryNormalizeStackFrame(frame, out string typeFullName, out string displayMethodName))
+            {
+                continue;
+            }
+
+            // Skip observer / first-chance plumbing frames
+            if (typeFullName.StartsWith("Muonroi.SecurityTesting.", StringComparison.Ordinal)
+                && !typeFullName.StartsWith("Muonroi.SecurityTesting.Tests.", StringComparison.Ordinal)
+                && !typeFullName.StartsWith("Muonroi.SecurityTesting.Enterprise.Tests.", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (IsLoggingOrMaskingInfrastructureFrame(typeFullName, displayMethodName))
+            {
+                return true;
+            }
+
+            if (!IsExcludedStackFrameNamespace(typeFullName, displayMethodName))
+            {
+                // Reached a genuine application handler frame directly from the throw site without
+                // encountering any logging/telemetry/masking frame in between -> genuine app exception.
+                sawAppFrame = true;
+                return false;
+            }
+        }
+
+        // If a JSON serializer exception had zero application frames (pure framework/serializer noise), reject it.
+        return isJsonEx && !sawAppFrame;
+    }
+
+    private static string ExtractSimpleTypeName(string typeFullName)
+    {
+        int plusIdx = typeFullName.LastIndexOf('+');
+        int dotIdx = typeFullName.LastIndexOf('.');
+        int sepIdx = Math.Max(plusIdx, dotIdx);
+        return sepIdx >= 0 && sepIdx + 1 < typeFullName.Length
+            ? typeFullName[(sepIdx + 1)..]
+            : typeFullName;
+    }
+
+    internal sealed record CapturedRootException(
         string RootExceptionType,
         string RootExceptionMessage,
         string? TopAppFrame);
 
-    private sealed class GrpcProbeFirstChanceScope : IDisposable
+    internal sealed class GrpcProbeFirstChanceScope : IDisposable
     {
         private const int MaxCapturedCandidates = 32;
         private static readonly AsyncLocal<string?> ActiveProbeToken = new();
@@ -2063,18 +2246,20 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                     ? _candidates.Where(static c => c.FromLocalToken)
                     : _candidates;
 
-                CandidateEntry? bestWithFrame = null;
-                CandidateEntry? bestOverall = null;
+                // Prefer the FIRST handler/application exception with a TopAppFrame over later cleanup/finally exceptions.
+                CandidateEntry? firstWithFrame = null;
+                CandidateEntry? firstOverall = null;
                 foreach (CandidateEntry entry in pool)
                 {
-                    bestOverall = entry;
-                    if (!string.IsNullOrWhiteSpace(entry.TopAppFrame))
+                    firstOverall ??= entry;
+                    if (firstWithFrame is null && !string.IsNullOrWhiteSpace(entry.TopAppFrame))
                     {
-                        bestWithFrame = entry;
+                        firstWithFrame = entry;
+                        break;
                     }
                 }
 
-                CandidateEntry? chosen = bestWithFrame ?? bestOverall;
+                CandidateEntry? chosen = firstWithFrame ?? firstOverall;
                 return chosen is null
                     ? null
                     : new CapturedRootException(
@@ -2119,8 +2304,28 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                     return;
                 }
 
-                string? topAppFrame = TryExtractTopAppFrameFromStackTrace(new StackTrace(root, fNeedFileInfo: true))
-                    ?? TryExtractTopAppFrameFromStackTrace(new StackTrace(skipFrames: 1, fNeedFileInfo: true));
+                StackTrace rootStackTrace = new(root, fNeedFileInfo: true);
+                StackTrace liveThrowSiteTrace = new(skipFrames: 1, fNeedFileInfo: true);
+
+                // When falling back outside the exact AsyncLocal probe token (e.g., TestServer without
+                // PreserveExecutionContext), require a gRPC server frame on the live call stack so
+                // unrelated background threads or parallel HTTP tests can never bleed into this probe.
+                if (!fromLocalToken && !ContainsGrpcServerFrame(liveThrowSiteTrace))
+                {
+                    return;
+                }
+
+                // Filter out internally-swallowed logging/telemetry/masking/serializer noise exceptions.
+                // Prefer the complete live throw-site stack trace (a mid-unwind Exception.StackTrace inside
+                // a serializer catch/rethrow block does not yet contain the application caller frames).
+                StackTrace noiseCheckTrace = liveThrowSiteTrace.FrameCount > 0 ? liveThrowSiteTrace : rootStackTrace;
+                if (IsLoggingOrMaskingNoiseException(root, noiseCheckTrace))
+                {
+                    return;
+                }
+
+                string? topAppFrame = TryExtractTopAppFrameFromStackTrace(rootStackTrace)
+                    ?? TryExtractTopAppFrameFromStackTrace(liveThrowSiteTrace);
 
                 string rootType = root.GetType().FullName ?? root.GetType().Name;
                 string rootMessage = Truncate(SanitizeAndScrubExceptionMessage(root.Message), 240);
@@ -2143,12 +2348,12 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                         string? mergedFrame = !string.IsNullOrWhiteSpace(existing.TopAppFrame)
                             ? existing.TopAppFrame
                             : topAppFrame;
-                        _candidates.RemoveAt(existingIdx);
-                        _candidates.Add(existing with
+                        // Preserve original chronological position so earlier handler exceptions stay first.
+                        _candidates[existingIdx] = existing with
                         {
                             TopAppFrame = mergedFrame,
                             FromLocalToken = existing.FromLocalToken || fromLocalToken
-                        });
+                        };
                     }
                     else
                     {
@@ -2177,6 +2382,33 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             {
                 s_inFirstChanceHandler = false;
             }
+        }
+
+        private static bool ContainsGrpcServerFrame(StackTrace trace)
+        {
+            StackFrame[]? frames = trace.GetFrames();
+            if (frames is null || frames.Length == 0)
+            {
+                return false;
+            }
+
+            foreach (StackFrame frame in frames)
+            {
+                string? typeFullName = frame.GetMethod()?.DeclaringType?.FullName;
+                if (string.IsNullOrWhiteSpace(typeFullName))
+                {
+                    continue;
+                }
+
+                if (typeFullName.StartsWith("Grpc.AspNetCore.", StringComparison.Ordinal)
+                    || typeFullName.StartsWith("Grpc.Shared.Server.", StringComparison.Ordinal)
+                    || typeFullName.StartsWith("Grpc.Core.", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         public void Dispose()

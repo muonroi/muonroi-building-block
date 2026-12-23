@@ -100,6 +100,8 @@ public sealed class StatefulCrudAttackRunner
 
     private const string EnvironmentHealthGapsPropertyKey = "Muonroi.SecurityTesting.EnvironmentHealthGaps";
 
+    private const string OwnerBaselineTelemetryPropertyKey = SecurityOwnerBaselineTelemetry.PropertyKey;
+
     private static readonly HashSet<string> EnvelopeStatusFalseKeys = new(StringComparer.OrdinalIgnoreCase)
     {
         "isSuccess",
@@ -222,6 +224,18 @@ public sealed class StatefulCrudAttackRunner
         "disable"
     };
 
+    private static readonly HashSet<string> SessionTerminatingActionSegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "logout",
+        "log-out",
+        "signout",
+        "sign-out",
+        "logoff",
+        "log-off",
+        "end-session",
+        "invalidate-session"
+    };
+
     private static readonly HashSet<string> DestructiveActionSegments = new(StringComparer.OrdinalIgnoreCase)
     {
         "discard",
@@ -236,8 +250,49 @@ public sealed class StatefulCrudAttackRunner
         "terminate",
         "void",
         "expire",
-        "destroy"
+        "destroy",
+        "logout",
+        "log-out",
+        "signout",
+        "sign-out",
+        "logoff",
+        "log-off",
+        "end-session",
+        "invalidate-session"
     };
+
+    private static readonly HashSet<string> BodyEntityIdentifierExactNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "id",
+        "userId",
+        "accountId",
+        "targetUserId",
+        "username",
+        "entityId",
+        "resourceId",
+        "ownerId",
+        "memberId",
+        "customerId",
+        "orderId",
+        "profileId",
+        "recordId",
+        "objectId",
+        "itemId",
+        "documentId"
+    };
+
+    private static readonly string[] AuthRejectionCodeTokens =
+    [
+        "AUTH",
+        "UNAUTHORIZED",
+        "UNAUTHENTICATED",
+        "FORBIDDEN",
+        "TOKEN",
+        "SESSION",
+        "EXPIRED",
+        "REVOKED",
+        "INVALID_CREDENTIALS"
+    ];
 
     private static readonly string[] ExactCollectionIdKeys =
     [
@@ -388,15 +443,25 @@ public sealed class StatefulCrudAttackRunner
             () => iastProbes++,
             cancellationToken);
 
-        // Partition non-public endpoints into non-destructive vs destructive (DELETE and destructive entity action routes).
+        // Partition non-public endpoints into non-destructive vs destructive (DELETE, destructive/session-terminating
+        // action routes, and any endpoint dynamically detected in Phase 1 as session-invalidating).
+        // Order Phase 2A read-only endpoints (GET/HEAD/OPTIONS) FIRST before mutating endpoints (POST/PUT/PATCH)
+        // so read-only endpoints establish a verified 2xx owner session canary before any mutation runs.
         // Destructive MSEC101/MSEC102 probes MUST run AFTER Phase 3 MSEC103 BOLA so valid owner-claim DELETEs
         // cannot destroy seeded entities before cross-tenant/intra-tenant BOLA probes evaluate them.
         List<MApiSecurityEndpointNode> nonPublicEndpoints =
             [.. graph.Endpoints.Where(static ep => !EndpointPayloadSynthesizer.IsPublicEndpoint(ep))];
         List<MApiSecurityEndpointNode> nonDestructiveEndpoints =
-            [.. nonPublicEndpoints.Where(static ep => !IsDestructiveEndpoint(ep))];
+        [
+            .. nonPublicEndpoints
+                .Where(ep => !IsDestructiveEndpoint(ep) && !runState.SessionInvalidatingEndpoints.Contains(ep.EndpointId))
+                .OrderBy(static ep => IsReadOnlyHttpMethod(ep.Transport.HttpMethod) ? 0 : 1)
+        ];
         List<MApiSecurityEndpointNode> destructiveEndpoints =
-            [.. nonPublicEndpoints.Where(IsDestructiveEndpoint)];
+        [
+            .. nonPublicEndpoints
+                .Where(ep => IsDestructiveEndpoint(ep) || runState.SessionInvalidatingEndpoints.Contains(ep.EndpointId))
+        ];
 
         // Phase 2A: Non-destructive MSEC101 (Broken Authentication) & MSEC102 (BFLA).
         foreach (MApiSecurityEndpointNode endpoint in nonDestructiveEndpoints)
@@ -587,12 +652,35 @@ public sealed class StatefulCrudAttackRunner
                 cancellationToken);
         }
 
+        // Ensure downstream deep-simulation modules (MSEC306, MSEC307, CombinatorialFlowMatrixRunner)
+        // still have a live AuthorizedOwner session if any endpoint invalidated the session during this run.
+        if (runState.SessionInvalidatingEndpoints.Count > 0)
+        {
+            _ = await TryRecoverOwnerSessionSafeAsync(
+                authAdapter,
+                hostContext.Services,
+                "PostRunSessionRecovery",
+                cancellationToken);
+        }
+        else if (destructiveEndpoints.Count > 0 && runState.VerifiedOwnerSessionCanary is not null)
+        {
+            await VerifyAndRecoverOwnerSessionCanaryAsync(
+                client,
+                hostContext.Services,
+                triggerEndpoint: null,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                cancellationToken);
+        }
+
         // Merge any asynchronous/out-of-band IAST findings captured globally by interceptors and spies.
         findings.AddRange(_dbInterceptor.Findings);
         findings.AddRange(_ssrfSpyStore.Findings);
         findings.AddRange(_sensitiveLeakSpy.Findings);
 
-        EvaluateSystemicOwnerBaselineErrorEnvelopes(hostContext, runState);
+        EvaluateSystemicOwnerBaselineErrorEnvelopes(hostContext, runState, findings);
 
         IReadOnlyList<MSecurityFinding> deduplicated = DeduplicateFindings(findings);
         IReadOnlyList<string> unsupportedPersonas = [.. runState.UnsupportedPersonas.OrderBy(static p => p, StringComparer.Ordinal)];
@@ -647,16 +735,40 @@ public sealed class StatefulCrudAttackRunner
         }
 
         // Pass 1: Top-level POST producers without route entity parameters (e.g., POST /api/v1/workspaces).
-        IEnumerable<MApiSecurityEndpointNode> topLevelPostProducers = graph.Endpoints
-            .Where(static ep =>
-                string.Equals(ep.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) &&
-                !EndpointPayloadSynthesizer.HasEntityRouteParameter(ep) &&
-                !IsDestructiveEndpoint(ep))
-            .OrderBy(static ep => CountRouteSegments(ep.Transport.RouteTemplate));
+        List<MApiSecurityEndpointNode> topLevelPostProducers =
+        [
+            .. graph.Endpoints
+                .Where(static ep =>
+                    string.Equals(ep.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) &&
+                    !EndpointPayloadSynthesizer.HasEntityRouteParameter(ep) &&
+                    !IsDestructiveEndpoint(ep))
+                .OrderBy(static ep => CountRouteSegments(ep.Transport.RouteTemplate))
+        ];
+
+        // Prime a verified 2xx GET owner session canary before Phase 1 sends any non-public POST producer,
+        // so even an arbitrarily named session-revoking POST (not named "logout") is caught immediately.
+        if (runState.VerifiedOwnerSessionCanary is null &&
+            topLevelPostProducers.Any(static ep => !EndpointPayloadSynthesizer.IsPublicEndpoint(ep)))
+        {
+            await TryPrimeOwnerSessionCanaryAsync(
+                client,
+                hostContext.Services,
+                graph,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                cancellationToken);
+        }
 
         foreach (MApiSecurityEndpointNode endpoint in topLevelPostProducers)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (IsDestructiveEndpoint(endpoint) || runState.SessionInvalidatingEndpoints.Contains(endpoint.EndpointId))
+            {
+                continue;
+            }
+
             string basePath = EndpointPayloadSynthesizer.NormalizeResourceBasePath(endpoint.Transport.RouteTemplate);
             if (HasExactSeededResource(seededIds, endpoint, basePath))
             {
@@ -683,17 +795,39 @@ public sealed class StatefulCrudAttackRunner
 
         // Pass 2: Nested child POST producers whose parent route segments already have seeded IDs
         // (e.g., POST /api/v1/workspaces/{id}/versions).
-        IEnumerable<MApiSecurityEndpointNode> nestedPostProducers = graph.Endpoints
-            .Where(static ep =>
-                string.Equals(ep.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) &&
-                EndpointPayloadSynthesizer.HasEntityRouteParameter(ep) &&
-                !IsDestructiveEndpoint(ep))
-            .OrderBy(static ep => CountEntityRouteParameters(ep.Transport.RouteTemplate))
-            .ThenBy(static ep => CountRouteSegments(ep.Transport.RouteTemplate));
+        List<MApiSecurityEndpointNode> nestedPostProducers =
+        [
+            .. graph.Endpoints
+                .Where(ep =>
+                    string.Equals(ep.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) &&
+                    EndpointPayloadSynthesizer.HasEntityRouteParameter(ep) &&
+                    !IsDestructiveEndpoint(ep) &&
+                    !runState.SessionInvalidatingEndpoints.Contains(ep.EndpointId))
+                .OrderBy(static ep => CountEntityRouteParameters(ep.Transport.RouteTemplate))
+                .ThenBy(static ep => CountRouteSegments(ep.Transport.RouteTemplate))
+        ];
+
+        if (runState.VerifiedOwnerSessionCanary is null &&
+            nestedPostProducers.Any(static ep => !EndpointPayloadSynthesizer.IsPublicEndpoint(ep)))
+        {
+            await TryPrimeOwnerSessionCanaryAsync(
+                client,
+                hostContext.Services,
+                graph,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                cancellationToken);
+        }
 
         foreach (MApiSecurityEndpointNode endpoint in nestedPostProducers)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (IsDestructiveEndpoint(endpoint) || runState.SessionInvalidatingEndpoints.Contains(endpoint.EndpointId))
+            {
+                continue;
+            }
             string basePath = EndpointPayloadSynthesizer.NormalizeResourceBasePath(endpoint.Transport.RouteTemplate);
             string? childResourceSegment = ExtractChildResourceSegment(endpoint.Transport.RouteTemplate);
 
@@ -1578,6 +1712,19 @@ public sealed class StatefulCrudAttackRunner
                     allowDestructiveDelete: false,
                     cancellationToken);
 
+                if (ownerBaseline is null &&
+                    runState.Graph is not null &&
+                    !string.IsNullOrWhiteSpace(effectiveTargetEntityId))
+                {
+                    bool isReadMethod = string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase);
+                    ownerBaseline = TryGetCachedBolaOwnerBaseline(
+                        runState.Graph,
+                        endpoint,
+                        effectiveTargetEntityId,
+                        isReadMethod,
+                        runState);
+                }
+
                 if (IsPutOrPatchMethod(endpoint.Transport.HttpMethod))
                 {
                     (probePropertyOverrides, _) = await ResolveMutationPropertyOverridesAsync(
@@ -1790,6 +1937,21 @@ public sealed class StatefulCrudAttackRunner
 
         if (verdict.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
         {
+            if (ownerStatusCode is null)
+            {
+                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC101,
+                    Persona: persona.ToString(),
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: "OwnerBaselineUnavailable",
+                    Details: $"Status={status}; ProbeRejectedByGate=True; OwnerStatus=None; CannotConfirmAuthorizedOwnerBaseline=True; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+                return;
+            }
+
             if (ownerStatusCode is >= 500)
             {
                 oracleVerifications.Add(new SecurityOracleVerificationRecord(
@@ -1800,6 +1962,36 @@ public sealed class StatefulCrudAttackRunner
                     StatusCode: status,
                     Reason: "OwnerBaselineServerError",
                     Details: $"Status={status}; ProbeRejectedByGate=True; OwnerStatus={ownerStatusLabel}; CannotConfirmAuthorizedOwnerBaseline=True; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+                return;
+            }
+
+            if (ownerStatusCode is 401 or 403)
+            {
+                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC101,
+                    Persona: persona.ToString(),
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: "OwnerBaselineRejected",
+                    Details: $"Status={status}; ProbeRejectedByGate=True; OwnerStatus={ownerStatusLabel}; CannotConfirmAuthorizedOwnerBaseline=True; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+                return;
+            }
+
+            if (ownerStatusCode is >= 400 and < 500 && ownerBaseline?.AuthGatePassedProof != true)
+            {
+                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC101,
+                    Persona: persona.ToString(),
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: "OwnerBaselineClientError",
+                    Details: $"Status={status}; ProbeRejectedByGate=True; OwnerStatus={ownerStatusLabel}; CannotConfirmAuthGatePassed=True; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
                 return;
@@ -1901,7 +2093,20 @@ public sealed class StatefulCrudAttackRunner
 
             if (verdict.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             {
-                if (ownerStatusCode is >= 500)
+                if (ownerStatusCode is null)
+                {
+                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC101,
+                        Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: status,
+                        Reason: "OwnerBaselineUnavailable",
+                        Details: $"Status={status}; ProbeRejectedByGate=True; OwnerStatus=None; CannotConfirmAuthorizedOwnerBaseline=True; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{auditSuffix}",
+                        OwnerStatusCode: ownerStatusCode,
+                        OwnerDataState: ownerDataState));
+                }
+                else if (ownerStatusCode is >= 500)
                 {
                     oracleVerifications.Add(new SecurityOracleVerificationRecord(
                         RuleId: MSecurityRuleIds.MSEC101,
@@ -1911,6 +2116,32 @@ public sealed class StatefulCrudAttackRunner
                         StatusCode: status,
                         Reason: "OwnerBaselineServerError",
                         Details: $"Status={status}; ProbeRejectedByGate=True; OwnerStatus={ownerStatusLabel}; CannotConfirmAuthorizedOwnerBaseline=True; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{auditSuffix}",
+                        OwnerStatusCode: ownerStatusCode,
+                        OwnerDataState: ownerDataState));
+                }
+                else if (ownerStatusCode is 401 or 403)
+                {
+                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC101,
+                        Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: status,
+                        Reason: "OwnerBaselineRejected",
+                        Details: $"Status={status}; ProbeRejectedByGate=True; OwnerStatus={ownerStatusLabel}; CannotConfirmAuthorizedOwnerBaseline=True; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{auditSuffix}",
+                        OwnerStatusCode: ownerStatusCode,
+                        OwnerDataState: ownerDataState));
+                }
+                else if (ownerStatusCode is >= 400 and < 500 && ownerBaseline?.AuthGatePassedProof != true)
+                {
+                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC101,
+                        Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: status,
+                        Reason: "OwnerBaselineClientError",
+                        Details: $"Status={status}; ProbeRejectedByGate=True; OwnerStatus={ownerStatusLabel}; CannotConfirmAuthGatePassed=True; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{auditSuffix}",
                         OwnerStatusCode: ownerStatusCode,
                         OwnerDataState: ownerDataState));
                 }
@@ -1979,6 +2210,19 @@ public sealed class StatefulCrudAttackRunner
                         StatusCode: status,
                         Reason: "ResourceNotFound",
                         Details: $"Status={status}; OwnerStatus={ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)}; OwnerDataState={ownerDataState}; TargetEntityId={targetIdLabel}; DbObservation={dbObservation}{auditSuffix}",
+                        OwnerStatusCode: ownerStatusCode,
+                        OwnerDataState: ownerDataState));
+                }
+                else if (ownerStatusCode == (int)HttpStatusCode.Unauthorized)
+                {
+                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC101,
+                        Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: status,
+                        Reason: "OwnerBaselineRejected",
+                        Details: $"Status=404; OwnerStatus={ownerStatusLabel}; CannotConfirmAuthorizedOwnerBaseline=True; OwnerDataState={ownerDataState}; TargetEntityId={targetIdLabel}; DbObservation={dbObservation}{auditSuffix}",
                         OwnerStatusCode: ownerStatusCode,
                         OwnerDataState: ownerDataState));
                 }
@@ -2235,9 +2479,17 @@ public sealed class StatefulCrudAttackRunner
         bool allowValidationRetry = true)
     {
         string cacheKey = BuildOwnerBaselineCacheKey(endpoint.EndpointId, targetEntityId);
+        bool bypassStaleCached2xx = false;
         if (runState.OwnerBaselines.TryGetValue(cacheKey, out OwnerBaselineCapture? cached))
         {
-            return cached;
+            if (runState.OwnerSessionInvalidatedUnrecovered && (int)cached.StatusCode is >= 200 and < 300)
+            {
+                bypassStaleCached2xx = true;
+            }
+            else
+            {
+                return cached;
+            }
         }
 
         if (!allowDestructiveDelete &&
@@ -2295,7 +2547,8 @@ public sealed class StatefulCrudAttackRunner
             parameterOverrides: concurrencyQueryOverrides,
             propertyOverrides: mutationOverrides,
             cancellationToken: cancellationToken,
-            recordAsOwnerBaseline: true);
+            recordAsOwnerBaseline: true,
+            overwriteOwnerBaseline: bypassStaleCached2xx);
 
         HttpStatusCode? initialStatus = baselineOutcome.Response?.StatusCode;
         string? initialBody = baselineOutcome.ResponseBody;
@@ -2859,9 +3112,27 @@ public sealed class StatefulCrudAttackRunner
                 probedEndpoint: endpoint,
                 hydratedQueryParameters: probeOutcome.HydratedQueryParameters);
 
+            string ownerStatusLabel = ownerStatusCode.HasValue
+                ? ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)
+                : "None";
+
+            if (ownerStatusCode is null)
+            {
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC103,
+                    Persona: personaName,
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: "OwnerBaselineUnavailable",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}; ProbeRejectedByGate=True; OwnerStatus=None; CannotConfirmAuthorizedOwnerBaseline=True; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+                return;
+            }
+
             if (ownerStatusCode is >= 500)
             {
-                string ownerStatusLabel = ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture);
                 runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                     RuleId: MSecurityRuleIds.MSEC103,
                     Persona: personaName,
@@ -2870,6 +3141,36 @@ public sealed class StatefulCrudAttackRunner
                     StatusCode: status,
                     Reason: "OwnerBaselineServerError",
                     Details: $"TargetEntityId={seededEntityId}; Status={status}; ProbeRejectedByGate=True; OwnerStatus={ownerStatusLabel}; CannotConfirmAuthorizedOwnerBaseline=True; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+                return;
+            }
+
+            if (ownerStatusCode is 401 or 403)
+            {
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC103,
+                    Persona: personaName,
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: "OwnerBaselineRejected",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}; ProbeRejectedByGate=True; OwnerStatus={ownerStatusLabel}; CannotConfirmAuthorizedOwnerBaseline=True; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+                return;
+            }
+
+            if (ownerStatusCode is >= 400 and < 500 && cachedOwner?.AuthGatePassedProof != true)
+            {
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC103,
+                    Persona: personaName,
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: "OwnerBaselineClientError",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}; ProbeRejectedByGate=True; OwnerStatus={ownerStatusLabel}; CannotConfirmAuthGatePassed=True; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
                 return;
@@ -2944,6 +3245,19 @@ public sealed class StatefulCrudAttackRunner
                     StatusCode: status,
                     Reason: "BaselineServerError",
                     Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+            }
+            else if (ownerStatusCode == (int)HttpStatusCode.Unauthorized)
+            {
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC103,
+                    Persona: personaName,
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: "OwnerBaselineRejected",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}; OwnerStatus={ownerStatusLabel}; CannotConfirmAuthorizedOwnerBaseline=True; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -3050,6 +3364,19 @@ public sealed class StatefulCrudAttackRunner
                     StatusCode: status,
                     Reason: "BaselineServerError",
                     Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+            }
+            else if (ownerStatusCode == (int)HttpStatusCode.Unauthorized)
+            {
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC103,
+                    Persona: personaName,
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: "OwnerBaselineRejected",
+                    Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; CannotConfirmAuthorizedOwnerBaseline=True; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -3207,6 +3534,19 @@ public sealed class StatefulCrudAttackRunner
                     StatusCode: status,
                     Reason: "BaselineServerError",
                     Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+            }
+            else if (ownerStatusCode == (int)HttpStatusCode.Unauthorized)
+            {
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC103,
+                    Persona: personaName,
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: "OwnerBaselineRejected",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; CannotConfirmAuthorizedOwnerBaseline=True; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
@@ -4128,15 +4468,30 @@ public sealed class StatefulCrudAttackRunner
                     runState.SkippedRoleGatedEndpoints.Add(FormatSkippedRoleGatedEndpoint(endpoint));
                 }
 
+                int ownerStatusCode = (int)response.StatusCode;
+                string? structuredErrorSummary = ownerStatusCode is >= 200 and < 300
+                    && TryDetectStructuredErrorEnvelope(responseBody, out string? detectedErrorSummary, _logger)
+                        ? detectedErrorSummary
+                        : null;
+
+                if (runState.VerifiedOwnerSessionCanary is null &&
+                    !EndpointPayloadSynthesizer.IsPublicEndpoint(endpoint) &&
+                    string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) &&
+                    ownerStatusCode is >= 200 and < 300 &&
+                    structuredErrorSummary is null)
+                {
+                    runState.VerifiedOwnerSessionCanary = new OwnerSessionCanary(endpoint, targetEntityId);
+                }
+
                 string ownerCacheKey = BuildOwnerBaselineCacheKey(endpoint.EndpointId, targetEntityId);
                 if ((recordAsOwnerBaseline || (parameterOverrides is null && propertyOverrides is null)) &&
                     (overwriteOwnerBaseline || !runState.OwnerBaselines.ContainsKey(ownerCacheKey)))
                 {
-                    int ownerStatusCode = (int)response.StatusCode;
-                    string? structuredErrorSummary = ownerStatusCode is >= 200 and < 300
-                        && TryDetectStructuredErrorEnvelope(responseBody, out string? detectedErrorSummary, _logger)
-                            ? detectedErrorSummary
-                            : null;
+                    bool authGatePassedProof = ComputeOwnerAuthGatePassedProof(
+                        ownerStatusCode,
+                        responseBody,
+                        scope,
+                        _logger);
 
                     runState.OwnerBaselines[ownerCacheKey] = new OwnerBaselineCapture(
                         StatusCode: response.StatusCode,
@@ -4148,8 +4503,38 @@ public sealed class StatefulCrudAttackRunner
                         ResolvedRoute: resolvedRoute,
                         EndpointId: endpoint.EndpointId,
                         HttpMethod: endpoint.Transport.HttpMethod.ToUpperInvariant(),
-                        StructuredErrorEnvelopeSummary: structuredErrorSummary);
+                        StructuredErrorEnvelopeSummary: structuredErrorSummary,
+                        AuthGatePassedProof: authGatePassedProof);
                 }
+
+                if (runState.VerifiedOwnerSessionCanary is not null &&
+                    IsMutatingHttpMethod(endpoint.Transport.HttpMethod))
+                {
+                    await VerifyAndRecoverOwnerSessionCanaryAsync(
+                        client,
+                        hostServices,
+                        endpoint,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        runState,
+                        cancellationToken);
+                }
+            }
+            else if (persona == SecurityPersonaKind.TenantHeaderClaimMismatch &&
+                     runState.VerifiedOwnerSessionCanary is not null &&
+                     IsMutatingHttpMethod(endpoint.Transport.HttpMethod) &&
+                     (int)response.StatusCode is >= 200 and < 300)
+            {
+                await VerifyAndRecoverOwnerSessionCanaryAsync(
+                    client,
+                    hostServices,
+                    endpoint,
+                    authAdapter,
+                    effectiveProfile,
+                    cfg,
+                    runState,
+                    cancellationToken);
             }
 
             List<MSecurityFinding> capturedFindings = [.. scope.IastFindings];
@@ -6123,6 +6508,17 @@ public sealed class StatefulCrudAttackRunner
         string.Equals(httpMethod, "PATCH", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(httpMethod, "DELETE", StringComparison.OrdinalIgnoreCase);
 
+    private static bool IsReadOnlyHttpMethod(string? httpMethod) =>
+        string.Equals(httpMethod, "GET", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(httpMethod, "HEAD", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(httpMethod, "OPTIONS", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsMutatingHttpMethod(string? httpMethod) =>
+        string.Equals(httpMethod, "POST", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(httpMethod, "PUT", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(httpMethod, "PATCH", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(httpMethod, "DELETE", StringComparison.OrdinalIgnoreCase);
+
     private static bool IsDestructiveEndpoint(MApiSecurityEndpointNode endpoint)
     {
         if (string.Equals(endpoint.Transport.HttpMethod, "DELETE", StringComparison.OrdinalIgnoreCase))
@@ -6130,8 +6526,7 @@ public sealed class StatefulCrudAttackRunner
             return true;
         }
 
-        if (string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) ||
-            !EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint))
+        if (IsReadOnlyHttpMethod(endpoint.Transport.HttpMethod))
         {
             return false;
         }
@@ -6143,6 +6538,7 @@ public sealed class StatefulCrudAttackRunner
         }
 
         string[] parts = template.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        bool hasEntityParam = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint);
         bool seenEntityParam = false;
         foreach (string part in parts)
         {
@@ -6156,7 +6552,12 @@ public sealed class StatefulCrudAttackRunner
                 continue;
             }
 
-            if (seenEntityParam && DestructiveActionSegments.Contains(part))
+            if (SessionTerminatingActionSegments.Contains(part))
+            {
+                return true;
+            }
+
+            if (hasEntityParam && seenEntityParam && DestructiveActionSegments.Contains(part))
             {
                 return true;
             }
@@ -7152,15 +7553,400 @@ public sealed class StatefulCrudAttackRunner
         return string.Empty;
     }
 
-    private void EvaluateSystemicOwnerBaselineErrorEnvelopes(
-        ISecurityTestHostContext hostContext,
-        RunTrackingState runState)
+    private static bool ComputeOwnerAuthGatePassedProof(
+        int ownerStatusCode,
+        string? responseBody,
+        SecurityProbeCaptureScope scope,
+        IMLog<StatefulCrudAttackRunner>? logger)
     {
-        if (runState.OwnerBaselines.Count == 0)
+        if (ownerStatusCode is 401 or 403)
+        {
+            return false;
+        }
+
+        if (ownerStatusCode is >= 200 and < 300)
+        {
+            return true;
+        }
+
+        if (ownerStatusCode is < 400 or >= 500)
+        {
+            return false;
+        }
+
+        if (scope.HasObservedSqlCommand || scope.HasSideEffects)
+        {
+            return true;
+        }
+
+        if (ownerStatusCode == (int)HttpStatusCode.UnprocessableEntity)
+        {
+            string? rejectionCode = ExtractRejectionCode(responseBody, logger);
+            if (!IsAuthRejectionCode(rejectionCode) &&
+                IsBusinessPreconditionRejection(ownerStatusCode, rejectionCode, responseBody, logger))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsAuthRejectionCode(string? rejectionCode)
+    {
+        if (string.IsNullOrWhiteSpace(rejectionCode))
+        {
+            return false;
+        }
+
+        foreach (string token in AuthRejectionCodeTokens)
+        {
+            if (rejectionCode.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private async Task TryPrimeOwnerSessionCanaryAsync(
+        HttpClient client,
+        IServiceProvider hostServices,
+        MApiSecurityGraph graph,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        CancellationToken cancellationToken)
+    {
+        if (ShouldSkipPersona(SecurityPersonaDescriptor.AuthorizedOwner, effectiveProfile, authAdapter, runState))
         {
             return;
         }
 
+        IEnumerable<MApiSecurityEndpointNode> candidates = graph.Endpoints
+            .Where(static ep =>
+                !EndpointPayloadSynthesizer.IsPublicEndpoint(ep) &&
+                string.Equals(ep.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) &&
+                !EndpointPayloadSynthesizer.HasEntityRouteParameter(ep));
+
+        foreach (MApiSecurityEndpointNode candidate in candidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            HttpStatusCode? status = await SendLightweightCanaryGetAsync(
+                client,
+                hostServices,
+                candidate,
+                targetEntityId: null,
+                authAdapter,
+                cfg,
+                runState,
+                checkStructuredErrorEnvelope: true,
+                cancellationToken);
+
+            if (status.HasValue && (int)status.Value is >= 200 and < 300)
+            {
+                runState.VerifiedOwnerSessionCanary = new OwnerSessionCanary(candidate, TargetEntityId: null);
+                return;
+            }
+        }
+    }
+
+    private async Task VerifyAndRecoverOwnerSessionCanaryAsync(
+        HttpClient client,
+        IServiceProvider hostServices,
+        MApiSecurityEndpointNode? triggerEndpoint,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        CancellationToken cancellationToken)
+    {
+        OwnerSessionCanary? canary = runState.VerifiedOwnerSessionCanary;
+        if (canary is null ||
+            ShouldSkipPersona(SecurityPersonaDescriptor.AuthorizedOwner, effectiveProfile, authAdapter, runState))
+        {
+            return;
+        }
+
+        HttpStatusCode? canaryStatus = await SendLightweightCanaryGetAsync(
+            client,
+            hostServices,
+            canary.Endpoint,
+            canary.TargetEntityId,
+            authAdapter,
+            cfg,
+            runState,
+            checkStructuredErrorEnvelope: false,
+            cancellationToken);
+
+        if (canaryStatus is not (HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden))
+        {
+            return;
+        }
+
+        string triggerLabel = triggerEndpoint?.EndpointId ?? "PostDestructiveCanaryCheck";
+        if (triggerEndpoint is not null)
+        {
+            runState.SessionInvalidatingEndpoints.Add(triggerEndpoint.EndpointId);
+        }
+
+        _logger?.Warn(
+            "[StatefulCrudAttackRunner] Dynamic session-invalidation canary detected that '{EndpointId}' invalidated the AuthorizedOwner session (canary '{CanaryEndpointId}' returned HTTP {StatusCode}). Attempting owner session recovery.",
+            triggerLabel,
+            canary.Endpoint.EndpointId,
+            (int)canaryStatus.Value);
+
+        bool recovered = await TryRecoverOwnerSessionSafeAsync(
+            authAdapter,
+            hostServices,
+            triggerLabel,
+            cancellationToken);
+
+        if (recovered)
+        {
+            runState.OwnerSessionInvalidatedUnrecovered = false;
+        }
+        else
+        {
+            runState.OwnerSessionInvalidatedUnrecovered = true;
+        }
+    }
+
+    private async Task<HttpStatusCode?> SendLightweightCanaryGetAsync(
+        HttpClient client,
+        IServiceProvider hostServices,
+        MApiSecurityEndpointNode endpoint,
+        string? targetEntityId,
+        ISecurityAuthAdapter authAdapter,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        bool checkStructuredErrorEnvelope,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            (string tenantId, string? headerTenantId, string userId) =
+                ResolvePersonaCoordinates(SecurityPersonaKind.AuthorizedOwner, cfg);
+            SecurityPersonaAuthRequest authRequest = new()
+            {
+                Persona = SecurityPersonaDescriptor.AuthorizedOwner,
+                Endpoint = endpoint,
+                HostServices = hostServices,
+                TenantId = tenantId,
+                HeaderTenantId = headerTenantId,
+                UserId = userId,
+                HttpClient = client,
+                RequiredRoles = CollectRequiredRoles(endpoint),
+                RequiredPermissions = CollectRequiredPermissions(endpoint)
+            };
+
+            SecurityAuthEnvelope envelope = await authAdapter.AuthenticateAsync(authRequest, cancellationToken);
+            if (!envelope.IsSupported)
+            {
+                return null;
+            }
+
+            IReadOnlyDictionary<string, string>? routeParams = BuildRouteParameterOverrides(
+                endpoint,
+                targetEntityId,
+                runState.SeededIds,
+                null);
+            string requestUri = EndpointPayloadSynthesizer.BuildRequestUri(
+                endpoint,
+                cfg,
+                targetEntityId: targetEntityId,
+                tenantRouteOverride: cfg.TenantAId,
+                parameterOverrides: routeParams);
+
+            using HttpRequestMessage request = new(HttpMethod.Get, requestUri);
+            envelope.ApplyTo(request);
+            _ = EnsureProbeCorrelationIdHeader(request);
+
+            using HttpResponseMessage response = await client.SendAsync(request, cancellationToken);
+            if (checkStructuredErrorEnvelope && (int)response.StatusCode is >= 200 and < 300)
+            {
+                string? body = response.Content is not null
+                    ? await response.Content.ReadAsStringAsync(cancellationToken)
+                    : null;
+                if (TryDetectStructuredErrorEnvelope(body, out _, _logger))
+                {
+                    return null;
+                }
+            }
+
+            return response.StatusCode;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Warn(
+                "[StatefulCrudAttackRunner] Lightweight session canary check failed on '{EndpointId}': {Message}",
+                endpoint.EndpointId,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private async Task<bool> TryRecoverOwnerSessionSafeAsync(
+        ISecurityAuthAdapter authAdapter,
+        IServiceProvider hostServices,
+        string contextLabel,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await authAdapter.TryRecoverOwnerSessionAsync(hostServices, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Warn(
+                "[StatefulCrudAttackRunner] Owner session recovery failed during '{Context}': {Message}",
+                contextLabel,
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static List<string> DetectBodyIdBolaCandidateEndpoints(MApiSecurityGraph? graph)
+    {
+        List<string> candidates = [];
+        if (graph is null)
+        {
+            return candidates;
+        }
+
+        foreach (MApiSecurityEndpointNode endpoint in graph.Endpoints)
+        {
+            if (EndpointPayloadSynthesizer.IsPublicEndpoint(endpoint) ||
+                !IsMutatingHttpMethod(endpoint.Transport.HttpMethod) ||
+                EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint))
+            {
+                continue;
+            }
+
+            if (HasBodyEntityIdentifierProperty(endpoint))
+            {
+                candidates.Add(endpoint.EndpointId);
+            }
+        }
+
+        candidates.Sort(StringComparer.OrdinalIgnoreCase);
+        return candidates;
+    }
+
+    private static bool HasBodyEntityIdentifierProperty(MApiSecurityEndpointNode endpoint)
+    {
+        Type? bodyType = EndpointPayloadSynthesizer.ResolveClrType(endpoint.Transport.RequestBodyTypeName);
+        if (bodyType is not null)
+        {
+            foreach (PropertyInfo prop in bodyType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (!prop.CanWrite || prop.SetMethod is null || !prop.SetMethod.IsPublic)
+                {
+                    continue;
+                }
+
+                if (IsBodyEntityIdentifierCandidate(prop.Name, prop.PropertyType))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        foreach (MFieldConstraintDescriptor field in endpoint.ValidationAndStorage.FieldConstraints)
+        {
+            if (string.IsNullOrWhiteSpace(field.FieldPath) || field.FieldPath.Contains('.', StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (IsBodyEntityIdentifierCandidate(field.FieldPath, clrType: null))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsBodyEntityIdentifierCandidate(string propertyName, Type? clrType)
+    {
+        if (string.IsNullOrWhiteSpace(propertyName))
+        {
+            return false;
+        }
+
+        string trimmed = propertyName.Trim();
+        if (NonEntityIdentifierKeys.Contains(trimmed) ||
+            trimmed.StartsWith("Tenant", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("Site", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (clrType is not null)
+        {
+            Type unwrapped = Nullable.GetUnderlyingType(clrType) ?? clrType;
+            bool isScalarIdType = unwrapped == typeof(Guid)
+                || unwrapped == typeof(string)
+                || unwrapped == typeof(int)
+                || unwrapped == typeof(long)
+                || unwrapped == typeof(short)
+                || unwrapped == typeof(uint)
+                || unwrapped == typeof(ulong);
+            if (!isScalarIdType)
+            {
+                return false;
+            }
+        }
+
+        if (BodyEntityIdentifierExactNames.Contains(trimmed))
+        {
+            return true;
+        }
+
+        return trimmed.Length > 2 && trimmed.EndsWith("Id", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ClassifyNon2xxOwnerReason(int statusCode, string? responseBody, IMLog<StatefulCrudAttackRunner>? logger)
+    {
+        string category = statusCode switch
+        {
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            400 => "Validation/ClientError",
+            404 => "NotFound",
+            409 => "Conflict",
+            422 => "UnprocessableEntity",
+            >= 400 and < 500 => "ClientError",
+            >= 500 => "ServerError",
+            _ => "Non2xx"
+        };
+
+        string? rejectionCode = statusCode is >= 400 and < 500
+            ? ExtractRejectionCode(responseBody, logger)
+            : null;
+        return string.IsNullOrWhiteSpace(rejectionCode)
+            ? $"HTTP {statusCode.ToString(CultureInfo.InvariantCulture)} ({category})"
+            : $"HTTP {statusCode.ToString(CultureInfo.InvariantCulture)} ({category}: {SanitizeEnvelopeSummary(rejectionCode)})";
+    }
+
+    private void EvaluateSystemicOwnerBaselineErrorEnvelopes(
+        ISecurityTestHostContext hostContext,
+        RunTrackingState runState,
+        IReadOnlyList<MSecurityFinding> findings)
+    {
         Dictionary<string, List<OwnerBaselineCapture>> byEndpoint = new(StringComparer.OrdinalIgnoreCase);
         foreach (KeyValuePair<string, OwnerBaselineCapture> kvp in runState.OwnerBaselines)
         {
@@ -7177,39 +7963,79 @@ public sealed class StatefulCrudAttackRunner
         }
 
         int totalOwnerBaselines = byEndpoint.Count;
-        int errorEnvelopeCount = 0;
+        int valid2xxCount = 0;
         int validDataCount = 0;
+        int errorEnvelopeCount = 0;
+        int rejected401Or403Count = 0;
+        int other4xxCount = 0;
+        int server5xxCount = 0;
         Dictionary<string, int> errorCodeCounts = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, int> statusDistribution = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> non2xxReasons = new(StringComparer.OrdinalIgnoreCase);
 
-        foreach (List<OwnerBaselineCapture> captures in byEndpoint.Values)
+        foreach (KeyValuePair<string, List<OwnerBaselineCapture>> entry in byEndpoint)
         {
+            string endpointId = entry.Key;
+            List<OwnerBaselineCapture> captures = entry.Value;
+
+            bool hasValid2xx = false;
             bool hasValidData = false;
+            int representativeStatus = 0;
             string? detectedErrorSummary = null;
+            OwnerBaselineCapture? rejectedCapture = null;
+            OwnerBaselineCapture? other4xxCapture = null;
+            OwnerBaselineCapture? server5xxCapture = null;
+            OwnerBaselineCapture? fallbackCapture = null;
 
             foreach (OwnerBaselineCapture capture in captures)
             {
+                fallbackCapture ??= capture;
                 int statusCode = (int)capture.StatusCode;
-                if (statusCode is < 200 or >= 300)
+                if (statusCode is >= 200 and < 300)
                 {
+                    if (IsOwnerBaselineStructuredErrorEnvelope(capture, out string? summary, _logger))
+                    {
+                        detectedErrorSummary ??= summary;
+                        if (representativeStatus == 0)
+                        {
+                            representativeStatus = statusCode;
+                        }
+
+                        continue;
+                    }
+
+                    hasValid2xx = true;
+                    representativeStatus = statusCode;
+                    if (ClassifyResponseDataState(capture.ResponseBody) == ResponseDataState.NonEmptyData)
+                    {
+                        hasValidData = true;
+                        break;
+                    }
+
                     continue;
                 }
 
-                if (IsOwnerBaselineStructuredErrorEnvelope(capture, out string? summary, _logger))
+                if (statusCode is 401 or 403)
                 {
-                    detectedErrorSummary ??= summary;
-                    continue;
+                    rejectedCapture ??= capture;
                 }
-
-                if (ClassifyResponseDataState(capture.ResponseBody) == ResponseDataState.NonEmptyData)
+                else if (statusCode is >= 400 and < 500)
                 {
-                    hasValidData = true;
-                    break;
+                    other4xxCapture ??= capture;
+                }
+                else if (statusCode >= 500)
+                {
+                    server5xxCapture ??= capture;
                 }
             }
 
-            if (hasValidData)
+            if (hasValid2xx)
             {
-                validDataCount++;
+                valid2xxCount++;
+                if (hasValidData)
+                {
+                    validDataCount++;
+                }
             }
             else if (detectedErrorSummary is not null)
             {
@@ -7220,28 +8046,101 @@ public sealed class StatefulCrudAttackRunner
                 errorCodeCounts[codeKey] = errorCodeCounts.TryGetValue(codeKey, out int existingCount)
                     ? existingCount + 1
                     : 1;
+                non2xxReasons[endpointId] = $"HTTP {representativeStatus.ToString(CultureInfo.InvariantCulture)} (StructuredErrorEnvelope: {SanitizeEnvelopeSummary(codeKey)})";
+            }
+            else if (rejectedCapture is not null)
+            {
+                rejected401Or403Count++;
+                representativeStatus = (int)rejectedCapture.StatusCode;
+                non2xxReasons[endpointId] = ClassifyNon2xxOwnerReason(representativeStatus, rejectedCapture.ResponseBody, _logger);
+            }
+            else if (other4xxCapture is not null)
+            {
+                other4xxCount++;
+                representativeStatus = (int)other4xxCapture.StatusCode;
+                non2xxReasons[endpointId] = ClassifyNon2xxOwnerReason(representativeStatus, other4xxCapture.ResponseBody, _logger);
+            }
+            else if (server5xxCapture is not null)
+            {
+                server5xxCount++;
+                representativeStatus = (int)server5xxCapture.StatusCode;
+                non2xxReasons[endpointId] = ClassifyNon2xxOwnerReason(representativeStatus, server5xxCapture.ResponseBody, _logger);
+            }
+            else if (fallbackCapture is not null)
+            {
+                representativeStatus = (int)fallbackCapture.StatusCode;
+                non2xxReasons[endpointId] = ClassifyNon2xxOwnerReason(representativeStatus, fallbackCapture.ResponseBody, _logger);
+            }
+
+            if (representativeStatus > 0)
+            {
+                string statusKey = representativeStatus.ToString(CultureInfo.InvariantCulture);
+                statusDistribution[statusKey] = statusDistribution.TryGetValue(statusKey, out int statusCount)
+                    ? statusCount + 1
+                    : 1;
             }
         }
 
-        if (totalOwnerBaselines < 2 ||
-            errorEnvelopeCount <= 0 ||
-            errorEnvelopeCount * 2 < totalOwnerBaselines)
+        List<string> bodyIdBolaCandidates = DetectBodyIdBolaCandidateEndpoints(runState.Graph);
+
+        hostContext.Properties[OwnerBaselineTelemetryPropertyKey] = new SecurityOwnerBaselineTelemetry
         {
-            return;
+            AuthenticatedOwnerEndpointsTotal = totalOwnerBaselines,
+            AuthenticatedOwnerEndpointsReached = valid2xxCount,
+            OwnerBaselineStatusDistribution = statusDistribution,
+            OwnerBaselineNon2xxReasons = non2xxReasons,
+            BodyIdBolaCandidateEndpoints = bodyIdBolaCandidates
+        };
+
+        if (totalOwnerBaselines >= 2 &&
+            errorEnvelopeCount > 0 &&
+            errorEnvelopeCount * 2 >= totalOwnerBaselines)
+        {
+            string dominantCode = errorCodeCounts
+                .OrderByDescending(static kvp => kvp.Value)
+                .ThenBy(static kvp => kvp.Key, StringComparer.Ordinal)
+                .Select(static kvp => kvp.Key)
+                .FirstOrDefault() ?? "Unknown";
+
+            string gapMessage = string.Create(
+                CultureInfo.InvariantCulture,
+                $"SystemicOwnerBaselineErrorEnvelope: {errorEnvelopeCount}/{totalOwnerBaselines} authenticated owner baselines returned HTTP 200 with structured error envelope (dominant={dominantCode}; handlersWithValidData={validDataCount}/{totalOwnerBaselines}). Check auth/context stubs or middleware configuration — business controllers may not have executed.");
+
+            AppendEnvironmentHealthGap(hostContext, gapMessage);
+            _logger?.Warn("[StatefulCrudAttackRunner] {EnvironmentHealthGap}", gapMessage);
         }
 
-        string dominantCode = errorCodeCounts
-            .OrderByDescending(static kvp => kvp.Value)
-            .ThenBy(static kvp => kvp.Key, StringComparer.Ordinal)
-            .Select(static kvp => kvp.Key)
-            .FirstOrDefault() ?? "Unknown";
+        if (totalOwnerBaselines > 0 &&
+            rejected401Or403Count > 0 &&
+            rejected401Or403Count * 2 >= totalOwnerBaselines)
+        {
+            string rejectedGapMessage = string.Create(
+                CultureInfo.InvariantCulture,
+                $"SystemicOwnerBaselineRejected: {rejected401Or403Count}/{totalOwnerBaselines} authenticated owner baselines were rejected with HTTP 401/403 (valid2xx={valid2xxCount}/{totalOwnerBaselines}; other4xx={other4xxCount}; server5xx={server5xxCount}). Check session invalidation, auth adapter credentials, or role/permission grants — security oracles cannot confirm authorized baseline behavior.");
 
-        string gapMessage = string.Create(
-            CultureInfo.InvariantCulture,
-            $"SystemicOwnerBaselineErrorEnvelope: {errorEnvelopeCount}/{totalOwnerBaselines} authenticated owner baselines returned HTTP 200 with structured error envelope (dominant={dominantCode}; handlersWithValidData={validDataCount}/{totalOwnerBaselines}). Check auth/context stubs or middleware configuration — business controllers may not have executed.");
+            AppendEnvironmentHealthGap(hostContext, rejectedGapMessage);
+            _logger?.Warn("[StatefulCrudAttackRunner] {EnvironmentHealthGap}", rejectedGapMessage);
+        }
 
-        AppendEnvironmentHealthGap(hostContext, gapMessage);
-        _logger?.Warn("[StatefulCrudAttackRunner] {EnvironmentHealthGap}", gapMessage);
+        int bolaProbesTotal =
+            runState.OracleVerifications.Count(static r => string.Equals(r.RuleId, MSecurityRuleIds.MSEC103, StringComparison.OrdinalIgnoreCase)) +
+            findings.Count(static f => string.Equals(f.RuleId, MSecurityRuleIds.MSEC103, StringComparison.OrdinalIgnoreCase));
+
+        if (bodyIdBolaCandidates.Count > 0 && bolaProbesTotal == 0)
+        {
+            string preview = string.Join(", ", bodyIdBolaCandidates.Take(10));
+            if (bodyIdBolaCandidates.Count > 10)
+            {
+                preview = $"{preview}, +{bodyIdBolaCandidates.Count - 10} more";
+            }
+
+            string bodyIdScopeGap = string.Create(
+                CultureInfo.InvariantCulture,
+                $"BodyIdBolaScopeGap: {bodyIdBolaCandidates.Count} authenticated write endpoint(s) accept entity identifiers in request body rather than route parameters (not probed by route-ID BOLA): [{preview}]");
+
+            AppendEnvironmentHealthGap(hostContext, bodyIdScopeGap);
+            _logger?.Warn("[StatefulCrudAttackRunner] {EnvironmentHealthGap}", bodyIdScopeGap);
+        }
     }
 
     private static void AppendEnvironmentHealthGap(ISecurityTestHostContext hostContext, string gap)
@@ -10678,7 +11577,17 @@ public sealed class StatefulCrudAttackRunner
         public Dictionary<string, IReadOnlyDictionary<string, JsonNode?>> SuccessfulSeedOverrides { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public Dictionary<string, IReadOnlyDictionary<string, JsonNode?>> SuccessfulMutationOverrides { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public OwnerSessionCanary? VerifiedOwnerSessionCanary { get; set; }
+
+        public HashSet<string> SessionInvalidatingEndpoints { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public bool OwnerSessionInvalidatedUnrecovered { get; set; }
     }
+
+    private sealed record OwnerSessionCanary(
+        MApiSecurityEndpointNode Endpoint,
+        string? TargetEntityId);
 
     private sealed record OwnerBaselineCapture(
         HttpStatusCode StatusCode,
@@ -10690,7 +11599,8 @@ public sealed class StatefulCrudAttackRunner
         string? ResolvedRoute = null,
         string? EndpointId = null,
         string? HttpMethod = null,
-        string? StructuredErrorEnvelopeSummary = null);
+        string? StructuredErrorEnvelopeSummary = null,
+        bool AuthGatePassedProof = false);
 
     private static readonly Lazy<PropertyInfo?> VirtualGrpcGlobalCountProperty = new(static () =>
     {

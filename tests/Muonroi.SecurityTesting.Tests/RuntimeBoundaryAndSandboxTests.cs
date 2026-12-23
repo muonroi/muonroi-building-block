@@ -43,7 +43,7 @@ public sealed class RuntimeBoundaryAndSandboxTests
                 && f.EndpointId == "GET /api/orders"
                 && f.LocationMember == "pageSize");
 
-            paginationCrash.Severity.Should().Be(MSecuritySeverity.High);
+            paginationCrash.Severity.Should().Be(MSecuritySeverity.Medium);
             paginationCrash.IsSuppressedByBaseline.Should().BeFalse();
             paginationCrash.Evidence.Should().Contain("pageSize=-5");
             MSecurityRuleIds.CanBeBaselined(paginationCrash.RuleId, paginationCrash.IsRuntimeFinding).Should().BeFalse();
