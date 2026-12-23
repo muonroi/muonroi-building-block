@@ -17,11 +17,37 @@ internal sealed class LicenseConfigurationValidationHostedService(
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    /// Returns the startup warning for a container that keeps the machine-bound fingerprint, or null.
+    /// The MachineAndProject fingerprint includes the host name, which Docker sets to the container id and
+    /// Kubernetes to the pod name, so it changes whenever the container is recreated: the activation proof
+    /// then belongs to "another machine" and the app falls back to the Free tier until it re-activates.
+    /// </summary>
+    internal static string? GetContainerFingerprintWarning(LicenseConfigs configs, string? dotnetRunningInContainer)
+    {
+        bool inContainer = string.Equals(dotnetRunningInContainer, "true", StringComparison.OrdinalIgnoreCase);
+        if (!inContainer || configs.FingerprintScope != LicenseFingerprintScope.MachineAndProject)
+        {
+            return null;
+        }
+
+        return "[License] Running in a container with FingerprintScope=MachineAndProject: the fingerprint includes the " +
+               "container host name, so every recreated container (new id / pod name) invalidates the activation proof and " +
+               "takes a new activation seat. Set LicenseConfigs:FingerprintScope=ProjectOnly (with a ProjectSeed) for containers.";
+    }
+
     private void ValidateConfiguration()
     {
         if (configs.Mode == LicenseMode.Offline)
         {
             logger?.Info("[License] Running in Offline mode.");
+        }
+
+        string? containerWarning = GetContainerFingerprintWarning(
+            configs, Environment.GetEnvironmentVariable("DOTNET_RUNNING_IN_CONTAINER"));
+        if (containerWarning != null)
+        {
+            logger?.Warn(containerWarning);
         }
 
         string? proofPath = configs.ActivationProofPath;
