@@ -1022,6 +1022,7 @@ public static class FlowDataStateOracle
                         effectiveVictimUserId,
                         attackerTenantId,
                         attackerUserId,
+                        attackerKnownEntityIds,
                         excludedSnapshotValues,
                         victimExclusiveFieldValues);
                 }
@@ -1107,13 +1108,22 @@ public static class FlowDataStateOracle
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 
-            // Rule Y2: Untagged collection without any identity fields in returned elements cannot prove victim absence.
-            if (restrictSnapshotMatchToIdentityOnly
-                && !isIdScopedRead
+            // Rule Y2 + Z2: Collection Pass requires EVERY returned element to expose at least one verifiable
+            // comparison field (identity field, or when !restrictSnapshotMatchToIdentityOnly an unmasked
+            // property matching a victim-exclusive/distinctive column in ownerSnapshot).
+            if (!isIdScopedRead
                 && isCollectionPayload
                 && matchedSnapshotFields.Count == 0
                 && !containsTargetId
-                && !ElementsContainAnyIdentityField(allElements, snapshotPkColumnName))
+                && remainingElements.Count > 0
+                && (ownerSnapshot is { Found: true } || restrictSnapshotMatchToIdentityOnly)
+                && !AllElementsHaveVerifiableComparisonField(
+                    allElements,
+                    ownerSnapshot,
+                    snapshotPkColumnName,
+                    restrictSnapshotMatchToIdentityOnly,
+                    victimExclusiveFieldValues,
+                    excludedSnapshotValues))
             {
                 return new FlowLawEvaluationResult(
                     LawId: "Law2",
@@ -1121,7 +1131,7 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.Info,
                     Reason: "VictimPresenceUnprovable",
                     Evidence:
-                        $"Law=Law2; IdentityOnlyMatch=True; IsCollectionPayload=True; HasIdentityFields=False; MatchedSnapshotFields=[]; ContainsTargetId=False; RemainingElements={remainingElements.Count}; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                        $"Law=Law2; IdentityOnlyMatch={restrictSnapshotMatchToIdentityOnly}; IsCollectionPayload=True; VerifiableComparisonFieldPresent=False; MatchedSnapshotFields=[]; ContainsTargetId=False; RemainingElements={remainingElements.Count}; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 
@@ -3559,19 +3569,201 @@ public static class FlowDataStateOracle
         return false;
     }
 
-    private static bool ElementsContainAnyIdentityField(
-        IReadOnlyList<JsonElement> elements,
-        string? snapshotPkColumnName)
+    private static bool AllElementsHaveVerifiableComparisonField(
+        IReadOnlyList<JsonElement> allElements,
+        FlowEntityRowSnapshot? ownerSnapshot,
+        string? snapshotPkColumnName,
+        bool restrictSnapshotMatchToIdentityOnly,
+        IReadOnlySet<string>? victimExclusiveFieldValues,
+        HashSet<string> excludedSnapshotValues)
     {
-        foreach (JsonElement element in elements)
+        if (allElements.Count == 0)
+        {
+            return false;
+        }
+
+        Dictionary<string, string>? exclusiveNonIdentityColumns = null;
+        if (!restrictSnapshotMatchToIdentityOnly && ownerSnapshot is { Found: true } && ownerSnapshot.ColumnValues.Count > 0)
+        {
+            exclusiveNonIdentityColumns = BuildExclusiveNonIdentityColumnMap(
+                ownerSnapshot,
+                snapshotPkColumnName,
+                victimExclusiveFieldValues,
+                excludedSnapshotValues);
+        }
+
+        foreach (JsonElement element in allElements)
         {
             if (ElementContainsAnyIdentityField(element, snapshotPkColumnName, depth: 0))
+            {
+                continue;
+            }
+
+            if (exclusiveNonIdentityColumns is { Count: > 0 }
+                && ElementHasUnmaskedExclusiveColumnField(element, exclusiveNonIdentityColumns, depth: 0))
+            {
+                continue;
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private static Dictionary<string, string> BuildExclusiveNonIdentityColumnMap(
+        FlowEntityRowSnapshot ownerSnapshot,
+        string? snapshotPkColumnName,
+        IReadOnlySet<string>? victimExclusiveFieldValues,
+        HashSet<string> excludedSnapshotValues)
+    {
+        Dictionary<string, string> result = new(StringComparer.OrdinalIgnoreCase);
+        bool hasTableUniqueness = ownerSnapshot.TableRowCount >= 2 && ownerSnapshot.TableUniqueColumnNames is not null;
+
+        foreach ((string colName, string? colVal) in ownerSnapshot.ColumnValues)
+        {
+            if (string.IsNullOrWhiteSpace(colVal) || AuditTimestampColumns.Contains(colName))
+            {
+                continue;
+            }
+
+            string trimmedVal = colVal.Trim();
+            if (trimmedVal.Length < 3
+                || excludedSnapshotValues.Contains(trimmedVal)
+                || string.Equals(trimmedVal, "true", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(trimmedVal, "false", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string normalizedCol = NormalizeColumnIdentifier(colName);
+            if (string.IsNullOrWhiteSpace(normalizedCol)
+                || IsEntityIdentityPropertyName(colName, snapshotPkColumnName)
+                || TenantIdentityFieldNames.Contains(normalizedCol)
+                || OwnerUserIdentityFieldNames.Contains(normalizedCol))
+            {
+                continue;
+            }
+
+            bool isScannerTag = victimExclusiveFieldValues is { Count: > 0 }
+                && victimExclusiveFieldValues.Contains(trimmedVal);
+            bool isExclusiveColumn = isScannerTag
+                || (hasTableUniqueness
+                    ? ownerSnapshot.TableUniqueColumnNames is not null
+                        && ownerSnapshot.TableUniqueColumnNames.Contains(colName)
+                    : !IsPureNumericString(trimmedVal) && IsDistinctiveUntrackedValue(trimmedVal));
+
+            if (isExclusiveColumn && !result.ContainsKey(normalizedCol))
+            {
+                result[normalizedCol] = trimmedVal;
+            }
+        }
+
+        return result;
+    }
+
+    private static bool ElementHasUnmaskedExclusiveColumnField(
+        JsonElement element,
+        Dictionary<string, string> exclusiveNonIdentityColumns,
+        int depth)
+    {
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in element.EnumerateArray())
+            {
+                if (ElementHasUnmaskedExclusiveColumnField(item, exclusiveNonIdentityColumns, depth + 1))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        foreach (JsonProperty prop in element.EnumerateObject())
+        {
+            string normalizedProp = NormalizeColumnIdentifier(prop.Name);
+            if (!string.IsNullOrWhiteSpace(normalizedProp)
+                && exclusiveNonIdentityColumns.TryGetValue(normalizedProp, out string? victimVal))
+            {
+                string? scalar = ExtractScalarString(prop.Value);
+                if (!string.IsNullOrWhiteSpace(scalar)
+                    && !IsMaskedOrTruncatedComparisonValue(scalar, victimVal))
+                {
+                    return true;
+                }
+            }
+
+            if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array
+                && ElementHasUnmaskedExclusiveColumnField(prop.Value, exclusiveNonIdentityColumns, depth + 1))
             {
                 return true;
             }
         }
 
         return false;
+    }
+
+    private static bool IsMaskedOrTruncatedComparisonValue(string elementValue, string victimValue)
+    {
+        string trimmedElement = elementValue.Trim();
+        string trimmedVictim = victimValue.Trim();
+        if (string.IsNullOrWhiteSpace(trimmedElement))
+        {
+            return true;
+        }
+
+        if ((trimmedElement.Contains("***", StringComparison.Ordinal) && !trimmedVictim.Contains("***", StringComparison.Ordinal))
+            || (trimmedElement.Contains("...", StringComparison.Ordinal) && !trimmedVictim.Contains("...", StringComparison.Ordinal))
+            || (trimmedElement.Contains("\u2022\u2022", StringComparison.Ordinal) && !trimmedVictim.Contains("\u2022\u2022", StringComparison.Ordinal))
+            || (trimmedElement.Contains('\u2026') && !trimmedVictim.Contains('\u2026'))
+            || ((trimmedElement.EndsWith("**", StringComparison.Ordinal) || trimmedElement.StartsWith("**", StringComparison.Ordinal))
+                && !trimmedVictim.Contains("**", StringComparison.Ordinal)))
+        {
+            return true;
+        }
+
+        if (trimmedVictim.Length > 3 && trimmedElement.Length <= 3)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string NormalizeColumnIdentifier(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return string.Empty;
+        }
+
+        return name.Replace("_", string.Empty, StringComparison.Ordinal).Trim();
+    }
+
+    private static bool IsPureNumericString(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        string trimmed = value.Trim();
+        return decimal.TryParse(
+            trimmed,
+            NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+            CultureInfo.InvariantCulture,
+            out _);
     }
 
     private static bool ElementContainsAnyIdentityField(
@@ -3744,6 +3936,7 @@ public static class FlowDataStateOracle
         string? effectiveVictimUserId,
         string? attackerTenantId,
         string? attackerUserId,
+        IReadOnlySet<string>? attackerKnownEntityIds,
         HashSet<string> excludedValues,
         IReadOnlySet<string>? victimExclusiveFieldValues)
     {
@@ -3776,7 +3969,7 @@ public static class FlowDataStateOracle
                 continue;
             }
 
-            string normalizedCol = colName.Replace("_", string.Empty, StringComparison.Ordinal).Trim();
+            string normalizedCol = NormalizeColumnIdentifier(colName);
 
             // Entity identity column: ONLY match against ID-shaped JSON fields (never ordinary numeric fields).
             if (IsEntityIdentityPropertyName(colName, snapshotPkColumnName))
@@ -3836,19 +4029,55 @@ public static class FlowDataStateOracle
                 continue;
             }
 
-            // Group A (Exclusive) vs Group B (Shared) classification for non-identity domain columns:
-            // 1. Scanner-sent tagged value recorded for this victim entity -> Group A.
-            // 2. When DB table uniqueness was measured across >= 2 rows -> STRICTLY TableUniqueColumnNames.
-            // 3. Fallback when table uniqueness unavailable or < 2 rows -> high-entropy/distinctive heuristic.
-            bool isGroupA = (victimExclusiveFieldValues is { Count: > 0 } && victimExclusiveFieldValues.Contains(trimmedVal))
-                || (hasTableUniqueness
-                    ? ownerSnapshot.TableUniqueColumnNames is not null
-                        && ownerSnapshot.TableUniqueColumnNames.Contains(colName)
-                    : IsDistinctiveUntrackedValue(trimmedVal));
+            // Z3: Split non-identity snapshot matching strictly by provenance:
+            // 1. Scanner-sent creation tags (victimExclusiveFieldValues) may match any JSON property.
+            // 2. DB table-unique columns (TableUniqueColumnNames when TableRowCount >= 2) ONLY match
+            //    JSON properties with the same normalized column name (preventing cross-column numeric collisions).
+            // 3. Fallback without DB uniqueness: distinctive non-numeric values match same column name,
+            //    or any JSON string property on elements NOT confirmed attacker-owned.
+            bool isScannerSentTag = victimExclusiveFieldValues is { Count: > 0 }
+                && victimExclusiveFieldValues.Contains(trimmedVal);
 
-            if (isGroupA && ElementsContainScalarValue(elements, trimmedVal) && matchedKeys.Add(colName))
+            if (isScannerSentTag)
             {
-                matches.Add(colName);
+                if (ElementsContainScalarValue(elements, trimmedVal) && matchedKeys.Add(colName))
+                {
+                    matches.Add(colName);
+                }
+
+                continue;
+            }
+
+            if (hasTableUniqueness)
+            {
+                if (ownerSnapshot.TableUniqueColumnNames is not null
+                    && ownerSnapshot.TableUniqueColumnNames.Contains(colName)
+                    && ElementsContainPropertyValueByColumnName(elements, colName, trimmedVal)
+                    && matchedKeys.Add(colName))
+                {
+                    matches.Add(colName);
+                }
+
+                continue;
+            }
+
+            if (!IsPureNumericString(trimmedVal) && IsDistinctiveUntrackedValue(trimmedVal))
+            {
+                bool matched = ElementsContainPropertyValueByColumnName(elements, colName, trimmedVal)
+                    || ElementsContainStringValueOnUnconfirmedElements(
+                        elements,
+                        trimmedVal,
+                        attackerKnownEntityIds,
+                        attackerTenantId,
+                        attackerUserId,
+                        effectiveVictimTenantId,
+                        effectiveVictimUserId,
+                        targetEntityId);
+
+                if (matched && matchedKeys.Add(colName))
+                {
+                    matches.Add(colName);
+                }
             }
         }
 
@@ -3893,6 +4122,151 @@ public static class FlowDataStateOracle
         }
 
         return total;
+    }
+
+    private static bool ElementsContainPropertyValueByColumnName(
+        IReadOnlyList<JsonElement> elements,
+        string columnName,
+        string expectedValue)
+    {
+        if (elements.Count == 0 || string.IsNullOrWhiteSpace(columnName) || string.IsNullOrWhiteSpace(expectedValue))
+        {
+            return false;
+        }
+
+        string normalizedTargetCol = NormalizeColumnIdentifier(columnName);
+        if (string.IsNullOrWhiteSpace(normalizedTargetCol))
+        {
+            return false;
+        }
+
+        string trimmedExpected = expectedValue.Trim();
+        foreach (JsonElement element in elements)
+        {
+            if (ElementContainsPropertyValueByColumnName(element, normalizedTargetCol, trimmedExpected, depth: 0))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ElementContainsPropertyValueByColumnName(
+        JsonElement element,
+        string normalizedTargetCol,
+        string expectedValue,
+        int depth)
+    {
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in element.EnumerateArray())
+            {
+                if (ElementContainsPropertyValueByColumnName(item, normalizedTargetCol, expectedValue, depth + 1))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        foreach (JsonProperty prop in element.EnumerateObject())
+        {
+            string normalizedProp = NormalizeColumnIdentifier(prop.Name);
+            if (string.Equals(normalizedProp, normalizedTargetCol, StringComparison.OrdinalIgnoreCase))
+            {
+                string? scalar = ExtractScalarString(prop.Value);
+                if (!string.IsNullOrWhiteSpace(scalar)
+                    && string.Equals(scalar, expectedValue, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array
+                && ElementContainsPropertyValueByColumnName(prop.Value, normalizedTargetCol, expectedValue, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ElementsContainStringValueOnUnconfirmedElements(
+        IReadOnlyList<JsonElement> elements,
+        string expectedValue,
+        IReadOnlySet<string>? attackerKnownEntityIds,
+        string? attackerTenantId,
+        string? attackerUserId,
+        string? victimTenantId,
+        string? victimUserId,
+        string? targetEntityId)
+    {
+        foreach (JsonElement element in elements)
+        {
+            ElementOwnershipBucket bucket = ClassifyJsonElementOwnership(
+                element,
+                attackerKnownEntityIds,
+                attackerTenantId,
+                attackerUserId,
+                victimTenantId,
+                victimUserId,
+                targetEntityId);
+            if (bucket == ElementOwnershipBucket.ConfirmedAttackerOwned)
+            {
+                continue;
+            }
+
+            if (PayloadContainsStringValue(element, expectedValue))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool PayloadContainsStringValue(JsonElement element, string expectedValue)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.String:
+                return string.Equals(element.GetString()?.Trim(), expectedValue, StringComparison.OrdinalIgnoreCase);
+            case JsonValueKind.Array:
+                foreach (JsonElement item in element.EnumerateArray())
+                {
+                    if (PayloadContainsStringValue(item, expectedValue))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            case JsonValueKind.Object:
+                foreach (JsonProperty prop in element.EnumerateObject())
+                {
+                    if (PayloadContainsStringValue(prop.Value, expectedValue))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            default:
+                return false;
+        }
     }
 
     private static bool ElementsContainScalarValue(IReadOnlyList<JsonElement> elements, string expectedValue)

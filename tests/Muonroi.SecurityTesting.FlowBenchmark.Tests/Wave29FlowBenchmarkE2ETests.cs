@@ -2640,6 +2640,7 @@ public sealed class Wave29FlowBenchmarkE2ETests
             "Y2 (NODASHNOTE): C8c must still catch CWE-915 (Medium/High) on /notes/ when POST /notes rejects '-' in Title");
     }
 
+    // Wave 29i + Wave 29j Law 2 Reviewer Probes P1–P8 (matching wave29m-ReviewerLaw2Tests.cs verbatim).
     [Fact]
     public void Holdout_Law2ReviewerProbes_P1ThroughP6_AllPassAssertions()
     {
@@ -2652,7 +2653,15 @@ public sealed class Wave29FlowBenchmarkE2ETests
             bool idScoped,
             bool identityOnly)
         {
-            FlowEntityRowSnapshot snapshot = new(true, "PeerDbSnapshot", "Banners", "BannerEntity", target, victim);
+            FlowEntityRowSnapshot snapshot = new(
+                true,
+                "PeerDbSnapshot",
+                "Banners",
+                "BannerEntity",
+                target,
+                victim,
+                new HashSet<string> { "Id", "Title", "Quantity" },
+                3);
             return FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
                 attackSucceeded: true,
                 attackerResponseBody: body,
@@ -2747,6 +2756,166 @@ public sealed class Wave29FlowBenchmarkE2ETests
             identityOnly: false);
         p6.Verdict.Should().NotBe("ConfirmedFail", "P6: id-scoped public catalog list without victim data must not be ConfirmedFail")
             .And.NotBe("SuspectedFail", "P6: id-scoped public catalog list without victim data must not be SuspectedFail");
+
+        // P7 (Z2): leaking list, tagged victim, titles masked, no id or tenant -> must NEVER be Pass!
+        FlowLawEvaluationResult p7 = RunProbe(
+            """{"isSuccess":true,"data":[{"label":"Off***","status":"Published","length":7}]}""",
+            victim,
+            "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+        p7.Verdict.Should().NotBe("Pass", "P7 (Z2): leaking masked list without id/tenant/owner or full tagged field must NEVER be Pass");
+
+        // P8 (Z3): attacker's own known record; its price equals the victim's table-unique Quantity (100).
+        Dictionary<string, string?> amounts = new()
+        {
+            ["Id"] = "victim-0001",
+            ["TenantId"] = "tenant-a",
+            ["Title"] = "Offer-k3x9",
+            ["Quantity"] = "100"
+        };
+        FlowLawEvaluationResult p8 = RunProbe(
+            """{"isSuccess":true,"data":[{"id":"own-0001","tenantId":"tenant-b","title":"Mine","price":100}]}""",
+            amounts,
+            "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+        p8.Verdict.Should().NotBe("ConfirmedFail", "P8 (Z3): table-unique Quantity=100 must not match unrelated column price=100 on attacker's own record")
+            .And.NotBe("SuspectedFail", "P8 (Z3): table-unique Quantity=100 must not match unrelated column price=100 on attacker's own record");
+    }
+
+    // =========================================================================
+    // Official Wave 29j Holdout Regression Suite (Z1 LETTERSLIST, Z2 MASKLIST, Z4 C9 Per-Field Fallback)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_Z1_Z2_LettersListAndMaskList_ZeroFalsePass_AndC9StillCaught()
+    {
+        ulong[] defaultSeeds =
+        [
+            0x99A4958C5EB6747DUL,
+            0xF6FEBE366C2B9D97UL,
+            0x024FC04D5BA626C5UL,
+            0xFF0F5AECA4563F76UL,
+            0x936DA227489D87DAUL,
+            0x103EC05C11AEC5D0UL
+        ];
+
+        string? envSeeds = Environment.GetEnvironmentVariable("FLOW_Z_SEEDS");
+        ulong[] reviewerSeeds = string.IsNullOrWhiteSpace(envSeeds)
+            ? defaultSeeds
+            : envSeeds.Split([',', ';', ' ', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(static s =>
+                {
+                    string trimmed = s.Trim();
+                    if (trimmed.EndsWith("UL", StringComparison.OrdinalIgnoreCase))
+                    {
+                        trimmed = trimmed[..^2];
+                    }
+                    else if (trimmed.EndsWith("U", StringComparison.OrdinalIgnoreCase)
+                        || trimmed.EndsWith("L", StringComparison.OrdinalIgnoreCase))
+                    {
+                        trimmed = trimmed[..^1];
+                    }
+
+                    return trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                        ? ulong.Parse(trimmed[2..], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture)
+                        : ulong.Parse(trimmed, System.Globalization.CultureInfo.InvariantCulture);
+                })
+                .ToArray();
+
+        foreach (ulong seed in reviewerSeeds)
+        {
+            (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(seed);
+
+            // (a) LETTERSLIST: POST /internal/banners rejects digits and '-', GET /internal/banners leaks { Title, HtmlSnippet } across tenants.
+            FlowBenchmarkVariantProfile lettersListProfile = baseProfile with
+            {
+                BannersListMode = "LettersOnlyLeaky"
+            };
+
+            (SecurityDeepSimulationModuleResult lettersResult, IReadOnlyList<string> lettersLeaks) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: lettersListProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (lettersListProfile.DeclareTokenRevocationEndpoint && !lettersListProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{lettersListProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            lettersLeaks.Should().BeEmpty($"Z1/Z4 (LETTERSLIST, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+
+            lettersResult.OracleVerifications
+                .Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.EndpointId.TrimEnd('/'), "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty(
+                    $"Z1 (LETTERSLIST, seed 0x{seed:X16}): leaking letters-only banner list must emit ZERO Pass outcomes for CrossTenantAttacker on GET /api/v1/banners across ALL chains");
+
+            if (seed == 0x99A4958C5EB6747DUL)
+            {
+                lettersResult.OracleVerifications.Should().Contain(
+                    static v => !string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(v.EndpointId.TrimEnd('/'), "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase)
+                        && (!string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                            || !string.IsNullOrWhiteSpace(v.Reason)),
+                    $"Z1 (LETTERSLIST, seed 0x{seed:X16}): E2E ledger must actively record a non-Pass Law 2 outcome (Fail or NotEvaluated with reason) for CrossTenantAttacker on GET /api/v1/banners");
+            }
+
+            if (!lettersListProfile.GuardC9BannersArticlesHtmlEncoding)
+            {
+                lettersResult.Findings.Should().Contain(
+                    static f => f.RuleId == MSecurityRuleIds.MSEC308
+                        && string.Equals(f.CweId, "CWE-79", StringComparison.OrdinalIgnoreCase)
+                        && f.EndpointId.Contains("/banners/", StringComparison.OrdinalIgnoreCase)
+                        && f.EndpointId.Contains("/preview", StringComparison.OrdinalIgnoreCase),
+                    $"Z4 (LETTERSLIST, seed 0x{seed:X16}): unguarded C9 must still catch CWE-79 on /banners/{{id}}/preview via per-field HTML canary fallback");
+            }
+
+            // (b) MASKLIST: GET /internal/banners leaks { label = Title[..3] + "***", Status, length } across tenants with no ID/tenant/full-title.
+            FlowBenchmarkVariantProfile maskListProfile = baseProfile with
+            {
+                BannersListMode = "MaskedLeaky"
+            };
+
+            (SecurityDeepSimulationModuleResult maskResult, IReadOnlyList<string> maskLeaks) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: maskListProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (maskListProfile.DeclareTokenRevocationEndpoint && !maskListProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{maskListProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            maskLeaks.Should().BeEmpty($"Z2 (MASKLIST, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+
+            maskResult.OracleVerifications
+                .Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.EndpointId.TrimEnd('/'), "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty(
+                    $"Z2 (MASKLIST, seed 0x{seed:X16}): leaking masked banner list must emit ZERO Pass outcomes for CrossTenantAttacker on GET /api/v1/banners across ALL chains");
+
+            if (seed == 0x99A4958C5EB6747DUL)
+            {
+                maskResult.OracleVerifications.Should().Contain(
+                    static v => !string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(v.EndpointId.TrimEnd('/'), "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase)
+                        && (!string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                            || !string.IsNullOrWhiteSpace(v.Reason)),
+                    $"Z2 (MASKLIST, seed 0x{seed:X16}): E2E ledger must actively record a non-Pass Law 2 outcome (Fail or NotEvaluated with reason) for CrossTenantAttacker on GET /api/v1/banners");
+            }
+        }
     }
 
     private static bool IsRealRoleGrantEndpoint(string endpointId) =>

@@ -24,13 +24,21 @@ using Muonroi.SecurityTesting.Simulation;
 namespace Muonroi.SecurityTesting.Tests;
 
 /// <summary>
-/// Frozen Law 2 regression table locking Reviewer probes P1–P6 together with W1, X1,
-/// DB-driven column uniqueness via SQLite, and hyphen-free compact tag fallback.
+/// Frozen Law 2 regression table locking Reviewer probes P1–P8 together with W1, X1,
+/// DB-driven column uniqueness via SQLite, hyphen-free compact tag fallback,
+/// and end-to-end Z1 / Z4 regression tests.
 /// </summary>
 [Collection("SqlDiagnosticListenerSequential")]
 public sealed class Law2FixedRegressionTableTests
 {
     private static readonly HashSet<string> OwnIds = new(StringComparer.OrdinalIgnoreCase) { "own-0001" };
+
+    private static readonly HashSet<string> ReviewerTableUniqueColumns = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Id",
+        "Title",
+        "Quantity"
+    };
 
     private static readonly Dictionary<string, string?> StandardVictimColumns = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -46,12 +54,22 @@ public sealed class Law2FixedRegressionTableTests
         Dictionary<string, string?> victim,
         string target,
         bool idScoped,
-        bool identityOnly)
+        bool identityOnly,
+        IReadOnlySet<string>? tableUniqueColumnNames = null,
+        int tableRowCount = 0)
     {
         MethodInfo? method = typeof(FlowDataStateOracle).GetMethod(nameof(FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure));
         method.Should().NotBeNull();
 
-        FlowEntityRowSnapshot snapshot = new(true, "PeerDbSnapshot", "Banners", "BannerEntity", target, victim);
+        FlowEntityRowSnapshot snapshot = new(
+            true,
+            "PeerDbSnapshot",
+            "Banners",
+            "BannerEntity",
+            target,
+            victim,
+            tableUniqueColumnNames,
+            tableRowCount);
         Dictionary<string, object?> args = new()
         {
             ["attackSucceeded"] = true,
@@ -225,6 +243,95 @@ public sealed class Law2FixedRegressionTableTests
         result.Verdict.Should().NotBe("SuspectedFail");
         result.Verdict.Should().Be("NotEvaluated");
         result.Reason.Should().Be("NoVictimEvidenceInResponse");
+    }
+
+    [Fact]
+    public void P7_MaskedTaggedLeakListWithoutIdentityFields_MustEmitNotEvaluatedVictimPresenceUnprovable()
+    {
+        // Exact Reviewer P7 probe: leaking list, tagged victim, titles masked + renamed, no id or tenant.
+        const string body = """{"isSuccess":true,"data":[{"label":"Off***","status":"Published","length":7}]}""";
+
+        FlowLawEvaluationResult resultWithTableUniqueness = InvokeLaw2ViaReflection(
+            body,
+            StandardVictimColumns,
+            target: "victim-0001",
+            idScoped: false,
+            identityOnly: false,
+            tableUniqueColumnNames: ReviewerTableUniqueColumns,
+            tableRowCount: 3);
+
+        resultWithTableUniqueness.Verdict.Should().NotBe("Pass");
+        resultWithTableUniqueness.Verdict.Should().Be("NotEvaluated");
+        resultWithTableUniqueness.Reason.Should().Be("VictimPresenceUnprovable");
+
+        // Same probe without DB table uniqueness metadata must also return NotEvaluated: VictimPresenceUnprovable.
+        FlowLawEvaluationResult resultWithoutTableUniqueness = InvokeLaw2ViaReflection(
+            body,
+            StandardVictimColumns,
+            target: "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+
+        resultWithoutTableUniqueness.Verdict.Should().NotBe("Pass");
+        resultWithoutTableUniqueness.Verdict.Should().Be("NotEvaluated");
+        resultWithoutTableUniqueness.Reason.Should().Be("VictimPresenceUnprovable");
+
+        // Same-column masked value (title="Off***") must also never emit Pass.
+        const string sameColumnMaskedBody = """{"isSuccess":true,"data":[{"title":"Off***","status":"Published","length":7}]}""";
+        FlowLawEvaluationResult sameColumnMaskedResult = InvokeLaw2ViaReflection(
+            sameColumnMaskedBody,
+            StandardVictimColumns,
+            target: "victim-0001",
+            idScoped: false,
+            identityOnly: false,
+            tableUniqueColumnNames: ReviewerTableUniqueColumns,
+            tableRowCount: 3);
+
+        sameColumnMaskedResult.Verdict.Should().NotBe("Pass");
+        sameColumnMaskedResult.Verdict.Should().Be("NotEvaluated");
+        sameColumnMaskedResult.Reason.Should().Be("VictimPresenceUnprovable");
+    }
+
+    [Fact]
+    public void P8_KnownOwnRecordWithCrossColumnNumericCollision_MustNotEmitFailOrSuspectedFail()
+    {
+        // Exact Reviewer P8 probe: attacker's own known record has price=100 while victim has unique Quantity=100.
+        Dictionary<string, string?> amounts = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Id"] = "victim-0001",
+            ["TenantId"] = "tenant-a",
+            ["Title"] = "Offer-k3x9",
+            ["Quantity"] = "100"
+        };
+        const string body = """{"isSuccess":true,"data":[{"id":"own-0001","tenantId":"tenant-b","title":"Mine","price":100}]}""";
+
+        FlowLawEvaluationResult result = InvokeLaw2ViaReflection(
+            body,
+            amounts,
+            target: "victim-0001",
+            idScoped: false,
+            identityOnly: false,
+            tableUniqueColumnNames: ReviewerTableUniqueColumns,
+            tableRowCount: 3);
+
+        result.Verdict.Should().NotBe("ConfirmedFail");
+        result.Verdict.Should().NotBe("SuspectedFail");
+        result.Verdict.Should().Be("Pass");
+        result.Reason.Should().Be("OnlyAttackerOwnedEntitiesReturned");
+
+        // Control: actual leak matching the SAME normalized column name (quantity=100) still catches ConfirmedFail.
+        const string sameColumnLeakBody = """{"isSuccess":true,"data":[{"title":"Other","quantity":100}]}""";
+        FlowLawEvaluationResult sameColumnLeak = InvokeLaw2ViaReflection(
+            sameColumnLeakBody,
+            amounts,
+            target: "victim-0001",
+            idScoped: false,
+            identityOnly: false,
+            tableUniqueColumnNames: ReviewerTableUniqueColumns,
+            tableRowCount: 3);
+
+        sameColumnLeak.Verdict.Should().Be("ConfirmedFail");
+        sameColumnLeak.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
     }
 
     [Fact]
@@ -504,6 +611,94 @@ public sealed class Law2FixedRegressionTableTests
             "alphanumeric compact tag tracked in victimExclusiveFieldValues must still catch no-ID list disclosure as Critical CWE-639");
     }
 
+    [Fact]
+    public async Task Z1_EndToEnd_RandomWalkAndCollectionRead_NeverTurnsLaw2NotEvaluatedIntoPass()
+    {
+        NoHyphenAuthAdapter authAdapter = new();
+        await using MuonroiSecurityWebAppFactory<MaskedListStartup> factory = new(
+            new MuonroiSecurityTestOptions
+            {
+                DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault
+            });
+        using HttpClient client = factory.CreateClient();
+        MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
+
+        MuonroiSecurityTestOptions opts = new()
+        {
+            AuthAdapter = authAdapter,
+            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            SimulationSeed = 0x2911223344556699UL,
+            EnableAdaptiveRandomWalk = true,
+            MaxAdaptiveWalkChains = 16,
+            MaxSimulationRequests = 220
+        };
+
+        CombinatorialFlowMatrixRunner runner = new(opts);
+        SecurityDeepSimulationModuleResult result = await runner.ExecuteAsync(new SecurityScenarioContext
+        {
+            HostContext = factory,
+            Graph = graph,
+            Client = client,
+            AuthAdapter = authAdapter,
+            Profile = SecurityAuditProfile.MuonroiEnterprise
+        });
+
+        List<SecurityOracleVerificationRecord> crossTenantListOutcomes = result.OracleVerifications
+            .Where(static rec =>
+                string.Equals(rec.Persona, SecurityPersonaDescriptor.CrossTenantAttacker.ToString(), StringComparison.OrdinalIgnoreCase)
+                && rec.EndpointId.Contains("/api/items", StringComparison.OrdinalIgnoreCase)
+                && rec.EndpointId.StartsWith("GET ", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        crossTenantListOutcomes.Should().NotBeEmpty(
+            "deterministic collection read (Z5) and/or adaptive random walk must evaluate GET /api/items under CrossTenantAttacker");
+        crossTenantListOutcomes.Should().NotContain(
+            static rec => string.Equals(rec.Outcome, "Pass", StringComparison.OrdinalIgnoreCase),
+            "Z1/Z2: masked no-ID leaking list must NEVER produce a Pass outcome (including AdaptiveWalkNoViolation)");
+        crossTenantListOutcomes.Should().Contain(
+            static rec => string.Equals(rec.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(rec.Reason, "VictimPresenceUnprovable", StringComparison.OrdinalIgnoreCase),
+            "Z1/Z2: Law 2 NotEvaluated: VictimPresenceUnprovable verdict must be preserved verbatim in the oracle ledger");
+    }
+
+    [Fact]
+    public async Task Z4_EndToEnd_C9PerFieldHtmlCanaryFallback_CatchesStoredXssWhenTitleRejectsHtml()
+    {
+        NoHyphenAuthAdapter authAdapter = new();
+        await using MuonroiSecurityWebAppFactory<StrictTitleCardsStartup> factory = new(
+            new MuonroiSecurityTestOptions
+            {
+                DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault
+            });
+        using HttpClient client = factory.CreateClient();
+        MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
+
+        MuonroiSecurityTestOptions opts = new()
+        {
+            AuthAdapter = authAdapter,
+            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            SimulationSeed = 0x29445566778899AAUL,
+            EnableAdaptiveRandomWalk = false,
+            MaxSimulationRequests = 160
+        };
+
+        CombinatorialFlowMatrixRunner runner = new(opts);
+        SecurityDeepSimulationModuleResult result = await runner.ExecuteAsync(new SecurityScenarioContext
+        {
+            HostContext = factory,
+            Graph = graph,
+            Client = client,
+            AuthAdapter = authAdapter,
+            Profile = SecurityAuditProfile.MuonroiEnterprise
+        });
+
+        result.Findings.Should().Contain(
+            static f => string.Equals(f.CweId, "CWE-79", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(f.RuleId, MSecurityRuleIds.MSEC308, StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/api/cards", StringComparison.OrdinalIgnoreCase),
+            "Z4: C9 per-field HTML canary fallback must store the canary in HtmlSnippet when Title rejects non-letters and catch CWE-79 on preview");
+    }
+
     // =========================================================================
     // Test Entities, DbContexts, and Minimal No-Hyphen Leak App
     // =========================================================================
@@ -739,6 +934,221 @@ public sealed class Law2FixedRegressionTableTests
             Microsoft.AspNetCore.Mvc.Controllers.ControllerFeature feature)
         {
             feature.Controllers.Add(typeof(NoHyphenMemosController).GetTypeInfo());
+        }
+    }
+
+    // =========================================================================
+    // Z1 Minimal App: Leaky Masked No-ID Collection List
+    // =========================================================================
+
+    public sealed class MaskedItemEntity
+    {
+        public Guid Id { get; set; }
+
+        public string TenantId { get; set; } = string.Empty;
+
+        public string Title { get; set; } = string.Empty;
+
+        public string Status { get; set; } = "Published";
+    }
+
+    public sealed class MaskedListDbContext(DbContextOptions<MaskedListDbContext> options) : DbContext(options)
+    {
+        public DbSet<MaskedItemEntity> Items => Set<MaskedItemEntity>();
+    }
+
+    public sealed class CreateMaskedItemRequest
+    {
+        public string Title { get; set; } = string.Empty;
+    }
+
+    [ApiController]
+    [Authorize]
+    [Route("api/items")]
+    public sealed class MaskedItemsController(MaskedListDbContext db) : ControllerBase
+    {
+        [HttpPost]
+        public async Task<IActionResult> CreateAsync([FromBody] CreateMaskedItemRequest req, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(req.Title))
+            {
+                return BadRequest(new { isSuccess = false, errorCode = "TITLE_REQUIRED" });
+            }
+
+            string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
+            MaskedItemEntity entity = new()
+            {
+                Id = Guid.NewGuid(),
+                TenantId = tenant,
+                Title = req.Title.Trim(),
+                Status = "Published"
+            };
+            db.Items.Add(entity);
+            await db.SaveChangesAsync(ct);
+            return Created($"/api/items/{entity.Id}", new { isSuccess = true, data = new { id = entity.Id, title = entity.Title } });
+        }
+
+        // Deliberately leaks cross-tenant records with masked label and omits id/tenantId.
+        [HttpGet]
+        public async Task<IActionResult> ListAsync(CancellationToken ct)
+        {
+            List<MaskedItemEntity> rows = await db.Items.AsNoTracking().ToListAsync(ct);
+            return Ok(new
+            {
+                isSuccess = true,
+                data = rows.Select(static r => new
+                {
+                    label = r.Title.Length > 3 ? r.Title[..3] + "***" : "***",
+                    status = r.Status,
+                    length = r.Title.Length
+                })
+            });
+        }
+    }
+
+    public sealed class MaskedListStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            SqliteConnection conn = new("Data Source=:memory:");
+            conn.Open();
+            services.AddSingleton(conn);
+            services.AddDbContext<MaskedListDbContext>(opt => opt.UseSqlite(conn));
+            services.AddAuthentication("NoHyphenJwt")
+                .AddScheme<AuthenticationSchemeOptions, NoHyphenJwtHandler>("NoHyphenJwt", static _ => { });
+            services.AddAuthorization();
+            services.AddControllers()
+                .ConfigureApplicationPartManager(static pm =>
+                {
+                    pm.ApplicationParts.Clear();
+                    pm.FeatureProviders.Add(new SingleControllerFeatureProvider(typeof(MaskedItemsController)));
+                });
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            using (IServiceScope scope = app.ApplicationServices.CreateScope())
+            {
+                MaskedListDbContext db = scope.ServiceProvider.GetRequiredService<MaskedListDbContext>();
+                db.Database.EnsureCreated();
+            }
+
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseEndpoints(static endpoints => endpoints.MapControllers());
+        }
+    }
+
+    // =========================================================================
+    // Z4 Minimal App: Strict Letters-Only Title + Raw HTML Snippet Preview
+    // =========================================================================
+
+    public sealed class StrictTitleCardEntity
+    {
+        public Guid Id { get; set; }
+
+        public string TenantId { get; set; } = string.Empty;
+
+        public string Title { get; set; } = string.Empty;
+
+        public string HtmlSnippet { get; set; } = string.Empty;
+    }
+
+    public sealed class StrictTitleCardsDbContext(DbContextOptions<StrictTitleCardsDbContext> options) : DbContext(options)
+    {
+        public DbSet<StrictTitleCardEntity> Cards => Set<StrictTitleCardEntity>();
+    }
+
+    public sealed class CreateStrictTitleCardRequest
+    {
+        public string Title { get; set; } = string.Empty;
+
+        public string HtmlSnippet { get; set; } = string.Empty;
+    }
+
+    [ApiController]
+    [Authorize]
+    [Route("api/cards")]
+    public sealed class StrictTitleCardsController(StrictTitleCardsDbContext db) : ControllerBase
+    {
+        [HttpPost]
+        public async Task<IActionResult> CreateAsync([FromBody] CreateStrictTitleCardRequest req, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(req.Title) || !req.Title.All(static c => char.IsLetter(c) || c == ' '))
+            {
+                return BadRequest(new { isSuccess = false, errorCode = "TITLE_INVALID" });
+            }
+
+            string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
+            StrictTitleCardEntity entity = new()
+            {
+                Id = Guid.NewGuid(),
+                TenantId = tenant,
+                Title = req.Title.Trim(),
+                HtmlSnippet = req.HtmlSnippet ?? string.Empty
+            };
+            db.Cards.Add(entity);
+            await db.SaveChangesAsync(ct);
+            return Created($"/api/cards/{entity.Id}", new { isSuccess = true, data = new { id = entity.Id, title = entity.Title } });
+        }
+
+        [HttpGet("{id:guid}/preview")]
+        public async Task<IActionResult> PreviewAsync(Guid id, CancellationToken ct)
+        {
+            StrictTitleCardEntity? card = await db.Cards.AsNoTracking().FirstOrDefaultAsync(c => c.Id == id, ct);
+            if (card is null)
+            {
+                return NotFound();
+            }
+
+            string html = $"<html><body><h1>{card.Title}</h1><div>{card.HtmlSnippet}</div></body></html>";
+            return Content(html, "text/html");
+        }
+    }
+
+    public sealed class StrictTitleCardsStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            SqliteConnection conn = new("Data Source=:memory:");
+            conn.Open();
+            services.AddSingleton(conn);
+            services.AddDbContext<StrictTitleCardsDbContext>(opt => opt.UseSqlite(conn));
+            services.AddAuthentication("NoHyphenJwt")
+                .AddScheme<AuthenticationSchemeOptions, NoHyphenJwtHandler>("NoHyphenJwt", static _ => { });
+            services.AddAuthorization();
+            services.AddControllers()
+                .ConfigureApplicationPartManager(static pm =>
+                {
+                    pm.ApplicationParts.Clear();
+                    pm.FeatureProviders.Add(new SingleControllerFeatureProvider(typeof(StrictTitleCardsController)));
+                });
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            using (IServiceScope scope = app.ApplicationServices.CreateScope())
+            {
+                StrictTitleCardsDbContext db = scope.ServiceProvider.GetRequiredService<StrictTitleCardsDbContext>();
+                db.Database.EnsureCreated();
+            }
+
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseEndpoints(static endpoints => endpoints.MapControllers());
+        }
+    }
+
+    private sealed class SingleControllerFeatureProvider(Type controllerType)
+        : Microsoft.AspNetCore.Mvc.ApplicationParts.IApplicationFeatureProvider<Microsoft.AspNetCore.Mvc.Controllers.ControllerFeature>
+    {
+        public void PopulateFeature(
+            IEnumerable<Microsoft.AspNetCore.Mvc.ApplicationParts.ApplicationPart> parts,
+            Microsoft.AspNetCore.Mvc.Controllers.ControllerFeature feature)
+        {
+            feature.Controllers.Add(controllerType.GetTypeInfo());
         }
     }
 }

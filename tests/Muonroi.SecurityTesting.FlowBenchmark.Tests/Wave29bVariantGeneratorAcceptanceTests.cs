@@ -44,8 +44,8 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
     ];
 
     private static readonly string[] RequiredChainBuckets = ["C1", "C2", "C3", "C4", "C5_Declared", "C6", "C7", "C8", "C9"];
-    private static readonly string[] AllTrackedBuckets = ["C1", "C2", "C3", "C4", "C5", "C5_Declared", "C5_Undeclared", "C6", "C7", "C8", "C8a", "C8b", "C8c", "C8d", "C9", "TierA"];
-    private static readonly string[] PassChainBuckets = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8a", "C8b", "C8c", "C8d", "C9", "TierA"];
+    private static readonly string[] AllTrackedBuckets = ["C1", "C2", "C3", "C4", "C5", "C5_Declared", "C5_Undeclared", "C6", "C7", "C8", "C8a", "C8b", "C8c", "C8d", "C9", "TierA", "TierA_List"];
+    private static readonly string[] PassChainBuckets = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8a", "C8b", "C8c", "C8d", "C9", "TierA", "TierA_List"];
 
     private static readonly JsonSerializerOptions SummaryJsonOptions = new()
     {
@@ -183,7 +183,7 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
 
         // Emit formatted per-chain recall report (including separate Reachable vs Blocked metrics and C5_Declared vs C5_Undeclared).
         StringBuilder table = new();
-        table.AppendLine($"=== Wave 29i Y1-Y4 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
+        table.AppendLine($"=== Wave 29j Z1-Z6 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
         table.AppendLine("Chain         | Injected | Detected | Recall  | Blocked | ReachInj | ReachRecall");
         table.AppendLine("--------------+----------+----------+---------+---------+----------+------------");
         foreach (string bucket in AllTrackedBuckets)
@@ -839,6 +839,10 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 && string.Equals(finding.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
                 && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
 
+            "TierA_List" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(finding.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(finding.EndpointId.TrimEnd('/'), entry.EndpointPattern.TrimEnd('/')),
+
             "C9" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC308, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(finding.CweId, "CWE-79", StringComparison.OrdinalIgnoreCase)
                 && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
@@ -888,6 +892,9 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
 
             "TierA" => details.Contains("ChainType=TierA_RandomWalk;", StringComparison.OrdinalIgnoreCase)
                 && EndpointMatches(rec.EndpointId, entry.EndpointPattern)
+                && string.Equals(rec.Persona, entry.TargetPersona, StringComparison.OrdinalIgnoreCase),
+
+            "TierA_List" => EndpointMatches(rec.EndpointId.TrimEnd('/'), entry.EndpointPattern.TrimEnd('/'))
                 && string.Equals(rec.Persona, entry.TargetPersona, StringComparison.OrdinalIgnoreCase),
 
             "C9" => details.Contains("ChainType=C9;", StringComparison.OrdinalIgnoreCase)

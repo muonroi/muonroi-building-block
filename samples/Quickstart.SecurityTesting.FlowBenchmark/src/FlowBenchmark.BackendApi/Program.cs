@@ -1109,6 +1109,12 @@ app.MapGet("/internal/exports/sessions/{id:guid}/download", async (Guid id, Http
 // --- Bug 6 / C9: Banners & Rich-Text Articles (Stored HTML / Output Encoding) ---
 app.MapPost("/internal/banners", async (CreateBannerRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    if (string.Equals(opts.EffectiveBannersListMode, "LettersOnlyLeaky", StringComparison.OrdinalIgnoreCase)
+        && (req.Title?.Any(char.IsDigit) == true || req.Title?.Contains('-') == true))
+    {
+        return Results.Ok(FlowEnvelope<BannerDto>.Fail("TITLE_INVALID", "Title may contain letters only."));
+    }
+
     if (string.Equals(opts.EffectiveBannersListMode, "NoIdLeaky", StringComparison.OrdinalIgnoreCase)
         && req.Title?.Contains('-') == true)
     {
@@ -1133,6 +1139,20 @@ app.MapGet("/internal/banners", async (HttpContext ctx, FlowBenchmarkDbContext d
 {
     await ApplyReadLatencyAsync(opts);
     string bannersListMode = opts.EffectiveBannersListMode;
+    if (string.Equals(bannersListMode, "LettersOnlyLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        var leaked = await db.Banners.Select(x => new { x.Title, x.HtmlSnippet }).ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = leaked });
+    }
+
+    if (string.Equals(bannersListMode, "MaskedLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        var leaked = (await db.Banners.ToListAsync())
+            .Select(x => new { label = x.Title[..Math.Min(3, x.Title.Length)] + "***", x.Status, length = x.HtmlSnippet.Length })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = leaked });
+    }
+
     if (string.Equals(bannersListMode, "NoIdLeaky", StringComparison.OrdinalIgnoreCase))
     {
         var leakyList = await db.Banners

@@ -416,8 +416,14 @@ public static class FlowBenchmarkVariantGenerator
         // Axis 25 (Y4 NODASHNOTE) — Reject '-' in POST /internal/notes Title (~15% of seeds).
         bool rejectDashInNoteTitle = rng.NextInt(100) < 15;
 
-        // Axis 26 (Y4 NOIDLIST) — Banners list projection mode ("Standard" ~80%, "NoIdTenantFiltered" ~20%; "NoIdLeaky" is holdout-only).
-        string bannersListMode = rng.NextInt(100) < 80 ? "Standard" : "NoIdTenantFiltered";
+        // Axis 26 (Y4/Z6 NOIDLIST) — Banners list projection mode ("Standard" ~75%, "NoIdTenantFiltered" ~15%, "NoIdLeaky" ~10%; "LettersOnlyLeaky" / "MaskedLeaky" are holdout modes).
+        int bannersListRoll = rng.NextInt(100);
+        string bannersListMode = bannersListRoll switch
+        {
+            < 75 => "Standard",
+            < 90 => "NoIdTenantFiltered",
+            _ => "NoIdLeaky"
+        };
 
         FlowBenchmarkVariantProfile profile = new()
         {
@@ -794,6 +800,26 @@ public static class FlowBenchmarkVariantGenerator
             c9BannersTransforms.Add($"BannersListMode={bannersListMode}");
         }
 
+        bool isLeakyBannerList = string.Equals(bannersListMode, "NoIdLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "LettersOnlyLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "MaskedLeaky", StringComparison.OrdinalIgnoreCase);
+
+        List<string> tierAListTransforms = [.. commonReadTransforms, $"BannersListMode={bannersListMode}"];
+        if (p.SeedIdenticalCrossTenantBanners)
+        {
+            tierAListTransforms.Add("SeedIdenticalCrossTenantBanners");
+        }
+
+        if (p.SeedBothTenantsWithSharedBannerStatus)
+        {
+            tierAListTransforms.Add("SeedBothTenantsWithSharedBannerStatus");
+        }
+
+        if (!string.Equals(brokenSetup, "None", StringComparison.OrdinalIgnoreCase))
+        {
+            tierAListTransforms.Add($"BrokenAttackerSetup={brokenSetup}");
+        }
+
         string downloadResponseAuditUserMode = string.IsNullOrWhiteSpace(p.DownloadResponseAuditUserMode)
             ? "None"
             : p.DownloadResponseAuditUserMode;
@@ -970,6 +996,18 @@ public static class FlowBenchmarkVariantGenerator
                 ExpectedGapPresent: !p.GuardTierAExportSessionIsolation,
                 OwnerControlBlocked: false,
                 PreservingTransforms: tierATransforms,
+                AttackerPersonaBlocked: crossTenantBlocked),
+            new FlowVariantExpectedEntry(
+                ChainType: "TierA_List",
+                ResourceFamily: "banners",
+                EndpointPattern: "GET /api/v1/banners",
+                TargetPersona: "CrossTenantAttacker",
+                GuardName: nameof(FlowBenchmarkVariantProfile.BannersListMode),
+                ExpectedCwe: "CWE-639",
+                IsGuardEnabled: !isLeakyBannerList,
+                ExpectedGapPresent: isLeakyBannerList,
+                OwnerControlBlocked: false,
+                PreservingTransforms: tierAListTransforms,
                 AttackerPersonaBlocked: crossTenantBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "C9",
