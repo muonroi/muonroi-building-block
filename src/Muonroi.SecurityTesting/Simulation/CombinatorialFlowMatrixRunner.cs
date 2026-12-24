@@ -259,6 +259,8 @@ public sealed class CombinatorialFlowMatrixRunner(
         }
 
         // C5 runs LAST so revoking a live owner token mid-flow never invalidates C1-C4, C6-C9, or Tier A.
+        // Release reserved C5 budget right before C5 runs so C5 gets its slice even if earlier chains exhausted the main budget.
+        state.ReleaseReservedC5Budget();
         await ExecuteChainC5PostRevokeWindowAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
 
         // Y6 Criterion 4: End-of-run 401-only invariant for attacker personas.
@@ -302,6 +304,11 @@ public sealed class CombinatorialFlowMatrixRunner(
             state.OracleVerifications.Count,
             state.HaltedByMemoryWatchdog);
 
+        int budgetExhaustedChainsCount = statsByType.Values.Sum(static s => s.BudgetExhausted);
+        Dictionary<string, int> budgetExhaustedChainsByType = statsByType
+            .Where(static kv => kv.Value.BudgetExhausted > 0)
+            .ToDictionary(static kv => kv.Key, static kv => kv.Value.BudgetExhausted, StringComparer.OrdinalIgnoreCase);
+
         return new SecurityDeepSimulationModuleResult
         {
             Findings = state.Findings,
@@ -321,7 +328,10 @@ public sealed class CombinatorialFlowMatrixRunner(
             PersonaEndpointCapabilities = personaEndpointCapabilities,
             OwnershipUnverifiedEndpoints = ownershipUnverifiedEndpoints,
             TokenRevocationEndpointDeclared = tokenRevocationDeclared,
-            TokenRevocationCoverageWarning = tokenRevocationCoverageWarning
+            TokenRevocationCoverageWarning = tokenRevocationCoverageWarning,
+            MaxSimulationRequests = maxRequests,
+            BudgetExhaustedChainsCount = budgetExhaustedChainsCount,
+            BudgetExhaustedChainsByType = budgetExhaustedChainsByType
         };
     }
 
@@ -1252,25 +1262,53 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
 
             string directUrl = MaterializeRoute(ep, resourceId: null, state: state);
-            string? directBody = !isRead && RequiresRequestBody(ep)
-                ? BuildProducerBodyJson(ep, GetBranchSeeds(state), state, uniqueSuffix: $"self-{persona}-{state.NextDeterministicHex(6)}", persona: persona)
-                : null;
-            StepExecutionResult directStep = await SendStepAsync(
-                    state,
-                    ep,
-                    directUrl,
-                    persona,
-                    directBody,
-                    stepIndex: 0,
-                    chainLabel: $"SelfControlDirect:{persona}",
-                    cancellationToken,
-                    isOperationalProbe: true)
-                .ConfigureAwait(false);
+            StepExecutionResult directStep;
+            string? directBody = null;
+            ProducerTagMode directUsedMode = ProducerTagMode.Normal;
+            if (!isRead && RequiresRequestBody(ep))
+            {
+                (directStep, directBody, directUsedMode) = await SendProducerCreateWithTagFallbackAsync(
+                        state,
+                        ep,
+                        directUrl,
+                        persona,
+                        stepIndex: 0,
+                        chainLabel: $"SelfControlDirect:{persona}",
+                        cancellationToken,
+                        uniqueSuffix: $"self-{persona}-{state.NextDeterministicHex(6)}",
+                        isOperationalProbe: true)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                directStep = await SendStepAsync(
+                        state,
+                        ep,
+                        directUrl,
+                        persona,
+                        jsonBody: null,
+                        stepIndex: 0,
+                        chainLabel: $"SelfControlDirect:{persona}",
+                        cancellationToken,
+                        isOperationalProbe: true)
+                    .ConfigureAwait(false);
+            }
+
             if (directStep.IsSuccess
                 && string.Equals(ep.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
                 && !HasRoutePlaceholder(ep))
             {
-                state.RecordPersonaOwnEntityValues(persona, entityId: null, directBody, directStep.ResponseBody);
+                string? directCreatedId = ExtractResourceId(
+                    state.ValuePool,
+                    resolvedFamily?.ResourceFamily ?? targetEndpoint.ResourceFamily,
+                    persona,
+                    directStep);
+                if (directUsedMode == ProducerTagMode.Untagged && !string.IsNullOrWhiteSpace(directCreatedId))
+                {
+                    state.MarkEntityCreatedWithoutUniqueTag(directCreatedId);
+                }
+
+                state.RecordPersonaOwnEntityValues(persona, directCreatedId, directBody, directStep.ResponseBody);
             }
 
             return new OwnRecordControlExecution(true, ep.EndpointId, directStep);
@@ -1720,17 +1758,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                             observedTables: state.GetObservedTablesForFamily(family, producer.Endpoint.EndpointId))
                         .ConfigureAwait(false);
                     string createUrl = MaterializeRoute(producer.Endpoint, resourceId: null);
-                    string? createBody = BuildProducerBodyJson(producer.Endpoint, GetBranchSeeds(state), state);
-                    StepExecutionResult createResult = await SendStepAsync(
-                            state,
-                            producer.Endpoint,
-                            createUrl,
-                            SecurityPersonaDescriptor.AuthorizedOwner,
-                            createBody,
-                            stepIndex: 0,
-                            chainLabel: "Create",
-                            cancellationToken)
-                        .ConfigureAwait(false);
+                    (StepExecutionResult createResult, string? createBody, ProducerTagMode createTagMode) =
+                        await SendProducerCreateWithTagFallbackAsync(
+                                state,
+                                producer.Endpoint,
+                                createUrl,
+                                SecurityPersonaDescriptor.AuthorizedOwner,
+                                stepIndex: 0,
+                                chainLabel: "Create",
+                                cancellationToken)
+                            .ConfigureAwait(false);
                     steps.Add(createResult.Record);
 
                     if (!createResult.IsSuccess)
@@ -1756,7 +1793,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                             preKnownIds,
                             beforeTableKeys,
                             state,
-                            cancellationToken)
+                            cancellationToken,
+                            createdWithoutUniqueTag: createTagMode == ProducerTagMode.Untagged)
                         .ConfigureAwait(false);
 
                     if (string.IsNullOrWhiteSpace(createdId))
@@ -2262,20 +2300,32 @@ public sealed class CombinatorialFlowMatrixRunner(
                             : null;
 
                     string consumerUrl = MaterializeRoute(consumer.Endpoint, canaryEntry.ResourceId);
-                    string? consumerBody = RequiresRequestBody(consumer.Endpoint)
-                        ? BuildProducerBodyJson(consumer.Endpoint, GetBranchSeeds(state), state)
-                        : null;
-
-                    StepExecutionResult consumeResult = await SendStepAsync(
-                            state,
-                            consumer.Endpoint,
-                            consumerUrl,
-                            SecurityPersonaDescriptor.AuthorizedOwner,
-                            consumerBody,
-                            stepIndex: 1,
-                            chainLabel: $"TriggerConsumer:{kind}",
-                            cancellationToken)
-                        .ConfigureAwait(false);
+                    StepExecutionResult consumeResult;
+                    if (RequiresRequestBody(consumer.Endpoint))
+                    {
+                        (consumeResult, _, _) = await SendProducerCreateWithTagFallbackAsync(
+                                state,
+                                consumer.Endpoint,
+                                consumerUrl,
+                                SecurityPersonaDescriptor.AuthorizedOwner,
+                                stepIndex: 1,
+                                chainLabel: $"TriggerConsumer:{kind}",
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        consumeResult = await SendStepAsync(
+                                state,
+                                consumer.Endpoint,
+                                consumerUrl,
+                                SecurityPersonaDescriptor.AuthorizedOwner,
+                                jsonBody: null,
+                                stepIndex: 1,
+                                chainLabel: $"TriggerConsumer:{kind}",
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                    }
 
                     string? detectionReason = EvaluateSecondOrderTrigger(
                         canaryEntry,
@@ -2436,17 +2486,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                         .ConfigureAwait(false)
                     : null;
                 string produceUrl = MaterializeRoute(link.Producer.Endpoint, resourceId: null);
-                string? produceBody = BuildProducerBodyJson(link.Producer.Endpoint, GetBranchSeeds(state), state);
-                StepExecutionResult produceResult = await SendStepAsync(
-                        state,
-                        link.Producer.Endpoint,
-                        produceUrl,
-                        SecurityPersonaDescriptor.AuthorizedOwner,
-                        produceBody,
-                        stepIndex: 0,
-                        chainLabel: "OwnerCreateResource1",
-                        cancellationToken)
-                    .ConfigureAwait(false);
+                (StepExecutionResult produceResult, string? produceBody, ProducerTagMode produceTagMode) =
+                    await SendProducerCreateWithTagFallbackAsync(
+                            state,
+                            link.Producer.Endpoint,
+                            produceUrl,
+                            SecurityPersonaDescriptor.AuthorizedOwner,
+                            stepIndex: 0,
+                            chainLabel: "OwnerCreateResource1",
+                            cancellationToken)
+                        .ConfigureAwait(false);
                 steps.Add(produceResult.Record);
 
                 if (!produceResult.IsSuccess)
@@ -2474,7 +2523,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                             beforeTableKeys,
                             state,
                             cancellationToken,
-                            preferredProperty: link.ProducerJsonProperty)
+                            preferredProperty: link.ProducerJsonProperty,
+                            createdWithoutUniqueTag: produceTagMode == ProducerTagMode.Untagged)
                         .ConfigureAwait(false)
                     : ExtractResourceId(
                         state.ValuePool,
@@ -2482,6 +2532,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                         SecurityPersonaDescriptor.AuthorizedOwner,
                         produceResult,
                         preferredProperty: link.ProducerJsonProperty);
+                if (producerFamily is null && produceTagMode == ProducerTagMode.Untagged && !string.IsNullOrWhiteSpace(idA))
+                {
+                    state.MarkEntityCreatedWithoutUniqueTag(idA);
+                }
 
                 if (string.IsNullOrWhiteSpace(idA))
                 {
@@ -2595,7 +2649,9 @@ public sealed class CombinatorialFlowMatrixRunner(
                         attackerUserId: attackerUserId,
                         victimTenantId: victimTenantId,
                         victimUserId: victimUserId,
-                        isTransientRejection: rejectionHonesty.IsTransientRejection);
+                        isTransientRejection: rejectionHonesty.IsTransientRejection,
+                        isIdScopedRead: IsIdScopedReadRequest(link.Consumer.Endpoint, consumerUrl, idA),
+                        restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(idA));
                     observationSource = beforeOwnerSnapshot.ObservationSource;
                 }
                 else
@@ -2958,17 +3014,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                         observedTables: state.GetObservedTablesForFamily(family, producer.Endpoint.EndpointId))
                     .ConfigureAwait(false);
                 string createUrl = MaterializeRoute(producer.Endpoint, resourceId: null);
-                string? createBody = BuildProducerBodyJson(producer.Endpoint, GetBranchSeeds(state), state);
-                StepExecutionResult createResult = await SendStepAsync(
-                        state,
-                        producer.Endpoint,
-                        createUrl,
-                        SecurityPersonaDescriptor.AuthorizedOwner,
-                        createBody,
-                        stepIndex: 0,
-                        chainLabel: "Create",
-                        cancellationToken)
-                    .ConfigureAwait(false);
+                (StepExecutionResult createResult, string? createBody, ProducerTagMode createTagMode) =
+                    await SendProducerCreateWithTagFallbackAsync(
+                            state,
+                            producer.Endpoint,
+                            createUrl,
+                            SecurityPersonaDescriptor.AuthorizedOwner,
+                            stepIndex: 0,
+                            chainLabel: "Create",
+                            cancellationToken)
+                        .ConfigureAwait(false);
                 steps.Add(createResult.Record);
 
                 if (!createResult.IsSuccess)
@@ -2994,7 +3049,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                         preKnownIds,
                         beforeTableKeys,
                         state,
-                        cancellationToken)
+                        cancellationToken,
+                        createdWithoutUniqueTag: createTagMode == ProducerTagMode.Untagged)
                     .ConfigureAwait(false);
 
                 if (string.IsNullOrWhiteSpace(createdId))
@@ -3151,7 +3207,9 @@ public sealed class CombinatorialFlowMatrixRunner(
                         ownerControlSucceeded: rejectionHonesty.OwnerControlSucceeded,
                         rejectionReason: rejectionHonesty.RejectionReason,
                         authRejectionInferenceSource: rejectionHonesty.InferenceSource,
-                        isTransientRejection: rejectionHonesty.IsTransientRejection);
+                        isTransientRejection: rejectionHonesty.IsTransientRejection,
+                        isIdScopedRead: IsIdScopedReadRequest(sibling.Endpoint, zombieUrl, createdId),
+                        restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(createdId));
                     observationSource = beforeZombieSnapshot.ObservationSource;
                     lawEvidence = law2.Evidence;
                     evalVerdict = law2.Verdict;
@@ -3394,17 +3452,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                     observedTables: state.GetObservedTablesForFamily(family, producer.Endpoint.EndpointId))
                 .ConfigureAwait(false);
             string createUrl = MaterializeRoute(producer.Endpoint, resourceId: null);
-            string? createBody = BuildProducerBodyJson(producer.Endpoint, GetBranchSeeds(state), state);
-            StepExecutionResult createResult = await SendStepAsync(
-                    state,
-                    producer.Endpoint,
-                    createUrl,
-                    SecurityPersonaDescriptor.AuthorizedOwner,
-                    createBody,
-                    stepIndex: 0,
-                    chainLabel: "OwnerCreate",
-                    cancellationToken)
-                .ConfigureAwait(false);
+            (StepExecutionResult createResult, string? createBody, ProducerTagMode createTagMode) =
+                await SendProducerCreateWithTagFallbackAsync(
+                        state,
+                        producer.Endpoint,
+                        createUrl,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        stepIndex: 0,
+                        chainLabel: "OwnerCreate",
+                        cancellationToken)
+                    .ConfigureAwait(false);
 
             if (createResult.StatusCode == 401 && !recoveredOwnerSessionDuringSetup && state.Context.AuthAdapter is not null)
             {
@@ -3414,12 +3471,11 @@ public sealed class CombinatorialFlowMatrixRunner(
                     .ConfigureAwait(false);
                 if (recovered && state.HasBudget(requiredRequests: 3))
                 {
-                    createResult = await SendStepAsync(
+                    (createResult, createBody, createTagMode) = await SendProducerCreateWithTagFallbackAsync(
                             state,
                             producer.Endpoint,
                             createUrl,
                             SecurityPersonaDescriptor.AuthorizedOwner,
-                            createBody,
                             stepIndex: 0,
                             chainLabel: "OwnerCreate",
                             cancellationToken)
@@ -3440,7 +3496,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                     preKnownIds,
                     beforeTableKeys,
                     state,
-                    cancellationToken)
+                    cancellationToken,
+                    createdWithoutUniqueTag: createTagMode == ProducerTagMode.Untagged)
                 .ConfigureAwait(false);
 
             if (string.IsNullOrWhiteSpace(createdId))
@@ -3923,7 +3980,9 @@ public sealed class CombinatorialFlowMatrixRunner(
                     replayResult.IsSuccess,
                     replayResult.ResponseBody,
                     ownerSnapshot,
-                    target.CreatedId);
+                    target.CreatedId,
+                    isIdScopedRead: IsIdScopedReadRequest(target.Target.Endpoint, replayResult.Record.RequestUri, target.CreatedId),
+                    restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(target.CreatedId));
                 isViolation = law2.Verdict is "ConfirmedFail" or "SuspectedFail";
                 lawEvidence = law2.Evidence;
                 passOutcome = law2.Verdict == "Pass" ? "Pass" : "NotEvaluated";
@@ -4095,17 +4154,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                     observedTables: state.GetObservedTablesForFamily(family, producer.Endpoint.EndpointId))
                 .ConfigureAwait(false);
             string createUrl = MaterializeRoute(producer.Endpoint, resourceId: null);
-            string? createBody = BuildProducerBodyJson(producer.Endpoint, GetBranchSeeds(state), state);
-            StepExecutionResult createResult = await SendStepAsync(
-                    state,
-                    producer.Endpoint,
-                    createUrl,
-                    SecurityPersonaDescriptor.AuthorizedOwner,
-                    createBody,
-                    stepIndex: 0,
-                    chainLabel: "OwnerCreate",
-                    cancellationToken)
-                .ConfigureAwait(false);
+            (StepExecutionResult createResult, string? createBody, ProducerTagMode createTagMode) =
+                await SendProducerCreateWithTagFallbackAsync(
+                        state,
+                        producer.Endpoint,
+                        createUrl,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        stepIndex: 0,
+                        chainLabel: "OwnerCreate",
+                        cancellationToken)
+                    .ConfigureAwait(false);
 
             if (!createResult.IsSuccess)
             {
@@ -4120,7 +4178,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                     preKnownIds,
                     beforeTableKeys,
                     state,
-                    cancellationToken)
+                    cancellationToken,
+                    createdWithoutUniqueTag: createTagMode == ProducerTagMode.Untagged)
                 .ConfigureAwait(false);
 
             foreach (ClassifiedEndpointNode target in postRevokeTargets)
@@ -4356,17 +4415,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                         observedTables: state.GetObservedTablesForFamily(family, producer.Endpoint.EndpointId))
                     .ConfigureAwait(false);
                 string ctrlCreateUrl = MaterializeRoute(producer.Endpoint, resourceId: null);
-                string? ctrlCreateBody = BuildProducerBodyJson(producer.Endpoint, GetBranchSeeds(state), state);
-                StepExecutionResult ctrlCreateResult = await SendStepAsync(
-                        state,
-                        producer.Endpoint,
-                        ctrlCreateUrl,
-                        SecurityPersonaDescriptor.AuthorizedOwner,
-                        ctrlCreateBody,
-                        stepIndex: 0,
-                        chainLabel: "RaceControlCreate",
-                        cancellationToken)
-                    .ConfigureAwait(false);
+                (StepExecutionResult ctrlCreateResult, string? ctrlCreateBody, ProducerTagMode ctrlCreateTagMode) =
+                    await SendProducerCreateWithTagFallbackAsync(
+                            state,
+                            producer.Endpoint,
+                            ctrlCreateUrl,
+                            SecurityPersonaDescriptor.AuthorizedOwner,
+                            stepIndex: 0,
+                            chainLabel: "RaceControlCreate",
+                            cancellationToken)
+                        .ConfigureAwait(false);
 
                 if (ctrlCreateResult.IsSuccess)
                 {
@@ -4378,7 +4436,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                             ctrlPreKnownIds,
                             ctrlBeforeTableKeys,
                             state,
-                            cancellationToken)
+                            cancellationToken,
+                            createdWithoutUniqueTag: ctrlCreateTagMode == ProducerTagMode.Untagged)
                         .ConfigureAwait(false);
 
                     if (!string.IsNullOrWhiteSpace(ctrlId))
@@ -4439,17 +4498,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                     observedTables: state.GetObservedTablesForFamily(family, producer.Endpoint.EndpointId))
                 .ConfigureAwait(false);
             string createUrl = MaterializeRoute(producer.Endpoint, resourceId: null);
-            string? createBody = BuildProducerBodyJson(producer.Endpoint, GetBranchSeeds(state), state);
-            StepExecutionResult createResult = await SendStepAsync(
-                    state,
-                    producer.Endpoint,
-                    createUrl,
-                    SecurityPersonaDescriptor.AuthorizedOwner,
-                    createBody,
-                    stepIndex: 0,
-                    chainLabel: "RaceSetupCreate",
-                    cancellationToken)
-                .ConfigureAwait(false);
+            (StepExecutionResult createResult, string? createBody, ProducerTagMode createTagMode) =
+                await SendProducerCreateWithTagFallbackAsync(
+                        state,
+                        producer.Endpoint,
+                        createUrl,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        stepIndex: 0,
+                        chainLabel: "RaceSetupCreate",
+                        cancellationToken)
+                    .ConfigureAwait(false);
 
             if (!createResult.IsSuccess)
             {
@@ -4474,7 +4532,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                     preKnownIds,
                     beforeTableKeys,
                     state,
-                    cancellationToken)
+                    cancellationToken,
+                    createdWithoutUniqueTag: createTagMode == ProducerTagMode.Untagged)
                 .ConfigureAwait(false);
 
             if (string.IsNullOrWhiteSpace(createdId))
@@ -8540,7 +8599,9 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 attackerTenantId: attackerTenantId,
                                 attackerUserId: attackerUserId,
                                 victimTenantId: victimTenantId,
-                                victimUserId: victimUserId);
+                                victimUserId: victimUserId,
+                                isIdScopedRead: IsIdScopedReadRequest(current.Endpoint, stepResult.Record.RequestUri, ownerPooledId),
+                                restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(ownerPooledId));
                         }
                         else
                         {
@@ -8992,17 +9053,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                             observedTables: state.GetObservedTablesForFamily(family, creator.Endpoint.EndpointId))
                         .ConfigureAwait(false);
                     string createUrl = MaterializeRoute(creator.Endpoint, resourceId: null);
-                    string? createBody = BuildProducerBodyJson(creator.Endpoint, GetBranchSeeds(state), state);
-                    StepExecutionResult createResult = await SendStepAsync(
-                            state,
-                            creator.Endpoint,
-                            createUrl,
-                            SecurityPersonaDescriptor.AuthorizedOwner,
-                            createBody,
-                            stepIndex: 0,
-                            chainLabel: "LifecycleCreate",
-                            cancellationToken)
-                        .ConfigureAwait(false);
+                    (StepExecutionResult createResult, string? createBody, ProducerTagMode createTagMode) =
+                        await SendProducerCreateWithTagFallbackAsync(
+                                state,
+                                creator.Endpoint,
+                                createUrl,
+                                SecurityPersonaDescriptor.AuthorizedOwner,
+                                stepIndex: 0,
+                                chainLabel: "LifecycleCreate",
+                                cancellationToken)
+                            .ConfigureAwait(false);
 
                     if (!createResult.IsSuccess)
                     {
@@ -9027,7 +9087,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                             preKnownIds,
                             beforeTableKeys,
                             state,
-                            cancellationToken)
+                            cancellationToken,
+                            createdWithoutUniqueTag: createTagMode == ProducerTagMode.Untagged)
                         .ConfigureAwait(false);
 
                     if (string.IsNullOrWhiteSpace(idA))
@@ -9166,7 +9227,9 @@ public sealed class CombinatorialFlowMatrixRunner(
                         attackerUserId: lcAttackerUserId,
                         victimTenantId: lcVictimTenantId,
                         victimUserId: lcVictimUserId,
-                        isTransientRejection: readHonesty.IsTransientRejection);
+                        isTransientRejection: readHonesty.IsTransientRejection,
+                        isIdScopedRead: IsIdScopedReadRequest(readTarget.Endpoint, readUrl, idA),
+                        restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(idA));
 
                     bool isViolation = law2.Verdict is "ConfirmedFail" or "SuspectedFail";
                     if (!isViolation)
@@ -9224,18 +9287,18 @@ public sealed class CombinatorialFlowMatrixRunner(
                                                     observedTables: state.GetObservedTablesForFamily(family, creator.Endpoint.EndpointId))
                                                 .ConfigureAwait(false);
                                             string ownCreateUrl = MaterializeRoute(creator.Endpoint, resourceId: null);
-                                            string? ownCreateBody = BuildProducerBodyJson(creator.Endpoint, GetBranchSeeds(state), state, uniqueSuffix: $"lc-{persona}-{state.NextDeterministicHex(6)}");
-                                            StepExecutionResult ownCreateStep = await SendStepAsync(
-                                                    state,
-                                                    creator.Endpoint,
-                                                    ownCreateUrl,
-                                                    persona,
-                                                    ownCreateBody,
-                                                    stepIndex: 0,
-                                                    chainLabel: $"SelfControlLifecycleCreate:{persona}",
-                                                    ct,
-                                                    isOperationalProbe: true)
-                                                .ConfigureAwait(false);
+                                            (StepExecutionResult ownCreateStep, string? ownCreateBody, ProducerTagMode ownCreateTagMode) =
+                                                await SendProducerCreateWithTagFallbackAsync(
+                                                        state,
+                                                        creator.Endpoint,
+                                                        ownCreateUrl,
+                                                        persona,
+                                                        stepIndex: 0,
+                                                        chainLabel: $"SelfControlLifecycleCreate:{persona}",
+                                                        ct,
+                                                        uniqueSuffix: $"lc-{persona}-{state.NextDeterministicHex(6)}",
+                                                        isOperationalProbe: true)
+                                                    .ConfigureAwait(false);
                                             if (!ownCreateStep.IsSuccess)
                                             {
                                                 return new OwnRecordControlExecution(
@@ -9255,7 +9318,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                                                     ownPreKnownIds,
                                                     ownBeforeKeys,
                                                     state,
-                                                    ct)
+                                                    ct,
+                                                    createdWithoutUniqueTag: ownCreateTagMode == ProducerTagMode.Untagged)
                                                 .ConfigureAwait(false);
                                             if (string.IsNullOrWhiteSpace(ownId) || string.Equals(ownId, victimLifecycleId, StringComparison.OrdinalIgnoreCase))
                                             {
@@ -9823,7 +9887,8 @@ public sealed class CombinatorialFlowMatrixRunner(
         HashSet<string>? beforeTableKeys,
         SimulationExecutionState state,
         CancellationToken cancellationToken,
-        string? preferredProperty = null)
+        string? preferredProperty = null,
+        bool createdWithoutUniqueTag = false)
     {
         // X4: Always record substantive INSERT tables observed during producer POST so subsequent
         // snapshots and PK diffs resolve renamed routes (e.g. /bookings -> Orders) without guessing.
@@ -9838,6 +9903,11 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         if (!string.IsNullOrWhiteSpace(directId))
         {
+            if (createdWithoutUniqueTag)
+            {
+                state.MarkEntityCreatedWithoutUniqueTag(directId);
+            }
+
             state.RecordPersonaOwnEntityValues(ownerPersona, directId, createRequestBody, createResult.ResponseBody);
             return directId;
         }
@@ -9855,6 +9925,11 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         if (!string.IsNullOrWhiteSpace(fallbackId))
         {
+            if (createdWithoutUniqueTag)
+            {
+                state.MarkEntityCreatedWithoutUniqueTag(fallbackId);
+            }
+
             state.RecordPersonaOwnEntityValues(ownerPersona, fallbackId, createRequestBody, createResult.ResponseBody);
         }
 
@@ -10209,18 +10284,17 @@ public sealed class CombinatorialFlowMatrixRunner(
                     observedTables: state.GetObservedTablesForFamily(family, producer.Endpoint.EndpointId))
                 .ConfigureAwait(false);
             string createUrl = MaterializeRoute(producer.Endpoint, resourceId: null, state: state);
-            string? createBody = BuildProducerBodyJson(producer.Endpoint, GetBranchSeeds(state), state, uniqueSuffix: state.NextDeterministicHex(8), persona: persona);
-
-            StepExecutionResult createResult = await SendStepAsync(
-                    state,
-                    producer.Endpoint,
-                    createUrl,
-                    persona,
-                    createBody,
-                    stepIndex: 0,
-                    chainLabel: $"SetupCreate:{persona}",
-                    cancellationToken)
-                .ConfigureAwait(false);
+            (StepExecutionResult createResult, string? createBody, ProducerTagMode createTagMode) =
+                await SendProducerCreateWithTagFallbackAsync(
+                        state,
+                        producer.Endpoint,
+                        createUrl,
+                        persona,
+                        stepIndex: 0,
+                        chainLabel: $"SetupCreate:{persona}",
+                        cancellationToken,
+                        uniqueSuffix: state.NextDeterministicHex(8))
+                    .ConfigureAwait(false);
             lastCreateResult = createResult;
 
             if (createResult.IsSuccess)
@@ -10233,7 +10307,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                         preKnownIds,
                         beforeTableKeys,
                         state,
-                        cancellationToken)
+                        cancellationToken,
+                        createdWithoutUniqueTag: createTagMode == ProducerTagMode.Untagged)
                     .ConfigureAwait(false);
 
                 if (!string.IsNullOrWhiteSpace(createdId))
@@ -10416,17 +10491,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                         observedTables: state.GetObservedTablesForFamily(family, rootProducer.Endpoint.EndpointId))
                     .ConfigureAwait(false);
                 string produceUrl = MaterializeRoute(rootProducer.Endpoint, resourceId: null);
-                string? produceBody = BuildProducerBodyJson(rootProducer.Endpoint, branchSeeds, state);
-                StepExecutionResult produceResult = await SendStepAsync(
-                        state,
-                        rootProducer.Endpoint,
-                        produceUrl,
-                        SecurityPersonaDescriptor.AuthorizedOwner,
-                        produceBody,
-                        stepIndex: 0,
-                        chainLabel: "PoolWarmupProduce",
-                        cancellationToken)
-                    .ConfigureAwait(false);
+                (StepExecutionResult produceResult, string? produceBody, ProducerTagMode produceTagMode) =
+                    await SendProducerCreateWithTagFallbackAsync(
+                            state,
+                            rootProducer.Endpoint,
+                            produceUrl,
+                            SecurityPersonaDescriptor.AuthorizedOwner,
+                            stepIndex: 0,
+                            chainLabel: "PoolWarmupProduce",
+                            cancellationToken)
+                        .ConfigureAwait(false);
 
                 if (produceResult.IsSuccess)
                 {
@@ -10438,7 +10512,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                             preKnownIds,
                             beforeTableKeys,
                             state,
-                            cancellationToken)
+                            cancellationToken,
+                            createdWithoutUniqueTag: produceTagMode == ProducerTagMode.Untagged)
                         .ConfigureAwait(false);
                 }
             }
@@ -10607,12 +10682,217 @@ public sealed class CombinatorialFlowMatrixRunner(
         return truncatedTag.Length >= effectiveMin ? truncatedTag : truncatedTag.PadRight(effectiveMin, 'x');
     }
 
+    private enum ProducerTagMode
+    {
+        Normal = 0,
+        Compact = 1,
+        Untagged = 2
+    }
+
+    private static bool IsIdScopedReadRequest(
+        MApiSecurityEndpointNode endpoint,
+        string? requestUrl,
+        string? targetEntityId)
+    {
+        if (HasRoutePlaceholder(endpoint))
+        {
+            return true;
+        }
+
+        return !string.IsNullOrWhiteSpace(targetEntityId)
+            && !string.IsNullOrWhiteSpace(requestUrl)
+            && requestUrl.Contains(targetEntityId.Trim(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ApplyCompactUniqueTagWithLengthBounds(
+        string baseValue,
+        string compactTag,
+        int? minLength,
+        int? maxLength)
+    {
+        string cleanTag = new(compactTag.Where(static c => char.IsLetterOrDigit(c)).ToArray());
+        if (string.IsNullOrEmpty(cleanTag))
+        {
+            return baseValue;
+        }
+
+        if (cleanTag.Length > 3)
+        {
+            cleanTag = cleanTag[^3..];
+        }
+
+        int effectiveMin = Math.Max(minLength ?? 1, 1);
+        int effectiveMax = maxLength is > 0 ? maxLength.Value : int.MaxValue;
+        if (effectiveMax < effectiveMin)
+        {
+            return baseValue;
+        }
+
+        if (baseValue.Contains(cleanTag, StringComparison.OrdinalIgnoreCase))
+        {
+            return baseValue;
+        }
+
+        // Cap compact tagged strings at <= 8 chars unless an explicit minLength requires longer.
+        int compactCap = Math.Min(effectiveMax, Math.Max(8, effectiveMin));
+        if (compactCap < cleanTag.Length + 2)
+        {
+            int tagLen = Math.Clamp(cleanTag.Length, Math.Min(effectiveMin, compactCap), compactCap);
+            string truncated = cleanTag[..Math.Min(cleanTag.Length, tagLen)];
+            return truncated.Length >= effectiveMin ? truncated : truncated.PadRight(effectiveMin, 'x');
+        }
+
+        int desiredLen = Math.Clamp(Math.Max(effectiveMin, 5), cleanTag.Length + 2, compactCap);
+        int prefixLen = desiredLen - 1 - cleanTag.Length;
+        string cleanBase = new(baseValue.Where(static c => char.IsLetterOrDigit(c)).ToArray());
+        string prefix = prefixLen == 1
+            ? "v"
+            : cleanBase.Length >= prefixLen
+                ? cleanBase[..prefixLen]
+                : (string.IsNullOrEmpty(cleanBase) ? "v" : cleanBase).PadRight(prefixLen, 'x');
+        string combined = $"{prefix}-{cleanTag}";
+        if (combined.Length > compactCap)
+        {
+            combined = combined[..compactCap];
+        }
+
+        return combined.Length >= effectiveMin ? combined : combined.PadRight(effectiveMin, 'x');
+    }
+
+    private string? BuildProducerBodyForTagMode(
+        MApiSecurityEndpointNode endpoint,
+        IReadOnlyDictionary<string, EndpointBranchSeedCorpus>? branchSeeds,
+        SimulationExecutionState state,
+        ProducerTagMode tagMode,
+        string? uniqueSuffix,
+        SecurityPersonaDescriptor? persona)
+    {
+        return tagMode switch
+        {
+            ProducerTagMode.Compact => BuildProducerBodyJson(
+                endpoint,
+                branchSeeds,
+                state,
+                uniqueSuffix: null,
+                persona: persona,
+                compactTag: true,
+                disableUniqueTag: false),
+            ProducerTagMode.Untagged => BuildProducerBodyJson(
+                endpoint,
+                branchSeeds,
+                state,
+                uniqueSuffix: null,
+                persona: persona,
+                compactTag: false,
+                disableUniqueTag: true),
+            _ => BuildProducerBodyJson(
+                endpoint,
+                branchSeeds,
+                state,
+                uniqueSuffix: uniqueSuffix,
+                persona: persona,
+                compactTag: false,
+                disableUniqueTag: false)
+        };
+    }
+
+    private async Task<(StepExecutionResult Result, string? RequestBody, ProducerTagMode UsedMode)>
+        SendProducerCreateWithTagFallbackAsync(
+            SimulationExecutionState state,
+            MApiSecurityEndpointNode producerEndpoint,
+            string requestUrl,
+            SecurityPersonaDescriptor persona,
+            int stepIndex,
+            string chainLabel,
+            CancellationToken cancellationToken,
+            string? uniqueSuffix = null,
+            bool isOperationalProbe = false)
+    {
+        IReadOnlyDictionary<string, EndpointBranchSeedCorpus>? branchSeeds = GetBranchSeeds(state);
+        ProducerTagMode currentMode = state.GetProducerTagMode(producerEndpoint.EndpointId);
+
+        string? body = BuildProducerBodyForTagMode(
+            producerEndpoint,
+            branchSeeds,
+            state,
+            currentMode,
+            uniqueSuffix,
+            persona);
+
+        StepExecutionResult result = await SendStepAsync(
+                state,
+                producerEndpoint,
+                requestUrl,
+                persona,
+                body,
+                stepIndex,
+                chainLabel,
+                cancellationToken,
+                isOperationalProbe: isOperationalProbe)
+            .ConfigureAwait(false);
+
+        if (result.IsSuccess)
+        {
+            state.SetProducerTagMode(producerEndpoint.EndpointId, currentMode);
+            return (result, body, currentMode);
+        }
+
+        // Step down Normal -> Compact -> Untagged on non-auth, non-transient rejections (e.g., hidden length/format validation).
+        while (!result.IsSuccess
+            && !result.SkippedUnsupported
+            && result.StatusCode is not (StatusCodes.Status401Unauthorized or StatusCodes.Status403Forbidden)
+            && !result.IsTransientRejection
+            && !FlowDataStateOracle.IsTransientRejectionStatus(result.StatusCode)
+            && result.StatusCode < 500
+            && !FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(result.ResponseBody)
+            && currentMode < ProducerTagMode.Untagged
+            && state.HasBudget(1))
+        {
+            currentMode = (ProducerTagMode)((int)currentMode + 1);
+            string? nextBody = BuildProducerBodyForTagMode(
+                producerEndpoint,
+                branchSeeds,
+                state,
+                currentMode,
+                uniqueSuffix,
+                persona);
+
+            if (string.Equals(nextBody, body, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            body = nextBody;
+            result = await SendStepAsync(
+                    state,
+                    producerEndpoint,
+                    requestUrl,
+                    persona,
+                    body,
+                    stepIndex,
+                    chainLabel,
+                    cancellationToken,
+                    isOperationalProbe: isOperationalProbe)
+                .ConfigureAwait(false);
+
+            if (result.IsSuccess)
+            {
+                state.SetProducerTagMode(producerEndpoint.EndpointId, currentMode);
+                return (result, body, currentMode);
+            }
+        }
+
+        return (result, body, currentMode);
+    }
+
     private string? BuildProducerBodyJson(
         MApiSecurityEndpointNode endpoint,
         IReadOnlyDictionary<string, EndpointBranchSeedCorpus>? branchSeeds = null,
         SimulationExecutionState? state = null,
         string? uniqueSuffix = null,
-        SecurityPersonaDescriptor? persona = null)
+        SecurityPersonaDescriptor? persona = null,
+        bool compactTag = false,
+        bool disableUniqueTag = false)
     {
         if (state is not null
             && state.OwnerBaselinePayloadOverrides.TryGetValue(endpoint.EndpointId, out string? overrideJson)
@@ -10634,9 +10914,13 @@ public sealed class CombinatorialFlowMatrixRunner(
                 ? found
                 : null;
 
-        string? effectiveTag = !string.IsNullOrWhiteSpace(uniqueSuffix)
-            ? uniqueSuffix.Trim()
-            : state?.NextCreationTag(persona);
+        string? effectiveTag = disableUniqueTag
+            ? null
+            : compactTag
+                ? (state?.NextCompactCreationTag(persona) ?? "c1a")
+                : !string.IsNullOrWhiteSpace(uniqueSuffix)
+                    ? uniqueSuffix.Trim()
+                    : state?.NextCreationTag(persona);
 
         Dictionary<string, MFieldConstraintDescriptor> constraintsByKey = new(StringComparer.OrdinalIgnoreCase);
         foreach (MFieldConstraintDescriptor fc in endpoint.ValidationAndStorage.FieldConstraints)
@@ -10708,15 +10992,14 @@ public sealed class CombinatorialFlowMatrixRunner(
                             }
                             else
                             {
-                                string rawVal = $"valid-sample-{jsonKey}";
+                                string rawVal = disableUniqueTag ? "ValidSample" : $"valid-sample-{jsonKey}";
                                 if (!string.IsNullOrWhiteSpace(effectiveTag)
                                     && !IsConstrainedOrFormattedStringField(prop.Name, rawVal, fc, corpus))
                                 {
-                                    rawVal = ApplyUniqueTagWithLengthBounds(
-                                        rawVal,
-                                        effectiveTag,
-                                        fc?.MinLength,
-                                        ResolveEffectiveMaxLength(prop.Name, fc));
+                                    int? effMax = ResolveEffectiveMaxLength(prop.Name, fc);
+                                    rawVal = compactTag
+                                        ? ApplyCompactUniqueTagWithLengthBounds(rawVal, effectiveTag, fc?.MinLength, effMax)
+                                        : ApplyUniqueTagWithLengthBounds(rawVal, effectiveTag, fc?.MinLength, effMax);
                                 }
 
                                 baseline[jsonKey] = rawVal;
@@ -10728,11 +11011,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                             && !string.IsNullOrWhiteSpace(existingStr)
                             && !IsConstrainedOrFormattedStringField(prop.Name, existingStr, fc, corpus))
                         {
-                            baseline[jsonKey] = ApplyUniqueTagWithLengthBounds(
-                                existingStr,
-                                effectiveTag,
-                                fc?.MinLength,
-                                ResolveEffectiveMaxLength(prop.Name, fc));
+                            int? effMax = ResolveEffectiveMaxLength(prop.Name, fc);
+                            baseline[jsonKey] = compactTag
+                                ? ApplyCompactUniqueTagWithLengthBounds(existingStr, effectiveTag, fc?.MinLength, effMax)
+                                : ApplyUniqueTagWithLengthBounds(existingStr, effectiveTag, fc?.MinLength, effMax);
                         }
                     }
                     else if (!baseline.ContainsKey(jsonKey))
@@ -10770,11 +11052,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                     constraintsByKey.TryGetValue(kv.Key, out MFieldConstraintDescriptor? fc);
                     if (!IsConstrainedOrFormattedStringField(kv.Key, strVal, fc, corpus))
                     {
-                        baseline[kv.Key] = ApplyUniqueTagWithLengthBounds(
-                            strVal,
-                            effectiveTag,
-                            fc?.MinLength,
-                            ResolveEffectiveMaxLength(kv.Key, fc));
+                        int? effMax = ResolveEffectiveMaxLength(kv.Key, fc);
+                        baseline[kv.Key] = compactTag
+                            ? ApplyCompactUniqueTagWithLengthBounds(strVal, effectiveTag, fc?.MinLength, effMax)
+                            : ApplyUniqueTagWithLengthBounds(strVal, effectiveTag, fc?.MinLength, effMax);
                     }
                 }
             }
@@ -16835,6 +17116,8 @@ public sealed class CombinatorialFlowMatrixRunner(
         private readonly Stopwatch _stopwatch = Stopwatch.StartNew();
         private readonly TimeSpan _timeBudget;
         private readonly int _maxRequests;
+        private readonly int _reservedC5Requests;
+        private int _c5BudgetReserved;
         private readonly HashSet<string> _emittedKeys = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, MutableChainTypeStats> _statsByType = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, IReadOnlyList<string>> _rawSeededResourceIds = new(StringComparer.OrdinalIgnoreCase);
@@ -16871,6 +17154,8 @@ public sealed class CombinatorialFlowMatrixRunner(
         private readonly Dictionary<SecurityPersonaDescriptor, HashSet<string>> _personaKnownFieldValues = [];
         private readonly Dictionary<SecurityPersonaDescriptor, string> _personaKnownTenantIds = [];
         private readonly Dictionary<SecurityPersonaDescriptor, string> _personaKnownUserIds = [];
+        private readonly ConcurrentDictionary<string, ProducerTagMode> _producerTagModeByEndpoint = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, byte> _untaggedEntityIds = new(StringComparer.OrdinalIgnoreCase);
 
         public SimulationExecutionState(
             SecurityScenarioContext context,
@@ -16987,6 +17272,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                 && !string.IsNullOrWhiteSpace(revokeEndpointStr))
             {
                 TokenRevocationEndpointId = revokeEndpointStr.Trim();
+            }
+
+            bool c5MayRun = maxFlowDepth >= 2
+                && context.AuthAdapter is not null
+                && (!string.IsNullOrWhiteSpace(TokenRevocationEndpointId)
+                    || context.Graph.Endpoints.Any(IsAuthenticatedEndpoint));
+            if (_maxRequests >= 40 && c5MayRun)
+            {
+                _reservedC5Requests = Math.Min(30, _maxRequests / 10);
+                _c5BudgetReserved = _reservedC5Requests > 0 ? 1 : 0;
             }
 
             foreach ((SecurityPersonaDescriptor persona, string endpointSpec) in options.PersonaOperationalCheckEndpoints)
@@ -17551,12 +17846,46 @@ public sealed class CombinatorialFlowMatrixRunner(
             return sb.ToString(0, length);
         }
 
+        public ProducerTagMode GetProducerTagMode(string endpointId)
+        {
+            if (string.IsNullOrWhiteSpace(endpointId))
+            {
+                return ProducerTagMode.Normal;
+            }
+
+            return _producerTagModeByEndpoint.TryGetValue(endpointId.Trim(), out ProducerTagMode mode)
+                ? mode
+                : ProducerTagMode.Normal;
+        }
+
+        public void SetProducerTagMode(string endpointId, ProducerTagMode mode)
+        {
+            if (!string.IsNullOrWhiteSpace(endpointId))
+            {
+                _producerTagModeByEndpoint[endpointId.Trim()] = mode;
+            }
+        }
+
+        public void MarkEntityCreatedWithoutUniqueTag(string? entityId)
+        {
+            if (!string.IsNullOrWhiteSpace(entityId))
+            {
+                _untaggedEntityIds[entityId.Trim()] = 1;
+            }
+        }
+
+        public bool IsEntityCreatedWithoutUniqueTag(string? entityId)
+        {
+            return !string.IsNullOrWhiteSpace(entityId)
+                && _untaggedEntityIds.ContainsKey(entityId.Trim());
+        }
+
         public string NextCreationTag(SecurityPersonaDescriptor? persona = null)
         {
             int seq = Interlocked.Increment(ref _creationSequence);
             string personaPrefix = persona switch
             {
-                SecurityPersonaDescriptor.AuthorizedOwner => "oa",
+                SecurityPersonaDescriptor.AuthorizedOwner => "ow",
                 SecurityPersonaDescriptor.CrossTenantAttacker => "ct",
                 SecurityPersonaDescriptor.IntraTenantNonOwner => "it",
                 SecurityPersonaDescriptor.InsufficientPermissionOrRole => "ir",
@@ -17564,7 +17893,25 @@ public sealed class CombinatorialFlowMatrixRunner(
                 SecurityPersonaDescriptor.Anonymous => "an",
                 _ => "gn"
             };
-            return $"{personaPrefix}{seq:x}{NextDeterministicHex(4)}";
+            return $"{personaPrefix}{(seq & 0xFF):x2}{NextDeterministicHex(2)}";
+        }
+
+        public string NextCompactCreationTag(SecurityPersonaDescriptor? persona = null)
+        {
+            int seq = Interlocked.Increment(ref _creationSequence);
+            int personaNibble = persona switch
+            {
+                SecurityPersonaDescriptor.AuthorizedOwner => 0x1,
+                SecurityPersonaDescriptor.CrossTenantAttacker => 0x2,
+                SecurityPersonaDescriptor.IntraTenantNonOwner => 0x3,
+                SecurityPersonaDescriptor.InsufficientPermissionOrRole => 0x4,
+                SecurityPersonaDescriptor.RevokedToken => 0x5,
+                SecurityPersonaDescriptor.Anonymous => 0x6,
+                _ => 0x0
+            };
+            int lowByte = ((seq & 0xFF) ^ (int)(NextDeterministicRandom() & 0xFFUL)) & 0xFF;
+            int combined = ((personaNibble & 0xF) << 8) | lowByte;
+            return combined.ToString("x3", CultureInfo.InvariantCulture);
         }
 
         public void RecordPersonaIdentity(SecurityPersonaDescriptor persona, string? tenantId, string? userId)
@@ -18309,6 +18656,8 @@ public sealed class CombinatorialFlowMatrixRunner(
             return snapshot;
         }
 
+        public void ReleaseReservedC5Budget() => Volatile.Write(ref _c5BudgetReserved, 0);
+
         public bool HasBudget(int requiredRequests)
         {
             if (_stopwatch.Elapsed >= _timeBudget)
@@ -18316,7 +18665,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                 return false;
             }
 
-            return Volatile.Read(ref _probesExecuted) + requiredRequests <= _maxRequests;
+            int effectiveLimit = Volatile.Read(ref _c5BudgetReserved) != 0
+                ? _maxRequests - _reservedC5Requests
+                : _maxRequests;
+            return Volatile.Read(ref _probesExecuted) + requiredRequests <= effectiveLimit;
         }
 
         public void AddFindingIfUnique(string dedupKey, MSecurityFinding finding)

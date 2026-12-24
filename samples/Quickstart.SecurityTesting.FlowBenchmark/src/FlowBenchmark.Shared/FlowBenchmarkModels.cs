@@ -169,6 +169,12 @@ public sealed class FlowBenchmarkOptions
 
     public bool EffectiveSeedIdenticalCrossTenantBanners => VariantProfile?.SeedIdenticalCrossTenantBanners ?? false;
 
+    public string EffectiveDownloadResponseAuditUserMode => !string.IsNullOrWhiteSpace(VariantProfile?.DownloadResponseAuditUserMode)
+        ? VariantProfile.DownloadResponseAuditUserMode
+        : "None";
+
+    public bool EffectiveEnforceHiddenProjectNameMaxLength => VariantProfile?.EnforceHiddenProjectNameMaxLength ?? false;
+
     public bool ShouldEnforceExtraValidationOnNotesPut =>
         (string.Equals(EffectiveExtraValidationTarget, "NotesPut", StringComparison.OrdinalIgnoreCase)
             || string.Equals(EffectiveExtraValidationTarget, "Both", StringComparison.OrdinalIgnoreCase))

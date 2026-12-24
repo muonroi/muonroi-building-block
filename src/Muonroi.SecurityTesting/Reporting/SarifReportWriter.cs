@@ -90,6 +90,10 @@ public sealed class SarifReportWriter
                         ["personaResourceCapabilities"] = report.Coverage.PersonaResourceCapabilities ?? [],
                         ["personaEndpointCapabilities"] = report.Coverage.PersonaEndpointCapabilities ?? report.Coverage.PersonaResourceCapabilities ?? [],
                         ["ownershipUnverifiedEndpoints"] = report.Coverage.OwnershipUnverifiedEndpoints ?? [],
+                        ["simulationRequestsUsed"] = report.Coverage.SimulationRequestsUsed,
+                        ["simulationMaxRequests"] = report.Coverage.SimulationMaxRequests,
+                        ["budgetExhaustedChainsCount"] = report.Coverage.BudgetExhaustedChainsCount,
+                        ["budgetExhaustedChainsByType"] = report.Coverage.BudgetExhaustedChainsByType ?? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
                         ["tokenRevocationEndpointDeclared"] = report.Coverage.TokenRevocationEndpointDeclared,
                         ["tokenRevocationCoverageWarning"] = report.Coverage.TokenRevocationCoverageWarning
                     }

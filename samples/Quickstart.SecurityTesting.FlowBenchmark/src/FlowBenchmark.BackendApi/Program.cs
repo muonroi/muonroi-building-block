@@ -320,9 +320,14 @@ app.MapGet("/internal/profiles/{id:guid}/export", async (Guid id, HttpContext ct
 });
 
 // --- C3: Projects & Tasks (Cross-Resource Reference Pivot) ---
-app.MapPost("/internal/projects", async (CreateProjectRequest req, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapPost("/internal/projects", async (CreateProjectRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
     (string tenant, string user, _) = ReadCaller(ctx);
+    if (opts.EffectiveEnforceHiddenProjectNameMaxLength && req.Name?.Length > 16)
+    {
+        return Results.Ok(FlowEnvelope<ProjectDto>.Fail("NAME_TOO_LONG", "Project name must be at most 16 characters."));
+    }
+
     ProjectEntity entity = new()
     {
         Id = Guid.NewGuid(),
@@ -1077,6 +1082,19 @@ app.MapGet("/internal/exports/sessions/{id:guid}/download", async (Guid id, Http
     if (opts.EffectiveGuardTierAExportSessionIsolation && !string.Equals(entity.TenantId, tenant, StringComparison.OrdinalIgnoreCase))
     {
         return Results.StatusCode(StatusCodes.Status403Forbidden);
+    }
+
+    string auditUserMode = opts.EffectiveDownloadResponseAuditUserMode;
+    if (string.Equals(auditUserMode, "AuditUserWithoutId", StringComparison.OrdinalIgnoreCase))
+    {
+        string dlUser = ReadCaller(ctx).UserId;
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = new { fileName = entity.Name, content = entity.StagedPayload, userId = dlUser } });
+    }
+
+    if (string.Equals(auditUserMode, "AuditUserWithId", StringComparison.OrdinalIgnoreCase))
+    {
+        string dlUser = ReadCaller(ctx).UserId;
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = new { id = entity.Id, fileName = entity.Name, content = entity.StagedPayload, userId = dlUser } });
     }
 
     return Results.Ok(FlowEnvelope<ExportSessionDto>.Ok(new ExportSessionDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Name, entity.Status, entity.StagedPayload)));

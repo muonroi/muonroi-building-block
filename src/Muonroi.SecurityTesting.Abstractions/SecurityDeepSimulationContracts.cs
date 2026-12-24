@@ -373,6 +373,15 @@ public sealed class SecurityDeepSimulationModuleResult
 
     /// <summary>Gets or sets a top-of-report coverage warning when C5 token revocation could not be evaluated because <c>TokenRevocationEndpointId</c> was not declared on a token-authenticated application.</summary>
     public string? TokenRevocationCoverageWarning { get; init; }
+
+    /// <summary>Gets or sets the configured maximum HTTP simulation request budget for this module run.</summary>
+    public int MaxSimulationRequests { get; init; }
+
+    /// <summary>Gets or sets the total number of chains skipped or truncated due to request or time budget exhaustion.</summary>
+    public int BudgetExhaustedChainsCount { get; init; }
+
+    /// <summary>Gets or sets the breakdown of budget-exhausted chain counts grouped by chain type (only non-zero entries).</summary>
+    public IReadOnlyDictionary<string, int>? BudgetExhaustedChainsByType { get; init; }
 }
 
 /// <summary>

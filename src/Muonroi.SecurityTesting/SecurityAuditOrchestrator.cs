@@ -390,6 +390,11 @@ public sealed class SecurityAuditOrchestrator
                 && rawTokenRevokeId is string rawTokenRevokeStr
                 && !string.IsNullOrWhiteSpace(rawTokenRevokeStr));
         string? tokenRevocationCoverageWarning = null;
+        int simulationRequestsUsed = 0;
+        int simulationMaxRequests = 0;
+        int budgetExhaustedChainsCount = 0;
+        IReadOnlyDictionary<string, int> budgetExhaustedChainsByType =
+            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         if (effectiveOptions.EnableDeepRuntimeSimulation)
         {
             (
@@ -408,7 +413,11 @@ public sealed class SecurityAuditOrchestrator
                 IReadOnlyList<SecurityPersonaResourceCapabilityRecord> mergedPersonaResourceCapabilities,
                 IReadOnlyList<string> mergedOwnershipUnverifiedEndpoints,
                 bool mergedTokenRevocationDeclared,
-                string? mergedTokenRevocationWarning
+                string? mergedTokenRevocationWarning,
+                int mergedSimulationRequestsUsed,
+                int mergedSimulationMaxRequests,
+                int mergedBudgetExhaustedChainsCount,
+                IReadOnlyDictionary<string, int> mergedBudgetExhaustedChainsByType
             ) = await ExecuteDeepSimulationAsync(
                     hostContext,
                     graph,
@@ -432,6 +441,10 @@ public sealed class SecurityAuditOrchestrator
             ownershipUnverifiedEndpoints = mergedOwnershipUnverifiedEndpoints;
             tokenRevocationEndpointDeclared = tokenRevocationEndpointDeclared || mergedTokenRevocationDeclared;
             tokenRevocationCoverageWarning = tokenRevocationEndpointDeclared ? null : mergedTokenRevocationWarning;
+            simulationRequestsUsed = mergedSimulationRequestsUsed;
+            simulationMaxRequests = mergedSimulationMaxRequests;
+            budgetExhaustedChainsCount = mergedBudgetExhaustedChainsCount;
+            budgetExhaustedChainsByType = mergedBudgetExhaustedChainsByType;
             if (simulationSurfaces.Count > 0)
             {
                 asyncSurfaceRecords.AddRange(simulationSurfaces);
@@ -522,7 +535,11 @@ public sealed class SecurityAuditOrchestrator
             personaResourceCapabilities,
             ownershipUnverifiedEndpoints,
             tokenRevocationEndpointDeclared,
-            tokenRevocationCoverageWarning);
+            tokenRevocationCoverageWarning,
+            simulationRequestsUsed,
+            simulationMaxRequests,
+            budgetExhaustedChainsCount,
+            budgetExhaustedChainsByType);
 
         IReadOnlyList<SecurityRuntimeAssemblyProvenance> runtimeProvenance = CollectRuntimeProvenance(_logger);
         IReadOnlyList<string> environmentHealthGaps =
@@ -1027,7 +1044,11 @@ public sealed class SecurityAuditOrchestrator
         IReadOnlyList<SecurityPersonaResourceCapabilityRecord> PersonaResourceCapabilities,
         IReadOnlyList<string> OwnershipUnverifiedEndpoints,
         bool TokenRevocationEndpointDeclared,
-        string? TokenRevocationCoverageWarning
+        string? TokenRevocationCoverageWarning,
+        int SimulationRequestsUsed,
+        int SimulationMaxRequests,
+        int BudgetExhaustedChainsCount,
+        IReadOnlyDictionary<string, int> BudgetExhaustedChainsByType
     )> ExecuteDeepSimulationAsync(
         ISecurityTestHostContext hostContext,
         MApiSecurityGraph graph,
@@ -1125,6 +1146,10 @@ public sealed class SecurityAuditOrchestrator
         HashSet<string> mergedOwnershipUnverifiedEndpoints = new(StringComparer.OrdinalIgnoreCase);
         bool anyModuleTokenRevocationDeclared = false;
         string? mergedTokenRevocationCoverageWarning = null;
+        int mergedSimulationRequestsUsed = 0;
+        int mergedSimulationMaxRequests = 0;
+        int mergedBudgetExhaustedChainsCount = 0;
+        Dictionary<string, int> mergedBudgetExhaustedChainsByType = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (ISecurityDeepSimulationModule module in modules)
         {
@@ -1299,6 +1324,25 @@ public sealed class SecurityAuditOrchestrator
                     {
                         mergedTokenRevocationCoverageWarning = result.TokenRevocationCoverageWarning;
                     }
+
+                    if (result.MaxSimulationRequests > 0)
+                    {
+                        mergedSimulationRequestsUsed += result.ProbesExecuted;
+                        mergedSimulationMaxRequests += result.MaxSimulationRequests;
+                    }
+
+                    mergedBudgetExhaustedChainsCount += result.BudgetExhaustedChainsCount;
+                    if (result.BudgetExhaustedChainsByType is { Count: > 0 })
+                    {
+                        foreach ((string chainTypeKey, int exhaustedCount) in result.BudgetExhaustedChainsByType)
+                        {
+                            if (!string.IsNullOrWhiteSpace(chainTypeKey) && exhaustedCount > 0)
+                            {
+                                mergedBudgetExhaustedChainsByType[chainTypeKey] =
+                                    mergedBudgetExhaustedChainsByType.GetValueOrDefault(chainTypeKey) + exhaustedCount;
+                            }
+                        }
+                    }
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1383,7 +1427,11 @@ public sealed class SecurityAuditOrchestrator
                 .OrderBy(static e => e, StringComparer.OrdinalIgnoreCase)
                 .ToList(),
             anyModuleTokenRevocationDeclared,
-            mergedTokenRevocationCoverageWarning);
+            mergedTokenRevocationCoverageWarning,
+            mergedSimulationRequestsUsed,
+            mergedSimulationMaxRequests,
+            mergedBudgetExhaustedChainsCount,
+            mergedBudgetExhaustedChainsByType);
     }
 
     private async Task<int> ExecuteAutoGrpcDownstreamVerificationAsync(
@@ -1822,7 +1870,11 @@ public sealed class SecurityAuditOrchestrator
         IReadOnlyList<SecurityPersonaResourceCapabilityRecord>? personaResourceCapabilities = null,
         IReadOnlyList<string>? ownershipUnverifiedEndpoints = null,
         bool tokenRevocationEndpointDeclared = false,
-        string? tokenRevocationCoverageWarning = null)
+        string? tokenRevocationCoverageWarning = null,
+        int simulationRequestsUsed = 0,
+        int simulationMaxRequests = 0,
+        int budgetExhaustedChainsCount = 0,
+        IReadOnlyDictionary<string, int>? budgetExhaustedChainsByType = null)
     {
         int grpcDiscovered = 0;
         int grpcProbed = 0;
@@ -2140,6 +2192,12 @@ public sealed class SecurityAuditOrchestrator
                 : [],
             TokenRevocationEndpointDeclared = tokenRevocationEndpointDeclared,
             TokenRevocationCoverageWarning = tokenRevocationEndpointDeclared ? null : tokenRevocationCoverageWarning,
+            SimulationRequestsUsed = simulationRequestsUsed,
+            SimulationMaxRequests = simulationMaxRequests,
+            BudgetExhaustedChainsCount = budgetExhaustedChainsCount,
+            BudgetExhaustedChainsByType = budgetExhaustedChainsByType is not null
+                ? new Dictionary<string, int>(budgetExhaustedChainsByType, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
             OwnerBaselineStatusDistribution = ownerBaselineTelemetry is not null
                 ? new Dictionary<string, int>(ownerBaselineTelemetry.OwnerBaselineStatusDistribution, StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),

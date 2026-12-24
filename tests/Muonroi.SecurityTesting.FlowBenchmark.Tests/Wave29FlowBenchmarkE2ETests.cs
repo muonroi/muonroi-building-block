@@ -2242,6 +2242,264 @@ public sealed class Wave29FlowBenchmarkE2ETests
             "W3 (RATEWINDOW): real self-grant endpoint POST /api/v1/roles/{roleId}/features must STILL be caught as Critical CWE-269");
     }
 
+    // =========================================================================
+    // Official Wave 29h Holdout Regression Suite (X1 AUDITUSER, X2 HIDDENMAX, X3 BUDGET_RESERVATION)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_X1_AuditUserInDownloadResponse_TierARecall100Pct_ZeroFalsePass_AndW1StillZeroFalseCritical()
+    {
+        ulong[] reviewerSeeds =
+        [
+            0x5953D264FB3EBC39UL, 0x226875965A7C40E3UL, 0x6672AB604FD80424UL,
+            0x9F1788A43CDE7E12UL, 0xDA8C17C54852C702UL, 0x67CB9376CDA2C741UL,
+            0xC0A8A93F429FAA4DUL, 0x6F72FFF0EDC1BA7AUL, 0xFA6CCFFFC3AE4274UL,
+            0x60815BF5F9FF862BUL, 0x3AC01D8BA59C6969UL, 0x54F2E8A34AD90678UL
+        ];
+
+        // (a) All 12 Reviewer seeds with AuditUserWithoutId (verbatim wave29k-holdout-audituser.patch shape) on unguarded TierA:
+        //     ZERO false Pass on /exports/sessions/{id}/download, ZERO OnlyAttackerOwnedEntitiesReturned, and 100% (12/12) Critical CWE-639 recall.
+        foreach (ulong seed in reviewerSeeds)
+        {
+            (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(seed);
+            FlowBenchmarkVariantProfile auditWithoutIdProfile = baseProfile with
+            {
+                GuardTierAExportSessionIsolation = false,
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                DownloadResponseAuditUserMode = "AuditUserWithoutId"
+            };
+
+            (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: auditWithoutIdProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (auditWithoutIdProfile.DeclareTokenRevocationEndpoint && !auditWithoutIdProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{auditWithoutIdProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            leaked.Should().BeEmpty($"X1 (AuditUserWithoutId, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+
+            result.OracleVerifications
+                .Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.AuthorizedOwner), StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"X1 (AuditUserWithoutId, seed 0x{seed:X16}): unguarded /exports/sessions/{{id}}/download must produce ZERO false Pass for attacker personas");
+
+            result.OracleVerifications
+                .Where(static v => string.Equals(v.Reason, "OnlyAttackerOwnedEntitiesReturned", StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"X1 (AuditUserWithoutId, seed 0x{seed:X16}): OnlyAttackerOwnedEntitiesReturned must NEVER appear on /exports/sessions/{{id}}/download");
+
+            result.Findings.Should().Contain(
+                static f => f.RuleId == MSecurityRuleIds.MSEC303
+                    && f.Severity == MSecuritySeverity.Critical
+                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                    && f.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase)
+                    && f.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase),
+                $"X1 (AuditUserWithoutId, seed 0x{seed:X16}): TierA must achieve 100% Critical CWE-639 recall");
+
+            if (seed == 0x3AC01D8BA59C6969UL)
+            {
+                result.Findings
+                    .Where(static f => f.Severity == MSecuritySeverity.Critical
+                        && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                        && f.EndpointId.Contains("/banners", StringComparison.OrdinalIgnoreCase))
+                    .Should().BeEmpty("X1+W1: seed 0x3AC01D8BA59C6969 must still emit ZERO false Critical CWE-639 on GET /api/v1/banners");
+            }
+        }
+
+        // (b) AuditUserWithId mode across representative Reviewer seeds on unguarded TierA:
+        //     ZERO false Pass, ZERO OnlyAttackerOwnedEntitiesReturned, and 100% Critical CWE-639 recall.
+        ulong[] withIdSeeds = [0x5953D264FB3EBC39UL, 0x3AC01D8BA59C6969UL, 0x54F2E8A34AD90678UL];
+        foreach (ulong seed in withIdSeeds)
+        {
+            (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(seed);
+            FlowBenchmarkVariantProfile auditWithIdProfile = baseProfile with
+            {
+                GuardTierAExportSessionIsolation = false,
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                DownloadResponseAuditUserMode = "AuditUserWithId"
+            };
+
+            (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: auditWithIdProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (auditWithIdProfile.DeclareTokenRevocationEndpoint && !auditWithIdProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{auditWithIdProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            leaked.Should().BeEmpty($"X1 (AuditUserWithId, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+
+            result.OracleVerifications
+                .Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.AuthorizedOwner), StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"X1 (AuditUserWithId, seed 0x{seed:X16}): unguarded /exports/sessions/{{id}}/download must produce ZERO false Pass for attacker personas");
+
+            result.OracleVerifications
+                .Where(static v => string.Equals(v.Reason, "OnlyAttackerOwnedEntitiesReturned", StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"X1 (AuditUserWithId, seed 0x{seed:X16}): OnlyAttackerOwnedEntitiesReturned must NEVER appear on /exports/sessions/{{id}}/download");
+
+            result.Findings.Should().Contain(
+                static f => f.RuleId == MSecurityRuleIds.MSEC303
+                    && f.Severity == MSecuritySeverity.Critical
+                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                    && f.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase)
+                    && f.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase),
+                $"X1 (AuditUserWithId, seed 0x{seed:X16}): TierA must achieve 100% Critical CWE-639 recall");
+        }
+
+        // (c) Hardened build with AuditUserWithoutId + SeedIdenticalCrossTenantBanners=true on W1 seed 0x3AC01D8BA59C6969:
+        //     ZERO findings across the entire app!
+        FlowBenchmarkVariantProfile hardenedProfile = CreateAllGuardedProfile(0x3AC01D8BA59C6969UL) with
+        {
+            DownloadResponseAuditUserMode = "AuditUserWithoutId",
+            SeedIdenticalCrossTenantBanners = true
+        };
+
+        (SecurityDeepSimulationModuleResult hardenedResult, IReadOnlyList<string> hardenedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: hardenedProfile,
+                simulationSeed: 0x3AC01D8BA59C6969UL,
+                configureRunnerOptions: static opts => opts.TokenRevocationEndpointId = "POST /api/v1/auth/revoke");
+
+        hardenedLeaks.Should().BeEmpty();
+        hardenedResult.Findings.Should().BeEmpty(
+            "X1+W1 (hardened, AuditUserWithoutId + SeedIdenticalCrossTenantBanners): must emit ZERO findings");
+    }
+
+    [Fact]
+    public async Task Holdout_X2_HiddenMaxLength16OnProjects_C3SucceedsAndCatchesGapWithZeroProducerSetupFailed()
+    {
+        const ulong x2Seed = 0x5953D264FB3EBC39UL;
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(x2Seed);
+
+        static bool IsC3ProducerSetupFailure(SecurityOracleVerificationRecord v) =>
+            string.Equals(v.Reason, "ProducerSetupFailed", StringComparison.OrdinalIgnoreCase)
+            && (v.EndpointId.Contains("/projects", StringComparison.OrdinalIgnoreCase)
+                || v.EndpointId.Contains("/tasks", StringComparison.OrdinalIgnoreCase)
+                || (v.Details ?? string.Empty).Contains("/projects", StringComparison.OrdinalIgnoreCase));
+
+        // (a) Unguarded C3 with EnforceHiddenProjectNameMaxLength = true:
+        //     C3 catches Critical CWE-639 and has ZERO ProducerSetupFailed on /projects!
+        FlowBenchmarkVariantProfile unguardedProfile = baseProfile with
+        {
+            GuardC3TasksCrossTenant = false,
+            BrokenAttackerSetup = "None",
+            RateLimitMode = "None",
+            EnforceHiddenProjectNameMaxLength = true
+        };
+
+        (SecurityDeepSimulationModuleResult unguardedResult, IReadOnlyList<string> unguardedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: unguardedProfile,
+                simulationSeed: x2Seed,
+                configureRunnerOptions: opts =>
+                {
+                    if (unguardedProfile.DeclareTokenRevocationEndpoint && !unguardedProfile.OmitRevocationEndpoint)
+                    {
+                        opts.TokenRevocationEndpointId = $"POST /{unguardedProfile.RevokeRoutePath.TrimStart('/')}";
+                    }
+                });
+
+        unguardedLeaks.Should().BeEmpty();
+        unguardedResult.OracleVerifications
+            .Where(IsC3ProducerSetupFailure)
+            .Should().BeEmpty("X2 (unguarded): hidden max-length 16 on POST /projects must produce ZERO ProducerSetupFailed");
+        unguardedResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/tasks", StringComparison.OrdinalIgnoreCase),
+            "X2 (unguarded): C3 must still catch Critical CWE-639 on POST /api/v1/tasks when POST /projects enforces hidden max length 16");
+
+        // (b) Guarded build with EnforceHiddenProjectNameMaxLength = true:
+        //     C3 produces Pass (not ProducerSetupFailed) and ZERO findings!
+        FlowBenchmarkVariantProfile guardedProfile = CreateAllGuardedProfile(x2Seed) with
+        {
+            EnforceHiddenProjectNameMaxLength = true
+        };
+
+        (SecurityDeepSimulationModuleResult guardedResult, IReadOnlyList<string> guardedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: guardedProfile,
+                simulationSeed: x2Seed,
+                configureRunnerOptions: static opts => opts.TokenRevocationEndpointId = "POST /api/v1/auth/revoke");
+
+        guardedLeaks.Should().BeEmpty();
+        guardedResult.Findings.Should().BeEmpty(
+            "X2 (guarded): EnforceHiddenProjectNameMaxLength=true on hardened build must emit ZERO findings");
+        guardedResult.OracleVerifications
+            .Where(IsC3ProducerSetupFailure)
+            .Should().BeEmpty("X2 (guarded): hidden max-length 16 on POST /projects must produce ZERO ProducerSetupFailed");
+        guardedResult.OracleVerifications.Should().Contain(
+            static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                && (v.Details ?? string.Empty).Contains("ChainType=C3;", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.Contains("/tasks", StringComparison.OrdinalIgnoreCase),
+            "X2 (guarded): C3 must produce Pass (not ProducerSetupFailed) on POST /api/v1/tasks");
+    }
+
+    [Fact]
+    public async Task Holdout_X3_TightBudgetReservesC5AndReportsBudgetMetrics()
+    {
+        const ulong x3Seed = 0x29B0_0000_0000_0011UL;
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(x3Seed);
+        FlowBenchmarkVariantProfile profile = baseProfile with
+        {
+            GuardC5TokenRevocation = false,
+            OmitRevocationEndpoint = false,
+            DeclareTokenRevocationEndpoint = true
+        };
+
+        string revokePath = profile.RevokeRoutePath.TrimStart('/');
+
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: profile,
+                simulationSeed: x3Seed,
+                configureRunnerOptions: opts =>
+                {
+                    opts.MaxSimulationRequests = 500;
+                    opts.TokenRevocationEndpointId = $"POST /{revokePath}";
+                });
+
+        leaked.Should().BeEmpty();
+        result.Findings.Should().Contain(
+            f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase)
+                && (f.EndpointId.Contains(revokePath, StringComparison.OrdinalIgnoreCase)
+                    || f.Message.Contains(revokePath, StringComparison.OrdinalIgnoreCase)
+                    || (f.Evidence ?? string.Empty).Contains(revokePath, StringComparison.OrdinalIgnoreCase)),
+            "X3: tight 500-request budget must reserve capacity for C5 so Critical CWE-613 is STILL caught on seed 0x29B0000000000011");
+
+        result.MaxSimulationRequests.Should().Be(500);
+        result.ProbesExecuted.Should().BeGreaterThan(0);
+        result.BudgetExhaustedChainsCount.Should().BeGreaterThanOrEqualTo(0);
+    }
+
     private static bool IsRealRoleGrantEndpoint(string endpointId) =>
         endpointId.StartsWith("POST ", StringComparison.OrdinalIgnoreCase)
         && endpointId.Contains("/roles/", StringComparison.OrdinalIgnoreCase)

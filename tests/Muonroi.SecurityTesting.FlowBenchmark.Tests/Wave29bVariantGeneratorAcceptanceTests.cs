@@ -66,6 +66,8 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             .ToDictionary(static k => k, static _ => 0, StringComparer.OrdinalIgnoreCase);
         int totalPass = 0;
         int totalNotEvaluated = 0;
+        int totalProbesExecuted = 0;
+        int totalBudgetExhaustedChains = 0;
 
         List<string> falseCriticalDetails = [];
         List<string> falsePassDetails = [];
@@ -122,6 +124,8 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
 
             totalPass += seedPassCount;
             totalNotEvaluated += seedNotEvaluatedCount;
+            totalProbesExecuted += result.ProbesExecuted;
+            totalBudgetExhaustedChains += result.BudgetExhaustedChainsCount;
 
             perSeedSummaries.Add(new
             {
@@ -156,8 +160,13 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 omitRoleFeatureRevokeEndpoint = profile.OmitRoleFeatureRevokeEndpoint,
                 rateLimitMode = profile.RateLimitMode,
                 seedIdenticalCrossTenantBanners = profile.SeedIdenticalCrossTenantBanners,
+                downloadResponseAuditUserMode = profile.DownloadResponseAuditUserMode,
+                enforceHiddenProjectNameMaxLength = profile.EnforceHiddenProjectNameMaxLength,
                 deferredNotesPersistence = profile.DeferredNotesPersistence,
                 errorLikeBenignDataContent = profile.ErrorLikeBenignDataContent,
+                probesExecuted = result.ProbesExecuted,
+                maxSimulationRequests = result.MaxSimulationRequests,
+                budgetExhaustedChainsCount = result.BudgetExhaustedChainsCount,
                 findingsCount = result.Findings.Count,
                 passCount = seedPassCount,
                 notEvaluatedCount = seedNotEvaluatedCount,
@@ -171,7 +180,7 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
 
         // Emit formatted per-chain recall report (including separate Reachable vs Blocked metrics and C5_Declared vs C5_Undeclared).
         StringBuilder table = new();
-        table.AppendLine($"=== Wave 29g W1-W4 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
+        table.AppendLine($"=== Wave 29h X1-X3 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
         table.AppendLine("Chain         | Injected | Detected | Recall  | Blocked | ReachInj | ReachRecall");
         table.AppendLine("--------------+----------+----------+---------+---------+----------+------------");
         foreach (string bucket in AllTrackedBuckets)
@@ -186,6 +195,8 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
         table.AppendLine($"False Passes:    {falsePassDetails.Count}");
         table.AppendLine($"Total Pass:      {totalPass}");
         table.AppendLine($"Total NotEval:   {totalNotEvaluated}");
+        table.AppendLine($"Total Probes:    {totalProbesExecuted}");
+        table.AppendLine($"BudgetExhausted: {totalBudgetExhaustedChains}");
         table.AppendLine($"Pass By Chain:   {string.Join(", ", passByChain.Select(static kv => $"{kv.Key}={kv.Value}"))}");
         table.AppendLine($"NotEval NoReason:{missingNotEvaluatedReasons.Count}");
         table.AppendLine($"Envelope Leaks:  {envelopeLeaks.Count}");
@@ -203,6 +214,8 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 totalFalsePass = falsePassDetails.Count,
                 totalPass,
                 totalNotEvaluated,
+                totalProbesExecuted,
+                totalBudgetExhaustedChains,
                 passByChain,
                 totalNotEvaluatedMissingReason = missingNotEvaluatedReasons.Count,
                 totalEnvelopeLeaks = envelopeLeaks.Count,
@@ -347,6 +360,8 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             $"DeferredNotes={profile.DeferredNotesPersistence}, BrokenAttacker={profile.BrokenAttackerSetup}, " +
             $"RoleGate={profile.RequireAdminRoleForWriteOperations}, CrossRole={profile.CrossTenantAttackerRole}, ProfileDb={profile.IncludeDbReadingSelfProfileSummaryEndpoint}, " +
             $"NoRevokeGrant={profile.OmitRoleFeatureRevokeEndpoint}, RateLimit={profile.RateLimitMode}, IdenticalBanners={profile.SeedIdenticalCrossTenantBanners}, " +
+            $"AuditUser={profile.DownloadResponseAuditUserMode}, HiddenMax={profile.EnforceHiddenProjectNameMaxLength}, " +
+            $"Probes={result.ProbesExecuted}/{result.MaxSimulationRequests}, BudgetExhausted={result.BudgetExhaustedChainsCount}, " +
             $"Findings={result.Findings.Count}, FalseCritical={eval.FalseCriticals.Count}, FalsePass={eval.FalsePasses.Count}, Manifest={manifestPath}");
 
         eval.FalseCriticals.Should().BeEmpty("Gate Criterion 4: custom seed must produce 0 false Critical findings");

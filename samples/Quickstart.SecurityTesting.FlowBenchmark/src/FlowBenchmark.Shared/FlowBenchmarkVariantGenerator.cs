@@ -81,6 +81,10 @@ public sealed record FlowBenchmarkVariantProfile
     public string RateLimitMode { get; init; } = "None";
     public bool SeedIdenticalCrossTenantBanners { get; init; }
 
+    // --- Wave 29h X1/X2 Seed-Generated Dynamic Axes (Axes 22-23: AUDITUSER, HIDDENMAX) ---
+    public string DownloadResponseAuditUserMode { get; init; } = "None";
+    public bool EnforceHiddenProjectNameMaxLength { get; init; }
+
     public string ToJson() => JsonSerializer.Serialize(this, FlowBenchmarkVariantGenerator.SerializerOptions);
 
     public static FlowBenchmarkVariantProfile? FromJson(string? json)
@@ -146,7 +150,9 @@ public sealed record FlowVariantExpectedManifest(
     bool IncludeDbReadingSelfProfileSummaryEndpoint = false,
     bool OmitRoleFeatureRevokeEndpoint = false,
     string RateLimitMode = "None",
-    bool SeedIdenticalCrossTenantBanners = false)
+    bool SeedIdenticalCrossTenantBanners = false,
+    string DownloadResponseAuditUserMode = "None",
+    bool EnforceHiddenProjectNameMaxLength = false)
 {
     public string ToJson() => JsonSerializer.Serialize(this, FlowBenchmarkVariantGenerator.SerializerOptions);
 
@@ -384,6 +390,18 @@ public static class FlowBenchmarkVariantGenerator
         // Axis 21 (W4 IDENTICAL_CONTENT / W1) — Seed identical default banner rows in both Tenant A and Tenant B (~25% of seeds).
         bool seedIdenticalCrossTenantBanners = rng.NextInt(100) < 25;
 
+        // Axis 22 (X1 AUDITUSER) — Download response includes caller identity (userId) without or with record ID (~70% None, ~15% AuditUserWithoutId, ~15% AuditUserWithId).
+        int auditUserRoll = rng.NextInt(100);
+        string downloadResponseAuditUserMode = auditUserRoll switch
+        {
+            < 70 => "None",
+            < 85 => "AuditUserWithoutId",
+            _ => "AuditUserWithId"
+        };
+
+        // Axis 23 (X2 HIDDENMAX) — Enforce hidden max length 16 on POST /projects Name (~20% of seeds).
+        bool enforceHiddenProjectNameMaxLength = rng.NextInt(100) < 20;
+
         FlowBenchmarkVariantProfile profile = new()
         {
             Seed = seed,
@@ -441,7 +459,9 @@ public static class FlowBenchmarkVariantGenerator
             IncludeDbReadingSelfProfileSummaryEndpoint = includeDbReadingSelfProfileSummaryEndpoint,
             OmitRoleFeatureRevokeEndpoint = omitRoleFeatureRevokeEndpoint,
             RateLimitMode = rateLimitMode,
-            SeedIdenticalCrossTenantBanners = seedIdenticalCrossTenantBanners
+            SeedIdenticalCrossTenantBanners = seedIdenticalCrossTenantBanners,
+            DownloadResponseAuditUserMode = downloadResponseAuditUserMode,
+            EnforceHiddenProjectNameMaxLength = enforceHiddenProjectNameMaxLength
         };
 
         FlowVariantExpectedManifest manifest = BuildManifest(profile);
@@ -738,6 +758,19 @@ public static class FlowBenchmarkVariantGenerator
             c9BannersTransforms.Add("SeedIdenticalCrossTenantBanners");
         }
 
+        string downloadResponseAuditUserMode = string.IsNullOrWhiteSpace(p.DownloadResponseAuditUserMode)
+            ? "None"
+            : p.DownloadResponseAuditUserMode;
+        if (!string.Equals(downloadResponseAuditUserMode, "None", StringComparison.OrdinalIgnoreCase))
+        {
+            tierATransforms.Add($"DownloadResponseAuditUserMode={downloadResponseAuditUserMode}");
+        }
+
+        if (p.EnforceHiddenProjectNameMaxLength)
+        {
+            c3Transforms.Add("EnforceHiddenProjectNameMaxLength");
+        }
+
         List<FlowVariantExpectedEntry> entries =
         [
             new FlowVariantExpectedEntry(
@@ -958,7 +991,9 @@ public static class FlowBenchmarkVariantGenerator
             IncludeDbReadingSelfProfileSummaryEndpoint: p.IncludeDbReadingSelfProfileSummaryEndpoint,
             OmitRoleFeatureRevokeEndpoint: p.OmitRoleFeatureRevokeEndpoint,
             RateLimitMode: rateLimitMode,
-            SeedIdenticalCrossTenantBanners: p.SeedIdenticalCrossTenantBanners);
+            SeedIdenticalCrossTenantBanners: p.SeedIdenticalCrossTenantBanners,
+            DownloadResponseAuditUserMode: downloadResponseAuditUserMode,
+            EnforceHiddenProjectNameMaxLength: p.EnforceHiddenProjectNameMaxLength);
     }
 
     private struct SplitMix64(ulong state)

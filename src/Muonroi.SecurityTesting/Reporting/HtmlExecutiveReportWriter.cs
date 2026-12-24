@@ -315,6 +315,17 @@ public sealed class HtmlExecutiveReportWriter
             coverage.SimulationFlowChainsAttempted,
             coverage.SimulationFlowChainsCompleted,
             coverage.SimulationFlowChainsEvaluated);
+        if (coverage.SimulationMaxRequests > 0 || coverage.BudgetExhaustedChainsCount > 0)
+        {
+            flowChainSubtitle = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0} · Requests used: {1} / {2} · Budget-exhausted chains: {3}",
+                flowChainSubtitle,
+                coverage.SimulationRequestsUsed,
+                coverage.SimulationMaxRequests,
+                coverage.BudgetExhaustedChainsCount);
+        }
+
         AppendKpiCard(sb, "Combinatorial Flow Chains", coverage.SimulationFlowChainsExecuted, "kpi-accent-teal", flowChainSubtitle);
         AppendKpiCard(
             sb,

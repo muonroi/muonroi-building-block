@@ -730,6 +730,18 @@ public sealed class MSecurityCoverageAxisReport
 
     /// <summary>Gets or sets a top-of-report coverage warning when C5 token revocation was not evaluated because <c>TokenRevocationEndpointId</c> was not declared on a token-authenticated application.</summary>
     public string? TokenRevocationCoverageWarning { get; set; }
+
+    /// <summary>Gets or sets the number of HTTP simulation requests consumed by budgeted deep-simulation modules.</summary>
+    public int SimulationRequestsUsed { get; set; }
+
+    /// <summary>Gets or sets the configured maximum HTTP request budget for deep simulation.</summary>
+    public int SimulationMaxRequests { get; set; }
+
+    /// <summary>Gets or sets the total number of simulation chains skipped or truncated due to budget exhaustion.</summary>
+    public int BudgetExhaustedChainsCount { get; set; }
+
+    /// <summary>Gets or sets budget-exhausted chain counts grouped by chain type.</summary>
+    public Dictionary<string, int>? BudgetExhaustedChainsByType { get; set; }
 }
 
 /// <summary>
