@@ -26,6 +26,12 @@ internal sealed class RunningContentSpec
     /// <summary>Reserved footer band height in points (from <c>PdfHeaderFooter.HeightMm</c>).</summary>
     public float FooterHeightPt { get; init; }
 
+    /// <summary>Gap between the header and the body (from <c>PdfHeaderFooter.SpacingMm</c>); null = page-edge band.</summary>
+    public float? HeaderSpacingPt { get; init; }
+
+    /// <summary>Gap between the body and the footer (from <c>PdfHeaderFooter.SpacingMm</c>); null = page-edge band.</summary>
+    public float? FooterSpacingPt { get; init; }
+
     /// <summary>Draw a separator rule between the header band and the body.</summary>
     public bool HeaderShowLine { get; init; }
 
@@ -56,6 +62,15 @@ internal sealed class RenderedRunningContent
 
     /// <summary>Resolved footer band height = max(spec.FooterHeightPt, measured content height).</summary>
     public float FooterBandPt { get; set; }
+
+    /// <summary>Y added to the band-local header elements (non-zero with a header spacing).</summary>
+    public float HeaderOffsetPt { get; set; }
+
+    /// <summary>Bottom of the spaced header content, where its separator rule ends; null = the band bottom.</summary>
+    public float? HeaderRuleBottomPt { get; set; }
+
+    /// <summary>Y added below the footer band top to its elements and rule (the footer spacing).</summary>
+    public float FooterOffsetPt { get; set; }
 
     public bool HeaderShowLine { get; set; }
     public bool FooterShowLine { get; set; }

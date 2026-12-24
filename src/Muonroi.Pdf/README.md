@@ -163,6 +163,7 @@ Defines layout boundaries and enterprise output options.
 - `Margins`: Defines top, right, bottom, and left margins.
 - `Zoom`: Uniform content scale (default `1`, range `(0, 10]`). Layout runs on a virtual page of `size / Zoom` and is painted back scaled, so page size and margins stay physical. `0.8` reproduces wkhtmltopdf/DinkToPdf sizing (its page stream applies a 0.8 scale: 1 CSS px ≈ 0.6 pt).
 - `ShrinkToFit` / `MinZoom`: Like DinkToPdf `EnableIntelligentShrinking`. A document whose content is wider than the printable width is laid out once more on a wider virtual page and painted at the smaller scale that fits it, never below `MinZoom` (default `0.5`). Each document of `RenderMultiPageAsync` shrinks on its own. Off by default.
+- `PdfHeaderFooter.SpacingMm`: Like DinkToPdf `HeaderSettings.Spacing` / `FooterSettings.Spacing`. The header sits in the top margin with its bottom this far above the body (the footer mirrors it below the body); the margin grows only when the band and the gap do not fit. Null keeps the band anchored to the page edge.
 - `Encryption`: Optional `PdfEncryptionOptions` for ISO 32000-1 AES-128 or ISO 32000-2 AES-256 password protection and `PdfPermissions`.
 - `Conformance`: Optional `PdfAConformance.PdfA2b` archival mode (XMP + sRGB OutputIntent).
 - `EnableTaggedPdf`: Emits ISO 14289-1 PDF/UA-1 structure tree (`/StructTreeRoot`, `/ParentTree`, `BDC`/`EMC`, `pdfuaid:part=1`).

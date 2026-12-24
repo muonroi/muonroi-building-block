@@ -313,7 +313,8 @@ internal sealed class LayoutEngine
         // expand the effective margins — body is pushed below the header band / above the footer
         // band so the two never overlap (locked decision: HeightMm grows the margin).
         RenderedRunningContent? rc = BuildRunningContent(
-            running, pageWidthPt, pageHeightPt, leftMarginPt, rightMarginPt, totalPages, resolvedImages, zoom);
+            running, pageWidthPt, pageHeightPt, leftMarginPt, rightMarginPt, topMarginPt, bottomMarginPt,
+            totalPages, resolvedImages, zoom);
 
         float effectiveTopPt = topMarginPt;
         float effectiveBottomPt = bottomMarginPt;
@@ -381,6 +382,8 @@ internal sealed class LayoutEngine
         float pageHeightPt,
         float leftMarginPt,
         float rightMarginPt,
+        float topMarginPt,
+        float bottomMarginPt,
         int totalPages,
         IReadOnlyDictionary<string, DecodedImage>? resolvedImages,
         float zoom = 1f, int pageNumber = 0)
@@ -410,12 +413,29 @@ internal sealed class LayoutEngine
         hMax = Math.Max(hMax, RenderColumnInto(rc.HeaderElements, spec.HeaderRight, xRight, colWidth, pageWidthPt, totalPages, resolvedImages, pageNumber));
         // HeightMm is a physical reservation; layout runs in the zoomed virtual space.
         rc.HeaderBandPt = Math.Max(spec.HeaderHeightPt / zoom, hMax);
+        if (spec.HeaderSpacingPt is float headerSpacing && rc.HeaderElements.Count > 0)
+        {
+            // wkhtmltopdf header spacing: the header ends `gap` above the body, inside the top
+            // margin. The body moves down only when the header and the gap do not fit there.
+            float gap = headerSpacing / zoom;
+            float bodyTop = Math.Max(topMarginPt, Math.Max(spec.HeaderHeightPt / zoom, hMax + gap));
+            rc.HeaderOffsetPt = bodyTop - gap - hMax;
+            rc.HeaderRuleBottomPt = bodyTop - gap;
+            rc.HeaderBandPt = bodyTop;
+        }
 
         float fMax = 0f;
         fMax = Math.Max(fMax, RenderColumnInto(rc.FooterElements, spec.FooterLeft, xLeft, spec.FooterFullWidth ? contentWidth : colWidth, pageWidthPt, totalPages, resolvedImages, pageNumber));
         fMax = Math.Max(fMax, RenderColumnInto(rc.FooterElements, spec.FooterCenter, xCenter, colWidth, pageWidthPt, totalPages, resolvedImages, pageNumber));
         fMax = Math.Max(fMax, RenderColumnInto(rc.FooterElements, spec.FooterRight, xRight, colWidth, pageWidthPt, totalPages, resolvedImages, pageNumber));
         rc.FooterBandPt = Math.Max(spec.FooterHeightPt / zoom, fMax);
+        if (spec.FooterSpacingPt is float footerSpacing && rc.FooterElements.Count > 0)
+        {
+            // The footer starts `gap` below the body, inside the bottom margin.
+            float gap = footerSpacing / zoom;
+            rc.FooterBandPt = Math.Max(bottomMarginPt, Math.Max(spec.FooterHeightPt / zoom, fMax + gap));
+            rc.FooterOffsetPt = gap;
+        }
 
         // Reserve the maximum band for pagination. Lay out the printed value
         // before aligning the line when page digits change across the document.
@@ -424,7 +444,7 @@ internal sealed class LayoutEngine
                 e.RenderedText?.Contains("counter(page)", StringComparison.Ordinal) == true))
         {
             rc.ForPage = number => BuildRunningContent(spec, pageWidthPt, pageHeightPt, leftMarginPt,
-                rightMarginPt, totalPages, resolvedImages, zoom, number) ?? rc;
+                rightMarginPt, topMarginPt, bottomMarginPt, totalPages, resolvedImages, zoom, number) ?? rc;
         }
         return rc;
     }

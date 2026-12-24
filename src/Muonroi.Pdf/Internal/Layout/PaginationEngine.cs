@@ -400,15 +400,16 @@ internal sealed class PaginationEngine
 
             var band = running.ForPage?.Invoke(oneBased) ?? running;
 
-            // Header band at top: Y stays band-local (band starts at page top, Y=0).
+            // Header band at top: band-local Y from the page top, lowered by the header spacing offset.
             foreach (var el in band.HeaderElements)
-                page.Elements.Add(CloneStamped(el, el.Position.Y, oneBased, totalPages, p));
+                page.Elements.Add(CloneStamped(el, band.HeaderOffsetPt + el.Position.Y, oneBased, totalPages, p));
 
             if (running.HeaderShowLine && running.HeaderBandPt > 0f)
-                page.Elements.Add(SeparatorRect(lineX, running.HeaderBandPt - LineThicknessPt, lineW, running.LineColor, p));
+                page.Elements.Add(SeparatorRect(lineX, (band.HeaderRuleBottomPt ?? running.HeaderBandPt) - LineThicknessPt, lineW, running.LineColor, p));
 
-            // Footer band at bottom: translate band-local Y into [pageHeight − footerBandPt, pageHeight].
-            float footerTop = pageHeight - running.FooterBandPt;
+            // Footer band at bottom: translate band-local Y into [pageHeight − footerBandPt, pageHeight],
+            // below the footer spacing gap when one is set.
+            float footerTop = pageHeight - running.FooterBandPt + band.FooterOffsetPt;
             foreach (var el in band.FooterElements)
                 page.Elements.Add(CloneStamped(el, footerTop + el.Position.Y, oneBased, totalPages, p));
 

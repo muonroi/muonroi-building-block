@@ -185,10 +185,21 @@ internal sealed class MPdfService(
             // Margin-box bands have no explicit HeightMm — the layout falls back to measured height.
             HeaderHeightPt = (float)((header?.HeightMm ?? 0d) * Units.MmToPt),
             FooterHeightPt = (float)((footer?.HeightMm ?? 0d) * Units.MmToPt),
+            HeaderSpacingPt = SpacingPt(header),
+            FooterSpacingPt = SpacingPt(footer),
             HeaderShowLine = header?.ShowLine ?? false,
             FooterShowLine = footer?.ShowLine ?? false,
             LineColor = "#888888",
         };
+    }
+
+    private static float? SpacingPt(PdfHeaderFooter? band)
+    {
+        if (band?.SpacingMm is not double mm) return null;
+        if (!double.IsFinite(mm) || mm < 0d)
+            throw new PdfFormatException("OPT-HEADER-SPACING",
+                $"PdfHeaderFooter.SpacingMm must be a finite value >= 0; got {mm.ToString(CultureInfo.InvariantCulture)}.");
+        return (float)(mm * Units.MmToPt);
     }
 
     // Glyphs needed by AcroForm appearance streams (default values + drop-down
