@@ -27,6 +27,21 @@ public sealed record PdfRenderOptions
     /// </summary>
     public float Zoom { get; init; } = 1f;
 
+    /// <summary>
+    /// Shrink a document whose laid-out content is wider than the printable width, like
+    /// wkhtmltopdf/DinkToPdf <c>EnableIntelligentShrinking</c>. The document is laid out again on a
+    /// wider virtual page and painted with a smaller scale than <see cref="Zoom"/>, never below
+    /// <see cref="MinZoom"/>. Each document of a multi-page render shrinks on its own. Default
+    /// <c>false</c>.
+    /// </summary>
+    public bool ShrinkToFit { get; init; }
+
+    /// <summary>
+    /// Smallest scale <see cref="ShrinkToFit"/> may apply. Default <c>0.5</c>, the limit of
+    /// wkhtmltopdf's intelligent shrinking. Valid range: (0, 10].
+    /// </summary>
+    public float MinZoom { get; init; } = 0.5f;
+
     /// <summary>Optional running header.</summary>
     public PdfHeaderFooter? Header { get; init; }
 

@@ -20,5 +20,17 @@ internal static class PageZoom
         return zoom;
     }
 
+    internal static float MinOf(PdfRenderOptions options)
+    {
+        float min = options.MinZoom;
+        if (!float.IsFinite(min) || min <= 0f || min > Max)
+            throw new PdfFormatException("OPT-MINZOOM-RANGE",
+                $"PdfRenderOptions.MinZoom must be in (0, {Max.ToString(CultureInfo.InvariantCulture)}]; got {min.ToString(CultureInfo.InvariantCulture)}.");
+        return min;
+    }
+
+    /// <summary>The scale a page is painted with: its own shrink-to-fit zoom, else the document zoom.</summary>
+    internal static float Of(PdfRenderOptions options, PositionedPage page) => page.Zoom ?? Of(options);
+
     internal static bool IsIdentity(float zoom) => MathF.Abs(zoom - 1f) < 1e-6f;
 }

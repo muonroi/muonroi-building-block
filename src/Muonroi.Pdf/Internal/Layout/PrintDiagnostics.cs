@@ -11,10 +11,10 @@ internal static class PrintDiagnostics
 
         var warnings = new List<PolicyViolation>(existing);
         var (width, height) = LayoutEngine.GetPageDimensions(options);
-        float zoom = PageZoom.Of(options);
         var fonts = layout.EmbeddedFonts.DistinctBy(font => font.Family).ToDictionary(font => font.Family, StringComparer.Ordinal);
         foreach (var page in layout.Pages)
         {
+            float zoom = PageZoom.Of(options, page);
             var labels = new List<(Rect Bounds, int Index)>();
             void Warn(int index, string id, string reason)
             {

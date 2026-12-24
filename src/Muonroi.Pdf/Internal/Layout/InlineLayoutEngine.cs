@@ -137,15 +137,24 @@ internal sealed class InlineLayoutEngine
         float estimatedLineHeight = firstInlineBox != null
             ? metrics.GetLineHeight(firstInlineBox.FontFamily, firstInlineBox.FontSize)
             : 12f; // conservative default — InlineBox.FontSize default is 12pt
-        var (solvedStartX, solvedAvailWidth) = FloatPlacementSolver.AvailableWidthAtY(context.CurrentY, estimatedLineHeight, cbInline, context.Exclusions);
-        float startX = solvedStartX;
-        float availWidth = solvedAvailWidth > 0f ? solvedAvailWidth : context.AvailableWidth; // safety: degenerate float state
         float lineY = context.CurrentY;
-        float totalHeight = 0f;
+        var (solvedStartX, solvedAvailWidth) = FloatPlacementSolver.AvailableWidthAtY(lineY, estimatedLineHeight, cbInline, context.Exclusions);
+        // CSS 2.1 §9.5: a line box with no room beside the floats moves down until a float ends.
+        while (solvedAvailWidth < FloatPlacementSolver.MinLineRoomPt
+            && FloatPlacementSolver.NextBottom(lineY, estimatedLineHeight, context.Exclusions) is float below && below > lineY)
+        {
+            lineY = below;
+            (solvedStartX, solvedAvailWidth) = FloatPlacementSolver.AvailableWidthAtY(lineY, estimatedLineHeight, cbInline, context.Exclusions);
+        }
+        bool roomBesideFloats = solvedAvailWidth >= FloatPlacementSolver.MinLineRoomPt;
+        float startX = roomBesideFloats ? solvedStartX : xOrigin;
+        float availWidth = roomBesideFloats ? solvedAvailWidth : context.AvailableWidth; // safety: degenerate float state
+        // The space skipped below the floats belongs to this inline content's height.
+        float totalHeight = lineY - context.CurrentY;
 
         if (inlineChildren is IReadOnlyList<BoxNode> runs && runs is [InlineBox single]
             && TryPlainLine(single, context, availWidth, context.TextAlign, startX, lineY, output, pageIndex, out float height))
-            return height;
+            return totalHeight + height;
 
         // A word token: the text to render, its measured width, and the box it belongs to.
         // Height > 0 marks a sized token (data-mr-field placeholder): it takes

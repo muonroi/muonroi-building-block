@@ -61,6 +61,42 @@ public sealed class BoxModelLayoutTests
         return (P(1), P(2), P(3), P(4));
     }
 
+    [Theory]
+    [InlineData(1f)]
+    [InlineData(0.8f)] // A5 landscape at 0.8 leaves a rounding sliver beside 20% + 50% + 30% floats
+    public async Task LineWithNoRoomBesideFloats_MovesBelowThem(float zoom)
+    {
+        // CSS 2.1 §9.5: a line box that does not fit beside the floats is shifted down until it
+        // does. The negative margin pulls the text back into rows that the floats fill completely.
+        using ServiceProvider provider = PdfServiceTestHarness.BuildProvider();
+        var svc = provider.GetRequiredService<IMPdfService>();
+        using var ms = new MemoryStream();
+        await svc.RenderAsync(
+            "<html><head>" + FontFace + "<style>body{margin:0}</style></head><body>" +
+            "<div style=\"float:left;width:20%;height:100px\"></div>" +
+            "<div style=\"float:left;width:50%;height:100px\"></div>" +
+            "<div style=\"float:left;width:30%;height:100px\"></div>" +
+            "<div style=\"clear:both\"></div>" +
+            "<div style=\"margin-top:-19px;color:#0000ff\">MARKER</div></body></html>", ms,
+            new PdfRenderOptions
+            {
+                TemplateId = PdfServiceTestHarness.TemplateId,
+                PageSize = PdfPageSize.A5,
+                Orientation = PdfOrientation.Landscape,
+                Zoom = zoom,
+            }, default);
+        string content = InflateStreams(ms.ToArray());
+
+        Match m = Regex.Match(content, Regex.Escape(Blue) + @" rg\s+1 0 0 1 ([\d.]+) ([\d.]+) Tm");
+        m.Success.Should().BeTrue();
+        float x = float.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+        float baseline = float.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
+        // Layout coordinates are virtual: the physical page and margins divided by the zoom.
+        const float a5LandscapeHeight = 419.53f, margin = 28.3465f;
+        x.Should().BeApproximately(margin / zoom, 0.1f, "the line starts at the content edge, not beside the floats");
+        baseline.Should().BeLessThan((a5LandscapeHeight - margin) / zoom - 100 * Px, "the line sits below the floats");
+    }
+
     [Fact]
     public async Task NestedTable_StartsAtItsCellContentEdge()
     {

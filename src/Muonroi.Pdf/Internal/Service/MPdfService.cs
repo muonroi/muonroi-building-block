@@ -81,12 +81,11 @@ internal sealed class MPdfService(
 
             RunningContentSpec? running = await BuildRunningContentAsync(options, styled.PageRule, cts.Token).ConfigureAwait(false);
 
-            var layout = new LayoutEngine();
-            IPositionedPageList pages = await layout.LayoutAsync(
-                styled, options, _configs.Limits, _configs.Policy.AllowModernLayout,
-                options.FontResolver ?? _fontResolver, options.ResourceResolver ?? _resourceResolver, _imageDecoder, cts.Token, running,
-                FormFieldCodepoints(options))
-                .ConfigureAwait(false);
+            IReadOnlySet<int>? formFieldCodepoints = FormFieldCodepoints(options);
+            (IPositionedPageList pages, _) = await LayoutToFitAsync(options, fitted => new LayoutEngine().LayoutAsync(
+                styled, fitted, _configs.Limits, _configs.Policy.AllowModernLayout,
+                fitted.FontResolver ?? _fontResolver, fitted.ResourceResolver ?? _resourceResolver, _imageDecoder, cts.Token, running,
+                formFieldCodepoints)).ConfigureAwait(false);
 
             // Placeholder-anchored form fields resolve against the final
             // pagination; absolute fields pass through unchanged.
@@ -289,11 +288,14 @@ internal sealed class MPdfService(
         //    glyphs used only in a later fragment are written as GID 0000 (.notdef).
         IReadOnlySet<int>? formFieldCodepoints = FormFieldCodepoints(options);
         var layouts = new IPositionedPageList[prepared.Count];
+        // Each document shrinks on its own, like a wkhtmltopdf object; later passes reuse its zoom.
+        var fitted = new PdfRenderOptions[prepared.Count];
         long pageCount = 0;
         for (int i = 0; i < prepared.Count; i++)
         {
-            layouts[i] = await LayoutFragmentAsync(
-                prepared[i].Styled, prepared[i].Running, options, 0, null, formFieldCodepoints, cts.Token).ConfigureAwait(false);
+            var (styledFragment, runningFragment) = prepared[i];
+            (layouts[i], fitted[i]) = await LayoutToFitAsync(options, candidate => LayoutFragmentAsync(
+                styledFragment, runningFragment, candidate, 0, null, formFieldCodepoints, cts.Token)).ConfigureAwait(false);
             pageCount += PageCountOf(layouts[i]);
             LayoutEngine.CheckPageLimit(pageCount, _configs.Limits);
         }
@@ -316,8 +318,9 @@ internal sealed class MPdfService(
                 for (int i = 0; i < prepared.Count; i++)
                 {
                     layouts[i] = await LayoutFragmentAsync(
-                        prepared[i].Styled, prepared[i].Running, options,
+                        prepared[i].Styled, prepared[i].Running, fitted[i],
                         usesCounters ? offset : 0, globalTotal, union, cts.Token).ConfigureAwait(false);
+                    StampZoom(layouts[i], fitted[i], options);
                     long nextOffset = (long)offset + PageCountOf(layouts[i]);
                     LayoutEngine.CheckPageLimit(nextOffset, _configs.Limits);
                     offset = (int)nextOffset;
@@ -332,7 +335,7 @@ internal sealed class MPdfService(
             {
                 foreach (PositionedPage page in pageList.Pages)
                 {
-                    var reindexed = new PositionedPage { PageIndex = globalPageIndex++ };
+                    var reindexed = new PositionedPage { PageIndex = globalPageIndex++, Zoom = page.Zoom };
                     reindexed.Elements.AddRange(page.Elements.Select(e => new PositionedElement
                     {
                         Source = e.Source,
@@ -378,6 +381,52 @@ internal sealed class MPdfService(
 
         return new PdfRenderResult(
             allPages.PageCount, byteCount, totalElapsed, string.Empty, _cssPolicy.Id, PrintDiagnostics.Collect(options, allPages, diagnostics));
+    }
+
+    // PdfRenderOptions.ShrinkToFit, after wkhtmltopdf EnableIntelligentShrinking: content wider than
+    // the printable width is laid out once more on a virtual page as wide as that content (a smaller
+    // zoom, never below MinZoom). Like WebKit, there is no further pass: content that grows with the
+    // page and still overflows is clipped. Only the width counts; the height still paginates.
+    private static async Task<(IPositionedPageList Pages, PdfRenderOptions Options)> LayoutToFitAsync(
+        PdfRenderOptions options, Func<PdfRenderOptions, Task<IPositionedPageList>> layout)
+    {
+        IPositionedPageList pages = await layout(options).ConfigureAwait(false);
+        if (!options.ShrinkToFit) return (pages, options);
+
+        float zoom = PageZoom.Of(options);
+        float target = MathF.Max(PageZoom.MinOf(options), FittingZoom(pages, options, zoom));
+        if (target >= zoom - 1e-4f) return (pages, options);
+
+        PdfRenderOptions fitted = options with { Zoom = target };
+        pages = await layout(fitted).ConfigureAwait(false);
+        StampZoom(pages, fitted, options);
+        return (pages, fitted);
+    }
+
+    // The zoom at which the right-most content reaches the right margin; zoom itself when it fits.
+    private static float FittingZoom(IPositionedPageList pages, PdfRenderOptions options, float zoom)
+    {
+        if (pages is not PositionedPageList list) return zoom;
+        (float pageWidthPt, _) = LayoutEngine.GetPageDimensions(options);
+        float leftPt = (float)(options.Margins.LeftMm * Units.MmToPt);
+        float printablePt = pageWidthPt - leftPt - (float)(options.Margins.RightMm * Units.MmToPt);
+        float right = 0f;
+        foreach (PositionedPage page in list.Pages)
+        foreach (PositionedElement element in page.Elements)
+        {
+            if (element.Source?.TransformGroup is null && element.Position.Right > right)
+                right = element.Position.Right;
+        }
+        // Layout coordinates are virtual (physical / zoom) and the content starts at the left margin.
+        float neededPt = right - leftPt / zoom;
+        return neededPt * zoom > printablePt + 0.5f ? printablePt / neededPt : zoom;
+    }
+
+    private static void StampZoom(IPositionedPageList pages, PdfRenderOptions fitted, PdfRenderOptions requested)
+    {
+        if (MathF.Abs(fitted.Zoom - requested.Zoom) < 1e-6f || pages is not PositionedPageList list) return;
+        foreach (PositionedPage page in list.Pages)
+            page.Zoom = fitted.Zoom;
     }
 
     private Task<IPositionedPageList> LayoutFragmentAsync(

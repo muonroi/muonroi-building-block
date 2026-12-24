@@ -155,6 +155,30 @@ internal static class FloatPlacementSolver
     }
 
     /// <summary>
+    /// Room beside floats narrower than this is rounding residue of percentage widths that add up
+    /// to the whole line (for example 20% + 50% + 30% on a zoomed page), not space for content.
+    /// </summary>
+    internal const float MinLineRoomPt = 0.5f;
+
+    /// <summary>
+    /// The nearest bottom edge, below <paramref name="lineY"/>, of the floats that overlap the band
+    /// [lineY, lineY + lineHeight); null when no float overlaps it. A line box that has no room
+    /// beside the floats moves down to this edge (CSS 2.1 §9.5).
+    /// </summary>
+    public static float? NextBottom(float lineY, float lineHeight, IReadOnlyList<FloatExclusion> exclusions)
+    {
+        float? next = null;
+        foreach (FloatExclusion ex in exclusions)
+        {
+            if (ex.Top >= lineY + lineHeight || ex.Bottom <= lineY)
+                continue;
+            if (next is null || ex.Bottom < next.Value)
+                next = ex.Bottom;
+        }
+        return next;
+    }
+
+    /// <summary>
     /// Returns the Y below which all exclusions on the given side have ended —
     /// used to implement clear:left / clear:right / clear:both.
     /// </summary>

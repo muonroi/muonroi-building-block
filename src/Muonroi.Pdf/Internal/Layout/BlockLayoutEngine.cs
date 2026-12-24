@@ -426,7 +426,10 @@ internal sealed class BlockLayoutEngine
                 // W13: read startX from FloatPlacementSolver (Exclusions list).
                 float xOrigin = ctx.ContentOriginX > 0f ? ctx.ContentOriginX : ctx.PageMarginLeftPt;
                 var cbW13 = new ContainingBlock(xOrigin, ctx.AvailableWidth);
-                float blockStartX = FloatPlacementSolver.AvailableWidthAtY(startY, 0f, cbW13, ctx.Exclusions).StartX;
+                var (floatStartX, besideFloats) = FloatPlacementSolver.AvailableWidthAtY(startY, 0f, cbW13, ctx.Exclusions);
+                // Floats that leave no room do not push the block out of its containing block;
+                // its line boxes move below them instead (CSS 2.1 §9.5).
+                float blockStartX = besideFloats >= FloatPlacementSolver.MinLineRoomPt ? floatStartX : xOrigin;
                 float borderBoxWidth = childWidth + blockChild.PaddingLeft + blockChild.PaddingRight
                     + blockChild.BorderLeft + blockChild.BorderRight;
                 float blockX = blockStartX + blockChild.MarginLeft

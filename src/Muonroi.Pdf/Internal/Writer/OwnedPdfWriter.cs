@@ -88,9 +88,8 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         (float pageWidthPt, float pageHeightPt) = GetPageDimensions(options);
         // PdfRenderOptions.Zoom: layout coordinates live on a virtual page of (physical / zoom);
         // the content stream is scaled back by zoom. MediaBox, author-positioned form fields and
-        // signature rects stay in physical space.
-        float zoom = PageZoom.Of(options);
-        float layoutHeightPt = pageHeightPt / zoom;
+        // signature rects stay in physical space. ShrinkToFit can give a page its own zoom.
+        _ = PageZoom.Of(options); // validate up front
 
         var store = new StreamingPdfObjectStore(
             mode: effectiveMode,
@@ -206,6 +205,8 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         {
             ct.ThrowIfCancellationRequested();
             PositionedPage page = pageList.Pages[i];
+            float zoom = PageZoom.Of(options, page);
+            float layoutHeightPt = pageHeightPt / zoom;
 
             // Determine which fonts and images appear on this page
             var pageFonts = new List<(string ResourceName, FontObjectIds Ids)>();
