@@ -37,6 +37,39 @@ public sealed class CascadeResolverAndCssRuleSetTests
     }
 
     [Fact]
+    public async Task RepeatedInlineStylesShareComputedValuesButNotNodesOrContent()
+    {
+        var doc = await ParseAndCascadeAsync("""
+            <html><body><section id="forms"><div style="color:red;padding:8px">A</div><div style="color:red;padding:8px">B</div><div style="color:blue;padding:8px">C</div></section></body></html>
+            """, "div { font-size: 12px }");
+        var forms = FindById(doc.Root, "forms").Children;
+        forms[0].Style.Should().BeSameAs(forms[1].Style);
+        forms[0].Children[0].Style.Should().BeSameAs(forms[1].Children[0].Style);
+        forms[0].Children[0].Should().NotBeSameAs(forms[1].Children[0]);
+        forms[1].Children[0].TextContent.Should().Be("B");
+        forms[1].Style.GetValue("padding-left").Should().Be("8px");
+        forms[1].Children[0].Style.GetValue("padding-left").Should().BeNull();
+        forms[1].Children[0].Style.GetValue("color").Should().Be("red");
+        forms[2].Children[0].Style.GetValue("color").Should().Be("blue");
+    }
+
+    [Fact]
+    public async Task StyleOnlyCachePreservesLinkDefaultsAndStructuralSelectors()
+    {
+        const string html = """
+            <html><body><div id="links"><a style="color:red">A</a><a style="color:red" href="#b">B</a><a style="color:red">C</a></div></body></html>
+            """;
+        var plain = FindById((await ParseAndCascadeAsync(html)).Root, "links").Children;
+        plain[0].Style.GetValue("text-decoration").Should().BeNull();
+        plain[1].Style.GetValue("text-decoration").Should().Be("underline");
+        plain[2].Style.GetValue("text-decoration").Should().BeNull();
+
+        var contextual = FindById((await ParseAndCascadeAsync(html, "a:first-child {font-size:26px} a {font-size:12px}")).Root, "links").Children;
+        contextual[0].Style.GetValue("font-size").Should().Be("26px");
+        contextual[2].Style.GetValue("font-size").Should().Be("12px");
+    }
+
+    [Fact]
     public async Task TagStyleReuse_KeepsSeparateParentAndInlineValues()
     {
         var doc = await ParseAndCascadeAsync("""

@@ -2,7 +2,40 @@
 
 These are separate tests. A batch produces independent files with distinct identifiers. A long document is one HTML string, one conversion and one PDF. Page count, file count and rows per table are independent.
 
-## One document with application limits
+## Long-document memory and latency
+
+The [new comparison](footprint-results.csv) uses the same forced-break HTML, .NET 8 and per-container Docker limits as the previous run. Each trial starts a new process, warms it on three short forms and times conversion to bytes. Poppler checks the page count and all sheet, row, port, lot and approval markers after timing. The baseline is the published worker from 70018640. Runner order rotates on the same four logical CPUs. Other work ran on this host, including separate tests on disjoint CPU sets. The CSV includes elapsed ranges to show the variation.
+
+Each cell gives **median milliseconds / median peak process MiB**. The 15,000-page case is a single timed extension on a separate four-CPU set with the same 1 GiB limit. Sample exports are excluded from timings.
+
+| Pages | Trials | 70018640 | Current | DinkToPdf |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | 3 | 2.95 / 61.6 | 2.66 / 61.1 | 9.98 / 58.8 |
+| 30 | 3 | 17.28 / 65.0 | 13.88 / 63.0 | 25.83 / 59.4 |
+| 300 | 5 | 206.93 / 95.6 | 141.28 / 83.4 | 211.24 / 68.6 |
+| 1,000 | 5 | 782.18 / 151.2 | 432.52 / 103.6 | 721.42 / 91.4 |
+| 1,001 | 3 | 774.90 / 150.4 | 479.81 / 103.7 | 790.38 / 91.6 |
+| 3,000 | 3 | 1,673.16 / 273.0 | 1,099.38 / 172.5 | 3,465.54 / 156.9 |
+| 5,000 | 3 | 2,284.25 / 403.3 | 1,713.06 / 235.3 | 7,412.39 / 221.7 |
+| 10,000 | 3 | 4,269.59 / 727.1 | 3,038.34 / 355.4 | 25,196.06 / 380.3 |
+| 15,000 | 1 | n/a | 3,977.03 / 493.5 | 93,814.54 / 539.2 |
+
+At 10,000 pages, peak memory fell by 51.1% and managed allocations fell from 1,488 to 851 MB. These allocations are cumulative over a render. The DinkToPdf managed column omits wkhtmltox native allocations, so compare process peaks across engines. At 300 and 1,000 pages the updated renderer was faster than the reference and still needed more peak memory.
+
+The same 10,000-page export and 268 offline input PDFs matched the preceding Muonroi build byte for byte. As a separate check with automatic pagination, four 1,000-row tables passed row and job validation on each renderer. Both Muonroi builds produced 104 pages in total. DinkToPdf produced 88 with shrinking enabled. These checks use generated values. They do not establish a production maximum.
+
+The cascade reuses styles within a document for tag-only selectors when the tag, exact inline declaration and resolved parent match. Any other attributes or contextual selectors bypass this cache. The 128-entry bound remains in place. Text shares only the inherited subset. Most layout boxes avoid allocating storage for optional positioning, decoration and flex/grid properties. Child collections no longer require a second copy and simple inline runs skip redundant traversal. The CI probe limits cumulative managed allocation to 110 MB for 1,000 pages and 5.5 MB per 160-row report. Latency and peak RSS are reported separately.
+
+For the 15,000-page check, increase the trusted worker's budgets to 15,000 pages, 300,000 elements and 16 MiB HTML. Keep the 120-second timeout. The reference runner uses the current workload source with the same DinkToPdf and wkhtmltox versions. From the reproduction setup below, run
+
+```powershell
+$stretch = @("-e", "PdfConfigs__Limits__MaxPages=15000", "-e", "PdfConfigs__Limits__MaxElementCount=300000",
+    "-e", "PdfConfigs__Limits__MaxHtmlBytes=16777216", "-e", "PdfConfigs__Policy__UseConfiguredDocumentLimits=true",
+    "-e", "PdfConfigs__Limits__MaxRenderDurationMs=120000")
+docker @runArgs @stretch pdf-batch:8 python3 /tools/pages.py $dll --expected-limit 15000 --pages 15000
+```
+
+## Previous single-document run at 70018640
 
 Each section starts a new physical page. It includes a Vietnamese heading, port, a three-row table, a distinct lot number and an approval marker. After timing, `pdfinfo` and `pdftotext` check the physical page count and the markers on **every** page. The timer covers conversion to bytes after three short warmups. Saving the large file and verifying it happen outside this timer. Every measurement uses a fresh worker process.
 
@@ -23,9 +56,9 @@ At 10,000 pages the native managed engine produced 8,264,800 bytes versus 15,751
 
 The [original boundary run](page-results.csv) recorded a page refusal at 1,001 and an element-count refusal at 3,000 and above. The updated engine honors [application limits](../../src/Muonroi.Pdf/README.md#page-limits-for-large-documents). With default settings CI accepts 1,000 and rejects 1,001. The trusted worker opted into a 200,000-element budget, 8 MiB HTML, a 120-second timeout and 10,000 pages. A 10,001-page request gave `PAGE-MAX-PAGES` and no output file. The configurable limit applies to the combined physical page count for merged documents.
 
-[DinkToPdf](https://github.com/rdvojmoc/DinkToPdf) wraps wkhtmltopdf. The [native settings reference](https://wkhtmltopdf.org/libwkhtmltox/pagesettings.html) gives no fixed maximum page count. 10,000 is the largest successful sample tested here for either renderer. Actual capacity depends on content, available memory and time limits.
+[DinkToPdf](https://github.com/rdvojmoc/DinkToPdf) wraps wkhtmltopdf. The [native settings reference](https://wkhtmltopdf.org/libwkhtmltox/pagesettings.html) gives no fixed maximum page count. The original run stopped at 10,000 pages. The follow-up above validated 15,000 pages on each renderer. Actual capacity depends on content, available memory and time limits.
 
-## Independent PDFs
+## Independent PDFs at 70018640
 
 The runner warms each worker, releases them together, binds the job ID, converts and writes a distinct file on the Linux container filesystem. Timing ends when the last file is closed. It excludes container startup, service initialization, warmups, output validation and transfers to another system. No durable storage flush is requested. Per-job percentiles measure service time including the file write, excluding queue time. The total batch time includes queueing.
 
@@ -48,7 +81,7 @@ Three adapted A4 landscape forms rotated through a single run per configuration 
 
 The local archive contained 268 HTML entries, 262 with double-brace markers, and 40 PDFs. Of the PDFs, 22 reported wkhtmltopdf in metadata. No source was paired to a PDF by matching basename or directory, and text similarity did not establish equivalent data. The offline sweep retained identical 96 DPI rasters and extracted text boxes on 268 documents (308 pages) compared with the preceding Muonroi output. 245 files were byte-identical. The other 23 had identical decompressed streams. Production replay still requires corresponding self-contained HTML with the actual bound values, assets and print settings.
 
-## Performance profile
+## Performance profile at 70018640
 
 The benchmark used Linux amd64, .NET 8.0.34, Docker, a four-CPU quota and 1 GiB per container with no extra swap. Both engines used A4 and 10 mm margins. The local runner used DinkToPdf 1.0.8 with libwkhtmltox 0.12.4, one SynchronizedConverter per process, intelligent shrinking enabled, JavaScript disabled and zero JS delay. The comparison library remains outside the product. Runs shared a host with other work. Pinning tests to separate CPU sets does not isolate thermal, storage and memory pressure. Results are specific to these inputs and this host.
 
@@ -62,7 +95,7 @@ A 20-iteration stage probe on 160 rows measured managed allocation per traversal
 | Layout with resources | 9,235,512 | 3,311,680 |
 | Writer | 3,278,316 | 1,854,840 |
 
-The cascade now retains wrappers only for the lifetime of a styled document. For tag-only rules it reuses resolved styles on attribute-free nodes with the same tag and parent map. At 128 entries new keys take the uncached path. Selectors with classes, IDs, pseudo-classes, combinators or attributes disable this optimization. Page compression consumes normalized StringBuilder chunks directly. The buffered writer starts at 16 KiB instead of reserving 256 KiB per document. No global template-data cache or retained customer buffers are required.
+The cascade now retains wrappers only for the lifetime of a styled document. At this revision, tag-only rules reused resolved styles on attribute-free nodes with the same tag and parent map. At 128 entries new keys take the uncached path. Selectors with classes, IDs, pseudo-classes, combinators or attributes disable this optimization. Page compression consumes normalized StringBuilder chunks directly. The buffered writer starts at 16 KiB instead of reserving 256 KiB per document. No global template-data cache or retained customer buffers are required.
 
 [Load results](load-results.csv) use medians across five trials of 1,000 conversions per configuration. They include 100,000 requests in the full matrix plus 20,000 in the focused comparison, all successful. For 160 rows and one caller the focused p50/p95 moved from 20.82/30.83 ms on 8abfdd9c to 13.72/23.82 ms. Managed allocation fell from 14.34 to 5.87 MB per document. The synchronized reference measured 51.57/76.47 ms in this run. Its managed allocation excludes the native engine. Use process memory for cross-engine comparisons.
 

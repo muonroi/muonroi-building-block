@@ -74,7 +74,7 @@ internal sealed class BoxTreeBuilder
             && node.Children.Any(c => !c.IsText))
         {
             inlineContainer.Text = null;
-            inlineContainer.Children.AddRange(CollectChildren(node));
+            inlineContainer.Children = CollectChildren(node);
             PropagateInlineContainerProps(inlineContainer);
         }
 
@@ -976,7 +976,7 @@ internal sealed class BoxTreeBuilder
         if (comma >= 0) s = s[..comma].Trim();
         if (s.Length >= 2 && (s[0] == '"' || s[0] == '\'') && s[^1] == s[0])
             s = s[1..^1].Trim();
-        return s.ToString();
+        return s.Length == raw.Length ? raw : s.ToString();
     }
 
     private void BuildChildren(IStyledNode node, BlockBox parent)
@@ -987,7 +987,7 @@ internal sealed class BoxTreeBuilder
             _listAncestorStack.Push(node);
 
         var raw = CollectChildren(node);
-        parent.Children.AddRange(NormalizeChildren(raw));
+        parent.Children = NormalizeChildren(raw);
 
         if (isListContainer)
             _listAncestorStack.Pop();
@@ -1081,7 +1081,7 @@ internal sealed class BoxTreeBuilder
     private void BuildChildren(IStyledNode node, FlexContainerBox parent)
     {
         var raw = BlockifyItems(CollectChildren(node));
-        parent.Children.AddRange(NormalizeChildren(raw));
+        parent.Children = NormalizeChildren(raw);
     }
 
     // Phase 19: grid children — same collect + normalize as a block container so inline siblings
@@ -1090,7 +1090,7 @@ internal sealed class BoxTreeBuilder
     private void BuildChildren(IStyledNode node, GridContainerBox parent)
     {
         var raw = BlockifyItems(CollectChildren(node));
-        parent.Children.AddRange(NormalizeChildren(raw));
+        parent.Children = NormalizeChildren(raw);
     }
 
     // CSS Display 3 §2.7: flex and grid items are blockified, so an inline-block child is an
@@ -1106,39 +1106,38 @@ internal sealed class BoxTreeBuilder
     private void BuildChildren(IStyledNode node, TableCellBox parent)
     {
         var raw = CollectChildren(node);
-        parent.Children.AddRange(NormalizeChildren(raw));
+        parent.Children = NormalizeChildren(raw);
     }
 
     private void BuildChildren(IStyledNode node, TableBox parent)
     {
-        var raw = CollectChildren(node);
-        parent.Children.AddRange(raw);
+        parent.Children = CollectChildren(node);
     }
 
     private void BuildChildren(IStyledNode node, TableRowGroupBox parent)
     {
-        var raw = CollectChildren(node);
-        parent.Children.AddRange(raw);
+        parent.Children = CollectChildren(node);
     }
 
     private void BuildChildren(IStyledNode node, TableRowBox parent)
     {
-        var raw = CollectChildren(node);
-        parent.Children.AddRange(raw);
+        parent.Children = CollectChildren(node);
     }
 
     private List<BoxNode> CollectChildren(IStyledNode node)
     {
-        var result = new List<BoxNode>();
+        var children = node.Children;
+        var result = new List<BoxNode>(children.Count);
         bool hasElementChild = false;
-        foreach (var child in node.Children)
-            if (!child.IsText) { hasElementChild = true; break; }
+        for (int i = 0; i < children.Count; i++)
+            if (!children[i].IsText) { hasElementChild = true; break; }
 
         IStyledNode? prevNode = null;
         BoxNode? prevBox = null;
         bool whitespaceSincePrev = false;
-        foreach (var child in node.Children)
+        for (int i = 0; i < children.Count; i++)
         {
+            var child = children[i];
             // G7b: drop whitespace-only text nodes when mixed with element children (CSS inter-
             // element whitespace). Keep all non-empty text nodes; whitespace-only text between
             // block siblings is insignificant per CSS spec. Between inline siblings it still

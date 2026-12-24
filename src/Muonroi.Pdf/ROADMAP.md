@@ -4,7 +4,7 @@ Use the final printed document as the acceptance criterion. A reference renderer
 
 ## Batch printing and configurable pagination
 
-The [qualification report](../../benchmarks/Muonroi.Pdf.Benchmarks/QUALIFICATION.md) covers 99,920 independently verified files, the sustained run, and one PDF containing up to 10,000 verified pages. See [application settings](README.md#page-limits-for-large-documents) for separate page, element, byte and duration budgets. Keep peak memory and real production replay open until measured on representative inputs.
+The [qualification report](../../benchmarks/Muonroi.Pdf.Benchmarks/QUALIFICATION.md) covers 99,920 independently verified files, the sustained run, and one PDF containing up to 15,000 verified pages. The [follow-up comparison](../../benchmarks/Muonroi.Pdf.Benchmarks/footprint-results.csv) reduced median peak memory from 727 to 355 MiB at 10,000 pages. The reference still uses less memory on the smaller forms through 5,000 pages. See [application settings](README.md#page-limits-for-large-documents) for separate page, element, byte and duration budgets. Keep peak memory and real production replay open until measured on representative inputs.
 
 ## Current evidence
 

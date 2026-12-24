@@ -24,10 +24,9 @@ internal sealed class CascadeResolver
     // -----------------------------------------------------------------------
     private const string Module = "[CascadeResolver]";
 
-    // Attribute-free elements in a tag-only stylesheet differ only by tag and
-    // inherited map. Keep the table local to this document and bounded even
-    // with many distinct parent styles. Published maps are read-only by convention.
-    private readonly Dictionary<(string Tag, IReadOnlyDictionary<string, string>? Parent), Dictionary<string, string>>? _tagStyles;
+    // Only tag selectors and an optional inline style are eligible. Other attributes
+    // can change UA defaults (e.g. href or width). Scope all reuse to this cascade.
+    private readonly Dictionary<(string Tag, string? Inline, IReadOnlyDictionary<string, string>? Parent), OwnedComputedStyle>? _tagStyles;
     private const int MaxTagStyles = 128;
     private readonly CssRuleSet _ruleSet;
     private readonly ILogger? _logger;
@@ -168,16 +167,22 @@ internal sealed class CascadeResolver
     /// </returns>
     internal Dictionary<string, string> Resolve(
         OwnedElement element,
+        IReadOnlyDictionary<string, string>? parentResolved) =>
+        ResolveStyle(element, parentResolved).Properties;
+
+    internal OwnedComputedStyle ResolveStyle(
+        OwnedElement element,
         IReadOnlyDictionary<string, string>? parentResolved)
     {
-        if (_tagStyles is null || element.Attributes.Count != 0)
-            return ResolveCore(element, parentResolved);
+        string? inline = element.GetAttribute("style");
+        if (_tagStyles is null || element.AttributeCount != (inline is null ? 0 : 1))
+            return new OwnedComputedStyle(ResolveCore(element, parentResolved));
 
-        var key = (element.LocalName, parentResolved);
+        var key = (element.LocalName, inline, parentResolved);
         lock (_tagStyles)
         {
             if (_tagStyles.TryGetValue(key, out var existing)) return existing;
-            var result = ResolveCore(element, parentResolved);
+            var result = new OwnedComputedStyle(ResolveCore(element, parentResolved));
             if (_tagStyles.Count < MaxTagStyles) _tagStyles.Add(key, result);
             return result;
         }

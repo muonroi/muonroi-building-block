@@ -54,10 +54,12 @@ internal sealed class InlineLayoutEngine
         float xOrigin = context.ContentOriginX > 0f ? context.ContentOriginX : context.PageMarginLeftPt;
         var cbInline = new ContainingBlock(xOrigin, context.AvailableWidth);
         // Peek at the first InlineBox to derive the estimated line height for the pre-check.
-        InlineBox? firstInlineBox = inlineChildren
-            .SelectMany(FlattenInline)
-            .OfType<InlineBox>()
-            .FirstOrDefault();
+        // Most paragraphs and cells start with a leaf run. Avoid walking that tree
+        // twice, but keep nested formatting and forced breaks on the normal path.
+        InlineBox? firstInlineBox = inlineChildren is IReadOnlyList<BoxNode> { Count: > 0 } nodes
+            && nodes[0] is InlineBox { Text: not null } leaf
+            ? leaf
+            : inlineChildren.SelectMany(FlattenInline).OfType<InlineBox>().FirstOrDefault();
         float estimatedLineHeight = firstInlineBox != null
             ? metrics.GetLineHeight(firstInlineBox.FontFamily, firstInlineBox.FontSize)
             : 12f; // conservative default — InlineBox.FontSize default is 12pt
@@ -368,8 +370,11 @@ internal sealed class InlineLayoutEngine
                     continue;
                 }
 
-                string[] words = text.Split(WordSeparators, StringSplitOptions.RemoveEmptyEntries);
-                if (words.Length == 0) continue;
+                if (text.Length == 0) continue;
+                ReadOnlySpan<string> words = text.AsSpan().IndexOfAny(WordSeparators) < 0
+                    ? [text]
+                    : text.Split(WordSeparators, StringSplitOptions.RemoveEmptyEntries);
+                if (words.IsEmpty) continue;
 
                 float spaceWidth = metrics.GetCharWidth(' ', box.FontFamily, box.FontSize, box.Bold, box.Italic);
 

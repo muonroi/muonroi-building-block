@@ -27,7 +27,7 @@ internal sealed class OwnedTextNode : OwnedNode
 /// <summary>Element node inside the owned HTML DOM.</summary>
 internal sealed class OwnedElement : OwnedNode
 {
-    private readonly Dictionary<string, string> _attributes = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, string>? _attributes;
     private readonly List<OwnedNode> _childNodes = new();
     private string[]? _classList;
     private string? _cachedText;
@@ -39,7 +39,7 @@ internal sealed class OwnedElement : OwnedNode
 
     internal string LocalName { get; }
     internal IReadOnlyList<OwnedNode> ChildNodes => _childNodes;
-    internal IReadOnlyDictionary<string, string> Attributes => _attributes;
+    internal int AttributeCount => _attributes?.Count ?? 0;
 
     internal override bool IsElement => true;
     internal override bool IsText => false;
@@ -81,16 +81,17 @@ internal sealed class OwnedElement : OwnedNode
 
     internal void SetAttribute(string name, string value)
     {
+        _attributes ??= new(StringComparer.OrdinalIgnoreCase);
         _attributes[name] = value;
         if (string.Equals(name, "class", StringComparison.OrdinalIgnoreCase))
             _classList = null;
     }
 
     internal string? GetAttribute(string name) =>
-        _attributes.TryGetValue(name, out string? v) ? v : null;
+        _attributes?.GetValueOrDefault(name);
 
     internal bool HasAttribute(string name) =>
-        _attributes.ContainsKey(name);
+        _attributes?.ContainsKey(name) == true;
 
     internal void AppendChild(OwnedNode child)
     {

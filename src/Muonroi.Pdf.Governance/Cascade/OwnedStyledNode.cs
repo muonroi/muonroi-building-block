@@ -9,18 +9,17 @@ internal sealed class OwnedStyledNode : IStyledNode
 {
     private readonly OwnedNode _node;
     private readonly CascadeResolver _resolver;
-    private readonly IReadOnlyDictionary<string, string>? _parentResolved;
+    private readonly OwnedComputedStyle? _parentResolved;
 
     // A styled document is scoped to one cascade. Keep its wrappers and resolved
     // styles across validation, resource discovery and each layout pass.
     private IReadOnlyList<IStyledNode>? _children;
-    private IComputedStyle? _cachedStyle;
-    private Dictionary<string, string>? _resolvedMap;
+    private OwnedComputedStyle? _cachedStyle;
 
     internal OwnedStyledNode(
         OwnedNode node,
         CascadeResolver resolver,
-        IReadOnlyDictionary<string, string>? parentResolved)
+        OwnedComputedStyle? parentResolved)
     {
         _node = node;
         _resolver = resolver;
@@ -32,31 +31,11 @@ internal sealed class OwnedStyledNode : IStyledNode
 
     public string? TextContent => _node.TextContent;
 
-    public IComputedStyle Style
-    {
-        get
-        {
-            if (_cachedStyle is not null)
-                return _cachedStyle;
+    public IComputedStyle Style => ComputedStyle;
 
-            if (_node is OwnedElement el)
-            {
-                _resolvedMap = _resolver.Resolve(el, _parentResolved);
-                _cachedStyle = new OwnedComputedStyle(_resolvedMap);
-            }
-            else if (_node.IsText)
-            {
-                // Text nodes inherit color/font-*/line-height/... from their parent element.
-                _cachedStyle = new OwnedComputedStyle(CascadeResolver.ResolveTextNode(_parentResolved));
-            }
-            else
-            {
-                _cachedStyle = OwnedComputedStyle.Empty;
-            }
-
-            return _cachedStyle;
-        }
-    }
+    private OwnedComputedStyle ComputedStyle => _cachedStyle ??= _node is OwnedElement element
+        ? _resolver.ResolveStyle(element, _parentResolved?.Properties)
+        : _parentResolved?.TextStyle ?? OwnedComputedStyle.Empty;
 
     public IReadOnlyList<IStyledNode> Children
     {
@@ -66,15 +45,13 @@ internal sealed class OwnedStyledNode : IStyledNode
             if (_node is not OwnedElement el || el.ChildNodes.Count == 0)
                 return Array.Empty<IStyledNode>();
 
-            _ = Style;
+            var parent = ComputedStyle;
 
-            var result = new List<IStyledNode>(el.ChildNodes.Count);
-            foreach (OwnedNode child in el.ChildNodes)
-            {
-                if (child.IsElement || child.IsText)
-                    result.Add(new OwnedStyledNode(child, _resolver, _resolvedMap));
-            }
-            return _children = result.AsReadOnly();
+            var nodes = el.ChildNodes;
+            var result = new IStyledNode[nodes.Count];
+            for (int i = 0; i < nodes.Count; i++)
+                result[i] = new OwnedStyledNode(nodes[i], _resolver, parent);
+            return _children = Array.AsReadOnly(result);
         }
     }
 

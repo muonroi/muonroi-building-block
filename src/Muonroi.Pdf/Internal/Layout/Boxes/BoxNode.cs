@@ -58,28 +58,28 @@ internal abstract class BoxNode
     public string? TextAlign { get; set; }
 
     /// <summary>CSS float: "left" | "right" | null (null = not floated).</summary>
-    public string? FloatValue { get; set; }
+    public string? FloatValue { get => _optional?.FloatValue; set => Optional.FloatValue = value; }
 
     /// <summary>CSS clear: "left" | "right" | "both" | null.</summary>
-    public string? ClearValue { get; set; }
+    public string? ClearValue { get => _optional?.ClearValue; set => Optional.ClearValue = value; }
 
     /// <summary>CSS background-color value (e.g. "#CCCCCC"). Null = transparent.</summary>
     public string? BackgroundColor { get; set; }
 
     /// <summary>Data URI extracted from CSS background-image: url(data:...). Null = no background image.</summary>
-    public string? BackgroundImageSrc { get; set; }
+    public string? BackgroundImageSrc { get => _optional?.BackgroundImageSrc; set => Optional.BackgroundImageSrc = value; }
 
     /// <summary>Intrinsic size (pt) of the decoded background image; 0 when unknown.</summary>
-    public float BackgroundImageNaturalWidth { get; set; }
+    public float BackgroundImageNaturalWidth { get => _optional?.BackgroundImageNaturalWidth ?? 0f; set => Optional.BackgroundImageNaturalWidth = value; }
 
     /// <summary>Intrinsic size (pt) of the decoded background image; 0 when unknown.</summary>
-    public float BackgroundImageNaturalHeight { get; set; }
+    public float BackgroundImageNaturalHeight { get => _optional?.BackgroundImageNaturalHeight ?? 0f; set => Optional.BackgroundImageNaturalHeight = value; }
 
     /// <summary>Parsed CSS linear-gradient background (Phase 14). Null = no gradient.</summary>
-    public LinearGradient? BackgroundGradient { get; set; }
+    public LinearGradient? BackgroundGradient { get => _optional?.BackgroundGradient; set => Optional.BackgroundGradient = value; }
 
     /// <summary>Parsed CSS radial-gradient background (Phase 15). Null = no radial gradient.</summary>
-    public RadialGradient? BackgroundRadialGradient { get; set; }
+    public RadialGradient? BackgroundRadialGradient { get => _optional?.BackgroundRadialGradient; set => Optional.BackgroundRadialGradient = value; }
 
     /// <summary>
     /// True when this box is the origin element that set a <c>transform:</c> value (Phase 15).
@@ -90,24 +90,24 @@ internal abstract class BoxNode
     public bool HasTransform { get; set; }
 
     /// <summary>Shared affine transform context (Phase 15) for a transformed block and its descendants. Null = none.</summary>
-    public TransformGroup? TransformGroup { get; set; }
+    public TransformGroup? TransformGroup { get => _optional?.TransformGroup; set => Optional.TransformGroup = value; }
 
     /// <summary>CSS position: "absolute" | "relative" | null (null = static).</summary>
-    public string? Position { get; set; }
+    public string? Position { get => _optional?.Position; set => Optional.Position = value; }
 
     /// <summary>
     /// CSS overflow value: "hidden" | "scroll" | "auto" | null (null = visible/default).
     /// Used by BlockLayoutEngine to determine whether this box establishes a containing block
     /// for absolutely-positioned descendants (CSS 2.1 §10.1 + pragmatic overflow:hidden convention).
     /// </summary>
-    public string? Overflow { get; set; }
+    public string? Overflow { get => _optional?.Overflow; set => Optional.Overflow = value; }
 
     /// <summary>Raw CSS 'top' value for percentage resolution at layout time.</summary>
-    public string? TopRaw { get; set; }
+    public string? TopRaw { get => _optional?.TopRaw; set => Optional.TopRaw = value; }
     /// <summary>Raw CSS 'left' value for percentage resolution at layout time.</summary>
-    public string? LeftRaw { get; set; }
+    public string? LeftRaw { get => _optional?.LeftRaw; set => Optional.LeftRaw = value; }
     /// <summary>Raw CSS 'right' value for percentage resolution at layout time.</summary>
-    public string? RightRaw { get; set; }
+    public string? RightRaw { get => _optional?.RightRaw; set => Optional.RightRaw = value; }
 
     // Flex-ITEM properties (CSS flexbox). Resolved on EVERY box so a child of any type can be a
     // flex item. All nullable: null = the CSS initial value, and an unset value means zero
@@ -115,27 +115,27 @@ internal abstract class BoxNode
     // Consumed by FlexLayoutEngine (Plan 03).
 
     /// <summary>CSS <c>flex-grow</c>. Null = CSS initial value 0. Consumed by FlexLayoutEngine (Plan 03); untouched for non-flex layouts.</summary>
-    public float? FlexGrow { get; set; }
+    public float? FlexGrow { get => _optional?.FlexGrow; set => Optional.FlexGrow = value; }
 
     /// <summary>CSS <c>flex-shrink</c>. Null = CSS initial value 1. Consumed by FlexLayoutEngine (Plan 03); untouched for non-flex layouts.</summary>
-    public float? FlexShrink { get; set; }
+    public float? FlexShrink { get => _optional?.FlexShrink; set => Optional.FlexShrink = value; }
 
     /// <summary>
     /// Raw CSS <c>flex-basis</c> token (<c>auto</c> | length | <c>content</c> | null). Resolved at
     /// layout time against the main axis, like <see cref="WidthRaw"/>. Null = CSS initial value
     /// <c>auto</c>. Consumed by FlexLayoutEngine (Plan 03); untouched for non-flex layouts.
     /// </summary>
-    public string? FlexBasisRaw { get; set; }
+    public string? FlexBasisRaw { get => _optional?.FlexBasisRaw; set => Optional.FlexBasisRaw = value; }
 
     /// <summary>CSS <c>order</c>. Null = CSS initial value 0. Consumed by FlexLayoutEngine (Plan 03); untouched for non-flex layouts.</summary>
-    public int? Order { get; set; }
+    public int? Order { get => _optional?.Order; set => Optional.Order = value; }
 
     /// <summary>
     /// CSS <c>align-self</c>. Null = CSS initial value <c>auto</c> (inherit the container
     /// <see cref="FlexContainerBox.AlignItems"/>). Consumed by FlexLayoutEngine (Plan 03);
     /// untouched for non-flex layouts.
     /// </summary>
-    public string? AlignSelf { get; set; }
+    public string? AlignSelf { get => _optional?.AlignSelf; set => Optional.AlignSelf = value; }
 
     // Grid-ITEM properties (CSS Grid). Resolved on EVERY box so a child of any type can be a grid
     // item. All nullable: null = the CSS initial value, leaving zero behavioural change for non-grid
@@ -146,20 +146,20 @@ internal abstract class BoxNode
     /// Raw CSS <c>grid-column</c> token (e.g. <c>"2"</c>, <c>"1 / 3"</c>, <c>"span 2"</c>). Null = CSS
     /// initial <c>auto</c>. Consumed by GridLayoutEngine (Plan 03); untouched for non-grid layouts.
     /// </summary>
-    public string? GridColumnRaw { get; set; }
+    public string? GridColumnRaw { get => _optional?.GridColumnRaw; set => Optional.GridColumnRaw = value; }
 
     /// <summary>
     /// Raw CSS <c>grid-row</c> token (e.g. <c>"1 / 3"</c>, <c>"span 2"</c>). Null = CSS initial
     /// <c>auto</c>. Consumed by GridLayoutEngine (Plan 03); untouched for non-grid layouts.
     /// </summary>
-    public string? GridRowRaw { get; set; }
+    public string? GridRowRaw { get => _optional?.GridRowRaw; set => Optional.GridRowRaw = value; }
 
     /// <summary>
     /// Raw CSS <c>grid-area</c> token: a named area, or the
     /// <c>row-start / col-start / row-end / col-end</c> shorthand. Null = CSS initial <c>auto</c>.
     /// Consumed by GridLayoutEngine (Plan 03); untouched for non-grid layouts.
     /// </summary>
-    public string? GridAreaRaw { get; set; }
+    public string? GridAreaRaw { get => _optional?.GridAreaRaw; set => Optional.GridAreaRaw = value; }
 
     /// <summary>
     /// CSS <c>justify-self</c> (inline-axis self alignment within the grid cell). One of
@@ -167,9 +167,14 @@ internal abstract class BoxNode
     /// (inherit the container <see cref="GridContainerBox.JustifyItems"/>). Consumed by
     /// GridLayoutEngine (Plan 03); untouched for non-grid layouts.
     /// </summary>
-    public string? JustifySelf { get; set; }
+    public string? JustifySelf { get => _optional?.JustifySelf; set => Optional.JustifySelf = value; }
 
-    public List<BoxNode> Children { get; } = new();
+    private List<BoxNode>? _children;
+    public List<BoxNode> Children
+    {
+        get => _children ??= new();
+        set => _children = value;
+    }
 
     /// <summary>
     /// True when this box represents the HTML &lt;body&gt; element (root document body).
@@ -217,14 +222,48 @@ internal abstract class BoxNode
     public float Opacity { get; set; } = 1f;
 
     /// <summary>Parsed CSS box-shadow layers (null when none declared).</summary>
-    public IReadOnlyList<BoxShadowLayer>? BoxShadows { get; set; }
+    public IReadOnlyList<BoxShadowLayer>? BoxShadows { get => _optional?.BoxShadows; set => Optional.BoxShadows = value; }
 
     /// <summary>CSS z-index stacking order (null when auto/not declared).</summary>
-    public int? ZIndex { get; set; }
+    public int? ZIndex { get => _optional?.ZIndex; set => Optional.ZIndex = value; }
 
     /// <summary>Lowercase HTML semantic tag name propagated for PDF/UA-1 tagging (e.g. "h1", "p", "td", "img").</summary>
     public string? SemanticTag { get; set; }
 
     /// <summary>Alternative text from <c>alt</c> or <c>aria-label</c> attribute for PDF/UA-1 <c>/Figure /Alt</c>.</summary>
-    public string? AltText { get; set; }
+    public string? AltText { get => _optional?.AltText; set => Optional.AltText = value; }
+
+    // Most boxes only need normal flow, text, and borders. Keep the less common
+    // positioning, paint, and flex/grid properties off their allocation path.
+    private OptionalProperties? _optional;
+    private OptionalProperties Optional => _optional ??= new();
+
+    private sealed class OptionalProperties
+    {
+        public string? FloatValue;
+        public string? ClearValue;
+        public string? BackgroundImageSrc;
+        public float BackgroundImageNaturalWidth;
+        public float BackgroundImageNaturalHeight;
+        public LinearGradient? BackgroundGradient;
+        public RadialGradient? BackgroundRadialGradient;
+        public TransformGroup? TransformGroup;
+        public string? Position;
+        public string? Overflow;
+        public string? TopRaw;
+        public string? LeftRaw;
+        public string? RightRaw;
+        public float? FlexGrow;
+        public float? FlexShrink;
+        public string? FlexBasisRaw;
+        public int? Order;
+        public string? AlignSelf;
+        public string? GridColumnRaw;
+        public string? GridRowRaw;
+        public string? GridAreaRaw;
+        public string? JustifySelf;
+        public IReadOnlyList<BoxShadowLayer>? BoxShadows;
+        public int? ZIndex;
+        public string? AltText;
+    }
 }

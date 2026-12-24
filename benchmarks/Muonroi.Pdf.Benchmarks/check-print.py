@@ -16,7 +16,11 @@ def main(assembly):
         print(json.dumps(batch(assembly, rows, count, 1, 4)), flush=True)
 
     for pages in (30, 1000, 1001):
-        print(json.dumps(measure(assembly, pages, 1000)), flush=True)
+        result = measure(assembly, pages, 1000)
+        print(json.dumps(result), flush=True)
+        # Total managed allocation, not RSS. The baseline used 151 MB per 1,000 pages.
+        if pages == 1000 and not 0 < result["managedBytes"] <= 110_000_000:
+            raise ValueError("1,000-page render exceeded the 110 MB allocation budget")
 
     with patch.dict(os.environ, {
         "PdfConfigs__Limits__MaxPages": "3000",
@@ -33,8 +37,8 @@ def main(assembly):
     print(output, flush=True)
     if report["count"] != 128 or report["errors"] or report["rows"] != 160:
         raise ValueError("Incomplete allocation probe")
-    if not 0 < report["managedBytesPerRequest"] <= 7_000_000:
-        raise ValueError("160-row render exceeded the 7 MB managed allocation budget")
+    if not 0 < report["managedBytesPerRequest"] <= 5_500_000:
+        raise ValueError("160-row render exceeded the 5.5 MB managed allocation budget")
     if not 0 < report["medianMs"] <= report["p95Ms"] <= report["p99Ms"]:
         raise ValueError("Invalid response time distribution")
 

@@ -41,13 +41,23 @@ internal sealed class LayoutContext
     /// Lifecycle: cleared when entering a BFC root (same reset point as the four old cursor fields).
     /// Per-phase scope: single BFC per RunLayout call — nested BFC stacks deferred to Phase 8.9.
     /// </summary>
-    public List<FloatExclusion> Exclusions { get; set; } = new();
+    private List<FloatExclusion>? _exclusions;
+    public List<FloatExclusion> Exclusions
+    {
+        get => _exclusions ??= new();
+        set => _exclusions = value;
+    }
 
     /// <summary>
     /// Multi-page table header groups (<c>&lt;thead&gt;</c>) recorded during table layout so
     /// <see cref="PaginationEngine"/> can repeat headers at the top of continuation pages.
     /// </summary>
-    public List<TableHeaderRepeatGroup> TableHeaders { get; set; } = new();
+    private List<TableHeaderRepeatGroup>? _tableHeaders;
+    public List<TableHeaderRepeatGroup> TableHeaders
+    {
+        get => _tableHeaders ??= new();
+        set => _tableHeaders = value;
+    }
 
     /// <summary>
     /// Repeatable group-header row bands (<c>data-mr-repeat-group</c> rows, e.g.
@@ -55,7 +65,12 @@ internal sealed class LayoutContext
     /// <see cref="PaginationEngine"/> can re-stamp the active headers under the
     /// column header on continuation pages.
     /// </summary>
-    public List<RepeatRowBand> RepeatRows { get; set; } = new();
+    private List<RepeatRowBand>? _repeatRows;
+    public List<RepeatRowBand> RepeatRows
+    {
+        get => _repeatRows ??= new();
+        set => _repeatRows = value;
+    }
 }
 
 internal sealed class TableHeaderRepeatGroup

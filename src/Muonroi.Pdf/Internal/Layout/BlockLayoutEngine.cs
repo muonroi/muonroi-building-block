@@ -108,14 +108,9 @@ internal sealed class BlockLayoutEngine
         var deferredAbsPos = new List<(BoxNode Child, Rect ContainingBlock, float StaticX, float Width)>();
 
         // Float accumulator: reset when entering a BFC root; propagate from parent otherwise.
-        if (bfcRoot)
-        {
-            childContext.Exclusions = new List<FloatExclusion>();  // W5: fresh BFC — reset exclusions list
-        }
-        else
-        {
-            childContext.Exclusions = context.Exclusions;  // W6: propagate exclusions by same reference within BFC
-        }
+        // A fresh formatting context owns its exclusions. Descendants share the parent list.
+        if (!bfcRoot)
+            childContext.Exclusions = context.Exclusions;
 
         // G7b: batch consecutive inline children (InlineBox / LineBreakBox) into a single
         // AnonymousBox so InlineLayoutEngine receives them as one flow, not separate calls.
@@ -123,8 +118,9 @@ internal sealed class BlockLayoutEngine
         // line — breaking mixed text+element content like <p>Mã lô: <a>X</a></p>.
         var effectiveChildren = BatchInlineChildren(box.Children);
 
-        foreach (var child in effectiveChildren)
+        for (int i = 0; i < effectiveChildren.Count; i++)
         {
+            var child = effectiveChildren[i];
             float childMarginTop = child.MarginTop;
 
             if (firstChild && !bfcRoot)
@@ -483,7 +479,7 @@ internal sealed class BlockLayoutEngine
             case AnonymousBox anonChild:
             case InlineBox:
             {
-                var inlines = child is AnonymousBox anon ? anon.Children : new List<BoxNode> { child };
+                IEnumerable<BoxNode> inlines = child is AnonymousBox anon ? anon.Children : [child];
                 float h = _inlineEngine.Layout(inlines, ctx, output, pageIndex);
                 ctx.CurrentY = startY + h;
                 return h;
