@@ -197,23 +197,33 @@ public sealed class StatefulCrudAttackRunner
         "meta",
         "metadata",
         "totalCount",
+        "totalRecords",
+        "totalItems",
         "total",
         "count",
         "page",
         "pageIndex",
         "pageNumber",
+        "currentPageNumber",
+        "currentPage",
         "pageSize",
         "limit",
         "offset",
         "totalPages",
         "hasMore",
         "hasNextPage",
-        "hasPreviousPage"
+        "hasPreviousPage",
+        "hasNext",
+        "hasPrevious",
+        "nextCursor",
+        "previousCursor"
     };
 
     private static readonly HashSet<string> ZeroExpectedCountKeys = new(StringComparer.OrdinalIgnoreCase)
     {
         "totalCount",
+        "totalRecords",
+        "totalItems",
         "total",
         "count"
     };
@@ -4379,6 +4389,7 @@ public sealed class StatefulCrudAttackRunner
                     else if (bolaHit &&
                              realBusinessMeshCalls.Count > 0 &&
                              !hasSideEffects &&
+                             !crossTenantOutcome.HitVirtualGrpcDownstream &&
                              realBusinessMeshCalls.Any(static c => c.PeerSqlReadCount > 0) &&
                              realBusinessMeshCalls.All(static c =>
                                  c.PeerSqlWriteCount == 0 &&
@@ -14526,7 +14537,7 @@ public sealed class StatefulCrudAttackRunner
                             JsonValueKind.Number => elem.GetRawText().Trim(),
                             _ => null
                         };
-                        TryRecordOverrideEntityId(itemVal, runState);
+                        TryRecordOverrideEntityId(prop.Name, itemVal, runState);
                     }
 
                     continue;
@@ -14538,7 +14549,7 @@ public sealed class StatefulCrudAttackRunner
                     JsonValueKind.Number => prop.Value.GetRawText().Trim(),
                     _ => null
                 };
-                TryRecordOverrideEntityId(scalarVal, runState);
+                TryRecordOverrideEntityId(prop.Name, scalarVal, runState);
             }
         }
         catch (JsonException ex)
@@ -14549,7 +14560,7 @@ public sealed class StatefulCrudAttackRunner
         }
     }
 
-    private static void TryRecordOverrideEntityId(string? rawId, RunTrackingState runState)
+    private static void TryRecordOverrideEntityId(string fieldName, string? rawId, RunTrackingState runState)
     {
         if (string.IsNullOrWhiteSpace(rawId) ||
             string.Equals(rawId, "0", StringComparison.Ordinal) ||
@@ -14560,6 +14571,26 @@ public sealed class StatefulCrudAttackRunner
 
         runState.KnownSeededRealEntityIds.Add(rawId);
         runState.EntitySeedSources.TryAdd(rawId, "OwnerBaselinePayloadOverride");
+
+        string? stripped = StripEntityIdSuffix(fieldName);
+        string? normalizedFamily = EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(stripped);
+        if (!string.IsNullOrWhiteSpace(normalizedFamily) &&
+            !string.Equals(normalizedFamily, "id", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!runState.SeededResourceIds.TryGetValue(normalizedFamily, out List<string>? familyList))
+            {
+                familyList = [];
+                runState.SeededResourceIds[normalizedFamily] = familyList;
+            }
+
+            if (!familyList.Contains(rawId, StringComparer.OrdinalIgnoreCase))
+            {
+                familyList.Add(rawId);
+            }
+
+            runState.EntityResourceFamilies.TryAdd(rawId, normalizedFamily);
+            runState.SeededIds.TryAdd(normalizedFamily, rawId);
+        }
     }
 
     private async Task InitializeProtectedPersonaIdsAsync(

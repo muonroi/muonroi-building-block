@@ -3036,6 +3036,11 @@ internal static class EndpointPayloadSynthesizer
 
         if (!string.IsNullOrWhiteSpace(typeOrConstraint))
         {
+            if (typeOrConstraint.Contains("bool", StringComparison.OrdinalIgnoreCase))
+            {
+                return "false";
+            }
+
             if (typeOrConstraint.Contains("guid", StringComparison.OrdinalIgnoreCase))
             {
                 return "44444444-4444-4444-4444-444444444444";
