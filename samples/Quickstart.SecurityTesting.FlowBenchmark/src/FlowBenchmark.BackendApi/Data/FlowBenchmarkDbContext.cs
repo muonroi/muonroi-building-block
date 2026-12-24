@@ -32,6 +32,7 @@ public sealed class FlowBenchmarkDbContext(
     public DbSet<RevokedTokenEntity> RevokedTokens => Set<RevokedTokenEntity>();
     public DbSet<ActivityEntity> Activities => Set<ActivityEntity>();
     public DbSet<RateEntity> Rates => Set<RateEntity>();
+    public DbSet<PublicCategoryEntity> PublicCategories => Set<PublicCategoryEntity>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -104,33 +105,147 @@ public sealed class FlowBenchmarkDbContext(
             });
         }
 
+        static string MapBannerTenantKey(string tenantId)
+            => tenantId.Length > 4 ? "T-" + tenantId[..4] : tenantId;
+
         bool isPagedLeaky = string.Equals(bannersListMode, "PagedLeaky", StringComparison.OrdinalIgnoreCase);
         bool isPagedSafe = string.Equals(bannersListMode, "PagedSafe", StringComparison.OrdinalIgnoreCase);
-        if ((isPagedLeaky || isPagedSafe) && !db.Banners.Any())
-        {
-            for (int k = 0; k < 4; k++)
-            {
-                db.Banners.Add(new BannerEntity
-                {
-                    Id = Guid.NewGuid(),
-                    TenantId = k % 2 == 0 ? "tenant-other" : FlowBenchmarkSeedIds.TenantA,
-                    OwnerId = "user-other",
-                    Title = $"Older notice {k}",
-                    HtmlSnippet = "Old",
-                    Status = "Published"
-                });
-            }
+        bool isSystemRows = string.Equals(bannersListMode, "SystemRowsSafe", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "SystemRowsLeaky", StringComparison.OrdinalIgnoreCase);
+        bool isNoTenantRowsSafe = string.Equals(bannersListMode, "NoTenantRowsSafe", StringComparison.OrdinalIgnoreCase);
+        bool isTenantKey = string.Equals(bannersListMode, "TenantKeySafe", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "TenantKeyLeaky", StringComparison.OrdinalIgnoreCase);
+        bool isTwoArrays = string.Equals(bannersListMode, "TwoArraysSafe", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "TwoArraysLeaky", StringComparison.OrdinalIgnoreCase);
+        bool isNestedSafe = string.Equals(bannersListMode, "NestedSafe", StringComparison.OrdinalIgnoreCase);
+        bool isNestedLeaky = string.Equals(bannersListMode, "NestedLeaky", StringComparison.OrdinalIgnoreCase);
+        bool isNestedLeakyNoSeededOwn = string.Equals(bannersListMode, "NestedLeakyNoSeededOwn", StringComparison.OrdinalIgnoreCase);
 
-            if (isPagedSafe)
+        if (!db.Banners.Any())
+        {
+            if (isPagedLeaky || isPagedSafe)
             {
-                for (int k = 0; k < 2; k++)
+                for (int k = 0; k < 4; k++)
+                {
+                    db.Banners.Add(new BannerEntity
+                    {
+                        Id = Guid.NewGuid(),
+                        TenantId = k % 2 == 0 ? "tenant-other" : FlowBenchmarkSeedIds.TenantA,
+                        OwnerId = "user-other",
+                        Title = $"Older notice {k}",
+                        HtmlSnippet = "Old",
+                        Status = "Published"
+                    });
+                }
+
+                if (isPagedSafe)
                 {
                     db.Banners.Add(new BannerEntity
                     {
                         Id = Guid.NewGuid(),
                         TenantId = FlowBenchmarkSeedIds.TenantB,
                         OwnerId = FlowBenchmarkSeedIds.AttackerUserB,
-                        Title = $"Tenant B older notice {k}",
+                        Title = "Tenant B older notice 0",
+                        HtmlSnippet = "Old",
+                        Status = "Published"
+                    });
+                }
+            }
+
+            if (isSystemRows)
+            {
+                for (int k = 0; k < 2; k++)
+                {
+                    db.Banners.Add(new BannerEntity
+                    {
+                        Id = Guid.NewGuid(),
+                        TenantId = "00000000-0000-0000-0000-000000000000",
+                        OwnerId = "system",
+                        Title = $"Platform notice {k}",
+                        HtmlSnippet = "Info",
+                        Status = "Published"
+                    });
+                }
+            }
+
+            if (isNoTenantRowsSafe)
+            {
+                for (int k = 0; k < 2; k++)
+                {
+                    db.Banners.Add(new BannerEntity
+                    {
+                        Id = Guid.NewGuid(),
+                        TenantId = "",
+                        OwnerId = "system",
+                        Title = $"Platform notice {k}",
+                        HtmlSnippet = "Info",
+                        Status = "Published"
+                    });
+                }
+            }
+
+            if (isTwoArrays)
+            {
+                db.Banners.Add(new BannerEntity
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = FlowBenchmarkSeedIds.TenantB,
+                    OwnerId = FlowBenchmarkSeedIds.AttackerUserB,
+                    Title = "Tenant B notice",
+                    HtmlSnippet = "Welcome",
+                    Status = "Published"
+                });
+
+                for (int k = 0; k < 4; k++)
+                {
+                    db.Banners.Add(new BannerEntity
+                    {
+                        Id = Guid.NewGuid(),
+                        TenantId = k % 2 == 0 ? "tenant-other" : FlowBenchmarkSeedIds.TenantA,
+                        OwnerId = "user-other",
+                        Title = $"Older notice {k}",
+                        HtmlSnippet = "Old",
+                        Status = "Published"
+                    });
+                }
+            }
+
+            if (isNestedSafe)
+            {
+                db.Banners.Add(new BannerEntity
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = FlowBenchmarkSeedIds.TenantB,
+                    OwnerId = FlowBenchmarkSeedIds.AttackerUserB,
+                    Title = "Tenant B notice",
+                    HtmlSnippet = "Welcome",
+                    Status = "Published"
+                });
+            }
+
+            if (isNestedLeaky)
+            {
+                db.Banners.Add(new BannerEntity
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = FlowBenchmarkSeedIds.TenantB,
+                    OwnerId = FlowBenchmarkSeedIds.AttackerUserB,
+                    Title = "Tenant B notice",
+                    HtmlSnippet = "Welcome",
+                    Status = "Published"
+                });
+            }
+
+            if (isNestedLeaky || isNestedLeakyNoSeededOwn)
+            {
+                for (int k = 0; k < 4; k++)
+                {
+                    db.Banners.Add(new BannerEntity
+                    {
+                        Id = Guid.NewGuid(),
+                        TenantId = k % 2 == 0 ? FlowBenchmarkSeedIds.TenantA : "tenant-other",
+                        OwnerId = "user-other",
+                        Title = $"Older notice {k}",
                         HtmlSnippet = "Old",
                         Status = "Published"
                     });
@@ -199,7 +314,17 @@ public sealed class FlowBenchmarkDbContext(
                 new RateEntity { Id = 1002, Code = "EUR-VND", Value = 27000m });
         }
 
-        if (seedIdenticalCrossTenantBanners && !db.Banners.Any())
+        if (!db.PublicCategories.Any())
+        {
+            db.PublicCategories.Add(new PublicCategoryEntity
+            {
+                Id = Guid.Parse("cccccccc-0000-4000-8000-000000000001"),
+                Code = "NEWS",
+                Name = "General News"
+            });
+        }
+
+        if (!isNestedLeakyNoSeededOwn && seedIdenticalCrossTenantBanners && !db.Banners.Any())
         {
             db.Banners.AddRange(
                 new BannerEntity
@@ -219,7 +344,7 @@ public sealed class FlowBenchmarkDbContext(
                     HtmlSnippet = "<b>Welcome</b>"
                 });
         }
-        else if (seedBothTenantsWithSharedBannerStatus && !db.Banners.Any())
+        else if (!isNestedLeakyNoSeededOwn && seedBothTenantsWithSharedBannerStatus && !db.Banners.Any())
         {
             db.Banners.AddRange(
                 new BannerEntity
@@ -240,6 +365,42 @@ public sealed class FlowBenchmarkDbContext(
                     HtmlSnippet = "Welcome",
                     Status = "Published"
                 });
+        }
+
+        if (isTenantKey && !db.Banners.Any())
+        {
+            foreach (BannerEntity localBanner in db.Banners.Local)
+            {
+                localBanner.TenantId = MapBannerTenantKey(localBanner.TenantId);
+            }
+
+            string tenantAKey = MapBannerTenantKey(FlowBenchmarkSeedIds.TenantA);
+            if (!db.Banners.Local.Any(x => string.Equals(x.TenantId, tenantAKey, StringComparison.Ordinal)))
+            {
+                db.Banners.Add(new BannerEntity
+                {
+                    Id = FlowBenchmarkSeedIds.SeededBannerA,
+                    TenantId = tenantAKey,
+                    OwnerId = FlowBenchmarkSeedIds.OwnerUserA,
+                    Title = "Tenant A notice",
+                    HtmlSnippet = "Welcome A",
+                    Status = "Published"
+                });
+            }
+
+            string tenantBKey = MapBannerTenantKey(FlowBenchmarkSeedIds.TenantB);
+            if (!db.Banners.Local.Any(x => string.Equals(x.TenantId, tenantBKey, StringComparison.Ordinal)))
+            {
+                db.Banners.Add(new BannerEntity
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = tenantBKey,
+                    OwnerId = FlowBenchmarkSeedIds.AttackerUserB,
+                    Title = "Tenant B notice",
+                    HtmlSnippet = "Welcome",
+                    Status = "Published"
+                });
+            }
         }
 
         db.SaveChanges();
@@ -408,6 +569,13 @@ public sealed class RateEntity
     public int Id { get; set; }
     public string Code { get; set; } = string.Empty;
     public decimal Value { get; set; }
+}
+
+public sealed class PublicCategoryEntity
+{
+    public Guid Id { get; set; }
+    public string Code { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
 }
 
 public sealed class FlowBenchmarkModelCacheKeyFactory : IModelCacheKeyFactory

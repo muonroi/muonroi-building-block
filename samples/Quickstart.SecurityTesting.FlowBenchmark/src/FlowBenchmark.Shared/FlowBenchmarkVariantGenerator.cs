@@ -416,17 +416,26 @@ public static class FlowBenchmarkVariantGenerator
         // Axis 25 (Y4 NODASHNOTE) — Reject '-' in POST /internal/notes Title (~15% of seeds).
         bool rejectDashInNoteTitle = rng.NextInt(100) < 15;
 
-        // Axis 26 (Y4/Z6/A5 NOIDLIST + PAGELIST/TRUNCLIST) — Banners list projection mode ("LettersOnlyLeaky" / "MaskedLeaky" remain holdout modes).
+        // Axis 26 (Y4/Z6/A5/B1-B3 NOIDLIST + PAGELIST/TRUNCLIST + SystemRows/TenantKey/TwoArrays/Nested) —
+        // "LettersOnlyLeaky", "MaskedLeaky", "NoTenantRowsSafe", and "NestedLeakyNoSeededOwn" remain holdout modes.
         int bannersListRoll = rng.NextInt(100);
         string bannersListMode = bannersListRoll switch
         {
-            < 50 => "Standard",
-            < 60 => "NoIdTenantFiltered",
-            < 70 => "NoIdLeaky",
-            < 78 => "PagedSafe",
-            < 86 => "PagedLeaky",
-            < 93 => "TruncatedSafe",
-            _ => "TruncatedLeaky"
+            < 28 => "Standard",
+            < 34 => "NoIdTenantFiltered",
+            < 40 => "NoIdLeaky",
+            < 46 => "PagedSafe",
+            < 52 => "PagedLeaky",
+            < 58 => "TruncatedSafe",
+            < 64 => "TruncatedLeaky",
+            < 70 => "SystemRowsSafe",
+            < 75 => "SystemRowsLeaky",
+            < 80 => "TenantKeySafe",
+            < 85 => "TenantKeyLeaky",
+            < 90 => "TwoArraysSafe",
+            < 94 => "TwoArraysLeaky",
+            < 97 => "NestedSafe",
+            _ => "NestedLeaky"
         };
 
         FlowBenchmarkVariantProfile profile = new()
@@ -808,7 +817,12 @@ public static class FlowBenchmarkVariantGenerator
             || string.Equals(bannersListMode, "LettersOnlyLeaky", StringComparison.OrdinalIgnoreCase)
             || string.Equals(bannersListMode, "MaskedLeaky", StringComparison.OrdinalIgnoreCase)
             || string.Equals(bannersListMode, "PagedLeaky", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(bannersListMode, "TruncatedLeaky", StringComparison.OrdinalIgnoreCase);
+            || string.Equals(bannersListMode, "TruncatedLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "SystemRowsLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "TenantKeyLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "TwoArraysLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "NestedLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "NestedLeakyNoSeededOwn", StringComparison.OrdinalIgnoreCase);
 
         List<string> tierAListTransforms = [.. commonReadTransforms, $"BannersListMode={bannersListMode}"];
         if (p.SeedIdenticalCrossTenantBanners)

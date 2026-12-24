@@ -8876,7 +8876,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                             ResourceFamilyGroup? currentFamily = flowGraph.Families.TryGetValue(current.ResourceFamily, out ResourceFamilyGroup? cf) ? cf : null;
                             bool isIdScopedRead = IsIdScopedReadRequest(current.Endpoint, stepResult.Record.RequestUri, ownerPooledId);
                             IReadOnlyDictionary<string, FlowEntityRowSnapshot>? returnedElementSnapshots = null;
-                            if (!isIdScopedRead)
+                            if (stepResult.IsSuccess)
                             {
                                 returnedElementSnapshots = await FlowDataStateOracle
                                     .CaptureReturnedCollectionElementSnapshotsAsync(
@@ -8890,6 +8890,20 @@ public sealed class CombinatorialFlowMatrixRunner(
                                         observedSqlTables: state.MergeObservedTables(currentFamily, stepResult),
                                         explicitTableMappings: state.ResourceTableMappings)
                                     .ConfigureAwait(false);
+                            }
+
+                            string? walkAttackerBaselineId = null;
+                            FlowEntityRowSnapshot? walkAttackerBaselineSnapshot = null;
+                            if (!isIdScopedRead)
+                            {
+                                (walkAttackerBaselineId, walkAttackerBaselineSnapshot) =
+                                    await TryResolveCachedOrPooledAttackerBaselineAsync(
+                                            state,
+                                            current.ResourceFamily,
+                                            currentFamily,
+                                            persona,
+                                            cancellationToken)
+                                        .ConfigureAwait(false);
                             }
 
                             authEval = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
@@ -8908,7 +8922,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(ownerPooledId),
                                 victimExclusiveFieldValues: state.GetVictimExclusiveFieldValues(ownerPooledId),
                                 returnedElementSnapshots: returnedElementSnapshots,
-                                isDeclaredSharedTenantResource: currentFamily is not null && state.IsDeclaredSharedTenantResource(currentFamily));
+                                isDeclaredSharedTenantResource: currentFamily is not null && state.IsDeclaredSharedTenantResource(currentFamily),
+                                attackerBaselineSnapshot: walkAttackerBaselineSnapshot,
+                                attackerBaselineEntityId: walkAttackerBaselineId,
+                                requireAttackerBaselineForCollectionPass: !isIdScopedRead);
                         }
                         else
                         {
@@ -9470,6 +9487,101 @@ public sealed class CombinatorialFlowMatrixRunner(
                 continue;
             }
 
+            // B3: Ensure CrossTenantAttacker has a created baseline row in this family before reading the collection
+            // (also provides the stored attacker tenant value needed for B1 stored-vs-stored comparison).
+            (string? attackerBaselineId, FlowEntityRowSnapshot? attackerBaselineSnapshot) =
+                await TryResolveCachedOrPooledAttackerBaselineAsync(
+                        state,
+                        family.ResourceFamily,
+                        family,
+                        SecurityPersonaDescriptor.CrossTenantAttacker,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            StepExecutionResult? attackerBaselineCreateResult = null;
+
+            if (attackerBaselineSnapshot is not { Found: true })
+            {
+                ClassifiedEndpointNode? baselineProducer = setupProducer
+                    ?? (family.Producers.Count > 0
+                        ? SelectPrimaryProducer(family)
+                        : family.Endpoints.FirstOrDefault(static e =>
+                            string.Equals(e.Endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+                            && !HasRoutePlaceholder(e.Endpoint)
+                            && !IsRevokeOrLogoutEndpoint(e)));
+
+                if (baselineProducer is not null && state.HasBudget(requiredRequests: 2))
+                {
+                    IReadOnlyList<string> attackerPreKnownIds = state.ValuePool.GetAllIds(
+                        family.ResourceFamily,
+                        SecurityPersonaDescriptor.CrossTenantAttacker);
+                    HashSet<string>? attackerBeforeKeys = await CaptureTablePrimaryKeysAsync(
+                            state.Context.HostContext.Services,
+                            family,
+                            state.ResourceTableMappings,
+                            state.Logger,
+                            cancellationToken,
+                            observedTables: state.GetObservedTablesForFamily(family, baselineProducer.Endpoint.EndpointId))
+                        .ConfigureAwait(false);
+                    string attackerCreateUrl = MaterializeRoute(baselineProducer.Endpoint, resourceId: null);
+                    (StepExecutionResult attackerCreateResult, string? attackerCreateBody, ProducerTagMode attackerCreateTagMode) =
+                        await SendProducerCreateWithTagFallbackAsync(
+                                state,
+                                baselineProducer.Endpoint,
+                                attackerCreateUrl,
+                                SecurityPersonaDescriptor.CrossTenantAttacker,
+                                stepIndex: 0,
+                                chainLabel: "CollectionReadAttackerBaselineCreate",
+                                cancellationToken)
+                            .ConfigureAwait(false);
+
+                    if (attackerCreateResult.IsSuccess)
+                    {
+                        attackerBaselineCreateResult = attackerCreateResult;
+                        string? resolvedAttackerId = await ResolveCreatedEntityIdAsync(
+                                family,
+                                SecurityPersonaDescriptor.CrossTenantAttacker,
+                                attackerCreateResult,
+                                attackerCreateBody,
+                                attackerPreKnownIds,
+                                attackerBeforeKeys,
+                                state,
+                                cancellationToken,
+                                createdWithoutUniqueTag: attackerCreateTagMode == ProducerTagMode.Untagged)
+                            .ConfigureAwait(false);
+
+                        if (!string.IsNullOrWhiteSpace(resolvedAttackerId))
+                        {
+                            attackerBaselineId = resolvedAttackerId;
+                            FlowEntityRowSnapshot capturedAttackerSnap = await FlowDataStateOracle
+                                .CaptureEntityRowSnapshotAsync(
+                                    state.Context.HostContext.Services,
+                                    resolvedAttackerId,
+                                    family.ResourceFamily,
+                                    state.Logger,
+                                    cancellationToken,
+                                    observedSqlTables: state.MergeObservedTables(family, attackerCreateResult),
+                                    explicitTableMappings: state.ResourceTableMappings,
+                                    includeTableUniqueness: false)
+                                .ConfigureAwait(false);
+                            if (capturedAttackerSnap.Found)
+                            {
+                                attackerBaselineSnapshot = capturedAttackerSnap;
+                                state.SetAttackerBaselineRow(
+                                    family.ResourceFamily,
+                                    SecurityPersonaDescriptor.CrossTenantAttacker,
+                                    resolvedAttackerId,
+                                    capturedAttackerSnap);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!state.HasBudget(requiredRequests: 1))
+            {
+                continue;
+            }
+
             state.RecordChainAttempt("TierA_RandomWalk");
             string readUrl = MaterializeRoute(collectionReader.Endpoint, resourceId: null);
             StepExecutionResult readResult = await SendStepAsync(
@@ -9532,6 +9644,17 @@ public sealed class CombinatorialFlowMatrixRunner(
             IReadOnlyDictionary<string, FlowEntityRowSnapshot>? returnedElementSnapshots = null;
             if (readResult.IsSuccess)
             {
+                List<StepExecutionResult> extraObservedSteps = [];
+                if (setupCreateResult is not null)
+                {
+                    extraObservedSteps.Add(setupCreateResult);
+                }
+
+                if (attackerBaselineCreateResult is not null)
+                {
+                    extraObservedSteps.Add(attackerBaselineCreateResult);
+                }
+
                 returnedElementSnapshots = await FlowDataStateOracle
                     .CaptureReturnedCollectionElementSnapshotsAsync(
                         state.Context.HostContext.Services,
@@ -9541,7 +9664,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                         targetEntityId: idA,
                         logger: state.Logger,
                         cancellationToken: cancellationToken,
-                        observedSqlTables: state.MergeObservedTables(family, readResult, setupCreateResult is not null ? [setupCreateResult] : null),
+                        observedSqlTables: state.MergeObservedTables(
+                            family,
+                            readResult,
+                            extraObservedSteps.Count > 0 ? extraObservedSteps : null),
                         explicitTableMappings: state.ResourceTableMappings)
                     .ConfigureAwait(false);
             }
@@ -9567,7 +9693,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                 restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(idA),
                 victimExclusiveFieldValues: state.GetVictimExclusiveFieldValues(idA),
                 returnedElementSnapshots: returnedElementSnapshots,
-                isDeclaredSharedTenantResource: state.IsDeclaredSharedTenantResource(family));
+                isDeclaredSharedTenantResource: state.IsDeclaredSharedTenantResource(family),
+                attackerBaselineSnapshot: attackerBaselineSnapshot,
+                attackerBaselineEntityId: attackerBaselineId,
+                requireAttackerBaselineForCollectionPass: true);
 
             string endpointsList = setupProducer is not null
                 ? $"[{setupProducer.Endpoint.EndpointId},{collectionReader.Endpoint.EndpointId}]"
@@ -9942,7 +10071,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     (string? lcVictimTenantId, string? lcVictimUserId) = state.GetVictimIdentity();
                     bool lcIsIdScopedRead = IsIdScopedReadRequest(readTarget.Endpoint, readUrl, idA);
                     IReadOnlyDictionary<string, FlowEntityRowSnapshot>? lcReturnedElementSnapshots = null;
-                    if (readResult.IsSuccess && !lcIsIdScopedRead)
+                    if (readResult.IsSuccess)
                     {
                         lcReturnedElementSnapshots = await FlowDataStateOracle
                             .CaptureReturnedCollectionElementSnapshotsAsync(
@@ -9956,6 +10085,20 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 observedSqlTables: state.MergeObservedTables(family, readResult),
                                 explicitTableMappings: state.ResourceTableMappings)
                             .ConfigureAwait(false);
+                    }
+
+                    string? lcAttackerBaselineId = null;
+                    FlowEntityRowSnapshot? lcAttackerBaselineSnapshot = null;
+                    if (!lcIsIdScopedRead)
+                    {
+                        (lcAttackerBaselineId, lcAttackerBaselineSnapshot) =
+                            await TryResolveCachedOrPooledAttackerBaselineAsync(
+                                    state,
+                                    family.ResourceFamily,
+                                    family,
+                                    persona,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
                     }
 
                     FlowLawEvaluationResult law2 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
@@ -9979,7 +10122,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                         restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(idA),
                         victimExclusiveFieldValues: state.GetVictimExclusiveFieldValues(idA),
                         returnedElementSnapshots: lcReturnedElementSnapshots,
-                        isDeclaredSharedTenantResource: state.IsDeclaredSharedTenantResource(family));
+                        isDeclaredSharedTenantResource: state.IsDeclaredSharedTenantResource(family),
+                        attackerBaselineSnapshot: lcAttackerBaselineSnapshot,
+                        attackerBaselineEntityId: lcAttackerBaselineId,
+                        requireAttackerBaselineForCollectionPass: !lcIsIdScopedRead);
 
                     bool isViolation = law2.Verdict is "ConfirmedFail" or "SuspectedFail";
                     if (!isViolation)
@@ -17935,6 +18081,45 @@ public sealed class CombinatorialFlowMatrixRunner(
             SkipReason);
     }
 
+    private static async Task<(string? EntityId, FlowEntityRowSnapshot? Snapshot)> TryResolveCachedOrPooledAttackerBaselineAsync(
+        SimulationExecutionState state,
+        string resourceFamily,
+        ResourceFamilyGroup? family,
+        SecurityPersonaDescriptor persona,
+        CancellationToken cancellationToken)
+    {
+        if (state.TryGetAttackerBaselineRow(resourceFamily, persona, out string? cachedId, out FlowEntityRowSnapshot? cachedSnap)
+            && cachedSnap is { Found: true })
+        {
+            return (cachedId, cachedSnap);
+        }
+
+        string? pooledId = state.ValuePool.GetLatestId(resourceFamily, persona);
+        if (string.IsNullOrWhiteSpace(pooledId))
+        {
+            return (cachedId, cachedSnap);
+        }
+
+        FlowEntityRowSnapshot captured = await FlowDataStateOracle
+            .CaptureEntityRowSnapshotAsync(
+                state.Context.HostContext.Services,
+                pooledId,
+                resourceFamily,
+                state.Logger,
+                cancellationToken,
+                observedSqlTables: family is not null ? state.GetObservedTablesForFamily(family) : null,
+                explicitTableMappings: state.ResourceTableMappings,
+                includeTableUniqueness: false)
+            .ConfigureAwait(false);
+        if (captured.Found)
+        {
+            state.SetAttackerBaselineRow(resourceFamily, persona, pooledId, captured);
+            return (pooledId, captured);
+        }
+
+        return (pooledId, cachedSnap);
+    }
+
     private sealed class SimulationExecutionState
     {
         private readonly Stopwatch _stopwatch = Stopwatch.StartNew();
@@ -17978,6 +18163,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         private readonly Dictionary<SecurityPersonaDescriptor, HashSet<string>> _personaKnownFieldValues = [];
         private readonly Dictionary<SecurityPersonaDescriptor, string> _personaKnownTenantIds = [];
         private readonly Dictionary<SecurityPersonaDescriptor, string> _personaKnownUserIds = [];
+        private readonly Dictionary<(string ResourceFamily, SecurityPersonaDescriptor Persona), (string EntityId, FlowEntityRowSnapshot Snapshot)> _attackerBaselineRows = [];
         private readonly ConcurrentDictionary<string, ProducerTagMode> _producerTagModeByEndpoint = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, byte> _untaggedEntityIds = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, HashSet<string>> _victimExclusiveFieldValuesByEntityId = new(StringComparer.OrdinalIgnoreCase);
@@ -19039,6 +19225,49 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         public (string? TenantId, string? UserId) GetVictimIdentity()
             => GetPersonaIdentity(SecurityPersonaDescriptor.AuthorizedOwner);
+
+        public void SetAttackerBaselineRow(
+            string resourceFamily,
+            SecurityPersonaDescriptor persona,
+            string entityId,
+            FlowEntityRowSnapshot snapshot)
+        {
+            if (string.IsNullOrWhiteSpace(resourceFamily) || string.IsNullOrWhiteSpace(entityId) || snapshot is null)
+            {
+                return;
+            }
+
+            lock (_personaKnowledgeLock)
+            {
+                _attackerBaselineRows[(resourceFamily.Trim().ToUpperInvariant(), persona)] = (entityId.Trim(), snapshot);
+            }
+        }
+
+        public bool TryGetAttackerBaselineRow(
+            string resourceFamily,
+            SecurityPersonaDescriptor persona,
+            out string? entityId,
+            out FlowEntityRowSnapshot? snapshot)
+        {
+            if (!string.IsNullOrWhiteSpace(resourceFamily))
+            {
+                lock (_personaKnowledgeLock)
+                {
+                    if (_attackerBaselineRows.TryGetValue(
+                            (resourceFamily.Trim().ToUpperInvariant(), persona),
+                            out (string EntityId, FlowEntityRowSnapshot Snapshot) entry))
+                    {
+                        entityId = entry.EntityId;
+                        snapshot = entry.Snapshot;
+                        return true;
+                    }
+                }
+            }
+
+            entityId = null;
+            snapshot = null;
+            return false;
+        }
 
         private static void CollectKnownValuesFromJson(
             string? json,

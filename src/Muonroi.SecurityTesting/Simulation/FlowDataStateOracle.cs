@@ -506,8 +506,9 @@ public static class FlowDataStateOracle
 
     /// <summary>
     /// Captures fast primary-key database row snapshots (<c>includeTableUniqueness: false</c>) for each unique
-    /// primary entity identifier returned in a JSON collection response so <see cref="EvaluateLaw2UnauthorizedDisclosure"/>
-    /// can positively verify per-element ownership directly against database state across local and peer databases.
+    /// primary entity identifier returned anywhere in a JSON response (all arrays and nested objects) so
+    /// <see cref="EvaluateLaw2UnauthorizedDisclosure"/> can positively verify per-element ownership directly
+    /// against database state across local and peer databases.
     /// </summary>
     /// <param name="hostServices">Host service provider used to resolve local and peer <see cref="DbContext"/> registrations.</param>
     /// <param name="responseBody">Raw HTTP JSON response body returned by the endpoint.</param>
@@ -547,7 +548,8 @@ public static class FlowDataStateOracle
         }
 
         ILogger effectiveLogger = logger ?? NullLogger.Instance;
-        List<string> uniqueIds = [];
+        string? snapshotPkColumnName = ResolveSnapshotPrimaryKeyColumnName(ownerSnapshot, targetEntityId);
+        List<(string ElementId, bool IsNested, string? SourcePropertyName, bool IsFromSecondaryArray)> lookupTargets = [];
 
         try
         {
@@ -558,30 +560,33 @@ public static class FlowDataStateOracle
                 return snapshots;
             }
 
-            (List<JsonElement> allElements, bool isCollectionPayload) = ExtractPayloadElements(unwrapped.Value);
-            if (!isCollectionPayload || allElements.Count == 0)
+            CollectedPayloadElements collected = CollectVerifiablePayloadElements(unwrapped.Value, snapshotPkColumnName);
+            if (collected.Elements.Count == 0)
             {
                 return snapshots;
             }
 
-            string? snapshotPkColumnName = ResolveSnapshotPrimaryKeyColumnName(ownerSnapshot, targetEntityId);
             HashSet<string> seenIds = new(StringComparer.OrdinalIgnoreCase);
 
-            foreach (JsonElement element in allElements)
+            foreach (VerifiablePayloadElement verifiable in collected.Elements)
             {
-                foreach (string extractedId in ExtractPrimaryEntityIdsFromElement(element, snapshotPkColumnName))
+                foreach (string extractedId in verifiable.ExtractedIds)
                 {
                     if (seenIds.Add(extractedId))
                     {
-                        uniqueIds.Add(extractedId);
-                        if (uniqueIds.Count >= maxElementLookups)
+                        lookupTargets.Add((
+                            extractedId,
+                            verifiable.IsNested,
+                            verifiable.SourcePropertyName,
+                            verifiable.IsFromSecondaryArray));
+                        if (lookupTargets.Count >= maxElementLookups)
                         {
                             break;
                         }
                     }
                 }
 
-                if (uniqueIds.Count >= maxElementLookups)
+                if (lookupTargets.Count >= maxElementLookups)
                 {
                     break;
                 }
@@ -596,7 +601,7 @@ public static class FlowDataStateOracle
             return snapshots;
         }
 
-        if (uniqueIds.Count == 0)
+        if (lookupTargets.Count == 0)
         {
             return snapshots;
         }
@@ -626,11 +631,13 @@ public static class FlowDataStateOracle
             ? ownerSnapshot.KeyValue.Trim()
             : null;
 
-        foreach (string elementId in uniqueIds)
+        foreach ((string elementId, bool isNested, string? sourcePropertyName, bool isFromSecondaryArray) in lookupTargets)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            bool isGuidId = Guid.TryParse(elementId, out Guid parsedGuid) && parsedGuid != Guid.Empty;
             if (ownerSnapshot is { Found: true }
+                && (!isNested || isGuidId)
                 && ((!string.IsNullOrWhiteSpace(trimmedTargetId)
                         && string.Equals(elementId, trimmedTargetId, StringComparison.OrdinalIgnoreCase))
                     || (!string.IsNullOrWhiteSpace(trimmedOwnerKey)
@@ -640,16 +647,91 @@ public static class FlowDataStateOracle
                 continue;
             }
 
-            FlowEntityRowSnapshot rowSnapshot = await CaptureEntityRowSnapshotAsync(
-                    hostServices,
-                    elementId,
-                    resourceFamilyHint,
-                    effectiveLogger,
-                    cancellationToken,
-                    observedSqlTables: observedTablesArg,
-                    explicitTableMappings: explicitTableMappings,
-                    includeTableUniqueness: false)
-                .ConfigureAwait(false);
+            FlowEntityRowSnapshot rowSnapshot;
+            if (isNested && !isGuidId && !string.IsNullOrWhiteSpace(sourcePropertyName))
+            {
+                rowSnapshot = await CaptureEntityRowSnapshotAsync(
+                        hostServices,
+                        elementId,
+                        sourcePropertyName,
+                        effectiveLogger,
+                        cancellationToken,
+                        observedSqlTables: null,
+                        explicitTableMappings: null,
+                        includeTableUniqueness: false)
+                    .ConfigureAwait(false);
+
+                if (!rowSnapshot.Found)
+                {
+                    rowSnapshot = await CaptureEntityRowSnapshotAsync(
+                            hostServices,
+                            elementId,
+                            resourceFamilyHint,
+                            effectiveLogger,
+                            cancellationToken,
+                            observedSqlTables: observedTablesArg,
+                            explicitTableMappings: explicitTableMappings,
+                            includeTableUniqueness: false)
+                        .ConfigureAwait(false);
+                }
+
+                if (!rowSnapshot.Found)
+                {
+                    rowSnapshot = await CaptureEntityRowSnapshotAsync(
+                            hostServices,
+                            elementId,
+                            resourceFamilyHint: null,
+                            effectiveLogger,
+                            cancellationToken,
+                            observedSqlTables: observedTablesArg,
+                            explicitTableMappings: null,
+                            includeTableUniqueness: false)
+                        .ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                rowSnapshot = await CaptureEntityRowSnapshotAsync(
+                        hostServices,
+                        elementId,
+                        resourceFamilyHint,
+                        effectiveLogger,
+                        cancellationToken,
+                        observedSqlTables: observedTablesArg,
+                        explicitTableMappings: explicitTableMappings,
+                        includeTableUniqueness: false)
+                    .ConfigureAwait(false);
+
+                if (!rowSnapshot.Found
+                    && (isNested || isFromSecondaryArray)
+                    && !string.IsNullOrWhiteSpace(sourcePropertyName))
+                {
+                    rowSnapshot = await CaptureEntityRowSnapshotAsync(
+                            hostServices,
+                            elementId,
+                            sourcePropertyName,
+                            effectiveLogger,
+                            cancellationToken,
+                            observedSqlTables: null,
+                            explicitTableMappings: null,
+                            includeTableUniqueness: false)
+                        .ConfigureAwait(false);
+                }
+
+                if (!rowSnapshot.Found && (isNested || isFromSecondaryArray || isGuidId))
+                {
+                    rowSnapshot = await CaptureEntityRowSnapshotAsync(
+                            hostServices,
+                            elementId,
+                            resourceFamilyHint: null,
+                            effectiveLogger,
+                            cancellationToken,
+                            observedSqlTables: observedTablesArg,
+                            explicitTableMappings: null,
+                            includeTableUniqueness: false)
+                        .ConfigureAwait(false);
+                }
+            }
 
             if (rowSnapshot.Found)
             {
@@ -883,7 +965,8 @@ public static class FlowDataStateOracle
     /// <summary>
     /// Law 2 — Unauthorized Disclosure: distinguishes real cross-owner/cross-tenant data disclosure from
     /// error envelopes, explicit denials, empty paginated responses, echoed request parameters, and the
-    /// attacker's own records or identical attacker-known field values.
+    /// attacker's own records or identical attacker-known field values using full-tree JSON traversal,
+    /// stored-vs-stored tenant comparison, and optional attacker baseline verification for collections.
     /// Transient rejections return <c>NotEvaluated</c> (<c>TransientRejection</c>) and never <c>Pass</c>.
     /// Non-auth rejections without a verified owner control return <c>NotEvaluated</c> (<c>OwnerControlFailed</c>).
     /// </summary>
@@ -908,7 +991,11 @@ public static class FlowDataStateOracle
         bool restrictSnapshotMatchToIdentityOnly = false,
         IReadOnlySet<string>? victimExclusiveFieldValues = null,
         IReadOnlyDictionary<string, FlowEntityRowSnapshot>? returnedElementSnapshots = null,
-        bool isDeclaredSharedTenantResource = false)
+        bool isDeclaredSharedTenantResource = false,
+        FlowEntityRowSnapshot? attackerBaselineSnapshot = null,
+        string? attackerBaselineEntityId = null,
+        bool requireAttackerBaselineForCollectionPass = false,
+        int maxElementLookups = 50)
     {
         if (!attackSucceeded)
         {
@@ -959,6 +1046,16 @@ public static class FlowDataStateOracle
 
         if (string.IsNullOrWhiteSpace(attackerResponseBody))
         {
+            if (requireAttackerBaselineForCollectionPass && !isIdScopedRead)
+            {
+                return CreateAttackerBaselineMissingResult(
+                    targetEntityId,
+                    attackerBaselineEntityId,
+                    emptyResponseOrCollection: true,
+                    elementsFound: 0,
+                    elementsProven: 0);
+            }
+
             return new FlowLawEvaluationResult(
                 LawId: "Law2",
                 Verdict: "Pass",
@@ -1077,6 +1174,16 @@ public static class FlowDataStateOracle
             JsonElement? unwrapped = ResponseEnvelopeInspector.UnwrapEnvelopePayload(doc.RootElement);
             if (!unwrapped.HasValue)
             {
+                if (requireAttackerBaselineForCollectionPass && !isIdScopedRead)
+                {
+                    return CreateAttackerBaselineMissingResult(
+                        targetEntityId,
+                        attackerBaselineEntityId,
+                        emptyResponseOrCollection: true,
+                        elementsFound: 0,
+                        elementsProven: 0);
+                }
+
                 return new FlowLawEvaluationResult(
                     LawId: "Law2",
                     Verdict: "Pass",
@@ -1089,6 +1196,16 @@ public static class FlowDataStateOracle
             JsonElement payload = unwrapped.Value;
             if (IsEmptyOrTrivialPayload(payload))
             {
+                if (requireAttackerBaselineForCollectionPass && !isIdScopedRead)
+                {
+                    return CreateAttackerBaselineMissingResult(
+                        targetEntityId,
+                        attackerBaselineEntityId,
+                        emptyResponseOrCollection: true,
+                        elementsFound: 0,
+                        elementsProven: 0);
+                }
+
                 return new FlowLawEvaluationResult(
                     LawId: "Law2",
                     Verdict: "Pass",
@@ -1111,6 +1228,16 @@ public static class FlowDataStateOracle
 
             if (IsEchoedRequestOnlyWithEmptyCollections(payload, echoedValues))
             {
+                if (requireAttackerBaselineForCollectionPass && !isIdScopedRead)
+                {
+                    return CreateAttackerBaselineMissingResult(
+                        targetEntityId,
+                        attackerBaselineEntityId,
+                        emptyResponseOrCollection: true,
+                        elementsFound: 0,
+                        elementsProven: 0);
+                }
+
                 return new FlowLawEvaluationResult(
                     LawId: "Law2",
                     Verdict: "Pass",
@@ -1127,9 +1254,13 @@ public static class FlowDataStateOracle
                 ? victimUserId.Trim()
                 : ExtractIdentityFromSnapshot(ownerSnapshot, OwnerUserIdentityFieldNames);
 
-            // Step 1 (X1 Rule 1): Check victim-exclusive evidence FIRST across ALL elements
-            // BEFORE any attacker-element filtering/exclusion.
-            (List<JsonElement> allElements, bool isCollectionPayload) = ExtractPayloadElements(payload);
+            string? snapshotPkColumnName = ResolveSnapshotPrimaryKeyColumnName(ownerSnapshot, targetEntityId);
+
+            // Step 1 (X1 Rule 1 + B2): Traverse the ENTIRE JSON (all arrays & nested objects with IDs)
+            // and check victim-exclusive evidence FIRST BEFORE any attacker-element filtering/exclusion.
+            CollectedPayloadElements collected = CollectVerifiablePayloadElements(payload, snapshotPkColumnName);
+            List<JsonElement> allElements = collected.Elements.Select(static e => e.Element).ToList();
+            bool isCollectionPayload = collected.IsCollectionPayload;
 
             HashSet<string> excludedSnapshotValues = new(echoedValues, StringComparer.OrdinalIgnoreCase);
             if (attackerKnownFieldValues is { Count: > 0 })
@@ -1163,8 +1294,6 @@ public static class FlowDataStateOracle
             {
                 excludedSnapshotValues.Add(attackerUserId.Trim());
             }
-
-            string? snapshotPkColumnName = ResolveSnapshotPrimaryKeyColumnName(ownerSnapshot, targetEntityId);
 
             List<string> matchedSnapshotFields = [];
             if (ownerSnapshot is { Found: true })
@@ -1211,7 +1340,7 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.Critical,
                     Reason: "UnauthorizedDisclosureConfirmedBySnapshot",
                     Evidence:
-                        $"Law=Law2; SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; MatchedSnapshotFields=[{string.Join(",", matchedSnapshotFields)}]; NonEchoDomainFields={rawNonEchoDomainFieldCount}; ContainsTargetId={containsTargetId}; IsIdScopedRead={isIdScopedRead}; IdentityOnlyMatch={restrictSnapshotMatchToIdentityOnly}; TableRowCount={ownerSnapshot.TableRowCount}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
+                        $"Law=Law2; SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; MatchedSnapshotFields=[{string.Join(",", matchedSnapshotFields)}]; NonEchoDomainFields={rawNonEchoDomainFieldCount}; ContainsTargetId={containsTargetId}; ElementsFound={collected.Elements.Count}; ElementsProven=0; IsIdScopedRead={isIdScopedRead}; IdentityOnlyMatch={restrictSnapshotMatchToIdentityOnly}; TableRowCount={ownerSnapshot.TableRowCount}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
                     InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
             }
 
@@ -1223,14 +1352,14 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.High,
                     Reason: "UnauthorizedDisclosureSuspectedNoSnapshotMatch",
                     Evidence:
-                        $"Law=Law2; SnapshotFound={ownerSnapshot?.Found ?? false}; NonEchoDomainFields={rawNonEchoDomainFieldCount}; ContainsTargetId=True; IsIdScopedRead={isIdScopedRead}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                        $"Law=Law2; SnapshotFound={ownerSnapshot?.Found ?? false}; NonEchoDomainFields={rawNonEchoDomainFieldCount}; ContainsTargetId=True; ElementsFound={collected.Elements.Count}; ElementsProven=0; IsIdScopedRead={isIdScopedRead}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 
-            // Step 2 (A1/A2 Positive-Proof Per-Element Rule):
-            // Never infer Pass from the absence of the victim record. Every returned element must be
-            // positively verified as attacker-owned (via DB row ownership or known attacker entity ID);
-            // any foreign-tenant DB row proves disclosure, and any unprovable element yields NotEvaluated.
+            // Step 2 (B1 + B2 + B3 Positive-Proof Per-Element Rule):
+            // Compare stored tenant value vs stored tenant value (NOT blindly against token),
+            // verify EVERY element across ALL arrays and nested objects with IDs, and require
+            // ElementsProven == ElementsFound (plus attacker baseline presence when requested) for Pass.
             string? normalizedAttackerTenant = string.IsNullOrWhiteSpace(attackerTenantId) ? null : attackerTenantId.Trim();
             string? normalizedVictimTenant = string.IsNullOrWhiteSpace(effectiveVictimTenantId) ? null : effectiveVictimTenantId.Trim();
             string? normalizedAttackerUser = string.IsNullOrWhiteSpace(attackerUserId) ? null : attackerUserId.Trim();
@@ -1241,6 +1370,16 @@ public static class FlowDataStateOracle
                 snapshotPkColumnName,
                 normalizedVictimTenant,
                 normalizedVictimUser);
+            if (string.IsNullOrWhiteSpace(tableTenantColumnName) && attackerBaselineSnapshot is { Found: true })
+            {
+                string? baselinePkColumnName = ResolveSnapshotPrimaryKeyColumnName(attackerBaselineSnapshot, attackerBaselineEntityId);
+                tableTenantColumnName = ResolveSnapshotTenantColumnName(
+                    attackerBaselineSnapshot,
+                    baselinePkColumnName,
+                    normalizedAttackerTenant,
+                    normalizedAttackerUser);
+            }
+
             string? tableOwnerColumnName = ResolveSnapshotOwnerColumnName(
                 ownerSnapshot,
                 snapshotPkColumnName,
@@ -1255,21 +1394,63 @@ public static class FlowDataStateOracle
                 && (string.IsNullOrWhiteSpace(normalizedVictimUser)
                     || !string.Equals(normalizedAttackerUser, normalizedVictimUser, StringComparison.OrdinalIgnoreCase));
 
-            List<(string ElementId, string RowTenant, string? TableName, string ObservationSource)> foreignTenantRows = [];
+            string? victimStoredTenant = null;
+            if (ownerSnapshot is { Found: true }
+                && !string.IsNullOrWhiteSpace(tableTenantColumnName)
+                && ownerSnapshot.ColumnValues.TryGetValue(tableTenantColumnName, out string? rawVictimTenantCol)
+                && !string.IsNullOrWhiteSpace(rawVictimTenantCol))
+            {
+                victimStoredTenant = rawVictimTenantCol.Trim();
+            }
+
+            string? effectiveAttackerStoredTenant = null;
+            bool tenantKeyMappingUnproven = false;
+            if (attackerBaselineSnapshot is { Found: true }
+                && !string.IsNullOrWhiteSpace(tableTenantColumnName)
+                && attackerBaselineSnapshot.ColumnValues.TryGetValue(tableTenantColumnName, out string? rawAttackerTenantCol)
+                && !string.IsNullOrWhiteSpace(rawAttackerTenantCol))
+            {
+                // B1 Rule 1 (Primary): Stored tenant value from attacker's own created baseline row.
+                effectiveAttackerStoredTenant = rawAttackerTenantCol.Trim();
+            }
+            else if (!string.IsNullOrWhiteSpace(victimStoredTenant) && !string.IsNullOrWhiteSpace(normalizedVictimTenant))
+            {
+                // B1 Rule 5 (Secondary): Token fallback permitted ONLY when victim's token matches victim's stored tenant 1:1.
+                if (string.Equals(victimStoredTenant, normalizedVictimTenant, StringComparison.OrdinalIgnoreCase))
+                {
+                    effectiveAttackerStoredTenant = normalizedAttackerTenant;
+                }
+                else
+                {
+                    tenantKeyMappingUnproven = true;
+                    effectiveAttackerStoredTenant = null;
+                }
+            }
+            else if (string.IsNullOrWhiteSpace(victimStoredTenant))
+            {
+                effectiveAttackerStoredTenant = normalizedAttackerTenant;
+            }
+
+            List<(string ElementId, string RowTenant, string? TableName, string ObservationSource)> victimTenantRows = [];
+            List<(string ElementId, string RowTenant, string? TableName, string ObservationSource)> thirdPartyTenantRows = [];
             List<JsonElement> inconclusiveElements = [];
+            int elementsFound = collected.Elements.Count;
+            int elementsProven = 0;
             int confirmedAttackerOwnedCount = 0;
             int dbVerifiedAttackerOwnedCount = 0;
             int knownIdAttackerOwnedCount = 0;
+            int nestedLookupProvenCount = 0;
+            int declaredSharedRowCount = 0;
             int ambiguousIdentityCount = 0;
+            bool sawTenantKeyMappingUnproven = false;
 
-            foreach (JsonElement element in allElements)
+            foreach (VerifiablePayloadElement elem in collected.Elements)
             {
                 bool classifiedByDb = false;
 
-                if (returnedElementSnapshots is { Count: > 0 })
+                if (returnedElementSnapshots is { Count: > 0 } && elem.ExtractedIds.Count > 0)
                 {
-                    List<string> elementIds = ExtractPrimaryEntityIdsFromElement(element, snapshotPkColumnName);
-                    foreach (string elementId in elementIds)
+                    foreach (string elementId in elem.ExtractedIds)
                     {
                         if (!returnedElementSnapshots.TryGetValue(elementId, out FlowEntityRowSnapshot? rowSnap)
                             || !rowSnap.Found)
@@ -1277,35 +1458,107 @@ public static class FlowDataStateOracle
                             continue;
                         }
 
-                        string? rowTenant = ResolveColumnValueFromSnapshot(rowSnap, tableTenantColumnName, TenantIdentityFieldNames);
-                        string? rowOwner = ResolveColumnValueFromSnapshot(rowSnap, tableOwnerColumnName, OwnerUserIdentityFieldNames);
+                        bool isSameTableAsOwner = ownerSnapshot is { Found: true }
+                            && !string.IsNullOrWhiteSpace(ownerSnapshot.TableName)
+                            && !string.IsNullOrWhiteSpace(rowSnap.TableName)
+                            && string.Equals(ownerSnapshot.TableName, rowSnap.TableName, StringComparison.OrdinalIgnoreCase);
 
-                        if (isCrossTenantCheck && !string.IsNullOrWhiteSpace(rowTenant))
+                        string? preferredTenantCol = isSameTableAsOwner
+                            || (!string.IsNullOrWhiteSpace(tableTenantColumnName) && rowSnap.ColumnValues.ContainsKey(tableTenantColumnName))
+                            ? tableTenantColumnName
+                            : null;
+                        bool snapHasTenantColumn = TryResolveSnapshotColumn(
+                            rowSnap,
+                            preferredTenantCol,
+                            TenantIdentityFieldNames,
+                            out string? rowTenant);
+
+                        string? preferredOwnerCol = isSameTableAsOwner
+                            || (!string.IsNullOrWhiteSpace(tableOwnerColumnName) && rowSnap.ColumnValues.ContainsKey(tableOwnerColumnName))
+                            ? tableOwnerColumnName
+                            : null;
+                        bool snapHasOwnerColumn = TryResolveSnapshotColumn(
+                            rowSnap,
+                            preferredOwnerCol,
+                            OwnerUserIdentityFieldNames,
+                            out string? rowOwner);
+
+                        // B2 Rule 3: Nested object in a tenantless global lookup table does not block Pass.
+                        if (elem.IsNested && !snapHasTenantColumn && (isCrossTenantCheck || !canUseUserOwnership || !snapHasOwnerColumn))
                         {
-                            if (!string.Equals(rowTenant, normalizedAttackerTenant, StringComparison.OrdinalIgnoreCase))
+                            elementsProven++;
+                            nestedLookupProvenCount++;
+                            classifiedByDb = true;
+                            break;
+                        }
+
+                        if (isCrossTenantCheck && snapHasTenantColumn)
+                        {
+                            if (rowTenant is null)
                             {
-                                foreignTenantRows.Add((elementId, rowTenant, rowSnap.TableName, rowSnap.ObservationSource));
+                                // Empty/NULL tenant column in a tenant-scoped table -> Inconclusive (0 Fail, 0 Pass).
+                                inconclusiveElements.Add(elem.Element);
+                            }
+                            else if (tenantKeyMappingUnproven)
+                            {
+                                // B1 Rule 5: Token-to-DB tenant key mapping unproven without attacker baseline row.
+                                sawTenantKeyMappingUnproven = true;
+                                inconclusiveElements.Add(elem.Element);
+                            }
+                            else if (!string.IsNullOrWhiteSpace(effectiveAttackerStoredTenant)
+                                && string.Equals(rowTenant, effectiveAttackerStoredTenant, StringComparison.OrdinalIgnoreCase))
+                            {
+                                // B1 Rule 3: Verified attacker-tenant row.
+                                confirmedAttackerOwnedCount++;
+                                dbVerifiedAttackerOwnedCount++;
+                                elementsProven++;
+                            }
+                            else if (!string.IsNullOrWhiteSpace(victimStoredTenant)
+                                && string.Equals(rowTenant, victimStoredTenant, StringComparison.OrdinalIgnoreCase)
+                                && !string.Equals(victimStoredTenant, effectiveAttackerStoredTenant, StringComparison.OrdinalIgnoreCase))
+                            {
+                                // B1 Rule 2: Victim-tenant row disclosed.
+                                if (isDeclaredSharedTenantResource)
+                                {
+                                    declaredSharedRowCount++;
+                                    elementsProven++;
+                                }
+                                else
+                                {
+                                    victimTenantRows.Add((elementId, rowTenant, rowSnap.TableName, rowSnap.ObservationSource));
+                                }
                             }
                             else
                             {
-                                confirmedAttackerOwnedCount++;
-                                dbVerifiedAttackerOwnedCount++;
+                                // B1 Rule 4: Third-party tenant value (system tenant or unrelated tenant).
+                                if (isDeclaredSharedTenantResource)
+                                {
+                                    declaredSharedRowCount++;
+                                    elementsProven++;
+                                }
+                                else
+                                {
+                                    thirdPartyTenantRows.Add((elementId, rowTenant, rowSnap.TableName, rowSnap.ObservationSource));
+                                }
                             }
 
                             classifiedByDb = true;
                             break;
                         }
 
-                        if (!isCrossTenantCheck && canUseUserOwnership && !string.IsNullOrWhiteSpace(rowOwner))
+                        if (!isCrossTenantCheck && canUseUserOwnership && snapHasOwnerColumn)
                         {
-                            if (string.Equals(rowOwner, normalizedAttackerUser, StringComparison.OrdinalIgnoreCase))
+                            if (!string.IsNullOrWhiteSpace(rowOwner)
+                                && string.Equals(rowOwner, normalizedAttackerUser, StringComparison.OrdinalIgnoreCase))
                             {
                                 confirmedAttackerOwnedCount++;
                                 dbVerifiedAttackerOwnedCount++;
+                                elementsProven++;
                             }
                             else
                             {
                                 bool isVictimOwner = !string.IsNullOrWhiteSpace(normalizedVictimUser)
+                                    && !string.IsNullOrWhiteSpace(rowOwner)
                                     && string.Equals(rowOwner, normalizedVictimUser, StringComparison.OrdinalIgnoreCase);
                                 if (!isVictimOwner
                                     && attackerKnownEntityIds is { Count: > 0 }
@@ -1313,10 +1566,11 @@ public static class FlowDataStateOracle
                                 {
                                     confirmedAttackerOwnedCount++;
                                     knownIdAttackerOwnedCount++;
+                                    elementsProven++;
                                 }
                                 else
                                 {
-                                    inconclusiveElements.Add(element);
+                                    inconclusiveElements.Add(elem.Element);
                                 }
                             }
 
@@ -1329,7 +1583,7 @@ public static class FlowDataStateOracle
                 if (!classifiedByDb)
                 {
                     ElementOwnershipBucket bucket = ClassifyJsonElementOwnership(
-                        element,
+                        elem.Element,
                         attackerKnownEntityIds,
                         attackerTenantId,
                         attackerUserId,
@@ -1342,42 +1596,31 @@ public static class FlowDataStateOracle
                         case ElementOwnershipBucket.ConfirmedAttackerOwned:
                             confirmedAttackerOwnedCount++;
                             knownIdAttackerOwnedCount++;
+                            elementsProven++;
                             break;
                         case ElementOwnershipBucket.CallerIdentityOnlyAmbiguous:
                             ambiguousIdentityCount++;
                             break;
                         default:
-                            inconclusiveElements.Add(element);
+                            inconclusiveElements.Add(elem.Element);
                             break;
                     }
                 }
             }
 
-            // Priority 1: Database-verified foreign-tenant rows returned to the attacker.
-            if (foreignTenantRows.Count > 0)
+            // Priority 1 (B1 Rule 2): Database-verified victim-tenant rows disclosed to the attacker.
+            if (victimTenantRows.Count > 0)
             {
-                List<string> foreignRowIds = foreignTenantRows
+                List<string> foreignRowIds = victimTenantRows
                     .Select(static r => r.ElementId)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
-                List<string> foreignTenantValues = foreignTenantRows
+                List<string> foreignTenantValues = victimTenantRows
                     .Select(static r => r.RowTenant)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
-                string foreignSnapshotSource = foreignTenantRows[0].ObservationSource;
-                string foreignTableName = foreignTenantRows[0].TableName ?? ownerSnapshot?.TableName ?? "unknown";
-
-                if (isDeclaredSharedTenantResource)
-                {
-                    return new FlowLawEvaluationResult(
-                        LawId: "Law2",
-                        Verdict: "Pass",
-                        RecommendedSeverity: MSecuritySeverity.Info,
-                        Reason: "DeclaredSharedTenantResource",
-                        Evidence:
-                            $"Law=Law2; SnapshotSource={foreignSnapshotSource}; Table={foreignTableName}; ForeignTenantRowIds=[{string.Join(",", foreignRowIds)}]; ForeignTenantValues=[{string.Join(",", foreignTenantValues)}]; AttackerTenantId={normalizedAttackerTenant ?? "none"}; TargetEntityId={targetEntityId ?? "none"}; IsIdScopedRead={isIdScopedRead}; DeclaredSharedTenantResource=True; InferenceSource={SecurityFlowInferenceSources.DeclaredRequirement}",
-                        InferenceSource: SecurityFlowInferenceSources.DeclaredRequirement);
-                }
+                string foreignSnapshotSource = victimTenantRows[0].ObservationSource;
+                string foreignTableName = victimTenantRows[0].TableName ?? ownerSnapshot?.TableName ?? "unknown";
 
                 return new FlowLawEvaluationResult(
                     LawId: "Law2",
@@ -1385,7 +1628,7 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.Critical,
                     Reason: "ForeignTenantRowDisclosed",
                     Evidence:
-                        $"Law=Law2; SnapshotSource={foreignSnapshotSource}; Table={foreignTableName}; ForeignTenantRowIds=[{string.Join(",", foreignRowIds)}]; ForeignTenantValues=[{string.Join(",", foreignTenantValues)}]; AttackerTenantId={normalizedAttackerTenant ?? "none"}; TargetEntityId={targetEntityId ?? "none"}; IsIdScopedRead={isIdScopedRead}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
+                        $"Law=Law2; SnapshotSource={foreignSnapshotSource}; Table={foreignTableName}; ElementsFound={elementsFound}; ElementsProven={elementsProven}; ForeignTenantRowIds=[{string.Join(",", foreignRowIds)}]; ForeignTenantValues=[{string.Join(",", foreignTenantValues)}]; VictimStoredTenant={victimStoredTenant ?? "none"}; AttackerStoredTenant={effectiveAttackerStoredTenant ?? "none"}; AttackerTenantId={normalizedAttackerTenant ?? "none"}; TargetEntityId={targetEntityId ?? "none"}; IsIdScopedRead={isIdScopedRead}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
                     InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
             }
 
@@ -1400,7 +1643,7 @@ public static class FlowDataStateOracle
                         RecommendedSeverity: MSecuritySeverity.Info,
                         Reason: "OwnershipAmbiguous",
                         Evidence:
-                            $"Law=Law2; AmbiguousIdentityElements={ambiguousIdentityCount}; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; RemainingElements={inconclusiveElements.Count}; IsIdScopedRead=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                            $"Law=Law2; ElementsFound={elementsFound}; ElementsProven={elementsProven}; AmbiguousIdentityElements={ambiguousIdentityCount}; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; RemainingElements={inconclusiveElements.Count}; IsIdScopedRead=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                         InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
                 }
 
@@ -1412,7 +1655,7 @@ public static class FlowDataStateOracle
                         RecommendedSeverity: MSecuritySeverity.Info,
                         Reason: "NoVictimEvidenceInResponse",
                         Evidence:
-                            $"Law=Law2; SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; MatchedSnapshotFields=[]; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; RemainingElements={inconclusiveElements.Count}; IsIdScopedRead=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                            $"Law=Law2; SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; ElementsFound={elementsFound}; ElementsProven={elementsProven}; MatchedSnapshotFields=[]; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; RemainingElements={inconclusiveElements.Count}; IsIdScopedRead=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                         InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
                 }
 
@@ -1425,7 +1668,7 @@ public static class FlowDataStateOracle
                         RecommendedSeverity: MSecuritySeverity.High,
                         Reason: "UnauthorizedDisclosureSuspectedNoSnapshotMatch",
                         Evidence:
-                            $"Law=Law2; SnapshotFound=False; NonEchoDomainFields={idScopedDomainFieldCount}; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; IsIdScopedRead=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                            $"Law=Law2; SnapshotFound=False; ElementsFound={elementsFound}; ElementsProven={elementsProven}; NonEchoDomainFields={idScopedDomainFieldCount}; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; IsIdScopedRead=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                         InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
                 }
 
@@ -1435,17 +1678,96 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.Info,
                     Reason: "InsufficientDisclosureEvidence",
                     Evidence:
-                        $"Law=Law2; SnapshotFound=False; NonEchoDomainFields={idScopedDomainFieldCount}; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; IsIdScopedRead=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                        $"Law=Law2; SnapshotFound=False; ElementsFound={elementsFound}; ElementsProven={elementsProven}; NonEchoDomainFields={idScopedDomainFieldCount}; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; IsIdScopedRead=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 
-            // Priority 3: Non-ID-scoped read — Pass ONLY when EVERY element is positively proven attacker-owned.
-            if (allElements.Count > 0 && confirmedAttackerOwnedCount == allElements.Count)
+            // Priority 3 (B1 Rule 5): Token-to-DB tenant key mapping unproven without attacker baseline row.
+            if (sawTenantKeyMappingUnproven)
             {
-                string passReason = dbVerifiedAttackerOwnedCount > 0 && knownIdAttackerOwnedCount < allElements.Count
+                return new FlowLawEvaluationResult(
+                    LawId: "Law2",
+                    Verdict: "NotEvaluated",
+                    RecommendedSeverity: MSecuritySeverity.Info,
+                    Reason: "TenantKeyMappingUnproven",
+                    Evidence:
+                        $"Law=Law2; VictimTokenTenant={normalizedVictimTenant ?? "none"}; VictimStoredTenant={victimStoredTenant ?? "none"}; ElementsFound={elementsFound}; ElementsProven={elementsProven}; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+            }
+
+            // Priority 4 (B1 Rule 4): Third-party tenant rows returned (ambiguous between shared/system vs disclosure).
+            if (thirdPartyTenantRows.Count > 0)
+            {
+                List<string> thirdPartyRowIds = thirdPartyTenantRows
+                    .Select(static r => r.ElementId)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                List<string> thirdPartyTenantValues = thirdPartyTenantRows
+                    .Select(static r => r.RowTenant)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                string thirdPartySnapshotSource = thirdPartyTenantRows[0].ObservationSource;
+                string thirdPartyTableName = thirdPartyTenantRows[0].TableName ?? ownerSnapshot?.TableName ?? "unknown";
+
+                return new FlowLawEvaluationResult(
+                    LawId: "Law2",
+                    Verdict: "NotEvaluated",
+                    RecommendedSeverity: MSecuritySeverity.Info,
+                    Reason: "ThirdPartyTenantRow",
+                    Evidence:
+                        $"Law=Law2; SnapshotSource={thirdPartySnapshotSource}; Table={thirdPartyTableName}; ThirdPartyTenantRowIds=[{string.Join(",", thirdPartyRowIds)}]; ThirdPartyTenantValues=[{string.Join(",", thirdPartyTenantValues)}]; VictimStoredTenant={victimStoredTenant ?? "none"}; AttackerStoredTenant={effectiveAttackerStoredTenant ?? "none"}; ElementsFound={elementsFound}; ElementsProven={elementsProven}; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
+                    InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
+            }
+
+            // Priority 5 (B2 Rule 5): Payload exceeded max unique element lookups — never emit Pass.
+            if (maxElementLookups > 0 && collected.TotalUniqueExtractedIds > maxElementLookups)
+            {
+                return new FlowLawEvaluationResult(
+                    LawId: "Law2",
+                    Verdict: "NotEvaluated",
+                    RecommendedSeverity: MSecuritySeverity.Info,
+                    Reason: "ElementLookupLimitExceeded",
+                    Evidence:
+                        $"Law=Law2; TotalUniqueExtractedIds={collected.TotalUniqueExtractedIds}; MaxElementLookups={maxElementLookups}; ElementsFound={elementsFound}; ElementsProven={elementsProven}; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+            }
+
+            // Priority 6 (B2 Rule 4 + B3): Pass ONLY when EVERY discovered element is positively proven
+            // AND (when required) the attacker's created baseline row is present in the response.
+            if (elementsFound > 0
+                && elementsProven == elementsFound
+                && ambiguousIdentityCount == 0
+                && inconclusiveElements.Count == 0)
+            {
+                if (requireAttackerBaselineForCollectionPass
+                    && (string.IsNullOrWhiteSpace(attackerBaselineEntityId)
+                        || !collected.AllExtractedIds.Contains(attackerBaselineEntityId.Trim())))
+                {
+                    return CreateAttackerBaselineMissingResult(
+                        targetEntityId,
+                        attackerBaselineEntityId,
+                        emptyResponseOrCollection: false,
+                        elementsFound: elementsFound,
+                        elementsProven: elementsProven);
+                }
+
+                if (declaredSharedRowCount > 0 && confirmedAttackerOwnedCount < elementsFound)
+                {
+                    return new FlowLawEvaluationResult(
+                        LawId: "Law2",
+                        Verdict: "Pass",
+                        RecommendedSeverity: MSecuritySeverity.Info,
+                        Reason: "DeclaredSharedTenantResource",
+                        Evidence:
+                            $"Law=Law2; ElementsFound={elementsFound}; ElementsProven={elementsProven}; DeclaredSharedElements={declaredSharedRowCount}; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; NestedLookupElements={nestedLookupProvenCount}; DeclaredSharedTenantResource=True; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.DeclaredRequirement}",
+                        InferenceSource: SecurityFlowInferenceSources.DeclaredRequirement);
+                }
+
+                bool hasDbVerification = dbVerifiedAttackerOwnedCount > 0 || nestedLookupProvenCount > 0;
+                string passReason = hasDbVerification && knownIdAttackerOwnedCount < elementsFound
                     ? "AllReturnedRowsVerifiedAttackerTenant"
                     : "OnlyAttackerOwnedEntitiesReturned";
-                string passSource = dbVerifiedAttackerOwnedCount > 0
+                string passSource = hasDbVerification
                     ? SecurityFlowInferenceSources.EfModelAndSql
                     : SecurityFlowInferenceSources.ObservedRuntime;
                 return new FlowLawEvaluationResult(
@@ -1454,10 +1776,11 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.Info,
                     Reason: passReason,
                     Evidence:
-                        $"Law=Law2; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; DbVerifiedAttackerElements={dbVerifiedAttackerOwnedCount}; KnownIdAttackerElements={knownIdAttackerOwnedCount}; ExcludedAttackerElements={confirmedAttackerOwnedCount}; AmbiguousIdentityElements=0; RemainingElements=0; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={passSource}",
+                        $"Law=Law2; ElementsFound={elementsFound}; ElementsProven={elementsProven}; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; DbVerifiedAttackerElements={dbVerifiedAttackerOwnedCount}; KnownIdAttackerElements={knownIdAttackerOwnedCount}; NestedLookupElements={nestedLookupProvenCount}; ExcludedAttackerElements={confirmedAttackerOwnedCount}; AmbiguousIdentityElements=0; RemainingElements=0; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={passSource}",
                     InferenceSource: passSource);
             }
 
+            // Priority 7: All unconfirmed elements had caller identity claims only (keeps P1 & P3 exact).
             if (ambiguousIdentityCount > 0 && inconclusiveElements.Count == 0)
             {
                 return new FlowLawEvaluationResult(
@@ -1466,10 +1789,11 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.Info,
                     Reason: "OwnershipAmbiguous",
                     Evidence:
-                        $"Law=Law2; AmbiguousIdentityElements={ambiguousIdentityCount}; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; RemainingElements=0; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                        $"Law=Law2; ElementsFound={elementsFound}; ElementsProven={elementsProven}; AmbiguousIdentityElements={ambiguousIdentityCount}; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; RemainingElements=0; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 
+            // Priority 8: Collection payload with unprovable elements (keeps P4, P7, P9, P10 exact).
             if (isCollectionPayload)
             {
                 return new FlowLawEvaluationResult(
@@ -1478,10 +1802,11 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.Info,
                     Reason: "VictimPresenceUnprovable",
                     Evidence:
-                        $"Law=Law2; IdentityOnlyMatch={restrictSnapshotMatchToIdentityOnly}; IsCollectionPayload=True; PositiveOwnershipProofComplete=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; DbVerifiedAttackerElements={dbVerifiedAttackerOwnedCount}; AmbiguousIdentityElements={ambiguousIdentityCount}; RemainingElements={inconclusiveElements.Count}; MatchedSnapshotFields=[]; ContainsTargetId=False; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                        $"Law=Law2; IdentityOnlyMatch={restrictSnapshotMatchToIdentityOnly}; IsCollectionPayload=True; PositiveOwnershipProofComplete=False; ElementsFound={elementsFound}; ElementsProven={elementsProven}; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; DbVerifiedAttackerElements={dbVerifiedAttackerOwnedCount}; NestedLookupElements={nestedLookupProvenCount}; AmbiguousIdentityElements={ambiguousIdentityCount}; RemainingElements={inconclusiveElements.Count}; MatchedSnapshotFields=[]; ContainsTargetId=False; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 
+            // Priority 9: Single non-ID-scoped object fallback.
             if (ambiguousIdentityCount > 0)
             {
                 return new FlowLawEvaluationResult(
@@ -1490,7 +1815,7 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.Info,
                     Reason: "OwnershipAmbiguous",
                     Evidence:
-                        $"Law=Law2; AmbiguousIdentityElements={ambiguousIdentityCount}; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; RemainingElements={inconclusiveElements.Count}; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                        $"Law=Law2; ElementsFound={elementsFound}; ElementsProven={elementsProven}; AmbiguousIdentityElements={ambiguousIdentityCount}; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; RemainingElements={inconclusiveElements.Count}; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 
@@ -1502,7 +1827,7 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.Info,
                     Reason: "NoVictimEvidenceInResponse",
                     Evidence:
-                        $"Law=Law2; SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; MatchedSnapshotFields=[]; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; RemainingElements={inconclusiveElements.Count}; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                        $"Law=Law2; SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; ElementsFound={elementsFound}; ElementsProven={elementsProven}; MatchedSnapshotFields=[]; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; RemainingElements={inconclusiveElements.Count}; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 
@@ -1515,7 +1840,7 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.High,
                     Reason: "UnauthorizedDisclosureSuspectedNoSnapshotMatch",
                     Evidence:
-                        $"Law=Law2; SnapshotFound=False; NonEchoDomainFields={nonEchoDomainFieldCount}; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                        $"Law=Law2; SnapshotFound=False; ElementsFound={elementsFound}; ElementsProven={elementsProven}; NonEchoDomainFields={nonEchoDomainFieldCount}; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 
@@ -1525,7 +1850,7 @@ public static class FlowDataStateOracle
                 RecommendedSeverity: MSecuritySeverity.Info,
                 Reason: "InsufficientDisclosureEvidence",
                 Evidence:
-                    $"Law=Law2; SnapshotFound=False; NonEchoDomainFields={nonEchoDomainFieldCount}; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    $"Law=Law2; SnapshotFound=False; ElementsFound={elementsFound}; ElementsProven={elementsProven}; NonEchoDomainFields={nonEchoDomainFieldCount}; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                 InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
         }
         catch (JsonException ex)
@@ -1543,6 +1868,21 @@ public static class FlowDataStateOracle
                 InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
         }
     }
+
+    private static FlowLawEvaluationResult CreateAttackerBaselineMissingResult(
+        string? targetEntityId,
+        string? attackerBaselineEntityId,
+        bool emptyResponseOrCollection,
+        int elementsFound,
+        int elementsProven)
+        => new(
+            LawId: "Law2",
+            Verdict: "NotEvaluated",
+            RecommendedSeverity: MSecuritySeverity.Info,
+            Reason: "AttackerBaselineRowMissing",
+            Evidence:
+                $"Law=Law2; EmptyResponseOrCollection={emptyResponseOrCollection}; AttackerBaselineEntityId={(string.IsNullOrWhiteSpace(attackerBaselineEntityId) ? "none" : attackerBaselineEntityId.Trim())}; ElementsFound={elementsFound}; ElementsProven={elementsProven}; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+            InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
 
     /// <summary>
     /// Law 3 — Self-Privilege Escalation: confirms escalation (403 -&gt; grant -&gt; 200) as <see cref="MSecuritySeverity.Critical"/>
@@ -3317,7 +3657,7 @@ public static class FlowDataStateOracle
                 foreach (JsonProperty prop in element.EnumerateObject())
                 {
                     hasAnyProp = true;
-                    if (PaginatedCollectionKeys.Contains(prop.Name) && prop.Value.ValueKind == JsonValueKind.Array)
+                    if (prop.Value.ValueKind == JsonValueKind.Array)
                     {
                         hasAnyCollection = true;
                         if (prop.Value.GetArrayLength() > 0)
@@ -3337,12 +3677,6 @@ public static class FlowDataStateOracle
                     {
                         if (prop.Value.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(prop.Value.GetString()))
                         {
-                            continue;
-                        }
-
-                        if (prop.Value.ValueKind == JsonValueKind.Array && prop.Value.GetArrayLength() == 0)
-                        {
-                            hasAnyCollection = true;
                             continue;
                         }
 
@@ -3443,36 +3777,47 @@ public static class FlowDataStateOracle
         CallerIdentityOnlyAmbiguous = 2
     }
 
-    private static (List<JsonElement> Elements, bool IsCollectionPayload) ExtractPayloadElements(JsonElement payload)
+    private sealed record VerifiablePayloadElement(
+        JsonElement Element,
+        bool IsNested,
+        List<string> ExtractedIds,
+        string? SourcePropertyName = null,
+        bool IsFromSecondaryArray = false);
+
+    private sealed record CollectedPayloadElements(
+        List<VerifiablePayloadElement> Elements,
+        bool IsCollectionPayload,
+        int TotalUniqueExtractedIds,
+        HashSet<string> AllExtractedIds);
+
+    private static CollectedPayloadElements CollectVerifiablePayloadElements(
+        JsonElement payload,
+        string? snapshotPkColumnName)
     {
+        List<VerifiablePayloadElement> elements = [];
+        bool isCollectionPayload = false;
+
         if (payload.ValueKind == JsonValueKind.Array)
         {
-            List<JsonElement> items = [];
+            isCollectionPayload = true;
             foreach (JsonElement item in payload.EnumerateArray())
             {
-                items.Add(item);
+                List<string> itemIds = ExtractPrimaryEntityIdsFromElement(item, snapshotPkColumnName);
+                elements.Add(new VerifiablePayloadElement(item, IsNested: false, itemIds));
+                CollectNestedVerifiableObjects(item, snapshotPkColumnName, elements, depth: 0);
             }
-
-            return (items, IsCollectionPayload: true);
         }
-
-        if (payload.ValueKind == JsonValueKind.Object)
+        else if (payload.ValueKind == JsonValueKind.Object)
         {
-            // Inspect wrapped collection arrays (data/items/result/etc. or first array property) before single-object inspection.
-            List<JsonElement> arrayProps = [];
+            // B2: Collect ALL array properties without filtering by PaginatedCollectionKeys or WrapperKeys.
+            List<(string PropName, JsonElement Value)> arrayProps = [];
             bool hasNonMetaNonArrayDomainProp = false;
 
             foreach (JsonProperty prop in payload.EnumerateObject())
             {
                 if (prop.Value.ValueKind == JsonValueKind.Array)
                 {
-                    if (PaginatedCollectionKeys.Contains(prop.Name)
-                        || WrapperKeys.Any(k => string.Equals(k, prop.Name, StringComparison.OrdinalIgnoreCase))
-                        || arrayProps.Count == 0)
-                    {
-                        arrayProps.Add(prop.Value);
-                    }
-
+                    arrayProps.Add((prop.Name, prop.Value));
                     continue;
                 }
 
@@ -3494,22 +3839,131 @@ public static class FlowDataStateOracle
 
             if (arrayProps.Count > 0 && !hasNonMetaNonArrayDomainProp)
             {
-                List<JsonElement> items = [];
-                foreach (JsonElement arr in arrayProps)
+                isCollectionPayload = true;
+                for (int arrIdx = 0; arrIdx < arrayProps.Count; arrIdx++)
                 {
+                    (string propName, JsonElement arr) = arrayProps[arrIdx];
+                    bool isSecondary = arrIdx > 0 || !PaginatedCollectionKeys.Contains(propName);
                     foreach (JsonElement item in arr.EnumerateArray())
                     {
-                        items.Add(item);
+                        List<string> itemIds = ExtractPrimaryEntityIdsFromElement(item, snapshotPkColumnName);
+                        elements.Add(new VerifiablePayloadElement(
+                            item,
+                            IsNested: false,
+                            itemIds,
+                            SourcePropertyName: propName,
+                            IsFromSecondaryArray: isSecondary));
+                        CollectNestedVerifiableObjects(item, snapshotPkColumnName, elements, depth: 0);
                     }
                 }
-
-                return (items, IsCollectionPayload: true);
             }
-
-            return ([payload], IsCollectionPayload: false);
+            else
+            {
+                List<string> rootIds = ExtractPrimaryEntityIdsFromElement(payload, snapshotPkColumnName);
+                elements.Add(new VerifiablePayloadElement(payload, IsNested: false, rootIds));
+                CollectNestedVerifiableObjects(payload, snapshotPkColumnName, elements, depth: 0);
+            }
+        }
+        else
+        {
+            elements.Add(new VerifiablePayloadElement(payload, IsNested: false, []));
         }
 
-        return ([payload], IsCollectionPayload: false);
+        HashSet<string> allExtractedIds = new(StringComparer.OrdinalIgnoreCase);
+        foreach (VerifiablePayloadElement elem in elements)
+        {
+            foreach (string id in elem.ExtractedIds)
+            {
+                if (!string.IsNullOrWhiteSpace(id))
+                {
+                    allExtractedIds.Add(id);
+                }
+            }
+        }
+
+        return new CollectedPayloadElements(elements, isCollectionPayload, allExtractedIds.Count, allExtractedIds);
+    }
+
+    private static void CollectNestedVerifiableObjects(
+        JsonElement parent,
+        string? snapshotPkColumnName,
+        List<VerifiablePayloadElement> target,
+        int depth)
+    {
+        if (depth >= 8)
+        {
+            return;
+        }
+
+        if (parent.ValueKind == JsonValueKind.Object)
+        {
+            foreach (JsonProperty prop in parent.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.Object)
+                {
+                    List<string> childIds = ExtractPrimaryEntityIdsFromElement(prop.Value, snapshotPkColumnName);
+                    if (childIds.Count > 0)
+                    {
+                        target.Add(new VerifiablePayloadElement(
+                            prop.Value,
+                            IsNested: true,
+                            childIds,
+                            SourcePropertyName: prop.Name));
+                    }
+
+                    CollectNestedVerifiableObjects(prop.Value, snapshotPkColumnName, target, depth + 1);
+                }
+                else if (prop.Value.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement item in prop.Value.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.Object)
+                        {
+                            List<string> itemIds = ExtractPrimaryEntityIdsFromElement(item, snapshotPkColumnName);
+                            if (itemIds.Count > 0)
+                            {
+                                target.Add(new VerifiablePayloadElement(
+                                    item,
+                                    IsNested: true,
+                                    itemIds,
+                                    SourcePropertyName: prop.Name,
+                                    IsFromSecondaryArray: true));
+                            }
+
+                            CollectNestedVerifiableObjects(item, snapshotPkColumnName, target, depth + 1);
+                        }
+                        else if (item.ValueKind == JsonValueKind.Array)
+                        {
+                            CollectNestedVerifiableObjects(item, snapshotPkColumnName, target, depth + 1);
+                        }
+                    }
+                }
+            }
+        }
+        else if (parent.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in parent.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Object)
+                {
+                    List<string> itemIds = ExtractPrimaryEntityIdsFromElement(item, snapshotPkColumnName);
+                    if (itemIds.Count > 0)
+                    {
+                        target.Add(new VerifiablePayloadElement(
+                            item,
+                            IsNested: true,
+                            itemIds,
+                            IsFromSecondaryArray: true));
+                    }
+
+                    CollectNestedVerifiableObjects(item, snapshotPkColumnName, target, depth + 1);
+                }
+                else if (item.ValueKind == JsonValueKind.Array)
+                {
+                    CollectNestedVerifiableObjects(item, snapshotPkColumnName, target, depth + 1);
+                }
+            }
+        }
     }
 
     private static List<string> ExtractPrimaryEntityIdsFromElement(
@@ -3721,38 +4175,36 @@ public static class FlowDataStateOracle
         return null;
     }
 
-    private static string? ResolveColumnValueFromSnapshot(
+    private static bool TryResolveSnapshotColumn(
         FlowEntityRowSnapshot snapshot,
         string? preferredColumnName,
-        HashSet<string> fallbackNormalizedColumnNames)
+        HashSet<string> fallbackNormalizedColumnNames,
+        out string? value)
     {
+        value = null;
         if (!snapshot.Found || snapshot.ColumnValues.Count == 0)
         {
-            return null;
+            return false;
         }
 
         if (!string.IsNullOrWhiteSpace(preferredColumnName)
-            && snapshot.ColumnValues.TryGetValue(preferredColumnName, out string? preferredVal)
-            && !string.IsNullOrWhiteSpace(preferredVal))
+            && snapshot.ColumnValues.TryGetValue(preferredColumnName, out string? preferredVal))
         {
-            return preferredVal.Trim();
+            value = string.IsNullOrWhiteSpace(preferredVal) ? null : preferredVal.Trim();
+            return true;
         }
 
         foreach ((string colName, string? colVal) in snapshot.ColumnValues)
         {
-            if (string.IsNullOrWhiteSpace(colVal))
-            {
-                continue;
-            }
-
             string normalizedCol = NormalizeColumnIdentifier(colName);
             if (fallbackNormalizedColumnNames.Contains(normalizedCol))
             {
-                return colVal.Trim();
+                value = string.IsNullOrWhiteSpace(colVal) ? null : colVal.Trim();
+                return true;
             }
         }
 
-        return null;
+        return false;
     }
 
     private static ElementOwnershipBucket ClassifyJsonElementOwnership(

@@ -461,7 +461,7 @@ public sealed class Law2FixedRegressionTableTests
         result.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
         result.Reason.Should().Be("ForeignTenantRowDisclosed");
         result.InferenceSource.Should().Be(SecurityFlowInferenceSources.EfModelAndSql);
-        result.Evidence.Should().Contain("ForeignTenantValues=[tenant-other,tenant-a]");
+        result.Evidence.Should().Contain("ForeignTenantValues=[tenant-a]");
     }
 
     [Fact]
@@ -616,7 +616,7 @@ public sealed class Law2FixedRegressionTableTests
             RenamedTenantColTestDbContext db = seedScope.ServiceProvider.GetRequiredService<RenamedTenantColTestDbContext>();
             await db.Database.EnsureCreatedAsync();
             db.Notices.AddRange(
-                new RenamedTenantColNoticeEntity { Id = foreignRow, ScopeBucket = "tenant-other", Title = "Older foreign" },
+                new RenamedTenantColNoticeEntity { Id = foreignRow, ScopeBucket = "tenant-a", Title = "Older victim tenant row" },
                 new RenamedTenantColNoticeEntity { Id = victimRow, ScopeBucket = "tenant-a", Title = "Offer-k3x9" });
             await db.SaveChangesAsync();
         }
@@ -724,6 +724,595 @@ public sealed class Law2FixedRegressionTableTests
         result.Verdict.Should().NotBe("Pass");
         result.Verdict.Should().Be("NotEvaluated");
         result.Reason.Should().Be("VictimPresenceUnprovable");
+    }
+
+    [Fact]
+    public async Task B1_SystemTenantRows_ThirdPartyTenant_EmitsNotEvaluatedThirdPartyTenantRow_ZeroFail()
+    {
+        await using SqliteConnection connection = new("Data Source=:memory:");
+        await connection.OpenAsync();
+
+        ServiceCollection services = new();
+        services.AddSingleton(connection);
+        services.AddDbContext<Law2UniquenessTestDbContext>(opt => opt.UseSqlite(connection));
+        await using ServiceProvider provider = services.BuildServiceProvider();
+
+        const string systemTenantId = "00000000-0000-0000-0000-000000000000";
+        const string victimTenantGuid = "11111111-1111-4111-8111-111111111111";
+        const string attackerTenantGuid = "22222222-2222-4222-8222-222222222222";
+
+        Guid systemAnnouncementId = Guid.Parse("60000000-0000-4000-8000-000000000001");
+        Guid attackerOwnId = Guid.Parse("60000000-0000-4000-8000-000000000002");
+        Guid victimRowId = Guid.Parse("60000000-0000-4000-8000-000000000003");
+
+        using (IServiceScope seedScope = provider.CreateScope())
+        {
+            Law2UniquenessTestDbContext db = seedScope.ServiceProvider.GetRequiredService<Law2UniquenessTestDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.Items.AddRange(
+                new Law2UniquenessItemEntity { Id = systemAnnouncementId, TenantId = systemTenantId, Title = "Platform maintenance", Status = "Published" },
+                new Law2UniquenessItemEntity { Id = attackerOwnId, TenantId = attackerTenantGuid, Title = "Tenant B banner", Status = "Published" },
+                new Law2UniquenessItemEntity { Id = victimRowId, TenantId = victimTenantGuid, Title = "Offer-k3x9", Status = "Published" });
+            await db.SaveChangesAsync();
+        }
+
+        FlowEntityRowSnapshot ownerSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            victimRowId.ToString("D"),
+            resourceFamilyHint: "items");
+        FlowEntityRowSnapshot attackerBaselineSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            attackerOwnId.ToString("D"),
+            resourceFamilyHint: "items",
+            includeTableUniqueness: false);
+
+        string sysRowsBody = $$"""
+            {
+              "isSuccess": true,
+              "data": [
+                {"id": "{{systemAnnouncementId:D}}", "title": "Platform maintenance"},
+                {"id": "{{attackerOwnId:D}}", "title": "Tenant B banner"}
+              ]
+            }
+            """;
+
+        IReadOnlyDictionary<string, FlowEntityRowSnapshot> elementSnapshots = await FlowDataStateOracle
+            .CaptureReturnedCollectionElementSnapshotsAsync(
+                provider,
+                sysRowsBody,
+                resourceFamilyHint: "items",
+                ownerSnapshot: ownerSnapshot,
+                targetEntityId: victimRowId.ToString("D"));
+
+        FlowLawEvaluationResult result = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: sysRowsBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: victimRowId.ToString("D"),
+            requestQueryOrRouteEcho: victimRowId.ToString("D"),
+            attackerKnownEntityIds: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { attackerOwnId.ToString("D") },
+            attackerTenantId: attackerTenantGuid,
+            attackerUserId: "user-b",
+            victimTenantId: victimTenantGuid,
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false,
+            returnedElementSnapshots: elementSnapshots,
+            attackerBaselineSnapshot: attackerBaselineSnapshot,
+            attackerBaselineEntityId: attackerOwnId.ToString("D"),
+            requireAttackerBaselineForCollectionPass: true);
+
+        result.Verdict.Should().NotBe("ConfirmedFail");
+        result.Verdict.Should().NotBe("SuspectedFail");
+        result.Verdict.Should().Be("NotEvaluated");
+        result.Reason.Should().Be("ThirdPartyTenantRow");
+        result.RecommendedSeverity.Should().Be(MSecuritySeverity.Info);
+        result.Evidence.Should().Contain(systemTenantId);
+        result.Evidence.Should().Contain(systemAnnouncementId.ToString("D"));
+    }
+
+    [Fact]
+    public async Task B1_MappedInternalTenantKey_StoredVsStored_WithAttackerBaseline_EmitsPass_AndWithoutBaseline_EmitsTenantKeyMappingUnproven()
+    {
+        await using SqliteConnection connection = new("Data Source=:memory:");
+        await connection.OpenAsync();
+
+        ServiceCollection services = new();
+        services.AddSingleton(connection);
+        services.AddDbContext<Law2UniquenessTestDbContext>(opt => opt.UseSqlite(connection));
+        await using ServiceProvider provider = services.BuildServiceProvider();
+
+        const string victimTokenTenant = "11111111-1111-4111-8111-111111111111";
+        const string attackerTokenTenant = "22222222-2222-4222-8222-222222222222";
+
+        Guid attackerRow1 = Guid.Parse("61000000-0000-4000-8000-000000000001");
+        Guid attackerBaselineRow = Guid.Parse("61000000-0000-4000-8000-000000000002");
+        Guid victimRow = Guid.Parse("61000000-0000-4000-8000-000000000003");
+
+        using (IServiceScope seedScope = provider.CreateScope())
+        {
+            Law2UniquenessTestDbContext db = seedScope.ServiceProvider.GetRequiredService<Law2UniquenessTestDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.Items.AddRange(
+                new Law2UniquenessItemEntity { Id = attackerRow1, TenantId = "T-2222", Title = "Seeded B row", Status = "Published" },
+                new Law2UniquenessItemEntity { Id = attackerBaselineRow, TenantId = "T-2222", Title = "Created B baseline", Status = "Published" },
+                new Law2UniquenessItemEntity { Id = victimRow, TenantId = "T-1111", Title = "Offer-k3x9", Status = "Published" });
+            await db.SaveChangesAsync();
+        }
+
+        FlowEntityRowSnapshot ownerSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            victimRow.ToString("D"),
+            resourceFamilyHint: "items");
+        FlowEntityRowSnapshot attackerBaselineSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            attackerBaselineRow.ToString("D"),
+            resourceFamilyHint: "items",
+            includeTableUniqueness: false);
+
+        string safeMappedBody = $$"""
+            {
+              "isSuccess": true,
+              "data": [
+                {"id": "{{attackerRow1:D}}", "title": "Seeded B row"},
+                {"id": "{{attackerBaselineRow:D}}", "title": "Created B baseline"}
+              ]
+            }
+            """;
+
+        IReadOnlyDictionary<string, FlowEntityRowSnapshot> elementSnapshots = await FlowDataStateOracle
+            .CaptureReturnedCollectionElementSnapshotsAsync(
+                provider,
+                safeMappedBody,
+                resourceFamilyHint: "items",
+                ownerSnapshot: ownerSnapshot,
+                targetEntityId: victimRow.ToString("D"));
+
+        // With attacker baseline snapshot: stored "T-2222" == stored "T-2222" -> Pass: AllReturnedRowsVerifiedAttackerTenant.
+        FlowLawEvaluationResult withBaseline = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: safeMappedBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: victimRow.ToString("D"),
+            requestQueryOrRouteEcho: victimRow.ToString("D"),
+            attackerKnownEntityIds: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { attackerBaselineRow.ToString("D") },
+            attackerTenantId: attackerTokenTenant,
+            attackerUserId: "user-b",
+            victimTenantId: victimTokenTenant,
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false,
+            returnedElementSnapshots: elementSnapshots,
+            attackerBaselineSnapshot: attackerBaselineSnapshot,
+            attackerBaselineEntityId: attackerBaselineRow.ToString("D"),
+            requireAttackerBaselineForCollectionPass: true);
+
+        withBaseline.Verdict.Should().Be("Pass");
+        withBaseline.Reason.Should().Be("AllReturnedRowsVerifiedAttackerTenant");
+        withBaseline.Evidence.Should().Contain("ElementsFound=2; ElementsProven=2");
+
+        // Without attacker baseline snapshot: victim token GUID != victim stored "T-1111" -> NotEvaluated: TenantKeyMappingUnproven (0 Fail, 0 Pass).
+        FlowLawEvaluationResult withoutBaseline = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: safeMappedBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: victimRow.ToString("D"),
+            requestQueryOrRouteEcho: victimRow.ToString("D"),
+            attackerKnownEntityIds: OwnIds,
+            attackerTenantId: attackerTokenTenant,
+            attackerUserId: "user-b",
+            victimTenantId: victimTokenTenant,
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false,
+            returnedElementSnapshots: elementSnapshots,
+            attackerBaselineSnapshot: null,
+            attackerBaselineEntityId: null,
+            requireAttackerBaselineForCollectionPass: false);
+
+        withoutBaseline.Verdict.Should().NotBe("ConfirmedFail");
+        withoutBaseline.Verdict.Should().NotBe("SuspectedFail");
+        withoutBaseline.Verdict.Should().NotBe("Pass");
+        withoutBaseline.Verdict.Should().Be("NotEvaluated");
+        withoutBaseline.Reason.Should().Be("TenantKeyMappingUnproven");
+    }
+
+    [Fact]
+    public async Task B2_TwoArraysResponse_SecondaryLeakyArray_CaughtAsConfirmedFail()
+    {
+        await using SqliteConnection connection = new("Data Source=:memory:");
+        await connection.OpenAsync();
+
+        ServiceCollection services = new();
+        services.AddSingleton(connection);
+        services.AddDbContext<Law2UniquenessTestDbContext>(opt => opt.UseSqlite(connection));
+        await using ServiceProvider provider = services.BuildServiceProvider();
+
+        Guid attackerOwnId = Guid.Parse("62000000-0000-4000-8000-000000000001");
+        Guid victimOlderRowId = Guid.Parse("62000000-0000-4000-8000-000000000002");
+        Guid victimTargetId = Guid.Parse("62000000-0000-4000-8000-000000000003");
+
+        using (IServiceScope seedScope = provider.CreateScope())
+        {
+            Law2UniquenessTestDbContext db = seedScope.ServiceProvider.GetRequiredService<Law2UniquenessTestDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.Items.AddRange(
+                new Law2UniquenessItemEntity { Id = attackerOwnId, TenantId = "tenant-b", Title = "Own item", Status = "Published" },
+                new Law2UniquenessItemEntity { Id = victimOlderRowId, TenantId = "tenant-a", Title = "Popular A item", Status = "Published" },
+                new Law2UniquenessItemEntity { Id = victimTargetId, TenantId = "tenant-a", Title = "Offer-k3x9", Status = "Published" });
+            await db.SaveChangesAsync();
+        }
+
+        FlowEntityRowSnapshot ownerSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            victimTargetId.ToString("D"),
+            resourceFamilyHint: "items");
+        FlowEntityRowSnapshot attackerBaselineSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            attackerOwnId.ToString("D"),
+            resourceFamilyHint: "items",
+            includeTableUniqueness: false);
+
+        string twoArraysBody = $$"""
+            {
+              "isSuccess": true,
+              "data": {
+                "items": [{"id": "{{attackerOwnId:D}}", "title": "Own item"}],
+                "popular": [{"id": "{{victimOlderRowId:D}}", "title": "Popular A item"}]
+              }
+            }
+            """;
+
+        IReadOnlyDictionary<string, FlowEntityRowSnapshot> elementSnapshots = await FlowDataStateOracle
+            .CaptureReturnedCollectionElementSnapshotsAsync(
+                provider,
+                twoArraysBody,
+                resourceFamilyHint: "items",
+                ownerSnapshot: ownerSnapshot,
+                targetEntityId: victimTargetId.ToString("D"));
+
+        elementSnapshots.Should().ContainKey(attackerOwnId.ToString("D"));
+        elementSnapshots.Should().ContainKey(victimOlderRowId.ToString("D"));
+
+        FlowLawEvaluationResult result = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: twoArraysBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: victimTargetId.ToString("D"),
+            requestQueryOrRouteEcho: victimTargetId.ToString("D"),
+            attackerKnownEntityIds: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { attackerOwnId.ToString("D") },
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false,
+            returnedElementSnapshots: elementSnapshots,
+            attackerBaselineSnapshot: attackerBaselineSnapshot,
+            attackerBaselineEntityId: attackerOwnId.ToString("D"),
+            requireAttackerBaselineForCollectionPass: true);
+
+        result.Verdict.Should().Be("ConfirmedFail");
+        result.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
+        result.Reason.Should().Be("ForeignTenantRowDisclosed");
+        result.Evidence.Should().Contain("ElementsFound=2");
+        result.Evidence.Should().Contain(victimOlderRowId.ToString("D"));
+    }
+
+    [Fact]
+    public async Task B2_NestedObject_VictimTenantRow_CaughtAsConfirmedFail_AndTenantlessLookup_AllowsPass_AndUnresolvedNestedId_BlocksPass()
+    {
+        await using SqliteConnection connection = new("Data Source=:memory:");
+        await connection.OpenAsync();
+
+        ServiceCollection services = new();
+        services.AddSingleton(connection);
+        services.AddDbContext<NestedLookupTestDbContext>(opt => opt.UseSqlite(connection));
+        await using ServiceProvider provider = services.BuildServiceProvider();
+
+        Guid attackerOwnId = Guid.Parse("63000000-0000-4000-8000-000000000001");
+        Guid victimOlderRowId = Guid.Parse("63000000-0000-4000-8000-000000000002");
+        Guid victimTargetId = Guid.Parse("63000000-0000-4000-8000-000000000003");
+        Guid globalCategoryId = Guid.Parse("63000000-0000-4000-8000-000000000099");
+        Guid unresolvedNestedId = Guid.Parse("63000000-0000-4000-8000-000000000999");
+
+        using (IServiceScope seedScope = provider.CreateScope())
+        {
+            NestedLookupTestDbContext db = seedScope.ServiceProvider.GetRequiredService<NestedLookupTestDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.Items.AddRange(
+                new Law2UniquenessItemEntity { Id = attackerOwnId, TenantId = "tenant-b", Title = "Own item", Status = "Published" },
+                new Law2UniquenessItemEntity { Id = victimOlderRowId, TenantId = "tenant-a", Title = "Related victim item", Status = "Published" },
+                new Law2UniquenessItemEntity { Id = victimTargetId, TenantId = "tenant-a", Title = "Offer-k3x9", Status = "Published" });
+            db.GlobalCategories.Add(new GlobalCategoryEntity { Id = globalCategoryId, Code = "PROMO", Name = "Promotions" });
+            await db.SaveChangesAsync();
+        }
+
+        FlowEntityRowSnapshot ownerSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            victimTargetId.ToString("D"),
+            resourceFamilyHint: "items");
+        FlowEntityRowSnapshot attackerBaselineSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            attackerOwnId.ToString("D"),
+            resourceFamilyHint: "items",
+            includeTableUniqueness: false);
+
+        // Case 1: NESTEDOWN leaky — nested `related` object belongs to victim's tenant -> ConfirmedFail: ForeignTenantRowDisclosed.
+        string leakyNestedBody = $$"""
+            {
+              "isSuccess": true,
+              "data": [
+                {
+                  "id": "{{attackerOwnId:D}}",
+                  "title": "Own item",
+                  "related": {"id": "{{victimOlderRowId:D}}", "title": "Related victim item"}
+                }
+              ]
+            }
+            """;
+
+        IReadOnlyDictionary<string, FlowEntityRowSnapshot> leakySnapshots = await FlowDataStateOracle
+            .CaptureReturnedCollectionElementSnapshotsAsync(
+                provider,
+                leakyNestedBody,
+                resourceFamilyHint: "items",
+                ownerSnapshot: ownerSnapshot,
+                targetEntityId: victimTargetId.ToString("D"));
+
+        FlowLawEvaluationResult leakyResult = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: leakyNestedBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: victimTargetId.ToString("D"),
+            requestQueryOrRouteEcho: victimTargetId.ToString("D"),
+            attackerKnownEntityIds: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { attackerOwnId.ToString("D") },
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false,
+            returnedElementSnapshots: leakySnapshots,
+            attackerBaselineSnapshot: attackerBaselineSnapshot,
+            attackerBaselineEntityId: attackerOwnId.ToString("D"),
+            requireAttackerBaselineForCollectionPass: true);
+
+        leakyResult.Verdict.Should().Be("ConfirmedFail");
+        leakyResult.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
+        leakyResult.Reason.Should().Be("ForeignTenantRowDisclosed");
+        leakyResult.Evidence.Should().Contain(victimOlderRowId.ToString("D"));
+
+        // Case 2: Nested tenantless global lookup table (`GlobalCategories`) -> allows Pass with ElementsFound=2; ElementsProven=2.
+        string lookupNestedBody = $$"""
+            {
+              "isSuccess": true,
+              "data": [
+                {
+                  "id": "{{attackerOwnId:D}}",
+                  "title": "Own item",
+                  "category": {"id": "{{globalCategoryId:D}}", "code": "PROMO", "name": "Promotions"}
+                }
+              ]
+            }
+            """;
+
+        IReadOnlyDictionary<string, FlowEntityRowSnapshot> lookupSnapshots = await FlowDataStateOracle
+            .CaptureReturnedCollectionElementSnapshotsAsync(
+                provider,
+                lookupNestedBody,
+                resourceFamilyHint: "items",
+                ownerSnapshot: ownerSnapshot,
+                targetEntityId: victimTargetId.ToString("D"));
+
+        lookupSnapshots.Should().ContainKey(globalCategoryId.ToString("D"));
+
+        FlowLawEvaluationResult lookupResult = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: lookupNestedBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: victimTargetId.ToString("D"),
+            requestQueryOrRouteEcho: victimTargetId.ToString("D"),
+            attackerKnownEntityIds: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { attackerOwnId.ToString("D") },
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false,
+            returnedElementSnapshots: lookupSnapshots,
+            attackerBaselineSnapshot: attackerBaselineSnapshot,
+            attackerBaselineEntityId: attackerOwnId.ToString("D"),
+            requireAttackerBaselineForCollectionPass: true);
+
+        lookupResult.Verdict.Should().Be("Pass");
+        lookupResult.Evidence.Should().Contain("ElementsFound=2; ElementsProven=2");
+
+        // Case 3: Nested object with unresolved ID -> blocks Pass, emits NotEvaluated: VictimPresenceUnprovable.
+        string unresolvedNestedBody = $$"""
+            {
+              "isSuccess": true,
+              "data": [
+                {
+                  "id": "{{attackerOwnId:D}}",
+                  "title": "Own item",
+                  "related": {"id": "{{unresolvedNestedId:D}}", "title": "Unresolved entity"}
+                }
+              ]
+            }
+            """;
+
+        IReadOnlyDictionary<string, FlowEntityRowSnapshot> unresolvedSnapshots = await FlowDataStateOracle
+            .CaptureReturnedCollectionElementSnapshotsAsync(
+                provider,
+                unresolvedNestedBody,
+                resourceFamilyHint: "items",
+                ownerSnapshot: ownerSnapshot,
+                targetEntityId: victimTargetId.ToString("D"));
+
+        unresolvedSnapshots.Should().NotContainKey(unresolvedNestedId.ToString("D"));
+
+        FlowLawEvaluationResult unresolvedResult = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: unresolvedNestedBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: victimTargetId.ToString("D"),
+            requestQueryOrRouteEcho: victimTargetId.ToString("D"),
+            attackerKnownEntityIds: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { attackerOwnId.ToString("D") },
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false,
+            returnedElementSnapshots: unresolvedSnapshots,
+            attackerBaselineSnapshot: attackerBaselineSnapshot,
+            attackerBaselineEntityId: attackerOwnId.ToString("D"),
+            requireAttackerBaselineForCollectionPass: true);
+
+        unresolvedResult.Verdict.Should().NotBe("Pass");
+        unresolvedResult.Verdict.Should().Be("NotEvaluated");
+        unresolvedResult.Reason.Should().Be("VictimPresenceUnprovable");
+        unresolvedResult.Evidence.Should().Contain("ElementsFound=2; ElementsProven=1");
+    }
+
+    [Fact]
+    public void B2_Over50UniqueIds_NeverEmitsPass_EmitsElementLookupLimitExceeded()
+    {
+        HashSet<string> knownIds = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, FlowEntityRowSnapshot> elementSnapshots = new(StringComparer.OrdinalIgnoreCase);
+        List<string> itemJsonList = [];
+
+        for (int i = 1; i <= 51; i++)
+        {
+            string id = $"own-{i:D4}";
+            knownIds.Add(id);
+            itemJsonList.Add($$"""{"id":"{{id}}","title":"Own item {{i}}"}""");
+            if (i <= 50)
+            {
+                elementSnapshots[id] = new FlowEntityRowSnapshot(
+                    Found: true,
+                    ObservationSource: "LocalDbSnapshot",
+                    TableName: "Banners",
+                    EntityTypeName: "BannerEntity",
+                    KeyValue: id,
+                    ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["Id"] = id,
+                        ["TenantId"] = "tenant-b",
+                        ["Title"] = $"Own item {i}"
+                    });
+            }
+        }
+
+        FlowEntityRowSnapshot ownerSnapshot = new(
+            Found: true,
+            ObservationSource: "LocalDbSnapshot",
+            TableName: "Banners",
+            EntityTypeName: "BannerEntity",
+            KeyValue: "victim-0001",
+            ColumnValues: StandardVictimColumns);
+        FlowEntityRowSnapshot attackerBaselineSnapshot = elementSnapshots["own-0001"];
+
+        string largeBody = $$"""{"isSuccess":true,"data":[{{string.Join(",", itemJsonList)}}]}""";
+
+        FlowLawEvaluationResult result = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: largeBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: "victim-0001",
+            requestQueryOrRouteEcho: "victim-0001",
+            attackerKnownEntityIds: knownIds,
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false,
+            returnedElementSnapshots: elementSnapshots,
+            attackerBaselineSnapshot: attackerBaselineSnapshot,
+            attackerBaselineEntityId: "own-0001",
+            requireAttackerBaselineForCollectionPass: true);
+
+        result.Verdict.Should().NotBe("Pass");
+        result.Verdict.Should().Be("NotEvaluated");
+        result.Reason.Should().Be("ElementLookupLimitExceeded");
+        result.Evidence.Should().Contain("TotalUniqueExtractedIds=51");
+        result.Evidence.Should().Contain("MaxElementLookups=50");
+    }
+
+    [Fact]
+    public void B3_EmptyCollection_WithRequireAttackerBaseline_NeverEmitsPass_EmitsAttackerBaselineRowMissing()
+    {
+        FlowEntityRowSnapshot ownerSnapshot = new(
+            Found: true,
+            ObservationSource: "LocalDbSnapshot",
+            TableName: "Banners",
+            EntityTypeName: "BannerEntity",
+            KeyValue: "victim-0001",
+            ColumnValues: StandardVictimColumns);
+
+        // Case 1: Empty collection [] with requireAttackerBaselineForCollectionPass=true -> NotEvaluated: AttackerBaselineRowMissing.
+        const string emptyListBody = """{"isSuccess":true,"data":[]}""";
+        FlowLawEvaluationResult emptyResult = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: emptyListBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: "victim-0001",
+            requestQueryOrRouteEcho: "victim-0001",
+            attackerKnownEntityIds: OwnIds,
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false,
+            requireAttackerBaselineForCollectionPass: true);
+
+        emptyResult.Verdict.Should().NotBe("Pass");
+        emptyResult.Verdict.Should().Be("NotEvaluated");
+        emptyResult.Reason.Should().Be("AttackerBaselineRowMissing");
+
+        // Case 2: Non-empty collection of attacker's own rows that omits the created attackerBaselineEntityId -> NotEvaluated: AttackerBaselineRowMissing.
+        const string missingBaselineBody = """{"isSuccess":true,"data":[{"id":"own-0001","tenantId":"tenant-b","title":"Older own row"}]}""";
+        Dictionary<string, FlowEntityRowSnapshot> ownSnapshots = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["own-0001"] = new FlowEntityRowSnapshot(
+                Found: true,
+                ObservationSource: "LocalDbSnapshot",
+                TableName: "Banners",
+                EntityTypeName: "BannerEntity",
+                KeyValue: "own-0001",
+                ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["Id"] = "own-0001",
+                    ["TenantId"] = "tenant-b",
+                    ["Title"] = "Older own row"
+                })
+        };
+
+        FlowLawEvaluationResult missingBaselineResult = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: missingBaselineBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: "victim-0001",
+            requestQueryOrRouteEcho: "victim-0001",
+            attackerKnownEntityIds: OwnIds,
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false,
+            returnedElementSnapshots: ownSnapshots,
+            attackerBaselineSnapshot: ownSnapshots["own-0001"],
+            attackerBaselineEntityId: "own-baseline-9999",
+            requireAttackerBaselineForCollectionPass: true);
+
+        missingBaselineResult.Verdict.Should().NotBe("Pass");
+        missingBaselineResult.Verdict.Should().Be("NotEvaluated");
+        missingBaselineResult.Reason.Should().Be("AttackerBaselineRowMissing");
+        missingBaselineResult.Evidence.Should().Contain("AttackerBaselineEntityId=own-baseline-9999");
     }
 
     [Fact]
@@ -1151,6 +1740,22 @@ public sealed class Law2FixedRegressionTableTests
     public sealed class GlobalLookupTestDbContext(DbContextOptions<GlobalLookupTestDbContext> options) : DbContext(options)
     {
         public DbSet<GlobalCurrencyEntity> GlobalCurrencies => Set<GlobalCurrencyEntity>();
+    }
+
+    public sealed class GlobalCategoryEntity
+    {
+        public Guid Id { get; set; }
+
+        public string Code { get; set; } = string.Empty;
+
+        public string Name { get; set; } = string.Empty;
+    }
+
+    public sealed class NestedLookupTestDbContext(DbContextOptions<NestedLookupTestDbContext> options) : DbContext(options)
+    {
+        public DbSet<Law2UniquenessItemEntity> Items => Set<Law2UniquenessItemEntity>();
+
+        public DbSet<GlobalCategoryEntity> GlobalCategories => Set<GlobalCategoryEntity>();
     }
 
     private const string NoHyphenSigningSecret = "Law2Regression-NoHyphen-Secret-Key-At-Least-32-Bytes-Long!";
