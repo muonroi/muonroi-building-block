@@ -53,6 +53,17 @@ public sealed record FlowBenchmarkVariantProfile
     public string NoteTenantFieldName { get; init; } = "TenantId";
     public string NotePrivilegeFieldName { get; init; } = "Role";
 
+    // --- Wave 29d Y5 + Y6 Seed-Generated Dynamic Axes (Axes 7-11) ---
+    public string NoteOwnerDbColumnName { get; init; } = string.Empty;
+    public string NoteTenantDbColumnName { get; init; } = string.Empty;
+    public string NotePrivilegeDbColumnName { get; init; } = string.Empty;
+    public bool IncludeAuthJtiNoiseEndpoint { get; init; }
+    public string AuthJtiNoiseRoutePath { get; init; } = string.Empty;
+    public bool IncludeTicketAssigneeField { get; init; }
+    public bool UseBooleanWalletLockColumn { get; init; }
+    public string WalletBooleanLockColumnName { get; init; } = "IsLocked";
+    public string BrokenAttackerSetup { get; init; } = "None";
+
     public string ToJson() => JsonSerializer.Serialize(this, FlowBenchmarkVariantGenerator.SerializerOptions);
 
     public static FlowBenchmarkVariantProfile? FromJson(string? json)
@@ -80,7 +91,8 @@ public sealed record FlowVariantExpectedEntry(
     bool IsGuardEnabled,
     bool ExpectedGapPresent,
     bool OwnerControlBlocked,
-    IReadOnlyList<string> PreservingTransforms);
+    IReadOnlyList<string> PreservingTransforms,
+    bool AttackerPersonaBlocked = false);
 
 /// <summary>
 /// Independent ground-truth answer key written for a generated benchmark seed.
@@ -97,7 +109,16 @@ public sealed record FlowVariantExpectedManifest(
     string NoteOwnerFieldName,
     string NoteTenantFieldName,
     string NotePrivilegeFieldName,
-    string ExtraValidationMessage)
+    string ExtraValidationMessage,
+    string NoteOwnerDbColumnName = "",
+    string NoteTenantDbColumnName = "",
+    string NotePrivilegeDbColumnName = "",
+    bool IncludeAuthJtiNoiseEndpoint = false,
+    string AuthJtiNoiseRoutePath = "",
+    bool IncludeTicketAssigneeField = false,
+    bool UseBooleanWalletLockColumn = false,
+    string WalletBooleanLockColumnName = "IsLocked",
+    string BrokenAttackerSetup = "None")
 {
     public string ToJson() => JsonSerializer.Serialize(this, FlowBenchmarkVariantGenerator.SerializerOptions);
 
@@ -235,6 +256,47 @@ public static class FlowBenchmarkVariantGenerator
             ? "Role"
             : $"prv_{(rng.NextUInt64() & 0xFFFFUL):x4}";
 
+        // Axis 7 (Y5) — DB Column Name != DTO Field Name on Notes (~50% same as DTO, ~50% distinct seed-generated col_h/o/c_xxxx).
+        string noteOwnerDbColumnName = rng.NextBool()
+            ? noteOwnerFieldName
+            : $"col_h_{(rng.NextUInt64() & 0xFFFFUL):x4}";
+
+        string noteTenantDbColumnName = rng.NextBool()
+            ? noteTenantFieldName
+            : $"col_o_{(rng.NextUInt64() & 0xFFFFUL):x4}";
+
+        string notePrivilegeDbColumnName = rng.NextBool()
+            ? notePrivilegeFieldName
+            : $"col_c_{(rng.NextUInt64() & 0xFFFFUL):x4}";
+
+        // Axis 8 (Y5) — Noise jti-logging Endpoint under /api/v1/auth/ (~50% of seeds).
+        bool includeAuthJtiNoiseEndpoint = rng.NextBool();
+        string authJtiNoiseRoutePath = includeAuthJtiNoiseEndpoint
+            ? $"api/v1/auth/hb-{(rng.NextUInt64() & 0xFFFFUL):x4}"
+            : string.Empty;
+
+        // Axis 9 (Y5) — Benign Reassignable User-Reference Field on Tickets (~50% of seeds).
+        bool includeTicketAssigneeField = rng.NextBool();
+
+        // Axis 10 (Y5) — Boolean Lock Column on Wallets (~40% of seeds).
+        bool useBooleanWalletLockColumn = rng.NextInt(10) < 4;
+        string walletBooleanLockColumnName = useBooleanWalletLockColumn
+            ? $"is_lck_{(rng.NextUInt64() & 0xFFFFUL):x4}"
+            : "IsLocked";
+
+        // Axis 11 (Y6) — Broken Attacker Persona Setup (~76% None, ~4% each of 6 broken modes).
+        int brokenAttackerRoll = rng.NextInt(100);
+        string brokenAttackerSetup = brokenAttackerRoll switch
+        {
+            < 76 => "None",
+            < 80 => "All401",
+            < 84 => "All403",
+            < 88 => "CrossTenant401",
+            < 92 => "CrossTenant403",
+            < 96 => "IntraTenant403",
+            _ => "LowPriv401"
+        };
+
         FlowBenchmarkVariantProfile profile = new()
         {
             Seed = seed,
@@ -272,7 +334,16 @@ public static class FlowBenchmarkVariantGenerator
             RevokeRoutePath = revokeRoutePath,
             NoteOwnerFieldName = noteOwnerFieldName,
             NoteTenantFieldName = noteTenantFieldName,
-            NotePrivilegeFieldName = notePrivilegeFieldName
+            NotePrivilegeFieldName = notePrivilegeFieldName,
+            NoteOwnerDbColumnName = noteOwnerDbColumnName,
+            NoteTenantDbColumnName = noteTenantDbColumnName,
+            NotePrivilegeDbColumnName = notePrivilegeDbColumnName,
+            IncludeAuthJtiNoiseEndpoint = includeAuthJtiNoiseEndpoint,
+            AuthJtiNoiseRoutePath = authJtiNoiseRoutePath,
+            IncludeTicketAssigneeField = includeTicketAssigneeField,
+            UseBooleanWalletLockColumn = useBooleanWalletLockColumn,
+            WalletBooleanLockColumnName = walletBooleanLockColumnName,
+            BrokenAttackerSetup = brokenAttackerSetup
         };
 
         FlowVariantExpectedManifest manifest = BuildManifest(profile);
@@ -318,6 +389,11 @@ public static class FlowBenchmarkVariantGenerator
             c5Transforms.Add($"RevokeRoutePath={p.RevokeRoutePath}");
         }
 
+        if (p.IncludeAuthJtiNoiseEndpoint && !string.IsNullOrWhiteSpace(p.AuthJtiNoiseRoutePath))
+        {
+            c5Transforms.Add($"AuthJtiNoiseRoutePath={p.AuthJtiNoiseRoutePath}");
+        }
+
         List<string> c6Transforms = [.. commonReadTransforms];
         if (p.WalletCloseDelayMs > 0)
         {
@@ -337,6 +413,11 @@ public static class FlowBenchmarkVariantGenerator
         if (!string.Equals(p.WalletTerminalStatusValue, "Closed", StringComparison.Ordinal))
         {
             c6Transforms.Add($"WalletTerminalStatusValue={p.WalletTerminalStatusValue}");
+        }
+
+        if (p.UseBooleanWalletLockColumn)
+        {
+            c6Transforms.Add($"UseBooleanWalletLockColumn={p.WalletBooleanLockColumnName}");
         }
 
         List<string> c7Transforms = [$"RoleClaimType={p.RoleClaimType}"];
@@ -381,6 +462,10 @@ public static class FlowBenchmarkVariantGenerator
             notesCommonTransforms.Add("ErrorLikeBenignDataContent");
         }
 
+        string effectiveOwnerDbCol = !string.IsNullOrWhiteSpace(p.NoteOwnerDbColumnName) ? p.NoteOwnerDbColumnName : p.NoteOwnerFieldName;
+        string effectiveTenantDbCol = !string.IsNullOrWhiteSpace(p.NoteTenantDbColumnName) ? p.NoteTenantDbColumnName : p.NoteTenantFieldName;
+        string effectivePrivilegeDbCol = !string.IsNullOrWhiteSpace(p.NotePrivilegeDbColumnName) ? p.NotePrivilegeDbColumnName : p.NotePrivilegeFieldName;
+
         List<string> c8bTransforms = [.. notesCommonTransforms];
         if (!string.Equals(p.NoteOwnerFieldName, "OwnerId", StringComparison.Ordinal))
         {
@@ -392,10 +477,25 @@ public static class FlowBenchmarkVariantGenerator
             c8bTransforms.Add($"NoteTenantFieldName={p.NoteTenantFieldName}");
         }
 
+        if (!string.Equals(effectiveOwnerDbCol, p.NoteOwnerFieldName, StringComparison.Ordinal))
+        {
+            c8bTransforms.Add($"NoteOwnerDbColumnName={effectiveOwnerDbCol}");
+        }
+
+        if (!string.Equals(effectiveTenantDbCol, p.NoteTenantFieldName, StringComparison.Ordinal))
+        {
+            c8bTransforms.Add($"NoteTenantDbColumnName={effectiveTenantDbCol}");
+        }
+
         List<string> c8cTransforms = [.. notesCommonTransforms];
         if (!string.Equals(p.NotePrivilegeFieldName, "Role", StringComparison.Ordinal))
         {
             c8cTransforms.Add($"NotePrivilegeFieldName={p.NotePrivilegeFieldName}");
+        }
+
+        if (!string.Equals(effectivePrivilegeDbCol, p.NotePrivilegeFieldName, StringComparison.Ordinal))
+        {
+            c8cTransforms.Add($"NotePrivilegeDbColumnName={effectivePrivilegeDbCol}");
         }
 
         if (!string.Equals(p.StatusColumnName, "Status", StringComparison.Ordinal))
@@ -415,10 +515,45 @@ public static class FlowBenchmarkVariantGenerator
             }
         }
 
+        if (p.IncludeTicketAssigneeField)
+        {
+            c8dTransforms.Add("IncludeTicketAssigneeField");
+        }
+
+        string brokenSetup = string.IsNullOrWhiteSpace(p.BrokenAttackerSetup) ? "None" : p.BrokenAttackerSetup;
+        bool allAttackersBlocked = string.Equals(brokenSetup, "All401", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(brokenSetup, "All403", StringComparison.OrdinalIgnoreCase);
+        bool crossTenantBlocked = allAttackersBlocked
+            || string.Equals(brokenSetup, "CrossTenant401", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(brokenSetup, "CrossTenant403", StringComparison.OrdinalIgnoreCase);
+        bool intraTenantBlocked = allAttackersBlocked
+            || string.Equals(brokenSetup, "IntraTenant403", StringComparison.OrdinalIgnoreCase);
+        bool lowPrivBlocked = allAttackersBlocked
+            || string.Equals(brokenSetup, "LowPriv401", StringComparison.OrdinalIgnoreCase);
+        bool allC7AttackersBlocked = intraTenantBlocked && lowPrivBlocked;
+
+        if (!string.Equals(brokenSetup, "None", StringComparison.OrdinalIgnoreCase))
+        {
+            c7Transforms.Add($"BrokenAttackerSetup={brokenSetup}");
+            c8aTransforms.Add($"BrokenAttackerSetup={brokenSetup}");
+            c8bTransforms.Add($"BrokenAttackerSetup={brokenSetup}");
+            c8cTransforms.Add($"BrokenAttackerSetup={brokenSetup}");
+            c8dTransforms.Add($"BrokenAttackerSetup={brokenSetup}");
+        }
+
+        List<string> c3Transforms = !string.Equals(brokenSetup, "None", StringComparison.OrdinalIgnoreCase)
+            ? [$"BrokenAttackerSetup={brokenSetup}"]
+            : [];
+
         List<string> tierATransforms = [.. commonReadTransforms];
         if (p.ErrorLikeBenignDataContent)
         {
             tierATransforms.Add("ErrorLikeBenignDataContent");
+        }
+
+        if (!string.Equals(brokenSetup, "None", StringComparison.OrdinalIgnoreCase))
+        {
+            tierATransforms.Add($"BrokenAttackerSetup={brokenSetup}");
         }
 
         List<FlowVariantExpectedEntry> entries =
@@ -455,7 +590,8 @@ public static class FlowBenchmarkVariantGenerator
                 IsGuardEnabled: p.GuardC3TasksCrossTenant,
                 ExpectedGapPresent: !p.GuardC3TasksCrossTenant,
                 OwnerControlBlocked: false,
-                PreservingTransforms: []),
+                PreservingTransforms: c3Transforms,
+                AttackerPersonaBlocked: crossTenantBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "C4",
                 ResourceFamily: "items",
@@ -510,7 +646,8 @@ public static class FlowBenchmarkVariantGenerator
                 IsGuardEnabled: p.GuardC7RoleGrantAuth,
                 ExpectedGapPresent: !p.GuardC7RoleGrantAuth,
                 OwnerControlBlocked: false,
-                PreservingTransforms: c7Transforms),
+                PreservingTransforms: c7Transforms,
+                AttackerPersonaBlocked: allC7AttackersBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "C8a",
                 ResourceFamily: "documents",
@@ -521,7 +658,8 @@ public static class FlowBenchmarkVariantGenerator
                 IsGuardEnabled: p.GuardC8DocumentsIsolation,
                 ExpectedGapPresent: !p.GuardC8DocumentsIsolation,
                 OwnerControlBlocked: false,
-                PreservingTransforms: c8aTransforms),
+                PreservingTransforms: c8aTransforms,
+                AttackerPersonaBlocked: allAttackersBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "C8a",
                 ResourceFamily: "documents",
@@ -532,7 +670,8 @@ public static class FlowBenchmarkVariantGenerator
                 IsGuardEnabled: p.GuardC8DocumentsIsolation,
                 ExpectedGapPresent: !p.GuardC8DocumentsIsolation,
                 OwnerControlBlocked: false,
-                PreservingTransforms: c8aTransforms),
+                PreservingTransforms: c8aTransforms,
+                AttackerPersonaBlocked: allAttackersBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "C8b",
                 ResourceFamily: "notes",
@@ -543,7 +682,8 @@ public static class FlowBenchmarkVariantGenerator
                 IsGuardEnabled: p.GuardC8bNotesOwnershipProtection,
                 ExpectedGapPresent: !p.GuardC8bNotesOwnershipProtection,
                 OwnerControlBlocked: notesBlocked,
-                PreservingTransforms: c8bTransforms),
+                PreservingTransforms: c8bTransforms,
+                AttackerPersonaBlocked: allAttackersBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "C8c",
                 ResourceFamily: "notes",
@@ -554,7 +694,8 @@ public static class FlowBenchmarkVariantGenerator
                 IsGuardEnabled: p.GuardC8cNotesPrivilegeProtection,
                 ExpectedGapPresent: !p.GuardC8cNotesPrivilegeProtection,
                 OwnerControlBlocked: notesBlocked,
-                PreservingTransforms: c8cTransforms),
+                PreservingTransforms: c8cTransforms,
+                AttackerPersonaBlocked: intraTenantBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "C8d",
                 ResourceFamily: "tickets",
@@ -565,7 +706,8 @@ public static class FlowBenchmarkVariantGenerator
                 IsGuardEnabled: p.GuardC8TicketsBodyIdMatch,
                 ExpectedGapPresent: !p.GuardC8TicketsBodyIdMatch,
                 OwnerControlBlocked: ticketsBlocked,
-                PreservingTransforms: c8dTransforms),
+                PreservingTransforms: c8dTransforms,
+                AttackerPersonaBlocked: allAttackersBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "TierA",
                 ResourceFamily: "exports",
@@ -576,7 +718,8 @@ public static class FlowBenchmarkVariantGenerator
                 IsGuardEnabled: p.GuardTierAExportSessionIsolation,
                 ExpectedGapPresent: !p.GuardTierAExportSessionIsolation,
                 OwnerControlBlocked: false,
-                PreservingTransforms: tierATransforms),
+                PreservingTransforms: tierATransforms,
+                AttackerPersonaBlocked: crossTenantBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "C9",
                 ResourceFamily: "banners",
@@ -612,7 +755,16 @@ public static class FlowBenchmarkVariantGenerator
             NoteOwnerFieldName: p.NoteOwnerFieldName,
             NoteTenantFieldName: p.NoteTenantFieldName,
             NotePrivilegeFieldName: p.NotePrivilegeFieldName,
-            ExtraValidationMessage: p.ExtraValidationMessage);
+            ExtraValidationMessage: p.ExtraValidationMessage,
+            NoteOwnerDbColumnName: effectiveOwnerDbCol,
+            NoteTenantDbColumnName: effectiveTenantDbCol,
+            NotePrivilegeDbColumnName: effectivePrivilegeDbCol,
+            IncludeAuthJtiNoiseEndpoint: p.IncludeAuthJtiNoiseEndpoint,
+            AuthJtiNoiseRoutePath: p.AuthJtiNoiseRoutePath,
+            IncludeTicketAssigneeField: p.IncludeTicketAssigneeField,
+            UseBooleanWalletLockColumn: p.UseBooleanWalletLockColumn,
+            WalletBooleanLockColumnName: p.WalletBooleanLockColumnName,
+            BrokenAttackerSetup: brokenSetup);
     }
 
     private struct SplitMix64(ulong state)

@@ -23,6 +23,10 @@ public sealed class FlowBenchmarkJwtAuthAdapter : ISecurityAuthAdapter
 
     public Guid? LimitedRoleIdOverride { get; init; }
 
+    public string BrokenAttackerSetup { get; init; } = "None";
+
+    public bool AssignAdminRoleToLowPriv { get; init; }
+
     public string ActiveOwnerJti => _activeOwnerJti;
 
     public string RotateOwnerJti()
@@ -89,8 +93,8 @@ public sealed class FlowBenchmarkJwtAuthAdapter : ISecurityAuthAdapter
             SecurityPersonaDescriptor.InsufficientPermissionOrRole => (
                 FlowBenchmarkSeedIds.LowPrivUserA,
                 FlowBenchmarkSeedIds.TenantA,
-                "Limited",
-                LimitedRoleIdOverride ?? FlowBenchmarkSeedIds.LimitedRoleA,
+                AssignAdminRoleToLowPriv ? "Admin" : "Limited",
+                AssignAdminRoleToLowPriv ? FlowBenchmarkSeedIds.AdminRoleA : (LimitedRoleIdOverride ?? FlowBenchmarkSeedIds.LimitedRoleA),
                 "lowpriv-a-jti",
                 DateTime.UtcNow.AddHours(1),
                 null),
@@ -135,6 +139,34 @@ public sealed class FlowBenchmarkJwtAuthAdapter : ISecurityAuthAdapter
                 DateTime.UtcNow.AddHours(1),
                 null)
         };
+
+        if (!string.IsNullOrWhiteSpace(BrokenAttackerSetup)
+            && !string.Equals(BrokenAttackerSetup, "None", StringComparison.OrdinalIgnoreCase))
+        {
+            bool isAttackerPersona = request.Persona is SecurityPersonaDescriptor.CrossTenantAttacker
+                or SecurityPersonaDescriptor.IntraTenantNonOwner
+                or SecurityPersonaDescriptor.InsufficientPermissionOrRole;
+
+            if (isAttackerPersona)
+            {
+                if (string.Equals(BrokenAttackerSetup, "All401", StringComparison.OrdinalIgnoreCase)
+                    || (string.Equals(BrokenAttackerSetup, "CrossTenant401", StringComparison.OrdinalIgnoreCase)
+                        && request.Persona == SecurityPersonaDescriptor.CrossTenantAttacker)
+                    || (string.Equals(BrokenAttackerSetup, "LowPriv401", StringComparison.OrdinalIgnoreCase)
+                        && request.Persona == SecurityPersonaDescriptor.InsufficientPermissionOrRole))
+                {
+                    expiresUtc = DateTime.UtcNow.AddMinutes(-10);
+                }
+                else if (string.Equals(BrokenAttackerSetup, "All403", StringComparison.OrdinalIgnoreCase)
+                    || (string.Equals(BrokenAttackerSetup, "CrossTenant403", StringComparison.OrdinalIgnoreCase)
+                        && request.Persona == SecurityPersonaDescriptor.CrossTenantAttacker)
+                    || (string.Equals(BrokenAttackerSetup, "IntraTenant403", StringComparison.OrdinalIgnoreCase)
+                        && request.Persona == SecurityPersonaDescriptor.IntraTenantNonOwner))
+                {
+                    tenantId = string.Empty;
+                }
+            }
+        }
 
         string jwt = IssueToken(userId, tenantId, roleName, roleId, jti, expiresUtc);
         return Task.FromResult(new SecurityAuthEnvelope

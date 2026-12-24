@@ -972,7 +972,11 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     {
         if (_sqliteConnection is null)
         {
-            _sqliteConnection = new SqliteConnection("DataSource=:memory:");
+            // Use a unique named shared-cache in-memory SQLite database so each scoped DbContext
+            // opens its own thread-safe SqliteConnection while sharing the same schema and data
+            // for the lifetime of this factory (anchored by the keep-alive _sqliteConnection).
+            string connectionString = $"Data Source=msec_{Guid.NewGuid():N};Mode=Memory;Cache=Shared;Default Timeout=30";
+            _sqliteConnection = new SqliteConnection(connectionString);
             _sqliteConnection.Open();
         }
     }
@@ -2147,9 +2151,10 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
             if (genericHelper is not null)
             {
+                string sqliteConnectionString = _sqliteConnection.ConnectionString;
                 foreach (Type ctxType in dbContextTypes)
                 {
-                    genericHelper.MakeGenericMethod(ctxType).Invoke(null, [services, _sqliteConnection]);
+                    genericHelper.MakeGenericMethod(ctxType).Invoke(null, [services, sqliteConnectionString]);
                 }
             }
         }
@@ -2157,15 +2162,17 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
     private static void ReplaceDbContextWithSqlite<TDbContext>(
         IServiceCollection services,
-        SqliteConnection sharedConnection)
+        string connectionString)
         where TDbContext : DbContext
     {
         RemoveExistingDbContextOptions<TDbContext>(services);
+        services.TryAddScoped(_ => new ScopedSqliteConnectionHolder(connectionString));
 
         services.AddScoped<DbContextOptions<TDbContext>>(sp =>
         {
+            ScopedSqliteConnectionHolder holder = sp.GetRequiredService<ScopedSqliteConnectionHolder>();
             DbContextOptionsBuilder<TDbContext> builder = new();
-            builder.UseSqlite(sharedConnection);
+            builder.UseSqlite(holder.Connection);
             IInterceptor[] interceptors = sp.GetServices<IInterceptor>().ToArray();
             if (interceptors.Length > 0)
             {
@@ -2177,6 +2184,21 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
         services.AddScoped<DbContextOptions>(sp => sp.GetRequiredService<DbContextOptions<TDbContext>>());
         services.TryAddScoped<TDbContext>();
+    }
+
+    private sealed class ScopedSqliteConnectionHolder : IDisposable, IAsyncDisposable
+    {
+        public SqliteConnection Connection { get; }
+
+        public ScopedSqliteConnectionHolder(string connectionString)
+        {
+            Connection = new SqliteConnection(connectionString);
+            Connection.Open();
+        }
+
+        public void Dispose() => Connection.Dispose();
+
+        public ValueTask DisposeAsync() => Connection.DisposeAsync();
     }
 
     private static void ReplaceDbContextWithContainerProvider<TDbContext>(

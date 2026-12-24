@@ -489,6 +489,14 @@ public sealed class MuonroiSecurityTestOptions
         new Dictionary<string, IReadOnlySet<string>>(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// Gets or sets explicitly declared mutable user-reference or tenant-reference column/property names keyed by
+    /// resource family (case-insensitive) that are legitimately reassignable (for example an assignee or reviewer field)
+    /// and must be evaluated as <c>Pass: DeclaredMutableUserReferenceField</c> during C8b ownership hijack checks.
+    /// </summary>
+    public IDictionary<string, IReadOnlySet<string>> DeclaredMutableUserReferenceFieldsByResource { get; set; } =
+        new Dictionary<string, IReadOnlySet<string>>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Gets or sets resource family names (case-insensitive) that are intentionally shared across tenants
     /// (for example global lookup tables or cross-tenant reference data).
     /// </summary>
@@ -515,6 +523,14 @@ public sealed class MuonroiSecurityTestOptions
     /// probed with highest priority (<c>DeclaredRequirement</c>) during C5 live token revocation verification.
     /// </summary>
     public string? TokenRevocationEndpointId { get; set; }
+
+    /// <summary>
+    /// Gets or sets optional explicit authenticated endpoint identifiers (for example <c>GET /api/v1/profile</c>
+    /// or route template <c>/api/v1/profile</c>) keyed by <see cref="SecurityPersonaDescriptor"/> used first
+    /// during operational persona preflight verification.
+    /// </summary>
+    public IDictionary<SecurityPersonaDescriptor, string> PersonaOperationalCheckEndpoints { get; set; } =
+        new Dictionary<SecurityPersonaDescriptor, string>();
 }
 
 /// <summary>

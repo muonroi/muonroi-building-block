@@ -712,6 +712,9 @@ public sealed class MSecurityCoverageAxisReport
 
     /// <summary>Gets or sets the canonical hexadecimal representation (<c>0x...</c>) of <see cref="SimulationSeed"/> for deterministic replay.</summary>
     public string? SimulationSeedHex { get; set; }
+
+    /// <summary>Gets or sets per-persona operational preflight and runtime health statuses observed during deep simulation.</summary>
+    public IReadOnlyList<SecurityPersonaOperationalStatusRecord> PersonaOperationalStatuses { get; set; } = [];
 }
 
 /// <summary>

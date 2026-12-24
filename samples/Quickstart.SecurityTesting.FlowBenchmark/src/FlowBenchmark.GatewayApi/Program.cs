@@ -117,6 +117,14 @@ Type dynamicNoteUpdateType = DynamicNoteDtoFactory.GetOrCreateUpdateNoteDtoType(
 app.MapPut("/api/v1/notes/{id:guid}", GatewayDynamicEndpoints.CreateUpdateNoteDelegate(dynamicNoteUpdateType))
     .RequireAuthorization();
 
+// Conditional noise jti-logging endpoint under /api/v1/auth/ (mapped BEFORE revoke route per Y2/Y5).
+if (benchmarkOptions.EffectiveIncludeAuthJtiNoiseEndpoint)
+{
+    string noiseRoute = "/" + benchmarkOptions.EffectiveAuthJtiNoiseRoutePath.TrimStart('/');
+    app.MapPost(noiseRoute, GatewayDynamicEndpoints.HandleActivityHeartbeatAsync)
+        .RequireAuthorization();
+}
+
 // Dynamic Token Revocation route (defaults to "/api/v1/auth/revoke" when VariantProfile is null).
 string revokeRoute = "/" + benchmarkOptions.EffectiveRevokeRoutePath.TrimStart('/');
 app.MapPost(revokeRoute, GatewayDynamicEndpoints.HandleSessionOperationAsync)

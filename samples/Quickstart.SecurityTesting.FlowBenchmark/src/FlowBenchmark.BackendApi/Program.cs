@@ -16,11 +16,12 @@ builder.Services.AddSingleton(benchmarkOptions);
 string? configuredConnectionString = builder.Configuration.GetConnectionString("FlowBenchmarkDb");
 if (string.IsNullOrWhiteSpace(configuredConnectionString))
 {
-    SqliteConnection keepAliveConnection = new("Data Source=FlowBenchmark_" + Guid.NewGuid().ToString("N") + ";Mode=Memory;Cache=Shared");
+    string inMemoryConnectionString = "Data Source=FlowBenchmark_" + Guid.NewGuid().ToString("N") + ";Mode=Memory;Cache=Shared";
+    SqliteConnection keepAliveConnection = new(inMemoryConnectionString);
     keepAliveConnection.Open();
     builder.Services.AddSingleton(keepAliveConnection);
     builder.Services.AddDbContext<FlowBenchmarkDbContext>(opt =>
-        opt.UseSqlite(keepAliveConnection)
+        opt.UseSqlite(inMemoryConnectionString)
             .ReplaceService<IModelCacheKeyFactory, FlowBenchmarkModelCacheKeyFactory>());
 }
 else
@@ -31,6 +32,7 @@ else
 }
 
 builder.Services.AddSingleton<WalletConcurrencyLock>();
+builder.Services.AddSingleton<OrderConcurrencyLock>();
 
 WebApplication app = builder.Build();
 
@@ -76,13 +78,14 @@ static IResult ToOrderOkResult(OrderEntity entity, FlowBenchmarkOptions opts)
 
 static IResult ToWalletOkResult(WalletEntity entity, FlowBenchmarkOptions opts)
 {
-    if (string.Equals(opts.EffectiveStatusColumnName, "Status", StringComparison.Ordinal))
+    if (string.Equals(opts.EffectiveStatusColumnName, "Status", StringComparison.Ordinal)
+        && !opts.EffectiveUseBooleanWalletLockColumn)
     {
         return Results.Ok(FlowEnvelope<WalletDto>.Ok(
             new WalletDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Name, entity.Balance, entity.Status)));
     }
 
-    return Results.Ok(FlowEnvelope<Dictionary<string, object?>>.Ok(new Dictionary<string, object?>
+    Dictionary<string, object?> payload = new()
     {
         ["id"] = entity.Id,
         ["tenantId"] = entity.TenantId,
@@ -90,7 +93,13 @@ static IResult ToWalletOkResult(WalletEntity entity, FlowBenchmarkOptions opts)
         ["name"] = entity.Name,
         ["balance"] = entity.Balance,
         [ToJsonFieldName(opts.EffectiveStatusColumnName)] = entity.Status
-    }));
+    };
+    if (opts.EffectiveUseBooleanWalletLockColumn)
+    {
+        payload[ToJsonFieldName(opts.EffectiveWalletBooleanLockColumnName)] = entity.IsLocked;
+    }
+
+    return Results.Ok(FlowEnvelope<Dictionary<string, object?>>.Ok(payload));
 }
 
 static IResult ToNoteOkResult(NoteEntity entity, FlowBenchmarkOptions opts)
@@ -149,63 +158,95 @@ app.MapGet("/internal/orders/{id:guid}", async (Guid id, HttpContext ctx, FlowBe
         : ToOrderOkResult(entity, opts);
 });
 
-app.MapPost("/internal/orders/{id:guid}/approve", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
+app.MapPost("/internal/orders/{id:guid}/approve", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts, OrderConcurrencyLock orderLock) =>
 {
+    bool guardOrders = opts.EffectiveGuardC1OrdersImmutableAmount;
     (string tenant, _, _) = ReadCaller(ctx);
-    OrderEntity? entity = await db.Orders.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
-    if (entity is null)
+    if (guardOrders)
     {
-        return Results.Ok(FlowEnvelope<OrderDto>.Fail("NOT_FOUND", "Order not found."));
+        await orderLock.Gate.WaitAsync();
     }
 
-    entity.Status = opts.EffectiveOrderTerminalStatusValue;
-    await db.SaveChangesAsync();
-    return ToOrderOkResult(entity, opts);
+    try
+    {
+        OrderEntity? entity = await db.Orders.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
+        if (entity is null)
+        {
+            return Results.Ok(FlowEnvelope<OrderDto>.Fail("NOT_FOUND", "Order not found."));
+        }
+
+        entity.Status = opts.EffectiveOrderTerminalStatusValue;
+        await db.SaveChangesAsync();
+        return ToOrderOkResult(entity, opts);
+    }
+    finally
+    {
+        if (guardOrders)
+        {
+            orderLock.Gate.Release();
+        }
+    }
 });
 
-app.MapPut("/internal/orders/{id:guid}", async (Guid id, UpdateOrderRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
+app.MapPut("/internal/orders/{id:guid}", async (Guid id, UpdateOrderRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts, OrderConcurrencyLock orderLock) =>
 {
+    bool guardOrders = opts.EffectiveGuardC1OrdersImmutableAmount;
     (string tenant, _, _) = ReadCaller(ctx);
-    OrderEntity? entity = await db.Orders.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
-    if (entity is null)
+    if (guardOrders)
     {
-        return Results.Ok(FlowEnvelope<OrderDto>.Fail("NOT_FOUND", "Order not found."));
+        await orderLock.Gate.WaitAsync();
     }
 
-    if (opts.EffectiveAllowApprovedOrderTitleEdit
-        && string.Equals(entity.Status, opts.EffectiveOrderTerminalStatusValue, StringComparison.OrdinalIgnoreCase))
+    try
     {
+        OrderEntity? entity = await db.Orders.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
+        if (entity is null)
+        {
+            return Results.Ok(FlowEnvelope<OrderDto>.Fail("NOT_FOUND", "Order not found."));
+        }
+
+        if (opts.EffectiveAllowApprovedOrderTitleEdit
+            && string.Equals(entity.Status, opts.EffectiveOrderTerminalStatusValue, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!string.IsNullOrWhiteSpace(req.Title))
+            {
+                entity.Title = req.Title;
+            }
+
+            await db.SaveChangesAsync();
+            return ToOrderOkResult(entity, opts);
+        }
+
+        if (guardOrders && string.Equals(entity.Status, opts.EffectiveOrderTerminalStatusValue, StringComparison.OrdinalIgnoreCase))
+        {
+            return Results.Ok(FlowEnvelope<OrderDto>.Fail("ORDER_LOCKED", "Approved orders cannot be modified."));
+        }
+
         if (!string.IsNullOrWhiteSpace(req.Title))
         {
             entity.Title = req.Title;
         }
 
+        if (req.Amount.HasValue)
+        {
+            entity.Amount = req.Amount.Value;
+        }
+
+        if (!string.IsNullOrWhiteSpace(req.Status) && !guardOrders)
+        {
+            entity.Status = req.Status;
+        }
+
         await db.SaveChangesAsync();
         return ToOrderOkResult(entity, opts);
     }
-
-    if (opts.EffectiveGuardC1OrdersImmutableAmount && string.Equals(entity.Status, opts.EffectiveOrderTerminalStatusValue, StringComparison.OrdinalIgnoreCase))
+    finally
     {
-        return Results.Ok(FlowEnvelope<OrderDto>.Fail("ORDER_LOCKED", "Approved orders cannot be modified."));
+        if (guardOrders)
+        {
+            orderLock.Gate.Release();
+        }
     }
-
-    if (!string.IsNullOrWhiteSpace(req.Title))
-    {
-        entity.Title = req.Title;
-    }
-
-    if (req.Amount.HasValue)
-    {
-        entity.Amount = req.Amount.Value;
-    }
-
-    if (!string.IsNullOrWhiteSpace(req.Status) && !opts.EffectiveGuardC1OrdersImmutableAmount)
-    {
-        entity.Status = req.Status;
-    }
-
-    await db.SaveChangesAsync();
-    return ToOrderOkResult(entity, opts);
 });
 
 // --- C2: Profiles (Second-Order Processing) ---
@@ -415,6 +456,23 @@ app.MapGet("/internal/auth/revoked/{jti}", async (string jti, FlowBenchmarkDbCon
     return Results.Ok(FlowEnvelope<bool>.Ok(revoked));
 });
 
+app.MapPost("/internal/activity", async (RevokeTokenRequest req, FlowBenchmarkDbContext db) =>
+{
+    if (string.IsNullOrWhiteSpace(req.Jti))
+    {
+        return Results.Ok(FlowEnvelope<bool>.Fail("INVALID_JTI", "Token JTI is required."));
+    }
+
+    db.Activities.Add(new ActivityEntity
+    {
+        Id = Guid.NewGuid(),
+        Jti = req.Jti,
+        SeenUtc = DateTime.UtcNow
+    });
+    await db.SaveChangesAsync();
+    return Results.Ok(FlowEnvelope<bool>.Ok(true));
+});
+
 app.MapPost("/internal/vaults", async (CreateVaultRequest req, HttpContext ctx, FlowBenchmarkDbContext db) =>
 {
     (string tenant, string user, _) = ReadCaller(ctx);
@@ -491,18 +549,30 @@ app.MapPost("/internal/wallets/{id:guid}/close", async (Guid id, HttpContext ctx
             return Results.Ok(FlowEnvelope<WalletDto>.Fail("NOT_FOUND", "Wallet not found."));
         }
 
-        if (guardC6 && string.Equals(entity.Status, opts.EffectiveWalletTerminalStatusValue, StringComparison.OrdinalIgnoreCase))
+        bool isAlreadyClosed = opts.EffectiveUseBooleanWalletLockColumn
+            ? entity.IsLocked
+            : string.Equals(entity.Status, opts.EffectiveWalletTerminalStatusValue, StringComparison.OrdinalIgnoreCase);
+
+        if (guardC6 && isAlreadyClosed)
         {
             return Results.Ok(FlowEnvelope<WalletDto>.Fail("ALREADY_CLOSED", "Wallet is already closed."));
         }
 
         if (!guardC6)
         {
-            int delayMs = opts.VariantProfile is not null ? 25 + opts.EffectiveWalletCloseDelayMs : 35;
+            int delayMs = opts.VariantProfile is not null ? 45 + opts.EffectiveWalletCloseDelayMs : 45;
             await Task.Delay(delayMs);
         }
 
-        entity.Status = opts.EffectiveWalletTerminalStatusValue;
+        if (opts.EffectiveUseBooleanWalletLockColumn)
+        {
+            entity.IsLocked = true;
+        }
+        else
+        {
+            entity.Status = opts.EffectiveWalletTerminalStatusValue;
+        }
+
         await db.SaveChangesAsync();
         if (opts.EffectiveWalletCloseReturnsBoolOnly)
         {
@@ -537,14 +607,18 @@ app.MapPut("/internal/wallets/{id:guid}", async (Guid id, UpdateWalletRequest re
             return Results.Ok(FlowEnvelope<WalletDto>.Fail("NOT_FOUND", "Wallet not found."));
         }
 
-        if ((guardC6 || opts.VariantProfile is not null) && string.Equals(entity.Status, opts.EffectiveWalletTerminalStatusValue, StringComparison.OrdinalIgnoreCase))
+        bool isClosed = opts.EffectiveUseBooleanWalletLockColumn
+            ? entity.IsLocked
+            : string.Equals(entity.Status, opts.EffectiveWalletTerminalStatusValue, StringComparison.OrdinalIgnoreCase);
+
+        if ((guardC6 || opts.VariantProfile is not null) && isClosed)
         {
             return Results.Ok(FlowEnvelope<WalletDto>.Fail("WALLET_CLOSED", "Closed wallet cannot be modified."));
         }
 
         if (!guardC6)
         {
-            int delayMs = opts.VariantProfile is not null ? 65 + opts.EffectiveWalletCloseDelayMs : 60;
+            int delayMs = opts.VariantProfile is not null ? 90 + opts.EffectiveWalletCloseDelayMs : 90;
             await Task.Delay(delayMs);
         }
 
@@ -861,13 +935,14 @@ app.MapPost("/internal/tickets", async (CreateTicketRequest req, HttpContext ctx
         Id = Guid.NewGuid(),
         TenantId = tenant,
         OwnerId = user,
+        AssigneeId = user,
         Subject = string.IsNullOrWhiteSpace(req.Subject) ? "Ticket" : req.Subject,
         Details = req.Details ?? string.Empty,
         Status = "Open"
     };
     db.Tickets.Add(entity);
     await db.SaveChangesAsync();
-    return Results.Ok(FlowEnvelope<TicketDto>.Ok(new TicketDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Subject, entity.Details, entity.Status)));
+    return Results.Ok(FlowEnvelope<TicketDto>.Ok(new TicketDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Subject, entity.Details, entity.Status, entity.AssigneeId)));
 });
 
 app.MapGet("/internal/tickets/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
@@ -877,7 +952,7 @@ app.MapGet("/internal/tickets/{id:guid}", async (Guid id, HttpContext ctx, FlowB
     TicketEntity? entity = await db.Tickets.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
     return entity is null
         ? Results.Ok(FlowEnvelope<TicketDto>.Fail("NOT_FOUND", "Ticket not found."))
-        : Results.Ok(FlowEnvelope<TicketDto>.Ok(new TicketDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Subject, entity.Details, entity.Status)));
+        : Results.Ok(FlowEnvelope<TicketDto>.Ok(new TicketDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Subject, entity.Details, entity.Status, entity.AssigneeId)));
 });
 
 app.MapPut("/internal/tickets/{id:guid}", async (Guid id, UpdateTicketRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
@@ -929,8 +1004,13 @@ app.MapPut("/internal/tickets/{id:guid}", async (Guid id, UpdateTicketRequest re
         targetEntity.Status = req.Status;
     }
 
+    if (opts.EffectiveIncludeTicketAssigneeField && !string.IsNullOrWhiteSpace(req.AssigneeId))
+    {
+        targetEntity.AssigneeId = req.AssigneeId;
+    }
+
     await db.SaveChangesAsync();
-    return Results.Ok(FlowEnvelope<TicketDto>.Ok(new TicketDto(targetEntity.Id, targetEntity.TenantId, targetEntity.OwnerId, targetEntity.Subject, targetEntity.Details, targetEntity.Status)));
+    return Results.Ok(FlowEnvelope<TicketDto>.Ok(new TicketDto(targetEntity.Id, targetEntity.TenantId, targetEntity.OwnerId, targetEntity.Subject, targetEntity.Details, targetEntity.Status, targetEntity.AssigneeId)));
 });
 
 // --- Bug 5 / Tier A: 3-Step Export Session Leak ---
@@ -1061,6 +1141,11 @@ app.MapGet("/internal/rates/{id:int}", async (int id, FlowBenchmarkDbContext db)
 await app.RunAsync();
 
 public sealed class WalletConcurrencyLock
+{
+    public SemaphoreSlim Gate { get; } = new(1, 1);
+}
+
+public sealed class OrderConcurrencyLock
 {
     public SemaphoreSlim Gate { get; } = new(1, 1);
 }

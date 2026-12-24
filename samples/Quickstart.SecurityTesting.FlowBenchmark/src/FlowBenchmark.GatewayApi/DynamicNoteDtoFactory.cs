@@ -162,6 +162,23 @@ public static class GatewayDynamicEndpoints
         return Results.Content(responseBody, "application/json; charset=utf-8", statusCode: (int)resp.StatusCode);
     }
 
+    public static async Task<IResult> HandleActivityHeartbeatAsync(
+        [FromBody] RevokeTokenRequest? req,
+        HttpContext ctx,
+        [FromServices] IHttpClientFactory httpClientFactory,
+        [FromServices] FlowBenchmarkOptions options,
+        CancellationToken ct)
+    {
+        string jti = !string.IsNullOrWhiteSpace(req?.Jti)
+            ? req.Jti
+            : ctx.User.FindFirst("jti")?.Value ?? string.Empty;
+
+        using HttpClient client = CreateBackendClient(ctx, httpClientFactory, options);
+        using HttpResponseMessage resp = await client.PostAsJsonAsync("/internal/activity", new RevokeTokenRequest(jti), ct);
+        string responseBody = await resp.Content.ReadAsStringAsync(ct);
+        return Results.Content(responseBody, "application/json; charset=utf-8", statusCode: (int)resp.StatusCode);
+    }
+
     private static HttpClient CreateBackendClient(
         HttpContext ctx,
         IHttpClientFactory httpClientFactory,

@@ -178,6 +178,13 @@ public static class SimulationPropertyKeys
     public const string DeclaredImmutableFieldsByResource = "Muonroi.SecurityTesting.DeclaredImmutableFieldsByResource";
 
     /// <summary>
+    /// Host context property key publishing explicitly declared mutable user-reference or tenant-reference field names
+    /// per resource family (<c>IReadOnlyDictionary&lt;string, IReadOnlySet&lt;string&gt;&gt;</c>) that are legitimately
+    /// reassignable and exempt from C8b ownership hijack findings.
+    /// </summary>
+    public const string DeclaredMutableUserReferenceFieldsByResource = "Muonroi.SecurityTesting.DeclaredMutableUserReferenceFieldsByResource";
+
+    /// <summary>
     /// Host context property key publishing resource family names intentionally shared across tenants
     /// (<c>IReadOnlySet&lt;string&gt;</c> or <c>ISet&lt;string&gt;</c>).
     /// </summary>
@@ -206,7 +213,34 @@ public static class SimulationPropertyKeys
     /// (for example <c>POST /api/v1/auth/end-session</c>) for C5 live token revocation verification (<c>DeclaredRequirement</c>).
     /// </summary>
     public const string TokenRevocationEndpointId = "Muonroi.SecurityTesting.TokenRevocationEndpointId";
+
+    /// <summary>
+    /// Host context property key publishing explicit authenticated endpoint identifiers per security persona
+    /// (<c>IReadOnlyDictionary&lt;SecurityPersonaDescriptor, string&gt;</c>) used during operational preflight verification.
+    /// </summary>
+    public const string PersonaOperationalCheckEndpoints = "Muonroi.SecurityTesting.PersonaOperationalCheckEndpoints";
 }
+
+/// <summary>
+/// Operational preflight and runtime health status verified for a security persona during deep simulation.
+/// </summary>
+/// <param name="Persona">Security persona name (for example <c>CrossTenantAttacker</c>).</param>
+/// <param name="IsOperational">Whether the persona passed authenticated operational preflight and remained operational throughout the run.</param>
+/// <param name="ProbeEndpointId">Authenticated endpoint identifier used to verify operational health, if any.</param>
+/// <param name="ObservedStatusCode">HTTP status code observed on the operational probe, or <c>0</c> when unavailable.</param>
+/// <param name="Reason">Machine-readable operational verification reason code.</param>
+/// <param name="OnlyReceived401AcrossRun">Whether every observed HTTP response for this persona across the entire run was HTTP <c>401</c>.</param>
+/// <param name="FailedMidRun">Whether the persona passed preflight initially but failed re-verification mid-run (session expired or revoked).</param>
+/// <param name="Warning">Optional operational warning (for example when an unprivileged persona was not privilege-restricted).</param>
+public sealed record SecurityPersonaOperationalStatusRecord(
+    string Persona,
+    bool IsOperational,
+    string? ProbeEndpointId,
+    int ObservedStatusCode,
+    string Reason,
+    bool OnlyReceived401AcrossRun = false,
+    bool FailedMidRun = false,
+    string? Warning = null);
 
 /// <summary>
 /// Canonical provenance labels recording the highest-priority evidence source used to infer a security
@@ -293,6 +327,9 @@ public sealed class SecurityDeepSimulationModuleResult
 
     /// <summary>Gets or sets the resolved effective 64-bit simulation seed used by this simulation module run.</summary>
     public ulong SimulationSeed { get; init; }
+
+    /// <summary>Gets or sets per-persona operational preflight and runtime health verification records.</summary>
+    public IReadOnlyList<SecurityPersonaOperationalStatusRecord> PersonaOperationalStatuses { get; init; } = [];
 }
 
 /// <summary>

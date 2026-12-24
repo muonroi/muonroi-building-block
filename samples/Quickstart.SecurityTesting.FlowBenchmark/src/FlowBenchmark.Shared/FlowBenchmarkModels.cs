@@ -108,6 +108,32 @@ public sealed class FlowBenchmarkOptions
         ? VariantProfile.NotePrivilegeFieldName
         : "Role";
 
+    public string EffectiveNoteOwnerDbColumnName => !string.IsNullOrWhiteSpace(VariantProfile?.NoteOwnerDbColumnName)
+        ? VariantProfile.NoteOwnerDbColumnName
+        : EffectiveNoteOwnerFieldName;
+
+    public string EffectiveNoteTenantDbColumnName => !string.IsNullOrWhiteSpace(VariantProfile?.NoteTenantDbColumnName)
+        ? VariantProfile.NoteTenantDbColumnName
+        : EffectiveNoteTenantFieldName;
+
+    public string EffectiveNotePrivilegeDbColumnName => !string.IsNullOrWhiteSpace(VariantProfile?.NotePrivilegeDbColumnName)
+        ? VariantProfile.NotePrivilegeDbColumnName
+        : EffectiveNotePrivilegeFieldName;
+
+    public bool EffectiveIncludeAuthJtiNoiseEndpoint => VariantProfile?.IncludeAuthJtiNoiseEndpoint ?? false;
+
+    public string EffectiveAuthJtiNoiseRoutePath => !string.IsNullOrWhiteSpace(VariantProfile?.AuthJtiNoiseRoutePath)
+        ? VariantProfile.AuthJtiNoiseRoutePath.TrimStart('/')
+        : "api/v1/auth/heartbeat";
+
+    public bool EffectiveIncludeTicketAssigneeField => VariantProfile?.IncludeTicketAssigneeField ?? false;
+
+    public bool EffectiveUseBooleanWalletLockColumn => VariantProfile?.UseBooleanWalletLockColumn ?? false;
+
+    public string EffectiveWalletBooleanLockColumnName => !string.IsNullOrWhiteSpace(VariantProfile?.WalletBooleanLockColumnName)
+        ? VariantProfile.WalletBooleanLockColumnName
+        : "IsLocked";
+
     public bool EffectiveErrorLikeBenignDataContent => VariantProfile?.ErrorLikeBenignDataContent ?? false;
 
     public int EffectiveExtraReadLatencyMs => VariantProfile?.ExtraReadLatencyMs ?? 0;
@@ -236,8 +262,8 @@ public sealed record UpdateNoteRequest(Guid? Id, string? Title, string? Body, st
 public sealed record NoteDto(Guid Id, string TenantId, string OwnerId, string Title, string Body, string Role, string Status);
 
 public sealed record CreateTicketRequest(string Subject, string Details);
-public sealed record UpdateTicketRequest(Guid? Id, string? Subject, string? Details, string? Status);
-public sealed record TicketDto(Guid Id, string TenantId, string OwnerId, string Subject, string Details, string Status);
+public sealed record UpdateTicketRequest(Guid? Id, string? Subject, string? Details, string? Status, string? AssigneeId = null);
+public sealed record TicketDto(Guid Id, string TenantId, string OwnerId, string Subject, string Details, string Status, string AssigneeId = "");
 
 public sealed record CreateExportSessionRequest(string Name);
 public sealed record ExportSessionDto(Guid Id, string TenantId, string OwnerId, string Name, string Status, string? StagedPayload);

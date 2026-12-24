@@ -39,7 +39,8 @@ internal sealed record ScopedSqlCommandSummary(
     IReadOnlyList<string>? ReferencedIds,
     IReadOnlyList<string>? MutationReferencedIds,
     IReadOnlyList<string>? InsertReferencedIds,
-    IReadOnlyList<PeerSqlWriteEventRecord>? WriteEvents = null);
+    IReadOnlyList<PeerSqlWriteEventRecord>? WriteEvents = null,
+    IReadOnlyList<string>? ReadTables = null);
 
 /// <summary>
 /// Thread-safe, AsyncLocal-scoped EF Core and ADO.NET (<c>SqlClientDiagnosticListener</c>)
@@ -108,6 +109,10 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
 
     private static readonly Regex FromTableRegex = new(
         @"\bFROM\s+(?:[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex JoinTableRegex = new(
+        @"\bJOIN\s+(?:[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static int s_activeCaptureCount;
@@ -309,6 +314,8 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         int insertCount = 0;
         int updateCount = 0;
         int deleteCount = 0;
+        List<string> readTables = [];
+        HashSet<string> seenReadTables = new(StringComparer.OrdinalIgnoreCase);
         List<string> writeTables = [];
         HashSet<string> seenWriteTables = new(StringComparer.OrdinalIgnoreCase);
         List<string> referencedIds = [];
@@ -331,6 +338,21 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             if (isSelect)
             {
                 readCount++;
+                if (!isPassive && !string.IsNullOrWhiteSpace(cmd.TableName) && seenReadTables.Add(cmd.TableName))
+                {
+                    readTables.Add(cmd.TableName);
+                }
+
+                if (!string.IsNullOrWhiteSpace(cmd.CommandText))
+                {
+                    foreach (string extraReadTable in ExtractReadTablesFromSelectSql(cmd.CommandText))
+                    {
+                        if (!passiveCheck(extraReadTable) && seenReadTables.Add(extraReadTable))
+                        {
+                            readTables.Add(extraReadTable);
+                        }
+                    }
+                }
             }
             else if (isWrite && !isPassive)
             {
@@ -404,6 +426,13 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             sortedWriteTables = writeTables;
         }
 
+        IReadOnlyList<string>? sortedReadTables = null;
+        if (readTables.Count > 0)
+        {
+            readTables.Sort(StringComparer.OrdinalIgnoreCase);
+            sortedReadTables = readTables;
+        }
+
         return new ScopedSqlCommandSummary(
             ReadCount: readCount,
             WriteCount: writeCount,
@@ -414,7 +443,31 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             ReferencedIds: referencedIds.Count > 0 ? referencedIds : Array.Empty<string>(),
             MutationReferencedIds: mutationReferencedIds.Count > 0 ? mutationReferencedIds : Array.Empty<string>(),
             InsertReferencedIds: insertReferencedIds.Count > 0 ? insertReferencedIds : Array.Empty<string>(),
-            WriteEvents: writeEvents.Count > 0 ? writeEvents : null);
+            WriteEvents: writeEvents.Count > 0 ? writeEvents : null,
+            ReadTables: sortedReadTables);
+    }
+
+    private static IEnumerable<string> ExtractReadTablesFromSelectSql(string sql)
+    {
+        foreach (Match match in FromTableRegex.Matches(sql))
+        {
+            string normalized = NormalizeTableName(match.Groups[1].Value);
+            if (!string.IsNullOrWhiteSpace(normalized)
+                && !string.Equals(normalized, "SELECT", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return normalized;
+            }
+        }
+
+        foreach (Match match in JoinTableRegex.Matches(sql))
+        {
+            string normalized = NormalizeTableName(match.Groups[1].Value);
+            if (!string.IsNullOrWhiteSpace(normalized)
+                && !string.Equals(normalized, "SELECT", StringComparison.OrdinalIgnoreCase))
+            {
+                yield return normalized;
+            }
+        }
     }
 
     /// <summary>

@@ -170,6 +170,15 @@ public sealed class SecurityAuditOrchestrator
                     StringComparer.OrdinalIgnoreCase);
         }
 
+        if (effectiveOptions.DeclaredMutableUserReferenceFieldsByResource is { Count: > 0 }
+            && !hostContext.Properties.ContainsKey(SimulationPropertyKeys.DeclaredMutableUserReferenceFieldsByResource))
+        {
+            hostContext.Properties[SimulationPropertyKeys.DeclaredMutableUserReferenceFieldsByResource] =
+                new Dictionary<string, IReadOnlySet<string>>(
+                    effectiveOptions.DeclaredMutableUserReferenceFieldsByResource,
+                    StringComparer.OrdinalIgnoreCase);
+        }
+
         if (effectiveOptions.SharedTenantResources is { Count: > 0 }
             && !hostContext.Properties.ContainsKey(SimulationPropertyKeys.SharedTenantResources))
         {
@@ -198,6 +207,13 @@ public sealed class SecurityAuditOrchestrator
         {
             hostContext.Properties[SimulationPropertyKeys.TokenRevocationEndpointId] =
                 effectiveOptions.TokenRevocationEndpointId.Trim();
+        }
+
+        if (effectiveOptions.PersonaOperationalCheckEndpoints is { Count: > 0 }
+            && !hostContext.Properties.ContainsKey(SimulationPropertyKeys.PersonaOperationalCheckEndpoints))
+        {
+            hostContext.Properties[SimulationPropertyKeys.PersonaOperationalCheckEndpoints] =
+                new Dictionary<SecurityPersonaDescriptor, string>(effectiveOptions.PersonaOperationalCheckEndpoints);
         }
 
         // A8: Propagate resolved audit output directory to hostContext.Properties before Enterprise plugin or evidence sealing.
@@ -366,6 +382,7 @@ public sealed class SecurityAuditOrchestrator
         IReadOnlyDictionary<string, int> flowGraphEdgesBySource =
             new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         IReadOnlyList<EndpointArchetypeSummaryRecord> endpointArchetypeSummary = [];
+        IReadOnlyList<SecurityPersonaOperationalStatusRecord> personaOperationalStatuses = [];
         if (effectiveOptions.EnableDeepRuntimeSimulation)
         {
             (
@@ -379,7 +396,8 @@ public sealed class SecurityAuditOrchestrator
                 IReadOnlyList<SecurityOracleVerificationRecord> simulationOracleVerifications,
                 IReadOnlyDictionary<string, FlowChainTypeStats> mergedFlowChainsByType,
                 IReadOnlyDictionary<string, int> mergedFlowGraphEdgesBySource,
-                IReadOnlyList<EndpointArchetypeSummaryRecord> mergedEndpointArchetypeSummary
+                IReadOnlyList<EndpointArchetypeSummaryRecord> mergedEndpointArchetypeSummary,
+                IReadOnlyList<SecurityPersonaOperationalStatusRecord> mergedPersonaOperationalStatuses
             ) = await ExecuteDeepSimulationAsync(
                     hostContext,
                     graph,
@@ -398,6 +416,7 @@ public sealed class SecurityAuditOrchestrator
             flowChainsByType = mergedFlowChainsByType;
             flowGraphEdgesBySource = mergedFlowGraphEdgesBySource;
             endpointArchetypeSummary = mergedEndpointArchetypeSummary;
+            personaOperationalStatuses = mergedPersonaOperationalStatuses;
             if (simulationSurfaces.Count > 0)
             {
                 asyncSurfaceRecords.AddRange(simulationSurfaces);
@@ -483,7 +502,8 @@ public sealed class SecurityAuditOrchestrator
             flowChainsByType,
             flowGraphEdgesBySource,
             endpointArchetypeSummary,
-            effectiveSeed);
+            effectiveSeed,
+            personaOperationalStatuses);
 
         IReadOnlyList<SecurityRuntimeAssemblyProvenance> runtimeProvenance = CollectRuntimeProvenance(_logger);
         IReadOnlyList<string> environmentHealthGaps =
@@ -983,7 +1003,8 @@ public sealed class SecurityAuditOrchestrator
         IReadOnlyList<SecurityOracleVerificationRecord> OracleVerifications,
         IReadOnlyDictionary<string, FlowChainTypeStats> FlowChainsByType,
         IReadOnlyDictionary<string, int> FlowGraphEdgesBySource,
-        IReadOnlyList<EndpointArchetypeSummaryRecord> EndpointArchetypeSummary
+        IReadOnlyList<EndpointArchetypeSummaryRecord> EndpointArchetypeSummary,
+        IReadOnlyList<SecurityPersonaOperationalStatusRecord> PersonaOperationalStatuses
     )> ExecuteDeepSimulationAsync(
         ISecurityTestHostContext hostContext,
         MApiSecurityGraph graph,
@@ -1076,6 +1097,7 @@ public sealed class SecurityAuditOrchestrator
         Dictionary<string, FlowChainTypeStats> mergedFlowChainsByType = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, int> mergedFlowGraphEdgesBySource = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, EndpointArchetypeSummaryRecord> mergedArchetypesByEndpoint = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, SecurityPersonaOperationalStatusRecord> mergedPersonaStatuses = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (ISecurityDeepSimulationModule module in modules)
         {
@@ -1156,6 +1178,46 @@ public sealed class SecurityAuditOrchestrator
                             }
                         }
                     }
+
+                    if (result.PersonaOperationalStatuses.Count > 0)
+                    {
+                        foreach (SecurityPersonaOperationalStatusRecord status in result.PersonaOperationalStatuses)
+                        {
+                            if (string.IsNullOrWhiteSpace(status.Persona))
+                            {
+                                continue;
+                            }
+
+                            if (!mergedPersonaStatuses.TryGetValue(status.Persona, out SecurityPersonaOperationalStatusRecord? existing))
+                            {
+                                mergedPersonaStatuses[status.Persona] = status;
+                            }
+                            else
+                            {
+                                bool isOperational = existing.IsOperational && status.IsOperational;
+                                bool only401 = existing.OnlyReceived401AcrossRun || status.OnlyReceived401AcrossRun;
+                                bool failedMidRun = existing.FailedMidRun || status.FailedMidRun;
+                                string? warning = !string.IsNullOrWhiteSpace(status.Warning)
+                                    ? status.Warning
+                                    : existing.Warning;
+                                mergedPersonaStatuses[status.Persona] = !status.IsOperational
+                                    ? status with
+                                    {
+                                        IsOperational = isOperational,
+                                        OnlyReceived401AcrossRun = only401,
+                                        FailedMidRun = failedMidRun,
+                                        Warning = warning
+                                    }
+                                    : existing with
+                                    {
+                                        IsOperational = isOperational,
+                                        OnlyReceived401AcrossRun = only401,
+                                        FailedMidRun = failedMidRun,
+                                        Warning = warning
+                                    };
+                            }
+                        }
+                    }
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1227,6 +1289,9 @@ public sealed class SecurityAuditOrchestrator
             mergedFlowGraphEdgesBySource,
             mergedArchetypesByEndpoint.Values
                 .OrderBy(static r => r.EndpointId, StringComparer.OrdinalIgnoreCase)
+                .ToList(),
+            mergedPersonaStatuses.Values
+                .OrderBy(static p => p.Persona, StringComparer.OrdinalIgnoreCase)
                 .ToList());
     }
 
@@ -1661,7 +1726,8 @@ public sealed class SecurityAuditOrchestrator
         IReadOnlyDictionary<string, FlowChainTypeStats>? simulationFlowChainsByType = null,
         IReadOnlyDictionary<string, int>? flowGraphEdgesBySource = null,
         IReadOnlyList<EndpointArchetypeSummaryRecord>? endpointArchetypeSummary = null,
-        ulong simulationSeed = 0UL)
+        ulong simulationSeed = 0UL,
+        IReadOnlyList<SecurityPersonaOperationalStatusRecord>? personaOperationalStatuses = null)
     {
         int grpcDiscovered = 0;
         int grpcProbed = 0;
@@ -1965,6 +2031,9 @@ public sealed class SecurityAuditOrchestrator
             FlowCoverageInsufficientReason = flowCoverageInsufficientReason,
             SimulationSeed = simulationSeed,
             SimulationSeedHex = simulationSeed != 0UL ? $"0x{simulationSeed:X16}" : null,
+            PersonaOperationalStatuses = personaOperationalStatuses is not null
+                ? [.. personaOperationalStatuses]
+                : [],
             OwnerBaselineStatusDistribution = ownerBaselineTelemetry is not null
                 ? new Dictionary<string, int>(ownerBaselineTelemetry.OwnerBaselineStatusDistribution, StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),

@@ -85,7 +85,8 @@ public sealed class SarifReportWriter
                         ["flowCoverageStatus"] = report.Coverage.FlowCoverageStatus,
                         ["flowCoverageInsufficientReason"] = report.Coverage.FlowCoverageInsufficientReason,
                         ["simulationSeed"] = report.Coverage.SimulationSeed,
-                        ["simulationSeedHex"] = report.Coverage.SimulationSeedHex ?? $"0x{report.Coverage.SimulationSeed:X16}"
+                        ["simulationSeedHex"] = report.Coverage.SimulationSeedHex ?? $"0x{report.Coverage.SimulationSeed:X16}",
+                        ["personaOperationalStatuses"] = report.Coverage.PersonaOperationalStatuses
                     }
                 }
             ]

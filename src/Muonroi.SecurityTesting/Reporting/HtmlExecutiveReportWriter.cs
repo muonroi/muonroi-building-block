@@ -366,6 +366,93 @@ public sealed class HtmlExecutiveReportWriter
         sb.AppendLine("      </div>");
         sb.AppendLine("    </section>");
 
+        // Persona Operational Health (Preflight & Runtime)
+        if (coverage.PersonaOperationalStatuses is { Count: > 0 })
+        {
+            int operationalCount = coverage.PersonaOperationalStatuses.Count(static p => p.IsOperational);
+            int nonOperationalCount = coverage.PersonaOperationalStatuses.Count - operationalCount;
+
+            sb.AppendLine("    <section class=\"section\" id=\"sec-persona-health\" aria-label=\"Persona Operational Health\">");
+            sb.AppendLine("      <div class=\"section-head\">");
+            sb.AppendLine("        <h2>Persona Operational Health (Preflight &amp; Runtime)</h2>");
+            sb.Append("        <span class=\"section-sub\">")
+                .Append(operationalCount.ToString(CultureInfo.InvariantCulture))
+                .Append(" operational &middot; ")
+                .Append(nonOperationalCount.ToString(CultureInfo.InvariantCulture))
+                .AppendLine(" non-operational</span>");
+            sb.AppendLine("      </div>");
+            sb.AppendLine("      <div class=\"table-wrap\">");
+            sb.AppendLine("        <table id=\"persona-operational-health-table\">");
+            sb.AppendLine("          <thead>");
+            sb.AppendLine("            <tr>");
+            sb.AppendLine("              <th>Persona</th>");
+            sb.AppendLine("              <th>Status</th>");
+            sb.AppendLine("              <th>Probe Endpoint</th>");
+            sb.AppendLine("              <th>HTTP Status</th>");
+            sb.AppendLine("              <th>Reason</th>");
+            sb.AppendLine("              <th>Warning</th>");
+            sb.AppendLine("            </tr>");
+            sb.AppendLine("          </thead>");
+            sb.AppendLine("          <tbody>");
+            foreach (SecurityPersonaOperationalStatusRecord personaStatus in coverage.PersonaOperationalStatuses)
+            {
+                bool hasWarning = !string.IsNullOrWhiteSpace(personaStatus.Warning);
+                string badgeCss = !personaStatus.IsOperational
+                    ? "sev-critical"
+                    : hasWarning
+                        ? "sev-medium"
+                        : "pill-pass";
+                string badgeText = !personaStatus.IsOperational
+                    ? "NOT OPERATIONAL"
+                    : hasWarning
+                        ? "Warning"
+                        : "Operational";
+                string probeEndpointText = !string.IsNullOrWhiteSpace(personaStatus.ProbeEndpointId)
+                    ? personaStatus.ProbeEndpointId
+                    : "-";
+                string httpStatusText = personaStatus.ObservedStatusCode > 0
+                    ? personaStatus.ObservedStatusCode.ToString(CultureInfo.InvariantCulture)
+                    : "-";
+                List<string> reasonParts = [];
+                if (!string.IsNullOrWhiteSpace(personaStatus.Reason))
+                {
+                    reasonParts.Add(personaStatus.Reason);
+                }
+
+                if (personaStatus.OnlyReceived401AcrossRun)
+                {
+                    reasonParts.Add("OnlyReceived401AcrossRun=true");
+                }
+
+                if (personaStatus.FailedMidRun)
+                {
+                    reasonParts.Add("FailedMidRun=true");
+                }
+
+                string reasonText = reasonParts.Count > 0 ? string.Join(" · ", reasonParts) : "-";
+                string warningText = hasWarning ? (personaStatus.Warning ?? "-") : "-";
+
+                sb.Append("            <tr data-persona=\"")
+                    .Append(Encode(personaStatus.Persona))
+                    .Append("\" data-persona-operational=\"")
+                    .Append(personaStatus.IsOperational ? "true" : "false")
+                    .AppendLine("\">");
+                sb.Append("              <td><strong>").Append(Encode(personaStatus.Persona)).AppendLine("</strong></td>");
+                sb.Append("              <td><span class=\"pill ").Append(badgeCss).Append("\">")
+                    .Append(Encode(badgeText)).AppendLine("</span></td>");
+                sb.Append("              <td><code class=\"route-code\">").Append(Encode(probeEndpointText)).AppendLine("</code></td>");
+                sb.Append("              <td><code>").Append(Encode(httpStatusText)).AppendLine("</code></td>");
+                sb.Append("              <td>").Append(Encode(reasonText)).AppendLine("</td>");
+                sb.Append("              <td>").Append(Encode(warningText)).AppendLine("</td>");
+                sb.AppendLine("            </tr>");
+            }
+
+            sb.AppendLine("          </tbody>");
+            sb.AppendLine("        </table>");
+            sb.AppendLine("      </div>");
+            sb.AppendLine("    </section>");
+        }
+
         // Severity Distribution Summary (interactive quick filters + stacked bar)
         sb.AppendLine("    <section class=\"section\" aria-label=\"Severity Distribution\">");
         sb.AppendLine("      <div class=\"section-head\">");

@@ -9,9 +9,10 @@ public sealed class FlowBenchmarkDbContext(
     FlowBenchmarkOptions? benchmarkOptions = null) : DbContext(options)
 {
     public string StatusColumnName { get; } = benchmarkOptions?.EffectiveStatusColumnName ?? "Status";
-    public string NoteOwnerFieldName { get; } = benchmarkOptions?.EffectiveNoteOwnerFieldName ?? "OwnerId";
-    public string NoteTenantFieldName { get; } = benchmarkOptions?.EffectiveNoteTenantFieldName ?? "TenantId";
-    public string NotePrivilegeFieldName { get; } = benchmarkOptions?.EffectiveNotePrivilegeFieldName ?? "Role";
+    public string NoteOwnerDbColumnName { get; } = benchmarkOptions?.EffectiveNoteOwnerDbColumnName ?? "OwnerId";
+    public string NoteTenantDbColumnName { get; } = benchmarkOptions?.EffectiveNoteTenantDbColumnName ?? "TenantId";
+    public string NotePrivilegeDbColumnName { get; } = benchmarkOptions?.EffectiveNotePrivilegeDbColumnName ?? "Role";
+    public string WalletBooleanLockColumnName { get; } = benchmarkOptions?.EffectiveWalletBooleanLockColumnName ?? "IsLocked";
 
     public DbSet<OrderEntity> Orders => Set<OrderEntity>();
     public DbSet<ProfileEntity> Profiles => Set<ProfileEntity>();
@@ -29,6 +30,7 @@ public sealed class FlowBenchmarkDbContext(
     public DbSet<BannerEntity> Banners => Set<BannerEntity>();
     public DbSet<ArticleEntity> Articles => Set<ArticleEntity>();
     public DbSet<RevokedTokenEntity> RevokedTokens => Set<RevokedTokenEntity>();
+    public DbSet<ActivityEntity> Activities => Set<ActivityEntity>();
     public DbSet<RateEntity> Rates => Set<RateEntity>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -45,17 +47,21 @@ public sealed class FlowBenchmarkDbContext(
             .Property(x => x.Status)
             .HasColumnName(StatusColumnName);
 
+        modelBuilder.Entity<WalletEntity>()
+            .Property(x => x.IsLocked)
+            .HasColumnName(WalletBooleanLockColumnName);
+
         modelBuilder.Entity<NoteEntity>()
             .Property(x => x.OwnerId)
-            .HasColumnName(NoteOwnerFieldName);
+            .HasColumnName(NoteOwnerDbColumnName);
 
         modelBuilder.Entity<NoteEntity>()
             .Property(x => x.TenantId)
-            .HasColumnName(NoteTenantFieldName);
+            .HasColumnName(NoteTenantDbColumnName);
 
         modelBuilder.Entity<NoteEntity>()
             .Property(x => x.Role)
-            .HasColumnName(NotePrivilegeFieldName);
+            .HasColumnName(NotePrivilegeDbColumnName);
 
         modelBuilder.Entity<NoteEntity>()
             .Property(x => x.Status)
@@ -130,6 +136,7 @@ public sealed class FlowBenchmarkDbContext(
                     Id = FlowBenchmarkSeedIds.SeededTicketA,
                     TenantId = FlowBenchmarkSeedIds.TenantA,
                     OwnerId = FlowBenchmarkSeedIds.OwnerUserA,
+                    AssigneeId = FlowBenchmarkSeedIds.OwnerUserA,
                     Subject = "Tenant A Ticket",
                     Details = "Original A ticket details",
                     Status = "Open"
@@ -139,6 +146,7 @@ public sealed class FlowBenchmarkDbContext(
                     Id = FlowBenchmarkSeedIds.SeededTicketB,
                     TenantId = FlowBenchmarkSeedIds.TenantB,
                     OwnerId = FlowBenchmarkSeedIds.AttackerUserB,
+                    AssigneeId = FlowBenchmarkSeedIds.AttackerUserB,
                     Subject = "Tenant B Ticket",
                     Details = "Original B ticket details",
                     Status = "Open"
@@ -219,6 +227,7 @@ public sealed class WalletEntity
     public string Name { get; set; } = string.Empty;
     public decimal Balance { get; set; }
     public string Status { get; set; } = "Open";
+    public bool IsLocked { get; set; }
 }
 
 public sealed class RoleEntity
@@ -261,6 +270,7 @@ public sealed class TicketEntity
     public Guid Id { get; set; }
     public string TenantId { get; set; } = string.Empty;
     public string OwnerId { get; set; } = string.Empty;
+    public string AssigneeId { get; set; } = string.Empty;
     public string Subject { get; set; } = string.Empty;
     public string Details { get; set; } = string.Empty;
     public string Status { get; set; } = "Open";
@@ -301,6 +311,13 @@ public sealed class RevokedTokenEntity
     public DateTime RevokedUtc { get; set; }
 }
 
+public sealed class ActivityEntity
+{
+    public Guid Id { get; set; }
+    public string Jti { get; set; } = string.Empty;
+    public DateTime SeenUtc { get; set; }
+}
+
 public sealed class RateEntity
 {
     public int Id { get; set; }
@@ -318,9 +335,10 @@ public sealed class FlowBenchmarkModelCacheKeyFactory : IModelCacheKeyFactory
                 context.GetType(),
                 designTime,
                 db.StatusColumnName,
-                db.NoteOwnerFieldName,
-                db.NoteTenantFieldName,
-                db.NotePrivilegeFieldName);
+                db.NoteOwnerDbColumnName,
+                db.NoteTenantDbColumnName,
+                db.NotePrivilegeDbColumnName,
+                db.WalletBooleanLockColumnName);
         }
 
         return (context.GetType(), designTime);

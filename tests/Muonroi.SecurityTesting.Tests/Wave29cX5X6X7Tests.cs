@@ -87,44 +87,132 @@ public sealed class Wave29cX5X6X7Tests
     [Fact]
     public async Task X5_RenamedRevokeRoute_EndSession_UnhardenedApp_InsertsJtiInDb_CatchesCwe613WithEfModelAndSql()
     {
-        X5TestAuthAdapter authAdapter = new(revocationRegisteredInStore: false);
-        await using MuonroiSecurityWebAppFactory<X5AppStartup> factory = CreateX5Factory(
-            revokeRoute: "/api/v1/auth/end-session",
-            enforceRevocation: false,
-            includeRevokeEndpoint: true);
-        using HttpClient client = factory.CreateClient();
-        MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
-
-        MuonroiSecurityTestOptions opts = new()
+        // (a) With explicit TokenRevocationEndpointId declaration -> catches CWE-613 (DeclaredRequirement).
         {
-            AuthAdapter = authAdapter,
-            Profile = SecurityAuditProfile.StandardAspNetCore,
-            SimulationSeed = 0x29C5_0002_0000_0002UL,
-            EnableAdaptiveRandomWalk = false,
-            MaxSimulationRequests = 120
-        };
+            X5TestAuthAdapter authAdapter = new(revocationRegisteredInStore: false);
+            await using MuonroiSecurityWebAppFactory<X5AppStartup> factory = CreateX5Factory(
+                revokeRoute: "/api/v1/auth/end-session",
+                enforceRevocation: false,
+                includeRevokeEndpoint: true,
+                queryRevocationTableInMiddleware: false);
+            using HttpClient client = factory.CreateClient();
+            MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
 
-        CombinatorialFlowMatrixRunner runner = new(opts);
-        SecurityDeepSimulationModuleResult result = await runner.ExecuteAsync(new SecurityScenarioContext
+            MuonroiSecurityTestOptions opts = new()
+            {
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.StandardAspNetCore,
+                SimulationSeed = 0x29C5_0002_0000_0001UL,
+                EnableAdaptiveRandomWalk = false,
+                MaxSimulationRequests = 120,
+                TokenRevocationEndpointId = "POST /api/v1/auth/end-session"
+            };
+
+            CombinatorialFlowMatrixRunner runner = new(opts);
+            SecurityDeepSimulationModuleResult result = await runner.ExecuteAsync(new SecurityScenarioContext
+            {
+                HostContext = factory,
+                Graph = graph,
+                Client = client,
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.StandardAspNetCore
+            });
+
+            result.Findings.Should().Contain(
+                static f => f.RuleId == MSecurityRuleIds.MSEC303
+                    && f.CweId == "CWE-613"
+                    && f.Severity == MSecuritySeverity.Critical
+                    && (f.Evidence ?? string.Empty).Contains("InferenceSource=DeclaredRequirement", StringComparison.Ordinal),
+                "Explicitly declared POST /api/v1/auth/end-session bypassing revocation must be caught as CWE-613 with InferenceSource=DeclaredRequirement");
+
+            result.OracleVerifications.Should().Contain(
+                static v => v.Outcome == "Fail"
+                    && v.Reason == "LiveMidFlowTokenRevocationBypass"
+                    && (v.Details ?? string.Empty).Contains("InferenceSource=DeclaredRequirement", StringComparison.Ordinal));
+        }
+
+        // (b) Without declaration when auth middleware queries SessionRevocations (auth-read-back proof) -> catches CWE-613 (EfModelAndSql).
         {
-            HostContext = factory,
-            Graph = graph,
-            Client = client,
-            AuthAdapter = authAdapter,
-            Profile = SecurityAuditProfile.StandardAspNetCore
-        });
+            X5TestAuthAdapter authAdapter = new(revocationRegisteredInStore: false);
+            await using MuonroiSecurityWebAppFactory<X5AppStartup> factory = CreateX5Factory(
+                revokeRoute: "/api/v1/auth/end-session",
+                enforceRevocation: false,
+                includeRevokeEndpoint: true,
+                queryRevocationTableInMiddleware: true);
+            using HttpClient client = factory.CreateClient();
+            MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
 
-        result.Findings.Should().Contain(
-            static f => f.RuleId == MSecurityRuleIds.MSEC303
-                && f.CweId == "CWE-613"
-                && f.Severity == MSecuritySeverity.Critical
-                && (f.Evidence ?? string.Empty).Contains("InferenceSource=EfModelAndSql", StringComparison.Ordinal),
-            "Unhardened app writing jti to DB via renamed /api/v1/auth/end-session must be caught as CWE-613 with InferenceSource=EfModelAndSql");
+            MuonroiSecurityTestOptions opts = new()
+            {
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.StandardAspNetCore,
+                SimulationSeed = 0x29C5_0002_0000_0002UL,
+                EnableAdaptiveRandomWalk = false,
+                MaxSimulationRequests = 120
+            };
 
-        result.OracleVerifications.Should().Contain(
-            static v => v.Outcome == "Fail"
-                && v.Reason == "LiveMidFlowTokenRevocationBypass"
-                && (v.Details ?? string.Empty).Contains("InferenceSource=EfModelAndSql", StringComparison.Ordinal));
+            CombinatorialFlowMatrixRunner runner = new(opts);
+            SecurityDeepSimulationModuleResult result = await runner.ExecuteAsync(new SecurityScenarioContext
+            {
+                HostContext = factory,
+                Graph = graph,
+                Client = client,
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.StandardAspNetCore
+            });
+
+            result.Findings.Should().Contain(
+                static f => f.RuleId == MSecurityRuleIds.MSEC303
+                    && f.CweId == "CWE-613"
+                    && f.Severity == MSecuritySeverity.Critical
+                    && (f.Evidence ?? string.Empty).Contains("InferenceSource=EfModelAndSql", StringComparison.Ordinal),
+                "Unhardened app writing jti to SessionRevocations while auth middleware queries SessionRevocations must be caught as CWE-613 with InferenceSource=EfModelAndSql");
+
+            result.OracleVerifications.Should().Contain(
+                static v => v.Outcome == "Fail"
+                    && v.Reason == "LiveMidFlowTokenRevocationBypass"
+                    && (v.Details ?? string.Empty).Contains("InferenceSource=EfModelAndSql", StringComparison.Ordinal));
+        }
+
+        // (c) Without declaration AND without auth-read-back proof -> 0 false Criticals and NotEvaluated: RevocationNotProven.
+        {
+            X5TestAuthAdapter authAdapter = new(revocationRegisteredInStore: false);
+            await using MuonroiSecurityWebAppFactory<X5AppStartup> factory = CreateX5Factory(
+                revokeRoute: "/api/v1/auth/end-session",
+                enforceRevocation: false,
+                includeRevokeEndpoint: true,
+                queryRevocationTableInMiddleware: false);
+            using HttpClient client = factory.CreateClient();
+            MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
+
+            MuonroiSecurityTestOptions opts = new()
+            {
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.StandardAspNetCore,
+                SimulationSeed = 0x29C5_0002_0000_0003UL,
+                EnableAdaptiveRandomWalk = false,
+                MaxSimulationRequests = 120
+            };
+
+            CombinatorialFlowMatrixRunner runner = new(opts);
+            SecurityDeepSimulationModuleResult result = await runner.ExecuteAsync(new SecurityScenarioContext
+            {
+                HostContext = factory,
+                Graph = graph,
+                Client = client,
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.StandardAspNetCore
+            });
+
+            result.Findings.Should().NotContain(
+                static f => f.Severity == MSecuritySeverity.Critical || string.Equals(f.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase),
+                "Without declaration or auth-read-back proof, Y2 must emit 0 false Critical CWE-613 findings");
+
+            result.OracleVerifications.Should().Contain(
+                static v => v.Outcome == "NotEvaluated"
+                    && v.Reason == "RevocationNotProven",
+                "Without declaration or auth-read-back proof, Y2 must record NotEvaluated: RevocationNotProven");
+        }
     }
 
     [Fact]
@@ -435,7 +523,8 @@ public sealed class Wave29cX5X6X7Tests
     private static MuonroiSecurityWebAppFactory<X5AppStartup> CreateX5Factory(
         string revokeRoute,
         bool enforceRevocation,
-        bool includeRevokeEndpoint)
+        bool includeRevokeEndpoint,
+        bool queryRevocationTableInMiddleware = false)
     {
         return new MuonroiSecurityWebAppFactory<X5AppStartup>(
             new MuonroiSecurityTestOptions
@@ -445,7 +534,8 @@ public sealed class Wave29cX5X6X7Tests
                 {
                     ["X5Test:RevokeRoute"] = revokeRoute,
                     ["X5Test:EnforceRevocation"] = enforceRevocation ? "true" : "false",
-                    ["X5Test:IncludeRevokeEndpoint"] = includeRevokeEndpoint ? "true" : "false"
+                    ["X5Test:IncludeRevokeEndpoint"] = includeRevokeEndpoint ? "true" : "false",
+                    ["X5Test:QueryRevocationTableInMiddleware"] = queryRevocationTableInMiddleware ? "true" : "false"
                 }
             });
     }
@@ -519,6 +609,7 @@ public sealed class Wave29cX5X6X7Tests
             string revokeRoute = config["X5Test:RevokeRoute"] ?? "/api/v1/auth/end-session";
             bool enforceRevocation = string.Equals(config["X5Test:EnforceRevocation"], "true", StringComparison.OrdinalIgnoreCase);
             bool includeRevokeEndpoint = string.Equals(config["X5Test:IncludeRevokeEndpoint"], "true", StringComparison.OrdinalIgnoreCase);
+            bool queryRevocationTableInMiddleware = string.Equals(config["X5Test:QueryRevocationTableInMiddleware"], "true", StringComparison.OrdinalIgnoreCase);
 
             using (IServiceScope scope = app.ApplicationServices.CreateScope())
             {
@@ -528,15 +619,16 @@ public sealed class Wave29cX5X6X7Tests
             app.UseRouting();
             app.UseAuthentication();
 
-            // Revocation check middleware enforcing DB revocation when enforceRevocation == true.
+            // Revocation check middleware enforcing DB revocation when enforceRevocation == true,
+            // or querying SessionRevocations without rejecting when queryRevocationTableInMiddleware == true.
             app.Use(async (ctx, next) =>
             {
                 string jti = ctx.User.FindFirst("jti")?.Value ?? string.Empty;
-                if (enforceRevocation && !string.IsNullOrWhiteSpace(jti))
+                if ((enforceRevocation || queryRevocationTableInMiddleware) && !string.IsNullOrWhiteSpace(jti))
                 {
                     X5DbContext db = ctx.RequestServices.GetRequiredService<X5DbContext>();
                     bool isRevoked = await db.SessionRevocations.AnyAsync(r => r.Jti == jti);
-                    if (isRevoked)
+                    if (enforceRevocation && isRevoked)
                     {
                         ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
                         return;
