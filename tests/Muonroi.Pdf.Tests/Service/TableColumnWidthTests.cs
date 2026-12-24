@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
 using static Muonroi.Pdf.Tests.Service.BoxModelLayoutTests;
 
 namespace Muonroi.Pdf.Tests.Service;
@@ -8,9 +10,11 @@ public sealed class TableColumnWidthTests
     private const string Red = "1.0000 0.0000 0.0000";
     private const string Blue = "0.0000 0.0000 1.0000";
     private const string Green = "0.0000 1.0000 0.0000";
+    private const string Png = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR42mM4oaEBRwzEcQDRQxGBoNNuZAAAAABJRU5ErkJggg==";
     private const float Px = 0.75f;
 
-    private static async Task<string> RenderAsync(string rows, int width = 200, string prefix = "")
+    private static async Task<string> RenderAsync(string rows, int width = 200, string prefix = "",
+        string bodyAttributes = "", string tableAttributes = "", string tableStyle = "border-collapse:collapse")
     {
         var services = new ServiceCollection();
         services.TryAddSingleton<IPdfCssPolicy, LegacyPrintPolicy>();
@@ -19,7 +23,7 @@ public sealed class TableColumnWidthTests
         using ServiceProvider provider = services.BuildServiceProvider();
         var svc = provider.GetRequiredService<IMPdfService>();
         string html = "<html><head><style>@font-face{font-family:serif;src:url(test.ttf);}td{padding:0}</style></head>" +
-            $"<body>{prefix}<table style='position:relative;border-collapse:collapse;background:#00ff00;width:{width}px'>" +
+            $"<body {bodyAttributes}>{prefix}<table {tableAttributes} style='position:relative;{tableStyle};background:#00ff00;width:{width}px'>" +
             rows + "</table></body></html>";
         var (bytes, _) = await svc.RenderToBytesAsync(html, new PdfRenderOptions { TemplateId = PdfServiceTestHarness.TemplateId });
         return InflateStreams(bytes);
@@ -102,5 +106,165 @@ public sealed class TableColumnWidthTests
         FillRect(pdf, Blue).W.Should().BeApproximately(200 * Px, 0.1f);
         (cell.X - table.X).Should().BeApproximately(x * Px, 0.1f);
         (table.Y + table.H - cell.Y - cell.H).Should().BeApproximately(y * Px, 0.1f);
+    }
+
+    [Theory]
+    [InlineData("left:13px", 13)]
+    [InlineData("right:5%", 160)]
+    [InlineData("", 100)]
+    public async Task AbsoluteLogo_UsesPositionedTableAndIntrinsicRatio(string offset, int x)
+    {
+        string pdf = await RenderAsync(
+            "<tr><td colspan='2' style='height:24px'></td></tr>" +
+            "<tr><td style='width:100px;height:50px'></td><td style='width:100px'>" +
+            $"<div style='overflow:hidden'><img src='data:image/png;base64,{Png}' " +
+            $"style='position:absolute;top:0;{offset};height:30px;max-width:60px'></div></td></tr>");
+        var table = FillRect(pdf, Green);
+        Match m = Regex.Match(pdf, @"([\d.]+) 0 0 ([\d.]+) ([\d.]+) ([\d.]+) cm\s+/Im\d+ Do");
+        m.Success.Should().BeTrue();
+        float Value(int i) => float.Parse(m.Groups[i].Value, CultureInfo.InvariantCulture);
+        (Value(3) - table.X).Should().BeApproximately(x * Px, 0.1f);
+        (Value(4) + Value(2)).Should().BeApproximately(table.Y + table.H, 0.1f);
+        Value(1).Should().BeApproximately(30 * Px, 0.1f);
+    }
+
+    [Theory]
+    [InlineData("", 0)]
+    [InlineData("border-spacing:3px", 3)]
+    public async Task CellSpacingAttribute_OverridesDefaultButYieldsToCss(string css, int gap)
+    {
+        string pdf = await RenderAsync(
+            "<tr><td style='height:20px;background:#ff0000'></td><td style='background:#0000ff'></td></tr>",
+            tableAttributes: "cellspacing='0'", tableStyle: css);
+        var first = FillRect(pdf, Red);
+        (FillRect(pdf, Blue).X - first.X - first.W).Should().BeApproximately(gap * Px, 0.1f);
+        FillRect(pdf, Green).H.Should().BeApproximately((20 + 2 * gap) * Px, 0.1f);
+    }
+
+    [Theory]
+    [InlineData("", 50)]
+    [InlineData("style='margin:0'", 0)]
+    public async Task BodyMarginHint_YieldsToAuthorCss(string css, int left)
+    {
+        string pdf = await RenderAsync("<tr><td style='height:10px'></td></tr>",
+            bodyAttributes: $"leftMargin='50' {css}");
+        FillRect(pdf, Green).X.Should().BeApproximately(28.3465f + left * Px, 0.1f);
+    }
+
+    [Fact]
+    public async Task CellPercentagePadding_UsesTableWidth()
+    {
+        string pdf = await RenderAsync(
+            "<tr><td style='width:100px'></td><td style='width:100px;padding-left:20%;background:#ff0000;color:#0000ff'>X</td></tr>");
+        (TextX(pdf, Blue) - FillRect(pdf, Red).X).Should().BeApproximately(40 * Px, 0.1f);
+    }
+
+    [Fact]
+    public async Task AbsoluteSignature_PreservesNegativeMarginAndZeroLineHeight()
+    {
+        string pdf = await RenderAsync(
+            "<tr><td style='height:30px'></td></tr><tr><td style='height:10px'></td>" +
+            "<td style='position:absolute;left:0;margin-top:-6px;line-height:0px;background:#ff0000'>" +
+            "<div>A</div><div style='height:18px'></div><div>B</div></td></tr>");
+        var table = FillRect(pdf, Green);
+        var cell = FillRect(pdf, Red);
+        cell.H.Should().BeApproximately(18 * Px, 0.1f);
+        (table.Y + table.H - cell.Y - cell.H).Should().BeApproximately(24 * Px, 0.1f);
+    }
+
+    [Fact]
+    public async Task RelativeBolderNote_UsesBoldFont()
+    {
+        string pdf = await RenderAsync(
+            "<tr><td style='font-weight:bolder;font-style:italic'>Note</td></tr>");
+        pdf.Should().Contain("2 Tr", "the test font uses synthetic bold");
+    }
+
+    [Theory]
+    [InlineData(80, 20, 0, 80, 40, 80)]
+    [InlineData(20, 80, 80, 0, 80, 40)]
+    [InlineData(50, 50, 0, 80, 40, 80)]
+    public async Task FixedWidthHintsInAutoTable_AvoidExcessGrowthInEitherOrder(
+        int a, int b, int minA, int minB, int expectedA, int expectedB)
+    {
+        string pdf = await RenderAsync(
+            $"<tr><td style='width:{a}px;background:#ff0000'><div style='height:12px;width:{minA}px'></div></td>" +
+            $"<td style='width:{b}px;background:#0000ff'><div style='height:12px;width:{minB}px'></div></td></tr>" +
+            "<tr><td colspan='2'><div style='width:120px;height:12px'></div></td></tr>", 100);
+        FillRect(pdf, Red).W.Should().BeApproximately(expectedA * Px, 0.1f);
+        FillRect(pdf, Blue).W.Should().BeApproximately(expectedB * Px, 0.1f);
+    }
+
+    [Fact]
+    public async Task LegacyClosingBreak_WrapsLikeOpeningBreak()
+    {
+        string rows = "<tr><td><nobr>A</nobr></br>B</td></tr>";
+        string actual = await RenderAsync(rows);
+        string expected = await RenderAsync(rows.Replace("</br>", "<br>"));
+        FillRect(actual, Green).H.Should().BeApproximately(FillRect(expected, Green).H, 0.1f);
+    }
+
+    [Fact]
+    public async Task MiddleAlignedCell_CentersContentWithinDeclaredHeight()
+    {
+        string pdf = await RenderAsync(
+            "<tr><td style='height:50px;vertical-align:middle'><div style='height:10px;background:#ff0000'></div></td></tr>");
+        var cell = FillRect(pdf, Green);
+        var child = FillRect(pdf, Red);
+        (child.Y - cell.Y).Should().BeApproximately(20 * Px, 0.1f);
+    }
+
+    [Fact]
+    public async Task SignatureParagraphs_UseInheritedFontSizeForMargins()
+    {
+        string pdf = await RenderAsync(
+            "<tr><td style='height:30px'></td>" +
+            "<td style='position:absolute;line-height:0;font-size:13px;background:#ff0000'>" +
+            "<p>A</p><div style='height:25px'></div><p>B</p></td></tr>");
+        FillRect(pdf, Red).H.Should().BeApproximately((3 * 13 + 25) * Px, 0.1f);
+    }
+
+    [Fact]
+    public async Task StaticOverflowWrapper_DoesNotReplacePositionedTable()
+    {
+        string pdf = await RenderAsync(
+            "<tr><td style='height:40px'></td></tr><tr><td>" +
+            "<div style='overflow:hidden;width:60px;height:20px'>" +
+            "<div style='position:absolute;right:10px;top:12px;width:20px;height:10px;background:#ff0000'></div>" +
+            "</div></td></tr>");
+        var table = FillRect(pdf, Green);
+        var box = FillRect(pdf, Red);
+        (box.X - table.X).Should().BeApproximately(170 * Px, 0.1f);
+        (table.Y + table.H - box.Y - box.H).Should().BeApproximately(12 * Px, 0.1f);
+    }
+
+    [Theory]
+    [InlineData("right", "", 160)]
+    [InlineData("center", "", 80)]
+    [InlineData("right", "display:block", 0)]
+    public async Task InlineImage_AlignsWithinPaddedCell(string align, string display, int offset)
+    {
+        string pdf = await RenderAsync(
+            $"<tr><td style='padding:0 10px;text-align:{align}'><div>" +
+            $"<img src='data:image/png;base64,{Png}' style='width:20px;{display}'></div></td></tr>");
+        var table = FillRect(pdf, Green);
+        Match image = Regex.Match(pdf, @"[\d.]+ 0 0 [\d.]+ ([\d.]+) [\d.]+ cm\s+/Im\d+ Do");
+        image.Success.Should().BeTrue();
+        float x = float.Parse(image.Groups[1].Value, CultureInfo.InvariantCulture);
+        (x - table.X).Should().BeApproximately((10 + offset) * Px, 0.1f);
+    }
+
+    [Theory]
+    [InlineData("top", 6)]
+    [InlineData("middle", 21)]
+    [InlineData("bottom", 36)]
+    public async Task CellVerticalAlignment_AppliesAsymmetricPaddingOnce(string alignment, int top)
+    {
+        string pdf = await RenderAsync(
+            $"<tr><td style='height:40px;padding:6px 0 2px;vertical-align:{alignment}'>" +
+            "<div style='height:10px;background:#ff0000'></div></td></tr>");
+        var table = FillRect(pdf, Green);
+        var child = FillRect(pdf, Red);
+        (table.Y + table.H - child.Y - child.H).Should().BeApproximately(top * Px, 0.1f);
     }
 }

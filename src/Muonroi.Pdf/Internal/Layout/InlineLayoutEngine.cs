@@ -32,6 +32,18 @@ internal sealed class InlineLayoutEngine
     public float Layout(IEnumerable<BoxNode> inlineChildren, LayoutContext context, List<PositionedElement> output, int pageIndex, PositionedPage? page = null)
     {
         var metrics = context.TextMetrics;
+        // Pagination replaces the tokens only after line layout. Reserve the
+        // printed digit width for alignment, keeping the tokens for stamping.
+        float MeasureWord(InlineBox box, string word)
+        {
+            int pages = Math.Max(1, context.TotalPages);
+            string printed = PaginationEngine.SubstituteCounters(word, pages, pages) ?? word;
+            float width = 0f;
+            foreach (char ch in printed)
+                width += metrics.GetCharWidth(ch, box.FontFamily, box.FontSize, box.Bold, box.Italic);
+            return width;
+        }
+
         // CSS 2.1 §9.5: inline content must be narrowed by any active floats in the same BFC.
         // Fix A2: use ContentOriginX as the left baseline inside table cells (ContentOriginX > 0
         // means the enclosing CellContext has set an absolute cell column X as the origin).
@@ -222,7 +234,8 @@ internal sealed class InlineLayoutEngine
                     };
 
                 float wordX = startX + currentX;
-                float wordY = lineY + yOffset;
+                // A zero-height line still paints glyphs centered on its baseline band.
+                float wordY = lineHeight == 0f ? lineY - boxHeight / 2f : lineY + yOffset;
 
                 output.Add(new PositionedElement
                 {
@@ -313,9 +326,7 @@ internal sealed class InlineLayoutEngine
                 {
                     text = string.Join(' ', text.Split(CssWhitespace, StringSplitOptions.RemoveEmptyEntries));
                     if (text.Length == 0) continue;
-                    float nobrWidth = 0f;
-                    foreach (char ch in text)
-                        nobrWidth += metrics.GetCharWidth(ch, box.FontFamily, box.FontSize, box.Bold, box.Italic);
+                    float nobrWidth = MeasureWord(box, text);
                     // Place as a single token; if it overflows, it overflows (corpus use-case)
                     float nobrNeeded = Fit(nobrWidth,
                         metrics.GetCharWidth(' ', box.FontFamily, box.FontSize, box.Bold, box.Italic),
@@ -344,9 +355,7 @@ internal sealed class InlineLayoutEngine
                         foreach (var lw in lineWords)
                         {
                             if (lw.Length == 0) continue;
-                            float lwWidth = 0f;
-                            foreach (char ch in lw)
-                                lwWidth += metrics.GetCharWidth(ch, box.FontFamily, box.FontSize, box.Bold, box.Italic);
+                            float lwWidth = MeasureWord(box, lw);
                             float lwNeeded = Fit(lwWidth, swPre, firstSpace, canBreak: true);
                             pendingWords.Add((box, lw, lwWidth, 0f, null, firstSpace));
                             firstSpace = true;
@@ -366,9 +375,7 @@ internal sealed class InlineLayoutEngine
 
                 foreach (var word in words)
                 {
-                    float wordWidth = 0f;
-                    foreach (char ch in word)
-                        wordWidth += metrics.GetCharWidth(ch, box.FontFamily, box.FontSize, box.Bold, box.Italic);
+                    float wordWidth = MeasureWord(box, word);
 
                     // Would adding this word (plus an inter-word space if not first on line) exceed
                     // the line width? Fit commits the line (with any glued run) when it would.

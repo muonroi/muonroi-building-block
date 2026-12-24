@@ -97,7 +97,7 @@ internal sealed class CascadeResolver
     // -----------------------------------------------------------------------
     private static readonly HashSet<string> UaInlineTags = new(StringComparer.OrdinalIgnoreCase)
     {
-        "span", "label", "a", "strong", "em", "b", "i", "u",
+        "span", "img", "label", "a", "strong", "em", "b", "i", "u",
         "code", "kbd", "mark", "small", "sub", "sup", "time",
         "cite", "abbr", "q", "var", "samp", "dfn",
         "tt", "s", "del", "ins", "bdo", "bdi", "ruby", "rt",
@@ -175,6 +175,13 @@ internal sealed class CascadeResolver
         ExpandShorthands(map);
 
         // Step 5: UA defaults (only for properties not yet set)
+        // A paragraph in a table cell uses its own computed font size for
+        // the default margins, including when the cell sets line-height:0.
+        if (element.LocalName == "p" && parentResolved?.GetValueOrDefault("display") == "table-cell")
+        {
+            SetIfAbsent(map, "margin-top", "1em");
+            SetIfAbsent(map, "margin-bottom", "1em");
+        }
         ApplyUaDefaults(element, map);
 
         // Step 6: Inheritance
@@ -624,6 +631,9 @@ internal sealed class CascadeResolver
             map[key] = value;
     }
 
+    private static string? PixelHint(OwnedElement element, string name) =>
+        int.TryParse(element.GetAttribute(name), out int pixels) && pixels >= 0 ? $"{pixels}px" : null;
+
     private static void ApplyUaDefaults(OwnedElement element, Dictionary<string, string> map)
     {
         string tag = element.LocalName?.ToLowerInvariant() ?? "";
@@ -687,18 +697,15 @@ internal sealed class CascadeResolver
         if (tag == "hr" && !map.ContainsKey("display"))
             map["display"] = "block";
 
-        // body → default margin: 8px (HTML UA stylesheet). AngleSharp's GetComputedStyle
-        // supplied this; the owned cascade must too, or all block content renders 8px
-        // (=6pt) too high. Set the expanded longhands (shorthand expansion already ran in
-        // step 4), and only fill gaps so author CSS still wins.
+        // HTML presentational hints override UA defaults, but never author CSS
+        // (including an explicit zero). Only accept non-negative pixel counts.
         if (tag == "body")
         {
             foreach (string side in new[] { "top", "right", "bottom", "left" })
-            {
-                if (!map.ContainsKey($"margin-{side}"))
-                    map[$"margin-{side}"] = "8px";
-            }
+                SetIfAbsent(map, $"margin-{side}", PixelHint(element, side + "margin") ?? "8px");
         }
+        if (tag == "table" && PixelHint(element, "cellspacing") is { } spacing)
+            SetIfAbsent(map, "border-spacing", spacing);
 
         // Block/heading/list UA box defaults (margins, heading font-size, list margin/marker).
         if (UaBoxDefaults.TryGetValue(tag, out (string Prop, string Val)[]? boxDefaults))

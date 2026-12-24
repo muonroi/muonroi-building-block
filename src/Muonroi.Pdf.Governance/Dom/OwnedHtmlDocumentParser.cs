@@ -116,8 +116,12 @@ internal static class OwnedHtmlDocumentParser
                 continue;
             }
 
+            // HTML treats </br> as a break. Route it through the normal opening
+            // tag path so element limits and implicit body handling still apply.
+            bool closingBreak = svgDepth == 0 && html.AsSpan(lt).StartsWith("</br>", StringComparison.OrdinalIgnoreCase);
+
             // Closing tag: </tagName ...>
-            if (lt + 1 < len && html[lt + 1] == '/')
+            if (!closingBreak && lt + 1 < len && html[lt + 1] == '/')
             {
                 int nameStart = lt + 2;
                 while (nameStart < len && char.IsWhiteSpace(html[nameStart])) nameStart++;
@@ -149,9 +153,9 @@ internal static class OwnedHtmlDocumentParser
             }
 
             // Opening tag: <tagName attrs... [/]>
-            if (lt + 1 < len && IsTagStartChar(html[lt + 1]))
+            if (closingBreak || (lt + 1 < len && IsTagStartChar(html[lt + 1])))
             {
-                int p = lt + 1;
+                int p = lt + (closingBreak ? 2 : 1);
                 int nameStart = p;
                 while (p < len && IsTagNameChar(html[p])) p++;
                 string tagName = html.Substring(nameStart, p - nameStart).ToLowerInvariant();

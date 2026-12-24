@@ -290,39 +290,6 @@ internal sealed class BoxTreeBuilder
         box.MarginLeftAuto = IsAuto(style.GetValue("margin-left"));
         box.MarginRightAuto = IsAuto(style.GetValue("margin-right"));
 
-        // Fix C1: IE-era HTML body legacy margin attributes (leftmargin, topmargin, rightmargin,
-        // bottommargin). These are NOT CSS properties — AngleSharp never puts them in computed style.
-        // Apply them as px margins only when the CSS cascade has not already set a non-zero value.
-        // Ref: https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/body
-        // (IE-era attributes deprecated but still used in legacy print-HTML templates, e.g. HSLA_E).
-        if (string.Equals(box.Source?.LocalName, "body", StringComparison.OrdinalIgnoreCase))
-        {
-            if (box.MarginLeft == 0f)
-            {
-                var lm = box.Source?.GetAttribute("leftmargin");
-                if (!string.IsNullOrWhiteSpace(lm))
-                    box.MarginLeft = ParseLength(lm + "px", fontSize);
-            }
-            if (box.MarginTop == 0f)
-            {
-                var tm = box.Source?.GetAttribute("topmargin");
-                if (!string.IsNullOrWhiteSpace(tm))
-                    box.MarginTop = ParseLength(tm + "px", fontSize);
-            }
-            if (box.MarginRight == 0f)
-            {
-                var rm = box.Source?.GetAttribute("rightmargin");
-                if (!string.IsNullOrWhiteSpace(rm))
-                    box.MarginRight = ParseLength(rm + "px", fontSize);
-            }
-            if (box.MarginBottom == 0f)
-            {
-                var bm = box.Source?.GetAttribute("bottommargin");
-                if (!string.IsNullOrWhiteSpace(bm))
-                    box.MarginBottom = ParseLength(bm + "px", fontSize);
-            }
-        }
-
         box.PaddingTop = ParseLength(style.GetValue("padding-top"), fontSize);
         box.PaddingRight = ParseLength(style.GetValue("padding-right"), fontSize);
         box.PaddingBottom = ParseLength(style.GetValue("padding-bottom"), fontSize);
@@ -530,7 +497,7 @@ internal sealed class BoxTreeBuilder
         // that AngleSharp cascades correctly).
         var fwAll = style.GetValue("font-weight");
         if (!string.IsNullOrEmpty(fwAll))
-            box.Bold = fwAll is "bold"
+            box.Bold = fwAll is "bold" or "bolder"
                 || (int.TryParse(fwAll, out int fwInt) && fwInt >= 700);
 
         // Step 2: UA stylesheet defaults — apply when no author-level font-weight was found.
@@ -1484,7 +1451,7 @@ internal sealed class BoxTreeBuilder
         // itself (e.g. <strong> has font-weight:bold in UA; explicit "normal" overrides UA).
         var fontWeight = style.GetValue("font-weight");
         if (!string.IsNullOrEmpty(fontWeight))
-            inline.Bold = fontWeight is "bold"
+            inline.Bold = fontWeight is "bold" or "bolder"
                 || (int.TryParse(fontWeight, out int weight) && weight >= 700);
 
         var fontStyle = style.GetValue("font-style");
@@ -1501,7 +1468,9 @@ internal sealed class BoxTreeBuilder
         if (!string.IsNullOrEmpty(lineHeightVal) && lineHeightVal != "normal")
         {
             ReadOnlySpan<char> lhSpan = lineHeightVal.AsSpan().Trim();
-            if (lhSpan.EndsWith("px", StringComparison.Ordinal))
+            if (lhSpan is "0" or "0px" or "0pt" or "0%")
+                inline.LineHeightFactor = 0f;
+            else if (lhSpan.EndsWith("px", StringComparison.Ordinal))
             {
                 float px = TryParseFloat(lhSpan[..^2]);
                 float ptVal = px * (float)Units.PxToPt;

@@ -453,7 +453,7 @@ internal sealed class PaginationEngine
             PageIndex = pageIndex
         };
 
-    private static string? SubstituteCounters(string? s, int oneBased, int totalPages)
+    internal static string? SubstituteCounters(string? s, int oneBased, int totalPages)
     {
         if (string.IsNullOrEmpty(s) || !s.Contains("counter(", StringComparison.Ordinal))
             return s;

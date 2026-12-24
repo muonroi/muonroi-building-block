@@ -103,6 +103,19 @@ public sealed class TextInheritanceAndMultiPageOptionsTests
 
     // ── 1. Text-node inheritance ────────────────────────────────────────────────
 
+    [Theory]
+    [InlineData("normal")]
+    [InlineData("nowrap")]
+    public async Task RightHeader_AlignsUsingPrintedCounterWidth(string whiteSpace)
+    {
+        PdfRenderOptions Header(string text) => Options(header: new PdfHeaderFooter(
+            RightHtml: $"<span style='color:#ff0000;white-space:{whiteSpace}'>Page {text}</span>"));
+        var (actual, _) = await RenderAsync(Doc("Body"), Header("counter(page)/counter(pages)"));
+        var (literal, _) = await RenderAsync(Doc("Body"), Header("1/1"));
+        const string red = "1.0000 0.0000 0.0000";
+        BoxModelLayoutTests.TextX(actual, red).Should().BeApproximately(BoxModelLayoutTests.TextX(literal, red), 0.1f);
+    }
+
     [Fact]
     public async Task BlockText_InheritsColor_FromInlineStyle()
     {

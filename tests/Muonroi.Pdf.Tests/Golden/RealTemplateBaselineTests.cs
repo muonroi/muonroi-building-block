@@ -334,18 +334,11 @@ public sealed class RealTemplateBaselineTests(ITestOutputHelper output)
         // Phase 12 G8 fix (CurrentY=0): top margin no longer double-counted, so the form fits one
         // page again — HBND_F and HBCX_F dropped from a spurious 2 (blank page 1) to 1.
         ["HBND_F"] = 1,
-        // Commit 182ab6fa (PaginationEngine oversized-container fix): wrapper tables/blocks taller
-        // than a single page no longer force spurious breaks before themselves, eliminating 2 empty
-        // breaks on GTHA_F, GTND_F, and CHNG_F (visually verified complete 2-page PDFs).
-        ["GTHA_F"] = 2,
-        // GTND_F: 13px text + its "Kiểm tra / CONTAINER" cell no longer collapsed by the invalid
-        // line-height:-1px (now ignored) → content is ~5.7pt taller than the page body, so the
-        // trailing signature lines continue on page 2 (page 1 holds 70 of 76 text runs; the old
-        // blank-page-1 futile break is fixed in PaginationEngine).
-        ["GTND_F"] = 2,
-
-        // Multi-page due to table overflow (G14 fix + 182ab6fa oversized-container fix: 4 -> 2).
-        ["CHNG_F"] = 2,
+        // cellspacing="0" removes the default 2px gap across the spacer grid.
+        // All rows and signatures fit one A4 landscape page at Zoom=1.
+        ["GTHA_F"] = 1,
+        ["GTND_F"] = 1,
+        ["CHNG_F"] = 1,
         ["HBCX_F"] = 1,
 
         // Single-page templates (no table overflow with G14 fix).

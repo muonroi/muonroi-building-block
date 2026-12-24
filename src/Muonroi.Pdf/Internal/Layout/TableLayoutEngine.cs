@@ -38,6 +38,8 @@ internal sealed class TableLayoutEngine
 
         int columnCount = ComputeColumnCount(rows);
 
+        ResolveCellPadding(rows, tableWidth);
+
         // Assign column indices before computing widths (width calc needs ColumnIndex for spanning).
         AssignColumnIndices(rows, columnCount);
 
@@ -48,6 +50,9 @@ internal sealed class TableLayoutEngine
 
         if (!fixedLayout && columnCount > 0)
             usedWidth = MathF.Max(tableWidth, colWidths.Sum() + borderSpacing * (columnCount + 1));
+
+        if (usedWidth > tableWidth)
+            ResolveCellPadding(rows, usedWidth);
 
         // Absolute X start of each column.
         float[] colX = new float[columnCount];
@@ -95,6 +100,13 @@ internal sealed class TableLayoutEngine
         for (int r = 1; r < rows.Count; r++)
             rowY[r] = rowY[r - 1] + rowHeights[r - 1] + borderSpacing;
 
+        float tableHeight = borderSpacing;
+        foreach (float h in rowHeights)
+            tableHeight += h + borderSpacing;
+
+        Rect? positionedTable = table.Position is "relative" or "absolute"
+            ? new Rect(tableX, startY, usedWidth, tableHeight) : null;
+
         // Final pass: lay out each cell for real and emit PositionedElements.
         List<PositionedElement>? headerElements = headerRowCount > 0 ? new List<PositionedElement>() : null;
         // Per-row elements for repeatable group-header rows (data-mr-repeat-group).
@@ -112,7 +124,7 @@ internal sealed class TableLayoutEngine
                 float cellWidth = CellWidth(cell.ColumnIndex, cell.Colspan, colWidths, borderSpacing);
                 float cellY = rowY[r];
 
-                var cellOut = LayoutCell(cell, cellX, cellY, cellWidth, cellHeight, context, pageIndex);
+                var cellOut = LayoutCell(cell, cellX, cellY, cellWidth, cellHeight, context, pageIndex, positionedTable);
                 output.AddRange(cellOut);
 
                 if (headerElements is not null && r < headerRowCount)
@@ -128,10 +140,6 @@ internal sealed class TableLayoutEngine
                 }
             }
         }
-
-        float tableHeight = borderSpacing;
-        foreach (float h in rowHeights)
-            tableHeight += h + borderSpacing;
 
         // Out-of-flow cells do not reserve slots or influence column/row sizing.
         // Without a top offset the static position stays at the original row.
@@ -155,7 +163,7 @@ internal sealed class TableLayoutEngine
             }
             float x = !float.IsNaN(left) ? tableX + left
                 : !float.IsNaN(right) ? tableX + usedWidth - right - width : tableX;
-            float y = float.IsNaN(top) ? rowY[row] : startY + top;
+            float y = (float.IsNaN(top) ? rowY[row] : startY + top) + cell.MarginTop;
             output.AddRange(LayoutCell(cell, x, y, width, null, context, pageIndex));
         }
 
@@ -184,21 +192,42 @@ internal sealed class TableLayoutEngine
         return tableHeight;
     }
 
-    private List<PositionedElement> LayoutCell(TableCellBox cell, float cellX, float cellY,
-        float cellWidth, float? rowHeight, LayoutContext context, int pageIndex)
+    // Resolve horizontal percentages using the table width on each pass. A nested
+    // table can be measured at a different width from its final containing cell.
+    private static void ResolveCellPadding(List<List<TableCellBox>> rows, float width)
     {
-        float contentHeight = MeasureCell(cell, cellWidth, context);
+        foreach (var row in rows)
+        foreach (var cell in row)
+        {
+            if (TryParsePercent(cell.Source?.Style.GetValue("padding-left"), out float leftPct))
+                cell.PaddingLeft = width * leftPct / 100f;
+            if (TryParsePercent(cell.Source?.Style.GetValue("padding-right"), out float rightPct))
+                cell.PaddingRight = width * rightPct / 100f;
+        }
+    }
+
+    private List<PositionedElement> LayoutCell(TableCellBox cell, float cellX, float cellY,
+        float cellWidth, float? rowHeight, LayoutContext context, int pageIndex, Rect? positionedTable = null)
+    {
+        // Row sizing includes the cell's declared height. Alignment needs the
+        // natural height of the content inside that row.
+        float contentHeight = MeasureCell(cell, cellWidth, context,
+            naturalHeight: rowHeight.HasValue && cell.VerticalAlign is "middle" or "bottom");
         float cellHeight = rowHeight ?? contentHeight;
         float vAlignOffset = cell.VerticalAlign switch
         {
             "middle" => MathF.Max(0f, (cellHeight - contentHeight) / 2f),
-            "bottom" => MathF.Max(0f, cellHeight - contentHeight - cell.PaddingBottom),
+            "bottom" => MathF.Max(0f, cellHeight - contentHeight),
             _ => 0f  // "top" is default
         };
         float cellContentOriginX = cellX + cell.PaddingLeft + cell.BorderLeft;
-        var cellCtx = CellContext(context, cellWidth, cellY + cell.PaddingTop + vAlignOffset,
+        // Block layout applies the cell padding and border to this origin.
+        var cellCtx = CellContext(context, cellWidth, cellY + vAlignOffset,
             cell: cell, cellOriginX: cellContentOriginX, cellHeight: cellHeight,
             shareRepeatLists: true);
+        // A static cell does not intercept absolute descendants of a positioned table.
+        if (positionedTable.HasValue && cell.Position is not ("relative" or "absolute"))
+            cellCtx.ContainingBlockRect = positionedTable;
         var cellOut = new List<PositionedElement>
         {
             new PositionedElement
@@ -291,7 +320,7 @@ internal sealed class TableLayoutEngine
 
     // Measure cell content height without emitting output.
     // cellOriginX is 0 for measurement passes (X doesn't affect height calculation).
-    private float MeasureCell(TableCellBox cell, float cellWidth, LayoutContext ctx)
+    private float MeasureCell(TableCellBox cell, float cellWidth, LayoutContext ctx, bool naturalHeight = false)
     {
         var mc = CellContext(ctx, cellWidth, ctx.CurrentY, cell: cell, cellOriginX: 0f);
         // G23b: prevent double-application of WidthRaw % inside BlockLayoutEngine.
@@ -299,12 +328,20 @@ internal sealed class TableLayoutEngine
         // so ResolveWidth inside Layout does not reapply the % against the column width.
         var savedWidthRaw = cell.WidthRaw;
         float savedWidth = cell.Width;
+        float savedHeight = cell.Height;
         cell.Width = cellWidth;
         cell.WidthRaw = null;
-        float height = _blockEngine.Layout(cell, mc, new List<PositionedElement>(), 0);
-        cell.WidthRaw = savedWidthRaw;  // restore defensively for any subsequent reads
-        cell.Width = savedWidth;
-        return height;
+        if (naturalHeight) cell.Height = -1f;
+        try
+        {
+            return _blockEngine.Layout(cell, mc, new List<PositionedElement>(), 0);
+        }
+        finally
+        {
+            cell.WidthRaw = savedWidthRaw;
+            cell.Width = savedWidth;
+            cell.Height = savedHeight;
+        }
     }
 
     // Fix A2: cellOriginX is the absolute X of the cell's content-left edge (colX + borderLeft + paddingLeft).
@@ -312,9 +349,7 @@ internal sealed class TableLayoutEngine
     // inside the cell uses the cell's column X as the left baseline, not the page left margin.
     // Without this, all cell content renders at PageMarginLeftPt regardless of which column it is in.
     //
-    // G9 (phase 8.11a): also set ContainingBlockRect to the cell's rect so that abs-pos
-    // descendants inside the cell are anchored to the cell, not to the page. Per CSS 2.1 §10.1
-    // table cells always establish a containing block for their abs-pos descendants.
+    // Keep the cell anchor as the fallback for tables without positioning.
     // G23h: cell parameter added so TextAlign from the cell box can be seeded into the child
     // LayoutContext. Without this the cell boundary silently drops text-align even when
     // BoxTreeBuilder correctly resolved it via class-rule or UA default.
@@ -683,6 +718,7 @@ internal sealed class TableLayoutEngine
         bool noWrap = whiteSpace is "nowrap" or "pre";
         foreach (BoxNode child in box.Children)
         {
+            if (child.Position == "absolute") continue;
             (float cMin, float cPref) = IntrinsicWidths(child, metrics);
             if (cMin > min) min = cMin;
             if (child.IsInlineLevel && child is not LineBreakBox)

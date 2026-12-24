@@ -68,18 +68,10 @@ internal sealed class BlockLayoutEngine
             : context.PageMarginLeftPt + box.MarginLeft + box.BorderLeft + box.PaddingLeft;
         float contentY = context.CurrentY + box.PaddingTop + box.BorderTop;
 
-        // Detect if this box establishes a containing block for abs-pos children.
-        // Primary rule: CSS 2.1 §10.1 — position:relative with explicit dimensions.
-        // Pragmatic deviation: overflow:hidden/scroll/auto also establishes a containing block.
-        // Rationale: authors use overflow:hidden as a layout boundary (containing floats,
-        // isolating content). Abs-pos children inside such a box should be anchored to it,
-        // not to the page. CSS 2.1 §10.1 strictly requires position:relative, but
-        // overflow:hidden is the dominant authoring convention for this pattern (e.g. HBND_F
-        // template: <img position:absolute> inside <div style="overflow:hidden"> inside <td>).
-        // Without this deviation the ContainingBlockRect is never set and the image falls back
-        // to page top-left coordinates.
-        bool isContainingBlock = (box.Position == "relative" && box.Width > 0f && box.Height > 0f)
-            || (box.Overflow is "hidden" or "scroll" or "auto" && box.Width > 0f && box.Height > 0f);
+        // A static clipping wrapper is only a fallback when no positioning ancestor exists.
+        bool isContainingBlock = box.Width > 0f && box.Height > 0f &&
+            (box.Position == "relative" || (context.ContainingBlockRect is null &&
+                box.Overflow is "hidden" or "scroll" or "auto"));
         Rect? savedContainingBlock = context.ContainingBlockRect;
 
         // Empty-block collapse (CSS 2.1 §8.3.1 case 3): no children + no border/padding/min-height → height 0
@@ -113,7 +105,7 @@ internal sealed class BlockLayoutEngine
             childContext.ContainingBlockRect = new Rect(contentX, contentY, box.Width, box.Height);
 
         // Deferred abs-pos list for post-normal-flow placement (CSS 2.1 §9.6).
-        var deferredAbsPos = new List<(BoxNode Child, Rect ContainingBlock)>();
+        var deferredAbsPos = new List<(BoxNode Child, Rect ContainingBlock, float StaticX, float Width)>();
 
         // Float accumulator: reset when entering a BFC root; propagate from parent otherwise.
         if (bfcRoot)
@@ -179,22 +171,25 @@ internal sealed class BlockLayoutEngine
             : childY - contentY;
 
         // Post-normal-flow: resolve deferred abs-pos children (CSS 2.1 §9.6).
-        foreach (var (absChild, cb) in deferredAbsPos)
+        foreach (var (absChild, cb, staticX, absWidth) in deferredAbsPos)
         {
             float resolvedLeft = ResolvePositionOffset(absChild.LeftRaw, cb.Width);
             float resolvedRight = ResolvePositionOffset(absChild.RightRaw, cb.Width);
             float resolvedTop = ResolvePositionOffset(absChild.TopRaw, cb.Height);
 
-            float absWidth = absChild.Width > 0f ? absChild.Width : cb.Width;
             float absX = !float.IsNaN(resolvedLeft)
                 ? cb.X + resolvedLeft
-                : (!float.IsNaN(resolvedRight) ? cb.X + cb.Width - absWidth - resolvedRight : cb.X);
+                : (!float.IsNaN(resolvedRight) ? cb.X + cb.Width - absWidth - resolvedRight : staticX);
             float absY = !float.IsNaN(resolvedTop) ? cb.Y + resolvedTop : cb.Y;
 
             float absHeight;
             if (absChild.Height > 0f)
             {
                 absHeight = absChild.Height;
+            }
+            else if (absChild is ReplacedBox { NaturalWidth: > 0f, NaturalHeight: > 0f } image)
+            {
+                absHeight = absWidth * image.NaturalHeight / image.NaturalWidth;
             }
             else
             {
@@ -224,7 +219,7 @@ internal sealed class BlockLayoutEngine
     }
 
     private float DispatchLayout(BoxNode child, LayoutContext ctx, List<PositionedElement> output, int pageIndex,
-        List<(BoxNode Child, Rect ContainingBlock)>? deferredAbsPos = null)
+        List<(BoxNode Child, Rect ContainingBlock, float StaticX, float Width)>? deferredAbsPos = null)
     {
         float childWidth = ResolveWidth(child, ctx);
         float startY = ctx.CurrentY;
@@ -233,7 +228,11 @@ internal sealed class BlockLayoutEngine
         if (child.Position == "absolute")
         {
             var cb = ctx.ContainingBlockRect ?? new Rect(ctx.PageMarginLeftPt, 0f, ctx.AvailableWidth, ctx.PageHeight);
-            deferredAbsPos?.Add((child, cb));
+            // Keep the static origin when neither horizontal inset is specified.
+            // Replaced elements retain their intrinsic ratio and width constraints.
+            float staticX = ctx.ContentOriginX > 0f ? ctx.ContentOriginX : cb.X;
+            float width = child is ReplacedBox ? childWidth : child.Width > 0f ? child.Width : cb.Width;
+            deferredAbsPos?.Add((child, cb, staticX, width));
             return 0f;
         }
 
@@ -506,6 +505,18 @@ internal sealed class BlockLayoutEngine
                 // Fix G2 (phase 8.8): respect ContentOriginX for block-level images inside float
                 // children or table cells (same pattern as HrBox Fix F2).
                 float imgOriginX = ctx.ContentOriginX > 0f ? ctx.ContentOriginX : ctx.PageMarginLeftPt;
+                // Replaced elements are dispatched separately from the text run.
+                // Inline images still follow their containing line's alignment.
+                if (replacedChild.Display is "inline" or "inline-block")
+                {
+                    float space = ctx.AvailableWidth - childWidth - replacedChild.MarginLeft - replacedChild.MarginRight;
+                    imgOriginX += ctx.TextAlign switch
+                    {
+                        "center" => space / 2f,
+                        "right" => space,
+                        _ => 0f
+                    };
+                }
                 output.Add(new PositionedElement
                 {
                     Source = replacedChild,
