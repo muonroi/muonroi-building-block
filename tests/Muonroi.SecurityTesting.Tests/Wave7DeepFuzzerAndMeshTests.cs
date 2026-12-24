@@ -37,6 +37,7 @@ public sealed class Wave7DeepFuzzerAndMeshTests
                 options.EnableBuiltInSinkProbes = false;
                 options.EnableIlBranchSeedFuzzing = false; // Prove CoverageGuidedFuzzEngine alone solves all 3 nested gates!
                 options.EnableCoverageGuidedFuzzing = true;
+                options.SimulationSeed = 0x4D53454353494D31UL;
                 options.MaxCoverageFuzzIterations = 400;
                 options.EnableAdaptiveRandomWalk = false;
                 options.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
@@ -63,6 +64,7 @@ public sealed class Wave7DeepFuzzerAndMeshTests
                 options.EnableBuiltInSinkProbes = false;
                 options.EnableIlBranchSeedFuzzing = false;
                 options.EnableCoverageGuidedFuzzing = true;
+                options.SimulationSeed = 0x4D53454353494D31UL;
                 options.MaxCoverageFuzzIterations = 80;
                 options.MaxLatencyAnomalyMilliseconds = 80;
                 options.EnableAdaptiveRandomWalk = false;

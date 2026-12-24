@@ -19,12 +19,15 @@ internal sealed record ObservedSqlCommand(
     string CommandText,
     bool HasTenantPredicate,
     DateTimeOffset ObservedAtUtc,
-    IReadOnlyList<string>? ReferencedIdValues = null);
+    IReadOnlyList<string>? ReferencedIdValues = null,
+    long WriteSequenceNumber = 0,
+    IReadOnlyList<string>? UpdatedColumns = null);
 
 /// <summary>
 /// Aggregated SQL read/write telemetry computed from captured <see cref="ObservedSqlCommand"/> entries,
 /// separating <c>INSERT</c>, <c>UPDATE</c>, and <c>DELETE</c>/<c>MERGE</c> counts as well as entity IDs
-/// referenced specifically in mutating (<c>UPDATE</c>/<c>DELETE</c>/<c>MERGE</c>) vs <c>INSERT</c> statements.
+/// referenced specifically in mutating (<c>UPDATE</c>/<c>DELETE</c>/<c>MERGE</c>) vs <c>INSERT</c> statements
+/// and ordered substantive write events.
 /// </summary>
 internal sealed record ScopedSqlCommandSummary(
     int ReadCount,
@@ -35,7 +38,8 @@ internal sealed record ScopedSqlCommandSummary(
     IReadOnlyList<string>? WriteTables,
     IReadOnlyList<string>? ReferencedIds,
     IReadOnlyList<string>? MutationReferencedIds,
-    IReadOnlyList<string>? InsertReferencedIds);
+    IReadOnlyList<string>? InsertReferencedIds,
+    IReadOnlyList<PeerSqlWriteEventRecord>? WriteEvents = null);
 
 /// <summary>
 /// Thread-safe, AsyncLocal-scoped EF Core and ADO.NET (<c>SqlClientDiagnosticListener</c>)
@@ -103,6 +107,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static int s_activeCaptureCount;
+    private static long s_globalWriteSequence;
 
     private readonly AsyncLocal<CaptureBufferState?> _activeBuffer = new();
     private readonly ConcurrentBag<IDisposable> _subscriptions = [];
@@ -205,16 +210,33 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
                 }
 
                 IReadOnlyList<string>? cmdReferencedIds = allReferencedIdValues;
+                string effectiveSegmentSql = sql;
                 if (batchSegments is { Length: > 1 })
                 {
                     string? matchedSegment = FindMatchingBatchSegment(batchSegments, operation, tableName);
                     if (!string.IsNullOrWhiteSpace(matchedSegment))
                     {
+                        effectiveSegmentSql = matchedSegment;
                         cmdReferencedIds = ExtractReferencedIdValuesForSegment(dbCommand, matchedSegment);
                     }
                 }
 
-                state.Commands.Add(new ObservedSqlCommand(operation, tableName, sql, hasTenantPredicate, observedAtUtc, cmdReferencedIds));
+                long writeSequence = IsWriteOperation(operation)
+                    ? Interlocked.Increment(ref s_globalWriteSequence)
+                    : 0;
+                IReadOnlyList<string>? updatedColumns = IsUpdateOperation(operation)
+                    ? ExtractUpdatedColumns(effectiveSegmentSql)
+                    : null;
+
+                state.Commands.Add(new ObservedSqlCommand(
+                    operation,
+                    tableName,
+                    sql,
+                    hasTenantPredicate,
+                    observedAtUtc,
+                    cmdReferencedIds,
+                    writeSequence,
+                    updatedColumns));
             }
         }
     }
@@ -291,6 +313,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         HashSet<string> seenMutationReferencedIds = new(StringComparer.OrdinalIgnoreCase);
         List<string> insertReferencedIds = [];
         HashSet<string> seenInsertReferencedIds = new(StringComparer.OrdinalIgnoreCase);
+        List<PeerSqlWriteEventRecord> writeEvents = [];
 
         foreach (ObservedSqlCommand cmd in commands)
         {
@@ -325,6 +348,19 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
                 {
                     writeTables.Add(cmd.TableName);
                 }
+
+                long seq = cmd.WriteSequenceNumber > 0
+                    ? cmd.WriteSequenceNumber
+                    : Interlocked.Increment(ref s_globalWriteSequence);
+                IReadOnlyList<string> updatedCols = cmd.UpdatedColumns
+                    ?? (isUpdate ? ExtractUpdatedColumns(cmd.CommandText) : Array.Empty<string>());
+                writeEvents.Add(new PeerSqlWriteEventRecord(
+                    SequenceNumber: seq,
+                    TimestampTicks: cmd.ObservedAtUtc.UtcTicks,
+                    TableName: cmd.TableName,
+                    Operation: cmd.Operation,
+                    UpdatedColumns: updatedCols,
+                    ReferencedIds: cmd.ReferencedIdValues ?? Array.Empty<string>()));
             }
 
             if (!isPassive && cmd.ReferencedIdValues is { Count: > 0 })
@@ -373,7 +409,101 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             WriteTables: sortedWriteTables,
             ReferencedIds: referencedIds.Count > 0 ? referencedIds : Array.Empty<string>(),
             MutationReferencedIds: mutationReferencedIds.Count > 0 ? mutationReferencedIds : Array.Empty<string>(),
-            InsertReferencedIds: insertReferencedIds.Count > 0 ? insertReferencedIds : Array.Empty<string>());
+            InsertReferencedIds: insertReferencedIds.Count > 0 ? insertReferencedIds : Array.Empty<string>(),
+            WriteEvents: writeEvents.Count > 0 ? writeEvents : null);
+    }
+
+    /// <summary>
+    /// Extracts normalized column names assigned in the <c>SET</c> clause of an <c>UPDATE</c> statement.
+    /// </summary>
+    internal static IReadOnlyList<string> ExtractUpdatedColumns(string? sql)
+    {
+        if (string.IsNullOrWhiteSpace(sql))
+        {
+            return Array.Empty<string>();
+        }
+
+        Match setMatch = Regex.Match(sql, @"\bSET\b", RegexOptions.IgnoreCase);
+        if (!setMatch.Success)
+        {
+            return Array.Empty<string>();
+        }
+
+        int startIndex = setMatch.Index + setMatch.Length;
+        int endIndex = sql.Length;
+        Match endMatch = Regex.Match(
+            sql[startIndex..],
+            @"\b(?:WHERE|OUTPUT|RETURNING|FROM)\b|;",
+            RegexOptions.IgnoreCase);
+        if (endMatch.Success)
+        {
+            endIndex = startIndex + endMatch.Index;
+        }
+
+        string setClause = sql[startIndex..endIndex];
+        if (string.IsNullOrWhiteSpace(setClause))
+        {
+            return Array.Empty<string>();
+        }
+
+        List<string> columns = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        int parenDepth = 0;
+        bool inSingleQuote = false;
+        int assignmentStart = 0;
+
+        for (int i = 0; i <= setClause.Length; i++)
+        {
+            char ch = i < setClause.Length ? setClause[i] : ',';
+            if (ch == '\'' && i < setClause.Length)
+            {
+                inSingleQuote = !inSingleQuote;
+                continue;
+            }
+
+            if (inSingleQuote)
+            {
+                continue;
+            }
+
+            if (ch == '(')
+            {
+                parenDepth++;
+                continue;
+            }
+
+            if (ch == ')' && parenDepth > 0)
+            {
+                parenDepth--;
+                continue;
+            }
+
+            if (ch == ',' && parenDepth == 0)
+            {
+                string assignment = setClause[assignmentStart..i];
+                assignmentStart = i + 1;
+                int eqIdx = assignment.IndexOf('=');
+                if (eqIdx <= 0)
+                {
+                    continue;
+                }
+
+                string lhs = assignment[..eqIdx].Trim();
+                int dotIdx = lhs.LastIndexOf('.');
+                if (dotIdx >= 0 && dotIdx + 1 < lhs.Length)
+                {
+                    lhs = lhs[(dotIdx + 1)..].Trim();
+                }
+
+                string col = lhs.Trim().Trim('"', '`', '[', ']');
+                if (!string.IsNullOrWhiteSpace(col) && seen.Add(col))
+                {
+                    columns.Add(col);
+                }
+            }
+        }
+
+        return columns.Count > 0 ? columns : Array.Empty<string>();
     }
 
     /// <summary>

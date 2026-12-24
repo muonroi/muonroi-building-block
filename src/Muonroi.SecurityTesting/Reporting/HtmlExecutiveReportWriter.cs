@@ -174,7 +174,20 @@ public sealed class HtmlExecutiveReportWriter
             .Append(cleanEndpointCount.ToString(CultureInfo.InvariantCulture))
             .Append("/")
             .Append(endpoints.Count.ToString(CultureInfo.InvariantCulture))
-            .Append(" (").Append(passRatePercent.ToString(CultureInfo.InvariantCulture)).AppendLine("%)</strong></p>");
+            .Append(" (").Append(passRatePercent.ToString(CultureInfo.InvariantCulture)).Append("%)</strong>");
+        if (coverage.SimulationSeed != 0UL)
+        {
+            string seedHex = !string.IsNullOrWhiteSpace(coverage.SimulationSeedHex)
+                ? coverage.SimulationSeedHex
+                : $"0x{coverage.SimulationSeed:X16}";
+            sb.Append(" &middot; Simulation Seed: <code data-simulation-seed=\"")
+                .Append(Encode(seedHex))
+                .Append("\">")
+                .Append(Encode(seedHex))
+                .Append("</code>");
+        }
+
+        sb.AppendLine("</p>");
 
         // Endpoint Pass-Rate Visual Progress Bar
         sb.AppendLine("          <div class=\"health-bar-wrap\" aria-label=\"Endpoint Pass Rate\">");
@@ -241,6 +254,19 @@ public sealed class HtmlExecutiveReportWriter
                 .Append(Encode(reachPct))
                 .AppendLine("):</strong> ")
                 .Append(Encode(insufficientReason))
+                .AppendLine("    </div>");
+        }
+        else if (string.Equals(coverage.FlowCoverageStatus, "NotMeasured", StringComparison.OrdinalIgnoreCase))
+        {
+            string notMeasuredReason = !string.IsNullOrWhiteSpace(coverage.FlowCoverageInsufficientReason)
+                ? coverage.FlowCoverageInsufficientReason
+                : "No authenticated owner endpoints were measured (AuthenticatedOwnerEndpointsTotal == 0); flow coverage cannot be evaluated.";
+
+            sb.AppendLine("    <div class=\"coverage-warning-banner\" role=\"status\" data-flow-coverage-status=\"NotMeasured\" style=\"margin:16px 0;padding:14px 18px;border-radius:10px;border:1px solid #64748b;background:#f8fafc;color:#334155;\">");
+            sb.Append("      <strong>&#8505; Owner Flow Coverage Not Measured (")
+                .Append(Encode(coverage.FlowCoverageStatus))
+                .AppendLine("):</strong> ")
+                .Append(Encode(notMeasuredReason))
                 .AppendLine("    </div>");
         }
 
@@ -311,6 +337,15 @@ public sealed class HtmlExecutiveReportWriter
                     ? "kpi-danger"
                     : "kpi-success",
                 ownerReachLabel);
+        }
+        else if (string.Equals(coverage.FlowCoverageStatus, "NotMeasured", StringComparison.OrdinalIgnoreCase))
+        {
+            AppendKpiCard(
+                sb,
+                "Owner Reach %",
+                0,
+                "kpi-accent-amber",
+                "0/0 · NotMeasured");
         }
 
         sb.AppendLine("      </div>");

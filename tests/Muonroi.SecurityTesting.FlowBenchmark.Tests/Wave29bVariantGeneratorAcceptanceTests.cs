@@ -1,0 +1,814 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using FlowBenchmark.GatewayApi;
+using FlowBenchmark.Shared;
+using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Muonroi.Core.Abstractions.SecurityTesting;
+using Muonroi.SecurityTesting.Hosting;
+using Muonroi.SecurityTesting.Mesh;
+using Muonroi.SecurityTesting.Options;
+using Muonroi.SecurityTesting.Scanner;
+using Muonroi.SecurityTesting.Simulation;
+using Xunit.Abstractions;
+
+namespace Muonroi.SecurityTesting.FlowBenchmark.Tests;
+
+/// <summary>
+/// Wave 29b V1 + V2 Official 30-Seed Acceptance Gate:
+/// <list type="number">
+/// <item>30 independent seeded variants: 0 false Critical, 0 false Pass on gap-present endpoints, all NotEvaluated carry a non-empty reason.</item>
+/// <item>Per-chain recall table across C1–C9 (and TierA / C8a / C8b / C8d): EVERY chain C1–C9 catches &gt;= 80% of injected gaps.</item>
+/// <item>Determinism: running the same seed twice produces identical manifest, findings, and per-chain stats.</item>
+/// <item>Reviewer custom unannounced seed support via <c>FLOW_VARIANT_CUSTOM_SEED</c> and independent answer-key export via <c>FLOW_VARIANT_REPORT_DIR</c>.</item>
+/// </list>
+/// </summary>
+public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper output)
+{
+    private static readonly ulong[] DefaultThirtySeeds =
+    [
+        0x29B0_0000_0000_0001UL, 0x29B0_0000_0000_0002UL, 0x29B0_0000_0000_0003UL,
+        0x29B0_0000_0000_0004UL, 0x29B0_0000_0000_0005UL, 0x29B0_0000_0000_0006UL,
+        0x29B0_0000_0000_0007UL, 0x29B0_0000_0000_0008UL, 0x29B0_0000_0000_0009UL,
+        0x29B0_0000_0000_000AUL, 0x29B0_0000_0000_000BUL, 0x29B0_0000_0000_000CUL,
+        0x29B0_0000_0000_000DUL, 0x29B0_0000_0000_000EUL, 0x29B0_0000_0000_000FUL,
+        0x29B0_0000_0000_0010UL, 0x29B0_0000_0000_0011UL, 0x29B0_0000_0000_0012UL,
+        0x29B0_0000_0000_0013UL, 0x29B0_0000_0000_0014UL, 0x29B0_0000_0000_0015UL,
+        0x29B0_0000_0000_0016UL, 0x29B0_0000_0000_0017UL, 0x29B0_0000_0000_0018UL,
+        0x29B0_0000_0000_0019UL, 0x29B0_0000_0000_001AUL, 0x29B0_0000_0000_001BUL,
+        0x29B0_0000_0000_001CUL, 0x29B0_0000_0000_001DUL, 0x29B0_0000_0000_001EUL
+    ];
+
+    private static readonly string[] RequiredChainBuckets = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9"];
+    private static readonly string[] AllTrackedBuckets = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C8a", "C8b", "C8d", "C9", "TierA"];
+
+    private static readonly JsonSerializerOptions SummaryJsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    };
+
+    [Fact]
+    public async Task VariantGenerator_30Seeds_MeetsAcceptanceGate_ZeroFalseCritical_ZeroFalsePass_And_80PctRecallPerChain()
+    {
+        Stopwatch sw = Stopwatch.StartNew();
+        IReadOnlyList<ulong> seeds = ResolveSeedsFromEnvironment();
+        string? reportDir = Environment.GetEnvironmentVariable("FLOW_VARIANT_REPORT_DIR");
+
+        Dictionary<string, RecallCounter> recallByChain = AllTrackedBuckets
+            .ToDictionary(static k => k, static _ => new RecallCounter(), StringComparer.OrdinalIgnoreCase);
+
+        List<string> falseCriticalDetails = [];
+        List<string> falsePassDetails = [];
+        List<string> missingNotEvaluatedReasons = [];
+        List<string> envelopeLeaks = [];
+        List<object> perSeedSummaries = [];
+
+        foreach (ulong seed in seeds)
+        {
+            (FlowBenchmarkVariantProfile profile, FlowVariantExpectedManifest manifest) =
+                FlowBenchmarkVariantGenerator.Generate(seed);
+
+            // Independent ground-truth file (never passed to the scanner).
+            if (!string.IsNullOrWhiteSpace(reportDir))
+            {
+                string manifestPath = Path.Combine(reportDir, $"ground-truth-0x{seed:X16}.json");
+                manifest.WriteManifestToFile(manifestPath);
+            }
+
+            (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leakedIds) =
+                await RunScannerAgainstVariantAsync(seed, profile);
+
+            result.SimulationSeed.Should().Be(seed, $"seed 0x{seed:X16}: SimulationSeed must match the configured run seed");
+            foreach (SecurityFlowTranscript transcript in result.Transcripts)
+            {
+                transcript.Seed.Should().Be(seed, $"seed 0x{seed:X16}: every transcript must record the run seed");
+            }
+
+            foreach (string leak in leakedIds)
+            {
+                envelopeLeaks.Add($"Seed=0x{seed:X16}: {leak}");
+            }
+
+            SeedEvaluationOutcome eval = EvaluateSeedAgainstManifest(seed, manifest, result, recallByChain);
+            falseCriticalDetails.AddRange(eval.FalseCriticals);
+            falsePassDetails.AddRange(eval.FalsePasses);
+            missingNotEvaluatedReasons.AddRange(eval.MissingNotEvaluatedReasons);
+
+            perSeedSummaries.Add(new
+            {
+                seed = $"0x{seed:X16}",
+                roleClaimType = profile.RoleClaimType,
+                extraValidationTarget = profile.ExtraValidationTarget,
+                deferredNotesPersistence = profile.DeferredNotesPersistence,
+                errorLikeBenignDataContent = profile.ErrorLikeBenignDataContent,
+                findingsCount = result.Findings.Count,
+                falseCriticals = eval.FalseCriticals.Count,
+                falsePasses = eval.FalsePasses.Count,
+                missingNotEvaluatedReasons = eval.MissingNotEvaluatedReasons.Count
+            });
+        }
+
+        sw.Stop();
+
+        // Emit formatted per-chain recall report.
+        StringBuilder table = new();
+        table.AppendLine($"=== Wave 29b V1 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
+        table.AppendLine("Chain | Injected | Detected | Recall  | Blocked(OwnerCtrl)");
+        table.AppendLine("------+----------+----------+---------+-------------------");
+        foreach (string bucket in AllTrackedBuckets)
+        {
+            RecallCounter c = recallByChain[bucket];
+            double pct = c.Injected > 0 ? (c.Detected * 100.0 / c.Injected) : 0.0;
+            table.AppendLine($"{bucket,-5} | {c.Injected,8} | {c.Detected,8} | {pct,6:F1}% | {c.OwnerControlBlocked,17}");
+        }
+
+        table.AppendLine($"False Criticals: {falseCriticalDetails.Count}");
+        table.AppendLine($"False Passes:    {falsePassDetails.Count}");
+        table.AppendLine($"NotEval NoReason:{missingNotEvaluatedReasons.Count}");
+        table.AppendLine($"Envelope Leaks:  {envelopeLeaks.Count}");
+        output.WriteLine(table.ToString());
+
+        if (!string.IsNullOrWhiteSpace(reportDir))
+        {
+            Directory.CreateDirectory(reportDir);
+            string summaryPath = Path.Combine(reportDir, "variant-30seed-summary.json");
+            var summaryPayload = new
+            {
+                seedCount = seeds.Count,
+                elapsedSeconds = Math.Round(sw.Elapsed.TotalSeconds, 2),
+                totalFalseCritical = falseCriticalDetails.Count,
+                totalFalsePass = falsePassDetails.Count,
+                totalNotEvaluatedMissingReason = missingNotEvaluatedReasons.Count,
+                totalEnvelopeLeaks = envelopeLeaks.Count,
+                recallByChain = AllTrackedBuckets.ToDictionary(
+                    static k => k,
+                    k => new
+                    {
+                        injected = recallByChain[k].Injected,
+                        detected = recallByChain[k].Detected,
+                        recall = recallByChain[k].Injected > 0
+                            ? Math.Round(recallByChain[k].Detected / (double)recallByChain[k].Injected, 4)
+                            : 0.0,
+                        ownerControlBlocked = recallByChain[k].OwnerControlBlocked
+                    }),
+                falseCriticalDetails,
+                falsePassDetails,
+                missingNotEvaluatedReasons,
+                seeds = perSeedSummaries
+            };
+            File.WriteAllText(summaryPath, JsonSerializer.Serialize(summaryPayload, SummaryJsonOptions));
+        }
+
+        envelopeLeaks.Should().BeEmpty("R1: zero FlowEnvelope root correlation IDs may leak across any seed");
+        falseCriticalDetails.Should().BeEmpty("Gate Criterion 1: ZERO false Critical findings allowed across all 30 seeds");
+        falsePassDetails.Should().BeEmpty("Gate Criterion 1: ZERO false Pass oracle records allowed on gap-present endpoints");
+        missingNotEvaluatedReasons.Should().BeEmpty("Gate Criterion 1: EVERY NotEvaluated oracle record must carry a non-empty Reason");
+
+        foreach (string chain in RequiredChainBuckets)
+        {
+            RecallCounter c = recallByChain[chain];
+            c.Injected.Should().BeGreaterThan(0, $"Gate Criterion 2: chain {chain} must have at least 1 injected gap across {seeds.Count} seeds");
+            double recall = c.Detected / (double)c.Injected;
+            recall.Should().BeGreaterThanOrEqualTo(
+                0.80,
+                $"Gate Criterion 2: chain {chain} must achieve >= 80% recall (got {c.Detected}/{c.Injected} = {recall:P1})");
+        }
+    }
+
+    [Fact]
+    public async Task VariantGenerator_SameSeedRunTwice_ProducesIdenticalResults()
+    {
+        const ulong seed = 0x29B0_0000_0000_0007UL;
+
+        (FlowBenchmarkVariantProfile profile1, FlowVariantExpectedManifest manifest1) =
+            FlowBenchmarkVariantGenerator.Generate(seed);
+        (FlowBenchmarkVariantProfile profile2, FlowVariantExpectedManifest manifest2) =
+            FlowBenchmarkVariantGenerator.Generate(seed);
+
+        manifest1.ToJson().Should().Be(manifest2.ToJson(), "Gate Criterion 3: same seed must produce identical manifest JSON");
+
+        (SecurityDeepSimulationModuleResult run1, IReadOnlyList<string> leaks1) =
+            await RunScannerAgainstVariantAsync(seed, profile1);
+        (SecurityDeepSimulationModuleResult run2, IReadOnlyList<string> leaks2) =
+            await RunScannerAgainstVariantAsync(seed, profile2);
+
+        leaks1.Should().BeEmpty();
+        leaks2.Should().BeEmpty();
+        run1.SimulationSeed.Should().Be(seed);
+        run2.SimulationSeed.Should().Be(seed);
+
+        List<string> sigs1 = run1.Findings
+            .Select(static f => $"{f.RuleId}|{f.CweId}|{f.EndpointId}|{f.Severity}")
+            .OrderBy(static s => s, StringComparer.Ordinal)
+            .ToList();
+        List<string> sigs2 = run2.Findings
+            .Select(static f => $"{f.RuleId}|{f.CweId}|{f.EndpointId}|{f.Severity}")
+            .OrderBy(static s => s, StringComparer.Ordinal)
+            .ToList();
+
+        sigs1.Should().Equal(sigs2, "Gate Criterion 3: running the same seed twice must emit identical findings");
+
+        run1.FlowChainsByType.Keys.OrderBy(static k => k, StringComparer.Ordinal)
+            .Should().Equal(run2.FlowChainsByType.Keys.OrderBy(static k => k, StringComparer.Ordinal));
+
+        foreach (string chainType in run1.FlowChainsByType.Keys)
+        {
+            FlowChainTypeStats s1 = run1.FlowChainsByType[chainType];
+            FlowChainTypeStats s2 = run2.FlowChainsByType[chainType];
+            (s1.Attempted, s1.Completed, s1.Evaluated, s1.Pass, s1.Fail, s1.NotEvaluated)
+                .Should().Be(
+                    (s2.Attempted, s2.Completed, s2.Evaluated, s2.Pass, s2.Fail, s2.NotEvaluated),
+                    $"Gate Criterion 3: per-chain stats for {chainType} must be identical across repeated runs of seed 0x{seed:X16}");
+        }
+
+        output.WriteLine($"Determinism verified on seed 0x{seed:X16}: {sigs1.Count} identical findings across 2 independent runs.");
+    }
+
+    [Fact]
+    public async Task VariantGenerator_CustomUnannouncedSeed_VerifiesIndependently()
+    {
+        const ulong defaultCustomSeed = 0x5245_5649_4557_3239UL; // "REVIEW29"
+        string? rawCustomSeed = Environment.GetEnvironmentVariable("FLOW_VARIANT_CUSTOM_SEED");
+        ulong seed = TryParseSeed(rawCustomSeed, out ulong parsed) ? parsed : defaultCustomSeed;
+
+        (FlowBenchmarkVariantProfile profile, FlowVariantExpectedManifest manifest) =
+            FlowBenchmarkVariantGenerator.Generate(seed);
+
+        string? reportDir = Environment.GetEnvironmentVariable("FLOW_VARIANT_REPORT_DIR");
+        string manifestPath = !string.IsNullOrWhiteSpace(reportDir)
+            ? Path.Combine(reportDir, $"ground-truth-custom-0x{seed:X16}.json")
+            : Path.Combine(Path.GetTempPath(), $"flow-variant-ground-truth-0x{seed:X16}.json");
+
+        manifest.WriteManifestToFile(manifestPath);
+        File.Exists(manifestPath).Should().BeTrue();
+
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leakedIds) =
+            await RunScannerAgainstVariantAsync(seed, profile);
+
+        result.SimulationSeed.Should().Be(seed);
+        foreach (SecurityFlowTranscript transcript in result.Transcripts)
+        {
+            transcript.Seed.Should().Be(seed);
+        }
+
+        leakedIds.Should().BeEmpty();
+
+        Dictionary<string, RecallCounter> recallByChain = AllTrackedBuckets
+            .ToDictionary(static k => k, static _ => new RecallCounter(), StringComparer.OrdinalIgnoreCase);
+        SeedEvaluationOutcome eval = EvaluateSeedAgainstManifest(seed, manifest, result, recallByChain);
+
+        output.WriteLine(
+            $"Custom seed 0x{seed:X16}: RoleClaim={profile.RoleClaimType}, ExtraVal={profile.ExtraValidationTarget}, " +
+            $"DeferredNotes={profile.DeferredNotesPersistence}, Findings={result.Findings.Count}, " +
+            $"FalseCritical={eval.FalseCriticals.Count}, FalsePass={eval.FalsePasses.Count}, Manifest={manifestPath}");
+
+        eval.FalseCriticals.Should().BeEmpty("Gate Criterion 4: custom seed must produce 0 false Critical findings");
+        eval.FalsePasses.Should().BeEmpty("Gate Criterion 4: custom seed must produce 0 false Pass records on gap-present endpoints");
+        eval.MissingNotEvaluatedReasons.Should().BeEmpty("Gate Criterion 4: every NotEvaluated record must include a non-empty Reason");
+    }
+
+    private static IReadOnlyList<ulong> ResolveSeedsFromEnvironment()
+    {
+        string? raw = Environment.GetEnvironmentVariable("FLOW_VARIANT_SEEDS");
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return DefaultThirtySeeds;
+        }
+
+        List<ulong> parsed = [];
+        foreach (string token in raw.Split([',', ';', ' ', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (TryParseSeed(token, out ulong seed))
+            {
+                parsed.Add(seed);
+            }
+        }
+
+        return parsed.Count > 0 ? parsed : DefaultThirtySeeds;
+    }
+
+    private static bool TryParseSeed(string? rawSeed, out ulong seed)
+    {
+        seed = 0UL;
+        if (string.IsNullOrWhiteSpace(rawSeed))
+        {
+            return false;
+        }
+
+        string trimmed = rawSeed.Trim();
+        if (trimmed.EndsWith("UL", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[..^2];
+        }
+        else if (trimmed.EndsWith("U", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("L", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[..^1];
+        }
+
+        bool ok = trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            ? ulong.TryParse(trimmed[2..], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out seed)
+            : ulong.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out seed);
+        return ok && seed != 0UL;
+    }
+
+    private static async Task<(SecurityDeepSimulationModuleResult Result, IReadOnlyList<string> LeakedEnvelopeIds)>
+        RunScannerAgainstVariantAsync(ulong seed, FlowBenchmarkVariantProfile profile)
+    {
+        string profileJson = profile.ToJson();
+        FlowBenchmarkJwtAuthAdapter authAdapter = new()
+        {
+            RoleClaimType = profile.RoleClaimType
+        };
+        InMemoryLogTaintMonitor logMonitor = new();
+
+        await using SecurityMeshHost meshHost = new();
+        meshHost
+            .AddService<BackendProgram>(
+                "flow-backend",
+                configureOptions: opts =>
+                {
+                    opts.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
+                    opts.HostConfigurationOverrides["FlowBenchmark:VariantProfileJson"] = profileJson;
+                },
+                configureServices: services =>
+                {
+                    services.AddSingleton<ISecondOrderTaintSinkMonitor>(logMonitor);
+                    services.AddSingleton<ILoggerProvider>(logMonitor);
+                })
+            .RouteHttp("flow-gateway", "http://flow-backend.internal", "flow-backend");
+
+        _ = meshHost.GetServiceProvider("flow-backend");
+
+        // Zero answer-key leakage: scanner ONLY receives standard declared domain requirements
+        // (immutable columns and shared-tenant resources), NEVER the variant profile or expected manifest.
+        // PersonaRoleIds is intentionally NOT configured so V3 proves automatic DB role-claim discovery.
+        MuonroiSecurityTestOptions runnerOptions = new()
+        {
+            DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault,
+            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            AuthAdapter = authAdapter,
+            EnableDeepRuntimeSimulation = true,
+            SimulationSeed = seed,
+            SimulationTimeBudget = TimeSpan.FromSeconds(60),
+            MaxSimulationRequests = 500,
+            MaxFlowDepth = 4,
+            EnableAdaptiveRandomWalk = true,
+            MaxAdaptiveWalkChains = 6
+        };
+        runnerOptions.DeclaredImmutableFieldsByResource["orders"] =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Amount" };
+        runnerOptions.DeclaredImmutableFieldsByResource["wallets"] =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Balance" };
+        runnerOptions.SharedTenantResources.Add("orders");
+        runnerOptions.SharedTenantResources.Add("items");
+        runnerOptions.SharedTenantResources.Add("wallets");
+        runnerOptions.SharedTenantResources.Add("tickets");
+        runnerOptions.SharedTenantResources.Add("projects");
+        runnerOptions.SharedTenantResources.Add("tasks");
+
+        runnerOptions.HostConfigurationOverrides["FlowBenchmark:VariantProfileJson"] = profileJson;
+        runnerOptions.HostConfigurationOverrides["FlowBenchmark:BackendBaseAddress"] = "http://flow-backend.internal/";
+
+        Action<IServiceCollection> meshRouting = meshHost.CreateRoutingServicesConfigurator("flow-gateway");
+        await using MuonroiSecurityWebAppFactory<GatewayProgram> gatewayFactory = new(
+            runnerOptions,
+            services =>
+            {
+                meshRouting(services);
+                services.AddSingleton<ISecondOrderTaintSinkMonitor>(logMonitor);
+            });
+
+        ApiAnatomyScanner scanner = new();
+        MApiSecurityGraph graph = scanner.Scan(gatewayFactory.Services, runnerOptions);
+
+        EnvelopeIdLeakAuditHandler leakAuditHandler = new();
+        using HttpClient rawGatewayClient = gatewayFactory.CreateClient();
+        using HttpClient auditedClient = new(new ForwardToClientHandler(rawGatewayClient, leakAuditHandler))
+        {
+            BaseAddress = rawGatewayClient.BaseAddress
+        };
+
+        SecurityScenarioContext scenarioContext = new()
+        {
+            HostContext = gatewayFactory,
+            Graph = graph,
+            Client = auditedClient,
+            AuthAdapter = authAdapter,
+            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            TenantAId = FlowBenchmarkSeedIds.TenantA,
+            TenantBId = FlowBenchmarkSeedIds.TenantB,
+            UserAId = FlowBenchmarkSeedIds.OwnerUserA,
+            UserBId = FlowBenchmarkSeedIds.AttackerUserB
+        };
+
+        CombinatorialFlowMatrixRunner runner = new(runnerOptions);
+        SecurityDeepSimulationModuleResult result = await runner.ExecuteAsync(scenarioContext);
+        return (result, leakAuditHandler.LeakedEnvelopeIds);
+    }
+
+    private static SeedEvaluationOutcome EvaluateSeedAgainstManifest(
+        ulong seed,
+        FlowVariantExpectedManifest manifest,
+        SecurityDeepSimulationModuleResult result,
+        Dictionary<string, RecallCounter> recallByChain)
+    {
+        List<string> falseCriticals = [];
+        List<string> falsePasses = [];
+        List<string> missingNotEvaluatedReasons = [];
+
+        // 1. Every NotEvaluated oracle record must have a non-empty Reason.
+        foreach (SecurityOracleVerificationRecord rec in result.OracleVerifications)
+        {
+            if (string.Equals(rec.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                && string.IsNullOrWhiteSpace(rec.Reason))
+            {
+                missingNotEvaluatedReasons.Add($"Seed=0x{seed:X16} Endpoint={rec.EndpointId} Persona={rec.Persona} Details={rec.Details}");
+            }
+        }
+
+        // 2. Two-sided False Critical check:
+        //    (a) No Critical finding may match any entry with ExpectedGapPresent == false.
+        //    (b) Every Critical finding emitted by the scanner must be explained by an entry with ExpectedGapPresent == true.
+        foreach (FlowVariantExpectedEntry entry in manifest.Entries.Where(static e => !e.ExpectedGapPresent))
+        {
+            foreach (MSecurityFinding finding in result.Findings.Where(static f => f.Severity == MSecuritySeverity.Critical))
+            {
+                if (MatchesFindingToEntry(finding, entry))
+                {
+                    falseCriticals.Add(
+                        $"Seed=0x{seed:X16} GuardedEntry={entry.ChainType}:{entry.EndpointPattern} ({entry.GuardName}=true) " +
+                        $"got Critical {finding.RuleId}/{finding.CweId} on {finding.EndpointId}: {finding.Message}");
+                }
+            }
+        }
+
+        foreach (MSecurityFinding finding in result.Findings.Where(static f => f.Severity == MSecuritySeverity.Critical))
+        {
+            bool explainedByGap = manifest.Entries.Any(e => e.ExpectedGapPresent && MatchesFindingToEntry(finding, e));
+            if (!explainedByGap)
+            {
+                string msg = $"Seed=0x{seed:X16} Unexplained Critical {finding.RuleId}/{finding.CweId} on {finding.EndpointId}: {finding.Message}";
+                if (!falseCriticals.Any(existing => existing.Contains(finding.EndpointId, StringComparison.OrdinalIgnoreCase)
+                    && existing.Contains(finding.CweId ?? string.Empty, StringComparison.OrdinalIgnoreCase)))
+                {
+                    falseCriticals.Add(msg);
+                }
+            }
+        }
+
+        // 3. False Pass check + Recall tracking on every entry with ExpectedGapPresent == true.
+        foreach (FlowVariantExpectedEntry entry in manifest.Entries.Where(static e => e.ExpectedGapPresent))
+        {
+            foreach (SecurityOracleVerificationRecord rec in result.OracleVerifications)
+            {
+                if (string.Equals(rec.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && MatchesOracleToEntry(rec, entry))
+                {
+                    falsePasses.Add(
+                        $"Seed=0x{seed:X16} GapEntry={entry.ChainType}:{entry.EndpointPattern} ({entry.GuardName}=false, Blocked={entry.OwnerControlBlocked}) " +
+                        $"got false Pass (Persona={rec.Persona}, Reason={rec.Reason}, Details={rec.Details})");
+                }
+            }
+
+            bool detected = result.Findings.Any(f => MatchesFindingToEntry(f, entry));
+            string topBucket = entry.ChainType.StartsWith("C8", StringComparison.OrdinalIgnoreCase)
+                ? "C8"
+                : entry.ChainType;
+
+            if (recallByChain.TryGetValue(topBucket, out RecallCounter? topCounter))
+            {
+                topCounter.Injected++;
+                if (detected)
+                {
+                    topCounter.Detected++;
+                }
+
+                if (entry.OwnerControlBlocked)
+                {
+                    topCounter.OwnerControlBlocked++;
+                }
+            }
+
+            // Track C8a/C8b/C8d sub-buckets in addition to overall C8.
+            if (!string.Equals(topBucket, entry.ChainType, StringComparison.OrdinalIgnoreCase)
+                && recallByChain.TryGetValue(entry.ChainType, out RecallCounter? subCounter))
+            {
+                subCounter.Injected++;
+                if (detected)
+                {
+                    subCounter.Detected++;
+                }
+
+                if (entry.OwnerControlBlocked)
+                {
+                    subCounter.OwnerControlBlocked++;
+                }
+            }
+        }
+
+        return new SeedEvaluationOutcome(falseCriticals, falsePasses, missingNotEvaluatedReasons);
+    }
+
+    private static string NormalizeEndpointTemplate(string endpointId)
+    {
+        if (string.IsNullOrWhiteSpace(endpointId))
+        {
+            return string.Empty;
+        }
+
+        // Strip ASP.NET Core inline route constraints (e.g. "{id:guid}" -> "{id}") for canonical matching.
+        return System.Text.RegularExpressions.Regex.Replace(endpointId, @"\{([^}:]+):[^}]+\}", "{$1}");
+    }
+
+    private static bool EndpointMatches(string endpointId, string pattern)
+        => string.Equals(NormalizeEndpointTemplate(endpointId), NormalizeEndpointTemplate(pattern), StringComparison.OrdinalIgnoreCase);
+
+    private static bool MatchesFindingToEntry(MSecurityFinding finding, FlowVariantExpectedEntry entry)
+    {
+        return entry.ChainType switch
+        {
+            "C1" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                && (string.Equals(finding.CweId, "CWE-841", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(finding.CweId, "CWE-362", StringComparison.OrdinalIgnoreCase))
+                && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
+
+            "C2" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC308, StringComparison.OrdinalIgnoreCase)
+                && finding.CweId is "CWE-94" or "CWE-918" or "CWE-89" or "CWE-532"
+                && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
+
+            "C3" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(finding.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
+
+            "C4" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(finding.CweId, "CWE-672", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
+
+            // C5 live mid-flow revocation replays the revoked token against protected read targets (articles/profiles/vaults).
+            "C5" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(finding.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase),
+
+            "C6" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(finding.CweId, "CWE-362", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
+
+            "C7" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(finding.CweId, "CWE-269", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
+
+            "C8a" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(finding.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
+
+            "C8b" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                && (string.Equals(finding.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(finding.CweId, "CWE-915", StringComparison.OrdinalIgnoreCase))
+                && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
+
+            "C8d" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(finding.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
+
+            "TierA" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(finding.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
+
+            "C9" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC308, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(finding.CweId, "CWE-79", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
+
+            _ => false
+        };
+    }
+
+    private static bool MatchesOracleToEntry(SecurityOracleVerificationRecord rec, FlowVariantExpectedEntry entry)
+    {
+        string details = rec.Details ?? string.Empty;
+        return entry.ChainType switch
+        {
+            "C1" => details.Contains("ChainType=C1;", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(rec.EndpointId, entry.EndpointPattern),
+
+            "C2" => details.Contains("ChainType=C2;", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(rec.EndpointId, entry.EndpointPattern),
+
+            "C3" => details.Contains("ChainType=C3;", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(rec.EndpointId, entry.EndpointPattern)
+                && string.Equals(rec.Persona, entry.TargetPersona, StringComparison.OrdinalIgnoreCase),
+
+            "C4" => details.Contains("ChainType=C4;", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(rec.EndpointId, entry.EndpointPattern),
+
+            "C5" => details.Contains("ChainType=C5;", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(rec.Persona, entry.TargetPersona, StringComparison.OrdinalIgnoreCase),
+
+            "C6" => details.Contains("ChainType=C6;", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(rec.EndpointId, entry.EndpointPattern),
+
+            "C7" => details.Contains("ChainType=C7;", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(rec.EndpointId, entry.EndpointPattern),
+
+            "C8a" => details.Contains("ChainType=C8a;", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(rec.EndpointId, entry.EndpointPattern),
+
+            "C8b" => (details.Contains("ChainType=C8b;", StringComparison.OrdinalIgnoreCase)
+                    || details.Contains("ChainType=C8c;", StringComparison.OrdinalIgnoreCase))
+                && EndpointMatches(rec.EndpointId, entry.EndpointPattern),
+
+            "C8d" => details.Contains("ChainType=C8d;", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(rec.EndpointId, entry.EndpointPattern),
+
+            "TierA" => details.Contains("ChainType=TierA_RandomWalk;", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(rec.EndpointId, entry.EndpointPattern)
+                && string.Equals(rec.Persona, entry.TargetPersona, StringComparison.OrdinalIgnoreCase),
+
+            "C9" => details.Contains("ChainType=C9;", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(rec.EndpointId, entry.EndpointPattern),
+
+            _ => false
+        };
+    }
+
+    private sealed class RecallCounter
+    {
+        public int Injected { get; set; }
+        public int Detected { get; set; }
+        public int OwnerControlBlocked { get; set; }
+    }
+
+    private sealed record SeedEvaluationOutcome(
+        List<string> FalseCriticals,
+        List<string> FalsePasses,
+        List<string> MissingNotEvaluatedReasons);
+
+    private sealed class EnvelopeIdLeakAuditHandler
+    {
+        private readonly ConcurrentDictionary<string, byte> _seenEnvelopeRootIds = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentBag<string> _leaked = [];
+
+        public IReadOnlyList<string> LeakedEnvelopeIds => [.. _leaked.Distinct(StringComparer.OrdinalIgnoreCase)];
+
+        public void InspectRequest(string requestUri, string? requestBody)
+        {
+            foreach (string envId in _seenEnvelopeRootIds.Keys)
+            {
+                if (requestUri.Contains(envId, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrWhiteSpace(requestBody) && requestBody.Contains(envId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    _leaked.Add($"{envId} in {requestUri}");
+                }
+            }
+        }
+
+        public void RecordEnvelopeRootId(string? responseBody)
+        {
+            if (string.IsNullOrWhiteSpace(responseBody))
+            {
+                return;
+            }
+
+            string trimmed = responseBody.TrimStart();
+            if (!trimmed.StartsWith('{'))
+            {
+                return;
+            }
+
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(trimmed);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                {
+                    return;
+                }
+
+                if (doc.RootElement.TryGetProperty("isSuccess", out _)
+                    && doc.RootElement.TryGetProperty("id", out JsonElement idProp)
+                    && idProp.ValueKind == JsonValueKind.String)
+                {
+                    string? envId = idProp.GetString();
+                    if (!string.IsNullOrWhiteSpace(envId))
+                    {
+                        _seenEnvelopeRootIds.TryAdd(envId, 0);
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+                // Non-JSON responses (for example text/html previews) do not carry JSON envelopes.
+            }
+        }
+    }
+
+    private sealed class ForwardToClientHandler(
+        HttpClient innerClient,
+        EnvelopeIdLeakAuditHandler auditor) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            string? body = request.Content is not null
+                ? await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)
+                : null;
+            string reqUri = request.RequestUri?.ToString() ?? string.Empty;
+            auditor.InspectRequest(reqUri, body);
+
+            using HttpRequestMessage clone = new(request.Method, request.RequestUri);
+            foreach (KeyValuePair<string, IEnumerable<string>> header in request.Headers)
+            {
+                clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            }
+
+            if (body is not null)
+            {
+                string mediaType = request.Content?.Headers.ContentType?.MediaType ?? "application/json";
+                clone.Content = new StringContent(body, Encoding.UTF8, mediaType);
+            }
+
+            HttpResponseMessage response = await innerClient.SendAsync(clone, cancellationToken).ConfigureAwait(false);
+            string respText = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            auditor.RecordEnvelopeRootId(respText);
+
+            string respMediaType = response.Content.Headers.ContentType?.MediaType ?? "application/json";
+            response.Content = new StringContent(respText, Encoding.UTF8, respMediaType);
+            return response;
+        }
+    }
+
+    private sealed class InMemoryLogTaintMonitor : ISecondOrderTaintSinkMonitor, ILoggerProvider
+    {
+        private readonly ConcurrentDictionary<string, byte> _canaries = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentQueue<string> _matchedEntries = new();
+
+        public string SinkKind => "Log";
+
+        public void RegisterCanary(string canaryToken)
+        {
+            if (!string.IsNullOrWhiteSpace(canaryToken))
+            {
+                _canaries.TryAdd(canaryToken, 0);
+            }
+        }
+
+        public int CaptureSnapshotCount() => _matchedEntries.Count;
+
+        public string? FindTriggeredEvidenceSince(int snapshotCount, string canaryToken)
+        {
+            string[] snapshot = [.. _matchedEntries];
+            for (int i = snapshotCount; i < snapshot.Length; i++)
+            {
+                if (snapshot[i].Contains(canaryToken, StringComparison.OrdinalIgnoreCase))
+                {
+                    return $"SecondOrderLogTaintDetected(Canary='{canaryToken}', Entry='{snapshot[i]}')";
+                }
+            }
+
+            return null;
+        }
+
+        public ILogger CreateLogger(string categoryName) => new SpyLogger(this);
+
+        public void Dispose()
+        {
+        }
+
+        private void RecordMessage(string message)
+        {
+            foreach (string canary in _canaries.Keys)
+            {
+                if (message.Contains(canary, StringComparison.OrdinalIgnoreCase))
+                {
+                    _matchedEntries.Enqueue(message);
+                    break;
+                }
+            }
+        }
+
+        private sealed class SpyLogger(InMemoryLogTaintMonitor owner) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                string formatted = formatter(state, exception);
+                if (!string.IsNullOrWhiteSpace(formatted))
+                {
+                    owner.RecordMessage(formatted);
+                }
+            }
+        }
+    }
+}

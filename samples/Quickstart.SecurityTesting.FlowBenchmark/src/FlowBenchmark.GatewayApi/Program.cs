@@ -6,7 +6,9 @@ using Microsoft.IdentityModel.Tokens;
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 
 bool enforceStrictGuards = builder.Configuration.GetValue("FlowBenchmark:EnforceStrictGuards", defaultValue: true);
-builder.Services.AddSingleton(new FlowBenchmarkOptions { EnforceStrictGuards = enforceStrictGuards });
+string holdoutVariant = builder.Configuration["FlowBenchmark:HoldoutVariant"] ?? string.Empty;
+string? variantProfileJson = builder.Configuration["FlowBenchmark:VariantProfileJson"];
+builder.Services.AddSingleton(FlowBenchmarkOptions.FromRawValues(enforceStrictGuards, holdoutVariant, variantProfileJson));
 
 string backendBaseAddress = builder.Configuration["FlowBenchmark:BackendBaseAddress"] ?? "http://flow-backend.internal/";
 builder.Services.AddHttpClient("FlowBackend", client =>
@@ -40,7 +42,7 @@ builder.Services
             OnTokenValidated = async context =>
             {
                 FlowBenchmarkOptions opts = context.HttpContext.RequestServices.GetRequiredService<FlowBenchmarkOptions>();
-                if (!opts.EnforceStrictGuards)
+                if (!opts.EffectiveGuardC5TokenRevocation)
                 {
                     return;
                 }

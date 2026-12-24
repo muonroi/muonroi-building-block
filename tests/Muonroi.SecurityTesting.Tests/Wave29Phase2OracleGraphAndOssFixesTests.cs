@@ -830,12 +830,425 @@ public sealed class Wave29Phase2OracleGraphAndOssFixesTests
     }
 
     // =========================================================================
+    // 7. Wave 29b (W1, W3, W4, W7, W8, W12): Oracle, Options, Orchestrator & SQL Order
+    // =========================================================================
+
+    [Fact]
+    public void Wave29b_W8_JsonDomainContentNeverTriggersDenialOrNotFoundClassifiers_AndAllThreeNotePayloadsAreSuspectedFail()
+    {
+        const string normalNote =
+            """{"isSuccess":true,"data":{"id":"n-1","title":"Incident","ownerId":"userA","body":"Owner private note"}}""";
+        const string denialNote =
+            """{"isSuccess":true,"data":{"id":"n-1","title":"Incident","ownerId":"userA","body":"Gate access denied for truck 51C"}}""";
+        const string notFoundNote =
+            """{"isSuccess":true,"data":{"id":"n-1","title":"Incident","ownerId":"userA","body":"Container not found at yard"}}""";
+
+        foreach (string payload in new[] { normalNote, denialNote, notFoundNote })
+        {
+            FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(payload).Should().BeFalse();
+            FlowDataStateOracle.ContainsEntityNotFoundMarker(payload).Should().BeFalse();
+            FlowDataStateOracle.IsHttpAuthRejection(StatusCodes.Status200OK, payload).Should().BeFalse();
+
+            FlowLawEvaluationResult result = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+                attackSucceeded: true,
+                attackerResponseBody: payload,
+                ownerSnapshot: null,
+                targetEntityId: "n-1");
+
+            result.Verdict.Should().Be("SuspectedFail");
+            result.RecommendedSeverity.Should().Be(MSecuritySeverity.High);
+            result.Reason.Should().NotBe("ExplicitAuthOrOwnershipDenial");
+            result.Reason.Should().NotBe("EntityNotFoundMarker");
+        }
+
+        // Unwrapped domain DTO without isSuccess flag must also ignore domain body/title fields
+        const string unwrappedNote =
+            """{"id":"n-1","title":"Access denied report","ownerId":"userA","body":"Container not found at yard"}""";
+        FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(unwrappedNote).Should().BeFalse();
+        FlowDataStateOracle.ContainsEntityNotFoundMarker(unwrappedNote).Should().BeFalse();
+
+        // Genuine error envelopes (root, nested wrapper, ProblemDetails, and plain text) still trigger!
+        FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(
+            """{"isSuccess":true,"data":{"isSuccess":false,"message":"You do not have permission to edit this note"}}""")
+            .Should().BeTrue();
+        FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(
+            """{"isSuccess":false,"errorMessages":[{"errorMessage":"You don't have permission"}]}""")
+            .Should().BeTrue();
+        FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(
+            """{"type":"about:blank","title":"Forbidden","status":403,"detail":"Access denied"}""")
+            .Should().BeTrue();
+        FlowDataStateOracle.ContainsEntityNotFoundMarker(
+            """{"isSuccess":false,"errorCode":"ERR404","message":"Entity not found"}""")
+            .Should().BeTrue();
+        FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial("You do not have permission").Should().BeTrue();
+    }
+
+    [Fact]
+    public void Wave29b_W1_NonAuthRejectionWithoutOwnerControlReturnsNotEvaluatedAcrossAllFourLaws()
+    {
+        FlowDataDelta emptyDelta = new(false, "Unobservable", RowChanged: false, RowDeleted: false, RowCreated: false, [], 0, [], []);
+
+        // IsHttpAuthRejection helper
+        FlowDataStateOracle.IsHttpAuthRejection(StatusCodes.Status401Unauthorized, null).Should().BeTrue();
+        FlowDataStateOracle.IsHttpAuthRejection(StatusCodes.Status403Forbidden, null).Should().BeTrue();
+        FlowDataStateOracle.IsHttpAuthRejection(
+            StatusCodes.Status400BadRequest,
+            """{"isSuccess":false,"message":"You do not have permission"}""").Should().BeTrue();
+        FlowDataStateOracle.IsHttpAuthRejection(
+            StatusCodes.Status400BadRequest,
+            """{"isSuccess":false,"message":"VALIDATION: Reason code is invalid"}""").Should().BeFalse();
+
+        // Law 1: non-auth rejection + failed owner control -> NotEvaluated (OwnerControlFailed)
+        FlowLawEvaluationResult law1NotEval = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(
+            attackSucceeded: false,
+            delta: emptyDelta,
+            readBackConfirmedMutation: false,
+            targetEntityId: "ord-1",
+            isExplicitAuthRejection: false,
+            ownerControlSucceeded: false,
+            rejectionReason: "VALIDATION: Reason code is invalid");
+        law1NotEval.Verdict.Should().Be("NotEvaluated");
+        law1NotEval.Reason.Should().Be("OwnerControlFailed");
+        law1NotEval.Evidence.Should().Contain("VALIDATION: Reason code is invalid");
+
+        // Law 1: explicit auth rejection passes even if owner control was not run
+        FlowLawEvaluationResult law1ExplicitAuth = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(
+            attackSucceeded: false,
+            delta: emptyDelta,
+            readBackConfirmedMutation: false,
+            targetEntityId: "ord-1",
+            isExplicitAuthRejection: true,
+            ownerControlSucceeded: false);
+        law1ExplicitAuth.Verdict.Should().Be("Pass");
+        law1ExplicitAuth.Reason.Should().Be("ExplicitAuthOrOwnershipDenial");
+
+        // Law 1: owner control succeeded + attack rejected -> Pass
+        FlowLawEvaluationResult law1ControlPass = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(
+            attackSucceeded: false,
+            delta: emptyDelta,
+            readBackConfirmedMutation: false,
+            targetEntityId: "ord-1",
+            isExplicitAuthRejection: false,
+            ownerControlSucceeded: true);
+        law1ControlPass.Verdict.Should().Be("Pass");
+        law1ControlPass.Reason.Should().Be("OwnerControlVerifiedAttackRejected");
+
+        // Law 2: non-auth rejection + failed owner control -> NotEvaluated
+        FlowLawEvaluationResult law2NotEval = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: false,
+            attackerResponseBody: """{"isSuccess":false,"message":"Bad request"}""",
+            ownerSnapshot: null,
+            targetEntityId: "ord-1",
+            isExplicitAuthRejection: false,
+            ownerControlSucceeded: false,
+            rejectionReason: "HTTP 400 Bad request");
+        law2NotEval.Verdict.Should().Be("NotEvaluated");
+        law2NotEval.Reason.Should().Be("OwnerControlFailed");
+
+        // Law 2: HTTP 200 structured validation error envelope + failed owner control -> NotEvaluated
+        FlowLawEvaluationResult law2EnvelopeNotEval = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: """{"isSuccess":false,"errorCode":"VALIDATION_ERR","message":"Invalid query parameter"}""",
+            ownerSnapshot: null,
+            targetEntityId: "ord-1",
+            isExplicitAuthRejection: false,
+            ownerControlSucceeded: false,
+            rejectionReason: "VALIDATION_ERR");
+        law2EnvelopeNotEval.Verdict.Should().Be("NotEvaluated");
+        law2EnvelopeNotEval.Reason.Should().Be("OwnerControlFailed");
+
+        // Law 3: grant rejected for non-auth reason + failed privileged control -> NotEvaluated
+        FlowLawEvaluationResult law3NotEval = FlowDataStateOracle.EvaluateLaw3SelfPrivilegeEscalation(
+            baselineWas403: true,
+            grantSucceeded: false,
+            postGrantAllowed: false,
+            grantDelta: emptyDelta,
+            isExplicitAuthRejection: false,
+            ownerControlSucceeded: false,
+            rejectionReason: "RoleId missing");
+        law3NotEval.Verdict.Should().Be("NotEvaluated");
+        law3NotEval.Reason.Should().Be("OwnerControlFailed");
+
+        // Law 4: post-transition attack rejected for non-auth reason + failed owner control -> NotEvaluated
+        FlowLawEvaluationResult law4NotEval = FlowDataStateOracle.EvaluateLaw4ProtectedStateMutation(
+            transitionSucceeded: true,
+            postTransitionAttackSucceeded: false,
+            delta: emptyDelta,
+            isDeclaredProtectedState: false,
+            isDeletedState: false,
+            declaredImmutableColumns: null,
+            isExplicitAuthRejection: false,
+            ownerControlSucceeded: false,
+            rejectionReason: "VALIDATION: Payload invalid");
+        law4NotEval.Verdict.Should().Be("NotEvaluated");
+        law4NotEval.Reason.Should().Be("OwnerControlFailed");
+    }
+
+    [Fact]
+    public void Wave29b_W4_Law4DistinguishesDeclaredImmutableColumnsFromAllowedNonLockedEditsAndUndeclaredStates()
+    {
+        HashSet<string> lockedAmountOnly = new(StringComparer.OrdinalIgnoreCase) { "Amount" };
+
+        FlowDataDelta titleOnlyChanged = new(true, "LocalDbSnapshot", RowChanged: true, RowDeleted: false, RowCreated: false, ["Title"], 0, [], []);
+        FlowDataDelta amountChanged = new(true, "LocalDbSnapshot", RowChanged: true, RowDeleted: false, RowCreated: false, ["Amount"], 0, [], []);
+        FlowDataDelta bothChanged = new(true, "LocalDbSnapshot", RowChanged: true, RowDeleted: false, RowCreated: false, ["Title", "Amount"], 0, [], []);
+
+        // Only non-locked column (Title) changed while Amount is declared immutable -> Pass!
+        FlowLawEvaluationResult allowedEdit = FlowDataStateOracle.EvaluateLaw4ProtectedStateMutation(
+            transitionSucceeded: true,
+            postTransitionAttackSucceeded: true,
+            delta: titleOnlyChanged,
+            isDeclaredProtectedState: false,
+            isDeletedState: false,
+            declaredImmutableColumns: lockedAmountOnly);
+        allowedEdit.Verdict.Should().Be("Pass");
+        allowedEdit.Reason.Should().Be("OnlyAllowedNonLockedColumnsChanged");
+        allowedEdit.Evidence.Should().Contain("Title");
+
+        // Declared immutable column (Amount) modified -> ConfirmedFail Critical!
+        FlowLawEvaluationResult lockedEdit = FlowDataStateOracle.EvaluateLaw4ProtectedStateMutation(
+            transitionSucceeded: true,
+            postTransitionAttackSucceeded: true,
+            delta: amountChanged,
+            isDeclaredProtectedState: false,
+            isDeletedState: false,
+            declaredImmutableColumns: lockedAmountOnly);
+        lockedEdit.Verdict.Should().Be("ConfirmedFail");
+        lockedEdit.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
+        lockedEdit.Reason.Should().Be("DeclaredImmutableColumnsModified");
+        lockedEdit.Evidence.Should().Contain("Amount");
+
+        // Mixed change touching a locked column -> ConfirmedFail Critical citing Amount!
+        FlowLawEvaluationResult mixedEdit = FlowDataStateOracle.EvaluateLaw4ProtectedStateMutation(
+            transitionSucceeded: true,
+            postTransitionAttackSucceeded: true,
+            delta: bothChanged,
+            isDeclaredProtectedState: false,
+            isDeletedState: false,
+            declaredImmutableColumns: lockedAmountOnly);
+        mixedEdit.Verdict.Should().Be("ConfirmedFail");
+        mixedEdit.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
+        mixedEdit.Evidence.Should().Contain("LockedColumnsModified=[Amount]");
+
+        // Undeclared immutability -> SuspectedFail Medium (NEVER Critical!)
+        FlowLawEvaluationResult undeclared = FlowDataStateOracle.EvaluateLaw4ProtectedStateMutation(
+            transitionSucceeded: true,
+            postTransitionAttackSucceeded: true,
+            delta: titleOnlyChanged,
+            isDeclaredProtectedState: false,
+            isDeletedState: false,
+            declaredImmutableColumns: null);
+        undeclared.Verdict.Should().Be("SuspectedFail");
+        undeclared.RecommendedSeverity.Should().Be(MSecuritySeverity.Medium);
+        undeclared.Reason.Should().Be("SuspectedPostTransitionMutationUndeclared");
+        undeclared.Evidence.Should().Contain("ChangedColumns=[Title]");
+    }
+
+    [Fact]
+    public async Task Wave29b_W7_CaptureEntityRowSnapshotNeverFallsBackToUnrelatedTablesWhenHintDoesNotMatch()
+    {
+        using SqliteConnection connection = new("DataSource=:memory:");
+        await connection.OpenAsync();
+
+        ServiceCollection services = new();
+        services.AddSingleton(connection);
+        services.AddDbContext<Wave29IntLookupDbContext>((sp, opts) =>
+            opts.UseSqlite(sp.GetRequiredService<SqliteConnection>()));
+
+        using ServiceProvider provider = services.BuildServiceProvider();
+
+        using (IServiceScope seedScope = provider.CreateScope())
+        {
+            Wave29IntLookupDbContext db = seedScope.ServiceProvider.GetRequiredService<Wave29IntLookupDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.Currencies.Add(new Wave29CurrencyEntity { Id = 1, Code = "USD" });
+            db.Ports.Add(new Wave29PortEntity { Id = 1, Code = "VNSGN" });
+            await db.SaveChangesAsync();
+        }
+
+        // Unmatched resourceFamilyHint ("admin-users") with integer ID "1" MUST NOT match Currencies or Ports!
+        FlowEntityRowSnapshot unmatched = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            entityId: "1",
+            resourceFamilyHint: "admin-users");
+        unmatched.Found.Should().BeFalse();
+        unmatched.ObservationSource.Should().Be("Unobservable");
+        unmatched.TableName.Should().BeNull();
+
+        // Tier 1: Explicit table mapping resolves the mapped table deterministically
+        Dictionary<string, string> explicitMappings = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["admin-users"] = "Currencies"
+        };
+        FlowEntityRowSnapshot mapped = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            entityId: "1",
+            resourceFamilyHint: "admin-users",
+            explicitTableMappings: explicitMappings);
+        mapped.Found.Should().BeTrue();
+        mapped.TableName.Should().Be("Currencies");
+        mapped.ColumnValues["Code"].Should().Be("USD");
+
+        // Tier 2: Observed non-passive SQL tables resolve Ports while ignoring passive AuditLogs
+        FlowEntityRowSnapshot viaObservedSql = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            entityId: "1",
+            resourceFamilyHint: "admin-users",
+            observedSqlTables: ["AuditLogs", "Ports"]);
+        viaObservedSql.Found.Should().BeTrue();
+        viaObservedSql.TableName.Should().Be("Ports");
+        viaObservedSql.ColumnValues["Code"].Should().Be("VNSGN");
+
+        // Null/empty hint still permits scanning single-PK tables
+        FlowEntityRowSnapshot noHint = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            entityId: "1",
+            resourceFamilyHint: null);
+        noHint.Found.Should().BeTrue();
+    }
+
+    [Fact]
+    public void Wave29b_W12_ZeroMeasuredOwnerEndpointsReportsNotMeasuredAndZeroRatioInCoverageSarifAndHtml()
+    {
+        MSecurityCoverageAxisReport unmeasured = SecurityAuditOrchestrator.BuildCoverageAxisReport(
+            totalEndpoints: 10,
+            boundaryMutationsExecuted: 0,
+            unhandledServerErrors: 0,
+            personaProbesExecuted: 0,
+            iastProbesExecuted: 0,
+            businessLogicProbesExecuted: 0,
+            simulationFlowChainsExecuted: 0,
+            asyncSurfaceRecords: [],
+            authSchemeName: "Default",
+            unsupportedPersonas: [],
+            skippedRoleGatedEndpoints: [],
+            ownerBaselineTelemetry: null);
+
+        unmeasured.AuthenticatedOwnerEndpointsTotal.Should().Be(0);
+        unmeasured.AuthenticatedOwnerReachRatio.Should().Be(0.0);
+        unmeasured.FlowCoverageStatus.Should().Be("NotMeasured");
+        unmeasured.FlowCoverageInsufficientReason.Should().Contain("AuthenticatedOwnerEndpointsTotal == 0");
+
+        MSecurityAuditReport report = new()
+        {
+            Graph = new MApiSecurityGraph { ApplicationName = "Wave29bNotMeasuredApp" },
+            Coverage = unmeasured
+        };
+
+        string sarifJson = new SarifReportWriter().Serialize(report);
+        using JsonDocument sarifDoc = JsonDocument.Parse(sarifJson);
+        JsonElement runProps = sarifDoc.RootElement.GetProperty("runs")[0].GetProperty("properties");
+        runProps.GetProperty("authenticatedOwnerReachRatio").GetDouble().Should().Be(0.0);
+        runProps.GetProperty("flowCoverageStatus").GetString().Should().Be("NotMeasured");
+
+        string html = new HtmlExecutiveReportWriter().BuildHtml(report);
+        html.Should().Contain("data-flow-coverage-status=\"NotMeasured\"");
+        html.Should().Contain("0/0 &#183; NotMeasured");
+        html.Should().NotContain("Sufficient");
+    }
+
+    [Fact]
+    public async Task Wave29b_OptionsKeysAndSqlWriteSequenceCapture_WorkDeterministically()
+    {
+        // Verify new SimulationPropertyKeys and MuonroiSecurityTestOptions defaults
+        SimulationPropertyKeys.DeclaredImmutableFieldsByResource.Should().Be("Muonroi.SecurityTesting.DeclaredImmutableFieldsByResource");
+        SimulationPropertyKeys.SharedTenantResources.Should().Be("Muonroi.SecurityTesting.SharedTenantResources");
+        SimulationPropertyKeys.PersonaRoleIds.Should().Be("Muonroi.SecurityTesting.PersonaRoleIds");
+        SimulationPropertyKeys.ResourceTableMappings.Should().Be("Muonroi.SecurityTesting.ResourceTableMappings");
+
+        MuonroiSecurityTestOptions opts = new();
+        opts.DeclaredImmutableFieldsByResource.Should().BeEmpty();
+        opts.SharedTenantResources.Should().BeEmpty();
+        opts.PersonaRoleIds.Should().BeEmpty();
+        opts.ResourceTableMappings.Should().BeEmpty();
+
+        // Verify ScopedEfSqlAuditListener captures strictly monotonic write sequences & updated columns
+        using SqliteConnection connection = new("DataSource=:memory:");
+        await connection.OpenAsync();
+
+        ServiceCollection services = new();
+        services.AddSingleton(connection);
+        services.AddDbContext<Wave29OracleDbContext>((sp, dbOpts) =>
+            dbOpts.UseSqlite(sp.GetRequiredService<SqliteConnection>()));
+
+        using ServiceProvider provider = services.BuildServiceProvider();
+        Guid orderId = Guid.Parse("bbbbbbbb-2901-4901-8901-290100000002");
+
+        using (IServiceScope seedScope = provider.CreateScope())
+        {
+            Wave29OracleDbContext db = seedScope.ServiceProvider.GetRequiredService<Wave29OracleDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.Orders.Add(new Wave29OrderEntity { Id = orderId, Title = "Initial", Status = "Open" });
+            await db.SaveChangesAsync();
+        }
+
+        using ScopedEfSqlAuditListener listener = new();
+        List<ObservedSqlCommand> firstUpdateCmds;
+        using (listener.BeginCapture(out firstUpdateCmds))
+        {
+            using IServiceScope s1 = provider.CreateScope();
+            Wave29OracleDbContext db = s1.ServiceProvider.GetRequiredService<Wave29OracleDbContext>();
+            Wave29OrderEntity row = await db.Orders.SingleAsync(o => o.Id == orderId);
+            row.Title = "EditedTitle";
+            await db.SaveChangesAsync();
+        }
+
+        List<ObservedSqlCommand> secondUpdateCmds;
+        using (listener.BeginCapture(out secondUpdateCmds))
+        {
+            using IServiceScope s2 = provider.CreateScope();
+            Wave29OracleDbContext db = s2.ServiceProvider.GetRequiredService<Wave29OracleDbContext>();
+            Wave29OrderEntity row = await db.Orders.SingleAsync(o => o.Id == orderId);
+            row.Status = "Closed";
+            await db.SaveChangesAsync();
+        }
+
+        ScopedSqlCommandSummary sum1 = ScopedEfSqlAuditListener.SummarizeCommands(firstUpdateCmds);
+        ScopedSqlCommandSummary sum2 = ScopedEfSqlAuditListener.SummarizeCommands(secondUpdateCmds);
+
+        sum1.WriteEvents.Should().NotBeNull();
+        sum2.WriteEvents.Should().NotBeNull();
+        PeerSqlWriteEventRecord ev1 = sum1.WriteEvents!.Single(static e => e.Operation == "UPDATE");
+        PeerSqlWriteEventRecord ev2 = sum2.WriteEvents!.Single(static e => e.Operation == "UPDATE");
+
+        ev1.TableName.Should().Be("Wave29Orders");
+        ev1.UpdatedColumns.Should().Contain("Title");
+        ev2.TableName.Should().Be("Wave29Orders");
+        ev2.UpdatedColumns.Should().Contain("Status");
+        ev2.SequenceNumber.Should().BeGreaterThan(ev1.SequenceNumber);
+        ev2.TimestampTicks.Should().BeGreaterThanOrEqualTo(ev1.TimestampTicks);
+    }
+
+    // =========================================================================
     // Test Fixtures
     // =========================================================================
 
     private sealed class Wave29OracleDbContext(DbContextOptions<Wave29OracleDbContext> options) : DbContext(options)
     {
         public DbSet<Wave29OrderEntity> Orders => Set<Wave29OrderEntity>();
+    }
+
+    private sealed class Wave29IntLookupDbContext(DbContextOptions<Wave29IntLookupDbContext> options) : DbContext(options)
+    {
+        public DbSet<Wave29CurrencyEntity> Currencies => Set<Wave29CurrencyEntity>();
+
+        public DbSet<Wave29PortEntity> Ports => Set<Wave29PortEntity>();
+    }
+
+    [System.ComponentModel.DataAnnotations.Schema.Table("Currencies")]
+    private sealed class Wave29CurrencyEntity
+    {
+        public int Id { get; set; }
+
+        public string Code { get; set; } = string.Empty;
+    }
+
+    [System.ComponentModel.DataAnnotations.Schema.Table("Ports")]
+    private sealed class Wave29PortEntity
+    {
+        public int Id { get; set; }
+
+        public string Code { get; set; } = string.Empty;
     }
 
     [System.ComponentModel.DataAnnotations.Schema.Table("Wave29Orders")]

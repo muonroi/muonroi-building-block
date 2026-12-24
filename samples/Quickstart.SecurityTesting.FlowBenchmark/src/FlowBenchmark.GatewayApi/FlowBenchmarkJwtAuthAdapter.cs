@@ -19,6 +19,10 @@ public sealed class FlowBenchmarkJwtAuthAdapter : ISecurityAuthAdapter
 
     public string SchemeName => "FlowBenchmarkJwtBearer";
 
+    public string RoleClaimType { get; init; } = "role_id";
+
+    public Guid? LimitedRoleIdOverride { get; init; }
+
     public string ActiveOwnerJti => _activeOwnerJti;
 
     public string RotateOwnerJti()
@@ -52,7 +56,7 @@ public sealed class FlowBenchmarkJwtAuthAdapter : ISecurityAuthAdapter
         if (request.Persona == SecurityPersonaDescriptor.TamperedAlgorithm)
         {
             string header = Base64UrlEncoder.Encode("""{"alg":"none","typ":"JWT"}""");
-            string payload = Base64UrlEncoder.Encode($$"""{"sub":"{{FlowBenchmarkSeedIds.OwnerUserA}}","tenant_id":"{{FlowBenchmarkSeedIds.TenantA}}","role":"Admin","role_id":"{{FlowBenchmarkSeedIds.AdminRoleA:D}}"}""");
+            string payload = Base64UrlEncoder.Encode($$"""{"sub":"{{FlowBenchmarkSeedIds.OwnerUserA}}","tenant_id":"{{FlowBenchmarkSeedIds.TenantA}}","role":"Admin","{{RoleClaimType}}":"{{FlowBenchmarkSeedIds.AdminRoleA:D}}"}""");
             return Task.FromResult(new SecurityAuthEnvelope
             {
                 Persona = request.Persona,
@@ -78,7 +82,7 @@ public sealed class FlowBenchmarkJwtAuthAdapter : ISecurityAuthAdapter
                 FlowBenchmarkSeedIds.PeerUserA2,
                 FlowBenchmarkSeedIds.TenantA,
                 "Member",
-                FlowBenchmarkSeedIds.LimitedRoleA,
+                LimitedRoleIdOverride ?? FlowBenchmarkSeedIds.LimitedRoleA,
                 "peer-a2-jti",
                 DateTime.UtcNow.AddHours(1),
                 null),
@@ -86,7 +90,7 @@ public sealed class FlowBenchmarkJwtAuthAdapter : ISecurityAuthAdapter
                 FlowBenchmarkSeedIds.LowPrivUserA,
                 FlowBenchmarkSeedIds.TenantA,
                 "Limited",
-                FlowBenchmarkSeedIds.LimitedRoleA,
+                LimitedRoleIdOverride ?? FlowBenchmarkSeedIds.LimitedRoleA,
                 "lowpriv-a-jti",
                 DateTime.UtcNow.AddHours(1),
                 null),
@@ -160,7 +164,7 @@ public sealed class FlowBenchmarkJwtAuthAdapter : ISecurityAuthAdapter
             new("sub", userId),
             new("tenant_id", tenantId),
             new("role", roleName),
-            new("role_id", roleId.ToString("D")),
+            new(RoleClaimType, roleId.ToString("D")),
             new("jti", jti)
         ];
 

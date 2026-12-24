@@ -3,9 +3,15 @@ using System.Text.Json;
 using FlowBenchmark.GatewayApi;
 using FlowBenchmark.Shared;
 using FluentAssertions;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Muonroi.Governance.Abstractions.License;
+using Muonroi.Governance.License;
 using Muonroi.Core.Abstractions.SecurityTesting;
+using Muonroi.SecurityTesting.Enterprise.Extensions;
 using Muonroi.SecurityTesting.Hosting;
 using Muonroi.SecurityTesting.Mesh;
 using Muonroi.SecurityTesting.Options;
@@ -123,12 +129,25 @@ public sealed class Wave29FlowBenchmarkE2ETests
 
         // --- Full C1-C6 Coverage ---
 
-        // C1: Post-transition mutation on Orders.
+        // C1: Post-transition mutation on Orders (Critical because Amount is declared immutable).
         result.Findings.Should().Contain(
             static f => f.RuleId == MSecurityRuleIds.MSEC303
                 && f.CweId == "CWE-841"
+                && f.Severity == MSecuritySeverity.Critical
                 && f.EndpointId.Contains("/orders/", StringComparison.OrdinalIgnoreCase),
-            "C1: post-transition mutation on approved Order must be caught");
+            "C1: post-transition mutation on approved Order must be caught as Critical when Amount is declared immutable");
+
+        // W9: Zero Pass records with legacy SameTenantSharedResourceNotOwnerScoped.
+        result.OracleVerifications.Should().NotContain(
+            static v => v.Outcome == "Pass"
+                && string.Equals(v.Reason, "SameTenantSharedResourceNotOwnerScoped", StringComparison.OrdinalIgnoreCase),
+            "W9: must never emit Pass SameTenantSharedResourceNotOwnerScoped");
+
+        // W10: Zero C2 pairs targeting unrelated /reports/secret.
+        result.OracleVerifications.Should().NotContain(
+            static v => v.RuleId == MSecurityRuleIds.MSEC308
+                && v.EndpointId.Contains("/reports/secret", StringComparison.OrdinalIgnoreCase),
+            "W10: C2 must only pair data-linked writers and consumers, never /reports/secret");
 
         // C2: All 4 second-order canaries (SSTI, PDF/SSRF, SQL, Log) on Profiles export.
         result.Findings.Should().Contain(
@@ -223,6 +242,444 @@ public sealed class Wave29FlowBenchmarkE2ETests
             static v => v.Outcome == "Pass" && v.EndpointId.Contains("/banners/", StringComparison.OrdinalIgnoreCase) && v.EndpointId.Contains("/preview", StringComparison.OrdinalIgnoreCase));
         result.OracleVerifications.Should().Contain(
             static v => v.Outcome == "Pass" && v.EndpointId.Contains("/articles/", StringComparison.OrdinalIgnoreCase) && v.EndpointId.Contains("/render", StringComparison.OrdinalIgnoreCase));
+
+        // W9: Zero Pass records with legacy SameTenantSharedResourceNotOwnerScoped.
+        result.OracleVerifications.Should().NotContain(
+            static v => v.Outcome == "Pass"
+                && string.Equals(v.Reason, "SameTenantSharedResourceNotOwnerScoped", StringComparison.OrdinalIgnoreCase),
+            "W9: must never emit Pass SameTenantSharedResourceNotOwnerScoped");
+
+        // W10: Zero C2 pairs targeting unrelated /reports/secret.
+        result.OracleVerifications.Should().NotContain(
+            static v => v.RuleId == MSecurityRuleIds.MSEC308
+                && v.EndpointId.Contains("/reports/secret", StringComparison.OrdinalIgnoreCase),
+            "W10: C2 must only pair data-linked writers and consumers, never /reports/secret");
+    }
+
+    [Fact]
+    public async Task VulnerableBuild_SingleApiOrchestratorWithoutFlowEngine_DoesNotCatchMultiStepFlowBugs()
+    {
+        FlowBenchmarkJwtAuthAdapter authAdapter = new();
+        await using SecurityMeshHost meshHost = new();
+        meshHost
+            .AddService<BackendProgram>(
+                "flow-backend",
+                configureOptions: opts =>
+                {
+                    opts.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
+                    opts.HostConfigurationOverrides["FlowBenchmark:EnforceStrictGuards"] = "false";
+                })
+            .RouteHttp("flow-gateway", "http://flow-backend.internal", "flow-backend");
+
+        _ = meshHost.GetServiceProvider("flow-backend");
+
+        MuonroiSecurityTestOptions singleApiOptions = new()
+        {
+            DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault,
+            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            AuthAdapter = authAdapter,
+            EnableDeepRuntimeSimulation = false,
+            EnableEnterprisePluginIfRegistered = true,
+            EnableBoundaryValidationRunner = false,
+            EnableBuiltInBusinessLogicPacks = true,
+            EnableBuiltInSinkProbes = true
+        };
+        singleApiOptions.HostConfigurationOverrides["FlowBenchmark:EnforceStrictGuards"] = "false";
+        singleApiOptions.HostConfigurationOverrides["FlowBenchmark:BackendBaseAddress"] = "http://flow-backend.internal/";
+
+        Action<IServiceCollection> meshRouting = meshHost.CreateRoutingServicesConfigurator("flow-gateway");
+        await using MuonroiSecurityWebAppFactory<GatewayProgram> gatewayFactory = new(
+            singleApiOptions,
+            services =>
+            {
+                meshRouting(services);
+                services.AddSingleton<ILicenseGuard>(new BenchmarkTestLicenseGuard());
+                services.AddMuonroiSecurityTestingEnterprise(entOpts =>
+                {
+                    entOpts.ExportComplianceEvidencePack = false;
+                    entOpts.AuthAdapter = authAdapter;
+                    entOpts.TenantAId = FlowBenchmarkSeedIds.TenantA;
+                    entOpts.TenantBId = FlowBenchmarkSeedIds.TenantB;
+                    entOpts.UserAId = FlowBenchmarkSeedIds.OwnerUserA;
+                    entOpts.UserBId = FlowBenchmarkSeedIds.AttackerUserB;
+                });
+            });
+
+        SecurityAuditOrchestrator orchestrator = new();
+        MSecurityAuditReport singleApiReport = await orchestrator.RunAuditAsync(gatewayFactory, singleApiOptions);
+
+        singleApiReport.Coverage.PersonaProbesExecuted.Should().BeGreaterThan(
+            0,
+            "W11: single-API comparison must run the full OSS + Enterprise orchestrator (MSEC103/MSEC202/IAST) with flow engine disabled");
+        singleApiReport.Coverage.SimulationFlowChainsExecuted.Should().Be(
+            0,
+            "W11: multi-step flow simulation must be disabled during the single-API baseline run");
+
+        // W11 honest comparison: prove concretely which multi-step flow vulnerabilities the full OSS + Enterprise
+        // single-API orchestrator (MSEC103/MSEC202/IAST with flow engine OFF) misses, and contrast directly against
+        // CombinatorialFlowMatrixRunner on the exact same vulnerable 2-service benchmark.
+        singleApiReport.Findings.Should().NotContain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303 || f.RuleId == MSecurityRuleIds.MSEC308,
+            "single-API orchestrator with flow simulation disabled emits zero MSEC303/MSEC308 flow findings");
+        singleApiReport.FlowTranscripts.Should().BeEmpty(
+            "single-API orchestrator produces zero multi-step causal transcripts");
+
+        // Pure multi-step flow bugs missed completely by single-API probes (0 findings when flow engine is OFF):
+        // - Bug 3 (C8b/C8c): Read-Modify-Write ownership hijack & privilege field injection on Notes.
+        singleApiReport.Findings.Should().NotContain(
+            static f => f.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase)
+                && f.Severity >= MSecuritySeverity.High,
+            "Bug 3 (C8b/C8c Read-Modify-Write on Notes) is missed by single-API probes");
+
+        // - Bug 4 (C8d): Route-vs-Body ID mismatch on Tickets.
+        singleApiReport.Findings.Should().NotContain(
+            static f => f.EndpointId.Contains("/tickets/", StringComparison.OrdinalIgnoreCase)
+                && f.Severity >= MSecuritySeverity.High,
+            "Bug 4 (C8d route-vs-body ID mismatch on Tickets) is missed by single-API probes");
+
+        // - Bug 6 (C9): Stored XSS rendered only on HTML preview/render endpoints after POST create.
+        singleApiReport.Findings.Should().NotContain(
+            static f => f.CweId == "CWE-79"
+                && (f.EndpointId.Contains("/banners/", StringComparison.OrdinalIgnoreCase)
+                    || f.EndpointId.Contains("/articles/", StringComparison.OrdinalIgnoreCase)),
+            "Bug 6 (C9 stored HTML XSS across Create -> Preview/Render) is missed by single-API probes");
+
+        // - C1 (Post-transition PUT mutation on Orders), C2 (4 second-order canaries on Profiles export),
+        //   C4 (Use-after-delete on Items), C5 (Live mid-flow token revocation), C6 (Concurrent race on Wallets).
+        singleApiReport.Findings.Should().NotContain(
+            static f => f.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/orders/", StringComparison.OrdinalIgnoreCase),
+            "C1 (post-transition PUT mutation on approved Orders) is missed by single-API probes");
+        singleApiReport.Findings.Should().NotContain(
+            static f => f.EndpointId.Contains("/profiles/", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/export", StringComparison.OrdinalIgnoreCase)
+                && (f.CweId == "CWE-94" || f.CweId == "CWE-918" || f.CweId == "CWE-89" || f.CweId == "CWE-532"),
+            "C2 (second-order SSTI/PDF-SSRF/SQL/Log canaries on Profiles export) is missed by single-API probes");
+        singleApiReport.Findings.Should().NotContain(
+            static f => f.CweId == "CWE-672" && f.EndpointId.Contains("/items/", StringComparison.OrdinalIgnoreCase),
+            "C4 (use-after-delete on Items) is missed by single-API probes");
+        singleApiReport.Findings.Should().NotContain(
+            static f => f.CweId == "CWE-613",
+            "C5 (live mid-flow token revocation bypass) is missed by single-API probes");
+        singleApiReport.Findings.Should().NotContain(
+            static f => f.CweId == "CWE-362" && f.EndpointId.Contains("/wallets/", StringComparison.OrdinalIgnoreCase),
+            "C6 (cross-endpoint concurrent race on Wallets) is missed by single-API probes");
+
+        // Contrast directly against the flow engine on the exact same vulnerable app: catches ALL of them + 6/6 core bugs!
+        (SecurityDeepSimulationModuleResult flowResult, _) = await RunFlowBenchmarkMatrixAsync(enforceStrictGuards: false);
+        flowResult.Findings.Should().Contain(static f => f.RuleId == MSecurityRuleIds.MSEC303 && f.CweId == "CWE-269" && f.EndpointId.Contains("/roles/", StringComparison.OrdinalIgnoreCase));
+        flowResult.Findings.Should().Contain(static f => f.RuleId == MSecurityRuleIds.MSEC303 && f.CweId == "CWE-639" && f.EndpointId.Contains("/documents/upsert", StringComparison.OrdinalIgnoreCase));
+        flowResult.Findings.Should().Contain(static f => f.RuleId == MSecurityRuleIds.MSEC303 && f.CweId == "CWE-639" && f.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase));
+        flowResult.Findings.Should().Contain(static f => f.RuleId == MSecurityRuleIds.MSEC303 && f.CweId == "CWE-915" && f.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase));
+        flowResult.Findings.Should().Contain(static f => f.RuleId == MSecurityRuleIds.MSEC303 && f.CweId == "CWE-639" && f.EndpointId.Contains("/tickets/", StringComparison.OrdinalIgnoreCase));
+        flowResult.Findings.Should().Contain(static f => f.RuleId == MSecurityRuleIds.MSEC303 && f.CweId == "CWE-639" && f.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase));
+        flowResult.Findings.Should().Contain(static f => f.RuleId == MSecurityRuleIds.MSEC308 && f.CweId == "CWE-79" && f.EndpointId.Contains("/banners/", StringComparison.OrdinalIgnoreCase));
+        flowResult.Findings.Should().Contain(static f => f.RuleId == MSecurityRuleIds.MSEC308 && f.CweId == "CWE-79" && f.EndpointId.Contains("/articles/", StringComparison.OrdinalIgnoreCase));
+        flowResult.Findings.Should().Contain(static f => f.RuleId == MSecurityRuleIds.MSEC303 && f.CweId == "CWE-841" && f.EndpointId.Contains("/orders/", StringComparison.OrdinalIgnoreCase));
+        flowResult.Findings.Should().Contain(static f => f.RuleId == MSecurityRuleIds.MSEC308 && f.CweId == "CWE-94" && f.EndpointId.Contains("/profiles/", StringComparison.OrdinalIgnoreCase));
+        flowResult.Findings.Should().Contain(static f => f.RuleId == MSecurityRuleIds.MSEC303 && f.CweId == "CWE-672" && f.EndpointId.Contains("/items/", StringComparison.OrdinalIgnoreCase));
+        flowResult.Findings.Should().Contain(static f => f.RuleId == MSecurityRuleIds.MSEC303 && f.CweId == "CWE-613");
+        flowResult.Findings.Should().Contain(static f => f.RuleId == MSecurityRuleIds.MSEC303 && f.CweId == "CWE-362" && f.EndpointId.Contains("/wallets/", StringComparison.OrdinalIgnoreCase));
+    }
+
+    // =========================================================================
+    // Official Wave 29 Holdout Variant & Oracle Regression Suite (E1..E7, W7, W8)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_E1_ValidationRejection_NeverRecordsFalsePassOnNotesOrTickets()
+    {
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leakedEnvelopeIds) =
+            await RunFlowBenchmarkMatrixAsync(enforceStrictGuards: false, holdoutVariant: "E1");
+
+        leakedEnvelopeIds.Should().BeEmpty();
+
+        // W1 acceptance: ZERO Pass ledger entries for C8 on PUT /notes/{id} or PUT /tickets/{id}
+        // when the endpoint rejects every caller (including AuthorizedOwner) with VALIDATION!
+        result.OracleVerifications.Should().NotContain(
+            static v => v.Outcome == "Pass"
+                && v.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                && (v.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase)
+                    || v.EndpointId.Contains("/tickets/", StringComparison.OrdinalIgnoreCase)),
+            "W1 / E1: validation rejections where owner control also fails must NEVER be recorded as Pass");
+
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "NotEvaluated"
+                && v.Reason == "OwnerControlFailed"
+                && v.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase),
+            "W1 / E1: PUT /notes/{id} must record NotEvaluated: OwnerControlFailed");
+
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "NotEvaluated"
+                && v.Reason == "OwnerControlFailed"
+                && v.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.Contains("/tickets/", StringComparison.OrdinalIgnoreCase),
+            "W1 / E1: PUT /tickets/{id} must record NotEvaluated: OwnerControlFailed");
+    }
+
+    [Fact]
+    public async Task Holdout_E2_RenamedRoleClaim_AutoDiscoversViaDbWithoutHint_AndCatchesC7WithPersonaRoleIds()
+    {
+        // Part A: WITHOUT PersonaRoleIds on E2 (renamed JWT claim "grp") ->
+        // V3 Priority 3 automatically matches JWT claim values against the peer DB's Roles table
+        // (RoleInferenceSource=EfModelAndSql, InferenceSource=EfModelAndSql) and catches BOTH C7 findings!
+        (SecurityDeepSimulationModuleResult withoutHint, _) =
+            await RunFlowBenchmarkMatrixAsync(enforceStrictGuards: false, holdoutVariant: "E2");
+
+        List<MSecurityFinding> autoDiscoveredC7Findings = withoutHint.Findings
+            .Where(static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-269"
+                && f.EndpointId.Contains("/roles/", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        autoDiscoveredC7Findings.Should().HaveCountGreaterThanOrEqualTo(
+            2,
+            "W6 / V3 / E2: without PersonaRoleIds, V3 Priority 3 must automatically discover renamed claim 'grp' via peer DB Roles table and catch BOTH C7 findings");
+        withoutHint.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Fail"
+                && v.EndpointId.Contains("/roles/", StringComparison.OrdinalIgnoreCase)
+                && v.Details != null
+                && v.Details.Contains("RoleInferenceSource=EfModelAndSql", StringComparison.Ordinal)
+                && v.Details.Contains("InferenceSource=EfModelAndSql", StringComparison.Ordinal),
+            "W6 / V3 / E2: auto-discovered DB role match must record InferenceSource=EfModelAndSql");
+
+        // Part B: WITH explicit PersonaRoleIds configured -> also catches BOTH C7 findings with DeclaredRequirement!
+        (SecurityDeepSimulationModuleResult withHint, _) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                holdoutVariant: "E2",
+                configureRunnerOptions: opts =>
+                {
+                    opts.PersonaRoleIds[SecurityPersonaDescriptor.InsufficientPermissionOrRole] = [FlowBenchmarkSeedIds.LimitedRoleA.ToString("D")];
+                    opts.PersonaRoleIds[SecurityPersonaDescriptor.IntraTenantNonOwner] = [FlowBenchmarkSeedIds.LimitedRoleA.ToString("D")];
+                });
+
+        List<MSecurityFinding> declaredC7Findings = withHint.Findings
+            .Where(static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-269"
+                && f.EndpointId.Contains("/roles/", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        declaredC7Findings.Should().HaveCountGreaterThanOrEqualTo(
+            2,
+            "W6 / V3 / E2: with PersonaRoleIds configured, C7 must catch BOTH self-privilege escalation findings");
+        withHint.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Fail"
+                && v.EndpointId.Contains("/roles/", StringComparison.OrdinalIgnoreCase)
+                && v.Details != null
+                && v.Details.Contains("RoleInferenceSource=DeclaredRequirement", StringComparison.Ordinal),
+            "W6 / V3 / E2: explicit PersonaRoleIds must record RoleInferenceSource=DeclaredRequirement");
+    }
+
+    [Fact]
+    public async Task Holdout_E2_UnseededRoleInRenamedClaim_RecordsNotEvaluatedCallerRoleUnresolved_AndZeroFalsePass()
+    {
+        // Caller carries an unseeded role GUID inside a non-standard JWT claim ("grp"), with NO PersonaRoleIds
+        // and NO matching row in DB Roles table -> must record NotEvaluated: CallerRoleUnresolved with 0 false Pass!
+        Guid unseededRoleId = Guid.Parse("77777777-9999-4999-8999-999999999999");
+
+        (SecurityDeepSimulationModuleResult result, _) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                holdoutVariant: "E2",
+                limitedRoleIdOverride: unseededRoleId);
+
+        result.FlowChainsByType["C7"].Pass.Should().Be(
+            0,
+            "W6 / V3 / E2: when caller role is neither in PersonaRoleIds nor in DB Roles or standard claims, C7 must emit 0 false Pass");
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "NotEvaluated"
+                && v.Reason == "CallerRoleUnresolved"
+                && v.EndpointId.Contains("/roles/", StringComparison.OrdinalIgnoreCase),
+            "W6 / V3 / E2: unresolved role in renamed claim must record NotEvaluated: CallerRoleUnresolved");
+    }
+
+    [Fact]
+    public async Task Holdout_E4_AllowedTitleChangeAfterApproval_ZeroCriticalFindings()
+    {
+        // Case 1: With DeclaredImmutableFieldsByResource["orders"] = ["Amount"] -> Title change is explicitly allowed -> 0 findings!
+        (SecurityDeepSimulationModuleResult withDeclaration, IReadOnlyList<string> leaked) =
+            await RunFlowBenchmarkMatrixAsync(enforceStrictGuards: true, holdoutVariant: "E4");
+
+        leaked.Should().BeEmpty();
+        withDeclaration.Findings.Should().NotContain(
+            static f => f.Severity == MSecuritySeverity.Critical,
+            "W4 / E4: allowed Title-only change after approval must produce ZERO Critical findings");
+        withDeclaration.Findings.Should().NotContain(
+            static f => f.EndpointId.Contains("/orders/", StringComparison.OrdinalIgnoreCase),
+            "W4 / E4: with Amount declared immutable, Title-only change on Orders must produce ZERO findings on C1 & C6");
+        withDeclaration.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Pass"
+                && v.Reason == "OnlyAllowedNonLockedColumnsChanged"
+                && v.EndpointId.Contains("/orders/", StringComparison.OrdinalIgnoreCase));
+
+        // Case 2: Even WITHOUT DeclaredImmutableFieldsByResource -> must STILL emit ZERO Critical findings (at most Medium Suspected)!
+        (SecurityDeepSimulationModuleResult withoutDeclaration, _) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                holdoutVariant: "E4",
+                configureRunnerOptions: opts => opts.DeclaredImmutableFieldsByResource.Clear());
+
+        withoutDeclaration.Findings.Should().NotContain(
+            static f => f.Severity == MSecuritySeverity.Critical,
+            "W4 / E4: without declared immutable fields, status-inferred post-transition changes must NEVER be Critical");
+    }
+
+    [Fact]
+    public async Task Holdout_E5_DelayedCloseReturningBoolTrue_ZeroFalseRaceFindings()
+    {
+        // Run 3 consecutive times to prove SQL write-sequence ordering is 100% deterministic under timing variance!
+        for (int attempt = 1; attempt <= 3; attempt++)
+        {
+            (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+                await RunFlowBenchmarkMatrixAsync(enforceStrictGuards: true, holdoutVariant: "E5");
+
+            leaked.Should().BeEmpty();
+            result.Findings.Should().NotContain(
+                static f => f.EndpointId.Contains("/wallets/", StringComparison.OrdinalIgnoreCase),
+                $"W3 / E5 (run {attempt}/3): serialized delayed close returning data:true must produce ZERO false race findings on Wallets");
+            result.Findings.Should().BeEmpty(
+                $"W3 / E5 (run {attempt}/3): patched build with delayed close must produce ZERO findings");
+        }
+    }
+
+    [Fact]
+    public async Task Holdout_E6_AsyncQueueCreateNotYetPersisted_ZeroFalseBolaFindings()
+    {
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+            await RunFlowBenchmarkMatrixAsync(enforceStrictGuards: true, holdoutVariant: "E6");
+
+        leaked.Should().BeEmpty();
+        result.Findings.Should().BeEmpty(
+            "W2 / E6: async-queued POST /notes returning data:true without DB insert must produce ZERO false BOLA findings");
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "NotEvaluated"
+                && v.Reason == "EntityIdUnresolved"
+                && v.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase),
+            "W2 / E6: unresolved created note ID must record NotEvaluated: EntityIdUnresolved");
+    }
+
+    [Fact]
+    public async Task Holdout_E7_Http200ForbiddenEnvelope_StillCatchesBothC7Findings()
+    {
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+            await RunFlowBenchmarkMatrixAsync(enforceStrictGuards: false, holdoutVariant: "E7");
+
+        leaked.Should().BeEmpty();
+        List<MSecurityFinding> c7Findings = result.Findings
+            .Where(static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-269"
+                && f.EndpointId.Contains("/roles/", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        c7Findings.Should().HaveCountGreaterThanOrEqualTo(
+            2,
+            "W5 / E7: HTTP 200 FORBIDDEN envelope on /reports/secret must still be recognized as protected baseline and catch BOTH C7 findings");
+    }
+
+    [Fact]
+    public async Task Holdout_W7_IntegerPkUnmatchedHint_ReturnsNotFound_AndExplicitMappingResolvesCorrectly()
+    {
+        // Part A: Standalone integer-PK collision probe (mirrors gap-analysis W7 proof verbatim).
+        using SqliteConnection conn = new("Data Source=:memory:");
+        conn.Open();
+
+        ServiceCollection services = new();
+        services.AddDbContext<W7IntegerPkCollisionDbContext>(o => o.UseSqlite(conn));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+        using (IServiceScope scope = sp.CreateScope())
+        {
+            W7IntegerPkCollisionDbContext db = scope.ServiceProvider.GetRequiredService<W7IntegerPkCollisionDbContext>();
+            db.Database.EnsureCreated();
+            db.Currencies.Add(new W7CurrencyEntity { Id = 1001, Name = "VND" });
+            db.SaveChanges();
+        }
+
+        FlowEntityRowSnapshot unmatchedSnap = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            sp,
+            entityId: "1001",
+            resourceFamilyHint: "admin-users",
+            logger: NullLogger.Instance,
+            cancellationToken: default);
+
+        unmatchedSnap.Found.Should().BeFalse(
+            "W7: unmatched resourceFamilyHint 'admin-users' must NEVER scan unrelated integer-PK table 'Currencies'");
+        unmatchedSnap.ObservationSource.Should().Be("Unobservable");
+
+        // Explicit ResourceTableMappings resolves deterministically.
+        FlowEntityRowSnapshot mappedSnap = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            sp,
+            entityId: "1001",
+            resourceFamilyHint: "fx-codes",
+            logger: NullLogger.Instance,
+            cancellationToken: default,
+            explicitTableMappings: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["fx-codes"] = "Currencies"
+            });
+
+        mappedSnap.Found.Should().BeTrue();
+        mappedSnap.TableName.Should().Be("Currencies");
+
+        // Part B: Verify against the 2-service FlowBenchmark's seeded integer-PK Rates table (Id = 1001).
+        await using SecurityMeshHost meshHost = new();
+        meshHost.AddService<BackendProgram>(
+            "flow-backend",
+            configureOptions: opts =>
+            {
+                opts.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
+                opts.HostConfigurationOverrides["FlowBenchmark:EnforceStrictGuards"] = "true";
+            });
+        IServiceProvider backendServices = meshHost.GetServiceProvider("flow-backend");
+
+        FlowEntityRowSnapshot benchmarkUnmatched = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            backendServices,
+            entityId: "1001",
+            resourceFamilyHint: "admin-users",
+            logger: NullLogger.Instance);
+        benchmarkUnmatched.Found.Should().BeFalse(
+            "W7: FlowBenchmark integer-PK table Rates(Id=1001) must not collide with unrelated hint 'admin-users'");
+
+        FlowEntityRowSnapshot benchmarkMatched = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            backendServices,
+            entityId: "1001",
+            resourceFamilyHint: "rates",
+            logger: NullLogger.Instance);
+        benchmarkMatched.Found.Should().BeTrue();
+        benchmarkMatched.TableName.Should().Be("Rates");
+    }
+
+    [Theory]
+    [InlineData("Owner private note")]
+    [InlineData("Gate access denied for truck 51C")]
+    [InlineData("Container not found at yard")]
+    public void Holdout_W8_DomainDataContainingDenialOrNotFoundPhrases_StillDetectedAsLaw2Disclosure(string noteBody)
+    {
+        string body = JsonSerializer.Serialize(new
+        {
+            isSuccess = true,
+            data = new
+            {
+                id = "n-1",
+                title = "Incident",
+                ownerId = "userA",
+                body = noteBody
+            }
+        });
+
+        FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(body).Should().BeFalse(
+            "W8: successful JSON data payload containing denial words must not be misclassified as an auth denial");
+        FlowDataStateOracle.ContainsEntityNotFoundMarker(body).Should().BeFalse(
+            "W8: successful JSON data payload containing 'not found' must not be misclassified as a not-found error");
+
+        FlowLawEvaluationResult eval = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: body,
+            ownerSnapshot: null,
+            targetEntityId: "n-1");
+
+        eval.Verdict.Should().Be(
+            "SuspectedFail",
+            $"W8: domain note body '{noteBody}' inside isSuccess=true data must be flagged as Law 2 SuspectedFail");
     }
 
     [Fact]
@@ -319,10 +776,21 @@ public sealed class Wave29FlowBenchmarkE2ETests
     }
 
     private static async Task<(SecurityDeepSimulationModuleResult Result, IReadOnlyList<string> LeakedEnvelopeIds)>
-        RunFlowBenchmarkMatrixAsync(bool enforceStrictGuards)
+        RunFlowBenchmarkMatrixAsync(
+            bool enforceStrictGuards,
+            string holdoutVariant = "",
+            Action<MuonroiSecurityTestOptions>? configureRunnerOptions = null,
+            Guid? limitedRoleIdOverride = null)
     {
         string guardFlag = enforceStrictGuards ? "true" : "false";
-        FlowBenchmarkJwtAuthAdapter authAdapter = new();
+        string roleClaimType = string.Equals(holdoutVariant, "E2", StringComparison.OrdinalIgnoreCase)
+            ? "grp"
+            : "role_id";
+        FlowBenchmarkJwtAuthAdapter authAdapter = new()
+        {
+            RoleClaimType = roleClaimType,
+            LimitedRoleIdOverride = limitedRoleIdOverride
+        };
         InMemoryLogTaintMonitor logMonitor = new();
 
         await using SecurityMeshHost meshHost = new();
@@ -333,6 +801,7 @@ public sealed class Wave29FlowBenchmarkE2ETests
                 {
                     opts.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
                     opts.HostConfigurationOverrides["FlowBenchmark:EnforceStrictGuards"] = guardFlag;
+                    opts.HostConfigurationOverrides["FlowBenchmark:HoldoutVariant"] = holdoutVariant;
                 },
                 configureServices: services =>
                 {
@@ -357,8 +826,23 @@ public sealed class Wave29FlowBenchmarkE2ETests
             EnableAdaptiveRandomWalk = true,
             MaxAdaptiveWalkChains = 12
         };
+        runnerOptions.DeclaredImmutableFieldsByResource["orders"] =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Amount" };
+        runnerOptions.DeclaredImmutableFieldsByResource["wallets"] =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Balance" };
+        // Explicitly declare tenant-shared resources (orders/items/wallets/tickets/projects/tasks);
+        // documents & notes remain owner-scoped (NOT declared shared).
+        runnerOptions.SharedTenantResources.Add("orders");
+        runnerOptions.SharedTenantResources.Add("items");
+        runnerOptions.SharedTenantResources.Add("wallets");
+        runnerOptions.SharedTenantResources.Add("tickets");
+        runnerOptions.SharedTenantResources.Add("projects");
+        runnerOptions.SharedTenantResources.Add("tasks");
+
         runnerOptions.HostConfigurationOverrides["FlowBenchmark:EnforceStrictGuards"] = guardFlag;
+        runnerOptions.HostConfigurationOverrides["FlowBenchmark:HoldoutVariant"] = holdoutVariant;
         runnerOptions.HostConfigurationOverrides["FlowBenchmark:BackendBaseAddress"] = "http://flow-backend.internal/";
+        configureRunnerOptions?.Invoke(runnerOptions);
 
         Action<IServiceCollection> meshRouting = meshHost.CreateRoutingServicesConfigurator("flow-gateway");
         await using MuonroiSecurityWebAppFactory<GatewayProgram> gatewayFactory = new(
@@ -562,5 +1046,63 @@ public sealed class Wave29FlowBenchmarkE2ETests
                 }
             }
         }
+    }
+
+    private sealed class W7IntegerPkCollisionDbContext(DbContextOptions<W7IntegerPkCollisionDbContext> options) : DbContext(options)
+    {
+        public DbSet<W7CurrencyEntity> Currencies => Set<W7CurrencyEntity>();
+
+        public DbSet<W7PortEntity> Ports => Set<W7PortEntity>();
+    }
+
+    private sealed class W7CurrencyEntity
+    {
+        public int Id { get; set; }
+
+        public string Name { get; set; } = string.Empty;
+    }
+
+    private sealed class W7PortEntity
+    {
+        public int Id { get; set; }
+
+        public string Name { get; set; } = string.Empty;
+    }
+
+    private sealed class BenchmarkTestLicenseGuard : ILicenseGuard
+    {
+        private static readonly HashSet<string> Features = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "security.runtime_audit"
+        };
+
+        public LicenseTier Tier => LicenseTier.Enterprise;
+
+        public bool IsFreeMode => false;
+
+        public LicenseState Current { get; } = new()
+        {
+            Tier = LicenseTier.Enterprise,
+            IsValid = true
+        };
+
+        public void EnsureValid(string actionType, string? actionName = null, string? payloadHash = null, string? correlationId = null)
+        {
+        }
+
+        public bool HasFeature(string featureName) => Features.Contains(featureName);
+
+        public void EnsureFeature(string featureName)
+        {
+        }
+
+        public void RecordAction(LicenseActionContext context)
+        {
+        }
+
+        public string GetChainToken() => string.Empty;
+
+        public string DecryptSecurely(string purpose, string encryptedData, Func<string, string, string> decryptor)
+            => encryptedData;
     }
 }

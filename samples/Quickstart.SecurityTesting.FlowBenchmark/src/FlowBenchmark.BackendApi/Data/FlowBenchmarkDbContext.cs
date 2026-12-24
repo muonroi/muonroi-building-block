@@ -21,6 +21,7 @@ public sealed class FlowBenchmarkDbContext(DbContextOptions<FlowBenchmarkDbConte
     public DbSet<BannerEntity> Banners => Set<BannerEntity>();
     public DbSet<ArticleEntity> Articles => Set<ArticleEntity>();
     public DbSet<RevokedTokenEntity> RevokedTokens => Set<RevokedTokenEntity>();
+    public DbSet<RateEntity> Rates => Set<RateEntity>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -29,7 +30,7 @@ public sealed class FlowBenchmarkDbContext(DbContextOptions<FlowBenchmarkDbConte
             .IsUnique();
     }
 
-    public static void SeedBaselineData(FlowBenchmarkDbContext db)
+    public static void SeedBaselineData(FlowBenchmarkDbContext db, bool errorLikeBenignDataContent = false)
     {
         if (!db.Roles.Any())
         {
@@ -54,7 +55,9 @@ public sealed class FlowBenchmarkDbContext(DbContextOptions<FlowBenchmarkDbConte
                 OwnerId = FlowBenchmarkSeedIds.OwnerUserA,
                 Code = "DOC-A-SEED",
                 Title = "Owner A Seeded Document",
-                Content = "Confidential Tenant A document content"
+                Content = errorLikeBenignDataContent
+                    ? "Confidential Tenant A document content | Container not found at yard | Gate access denied for truck 51C"
+                    : "Confidential Tenant A document content"
             });
         }
 
@@ -67,7 +70,9 @@ public sealed class FlowBenchmarkDbContext(DbContextOptions<FlowBenchmarkDbConte
                     TenantId = FlowBenchmarkSeedIds.TenantA,
                     OwnerId = FlowBenchmarkSeedIds.OwnerUserA,
                     Title = "Owner A Note",
-                    Body = "Tenant A private note",
+                    Body = errorLikeBenignDataContent
+                        ? "Tenant A private note | Gate access denied for truck 51C"
+                        : "Tenant A private note",
                     Role = "Member",
                     Status = "Draft"
                 },
@@ -77,7 +82,9 @@ public sealed class FlowBenchmarkDbContext(DbContextOptions<FlowBenchmarkDbConte
                     TenantId = FlowBenchmarkSeedIds.TenantB,
                     OwnerId = FlowBenchmarkSeedIds.AttackerUserB,
                     Title = "Tenant B Note",
-                    Body = "Tenant B private note",
+                    Body = errorLikeBenignDataContent
+                        ? "Tenant B private note | Container not found at yard"
+                        : "Tenant B private note",
                     Role = "Member",
                     Status = "Draft"
                 });
@@ -104,6 +111,13 @@ public sealed class FlowBenchmarkDbContext(DbContextOptions<FlowBenchmarkDbConte
                     Details = "Original B ticket details",
                     Status = "Open"
                 });
+        }
+
+        if (!db.Rates.Any())
+        {
+            db.Rates.AddRange(
+                new RateEntity { Id = 1001, Code = "USD-VND", Value = 25000m },
+                new RateEntity { Id = 1002, Code = "EUR-VND", Value = 27000m });
         }
 
         db.SaveChanges();
@@ -253,4 +267,11 @@ public sealed class RevokedTokenEntity
     public Guid Id { get; set; }
     public string Jti { get; set; } = string.Empty;
     public DateTime RevokedUtc { get; set; }
+}
+
+public sealed class RateEntity
+{
+    public int Id { get; set; }
+    public string Code { get; set; } = string.Empty;
+    public decimal Value { get; set; }
 }

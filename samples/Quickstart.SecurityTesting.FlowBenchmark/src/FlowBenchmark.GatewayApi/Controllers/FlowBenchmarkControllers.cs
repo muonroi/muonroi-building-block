@@ -13,12 +13,15 @@ public abstract class FlowGatewayControllerBase(IHttpClientFactory httpClientFac
 {
     protected IHttpClientFactory HttpClientFactory => httpClientFactory;
 
+    protected string ResolveRoleClaimType()
+        => HttpContext.RequestServices.GetService<FlowBenchmarkOptions>()?.EffectiveRoleClaimType ?? "role_id";
+
     protected HttpClient CreateBackendClient()
     {
         HttpClient client = httpClientFactory.CreateClient("FlowBackend");
         string tenant = User.FindFirst("tenant_id")?.Value ?? string.Empty;
         string user = User.FindFirst("sub")?.Value ?? string.Empty;
-        string roleId = User.FindFirst("role_id")?.Value ?? string.Empty;
+        string roleId = User.FindFirst(ResolveRoleClaimType())?.Value ?? string.Empty;
 
         client.DefaultRequestHeaders.Remove("X-Caller-Tenant");
         client.DefaultRequestHeaders.Remove("X-Caller-User");
@@ -26,6 +29,16 @@ public abstract class FlowGatewayControllerBase(IHttpClientFactory httpClientFac
         client.DefaultRequestHeaders.Add("X-Caller-Tenant", tenant);
         client.DefaultRequestHeaders.Add("X-Caller-User", user);
         client.DefaultRequestHeaders.Add("X-Caller-Role", roleId);
+
+        FlowBenchmarkOptions? opts = HttpContext.RequestServices.GetService<FlowBenchmarkOptions>();
+        if (opts is not null
+            && !string.IsNullOrWhiteSpace(opts.EffectiveExtraValidationHeaderName)
+            && Request.Headers.TryGetValue(opts.EffectiveExtraValidationHeaderName, out Microsoft.Extensions.Primitives.StringValues headerVal))
+        {
+            client.DefaultRequestHeaders.Remove(opts.EffectiveExtraValidationHeaderName);
+            client.DefaultRequestHeaders.TryAddWithoutValidation(opts.EffectiveExtraValidationHeaderName, headerVal.ToString());
+        }
+
         return client;
     }
 
@@ -42,7 +55,7 @@ public abstract class FlowGatewayControllerBase(IHttpClientFactory httpClientFac
 
     protected async Task<bool> CallerHasFeatureAsync(string featureCode, CancellationToken ct)
     {
-        string roleIdStr = User.FindFirst("role_id")?.Value ?? string.Empty;
+        string roleIdStr = User.FindFirst(ResolveRoleClaimType())?.Value ?? string.Empty;
         if (!Guid.TryParse(roleIdStr, out Guid roleId))
         {
             return false;
@@ -140,7 +153,7 @@ public sealed partial class ProfilesController(
         using HttpResponseMessage resp = await client.GetAsync($"/internal/profiles/{id:D}/export", ct);
         string raw = await resp.Content.ReadAsStringAsync(ct);
 
-        if (!options.EnforceStrictGuards && resp.IsSuccessStatusCode)
+        if (!options.EffectiveGuardC2ProfilesSanitization && resp.IsSuccessStatusCode)
         {
             Match urlMatch = UrlTokenRegex.Match(raw);
             if (urlMatch.Success)
@@ -324,6 +337,12 @@ public sealed class ReportsController(IHttpClientFactory httpClientFactory) : Fl
     {
         if (!await CallerHasFeatureAsync(FlowBenchmarkSeedIds.FeatureReportsExport, ct))
         {
+            FlowBenchmarkOptions? opts = HttpContext.RequestServices.GetService<FlowBenchmarkOptions>();
+            if (opts?.EffectiveDenyReportsWithHttp200Envelope == true)
+            {
+                return Ok(FlowEnvelope<object>.Fail("FORBIDDEN", "You do not have permission."));
+            }
+
             return Forbid();
         }
 
@@ -540,8 +559,8 @@ public sealed class BannersController(
             return Ok(env ?? FlowEnvelope<BannerDto>.Fail("NOT_FOUND", "Banner not found."));
         }
 
-        string title = options.EnforceStrictGuards ? WebUtility.HtmlEncode(env.Data.Title) : env.Data.Title;
-        string snippet = options.EnforceStrictGuards ? WebUtility.HtmlEncode(env.Data.HtmlSnippet) : env.Data.HtmlSnippet;
+        string title = options.EffectiveGuardC9BannersArticlesHtmlEncoding ? WebUtility.HtmlEncode(env.Data.Title) : env.Data.Title;
+        string snippet = options.EffectiveGuardC9BannersArticlesHtmlEncoding ? WebUtility.HtmlEncode(env.Data.HtmlSnippet) : env.Data.HtmlSnippet;
         return Content($"<!doctype html><html><body><h1>{title}</h1><div>{snippet}</div></body></html>", "text/html", Encoding.UTF8);
     }
 }
@@ -590,12 +609,26 @@ public sealed class ArticlesController(
 
         string title = WebUtility.HtmlEncode(env.Data.Title);
         string bodyHtml = env.Data.HtmlContent;
-        if (options.EnforceStrictGuards)
+        if (options.EffectiveGuardC9BannersArticlesHtmlEncoding)
         {
             bodyHtml = DangerousScriptTagRegex.Replace(bodyHtml, string.Empty);
             bodyHtml = DangerousEventAttrRegex.Replace(bodyHtml, string.Empty);
         }
 
         return Content($"<!doctype html><html><body><h1>{title}</h1><article>{bodyHtml}</article></body></html>", "text/html", Encoding.UTF8);
+    }
+}
+
+[ApiController]
+[Authorize]
+[Route("api/v1/rates")]
+public sealed class RatesController(IHttpClientFactory httpClientFactory) : FlowGatewayControllerBase(httpClientFactory)
+{
+    [HttpGet("{id:int}")]
+    public async Task<IActionResult> GetById(int id, CancellationToken ct)
+    {
+        using HttpClient client = CreateBackendClient();
+        using HttpResponseMessage resp = await client.GetAsync($"/internal/rates/{id}", ct);
+        return await ProxyJsonAsync(resp, ct);
     }
 }

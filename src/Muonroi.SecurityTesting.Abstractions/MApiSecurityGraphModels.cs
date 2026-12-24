@@ -697,6 +697,12 @@ public sealed class MSecurityCoverageAxisReport
 
     /// <summary>Gets or sets the diagnostic explanation when <see cref="FlowCoverageStatus"/> is <c>InsufficientOwnerCoverage</c>.</summary>
     public string? FlowCoverageInsufficientReason { get; set; }
+
+    /// <summary>Gets or sets the resolved effective 64-bit PRNG seed used for deep simulation in this audit run.</summary>
+    public ulong SimulationSeed { get; set; }
+
+    /// <summary>Gets or sets the canonical hexadecimal representation (<c>0x...</c>) of <see cref="SimulationSeed"/> for deterministic replay.</summary>
+    public string? SimulationSeedHex { get; set; }
 }
 
 /// <summary>

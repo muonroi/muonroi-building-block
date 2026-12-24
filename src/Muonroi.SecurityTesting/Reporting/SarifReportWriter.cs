@@ -78,7 +78,9 @@ public sealed class SarifReportWriter
                         ["flowGraphEdgesBySource"] = report.Coverage.FlowGraphEdgesBySource,
                         ["authenticatedOwnerReachRatio"] = report.Coverage.AuthenticatedOwnerReachRatio,
                         ["flowCoverageStatus"] = report.Coverage.FlowCoverageStatus,
-                        ["flowCoverageInsufficientReason"] = report.Coverage.FlowCoverageInsufficientReason
+                        ["flowCoverageInsufficientReason"] = report.Coverage.FlowCoverageInsufficientReason,
+                        ["simulationSeed"] = report.Coverage.SimulationSeed,
+                        ["simulationSeedHex"] = report.Coverage.SimulationSeedHex ?? $"0x{report.Coverage.SimulationSeed:X16}"
                     }
                 }
             ]

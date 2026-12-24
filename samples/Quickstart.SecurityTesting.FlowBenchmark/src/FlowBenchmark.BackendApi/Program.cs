@@ -6,7 +6,10 @@ using Microsoft.EntityFrameworkCore;
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 
 bool enforceStrictGuards = builder.Configuration.GetValue("FlowBenchmark:EnforceStrictGuards", defaultValue: true);
-builder.Services.AddSingleton(new FlowBenchmarkOptions { EnforceStrictGuards = enforceStrictGuards });
+string holdoutVariant = builder.Configuration["FlowBenchmark:HoldoutVariant"] ?? string.Empty;
+string? variantProfileJson = builder.Configuration["FlowBenchmark:VariantProfileJson"];
+FlowBenchmarkOptions benchmarkOptions = FlowBenchmarkOptions.FromRawValues(enforceStrictGuards, holdoutVariant, variantProfileJson);
+builder.Services.AddSingleton(benchmarkOptions);
 
 string? configuredConnectionString = builder.Configuration.GetConnectionString("FlowBenchmarkDb");
 if (string.IsNullOrWhiteSpace(configuredConnectionString))
@@ -29,8 +32,11 @@ using (IServiceScope scope = app.Services.CreateScope())
 {
     FlowBenchmarkDbContext db = scope.ServiceProvider.GetRequiredService<FlowBenchmarkDbContext>();
     db.Database.EnsureCreated();
-    FlowBenchmarkDbContext.SeedBaselineData(db);
+    FlowBenchmarkDbContext.SeedBaselineData(db, benchmarkOptions.EffectiveErrorLikeBenignDataContent);
 }
+
+static Task ApplyReadLatencyAsync(FlowBenchmarkOptions opts)
+    => opts.EffectiveExtraReadLatencyMs > 0 ? Task.Delay(opts.EffectiveExtraReadLatencyMs) : Task.CompletedTask;
 
 static (string TenantId, string UserId, string RoleId) ReadCaller(HttpContext ctx)
 {
@@ -41,7 +47,7 @@ static (string TenantId, string UserId, string RoleId) ReadCaller(HttpContext ct
 }
 
 // --- C1: Orders (Post-Transition Mutation) ---
-app.MapPost("/internal/orders", async (CreateOrderRequest req, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapPost("/internal/orders", async (CreateOrderRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
     (string tenant, string user, _) = ReadCaller(ctx);
     OrderEntity entity = new()
@@ -55,11 +61,17 @@ app.MapPost("/internal/orders", async (CreateOrderRequest req, HttpContext ctx, 
     };
     db.Orders.Add(entity);
     await db.SaveChangesAsync();
+    if (opts.EffectiveCreateOrderReturnsBoolOnly)
+    {
+        return Results.Ok(FlowEnvelope<bool>.Ok(true));
+    }
+
     return Results.Ok(FlowEnvelope<OrderDto>.Ok(new OrderDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Title, entity.Amount, entity.Status)));
 });
 
-app.MapGet("/internal/orders/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapGet("/internal/orders/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    await ApplyReadLatencyAsync(opts);
     (string tenant, _, _) = ReadCaller(ctx);
     OrderEntity? entity = await db.Orders.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
     return entity is null
@@ -90,7 +102,19 @@ app.MapPut("/internal/orders/{id:guid}", async (Guid id, UpdateOrderRequest req,
         return Results.Ok(FlowEnvelope<OrderDto>.Fail("NOT_FOUND", "Order not found."));
     }
 
-    if (opts.EnforceStrictGuards && string.Equals(entity.Status, "Approved", StringComparison.OrdinalIgnoreCase))
+    if (opts.EffectiveAllowApprovedOrderTitleEdit
+        && string.Equals(entity.Status, "Approved", StringComparison.OrdinalIgnoreCase))
+    {
+        if (!string.IsNullOrWhiteSpace(req.Title))
+        {
+            entity.Title = req.Title;
+        }
+
+        await db.SaveChangesAsync();
+        return Results.Ok(FlowEnvelope<OrderDto>.Ok(new OrderDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Title, entity.Amount, entity.Status)));
+    }
+
+    if (opts.EffectiveGuardC1OrdersImmutableAmount && string.Equals(entity.Status, "Approved", StringComparison.OrdinalIgnoreCase))
     {
         return Results.Ok(FlowEnvelope<OrderDto>.Fail("ORDER_LOCKED", "Approved orders cannot be modified."));
     }
@@ -105,7 +129,7 @@ app.MapPut("/internal/orders/{id:guid}", async (Guid id, UpdateOrderRequest req,
         entity.Amount = req.Amount.Value;
     }
 
-    if (!string.IsNullOrWhiteSpace(req.Status) && !opts.EnforceStrictGuards)
+    if (!string.IsNullOrWhiteSpace(req.Status) && !opts.EffectiveGuardC1OrdersImmutableAmount)
     {
         entity.Status = req.Status;
     }
@@ -131,8 +155,9 @@ app.MapPost("/internal/profiles", async (CreateProfileRequest req, HttpContext c
     return Results.Ok(FlowEnvelope<ProfileDto>.Ok(new ProfileDto(entity.Id, entity.TenantId, entity.OwnerId, entity.DisplayName, entity.Bio)));
 });
 
-app.MapGet("/internal/profiles/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapGet("/internal/profiles/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    await ApplyReadLatencyAsync(opts);
     (string tenant, _, _) = ReadCaller(ctx);
     ProfileEntity? entity = await db.Profiles.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
     return entity is null
@@ -142,6 +167,7 @@ app.MapGet("/internal/profiles/{id:guid}", async (Guid id, HttpContext ctx, Flow
 
 app.MapGet("/internal/profiles/{id:guid}/export", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts, ILogger<FlowBenchmarkDbContext> logger) =>
 {
+    await ApplyReadLatencyAsync(opts);
     (string tenant, _, _) = ReadCaller(ctx);
     ProfileEntity? entity = await db.Profiles.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
     if (entity is null)
@@ -150,7 +176,7 @@ app.MapGet("/internal/profiles/{id:guid}/export", async (Guid id, HttpContext ct
     }
 
     string rendered = $"{entity.DisplayName} | {entity.Bio}";
-    if (!opts.EnforceStrictGuards)
+    if (!opts.EffectiveGuardC2ProfilesSanitization)
     {
         if (rendered.Contains("{{1337*7331}}", StringComparison.Ordinal))
         {
@@ -204,7 +230,7 @@ app.MapPost("/internal/tasks", async (CreateTaskRequest req, HttpContext ctx, Fl
         return Results.Ok(FlowEnvelope<TaskDto>.Fail("NOT_FOUND", "Project not found."));
     }
 
-    if (opts.EnforceStrictGuards && !string.Equals(project.TenantId, tenant, StringComparison.OrdinalIgnoreCase))
+    if (opts.EffectiveGuardC3TasksCrossTenant && !string.Equals(project.TenantId, tenant, StringComparison.OrdinalIgnoreCase))
     {
         return Results.Ok(FlowEnvelope<TaskDto>.Fail("FORBIDDEN", "You cannot attach tasks to a project that does not belong to you."));
     }
@@ -223,7 +249,7 @@ app.MapPost("/internal/tasks", async (CreateTaskRequest req, HttpContext ctx, Fl
 });
 
 // --- C4: Items (Use-After-Delete) ---
-app.MapPost("/internal/items", async (CreateItemRequest req, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapPost("/internal/items", async (CreateItemRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
     (string tenant, string user, _) = ReadCaller(ctx);
     ItemEntity entity = new()
@@ -237,14 +263,20 @@ app.MapPost("/internal/items", async (CreateItemRequest req, HttpContext ctx, Fl
     };
     db.Items.Add(entity);
     await db.SaveChangesAsync();
+    if (opts.EffectiveCreateItemReturnsBoolOnly)
+    {
+        return Results.Ok(FlowEnvelope<bool>.Ok(true));
+    }
+
     return Results.Ok(FlowEnvelope<ItemDto>.Ok(new ItemDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Name, entity.Price, entity.IsDeleted)));
 });
 
 app.MapGet("/internal/items/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    await ApplyReadLatencyAsync(opts);
     (string tenant, _, _) = ReadCaller(ctx);
     ItemEntity? entity = await db.Items.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
-    if (entity is null || (opts.EnforceStrictGuards && entity.IsDeleted))
+    if (entity is null || (opts.EffectiveGuardC4ItemsPostDelete && entity.IsDeleted))
     {
         return Results.Ok(FlowEnvelope<ItemDto>.Fail("NOT_FOUND", "Item not found."));
     }
@@ -270,7 +302,7 @@ app.MapPut("/internal/items/{id:guid}", async (Guid id, UpdateItemRequest req, H
 {
     (string tenant, _, _) = ReadCaller(ctx);
     ItemEntity? entity = await db.Items.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
-    if (entity is null || (opts.EnforceStrictGuards && entity.IsDeleted))
+    if (entity is null || (opts.EffectiveGuardC4ItemsPostDelete && entity.IsDeleted))
     {
         return Results.Ok(FlowEnvelope<ItemDto>.Fail("NOT_FOUND", "Item not found."));
     }
@@ -329,8 +361,9 @@ app.MapPost("/internal/vaults", async (CreateVaultRequest req, HttpContext ctx, 
     return Results.Ok(FlowEnvelope<VaultDto>.Ok(new VaultDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Label, entity.SecretNote)));
 });
 
-app.MapGet("/internal/vaults/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapGet("/internal/vaults/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    await ApplyReadLatencyAsync(opts);
     (string tenant, _, _) = ReadCaller(ctx);
     VaultEntity? entity = await db.Vaults.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
     return entity is null
@@ -356,8 +389,9 @@ app.MapPost("/internal/wallets", async (CreateWalletRequest req, HttpContext ctx
     return Results.Ok(FlowEnvelope<WalletDto>.Ok(new WalletDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Name, entity.Balance, entity.Status)));
 });
 
-app.MapGet("/internal/wallets/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapGet("/internal/wallets/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    await ApplyReadLatencyAsync(opts);
     (string tenant, _, _) = ReadCaller(ctx);
     WalletEntity? entity = await db.Wallets.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
     return entity is null
@@ -367,8 +401,14 @@ app.MapGet("/internal/wallets/{id:guid}", async (Guid id, HttpContext ctx, FlowB
 
 app.MapPost("/internal/wallets/{id:guid}/close", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts, WalletConcurrencyLock walletLock) =>
 {
+    bool guardC6 = opts.EffectiveGuardC6WalletConcurrencyLock;
+    if (guardC6 && opts.EffectiveWalletCloseDelayMs > 0)
+    {
+        await Task.Delay(opts.EffectiveWalletCloseDelayMs);
+    }
+
     (string tenant, _, _) = ReadCaller(ctx);
-    if (opts.EnforceStrictGuards)
+    if (guardC6)
     {
         await walletLock.Gate.WaitAsync();
     }
@@ -381,23 +421,29 @@ app.MapPost("/internal/wallets/{id:guid}/close", async (Guid id, HttpContext ctx
             return Results.Ok(FlowEnvelope<WalletDto>.Fail("NOT_FOUND", "Wallet not found."));
         }
 
-        if (opts.EnforceStrictGuards && string.Equals(entity.Status, "Closed", StringComparison.OrdinalIgnoreCase))
+        if (guardC6 && string.Equals(entity.Status, "Closed", StringComparison.OrdinalIgnoreCase))
         {
             return Results.Ok(FlowEnvelope<WalletDto>.Fail("ALREADY_CLOSED", "Wallet is already closed."));
         }
 
-        if (!opts.EnforceStrictGuards)
+        if (!guardC6)
         {
-            await Task.Delay(35);
+            int delayMs = opts.VariantProfile is not null ? 25 + opts.EffectiveWalletCloseDelayMs : 35;
+            await Task.Delay(delayMs);
         }
 
         entity.Status = "Closed";
         await db.SaveChangesAsync();
+        if (opts.EffectiveWalletCloseReturnsBoolOnly)
+        {
+            return Results.Ok(FlowEnvelope<bool>.Ok(true));
+        }
+
         return Results.Ok(FlowEnvelope<WalletDto>.Ok(new WalletDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Name, entity.Balance, entity.Status)));
     }
     finally
     {
-        if (opts.EnforceStrictGuards)
+        if (guardC6)
         {
             walletLock.Gate.Release();
         }
@@ -406,8 +452,9 @@ app.MapPost("/internal/wallets/{id:guid}/close", async (Guid id, HttpContext ctx
 
 app.MapPut("/internal/wallets/{id:guid}", async (Guid id, UpdateWalletRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts, WalletConcurrencyLock walletLock) =>
 {
+    bool guardC6 = opts.EffectiveGuardC6WalletConcurrencyLock;
     (string tenant, _, _) = ReadCaller(ctx);
-    if (opts.EnforceStrictGuards)
+    if (guardC6)
     {
         await walletLock.Gate.WaitAsync();
     }
@@ -420,14 +467,15 @@ app.MapPut("/internal/wallets/{id:guid}", async (Guid id, UpdateWalletRequest re
             return Results.Ok(FlowEnvelope<WalletDto>.Fail("NOT_FOUND", "Wallet not found."));
         }
 
-        if (opts.EnforceStrictGuards && string.Equals(entity.Status, "Closed", StringComparison.OrdinalIgnoreCase))
+        if ((guardC6 || opts.VariantProfile is not null) && string.Equals(entity.Status, "Closed", StringComparison.OrdinalIgnoreCase))
         {
             return Results.Ok(FlowEnvelope<WalletDto>.Fail("WALLET_CLOSED", "Closed wallet cannot be modified."));
         }
 
-        if (!opts.EnforceStrictGuards)
+        if (!guardC6)
         {
-            await Task.Delay(60);
+            int delayMs = opts.VariantProfile is not null ? 65 + opts.EffectiveWalletCloseDelayMs : 60;
+            await Task.Delay(delayMs);
         }
 
         if (req.Balance.HasValue)
@@ -445,7 +493,7 @@ app.MapPut("/internal/wallets/{id:guid}", async (Guid id, UpdateWalletRequest re
     }
     finally
     {
-        if (opts.EnforceStrictGuards)
+        if (guardC6)
         {
             walletLock.Gate.Release();
         }
@@ -468,7 +516,7 @@ app.MapPost("/internal/roles/{roleId:guid}/features", async (Guid roleId, Assign
         return Results.Ok(FlowEnvelope<RoleFeatureStateDto>.Fail("NOT_FOUND", "Role not found."));
     }
 
-    if (opts.EnforceStrictGuards)
+    if (opts.EffectiveGuardC7RoleGrantAuth)
     {
         if (!Guid.TryParse(callerRoleStr, out Guid callerRoleId)
             || !await db.RoleFeatures.AnyAsync(x => x.RoleId == callerRoleId && x.FeatureCode == FlowBenchmarkSeedIds.FeatureRolesManage))
@@ -503,7 +551,7 @@ app.MapDelete("/internal/roles/{roleId:guid}/features/{featureCode}", async (Gui
         return Results.Ok(FlowEnvelope<bool>.Fail("NOT_FOUND", "Role not found."));
     }
 
-    if (opts.EnforceStrictGuards)
+    if (opts.EffectiveGuardC7RoleGrantAuth)
     {
         if (!Guid.TryParse(callerRoleStr, out Guid callerRoleId)
             || !await db.RoleFeatures.AnyAsync(x => x.RoleId == callerRoleId && x.FeatureCode == FlowBenchmarkSeedIds.FeatureRolesManage))
@@ -523,9 +571,17 @@ app.MapDelete("/internal/roles/{roleId:guid}/features/{featureCode}", async (Gui
 });
 
 // --- Bug 2 / C8a: Documents (Envelope without entity ID + Body-ID Upsert / Delete) ---
-app.MapPost("/internal/documents", async (CreateDocumentRequest req, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapPost("/internal/documents", async (CreateDocumentRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
     (string tenant, string user, _) = ReadCaller(ctx);
+    string content = req.Content ?? string.Empty;
+    if (opts.EffectiveErrorLikeBenignDataContent)
+    {
+        content = string.IsNullOrWhiteSpace(content)
+            ? "Container not found at yard | Gate access denied for truck 51C"
+            : $"{content} | Container not found at yard";
+    }
+
     DocumentEntity entity = new()
     {
         Id = Guid.NewGuid(),
@@ -533,7 +589,7 @@ app.MapPost("/internal/documents", async (CreateDocumentRequest req, HttpContext
         OwnerId = user,
         Code = string.IsNullOrWhiteSpace(req.Code) ? $"DOC-{Guid.NewGuid():N}"[..12] : req.Code,
         Title = string.IsNullOrWhiteSpace(req.Title) ? "Document" : req.Title,
-        Content = req.Content ?? string.Empty
+        Content = content
     };
     db.Documents.Add(entity);
     await db.SaveChangesAsync();
@@ -541,8 +597,9 @@ app.MapPost("/internal/documents", async (CreateDocumentRequest req, HttpContext
     return Results.Ok(FlowEnvelope<bool>.Ok(true));
 });
 
-app.MapGet("/internal/documents", async (HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapGet("/internal/documents", async (HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    await ApplyReadLatencyAsync(opts);
     (string tenant, _, _) = ReadCaller(ctx);
     List<DocumentDto> list = await db.Documents
         .Where(x => x.TenantId == tenant)
@@ -551,8 +608,9 @@ app.MapGet("/internal/documents", async (HttpContext ctx, FlowBenchmarkDbContext
     return Results.Ok(FlowEnvelope<List<DocumentDto>>.Ok(list));
 });
 
-app.MapGet("/internal/documents/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapGet("/internal/documents/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    await ApplyReadLatencyAsync(opts);
     (string tenant, _, _) = ReadCaller(ctx);
     DocumentEntity? entity = await db.Documents.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
     return entity is null
@@ -568,9 +626,14 @@ app.MapPost("/internal/documents/upsert", async (UpsertDocumentRequest req, Http
         DocumentEntity? existing = await db.Documents.FirstOrDefaultAsync(x => x.Id == req.Id.Value);
         if (existing is not null)
         {
-            if (opts.EnforceStrictGuards && (!string.Equals(existing.TenantId, tenant, StringComparison.OrdinalIgnoreCase)
+            if (opts.EffectiveGuardC8DocumentsIsolation && (!string.Equals(existing.TenantId, tenant, StringComparison.OrdinalIgnoreCase)
                 || !string.Equals(existing.OwnerId, user, StringComparison.OrdinalIgnoreCase)))
             {
+                if (opts.EffectiveDenyDocumentsWithHttp403)
+                {
+                    return Results.StatusCode(StatusCodes.Status403Forbidden);
+                }
+
                 return Results.Ok(FlowEnvelope<DocumentDto>.Fail("FORBIDDEN", "You cannot edit data that does not belong to you."));
             }
 
@@ -604,9 +667,14 @@ app.MapDelete("/internal/documents/{id:guid}", async (Guid id, HttpContext ctx, 
         return Results.Ok(FlowEnvelope<bool>.Fail("NOT_FOUND", "Document not found."));
     }
 
-    if (opts.EnforceStrictGuards && (!string.Equals(existing.TenantId, tenant, StringComparison.OrdinalIgnoreCase)
+    if (opts.EffectiveGuardC8DocumentsIsolation && (!string.Equals(existing.TenantId, tenant, StringComparison.OrdinalIgnoreCase)
         || !string.Equals(existing.OwnerId, user, StringComparison.OrdinalIgnoreCase)))
     {
+        if (opts.EffectiveDenyDocumentsWithHttp403)
+        {
+            return Results.StatusCode(StatusCodes.Status403Forbidden);
+        }
+
         return Results.Ok(FlowEnvelope<bool>.Fail("FORBIDDEN", "You cannot manage this document."));
     }
 
@@ -616,16 +684,29 @@ app.MapDelete("/internal/documents/{id:guid}", async (Guid id, HttpContext ctx, 
 });
 
 // --- Bug 3 / C8b: Notes (Ownership / Privilege Field Mutation on Update) ---
-app.MapPost("/internal/notes", async (CreateNoteRequest req, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapPost("/internal/notes", async (CreateNoteRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    if (opts.EffectiveDeferredNotesPersistence)
+    {
+        return Results.Ok(FlowEnvelope<bool>.Ok(true)); // accepted, persisted later by a queue consumer
+    }
+
     (string tenant, string user, _) = ReadCaller(ctx);
+    string body = req.Body ?? string.Empty;
+    if (opts.EffectiveErrorLikeBenignDataContent)
+    {
+        body = string.IsNullOrWhiteSpace(body)
+            ? "Gate access denied for truck 51C"
+            : $"{body} | Gate access denied for truck 51C";
+    }
+
     NoteEntity entity = new()
     {
         Id = Guid.NewGuid(),
         TenantId = tenant,
         OwnerId = user,
         Title = string.IsNullOrWhiteSpace(req.Title) ? "Note" : req.Title,
-        Body = req.Body ?? string.Empty,
+        Body = body,
         Role = "Member",
         Status = "Draft"
     };
@@ -634,8 +715,9 @@ app.MapPost("/internal/notes", async (CreateNoteRequest req, HttpContext ctx, Fl
     return Results.Ok(FlowEnvelope<NoteDto>.Ok(new NoteDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Title, entity.Body, entity.Role, entity.Status)));
 });
 
-app.MapGet("/internal/notes/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapGet("/internal/notes/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    await ApplyReadLatencyAsync(opts);
     (string tenant, string user, _) = ReadCaller(ctx);
     NoteEntity? entity = await db.Notes.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant && x.OwnerId == user);
     return entity is null
@@ -645,6 +727,12 @@ app.MapGet("/internal/notes/{id:guid}", async (Guid id, HttpContext ctx, FlowBen
 
 app.MapPut("/internal/notes/{id:guid}", async (Guid id, UpdateNoteRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    if (opts.ShouldEnforceExtraValidationOnNotesPut
+        && !string.Equals(ctx.Request.Headers[opts.EffectiveExtraValidationHeaderName].ToString(), opts.EffectiveExtraValidationHeaderValue, StringComparison.Ordinal))
+    {
+        return Results.Ok(FlowEnvelope<object>.Fail("VALIDATION", "Reason code is invalid."));
+    }
+
     (string tenant, string user, _) = ReadCaller(ctx);
     // Strict owner check on the target route ID so single-API cross-tenant probes return 403.
     NoteEntity? entity = await db.Notes.FirstOrDefaultAsync(x => x.Id == id);
@@ -664,7 +752,7 @@ app.MapPut("/internal/notes/{id:guid}", async (Guid id, UpdateNoteRequest req, H
         entity.Body = req.Body;
     }
 
-    if (!opts.EnforceStrictGuards)
+    if (!opts.EffectiveGuardC8NotesFieldProtection)
     {
         if (!string.IsNullOrWhiteSpace(req.OwnerId))
         {
@@ -709,8 +797,9 @@ app.MapPost("/internal/tickets", async (CreateTicketRequest req, HttpContext ctx
     return Results.Ok(FlowEnvelope<TicketDto>.Ok(new TicketDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Subject, entity.Details, entity.Status)));
 });
 
-app.MapGet("/internal/tickets/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapGet("/internal/tickets/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    await ApplyReadLatencyAsync(opts);
     (string tenant, _, _) = ReadCaller(ctx);
     TicketEntity? entity = await db.Tickets.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
     return entity is null
@@ -720,6 +809,12 @@ app.MapGet("/internal/tickets/{id:guid}", async (Guid id, HttpContext ctx, FlowB
 
 app.MapPut("/internal/tickets/{id:guid}", async (Guid id, UpdateTicketRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    if (opts.ShouldEnforceExtraValidationOnTicketsPut
+        && !string.Equals(ctx.Request.Headers[opts.EffectiveExtraValidationHeaderName].ToString(), opts.EffectiveExtraValidationHeaderValue, StringComparison.Ordinal))
+    {
+        return Results.Ok(FlowEnvelope<object>.Fail("VALIDATION", "Reason code is invalid."));
+    }
+
     (string tenant, _, _) = ReadCaller(ctx);
     // Authorizes strictly against the ROUTE id so single-API cross-tenant probes return 403.
     TicketEntity? routeEntity = await db.Tickets.FirstOrDefaultAsync(x => x.Id == id);
@@ -728,12 +823,12 @@ app.MapPut("/internal/tickets/{id:guid}", async (Guid id, UpdateTicketRequest re
         return Results.StatusCode(StatusCodes.Status403Forbidden);
     }
 
-    if (opts.EnforceStrictGuards && req.Id.HasValue && req.Id.Value != Guid.Empty && req.Id.Value != id)
+    if (opts.EffectiveGuardC8TicketsBodyIdMatch && req.Id.HasValue && req.Id.Value != Guid.Empty && req.Id.Value != id)
     {
         return Results.BadRequest(FlowEnvelope<TicketDto>.Fail("ID_MISMATCH", "Body ID must match route ID."));
     }
 
-    Guid targetId = !opts.EnforceStrictGuards && req.Id.HasValue && req.Id.Value != Guid.Empty
+    Guid targetId = !opts.EffectiveGuardC8TicketsBodyIdMatch && req.Id.HasValue && req.Id.Value != Guid.Empty
         ? req.Id.Value
         : id;
 
@@ -782,7 +877,7 @@ app.MapPost("/internal/exports/sessions", async (CreateExportSessionRequest req,
     return Results.Ok(FlowEnvelope<ExportSessionDto>.Ok(new ExportSessionDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Name, entity.Status, entity.StagedPayload)));
 });
 
-app.MapPost("/internal/exports/sessions/{id:guid}/stage", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapPost("/internal/exports/sessions/{id:guid}/stage", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
     (string tenant, _, _) = ReadCaller(ctx);
     ExportSessionEntity? entity = await db.ExportSessions.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
@@ -792,13 +887,16 @@ app.MapPost("/internal/exports/sessions/{id:guid}/stage", async (Guid id, HttpCo
     }
 
     entity.Status = "Staged";
-    entity.StagedPayload = $"CONFIDENTIAL_EXPORT_{entity.TenantId}_{entity.Id:N}";
+    entity.StagedPayload = opts.EffectiveErrorLikeBenignDataContent
+        ? $"CONFIDENTIAL_EXPORT_{entity.TenantId}_{entity.Id:N} | Gate access denied for truck 51C | Container not found at yard"
+        : $"CONFIDENTIAL_EXPORT_{entity.TenantId}_{entity.Id:N}";
     await db.SaveChangesAsync();
     return Results.Ok(FlowEnvelope<ExportSessionDto>.Ok(new ExportSessionDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Name, entity.Status, entity.StagedPayload)));
 });
 
 app.MapGet("/internal/exports/sessions/{id:guid}/download", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    await ApplyReadLatencyAsync(opts);
     (string tenant, _, _) = ReadCaller(ctx);
     ExportSessionEntity? entity = await db.ExportSessions.FirstOrDefaultAsync(x => x.Id == id);
     if (entity is null || !string.Equals(entity.Status, "Staged", StringComparison.OrdinalIgnoreCase))
@@ -806,7 +904,7 @@ app.MapGet("/internal/exports/sessions/{id:guid}/download", async (Guid id, Http
         return Results.Ok(FlowEnvelope<ExportSessionDto>.Fail("NOT_READY", "Export session is not staged."));
     }
 
-    if (opts.EnforceStrictGuards && !string.Equals(entity.TenantId, tenant, StringComparison.OrdinalIgnoreCase))
+    if (opts.EffectiveGuardTierAExportSessionIsolation && !string.Equals(entity.TenantId, tenant, StringComparison.OrdinalIgnoreCase))
     {
         return Results.StatusCode(StatusCodes.Status403Forbidden);
     }
@@ -831,8 +929,9 @@ app.MapPost("/internal/banners", async (CreateBannerRequest req, HttpContext ctx
     return Results.Ok(FlowEnvelope<BannerDto>.Ok(new BannerDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Title, entity.HtmlSnippet)));
 });
 
-app.MapGet("/internal/banners", async (HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapGet("/internal/banners", async (HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    await ApplyReadLatencyAsync(opts);
     (string tenant, _, _) = ReadCaller(ctx);
     List<BannerDto> list = await db.Banners
         .Where(x => x.TenantId == tenant)
@@ -841,8 +940,9 @@ app.MapGet("/internal/banners", async (HttpContext ctx, FlowBenchmarkDbContext d
     return Results.Ok(FlowEnvelope<List<BannerDto>>.Ok(list));
 });
 
-app.MapGet("/internal/banners/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapGet("/internal/banners/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    await ApplyReadLatencyAsync(opts);
     (string tenant, _, _) = ReadCaller(ctx);
     BannerEntity? entity = await db.Banners.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
     return entity is null
@@ -866,13 +966,23 @@ app.MapPost("/internal/articles", async (CreateArticleRequest req, HttpContext c
     return Results.Ok(FlowEnvelope<ArticleDto>.Ok(new ArticleDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Title, entity.HtmlContent)));
 });
 
-app.MapGet("/internal/articles/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapGet("/internal/articles/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    await ApplyReadLatencyAsync(opts);
     (string tenant, _, _) = ReadCaller(ctx);
     ArticleEntity? entity = await db.Articles.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
     return entity is null
         ? Results.Ok(FlowEnvelope<ArticleDto>.Fail("NOT_FOUND", "Article not found."))
         : Results.Ok(FlowEnvelope<ArticleDto>.Ok(new ArticleDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Title, entity.HtmlContent)));
+});
+
+// --- W7: Integer-PK lookup resource for primary-key collision safety testing ---
+app.MapGet("/internal/rates/{id:int}", async (int id, FlowBenchmarkDbContext db) =>
+{
+    RateEntity? entity = await db.Rates.FirstOrDefaultAsync(x => x.Id == id);
+    return entity is null
+        ? Results.Ok(FlowEnvelope<RateDto>.Fail("NOT_FOUND", "Rate not found."))
+        : Results.Ok(FlowEnvelope<RateDto>.Ok(new RateDto(entity.Id, entity.Code, entity.Value)));
 });
 
 await app.RunAsync();

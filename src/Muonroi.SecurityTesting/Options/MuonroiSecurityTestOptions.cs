@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+
 namespace Muonroi.SecurityTesting.Options;
 
 /// <summary>
@@ -249,10 +251,22 @@ public sealed class MuonroiSecurityTestOptions
     public bool AllowNonLocalDatabase { get; set; }
 
     /// <summary>
-    /// Gets or sets the deterministic PRNG seed governing combinatorial deep simulation flows.
-    /// Defaults to <c>0x4D53454353494D31UL</c>.
+    /// Gets or sets the 64-bit PRNG seed governing combinatorial deep simulation and coverage-guided fuzz flows.
+    /// Defaults to <c>0UL</c>, which auto-generates a fresh cryptographic non-zero 64-bit seed per run
+    /// (unless overridden by the <c>MUONROI_SECURITY_SEED</c> environment variable). Set any non-zero value
+    /// to pin deterministic replay.
     /// </summary>
-    public ulong SimulationSeed { get; set; } = 0x4D53454353494D31UL;
+    public ulong SimulationSeed { get; set; }
+
+    /// <summary>
+    /// Resolves a non-zero 64-bit simulation seed: returns <paramref name="configuredSeed"/> when non-zero,
+    /// otherwise checks the <c>MUONROI_SECURITY_SEED</c> environment variable (hex <c>0x...</c> or decimal),
+    /// and otherwise generates a fresh cryptographic non-zero 64-bit seed via <see cref="RandomNumberGenerator"/>.
+    /// </summary>
+    /// <param name="configuredSeed">Configured seed from <see cref="SimulationSeed"/> (<c>0UL</c> for auto-generation).</param>
+    /// <returns>A guaranteed non-zero 64-bit simulation seed.</returns>
+    public static ulong ResolveOrGenerateSimulationSeed(ulong configuredSeed)
+        => SimulationSeedResolver.ResolveOrGenerate(configuredSeed);
 
     /// <summary>
     /// Gets or sets the wall-clock execution budget for deep runtime simulation.
@@ -465,4 +479,124 @@ public sealed class MuonroiSecurityTestOptions
     /// built-in patterns and <see cref="AdditionalPassiveWriteTablePatterns"/>.
     /// </summary>
     public IList<string> SubstantiveWriteTableNames { get; } = [];
+
+    /// <summary>
+    /// Gets or sets explicitly declared immutable column names keyed by resource family (case-insensitive)
+    /// used by Law 4 protected-state mutation evaluation to distinguish forbidden mutations of locked columns
+    /// from allowed edits to non-locked metadata columns.
+    /// </summary>
+    public IDictionary<string, IReadOnlySet<string>> DeclaredImmutableFieldsByResource { get; set; } =
+        new Dictionary<string, IReadOnlySet<string>>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Gets or sets resource family names (case-insensitive) that are intentionally shared across tenants
+    /// (for example global lookup tables or cross-tenant reference data).
+    /// </summary>
+    public ISet<string> SharedTenantResources { get; set; } =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Gets or sets explicit role identifiers associated with each <see cref="SecurityPersonaDescriptor"/>
+    /// so privilege-escalation and RBAC probes can verify concrete role assignments without guessing.
+    /// </summary>
+    public IDictionary<SecurityPersonaDescriptor, IReadOnlyList<string>> PersonaRoleIds { get; set; } =
+        new Dictionary<SecurityPersonaDescriptor, IReadOnlyList<string>>();
+
+    /// <summary>
+    /// Gets or sets explicit mappings from normalized resource family names (case-insensitive) to database table names
+    /// used by <c>FlowDataStateOracle</c> when resolving entity row snapshots deterministically.
+    /// </summary>
+    public IDictionary<string, string> ResourceTableMappings { get; set; } =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+}
+
+/// <summary>
+/// Resolves or cryptographically generates a non-zero 64-bit simulation seed for reproducible randomized deep simulation.
+/// </summary>
+internal static class SimulationSeedResolver
+{
+    private const string EnvironmentVariableName = "MUONROI_SECURITY_SEED";
+    private const ulong NonZeroFallbackSeed = 0x9E3779B97F4A7C15UL;
+
+    /// <summary>
+    /// Resolves a pinned non-zero seed from <paramref name="configuredSeed"/>, then from
+    /// <c>MUONROI_SECURITY_SEED</c>, or generates a fresh cryptographic non-zero 64-bit seed.
+    /// </summary>
+    public static ulong ResolveOrGenerate(ulong configuredSeed)
+    {
+        if (configuredSeed != 0UL)
+        {
+            return configuredSeed;
+        }
+
+        string? envSeed = Environment.GetEnvironmentVariable(EnvironmentVariableName);
+        if (TryParseNonZeroSeed(envSeed, out ulong parsedEnvSeed))
+        {
+            return parsedEnvSeed;
+        }
+
+        Span<byte> bytes = stackalloc byte[sizeof(ulong)];
+        RandomNumberGenerator.Fill(bytes);
+        ulong generated = BitConverter.ToUInt64(bytes);
+        return generated == 0UL ? NonZeroFallbackSeed : generated;
+    }
+
+    /// <summary>
+    /// Reads the orchestrator-resolved seed from <see cref="ISecurityTestHostContext.Properties"/> when present,
+    /// falling back to <see cref="ResolveOrGenerate(ulong)"/> for standalone module invocations.
+    /// </summary>
+    public static ulong ResolveForModule(ISecurityTestHostContext hostContext, MuonroiSecurityTestOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(hostContext);
+        ArgumentNullException.ThrowIfNull(options);
+
+        if (hostContext.Properties.TryGetValue(SimulationPropertyKeys.EffectiveSimulationSeed, out object? raw)
+            && raw is ulong existingSeed
+            && existingSeed != 0UL)
+        {
+            return existingSeed;
+        }
+
+        return ResolveOrGenerate(options.SimulationSeed);
+    }
+
+    internal static bool TryParseNonZeroSeed(string? rawSeed, out ulong seed)
+    {
+        seed = 0UL;
+        if (string.IsNullOrWhiteSpace(rawSeed))
+        {
+            return false;
+        }
+
+        string trimmed = rawSeed.Trim();
+        if (trimmed.EndsWith("UL", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[..^2];
+        }
+        else if (trimmed.EndsWith("U", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("L", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[..^1];
+        }
+
+        bool parsed;
+        if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            parsed = ulong.TryParse(
+                trimmed[2..],
+                NumberStyles.AllowHexSpecifier,
+                CultureInfo.InvariantCulture,
+                out seed);
+        }
+        else
+        {
+            parsed = ulong.TryParse(
+                trimmed,
+                NumberStyles.Integer,
+                CultureInfo.InvariantCulture,
+                out seed);
+        }
+
+        return parsed && seed != 0UL;
+    }
 }

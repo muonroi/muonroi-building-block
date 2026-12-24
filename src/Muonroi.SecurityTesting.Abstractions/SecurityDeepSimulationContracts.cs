@@ -170,7 +170,77 @@ public static class SimulationPropertyKeys
     /// Host context property key publishing endpoint identifiers that already failed with HTTP 5xx at valid owner baseline.
     /// </summary>
     public const string OwnerBaselineFailed5xxRoutes = "Muonroi.SecurityTesting.OwnerBaselineFailed5xxRoutes";
+
+    /// <summary>
+    /// Host context property key publishing explicitly declared immutable column names per resource family
+    /// (<c>IReadOnlyDictionary&lt;string, IReadOnlySet&lt;string&gt;&gt;</c>) for Law 4 protected-state mutation checks.
+    /// </summary>
+    public const string DeclaredImmutableFieldsByResource = "Muonroi.SecurityTesting.DeclaredImmutableFieldsByResource";
+
+    /// <summary>
+    /// Host context property key publishing resource family names intentionally shared across tenants
+    /// (<c>IReadOnlySet&lt;string&gt;</c> or <c>ISet&lt;string&gt;</c>).
+    /// </summary>
+    public const string SharedTenantResources = "Muonroi.SecurityTesting.SharedTenantResources";
+
+    /// <summary>
+    /// Host context property key publishing explicit role identifiers per security persona
+    /// (<c>IReadOnlyDictionary&lt;SecurityPersonaDescriptor, IReadOnlyList&lt;string&gt;&gt;</c>).
+    /// </summary>
+    public const string PersonaRoleIds = "Muonroi.SecurityTesting.PersonaRoleIds";
+
+    /// <summary>
+    /// Host context property key publishing explicit resource-family-to-database-table mappings
+    /// (<c>IReadOnlyDictionary&lt;string, string&gt;</c>) for deterministic database row snapshot resolution.
+    /// </summary>
+    public const string ResourceTableMappings = "Muonroi.SecurityTesting.ResourceTableMappings";
+
+    /// <summary>
+    /// Host context property key storing the resolved effective non-zero 64-bit simulation seed
+    /// (<see cref="ulong"/>) shared across deep simulation modules in a single audit run.
+    /// </summary>
+    public const string EffectiveSimulationSeed = "Muonroi.SecurityTesting.EffectiveSimulationSeed";
 }
+
+/// <summary>
+/// Canonical provenance labels recording the highest-priority evidence source used to infer a security
+/// invariant, role identity, auth rejection, or protected-state rule during flow simulation.
+/// Priority order: <see cref="DeclaredRequirement"/> &gt; <see cref="EfModelAndSql"/> &gt;
+/// <see cref="ObservedRuntime"/> &gt; <see cref="Keyword"/>.
+/// </summary>
+public static class SecurityFlowInferenceSources
+{
+    /// <summary>Explicitly declared by the test harness or application contract (highest priority).</summary>
+    public const string DeclaredRequirement = "DeclaredRequirement";
+
+    /// <summary>Derived directly from EF Core metadata, database row snapshots, or observed SQL telemetry.</summary>
+    public const string EfModelAndSql = "EfModelAndSql";
+
+    /// <summary>Derived directly from live HTTP status codes, response payloads, or runtime sink observations.</summary>
+    public const string ObservedRuntime = "ObservedRuntime";
+
+    /// <summary>Inferred solely from heuristic keyword/phrase matching (last resort; never produces ConfirmedFail Critical on its own).</summary>
+    public const string Keyword = "Keyword";
+}
+
+/// <summary>
+/// Ordered substantive SQL write event captured during an in-process or mesh-routed request,
+/// providing a global monotonic sequence number, UTC timestamp ticks, table name, operation,
+/// updated columns, and referenced entity identifiers for concurrent write-order verification.
+/// </summary>
+/// <param name="SequenceNumber">Global monotonically increasing write sequence assigned atomically across threads.</param>
+/// <param name="TimestampTicks">UTC timestamp in ticks (<see cref="DateTimeOffset.UtcTicks"/>) when the command was observed.</param>
+/// <param name="TableName">Normalized substantive database table name mutated by the command.</param>
+/// <param name="Operation">SQL write operation (<c>INSERT</c>, <c>UPDATE</c>, <c>DELETE</c>, <c>MERGE</c>, or <c>REPLACE</c>).</param>
+/// <param name="UpdatedColumns">Column names modified in an <c>UPDATE ... SET</c> clause (empty for non-<c>UPDATE</c> writes).</param>
+/// <param name="ReferencedIds">Sanitized entity identifiers referenced by the write statement.</param>
+public sealed record PeerSqlWriteEventRecord(
+    long SequenceNumber,
+    long TimestampTicks,
+    string TableName,
+    string Operation,
+    IReadOnlyList<string> UpdatedColumns,
+    IReadOnlyList<string> ReferencedIds);
 
 /// <summary>
 /// Execution summary returned by an <see cref="ISecurityDeepSimulationModule"/>.
@@ -214,6 +284,9 @@ public sealed class SecurityDeepSimulationModuleResult
 
     /// <summary>Gets or sets the endpoint archetype classification summary produced for the audited API graph.</summary>
     public IReadOnlyList<EndpointArchetypeSummaryRecord> EndpointArchetypeSummary { get; init; } = [];
+
+    /// <summary>Gets or sets the resolved effective 64-bit simulation seed used by this simulation module run.</summary>
+    public ulong SimulationSeed { get; init; }
 }
 
 /// <summary>

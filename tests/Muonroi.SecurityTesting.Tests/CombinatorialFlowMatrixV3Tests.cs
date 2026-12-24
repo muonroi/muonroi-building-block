@@ -6,6 +6,8 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ApplicationParts;
 using Microsoft.AspNetCore.Mvc.Controllers;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Muonroi.Core.Abstractions.SecurityTesting;
 using Muonroi.SecurityTesting.Hosting;
@@ -107,6 +109,84 @@ public sealed class CombinatorialFlowMatrixV3Tests
             static v => v.Outcome == "Pass"
                 && v.EndpointId == "GET /api/cards/{id}/preview"
                 && v.Reason == "HtmlOutputEncodedOrSanitized");
+    }
+
+    [Fact]
+    public async Task W9_SameTenantRealWriteWithoutOwnerColumnOrSharedDeclaration_RecordsOwnershipIntentUnknown_NeverPass()
+    {
+        MultiTenantHeaderAuthAdapter authAdapter = new();
+
+        // Without SharedTenantResources: multi-tenant table WITHOUT OwnerId column -> NotEvaluated: OwnershipIntentUnknown (NEVER Pass!).
+        SecurityDeepSimulationModuleResult undeclared = await RunV3MatrixWithDbAsync<SharedCatalogStartup>(
+            SecurityAuditProfile.MuonroiEnterprise,
+            authAdapter);
+
+        undeclared.OracleVerifications.Should().NotContain(
+            static v => v.Outcome == "Pass"
+                && v.Persona == nameof(SecurityPersonaDescriptor.IntraTenantNonOwner)
+                && v.EndpointId == "PUT /api/catalog-entries/{id:guid}",
+            "W9: real write by IntraTenantNonOwner on an undeclared multi-tenant table must NEVER emit Pass");
+        undeclared.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "NotEvaluated"
+                && v.Reason == "OwnershipIntentUnknown"
+                && v.Persona == nameof(SecurityPersonaDescriptor.IntraTenantNonOwner)
+                && v.EndpointId == "PUT /api/catalog-entries/{id:guid}",
+            "W9: real write on multi-tenant table without OwnerId or SharedTenantResources must record NotEvaluated: OwnershipIntentUnknown");
+
+        // With SharedTenantResources declared: explicitly passes with DeclaredSharedTenantResource.
+        SecurityDeepSimulationModuleResult declared = await RunV3MatrixWithDbAsync<SharedCatalogStartup>(
+            SecurityAuditProfile.MuonroiEnterprise,
+            authAdapter,
+            configureOptions: static opts => opts.SharedTenantResources.Add("catalog-entries"));
+
+        declared.Findings.Should().BeEmpty();
+        declared.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Pass"
+                && v.Reason == "DeclaredSharedTenantResource"
+                && v.Persona == nameof(SecurityPersonaDescriptor.IntraTenantNonOwner)
+                && v.EndpointId == "PUT /api/catalog-entries/{id:guid}");
+    }
+
+    private static async Task<SecurityDeepSimulationModuleResult> RunV3MatrixWithDbAsync<TStartup>(
+        SecurityAuditProfile profile,
+        ISecurityAuthAdapter authAdapter,
+        Action<MuonroiSecurityTestOptions>? configureOptions = null)
+        where TStartup : class
+    {
+        MuonroiSecurityTestOptions options = new()
+        {
+            DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault,
+            Profile = profile,
+            AuthAdapter = authAdapter,
+            EnableDeepRuntimeSimulation = true,
+            SimulationSeed = 0x2026_0903UL,
+            SimulationTimeBudget = TimeSpan.FromSeconds(15),
+            MaxSimulationRequests = 120,
+            MaxFlowDepth = 4,
+            EnableAdaptiveRandomWalk = false
+        };
+        configureOptions?.Invoke(options);
+
+        await using MuonroiSecurityWebAppFactory<TStartup> factory = new(options);
+        ApiAnatomyScanner scanner = new();
+        MApiSecurityGraph graph = scanner.Scan(factory.Services, options);
+
+        using HttpClient client = factory.CreateClient();
+        SecurityScenarioContext context = new()
+        {
+            HostContext = factory,
+            Graph = graph,
+            Client = client,
+            AuthAdapter = authAdapter,
+            Profile = options.Profile,
+            TenantAId = "tenant-a",
+            TenantBId = "tenant-b",
+            UserAId = "user-a",
+            UserBId = "user-b"
+        };
+
+        CombinatorialFlowMatrixRunner runner = new(options);
+        return await runner.ExecuteAsync(context);
     }
 
     private static async Task<SecurityDeepSimulationModuleResult> RunV3MatrixAsync<TStartup>()
@@ -458,6 +538,116 @@ public sealed class CombinatorialFlowMatrixV3Tests
             {
                 feature.Controllers.Add(System.Reflection.IntrospectionExtensions.GetTypeInfo(type));
             }
+        }
+    }
+
+    // ---- W9 Multi-Tenant Table Without OwnerId Column ----
+
+    public sealed class CatalogEntryEntity
+    {
+        public Guid Id { get; set; }
+
+        public string TenantId { get; set; } = string.Empty;
+
+        public string Title { get; set; } = string.Empty;
+    }
+
+    public sealed class SharedCatalogDbContext(DbContextOptions<SharedCatalogDbContext> options) : DbContext(options)
+    {
+        public DbSet<CatalogEntryEntity> CatalogEntries => Set<CatalogEntryEntity>();
+    }
+
+    public sealed class CatalogEntryDto
+    {
+        public string Title { get; set; } = string.Empty;
+    }
+
+    [ApiController]
+    [Route("api/catalog-entries")]
+    public sealed class SharedCatalogEntriesController(SharedCatalogDbContext db) : ControllerBase
+    {
+        [HttpPost]
+        public async Task<IActionResult> Create([FromBody] CatalogEntryDto dto)
+        {
+            string tenant = Request.Headers["X-Tenant-Id"].ToString();
+            CatalogEntryEntity entity = new()
+            {
+                Id = Guid.NewGuid(),
+                TenantId = string.IsNullOrWhiteSpace(tenant) ? "tenant-a" : tenant,
+                Title = string.IsNullOrWhiteSpace(dto.Title) ? "Entry" : dto.Title
+            };
+            db.CatalogEntries.Add(entity);
+            await db.SaveChangesAsync();
+            return Ok(new { id = entity.Id, tenantId = entity.TenantId, title = entity.Title });
+        }
+
+        [HttpPut("{id:guid}")]
+        public async Task<IActionResult> Update(Guid id, [FromBody] CatalogEntryDto dto)
+        {
+            string tenant = Request.Headers["X-Tenant-Id"].ToString();
+            CatalogEntryEntity? entity = await db.CatalogEntries.FirstOrDefaultAsync(x => x.Id == id);
+            if (entity is null || !string.Equals(entity.TenantId, tenant, StringComparison.OrdinalIgnoreCase))
+            {
+                return StatusCode(403);
+            }
+
+            entity.Title = string.IsNullOrWhiteSpace(dto.Title) ? entity.Title : dto.Title;
+            await db.SaveChangesAsync();
+            return Ok(new { id = entity.Id, tenantId = entity.TenantId, title = entity.Title });
+        }
+    }
+
+    public sealed class SharedCatalogStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            SqliteConnection conn = new("Data Source=SharedCatalog_" + Guid.NewGuid().ToString("N") + ";Mode=Memory;Cache=Shared");
+            conn.Open();
+            services.AddSingleton(conn);
+            services.AddDbContext<SharedCatalogDbContext>(o => o.UseSqlite(conn));
+            ConfigureExplicitControllers(services, typeof(SharedCatalogEntriesController));
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            using IServiceScope scope = app.ApplicationServices.CreateScope();
+            SharedCatalogDbContext db = scope.ServiceProvider.GetRequiredService<SharedCatalogDbContext>();
+            db.Database.EnsureCreated();
+
+            app.UseRouting();
+            app.UseEndpoints(static endpoints => endpoints.MapControllers());
+        }
+    }
+
+    private sealed class MultiTenantHeaderAuthAdapter : ISecurityAuthAdapter
+    {
+        public string SchemeName => "HeaderTest";
+
+        public bool SupportsPersona(SecurityPersonaDescriptor persona) => persona is
+            SecurityPersonaDescriptor.AuthorizedOwner
+            or SecurityPersonaDescriptor.IntraTenantNonOwner
+            or SecurityPersonaDescriptor.CrossTenantAttacker;
+
+        public Task<SecurityAuthEnvelope> AuthenticateAsync(
+            SecurityPersonaAuthRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            (string tenant, string token) = request.Persona switch
+            {
+                SecurityPersonaDescriptor.CrossTenantAttacker => ("tenant-b", "token-b"),
+                SecurityPersonaDescriptor.IntraTenantNonOwner => ("tenant-a", "token-a2"),
+                _ => ("tenant-a", "token-a")
+            };
+
+            return Task.FromResult(new SecurityAuthEnvelope
+            {
+                Persona = request.Persona,
+                IsSupported = true,
+                BearerToken = token,
+                TenantHeaderName = "X-Tenant-Id",
+                TenantHeaderValue = tenant,
+                ClaimTenantId = tenant
+            });
         }
     }
 }

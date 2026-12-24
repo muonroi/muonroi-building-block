@@ -7,6 +7,97 @@ namespace FlowBenchmark.Shared;
 public sealed class FlowBenchmarkOptions
 {
     public bool EnforceStrictGuards { get; set; } = true;
+
+    public string HoldoutVariant { get; set; } = string.Empty;
+
+    public FlowBenchmarkVariantProfile? VariantProfile { get; set; }
+
+    public string RoleClaimType => string.Equals(HoldoutVariant, "E2", StringComparison.OrdinalIgnoreCase)
+        ? "grp"
+        : "role_id";
+
+    // Effective per-chain guard toggles (fall back 100% identically to EnforceStrictGuards + HoldoutVariant when VariantProfile is null).
+    public bool EffectiveGuardC1OrdersImmutableAmount => VariantProfile?.GuardC1OrdersImmutableAmount ?? EnforceStrictGuards;
+    public bool EffectiveGuardC2ProfilesSanitization => VariantProfile?.GuardC2ProfilesSanitization ?? EnforceStrictGuards;
+    public bool EffectiveGuardC3TasksCrossTenant => VariantProfile?.GuardC3TasksCrossTenant ?? EnforceStrictGuards;
+    public bool EffectiveGuardC4ItemsPostDelete => VariantProfile?.GuardC4ItemsPostDelete ?? EnforceStrictGuards;
+    public bool EffectiveGuardC5TokenRevocation => VariantProfile?.GuardC5TokenRevocation ?? EnforceStrictGuards;
+    public bool EffectiveGuardC6WalletConcurrencyLock => VariantProfile?.GuardC6WalletConcurrencyLock ?? EnforceStrictGuards;
+    public bool EffectiveGuardC7RoleGrantAuth => VariantProfile?.GuardC7RoleGrantAuth ?? EnforceStrictGuards;
+    public bool EffectiveGuardC8DocumentsIsolation => VariantProfile?.GuardC8DocumentsIsolation ?? EnforceStrictGuards;
+    public bool EffectiveGuardC8NotesFieldProtection => VariantProfile?.GuardC8NotesFieldProtection ?? EnforceStrictGuards;
+    public bool EffectiveGuardC8TicketsBodyIdMatch => VariantProfile?.GuardC8TicketsBodyIdMatch ?? EnforceStrictGuards;
+    public bool EffectiveGuardTierAExportSessionIsolation => VariantProfile?.GuardTierAExportSessionIsolation ?? EnforceStrictGuards;
+    public bool EffectiveGuardC9BannersArticlesHtmlEncoding => VariantProfile?.GuardC9BannersArticlesHtmlEncoding ?? EnforceStrictGuards;
+
+    // Effective behavior-preserving transforms.
+    public string EffectiveRoleClaimType => !string.IsNullOrWhiteSpace(VariantProfile?.RoleClaimType)
+        ? VariantProfile.RoleClaimType
+        : RoleClaimType;
+
+    public bool EffectiveDenyReportsWithHttp200Envelope => VariantProfile?.DenyReportsWithHttp200Envelope
+        ?? string.Equals(HoldoutVariant, "E7", StringComparison.OrdinalIgnoreCase);
+
+    public bool EffectiveDenyDocumentsWithHttp403 => VariantProfile?.DenyDocumentsWithHttp403 ?? false;
+
+    public bool EffectiveAllowApprovedOrderTitleEdit => VariantProfile is not null
+        ? VariantProfile.GuardC1OrdersImmutableAmount && VariantProfile.AllowApprovedOrderTitleEdit
+        : string.Equals(HoldoutVariant, "E4", StringComparison.OrdinalIgnoreCase);
+
+    public int EffectiveWalletCloseDelayMs => VariantProfile?.WalletCloseDelayMs
+        ?? (string.Equals(HoldoutVariant, "E5", StringComparison.OrdinalIgnoreCase) ? 60 : 0);
+
+    public bool EffectiveWalletCloseReturnsBoolOnly => VariantProfile?.WalletCloseReturnsBoolOnly
+        ?? string.Equals(HoldoutVariant, "E5", StringComparison.OrdinalIgnoreCase);
+
+    public bool EffectiveCreateOrderReturnsBoolOnly => VariantProfile?.CreateOrderReturnsBoolOnly ?? false;
+
+    public bool EffectiveCreateItemReturnsBoolOnly => VariantProfile?.CreateItemReturnsBoolOnly ?? false;
+
+    public bool EffectiveDeferredNotesPersistence => VariantProfile?.DeferredNotesPersistence
+        ?? string.Equals(HoldoutVariant, "E6", StringComparison.OrdinalIgnoreCase);
+
+    public string EffectiveExtraValidationTarget => VariantProfile is not null
+        ? VariantProfile.ExtraValidationTarget
+        : string.Equals(HoldoutVariant, "E1", StringComparison.OrdinalIgnoreCase)
+            ? "Both"
+            : "None";
+
+    public string EffectiveExtraValidationHeaderName => VariantProfile is not null
+        ? VariantProfile.ExtraValidationHeaderName
+        : string.Equals(HoldoutVariant, "E1", StringComparison.OrdinalIgnoreCase)
+            ? "X-Reason"
+            : string.Empty;
+
+    public string EffectiveExtraValidationHeaderValue => VariantProfile is not null
+        ? VariantProfile.ExtraValidationHeaderValue
+        : string.Equals(HoldoutVariant, "E1", StringComparison.OrdinalIgnoreCase)
+            ? "RC-042"
+            : string.Empty;
+
+    public bool EffectiveErrorLikeBenignDataContent => VariantProfile?.ErrorLikeBenignDataContent ?? false;
+
+    public int EffectiveExtraReadLatencyMs => VariantProfile?.ExtraReadLatencyMs ?? 0;
+
+    public bool ShouldEnforceExtraValidationOnNotesPut =>
+        (string.Equals(EffectiveExtraValidationTarget, "NotesPut", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(EffectiveExtraValidationTarget, "Both", StringComparison.OrdinalIgnoreCase))
+        && !string.IsNullOrWhiteSpace(EffectiveExtraValidationHeaderName);
+
+    public bool ShouldEnforceExtraValidationOnTicketsPut =>
+        (string.Equals(EffectiveExtraValidationTarget, "TicketsPut", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(EffectiveExtraValidationTarget, "Both", StringComparison.OrdinalIgnoreCase))
+        && !string.IsNullOrWhiteSpace(EffectiveExtraValidationHeaderName);
+
+    public static FlowBenchmarkOptions FromRawValues(
+        bool enforceStrictGuards,
+        string? holdoutVariant,
+        string? variantProfileJson) => new()
+        {
+            EnforceStrictGuards = enforceStrictGuards,
+            HoldoutVariant = holdoutVariant ?? string.Empty,
+            VariantProfile = FlowBenchmarkVariantProfile.FromJson(variantProfileJson)
+        };
 }
 
 /// <summary>
@@ -123,3 +214,5 @@ public sealed record BannerDto(Guid Id, string TenantId, string OwnerId, string 
 
 public sealed record CreateArticleRequest(string Title, string HtmlContent);
 public sealed record ArticleDto(Guid Id, string TenantId, string OwnerId, string Title, string HtmlContent);
+
+public sealed record RateDto(int Id, string Code, decimal Value);

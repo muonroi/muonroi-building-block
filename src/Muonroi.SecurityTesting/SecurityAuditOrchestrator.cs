@@ -152,10 +152,45 @@ public sealed class SecurityAuditOrchestrator
             ?? hostContext.Services.GetService<MuonroiSecurityTestOptions>()
             ?? new MuonroiSecurityTestOptions();
 
+        ulong effectiveSeed = SimulationSeedResolver.ResolveOrGenerate(effectiveOptions.SimulationSeed);
+        hostContext.Properties[SimulationPropertyKeys.EffectiveSimulationSeed] = effectiveSeed;
+
         hostContext.Properties[AuditProfilePropertyKey] = effectiveOptions.Profile;
         if (effectiveOptions.AuthAdapter is not null)
         {
             hostContext.Properties[AuthAdapterPropertyKey] = effectiveOptions.AuthAdapter;
+        }
+
+        if (effectiveOptions.DeclaredImmutableFieldsByResource is { Count: > 0 }
+            && !hostContext.Properties.ContainsKey(SimulationPropertyKeys.DeclaredImmutableFieldsByResource))
+        {
+            hostContext.Properties[SimulationPropertyKeys.DeclaredImmutableFieldsByResource] =
+                new Dictionary<string, IReadOnlySet<string>>(
+                    effectiveOptions.DeclaredImmutableFieldsByResource,
+                    StringComparer.OrdinalIgnoreCase);
+        }
+
+        if (effectiveOptions.SharedTenantResources is { Count: > 0 }
+            && !hostContext.Properties.ContainsKey(SimulationPropertyKeys.SharedTenantResources))
+        {
+            hostContext.Properties[SimulationPropertyKeys.SharedTenantResources] =
+                new HashSet<string>(effectiveOptions.SharedTenantResources, StringComparer.OrdinalIgnoreCase);
+        }
+
+        if (effectiveOptions.PersonaRoleIds is { Count: > 0 }
+            && !hostContext.Properties.ContainsKey(SimulationPropertyKeys.PersonaRoleIds))
+        {
+            hostContext.Properties[SimulationPropertyKeys.PersonaRoleIds] =
+                new Dictionary<SecurityPersonaDescriptor, IReadOnlyList<string>>(effectiveOptions.PersonaRoleIds);
+        }
+
+        if (effectiveOptions.ResourceTableMappings is { Count: > 0 }
+            && !hostContext.Properties.ContainsKey(SimulationPropertyKeys.ResourceTableMappings))
+        {
+            hostContext.Properties[SimulationPropertyKeys.ResourceTableMappings] =
+                new Dictionary<string, string>(
+                    effectiveOptions.ResourceTableMappings,
+                    StringComparer.OrdinalIgnoreCase);
         }
 
         // A8: Propagate resolved audit output directory to hostContext.Properties before Enterprise plugin or evidence sealing.
@@ -440,7 +475,8 @@ public sealed class SecurityAuditOrchestrator
             simulationFlowChainsEvaluated,
             flowChainsByType,
             flowGraphEdgesBySource,
-            endpointArchetypeSummary);
+            endpointArchetypeSummary,
+            effectiveSeed);
 
         IReadOnlyList<SecurityRuntimeAssemblyProvenance> runtimeProvenance = CollectRuntimeProvenance(_logger);
         IReadOnlyList<string> environmentHealthGaps =
@@ -1617,7 +1653,8 @@ public sealed class SecurityAuditOrchestrator
         int simulationFlowChainsEvaluated = 0,
         IReadOnlyDictionary<string, FlowChainTypeStats>? simulationFlowChainsByType = null,
         IReadOnlyDictionary<string, int>? flowGraphEdgesBySource = null,
-        IReadOnlyList<EndpointArchetypeSummaryRecord>? endpointArchetypeSummary = null)
+        IReadOnlyList<EndpointArchetypeSummaryRecord>? endpointArchetypeSummary = null,
+        ulong simulationSeed = 0UL)
     {
         int grpcDiscovered = 0;
         int grpcProbed = 0;
@@ -1823,19 +1860,30 @@ public sealed class SecurityAuditOrchestrator
 
         int ownerTotal = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsTotal ?? 0;
         int ownerReached = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsReached ?? 0;
-        double ownerReachRatio = ownerTotal == 0
-            ? 1.0
-            : Math.Round((double)ownerReached / ownerTotal, 4);
-        bool insufficientOwnerCoverage = ownerTotal > 0 && ownerReachRatio < 0.80;
-        string flowCoverageStatus = insufficientOwnerCoverage ? "InsufficientOwnerCoverage" : "Sufficient";
-        string? flowCoverageInsufficientReason = insufficientOwnerCoverage
-            ? string.Format(
-                CultureInfo.InvariantCulture,
-                "Owner reached {0}/{1} ({2:0.0}%) < 80.0% minimum threshold; flow coverage is insufficient to conclude the application is clean.",
-                ownerReached,
-                ownerTotal,
-                ownerReachRatio * 100.0)
-            : null;
+        double ownerReachRatio;
+        string flowCoverageStatus;
+        string? flowCoverageInsufficientReason;
+        if (ownerTotal == 0)
+        {
+            ownerReachRatio = 0.0;
+            flowCoverageStatus = "NotMeasured";
+            flowCoverageInsufficientReason =
+                "No authenticated owner endpoints were measured (AuthenticatedOwnerEndpointsTotal == 0); flow coverage cannot be evaluated.";
+        }
+        else
+        {
+            ownerReachRatio = Math.Round((double)ownerReached / ownerTotal, 4);
+            bool insufficientOwnerCoverage = ownerReachRatio < 0.80;
+            flowCoverageStatus = insufficientOwnerCoverage ? "InsufficientOwnerCoverage" : "Sufficient";
+            flowCoverageInsufficientReason = insufficientOwnerCoverage
+                ? string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Owner reached {0}/{1} ({2:0.0}%) < 80.0% minimum threshold; flow coverage is insufficient to conclude the application is clean.",
+                    ownerReached,
+                    ownerTotal,
+                    ownerReachRatio * 100.0)
+                : null;
+        }
 
         return new MSecurityCoverageAxisReport
         {
@@ -1895,6 +1943,8 @@ public sealed class SecurityAuditOrchestrator
             AuthenticatedOwnerReachRatio = ownerReachRatio,
             FlowCoverageStatus = flowCoverageStatus,
             FlowCoverageInsufficientReason = flowCoverageInsufficientReason,
+            SimulationSeed = simulationSeed,
+            SimulationSeedHex = simulationSeed != 0UL ? $"0x{simulationSeed:X16}" : null,
             OwnerBaselineStatusDistribution = ownerBaselineTelemetry is not null
                 ? new Dictionary<string, int>(ownerBaselineTelemetry.OwnerBaselineStatusDistribution, StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),

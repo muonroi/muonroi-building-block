@@ -32,6 +32,7 @@ namespace Muonroi.SecurityTesting.Mesh;
 /// <param name="PeerSqlDeleteCount">Number of substantive (non-infrastructure) SQL <c>DELETE</c>/<c>MERGE</c> commands executed by the target peer service during this hop.</param>
 /// <param name="PeerSqlMutationReferencedIds">Optional distinct sanitized entity identifier values referenced specifically in substantive <c>UPDATE</c>/<c>DELETE</c>/<c>MERGE</c> statements (excluding <c>SELECT</c> reads and pure <c>INSERT</c> statements), or <see langword="null"/> when SQL capture was unavailable.</param>
 /// <param name="PeerSqlInsertReferencedIds">Optional distinct sanitized entity identifier values referenced specifically in substantive <c>INSERT</c>/<c>REPLACE</c> statements, or <see langword="null"/> when SQL capture was unavailable.</param>
+/// <param name="PeerSqlWriteEvents">Optional chronologically ordered substantive SQL write events (with global monotonic sequence numbers, UTC ticks, table names, operations, updated columns, and referenced IDs) executed by the target peer service during this hop.</param>
 public sealed record MeshHttpCallRecord(
     string SourceService,
     string TargetService,
@@ -54,7 +55,8 @@ public sealed record MeshHttpCallRecord(
     int PeerSqlUpdateCount = 0,
     int PeerSqlDeleteCount = 0,
     IReadOnlyList<string>? PeerSqlMutationReferencedIds = null,
-    IReadOnlyList<string>? PeerSqlInsertReferencedIds = null);
+    IReadOnlyList<string>? PeerSqlInsertReferencedIds = null,
+    IReadOnlyList<PeerSqlWriteEventRecord>? PeerSqlWriteEvents = null);
 
 /// <summary>
 /// Represents an integration or domain event envelope routed through <see cref="InMemoryMeshEventBridge"/>.
@@ -1049,7 +1051,8 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 PeerSqlUpdateCount: peerSqlSummary.UpdateCount,
                 PeerSqlDeleteCount: peerSqlSummary.DeleteCount,
                 PeerSqlMutationReferencedIds: peerSqlSummary.MutationReferencedIds,
-                PeerSqlInsertReferencedIds: peerSqlSummary.InsertReferencedIds);
+                PeerSqlInsertReferencedIds: peerSqlSummary.InsertReferencedIds,
+                PeerSqlWriteEvents: peerSqlSummary.WriteEvents);
 
             lock (_sync)
             {
@@ -1097,7 +1100,8 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 PeerSqlUpdateCount: peerSqlSummary.UpdateCount,
                 PeerSqlDeleteCount: peerSqlSummary.DeleteCount,
                 PeerSqlMutationReferencedIds: peerSqlSummary.MutationReferencedIds,
-                PeerSqlInsertReferencedIds: peerSqlSummary.InsertReferencedIds);
+                PeerSqlInsertReferencedIds: peerSqlSummary.InsertReferencedIds,
+                PeerSqlWriteEvents: peerSqlSummary.WriteEvents);
 
             lock (_sync)
             {

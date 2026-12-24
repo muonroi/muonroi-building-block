@@ -417,14 +417,19 @@ public sealed class SecurityFindingReproducerWriter
         sb.AppendLine("    /// <inheritdoc />");
         sb.AppendLine("    public async Task InitializeAsync()");
         sb.AppendLine("    {");
-        if (primaryTranscript is not null)
+        ulong effectiveSeed = primaryTranscript is not null
+            ? primaryTranscript.Seed
+            : (report.Coverage is { SimulationSeed: > 0UL, SimulationFlowChainsAttempted: > 0 }
+                ? report.Coverage.SimulationSeed
+                : 0UL);
+        if (primaryTranscript is not null || effectiveSeed != 0UL)
         {
             sb.Append("        Report = await AspNetSecurityAudit.RunDeepSimulationAsync<")
                 .Append(safeEntryPoint)
                 .AppendLine(">(options =>");
             sb.AppendLine("        {");
             sb.Append("            options.SimulationSeed = 0x")
-                .Append(primaryTranscript.Seed.ToString("X16", CultureInfo.InvariantCulture))
+                .Append(effectiveSeed.ToString("X16", CultureInfo.InvariantCulture))
                 .AppendLine("UL;");
             sb.AppendLine("        });");
         }

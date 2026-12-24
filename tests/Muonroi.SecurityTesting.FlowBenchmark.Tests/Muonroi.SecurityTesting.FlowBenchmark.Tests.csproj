@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Muonroi.SecurityTesting\Muonroi.SecurityTesting.csproj" />
+    <ProjectReference Include="..\..\src\Muonroi.SecurityTesting.Enterprise\Muonroi.SecurityTesting.Enterprise.csproj" />
     <ProjectReference Include="..\..\samples\Quickstart.SecurityTesting.FlowBenchmark\src\FlowBenchmark.GatewayApi\FlowBenchmark.GatewayApi.csproj" />
     <ProjectReference Include="..\..\samples\Quickstart.SecurityTesting.FlowBenchmark\src\FlowBenchmark.BackendApi\FlowBenchmark.BackendApi.csproj" />
     <ProjectReference Include="..\..\samples\Quickstart.SecurityTesting.FlowBenchmark\src\FlowBenchmark.Shared\FlowBenchmark.Shared.csproj" />

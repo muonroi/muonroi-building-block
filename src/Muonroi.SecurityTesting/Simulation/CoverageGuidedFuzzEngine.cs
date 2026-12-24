@@ -17,7 +17,6 @@ public sealed class CoverageGuidedFuzzEngine(
     MuonroiSecurityTestOptions? options = null,
     ILogger<CoverageGuidedFuzzEngine>? logger = null) : ISecurityDeepSimulationModule
 {
-    private const ulong DefaultSeed = 0x4D53454353494D31UL;
     private const int MaxCorpusEntriesPerEndpoint = 64;
 
     private static readonly Regex RoutePlaceholderRegex = new(
@@ -88,9 +87,14 @@ public sealed class CoverageGuidedFuzzEngine(
             ?? context.HostContext.Services.GetService<MuonroiSecurityTestOptions>()
             ?? new MuonroiSecurityTestOptions();
 
+        ulong seed = SimulationSeedResolver.ResolveForModule(context.HostContext, effectiveOptions);
+
         if (!effectiveOptions.EnableCoverageGuidedFuzzing || effectiveOptions.MaxCoverageFuzzIterations <= 0)
         {
-            return new SecurityDeepSimulationModuleResult();
+            return new SecurityDeepSimulationModuleResult
+            {
+                SimulationSeed = seed
+            };
         }
 
         ILogger effectiveLogger = logger
@@ -107,14 +111,17 @@ public sealed class CoverageGuidedFuzzEngine(
             : TimeSpan.FromMinutes(15);
 
         int maxIterations = Math.Max(1, effectiveOptions.MaxCoverageFuzzIterations);
-        ulong prng = (effectiveOptions.SimulationSeed == 0UL ? DefaultSeed : effectiveOptions.SimulationSeed) ^ 0x517CC1B727220A95UL;
+        ulong prng = seed ^ 0x517CC1B727220A95UL;
 
         IReadOnlyDictionary<string, EndpointBranchSeedCorpus> branchSeeds = GetOrExtractBranchSeeds(context);
 
         List<EndpointFuzzTarget> targets = BuildFuzzTargets(context, branchSeeds);
         if (targets.Count == 0)
         {
-            return new SecurityDeepSimulationModuleResult();
+            return new SecurityDeepSimulationModuleResult
+            {
+                SimulationSeed = seed
+            };
         }
 
         List<MSecurityFinding> findings = [];
@@ -399,7 +406,8 @@ public sealed class CoverageGuidedFuzzEngine(
         return new SecurityDeepSimulationModuleResult
         {
             Findings = findings,
-            ProbesExecuted = probesExecuted
+            ProbesExecuted = probesExecuted,
+            SimulationSeed = seed
         };
     }
 
