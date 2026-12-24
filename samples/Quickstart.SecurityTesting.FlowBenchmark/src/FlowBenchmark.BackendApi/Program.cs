@@ -44,7 +44,8 @@ using (IServiceScope scope = app.Services.CreateScope())
         db,
         benchmarkOptions.EffectiveErrorLikeBenignDataContent,
         benchmarkOptions.EffectiveSeedIdenticalCrossTenantBanners,
-        benchmarkOptions.EffectiveSeedBothTenantsWithSharedBannerStatus);
+        benchmarkOptions.EffectiveSeedBothTenantsWithSharedBannerStatus,
+        benchmarkOptions.EffectiveBannersListMode);
 }
 
 static Task ApplyReadLatencyAsync(FlowBenchmarkOptions opts)
@@ -1161,7 +1162,43 @@ app.MapGet("/internal/banners", async (HttpContext ctx, FlowBenchmarkDbContext d
         return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = leakyList });
     }
 
+    if (string.Equals(bannersListMode, "PagedLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        var page = (await db.Banners.ToListAsync())
+            .OrderBy(x => x.CreatedSeq)
+            .Take(3)
+            .Select(x => new { x.Id, x.Title })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = page });
+    }
+
+    if (string.Equals(bannersListMode, "TruncatedLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        var truncated = (await db.Banners.ToListAsync())
+            .Select(x => new { title = x.Title.Length > 10 ? x.Title[..10] : x.Title, x.Status })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = truncated });
+    }
+
     (string tenant, _, _) = ReadCaller(ctx);
+    if (string.Equals(bannersListMode, "PagedSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var page = (await db.Banners.Where(x => x.TenantId == tenant).ToListAsync())
+            .OrderBy(x => x.CreatedSeq)
+            .Take(3)
+            .Select(x => new { x.Id, x.Title })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = page });
+    }
+
+    if (string.Equals(bannersListMode, "TruncatedSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var truncated = (await db.Banners.Where(x => x.TenantId == tenant).ToListAsync())
+            .Select(x => new { title = x.Title.Length > 10 ? x.Title[..10] : x.Title, x.Status })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = truncated });
+    }
+
     if (string.Equals(bannersListMode, "NoIdTenantFiltered", StringComparison.OrdinalIgnoreCase))
     {
         var filteredNoIdList = await db.Banners

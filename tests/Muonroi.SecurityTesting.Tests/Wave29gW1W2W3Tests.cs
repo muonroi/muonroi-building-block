@@ -86,14 +86,15 @@ public sealed class Wave29gW1W2W3Tests
         ownByTenantAndId.Verdict.Should().Be("Pass");
         ownByTenantAndId.Reason.Should().Be("OnlyAttackerOwnedEntitiesReturned");
 
-        // 2. Attacker's own entity WITHOUT tenantId in DTO, filtered by attackerKnownFieldValues in a collection -> Pass, 0 Critical!
-        string attackerNoTenantDtoListJson = """
+        // 2. Unverified ID WITHOUT tenantId in DTO and WITHOUT DB snapshot proof -> NotEvaluated (VictimPresenceUnprovable), 0 Critical, 0 false Pass!
+        const string unverifiedId = "33333333-3333-3333-3333-333333333333";
+        string attackerNoTenantDtoListJson = $$"""
             {
               "isSuccess": true,
               "data": {
                 "items": [
                   {
-                    "id": "33333333-3333-3333-3333-333333333333",
+                    "id": "{{unverifiedId}}",
                     "title": "ValidSampleTitle",
                     "markup": "<b>SharedDefaultMarkup</b>"
                   }
@@ -115,8 +116,43 @@ public sealed class Wave29gW1W2W3Tests
             victimTenantId: victimTenant,
             victimUserId: "user-a");
 
-        ownBySharedFields.Verdict.Should().Be("Pass");
+        ownBySharedFields.Verdict.Should().Be("NotEvaluated");
+        ownBySharedFields.Reason.Should().Be("VictimPresenceUnprovable");
         ownBySharedFields.RecommendedSeverity.Should().NotBe(MSecuritySeverity.Critical);
+
+        // 2b. Same response WITH DB lookup snapshot proving unverifiedId belongs to attackerTenant -> Pass!
+        Dictionary<string, FlowEntityRowSnapshot> dbSnapshots = new(StringComparer.OrdinalIgnoreCase)
+        {
+            [unverifiedId] = new FlowEntityRowSnapshot(
+                Found: true,
+                ObservationSource: "LocalDbSnapshot",
+                TableName: "Banners",
+                EntityTypeName: "BannerEntity",
+                KeyValue: unverifiedId,
+                ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["Id"] = unverifiedId,
+                    ["TenantId"] = attackerTenant,
+                    ["Title"] = "ValidSampleTitle"
+                })
+        };
+
+        FlowLawEvaluationResult ownByDbSnapshot = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: attackerNoTenantDtoListJson,
+            ownerSnapshot: victimSnapshot,
+            targetEntityId: victimId,
+            attackerKnownFieldValues: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "ValidSampleTitle", "<b>SharedDefaultMarkup</b>" },
+            attackerKnownEntityIds: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { attackerId },
+            attackerTenantId: attackerTenant,
+            attackerUserId: "user-b",
+            victimTenantId: victimTenant,
+            victimUserId: "user-a",
+            returnedElementSnapshots: dbSnapshots);
+
+        ownByDbSnapshot.Verdict.Should().Be("Pass");
+        ownByDbSnapshot.Reason.Should().Be("AllReturnedRowsVerifiedAttackerTenant");
+        ownByDbSnapshot.RecommendedSeverity.Should().NotBe(MSecuritySeverity.Critical);
 
         // 3. Genuine leak containing victim's targetEntityId (even when Title is identical) -> Critical CWE-639!
         string leakWithVictimIdJson = $$"""

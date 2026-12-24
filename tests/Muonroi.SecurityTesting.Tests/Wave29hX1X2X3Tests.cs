@@ -318,6 +318,7 @@ public sealed class Wave29hX1X2X3Tests
             }
             """;
 
+        // 1a. Shared free-text ("ValidSample") in a collection with unknown ID and no DB proof -> NotEvaluated: VictimPresenceUnprovable (0 Fail, 0 Critical, 0 false Pass).
         FlowLawEvaluationResult ignoredFreeText = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
             attackSucceeded: true,
             attackerResponseBody: sharedFreeTextCollectionJson,
@@ -330,9 +331,45 @@ public sealed class Wave29hX1X2X3Tests
             isIdScopedRead: false,
             restrictSnapshotMatchToIdentityOnly: true);
 
-        ignoredFreeText.Verdict.Should().Be("Pass");
-        ignoredFreeText.Reason.Should().Be("VictimEntityNotInResponseCollection");
+        ignoredFreeText.Verdict.Should().Be("NotEvaluated");
+        ignoredFreeText.Reason.Should().Be("VictimPresenceUnprovable");
         ignoredFreeText.RecommendedSeverity.Should().NotBe(MSecuritySeverity.Critical);
+
+        // 1b. Same payload with DB proof confirming otherId belongs to attacker's tenant ("tenant-b") -> Pass: AllReturnedRowsVerifiedAttackerTenant.
+        Dictionary<string, FlowEntityRowSnapshot> dbVerifiedAttackerSnapshots = new(StringComparer.OrdinalIgnoreCase)
+        {
+            [otherId] = new FlowEntityRowSnapshot(
+                Found: true,
+                ObservationSource: "LocalDbSnapshot",
+                TableName: "Widgets",
+                EntityTypeName: "Widget",
+                KeyValue: otherId,
+                ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["Id"] = otherId,
+                    ["TenantId"] = "tenant-b",
+                    ["OwnerUserId"] = "user-b",
+                    ["Name"] = "ValidSample",
+                    ["Title"] = "ValidSample"
+                })
+        };
+
+        FlowLawEvaluationResult verifiedAttackerFreeText = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: sharedFreeTextCollectionJson,
+            ownerSnapshot: victimSnapshot,
+            targetEntityId: victimId,
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: true,
+            returnedElementSnapshots: dbVerifiedAttackerSnapshots);
+
+        verifiedAttackerFreeText.Verdict.Should().Be("Pass");
+        verifiedAttackerFreeText.Reason.Should().Be("AllReturnedRowsVerifiedAttackerTenant");
+        verifiedAttackerFreeText.RecommendedSeverity.Should().NotBe(MSecuritySeverity.Critical);
 
         // 2. Real leak containing victim's entity ID -> still caught as Critical!
         string leakWithVictimIdJson = $$"""

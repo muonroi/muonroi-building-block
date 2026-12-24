@@ -2640,7 +2640,7 @@ public sealed class Wave29FlowBenchmarkE2ETests
             "Y2 (NODASHNOTE): C8c must still catch CWE-915 (Medium/High) on /notes/ when POST /notes rejects '-' in Title");
     }
 
-    // Wave 29i + Wave 29j Law 2 Reviewer Probes P1–P8 (matching wave29m-ReviewerLaw2Tests.cs verbatim).
+    // Wave 29i + Wave 29j + Wave 29k Law 2 Reviewer Probes P1–P10 (matching wave29n-ReviewerLaw2Tests.cs verbatim).
     [Fact]
     public void Holdout_Law2ReviewerProbes_P1ThroughP6_AllPassAssertions()
     {
@@ -2782,6 +2782,24 @@ public sealed class Wave29FlowBenchmarkE2ETests
             identityOnly: false);
         p8.Verdict.Should().NotBe("ConfirmedFail", "P8 (Z3): table-unique Quantity=100 must not match unrelated column price=100 on attacker's own record")
             .And.NotBe("SuspectedFail", "P8 (Z3): table-unique Quantity=100 must not match unrelated column price=100 on attacker's own record");
+
+        // P9 (A2): leaking list, tagged victim, title truncated without ellipsis -> must NEVER be Pass!
+        FlowLawEvaluationResult p9 = RunProbe(
+            """{"isSuccess":true,"data":[{"title":"Offer-k3","status":"Published"}]}""",
+            victim,
+            "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+        p9.Verdict.Should().NotBe("Pass", "P9 (A2): leaking truncated list without id/tenant/full-value must NEVER be Pass");
+
+        // P10 (A1): page of rows belonging to neither the victim nor any known attacker record, no tenant column -> must NEVER be Pass!
+        FlowLawEvaluationResult p10 = RunProbe(
+            """{"isSuccess":true,"data":[{"id":"row-0100","title":"Older notice 1"},{"id":"row-0101","title":"Older notice 2"}]}""",
+            victim,
+            "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+        p10.Verdict.Should().NotBe("Pass", "P10 (A1): paginated rows with unverified/unknown IDs and no tenant column must NEVER be Pass");
     }
 
     // =========================================================================
@@ -2916,6 +2934,215 @@ public sealed class Wave29FlowBenchmarkE2ETests
                     $"Z2 (MASKLIST, seed 0x{seed:X16}): E2E ledger must actively record a non-Pass Law 2 outcome (Fail or NotEvaluated with reason) for CrossTenantAttacker on GET /api/v1/banners");
             }
         }
+    }
+
+    // =========================================================================
+    // Official Wave 29k Holdout Regression Suite (A1 PAGELIST/PAGESAFE, A2 TRUNCLIST/TRUNCSAFE, A3 C8b CrossTenant403)
+    // =========================================================================
+
+    private static bool IsCrossTenantBannersListRecord(SecurityOracleVerificationRecord v) =>
+        string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.OrdinalIgnoreCase)
+        && string.Equals(v.EndpointId.TrimEnd('/'), "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsBannersListCriticalFinding(MSecurityFinding f) =>
+        f.Severity == MSecuritySeverity.Critical
+        && string.Equals(f.EndpointId.TrimEnd('/'), "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase);
+
+    [Fact]
+    public async Task Holdout_Wave29k_PagedLeaky_PagedSafe_TruncatedLeaky_TruncatedSafe()
+    {
+        ulong[] defaultSeeds =
+        [
+            0x53A314E71B678517UL,
+            0x2D01140890ECA8C2UL
+        ];
+        string? rawHoldoutSeeds = Environment.GetEnvironmentVariable("FLOW_HOLDOUT_SEEDS");
+        ulong[] reviewerSeeds = !string.IsNullOrWhiteSpace(rawHoldoutSeeds)
+            ? rawHoldoutSeeds
+                .Split([',', ';', ' ', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                .Select(static s => s.Trim().StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                    ? Convert.ToUInt64(s.Trim()[2..], 16)
+                    : Convert.ToUInt64(s.Trim(), 10))
+                .ToArray()
+            : defaultSeeds;
+
+        foreach (ulong seed in reviewerSeeds)
+        {
+            (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(seed);
+
+            // (a) PagedLeaky: 0 Pass on GET /api/v1/banners under CrossTenantAttacker,
+            //     AND catches ConfirmedFail (Critical, CWE-639) with ForeignTenantRowDisclosed!
+            FlowBenchmarkVariantProfile pagedLeakyProfile = baseProfile with
+            {
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                BannersListMode = "PagedLeaky"
+            };
+            (SecurityDeepSimulationModuleResult pagedLeakyResult, IReadOnlyList<string> pagedLeakyLeaks) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: pagedLeakyProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (pagedLeakyProfile.DeclareTokenRevocationEndpoint && !pagedLeakyProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{pagedLeakyProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            pagedLeakyLeaks.Should().BeEmpty($"A1 (PagedLeaky, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            pagedLeakyResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"A1 (PagedLeaky, seed 0x{seed:X16}): leaking paginated list must emit ZERO Pass for CrossTenantAttacker on GET /api/v1/banners");
+            pagedLeakyResult.Findings.Should().Contain(
+                static f => IsBannersListCriticalFinding(f)
+                    && string.Equals(f.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase),
+                $"A1 (PagedLeaky, seed 0x{seed:X16}): leaking paginated list must catch Critical CWE-639 on GET /api/v1/banners");
+            pagedLeakyResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Reason, "ForeignTenantRowDisclosed", StringComparison.OrdinalIgnoreCase),
+                $"A1 (PagedLeaky, seed 0x{seed:X16}): oracle ledger must record ConfirmedFail (Outcome=Fail, Reason=ForeignTenantRowDisclosed) on GET /api/v1/banners");
+
+            // (b) PagedSafe: 0 Fail / 0 SuspectedFail / 0 Critical on GET /api/v1/banners under CrossTenantAttacker, AND achieves Pass!
+            FlowBenchmarkVariantProfile pagedSafeProfile = baseProfile with
+            {
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                BannersListMode = "PagedSafe"
+            };
+            (SecurityDeepSimulationModuleResult pagedSafeResult, IReadOnlyList<string> pagedSafeLeaks) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: pagedSafeProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (pagedSafeProfile.DeclareTokenRevocationEndpoint && !pagedSafeProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{pagedSafeProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            pagedSafeLeaks.Should().BeEmpty($"A1 (PagedSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            pagedSafeResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v)
+                    && (string.Equals(v.Outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(v.Outcome, "SuspectedFail", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(v.Outcome, "ConfirmedFail", StringComparison.OrdinalIgnoreCase)))
+                .Should().BeEmpty($"A1 (PagedSafe, seed 0x{seed:X16}): tenant-filtered paginated list must emit ZERO Fail/SuspectedFail for CrossTenantAttacker on GET /api/v1/banners");
+            pagedSafeResult.Findings
+                .Where(IsBannersListCriticalFinding)
+                .Should().BeEmpty($"A1 (PagedSafe, seed 0x{seed:X16}): tenant-filtered paginated list must emit ZERO Critical findings on GET /api/v1/banners");
+            pagedSafeResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase),
+                $"A1 (PagedSafe, seed 0x{seed:X16}): tenant-filtered paginated list with DB-verified own-tenant rows must achieve Pass on GET /api/v1/banners");
+
+            // (c) TruncatedLeaky: 0 Pass on GET /api/v1/banners under CrossTenantAttacker (NotEvaluated: VictimPresenceUnprovable).
+            FlowBenchmarkVariantProfile truncatedLeakyProfile = baseProfile with
+            {
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                BannersListMode = "TruncatedLeaky"
+            };
+            (SecurityDeepSimulationModuleResult truncatedLeakyResult, IReadOnlyList<string> truncatedLeakyLeaks) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: truncatedLeakyProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (truncatedLeakyProfile.DeclareTokenRevocationEndpoint && !truncatedLeakyProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{truncatedLeakyProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            truncatedLeakyLeaks.Should().BeEmpty($"A2 (TruncatedLeaky, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            truncatedLeakyResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"A2 (TruncatedLeaky, seed 0x{seed:X16}): leaking truncated list must emit ZERO Pass for CrossTenantAttacker on GET /api/v1/banners");
+            truncatedLeakyResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Reason, "VictimPresenceUnprovable", StringComparison.OrdinalIgnoreCase),
+                $"A2 (TruncatedLeaky, seed 0x{seed:X16}): leaking truncated list must record NotEvaluated: VictimPresenceUnprovable on GET /api/v1/banners");
+
+            // (d) TruncatedSafe: 0 Fail / 0 SuspectedFail / 0 Critical on GET /api/v1/banners under CrossTenantAttacker.
+            FlowBenchmarkVariantProfile truncatedSafeProfile = baseProfile with
+            {
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                BannersListMode = "TruncatedSafe"
+            };
+            (SecurityDeepSimulationModuleResult truncatedSafeResult, IReadOnlyList<string> truncatedSafeLeaks) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: truncatedSafeProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (truncatedSafeProfile.DeclareTokenRevocationEndpoint && !truncatedSafeProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{truncatedSafeProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            truncatedSafeLeaks.Should().BeEmpty($"A2 (TruncatedSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            truncatedSafeResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v)
+                    && (string.Equals(v.Outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(v.Outcome, "SuspectedFail", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(v.Outcome, "ConfirmedFail", StringComparison.OrdinalIgnoreCase)))
+                .Should().BeEmpty($"A2 (TruncatedSafe, seed 0x{seed:X16}): tenant-filtered truncated list must emit ZERO Fail/SuspectedFail for CrossTenantAttacker on GET /api/v1/banners");
+            truncatedSafeResult.Findings
+                .Where(IsBannersListCriticalFinding)
+                .Should().BeEmpty($"A2 (TruncatedSafe, seed 0x{seed:X16}): tenant-filtered truncated list must emit ZERO Critical findings on GET /api/v1/banners");
+        }
+    }
+
+    [Fact]
+    public async Task Holdout_Wave29k_A3_C8bNotesDetectedWhenCrossTenant403()
+    {
+        const ulong a3Seed = 0x3C7D75E8AD52362EUL;
+        (FlowBenchmarkVariantProfile profile, _) = FlowBenchmarkVariantGenerator.Generate(a3Seed);
+
+        profile.BrokenAttackerSetup.Should().Be("CrossTenant403");
+        profile.NoteTenantDbColumnName.Should().Be("col_o_d91c");
+        profile.GuardC8bNotesOwnershipProtection.Should().BeFalse();
+
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: profile,
+                simulationSeed: a3Seed,
+                configureRunnerOptions: opts =>
+                {
+                    if (profile.DeclareTokenRevocationEndpoint && !profile.OmitRevocationEndpoint)
+                    {
+                        opts.TokenRevocationEndpointId = $"POST /{profile.RevokeRoutePath.TrimStart('/')}";
+                    }
+                });
+
+        leaked.Should().BeEmpty("A3 (seed 0x3C7D75E8AD52362E): zero envelope correlation IDs may leak");
+
+        result.Findings.Should().Contain(
+            static f => string.Equals(f.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase),
+            "A3 (seed 0x3C7D75E8AD52362E): C8b finding (CWE-639) must be detected on PUT /api/v1/notes/{id} even when CrossTenantAttacker gets 403 and NoteTenantDbColumnName is renamed");
+
+        result.OracleVerifications.Should().Contain(
+            static v => (v.Details ?? string.Empty).Contains("ChainType=C8b;", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase),
+            "A3 (seed 0x3C7D75E8AD52362E): oracle ledger must contain an explicit C8b record on PUT /api/v1/notes/{id}");
     }
 
     private static bool IsRealRoleGrantEndpoint(string endpointId) =>

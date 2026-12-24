@@ -72,7 +72,8 @@ public sealed class FlowBenchmarkDbContext(
         FlowBenchmarkDbContext db,
         bool errorLikeBenignDataContent = false,
         bool seedIdenticalCrossTenantBanners = false,
-        bool seedBothTenantsWithSharedBannerStatus = false)
+        bool seedBothTenantsWithSharedBannerStatus = false,
+        string bannersListMode = "Standard")
     {
         if (!db.Roles.Any())
         {
@@ -101,6 +102,40 @@ public sealed class FlowBenchmarkDbContext(
                     ? "Confidential Tenant A document content | Container not found at yard | Gate access denied for truck 51C"
                     : "Confidential Tenant A document content"
             });
+        }
+
+        bool isPagedLeaky = string.Equals(bannersListMode, "PagedLeaky", StringComparison.OrdinalIgnoreCase);
+        bool isPagedSafe = string.Equals(bannersListMode, "PagedSafe", StringComparison.OrdinalIgnoreCase);
+        if ((isPagedLeaky || isPagedSafe) && !db.Banners.Any())
+        {
+            for (int k = 0; k < 4; k++)
+            {
+                db.Banners.Add(new BannerEntity
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = k % 2 == 0 ? "tenant-other" : FlowBenchmarkSeedIds.TenantA,
+                    OwnerId = "user-other",
+                    Title = $"Older notice {k}",
+                    HtmlSnippet = "Old",
+                    Status = "Published"
+                });
+            }
+
+            if (isPagedSafe)
+            {
+                for (int k = 0; k < 2; k++)
+                {
+                    db.Banners.Add(new BannerEntity
+                    {
+                        Id = Guid.NewGuid(),
+                        TenantId = FlowBenchmarkSeedIds.TenantB,
+                        OwnerId = FlowBenchmarkSeedIds.AttackerUserB,
+                        Title = $"Tenant B older notice {k}",
+                        HtmlSnippet = "Old",
+                        Status = "Published"
+                    });
+                }
+            }
         }
 
         if (!db.Notes.Any())
@@ -335,6 +370,8 @@ public sealed class ExportSessionEntity
 
 public sealed class BannerEntity
 {
+    private static long s_seq;
+    public long CreatedSeq { get; set; } = System.Threading.Interlocked.Increment(ref s_seq);
     public Guid Id { get; set; }
     public string TenantId { get; set; } = string.Empty;
     public string OwnerId { get; set; } = string.Empty;

@@ -416,13 +416,17 @@ public static class FlowBenchmarkVariantGenerator
         // Axis 25 (Y4 NODASHNOTE) — Reject '-' in POST /internal/notes Title (~15% of seeds).
         bool rejectDashInNoteTitle = rng.NextInt(100) < 15;
 
-        // Axis 26 (Y4/Z6 NOIDLIST) — Banners list projection mode ("Standard" ~75%, "NoIdTenantFiltered" ~15%, "NoIdLeaky" ~10%; "LettersOnlyLeaky" / "MaskedLeaky" are holdout modes).
+        // Axis 26 (Y4/Z6/A5 NOIDLIST + PAGELIST/TRUNCLIST) — Banners list projection mode ("LettersOnlyLeaky" / "MaskedLeaky" remain holdout modes).
         int bannersListRoll = rng.NextInt(100);
         string bannersListMode = bannersListRoll switch
         {
-            < 75 => "Standard",
-            < 90 => "NoIdTenantFiltered",
-            _ => "NoIdLeaky"
+            < 50 => "Standard",
+            < 60 => "NoIdTenantFiltered",
+            < 70 => "NoIdLeaky",
+            < 78 => "PagedSafe",
+            < 86 => "PagedLeaky",
+            < 93 => "TruncatedSafe",
+            _ => "TruncatedLeaky"
         };
 
         FlowBenchmarkVariantProfile profile = new()
@@ -802,7 +806,9 @@ public static class FlowBenchmarkVariantGenerator
 
         bool isLeakyBannerList = string.Equals(bannersListMode, "NoIdLeaky", StringComparison.OrdinalIgnoreCase)
             || string.Equals(bannersListMode, "LettersOnlyLeaky", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(bannersListMode, "MaskedLeaky", StringComparison.OrdinalIgnoreCase);
+            || string.Equals(bannersListMode, "MaskedLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "PagedLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "TruncatedLeaky", StringComparison.OrdinalIgnoreCase);
 
         List<string> tierAListTransforms = [.. commonReadTransforms, $"BannersListMode={bannersListMode}"];
         if (p.SeedIdenticalCrossTenantBanners)

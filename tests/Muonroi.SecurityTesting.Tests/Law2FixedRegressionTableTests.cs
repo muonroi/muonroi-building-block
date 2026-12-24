@@ -24,7 +24,7 @@ using Muonroi.SecurityTesting.Simulation;
 namespace Muonroi.SecurityTesting.Tests;
 
 /// <summary>
-/// Frozen Law 2 regression table locking Reviewer probes P1–P8 together with W1, X1,
+/// Frozen Law 2 regression table locking Reviewer probes P1–P10 together with W1, X1, A1/A2 positive-proof DB lookup,
 /// DB-driven column uniqueness via SQLite, hyphen-free compact tag fallback,
 /// and end-to-end Z1 / Z4 regression tests.
 /// </summary>
@@ -332,6 +332,398 @@ public sealed class Law2FixedRegressionTableTests
 
         sameColumnLeak.Verdict.Should().Be("ConfirmedFail");
         sameColumnLeak.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
+    }
+
+    [Fact]
+    public void P9_TruncatedTaggedLeakListWithoutIdentityFields_MustEmitNotEvaluatedVictimPresenceUnprovable()
+    {
+        // Exact Reviewer P9 probe: leaking list, tagged victim, title cut without an ellipsis, no id or tenant.
+        const string body = """{"isSuccess":true,"data":[{"title":"Offer-k3","status":"Published"}]}""";
+
+        FlowLawEvaluationResult resultWithTableUniqueness = InvokeLaw2ViaReflection(
+            body,
+            StandardVictimColumns,
+            target: "victim-0001",
+            idScoped: false,
+            identityOnly: false,
+            tableUniqueColumnNames: ReviewerTableUniqueColumns,
+            tableRowCount: 3);
+
+        resultWithTableUniqueness.Verdict.Should().NotBe("Pass");
+        resultWithTableUniqueness.Verdict.Should().Be("NotEvaluated");
+        resultWithTableUniqueness.Reason.Should().Be("VictimPresenceUnprovable");
+
+        FlowLawEvaluationResult resultWithoutTableUniqueness = InvokeLaw2ViaReflection(
+            body,
+            StandardVictimColumns,
+            target: "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+
+        resultWithoutTableUniqueness.Verdict.Should().NotBe("Pass");
+        resultWithoutTableUniqueness.Verdict.Should().Be("NotEvaluated");
+        resultWithoutTableUniqueness.Reason.Should().Be("VictimPresenceUnprovable");
+    }
+
+    [Fact]
+    public void P10_PageOfUnknownRowsWithoutDbProof_MustEmitNotEvaluatedVictimPresenceUnprovable()
+    {
+        // Exact Reviewer P10 probe: page of rows belonging to neither victim nor known attacker records, no tenant column, no DB proof.
+        const string body = """{"isSuccess":true,"data":[{"id":"row-0100","title":"Older notice 1"},{"id":"row-0101","title":"Older notice 2"}]}""";
+
+        FlowLawEvaluationResult result = InvokeLaw2ViaReflection(
+            body,
+            StandardVictimColumns,
+            target: "victim-0001",
+            idScoped: false,
+            identityOnly: false,
+            tableUniqueColumnNames: ReviewerTableUniqueColumns,
+            tableRowCount: 3);
+
+        result.Verdict.Should().NotBe("Pass");
+        result.Verdict.Should().Be("NotEvaluated");
+        result.Reason.Should().Be("VictimPresenceUnprovable");
+    }
+
+    [Fact]
+    public async Task A1_PagedForeignTenantRows_VerifiedViaDbLookup_EmitsConfirmedFailForeignTenantRowDisclosed()
+    {
+        await using SqliteConnection connection = new("Data Source=:memory:");
+        await connection.OpenAsync();
+
+        ServiceCollection services = new();
+        services.AddSingleton(connection);
+        services.AddDbContext<Law2UniquenessTestDbContext>(opt => opt.UseSqlite(connection));
+        await using ServiceProvider provider = services.BuildServiceProvider();
+
+        Guid olderOther1 = Guid.Parse("10000000-0000-4000-8000-000000000001");
+        Guid olderOther2 = Guid.Parse("10000000-0000-4000-8000-000000000002");
+        Guid olderVictimTenant = Guid.Parse("10000000-0000-4000-8000-000000000003");
+        Guid victimNewest = Guid.Parse("10000000-0000-4000-8000-000000000004");
+
+        using (IServiceScope seedScope = provider.CreateScope())
+        {
+            Law2UniquenessTestDbContext db = seedScope.ServiceProvider.GetRequiredService<Law2UniquenessTestDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.Items.AddRange(
+                new Law2UniquenessItemEntity { Id = olderOther1, TenantId = "tenant-other", Title = "Older other 1", Status = "Published" },
+                new Law2UniquenessItemEntity { Id = olderOther2, TenantId = "tenant-other", Title = "Older other 2", Status = "Published" },
+                new Law2UniquenessItemEntity { Id = olderVictimTenant, TenantId = "tenant-a", Title = "Older tenant A", Status = "Published" },
+                new Law2UniquenessItemEntity { Id = victimNewest, TenantId = "tenant-a", Title = "Offer-k3x9", Status = "Published" });
+            await db.SaveChangesAsync();
+        }
+
+        FlowEntityRowSnapshot ownerSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            victimNewest.ToString("D"),
+            resourceFamilyHint: "items");
+        ownerSnapshot.Found.Should().BeTrue();
+
+        // Attacker (tenant-b) gets page 1 with 3 older rows {id, title} omitting tenantId; victim is on page 2.
+        string pagedBody = $$"""
+            {
+              "isSuccess": true,
+              "data": [
+                {"id": "{{olderOther1:D}}", "title": "Older other 1"},
+                {"id": "{{olderOther2:D}}", "title": "Older other 2"},
+                {"id": "{{olderVictimTenant:D}}", "title": "Older tenant A"}
+              ]
+            }
+            """;
+
+        IReadOnlyDictionary<string, FlowEntityRowSnapshot> elementSnapshots = await FlowDataStateOracle
+            .CaptureReturnedCollectionElementSnapshotsAsync(
+                provider,
+                pagedBody,
+                resourceFamilyHint: "items",
+                ownerSnapshot: ownerSnapshot,
+                targetEntityId: victimNewest.ToString("D"));
+
+        elementSnapshots.Should().HaveCount(3);
+        elementSnapshots.Values.Should().OnlyContain(static s => s.Found && s.TableRowCount == 0 && s.TableUniqueColumnNames == null);
+
+        FlowLawEvaluationResult result = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: pagedBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: victimNewest.ToString("D"),
+            requestQueryOrRouteEcho: victimNewest.ToString("D"),
+            attackerKnownEntityIds: OwnIds,
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false,
+            returnedElementSnapshots: elementSnapshots);
+
+        result.Verdict.Should().Be("ConfirmedFail");
+        result.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
+        result.Reason.Should().Be("ForeignTenantRowDisclosed");
+        result.InferenceSource.Should().Be(SecurityFlowInferenceSources.EfModelAndSql);
+        result.Evidence.Should().Contain("ForeignTenantValues=[tenant-other,tenant-a]");
+    }
+
+    [Fact]
+    public async Task A1_PagedOwnTenantRows_VerifiedViaDbLookup_EmitsPassAllReturnedRowsVerifiedAttackerTenant()
+    {
+        await using SqliteConnection connection = new("Data Source=:memory:");
+        await connection.OpenAsync();
+
+        ServiceCollection services = new();
+        services.AddSingleton(connection);
+        services.AddDbContext<Law2UniquenessTestDbContext>(opt => opt.UseSqlite(connection));
+        await using ServiceProvider provider = services.BuildServiceProvider();
+
+        Guid attackerOlder1 = Guid.Parse("20000000-0000-4000-8000-000000000001");
+        Guid attackerOlder2 = Guid.Parse("20000000-0000-4000-8000-000000000002");
+        Guid victimRow = Guid.Parse("20000000-0000-4000-8000-000000000003");
+
+        using (IServiceScope seedScope = provider.CreateScope())
+        {
+            Law2UniquenessTestDbContext db = seedScope.ServiceProvider.GetRequiredService<Law2UniquenessTestDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.Items.AddRange(
+                new Law2UniquenessItemEntity { Id = attackerOlder1, TenantId = "tenant-b", Title = "Tenant B older 1", Status = "Published" },
+                new Law2UniquenessItemEntity { Id = attackerOlder2, TenantId = "tenant-b", Title = "Tenant B older 2", Status = "Published" },
+                new Law2UniquenessItemEntity { Id = victimRow, TenantId = "tenant-a", Title = "Offer-k3x9", Status = "Published" });
+            await db.SaveChangesAsync();
+        }
+
+        FlowEntityRowSnapshot ownerSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            victimRow.ToString("D"),
+            resourceFamilyHint: "items");
+
+        string safePagedBody = $$"""
+            {
+              "isSuccess": true,
+              "data": [
+                {"id": "{{attackerOlder1:D}}", "title": "Tenant B older 1"},
+                {"id": "{{attackerOlder2:D}}", "title": "Tenant B older 2"}
+              ]
+            }
+            """;
+
+        IReadOnlyDictionary<string, FlowEntityRowSnapshot> elementSnapshots = await FlowDataStateOracle
+            .CaptureReturnedCollectionElementSnapshotsAsync(
+                provider,
+                safePagedBody,
+                resourceFamilyHint: "items",
+                ownerSnapshot: ownerSnapshot,
+                targetEntityId: victimRow.ToString("D"));
+
+        elementSnapshots.Should().HaveCount(2);
+
+        FlowLawEvaluationResult result = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: safePagedBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: victimRow.ToString("D"),
+            requestQueryOrRouteEcho: victimRow.ToString("D"),
+            attackerKnownEntityIds: OwnIds,
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false,
+            returnedElementSnapshots: elementSnapshots);
+
+        result.Verdict.Should().Be("Pass");
+        result.Reason.Should().Be("AllReturnedRowsVerifiedAttackerTenant");
+        result.InferenceSource.Should().Be(SecurityFlowInferenceSources.EfModelAndSql);
+    }
+
+    [Fact]
+    public async Task A1_DeclaredSharedTenantResource_ForeignTenantRows_NeverEmitsFail()
+    {
+        await using SqliteConnection connection = new("Data Source=:memory:");
+        await connection.OpenAsync();
+
+        ServiceCollection services = new();
+        services.AddSingleton(connection);
+        services.AddDbContext<Law2UniquenessTestDbContext>(opt => opt.UseSqlite(connection));
+        await using ServiceProvider provider = services.BuildServiceProvider();
+
+        Guid foreignRow = Guid.Parse("30000000-0000-4000-8000-000000000001");
+        Guid victimRow = Guid.Parse("30000000-0000-4000-8000-000000000002");
+
+        using (IServiceScope seedScope = provider.CreateScope())
+        {
+            Law2UniquenessTestDbContext db = seedScope.ServiceProvider.GetRequiredService<Law2UniquenessTestDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.Items.AddRange(
+                new Law2UniquenessItemEntity { Id = foreignRow, TenantId = "tenant-other", Title = "Shared notice", Status = "Published" },
+                new Law2UniquenessItemEntity { Id = victimRow, TenantId = "tenant-a", Title = "Offer-k3x9", Status = "Published" });
+            await db.SaveChangesAsync();
+        }
+
+        FlowEntityRowSnapshot ownerSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            victimRow.ToString("D"),
+            resourceFamilyHint: "items");
+
+        string sharedBody = $$"""{"isSuccess":true,"data":[{"id":"{{foreignRow:D}}","title":"Shared notice"}]}""";
+
+        IReadOnlyDictionary<string, FlowEntityRowSnapshot> elementSnapshots = await FlowDataStateOracle
+            .CaptureReturnedCollectionElementSnapshotsAsync(
+                provider,
+                sharedBody,
+                resourceFamilyHint: "items",
+                ownerSnapshot: ownerSnapshot,
+                targetEntityId: victimRow.ToString("D"));
+
+        FlowLawEvaluationResult result = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: sharedBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: victimRow.ToString("D"),
+            requestQueryOrRouteEcho: victimRow.ToString("D"),
+            attackerKnownEntityIds: OwnIds,
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false,
+            returnedElementSnapshots: elementSnapshots,
+            isDeclaredSharedTenantResource: true);
+
+        result.Verdict.Should().NotBe("ConfirmedFail");
+        result.Verdict.Should().NotBe("SuspectedFail");
+        result.Verdict.Should().Be("Pass");
+        result.Reason.Should().Be("DeclaredSharedTenantResource");
+        result.InferenceSource.Should().Be(SecurityFlowInferenceSources.DeclaredRequirement);
+    }
+
+    [Fact]
+    public async Task A1_RenamedTenantColumn_DataDrivenDbLookup_StillCatchesForeignTenantRowDisclosed()
+    {
+        await using SqliteConnection connection = new("Data Source=:memory:");
+        await connection.OpenAsync();
+
+        ServiceCollection services = new();
+        services.AddSingleton(connection);
+        services.AddDbContext<RenamedTenantColTestDbContext>(opt => opt.UseSqlite(connection));
+        await using ServiceProvider provider = services.BuildServiceProvider();
+
+        Guid foreignRow = Guid.Parse("40000000-0000-4000-8000-000000000001");
+        Guid victimRow = Guid.Parse("40000000-0000-4000-8000-000000000002");
+
+        using (IServiceScope seedScope = provider.CreateScope())
+        {
+            RenamedTenantColTestDbContext db = seedScope.ServiceProvider.GetRequiredService<RenamedTenantColTestDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.Notices.AddRange(
+                new RenamedTenantColNoticeEntity { Id = foreignRow, ScopeBucket = "tenant-other", Title = "Older foreign" },
+                new RenamedTenantColNoticeEntity { Id = victimRow, ScopeBucket = "tenant-a", Title = "Offer-k3x9" });
+            await db.SaveChangesAsync();
+        }
+
+        FlowEntityRowSnapshot ownerSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            victimRow.ToString("D"),
+            resourceFamilyHint: "notices");
+        ownerSnapshot.Found.Should().BeTrue();
+        ownerSnapshot.ColumnValues.Should().ContainKey("col_o_d91c");
+        ownerSnapshot.ColumnValues["col_o_d91c"].Should().Be("tenant-a");
+
+        string pagedBody = $$"""{"isSuccess":true,"data":[{"id":"{{foreignRow:D}}","title":"Older foreign"}]}""";
+
+        IReadOnlyDictionary<string, FlowEntityRowSnapshot> elementSnapshots = await FlowDataStateOracle
+            .CaptureReturnedCollectionElementSnapshotsAsync(
+                provider,
+                pagedBody,
+                resourceFamilyHint: "notices",
+                ownerSnapshot: ownerSnapshot,
+                targetEntityId: victimRow.ToString("D"));
+
+        elementSnapshots.Should().ContainKey(foreignRow.ToString("D"));
+
+        FlowLawEvaluationResult result = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: pagedBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: victimRow.ToString("D"),
+            requestQueryOrRouteEcho: victimRow.ToString("D"),
+            attackerKnownEntityIds: OwnIds,
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false,
+            returnedElementSnapshots: elementSnapshots);
+
+        result.Verdict.Should().Be("ConfirmedFail");
+        result.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
+        result.Reason.Should().Be("ForeignTenantRowDisclosed");
+        result.InferenceSource.Should().Be(SecurityFlowInferenceSources.EfModelAndSql);
+    }
+
+    [Fact]
+    public async Task A1_TenantlessGlobalLookupTable_NeverEmitsForeignTenantRowDisclosed()
+    {
+        await using SqliteConnection connection = new("Data Source=:memory:");
+        await connection.OpenAsync();
+
+        ServiceCollection services = new();
+        services.AddSingleton(connection);
+        services.AddDbContext<GlobalLookupTestDbContext>(opt => opt.UseSqlite(connection));
+        await using ServiceProvider provider = services.BuildServiceProvider();
+
+        Guid usdId = Guid.Parse("50000000-0000-4000-8000-000000000001");
+        Guid vndId = Guid.Parse("50000000-0000-4000-8000-000000000002");
+
+        using (IServiceScope seedScope = provider.CreateScope())
+        {
+            GlobalLookupTestDbContext db = seedScope.ServiceProvider.GetRequiredService<GlobalLookupTestDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.GlobalCurrencies.AddRange(
+                new GlobalCurrencyEntity { Id = usdId, Code = "USD", Name = "US Dollar" },
+                new GlobalCurrencyEntity { Id = vndId, Code = "VND", Name = "Vietnamese Dong" });
+            await db.SaveChangesAsync();
+        }
+
+        FlowEntityRowSnapshot ownerSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            vndId.ToString("D"),
+            resourceFamilyHint: "currencies");
+        ownerSnapshot.Found.Should().BeTrue();
+
+        string listBody = $$"""{"isSuccess":true,"data":[{"id":"{{usdId:D}}","code":"USD","name":"US Dollar"}]}""";
+
+        IReadOnlyDictionary<string, FlowEntityRowSnapshot> elementSnapshots = await FlowDataStateOracle
+            .CaptureReturnedCollectionElementSnapshotsAsync(
+                provider,
+                listBody,
+                resourceFamilyHint: "currencies",
+                ownerSnapshot: ownerSnapshot,
+                targetEntityId: vndId.ToString("D"));
+
+        elementSnapshots.Should().ContainKey(usdId.ToString("D"));
+
+        FlowLawEvaluationResult result = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: listBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: vndId.ToString("D"),
+            requestQueryOrRouteEcho: vndId.ToString("D"),
+            attackerKnownEntityIds: OwnIds,
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false,
+            returnedElementSnapshots: elementSnapshots);
+
+        result.Verdict.Should().NotBe("ConfirmedFail");
+        result.Verdict.Should().NotBe("SuspectedFail");
+        result.Verdict.Should().NotBe("Pass");
+        result.Verdict.Should().Be("NotEvaluated");
+        result.Reason.Should().Be("VictimPresenceUnprovable");
     }
 
     [Fact]
@@ -721,6 +1113,44 @@ public sealed class Law2FixedRegressionTableTests
     public sealed class Law2UniquenessTestDbContext(DbContextOptions<Law2UniquenessTestDbContext> options) : DbContext(options)
     {
         public DbSet<Law2UniquenessItemEntity> Items => Set<Law2UniquenessItemEntity>();
+    }
+
+    public sealed class RenamedTenantColNoticeEntity
+    {
+        public Guid Id { get; set; }
+
+        public string ScopeBucket { get; set; } = string.Empty;
+
+        public string Title { get; set; } = string.Empty;
+    }
+
+    public sealed class RenamedTenantColTestDbContext(DbContextOptions<RenamedTenantColTestDbContext> options) : DbContext(options)
+    {
+        public DbSet<RenamedTenantColNoticeEntity> Notices => Set<RenamedTenantColNoticeEntity>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<RenamedTenantColNoticeEntity>(entity =>
+            {
+                entity.ToTable("Notices");
+                entity.HasKey(static e => e.Id);
+                entity.Property(static e => e.ScopeBucket).HasColumnName("col_o_d91c");
+            });
+        }
+    }
+
+    public sealed class GlobalCurrencyEntity
+    {
+        public Guid Id { get; set; }
+
+        public string Code { get; set; } = string.Empty;
+
+        public string Name { get; set; } = string.Empty;
+    }
+
+    public sealed class GlobalLookupTestDbContext(DbContextOptions<GlobalLookupTestDbContext> options) : DbContext(options)
+    {
+        public DbSet<GlobalCurrencyEntity> GlobalCurrencies => Set<GlobalCurrencyEntity>();
     }
 
     private const string NoHyphenSigningSecret = "Law2Regression-NoHyphen-Secret-Key-At-Least-32-Bytes-Long!";

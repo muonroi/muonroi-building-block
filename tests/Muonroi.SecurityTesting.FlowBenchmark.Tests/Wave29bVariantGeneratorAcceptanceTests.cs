@@ -73,6 +73,7 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
         List<string> falsePassDetails = [];
         List<string> missingNotEvaluatedReasons = [];
         List<string> envelopeLeaks = [];
+        List<MissedReachableGapRecord> allMissedReachableGaps = [];
         List<object> perSeedSummaries = [];
 
         foreach (ulong seed in seeds)
@@ -105,6 +106,7 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             falseCriticalDetails.AddRange(eval.FalseCriticals);
             falsePassDetails.AddRange(eval.FalsePasses);
             missingNotEvaluatedReasons.AddRange(eval.MissingNotEvaluatedReasons);
+            allMissedReachableGaps.AddRange(eval.MissedReachableGaps);
 
             int seedPassCount = 0;
             int seedNotEvaluatedCount = 0;
@@ -175,7 +177,8 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 notEvaluatedCount = seedNotEvaluatedCount,
                 falseCriticals = eval.FalseCriticals.Count,
                 falsePasses = eval.FalsePasses.Count,
-                missingNotEvaluatedReasons = eval.MissingNotEvaluatedReasons.Count
+                missingNotEvaluatedReasons = eval.MissingNotEvaluatedReasons.Count,
+                missedReachableGaps = eval.MissedReachableGaps.Count
             });
         }
 
@@ -183,7 +186,7 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
 
         // Emit formatted per-chain recall report (including separate Reachable vs Blocked metrics and C5_Declared vs C5_Undeclared).
         StringBuilder table = new();
-        table.AppendLine($"=== Wave 29j Z1-Z6 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
+        table.AppendLine($"=== Wave 29k A1-A5 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
         table.AppendLine("Chain         | Injected | Detected | Recall  | Blocked | ReachInj | ReachRecall");
         table.AppendLine("--------------+----------+----------+---------+---------+----------+------------");
         foreach (string bucket in AllTrackedBuckets)
@@ -203,6 +206,15 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
         table.AppendLine($"Pass By Chain:   {string.Join(", ", passByChain.Select(static kv => $"{kv.Key}={kv.Value}"))}");
         table.AppendLine($"NotEval NoReason:{missingNotEvaluatedReasons.Count}");
         table.AppendLine($"Envelope Leaks:  {envelopeLeaks.Count}");
+        if (allMissedReachableGaps.Count > 0)
+        {
+            table.AppendLine($"Missed Reachable Gaps ({allMissedReachableGaps.Count}):");
+            foreach (MissedReachableGapRecord gap in allMissedReachableGaps)
+            {
+                table.AppendLine($"  - {gap.Seed} | {gap.ChainType} | {gap.EndpointPattern} | {gap.TargetPersona} | [{string.Join(", ", gap.OracleOutcomes)}]");
+            }
+        }
+
         output.WriteLine(table.ToString());
 
         if (!string.IsNullOrWhiteSpace(reportDir))
@@ -243,6 +255,8 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 falseCriticalDetails,
                 falsePassDetails,
                 missingNotEvaluatedReasons,
+                missedReachableGapsCount = allMissedReachableGaps.Count,
+                missedReachableGaps = allMissedReachableGaps,
                 seeds = perSeedSummaries
             };
             File.WriteAllText(summaryPath, JsonSerializer.Serialize(summaryPayload, SummaryJsonOptions));
@@ -531,6 +545,7 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
         List<string> falseCriticals = [];
         List<string> falsePasses = [];
         List<string> missingNotEvaluatedReasons = [];
+        List<MissedReachableGapRecord> missedReachableGaps = [];
 
         FlowBenchmarkVariantProfile profile = manifest.Profile;
 
@@ -635,6 +650,28 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             }
 
             bool detected = result.Findings.Any(f => MatchesFindingToEntry(f, entry, profile));
+            if (!isBlocked && !detected)
+            {
+                List<string> oracleOutcomes = result.OracleVerifications
+                    .Where(rec => MatchesOracleToEntry(rec, entry))
+                    .Select(static rec => $"{rec.Outcome}:{rec.Reason}({rec.Persona})")
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+                if (oracleOutcomes.Count == 0)
+                {
+                    oracleOutcomes.Add("<no-oracle-record>");
+                }
+
+                missedReachableGaps.Add(new MissedReachableGapRecord(
+                    Seed: $"0x{seed:X16}",
+                    ChainType: entry.ChainType,
+                    EndpointPattern: entry.EndpointPattern,
+                    TargetPersona: entry.TargetPersona,
+                    GuardName: entry.GuardName,
+                    ExpectedCwe: entry.ExpectedCwe,
+                    OracleOutcomes: oracleOutcomes));
+            }
+
             string topBucket = entry.ChainType.StartsWith("C8", StringComparison.OrdinalIgnoreCase)
                 ? "C8"
                 : entry.ChainType;
@@ -721,7 +758,7 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             }
         }
 
-        return new SeedEvaluationOutcome(falseCriticals, falsePasses, missingNotEvaluatedReasons);
+        return new SeedEvaluationOutcome(falseCriticals, falsePasses, missingNotEvaluatedReasons, missedReachableGaps);
     }
 
     private static string ExtractChainBucket(string? details)
@@ -915,10 +952,20 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
         public int ReachableInjected => Math.Max(0, Injected - Blocked);
     }
 
+    private sealed record MissedReachableGapRecord(
+        string Seed,
+        string ChainType,
+        string EndpointPattern,
+        string TargetPersona,
+        string GuardName,
+        string ExpectedCwe,
+        IReadOnlyList<string> OracleOutcomes);
+
     private sealed record SeedEvaluationOutcome(
         List<string> FalseCriticals,
         List<string> FalsePasses,
-        List<string> MissingNotEvaluatedReasons);
+        List<string> MissingNotEvaluatedReasons,
+        List<MissedReachableGapRecord> MissedReachableGaps);
 
     private sealed class EnvelopeIdLeakAuditHandler
     {
