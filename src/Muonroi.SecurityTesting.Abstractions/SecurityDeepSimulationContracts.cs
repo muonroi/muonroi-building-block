@@ -104,6 +104,75 @@ public sealed record SecondOrderCanaryEntry(
     string? ResourceId = null);
 
 /// <summary>
+/// Per-chain-type execution and oracle verdict breakdown for multi-step flow simulation.
+/// </summary>
+/// <param name="ChainType">Canonical chain type identifier (for example <c>C1</c>, <c>C2</c>, <c>C3</c>, <c>C4</c>, <c>C5</c>, <c>C6</c>, or <c>C7</c>).</param>
+/// <param name="Attempted">Number of chains of this type attempted.</param>
+/// <param name="Completed">Number of chains that completed their planned step sequence.</param>
+/// <param name="Evaluated">Number of chains that reached an actionable security oracle verdict.</param>
+/// <param name="Pass">Number of evaluated chains that passed the security invariant.</param>
+/// <param name="Fail">Number of evaluated chains that violated the security invariant.</param>
+/// <param name="NotEvaluated">Number of chains whose oracle verdict was inconclusive / not evaluated.</param>
+/// <param name="BudgetExhausted">Number of chains skipped or truncated because the request or time budget was exhausted.</param>
+/// <param name="SkipReason">Optional diagnostic reason when the chain type was skipped.</param>
+public sealed record FlowChainTypeStats(
+    string ChainType,
+    int Attempted,
+    int Completed,
+    int Evaluated,
+    int Pass,
+    int Fail,
+    int NotEvaluated,
+    int BudgetExhausted,
+    string? SkipReason = null);
+
+/// <summary>
+/// Summary of an endpoint's inferred functional archetype and resource family classification.
+/// </summary>
+/// <param name="EndpointId">Canonical endpoint identifier (for example <c>POST /api/v1/orders</c>).</param>
+/// <param name="HttpMethod">HTTP verb.</param>
+/// <param name="RouteTemplate">Normalized route template.</param>
+/// <param name="Archetype">Assigned <see cref="SecurityEndpointArchetype"/> name.</param>
+/// <param name="ResourceFamily">Normalized resource family name.</param>
+/// <param name="ClassificationSource">Origin of classification (for example <c>StaticRouteAndVerb</c> or <c>SqlStatusReclassified</c>).</param>
+public sealed record EndpointArchetypeSummaryRecord(
+    string EndpointId,
+    string HttpMethod,
+    string RouteTemplate,
+    string Archetype,
+    string ResourceFamily,
+    string ClassificationSource);
+
+/// <summary>
+/// Well-known <c>ISecurityTestHostContext.Properties</c> keys shared between Enterprise options/plugins
+/// and OSS deep-simulation modules without introducing a commercial reference in OSS packages.
+/// </summary>
+public static class SimulationPropertyKeys
+{
+    /// <summary>
+    /// Host context property key publishing typed seeded resource identifiers
+    /// (<c>IReadOnlyDictionary&lt;string, IReadOnlyList&lt;string&gt;&gt;</c> mapping resource family to IDs).
+    /// </summary>
+    public const string SeededResourceIds = "Muonroi.SecurityTesting.SeededResourceIds";
+
+    /// <summary>
+    /// Host context property key publishing per-endpoint owner-baseline JSON payload overrides
+    /// (<c>IReadOnlyDictionary&lt;string, string&gt;</c> mapping <c>EndpointId -&gt; JSON body</c>).
+    /// </summary>
+    public const string OwnerBaselinePayloadOverrides = "Muonroi.SecurityTesting.OwnerBaselinePayloadOverrides";
+
+    /// <summary>
+    /// Host context property key publishing endpoint identifiers that already succeeded at valid owner baseline.
+    /// </summary>
+    public const string OwnerBaselineSucceededRoutes = "Muonroi.SecurityTesting.OwnerBaselineSucceededRoutes";
+
+    /// <summary>
+    /// Host context property key publishing endpoint identifiers that already failed with HTTP 5xx at valid owner baseline.
+    /// </summary>
+    public const string OwnerBaselineFailed5xxRoutes = "Muonroi.SecurityTesting.OwnerBaselineFailed5xxRoutes";
+}
+
+/// <summary>
 /// Execution summary returned by an <see cref="ISecurityDeepSimulationModule"/>.
 /// </summary>
 public sealed class SecurityDeepSimulationModuleResult
@@ -114,6 +183,15 @@ public sealed class SecurityDeepSimulationModuleResult
     /// <summary>Gets or sets the number of multi-step flow chains executed.</summary>
     public int FlowChainsExecuted { get; init; }
 
+    /// <summary>Gets or sets the number of multi-step flow chains attempted (including chains skipped or blocked at setup).</summary>
+    public int FlowChainsAttempted { get; init; }
+
+    /// <summary>Gets or sets the number of multi-step flow chains that completed their full planned step sequence.</summary>
+    public int FlowChainsCompleted { get; init; }
+
+    /// <summary>Gets or sets the number of multi-step flow chains that reached an actionable security oracle evaluation.</summary>
+    public int FlowChainsEvaluated { get; init; }
+
     /// <summary>Gets or sets the number of individual HTTP/runtime probes executed.</summary>
     public int ProbesExecuted { get; init; }
 
@@ -122,6 +200,20 @@ public sealed class SecurityDeepSimulationModuleResult
 
     /// <summary>Gets or sets structured execution records for gRPC, event consumer, background job, and SignalR surfaces.</summary>
     public IReadOnlyList<SecurityAsyncSurfaceRecord> SurfaceRecords { get; init; } = [];
+
+    /// <summary>Gets or sets structured oracle verification records emitted by the simulation module.</summary>
+    public IReadOnlyList<SecurityOracleVerificationRecord> OracleVerifications { get; init; } = [];
+
+    /// <summary>Gets or sets per-chain-type execution and verdict statistics for multi-step flow chains.</summary>
+    public IReadOnlyDictionary<string, FlowChainTypeStats> FlowChainsByType { get; init; } =
+        new Dictionary<string, FlowChainTypeStats>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gets or sets the count of resource-flow graph edges grouped by inference source (<c>Explicit</c>, <c>Name</c>, <c>Sql</c>, <c>Runtime</c>).</summary>
+    public IReadOnlyDictionary<string, int> FlowGraphEdgesBySource { get; init; } =
+        new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gets or sets the endpoint archetype classification summary produced for the audited API graph.</summary>
+    public IReadOnlyList<EndpointArchetypeSummaryRecord> EndpointArchetypeSummary { get; init; } = [];
 }
 
 /// <summary>

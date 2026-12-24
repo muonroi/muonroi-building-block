@@ -5,6 +5,7 @@ using Muonroi.SecurityTesting.Enterprise.Iast.Probes;
 using Muonroi.SecurityTesting.Enterprise.License;
 using Muonroi.SecurityTesting.Enterprise.Options;
 using Muonroi.SecurityTesting.Enterprise.Scenarios;
+using Muonroi.SecurityTesting.Mesh;
 
 namespace Muonroi.SecurityTesting.Enterprise;
 
@@ -98,6 +99,9 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         // Ensure the global EF Core DiagnosticListener bridge is active even if DbContexts were registered without explicit interceptor wiring.
         using EfDiagnosticTaintBridge diagnosticBridge = new(_dbInterceptor);
 
+        EnterpriseSecurityAuditOptions cfg = _options.Value;
+        PublishSimulationConfigurationProperties(hostContext, cfg);
+
         StatefulCrudAttackRunSummary summary = await _attackRunner.RunAsync(
             hostContext,
             graph,
@@ -111,7 +115,6 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         int iastProbesExecuted = summary.IastProbesExecuted;
         int businessLogicProbesExecuted = 0;
 
-        EnterpriseSecurityAuditOptions cfg = _options.Value;
         if (cfg.EnableBusinessLogicScenarioPacks || cfg.EnableExtendedIastSinkProbes)
         {
             ISecurityAuthAdapter activeAuthAdapter = _attackRunner.ResolveActiveAuthAdapter(hostContext);
@@ -174,7 +177,12 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             }
         }
 
-        List<MSecurityFinding> deduplicatedFindings = DeduplicateFindings(allFindings);
+        List<MSecurityFinding> consolidatedFindings = ConsolidateSharedCatalogFindings(
+            allFindings,
+            graph,
+            hostContext.Services,
+            _logger);
+        List<MSecurityFinding> deduplicatedFindings = DeduplicateFindings(consolidatedFindings);
 
         string? evidencePackPath = null;
         string? evidencePackSha256 = null;
@@ -292,6 +300,526 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             exportResult.EvidencePackSha256);
 
         return (exportResult.EvidencePackFilePath, exportResult.EvidencePackSha256);
+    }
+
+    private static void PublishSimulationConfigurationProperties(
+        ISecurityTestHostContext hostContext,
+        EnterpriseSecurityAuditOptions cfg)
+    {
+        if (cfg.SeededResourceIds.Count > 0)
+        {
+            Dictionary<string, IReadOnlyList<string>> mergedSeeded = new(StringComparer.OrdinalIgnoreCase);
+
+            if (hostContext.Properties.TryGetValue(SimulationPropertyKeys.SeededResourceIds, out object? existingSeeded)
+                && existingSeeded is IReadOnlyDictionary<string, IReadOnlyList<string>> existingSeededDict)
+            {
+                foreach (KeyValuePair<string, IReadOnlyList<string>> entry in existingSeededDict)
+                {
+                    if (!string.IsNullOrWhiteSpace(entry.Key) && entry.Value is { Count: > 0 })
+                    {
+                        mergedSeeded[entry.Key.Trim()] = [.. entry.Value];
+                    }
+                }
+            }
+
+            foreach (KeyValuePair<string, IReadOnlyList<string>> entry in cfg.SeededResourceIds)
+            {
+                if (string.IsNullOrWhiteSpace(entry.Key) || entry.Value is null || entry.Value.Count == 0)
+                {
+                    continue;
+                }
+
+                string key = entry.Key.Trim();
+                List<string> combined = mergedSeeded.TryGetValue(key, out IReadOnlyList<string>? prev)
+                    ? [.. prev]
+                    : [];
+
+                foreach (string id in entry.Value)
+                {
+                    if (!string.IsNullOrWhiteSpace(id) && !combined.Contains(id.Trim(), StringComparer.OrdinalIgnoreCase))
+                    {
+                        combined.Add(id.Trim());
+                    }
+                }
+
+                if (combined.Count > 0)
+                {
+                    mergedSeeded[key] = combined.AsReadOnly();
+                }
+            }
+
+            if (mergedSeeded.Count > 0)
+            {
+                hostContext.Properties[SimulationPropertyKeys.SeededResourceIds] = mergedSeeded;
+            }
+        }
+
+        if (cfg.OwnerBaselinePayloadOverrides.Count > 0)
+        {
+            Dictionary<string, string> mergedOverrides = new(StringComparer.OrdinalIgnoreCase);
+
+            if (hostContext.Properties.TryGetValue(SimulationPropertyKeys.OwnerBaselinePayloadOverrides, out object? existingOverrides)
+                && existingOverrides is IReadOnlyDictionary<string, string> existingOverridesDict)
+            {
+                foreach (KeyValuePair<string, string> entry in existingOverridesDict)
+                {
+                    if (!string.IsNullOrWhiteSpace(entry.Key) && !string.IsNullOrWhiteSpace(entry.Value))
+                    {
+                        mergedOverrides[entry.Key.Trim()] = entry.Value;
+                    }
+                }
+            }
+
+            foreach (KeyValuePair<string, string> entry in cfg.OwnerBaselinePayloadOverrides)
+            {
+                if (!string.IsNullOrWhiteSpace(entry.Key) && !string.IsNullOrWhiteSpace(entry.Value))
+                {
+                    mergedOverrides[entry.Key.Trim()] = entry.Value;
+                }
+            }
+
+            if (mergedOverrides.Count > 0)
+            {
+                hostContext.Properties[SimulationPropertyKeys.OwnerBaselinePayloadOverrides] = mergedOverrides;
+            }
+        }
+    }
+
+    private static readonly HashSet<string> TenantScopePropertyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "TenantId",
+        "OrganizationId",
+        "SiteId",
+        "CompanyId",
+        "tenant_id",
+        "organization_id",
+        "site_id",
+        "company_id"
+    };
+
+    /// <summary>
+    /// Inspects host and active mesh peer EF Core models to determine whether the entity type matching
+    /// <paramref name="routeTemplate"/> exists in the EF model and defines no tenant-scoping column
+    /// (<c>TenantId</c>, <c>OrganizationId</c>, <c>SiteId</c>, or <c>CompanyId</c>), indicating a shared global catalog entity.
+    /// </summary>
+    internal static bool IsSharedCatalogEntityWithoutTenantId(
+        IServiceProvider hostServices,
+        string? routeTemplate,
+        string? targetEntityId,
+        IMLog? logger = null)
+    {
+        if (hostServices is null || string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return false;
+        }
+
+        _ = targetEntityId;
+        List<string> candidateTokens = ExtractSharedCatalogRouteTokens(routeTemplate);
+        if (candidateTokens.Count == 0)
+        {
+            return false;
+        }
+
+        List<IServiceProvider> providers = [hostServices];
+        try
+        {
+            SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
+            if (meshHost is not null)
+            {
+                foreach (IServiceProvider peerProvider in meshHost.PeerServiceProviders.Values)
+                {
+                    if (!providers.Any(existing => ReferenceEquals(existing, peerProvider)))
+                    {
+                        providers.Add(peerProvider);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[EnterpriseSecuritySuitePlugin] Unable to inspect SecurityMeshHost peer service providers for shared-catalog entity check: {Message}",
+                ex.Message);
+        }
+
+        int bestScore = 0;
+        bool bestHasTenantColumn = false;
+
+        foreach (IServiceProvider provider in providers)
+        {
+            IServiceScope? scope = null;
+            try
+            {
+                IServiceScopeFactory? scopeFactory = provider.GetService<IServiceScopeFactory>();
+                scope = scopeFactory?.CreateScope();
+                IServiceProvider scopedServices = scope?.ServiceProvider ?? provider;
+
+                IReadOnlyList<DbContext> contexts = EndpointPayloadSynthesizer.ResolveScopedDbContexts(scopedServices);
+                foreach (DbContext db in contexts)
+                {
+                    IEnumerable<IEntityType> entityTypes;
+                    try
+                    {
+                        entityTypes = db.Model.GetEntityTypes();
+                    }
+                    catch (Exception ex)
+                    {
+                        logger?.Debug(
+                            "[EnterpriseSecuritySuitePlugin] Unable to inspect EF Core model on '{DbContextType}': {Message}",
+                            db.GetType().FullName,
+                            ex.Message);
+                        continue;
+                    }
+
+                    foreach (IEntityType entityType in entityTypes)
+                    {
+                        int score = ScoreEntityTypeForSharedCatalogRoute(entityType, candidateTokens);
+                        if (score <= 0)
+                        {
+                            continue;
+                        }
+
+                        bool hasTenantProp = EntityTypeHasTenantScopeProperty(entityType);
+                        if (score > bestScore || (score == bestScore && hasTenantProp))
+                        {
+                            bestScore = score;
+                            bestHasTenantColumn = hasTenantProp;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                logger?.Debug(
+                    "[EnterpriseSecuritySuitePlugin] Error inspecting DbContext models during shared-catalog entity check for route '{Route}': {Message}",
+                    routeTemplate,
+                    ex.Message);
+            }
+            finally
+            {
+                scope?.Dispose();
+            }
+        }
+
+        return bestScore > 0 && !bestHasTenantColumn;
+    }
+
+    internal static List<MSecurityFinding> ConsolidateSharedCatalogFindings(
+        IReadOnlyList<MSecurityFinding> findings,
+        MApiSecurityGraph graph,
+        IServiceProvider hostServices,
+        IMLog? logger = null)
+    {
+        if (findings.Count <= 1)
+        {
+            return [.. findings];
+        }
+
+        Dictionary<string, MApiSecurityEndpointNode> endpointsById = new(StringComparer.OrdinalIgnoreCase);
+        foreach (MApiSecurityEndpointNode ep in graph.Endpoints)
+        {
+            if (!string.IsNullOrWhiteSpace(ep.EndpointId))
+            {
+                endpointsById[ep.EndpointId] = ep;
+            }
+        }
+
+        HashSet<string> endpointsToConsolidate = new(StringComparer.OrdinalIgnoreCase);
+        foreach (IGrouping<string, MSecurityFinding> group in findings
+            .Where(static f => !string.IsNullOrWhiteSpace(f.EndpointId))
+            .GroupBy(static f => f.EndpointId ?? string.Empty, StringComparer.OrdinalIgnoreCase))
+        {
+            bool hasMsec103 = group.Any(static f => string.Equals(f.RuleId, MSecurityRuleIds.MSEC103, StringComparison.OrdinalIgnoreCase));
+            bool hasMsec202 = group.Any(static f => string.Equals(f.RuleId, MSecurityRuleIds.MSEC202, StringComparison.OrdinalIgnoreCase));
+            if (!hasMsec103 || !hasMsec202)
+            {
+                continue;
+            }
+
+            string endpointId = group.Key;
+            string? routeTemplate = endpointsById.TryGetValue(endpointId, out MApiSecurityEndpointNode? epNode)
+                ? epNode.Transport.RouteTemplate
+                : ExtractRouteFromEndpointId(endpointId);
+            string? targetEntityId = group
+                .Select(static f => ExtractTargetEntityIdFromEvidence(f.Evidence))
+                .FirstOrDefault(static id => !string.IsNullOrWhiteSpace(id));
+
+            if (IsSharedCatalogEntityWithoutTenantId(hostServices, routeTemplate, targetEntityId, logger))
+            {
+                endpointsToConsolidate.Add(endpointId);
+            }
+        }
+
+        if (endpointsToConsolidate.Count == 0)
+        {
+            return [.. findings];
+        }
+
+        List<MSecurityFinding> result = [];
+        HashSet<string> emittedConsolidatedEndpoints = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (MSecurityFinding finding in findings)
+        {
+            string endpointId = finding.EndpointId ?? string.Empty;
+            bool isTargetRule = string.Equals(finding.RuleId, MSecurityRuleIds.MSEC103, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(finding.RuleId, MSecurityRuleIds.MSEC202, StringComparison.OrdinalIgnoreCase);
+
+            if (!isTargetRule || !endpointsToConsolidate.Contains(endpointId))
+            {
+                result.Add(finding);
+                continue;
+            }
+
+            if (!emittedConsolidatedEndpoints.Add(endpointId))
+            {
+                continue;
+            }
+
+            List<MSecurityFinding> endpointMsec103 =
+            [
+                .. findings.Where(f =>
+                    string.Equals(f.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(f.RuleId, MSecurityRuleIds.MSEC103, StringComparison.OrdinalIgnoreCase))
+            ];
+            List<MSecurityFinding> endpointMsec202 =
+            [
+                .. findings.Where(f =>
+                    string.Equals(f.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(f.RuleId, MSecurityRuleIds.MSEC202, StringComparison.OrdinalIgnoreCase))
+            ];
+
+            MSecurityFinding primary202 = endpointMsec202
+                .OrderByDescending(static f => f.Severity)
+                .First();
+            MSecuritySeverity highestSeverity = endpointMsec202
+                .Concat(endpointMsec103)
+                .Max(static f => f.Severity);
+
+            string crossTenantSummary = string.Join(
+                " | ",
+                endpointMsec103.Select(static f => string.IsNullOrWhiteSpace(f.Evidence) ? f.Message : f.Evidence));
+            string consolidatedEvidence = string.IsNullOrWhiteSpace(primary202.Evidence)
+                ? $"ConsolidatedFrom=MSEC103+MSEC202; SharedCatalogEntityWithoutTenantId=True; CrossTenantEvidence=[{crossTenantSummary}]"
+                : $"{primary202.Evidence}; ConsolidatedFrom=MSEC103+MSEC202; SharedCatalogEntityWithoutTenantId=True; CrossTenantEvidence=[{crossTenantSummary}]";
+
+            result.Add(new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC202,
+                Severity = highestSeverity,
+                OwaspApiCategory = primary202.OwaspApiCategory,
+                OwaspTop10Category = primary202.OwaspTop10Category,
+                CweId = primary202.CweId,
+                EndpointId = primary202.EndpointId,
+                LocationType = primary202.LocationType,
+                LocationMember = primary202.LocationMember,
+                Message = $"Missing authorization policy on shared global catalog entity (entity model has no TenantId column) on '{endpointId}': consolidated low-privilege and cross-tenant write findings ({primary202.Message}).",
+                Evidence = consolidatedEvidence,
+                IsRuntimeFinding = primary202.IsRuntimeFinding || endpointMsec103.Any(static f => f.IsRuntimeFinding)
+            });
+        }
+
+        return result;
+    }
+
+    private static bool EntityTypeHasTenantScopeProperty(IEntityType entityType)
+    {
+        foreach (IProperty efProp in entityType.GetProperties())
+        {
+            if (TenantScopePropertyNames.Contains(efProp.Name))
+            {
+                return true;
+            }
+        }
+
+        foreach (PropertyInfo clrProp in entityType.ClrType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (TenantScopePropertyNames.Contains(clrProp.Name))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static List<string> ExtractSharedCatalogRouteTokens(string routeTemplate)
+    {
+        List<string> tokens = [];
+        string[] segments = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        foreach (string seg in segments)
+        {
+            if (seg.StartsWith('{') && seg.EndsWith('}'))
+            {
+                continue;
+            }
+
+            string lower = seg.Trim().ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(lower) ||
+                lower is "api" or "v1" or "v2" or "v3" or "v4" or "administrator" or "admin")
+            {
+                continue;
+            }
+
+            string compact = NormalizeCatalogToken(lower);
+            AddUniqueCatalogToken(tokens, compact);
+            AddUniqueCatalogToken(tokens, SingularizeCatalogToken(compact));
+
+            if (lower.Contains('-', StringComparison.Ordinal) || lower.Contains('_', StringComparison.Ordinal))
+            {
+                string[] parts = lower.Split(['-', '_'], StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 2)
+                {
+                    string tail = NormalizeCatalogToken(parts[^1]);
+                    AddUniqueCatalogToken(tokens, tail);
+                    AddUniqueCatalogToken(tokens, SingularizeCatalogToken(tail));
+                }
+            }
+        }
+
+        return tokens;
+    }
+
+    private static int ScoreEntityTypeForSharedCatalogRoute(IEntityType entityType, IReadOnlyList<string> routeTokens)
+    {
+        string clrRaw = entityType.ClrType.Name;
+        string clrNormalized = NormalizeCatalogToken(StripCommonEntitySuffix(clrRaw));
+        string clrWithoutLeadingM = clrRaw.Length > 2 && clrRaw[0] == 'M' && char.IsUpper(clrRaw[1])
+            ? NormalizeCatalogToken(StripCommonEntitySuffix(clrRaw[1..]))
+            : string.Empty;
+        string tableNormalized = NormalizeCatalogToken(entityType.GetTableName() ?? string.Empty);
+
+        string[] entityForms =
+        [
+            clrNormalized,
+            SingularizeCatalogToken(clrNormalized),
+            clrWithoutLeadingM,
+            SingularizeCatalogToken(clrWithoutLeadingM),
+            tableNormalized,
+            SingularizeCatalogToken(tableNormalized)
+        ];
+
+        int best = 0;
+        for (int i = 0; i < routeTokens.Count; i++)
+        {
+            string token = routeTokens[i];
+            if (token.Length < 3)
+            {
+                continue;
+            }
+
+            foreach (string form in entityForms)
+            {
+                if (string.IsNullOrWhiteSpace(form) || form.Length < 3)
+                {
+                    continue;
+                }
+
+                if (string.Equals(form, token, StringComparison.OrdinalIgnoreCase))
+                {
+                    best = Math.Max(best, 100);
+                }
+                else if (form.EndsWith(token, StringComparison.OrdinalIgnoreCase) ||
+                         token.EndsWith(form, StringComparison.OrdinalIgnoreCase))
+                {
+                    best = Math.Max(best, 70);
+                }
+            }
+        }
+
+        return best;
+    }
+
+    private static string StripCommonEntitySuffix(string clrName)
+    {
+        foreach (string suffix in new[] { "Entity", "Model", "Record", "Table" })
+        {
+            if (clrName.Length > suffix.Length + 2 &&
+                clrName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            {
+                return clrName[..^suffix.Length];
+            }
+        }
+
+        return clrName;
+    }
+
+    private static string NormalizeCatalogToken(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        StringBuilder sb = new(raw.Length);
+        foreach (char c in raw)
+        {
+            if (char.IsLetterOrDigit(c))
+            {
+                sb.Append(char.ToLowerInvariant(c));
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static string SingularizeCatalogToken(string token)
+    {
+        if (string.IsNullOrWhiteSpace(token) || token.Length <= 3)
+        {
+            return token;
+        }
+
+        if (token.EndsWith("ies", StringComparison.OrdinalIgnoreCase) && token.Length > 4)
+        {
+            return token[..^3] + "y";
+        }
+
+        if (token.EndsWith("s", StringComparison.OrdinalIgnoreCase) &&
+            !token.EndsWith("ss", StringComparison.OrdinalIgnoreCase) &&
+            !token.EndsWith("us", StringComparison.OrdinalIgnoreCase))
+        {
+            return token[..^1];
+        }
+
+        return token;
+    }
+
+    private static void AddUniqueCatalogToken(List<string> list, string token)
+    {
+        if (!string.IsNullOrWhiteSpace(token) && !list.Contains(token, StringComparer.OrdinalIgnoreCase))
+        {
+            list.Add(token);
+        }
+    }
+
+    private static string? ExtractRouteFromEndpointId(string endpointId)
+    {
+        int space = endpointId.IndexOf(' ');
+        return space > 0 && space + 1 < endpointId.Length
+            ? endpointId[(space + 1)..].Trim()
+            : endpointId;
+    }
+
+    private static string? ExtractTargetEntityIdFromEvidence(string? evidence)
+    {
+        if (string.IsNullOrWhiteSpace(evidence))
+        {
+            return null;
+        }
+
+        const string marker = "TargetEntityId=";
+        int idx = evidence.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            return null;
+        }
+
+        int start = idx + marker.Length;
+        int end = evidence.IndexOfAny([';', ','], start);
+        string raw = end >= 0 ? evidence[start..end].Trim() : evidence[start..].Trim();
+        return string.IsNullOrWhiteSpace(raw) || string.Equals(raw, "None", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : raw;
     }
 
     private static List<MSecurityFinding> DeduplicateFindings(IEnumerable<MSecurityFinding> rawFindings)

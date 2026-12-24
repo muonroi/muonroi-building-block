@@ -45,11 +45,18 @@ public sealed class FluentValidationBoundaryExtractor
     /// Builds a valid baseline request path and query string (materializing route parameters and valid pagination /
     /// required query parameters) for <paramref name="endpoint"/>.
     /// </summary>
-    internal string BuildBaselineRequestPathAndQuery(MApiSecurityEndpointNode endpoint)
+    internal string BuildBaselineRequestPathAndQuery(
+        MApiSecurityEndpointNode endpoint,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? seededResourceIds = null,
+        IReadOnlyDictionary<string, string>? seededEntityIds = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
 
-        string basePath = MaterializeRouteTemplate(endpoint.Transport.RouteTemplate, endpoint.Transport.Parameters);
+        string basePath = MaterializeRouteTemplate(
+            endpoint.Transport.RouteTemplate,
+            endpoint.Transport.Parameters,
+            seededResourceIds,
+            seededEntityIds);
         Dictionary<string, string> baselineQuery = BuildBaselineQueryParameters(endpoint.Transport.Parameters);
         return AppendQueryString(basePath, baselineQuery);
     }
@@ -762,7 +769,9 @@ public sealed class FluentValidationBoundaryExtractor
 
     private static string MaterializeRouteTemplate(
         string routeTemplate,
-        IReadOnlyList<MApiParameterDescriptor> parameters)
+        IReadOnlyList<MApiParameterDescriptor> parameters,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? seededResourceIds = null,
+        IReadOnlyDictionary<string, string>? seededEntityIds = null)
     {
         Dictionary<string, MApiParameterDescriptor> routeParams = parameters
             .Where(static p => string.Equals(p.Source, "Route", StringComparison.OrdinalIgnoreCase))
@@ -785,20 +794,129 @@ public sealed class FluentValidationBoundaryExtractor
             routeParams.TryGetValue(rawName, out MApiParameterDescriptor? desc);
             string typeName = desc?.TypeName ?? string.Empty;
 
-            if (constraint.Contains("guid", StringComparison.OrdinalIgnoreCase) || IsGuidType(typeName))
-            {
-                return "11111111-1111-1111-1111-111111111111";
-            }
-
             if (constraint.Contains("int", StringComparison.OrdinalIgnoreCase)
                 || constraint.Contains("long", StringComparison.OrdinalIgnoreCase)
                 || IsNumericType(typeName))
             {
+                string? seededNumeric = TryResolveSeededRouteValue(rawName, routeTemplate, seededResourceIds, seededEntityIds, requireGuid: false);
+                if (!string.IsNullOrWhiteSpace(seededNumeric) && long.TryParse(seededNumeric, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+                {
+                    return seededNumeric;
+                }
+
                 return "1";
+            }
+
+            bool isGuidLike = constraint.Contains("guid", StringComparison.OrdinalIgnoreCase)
+                || IsGuidType(typeName)
+                || IsGuidLikeRouteParameterName(rawName);
+
+            if (isGuidLike)
+            {
+                string? seededGuid = TryResolveSeededRouteValue(rawName, routeTemplate, seededResourceIds, seededEntityIds, requireGuid: true);
+                if (!string.IsNullOrWhiteSpace(seededGuid))
+                {
+                    return seededGuid;
+                }
+
+                return "11111111-1111-1111-1111-111111111111";
+            }
+
+            string? seededAny = TryResolveSeededRouteValue(rawName, routeTemplate, seededResourceIds, seededEntityIds, requireGuid: false);
+            if (!string.IsNullOrWhiteSpace(seededAny))
+            {
+                return Uri.EscapeDataString(seededAny);
             }
 
             return "sample-id";
         });
+    }
+
+    internal static bool IsGuidLikeRouteParameterName(string? paramName)
+    {
+        if (string.IsNullOrWhiteSpace(paramName))
+        {
+            return false;
+        }
+
+        string trimmed = paramName.Trim();
+        return string.Equals(trimmed, "id", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "guid", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "uuid", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "identifier", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("_id", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("Guid", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("Uuid", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("Identifier", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? TryResolveSeededRouteValue(
+        string paramName,
+        string routeTemplate,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? seededResourceIds,
+        IReadOnlyDictionary<string, string>? seededEntityIds,
+        bool requireGuid)
+    {
+        bool IsAcceptable(string? candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                return false;
+            }
+
+            return !requireGuid || Guid.TryParse(candidate.Trim(), out _);
+        }
+
+        if (seededEntityIds is not null)
+        {
+            if (seededEntityIds.TryGetValue(paramName, out string? direct) && IsAcceptable(direct))
+            {
+                return direct.Trim();
+            }
+
+            if (seededEntityIds.TryGetValue(routeTemplate, out string? byRoute) && IsAcceptable(byRoute))
+            {
+                return byRoute.Trim();
+            }
+        }
+
+        if (seededResourceIds is not null)
+        {
+            if (seededResourceIds.TryGetValue(paramName, out IReadOnlyList<string>? directList))
+            {
+                string? hit = directList.FirstOrDefault(IsAcceptable);
+                if (!string.IsNullOrWhiteSpace(hit))
+                {
+                    return hit.Trim();
+                }
+            }
+
+            string stem = paramName;
+            foreach (string suffix in new[] { "Identifier", "Guid", "Uuid", "Id", "_id" })
+            {
+                if (stem.Length > suffix.Length && stem.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                {
+                    stem = stem[..^suffix.Length];
+                    break;
+                }
+            }
+
+            foreach ((string key, IReadOnlyList<string> values) in seededResourceIds)
+            {
+                if (string.Equals(key, stem, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(ResourceFlowGraphBuilder.SingularizeResourceName(key), stem, StringComparison.OrdinalIgnoreCase))
+                {
+                    string? hit = values.FirstOrDefault(IsAcceptable);
+                    if (!string.IsNullOrWhiteSpace(hit))
+                    {
+                        return hit.Trim();
+                    }
+                }
+            }
+        }
+
+        return null;
     }
 
     private static Dictionary<string, string> BuildBaselineQueryParameters(

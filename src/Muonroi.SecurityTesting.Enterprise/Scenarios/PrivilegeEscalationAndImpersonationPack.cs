@@ -6,7 +6,9 @@ using Muonroi.SecurityTesting.Enterprise.Auth;
 using Muonroi.SecurityTesting.Enterprise.Execution;
 using Muonroi.SecurityTesting.Enterprise.Iast;
 using Muonroi.SecurityTesting.Enterprise.Options;
+using Muonroi.SecurityTesting.Mesh;
 using Muonroi.SecurityTesting.Options;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Scenarios;
 
@@ -142,17 +144,34 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         "login",
         "logout",
         "signin",
+        "sign-in",
         "signout",
+        "sign-out",
         "refresh",
+        "refresh-token",
+        "refreshtoken",
         "register",
         "signup",
+        "sign-up",
         "forgot-password",
         "reset-password",
         "change-password",
+        "changepassword",
         "verify",
-        "confirm",
-        "2fa",
-        "mfa"
+        "confirm"
+    ];
+
+    private static readonly string[] SelfServiceCompoundPathExclusions =
+    [
+        "two-factor/setup",
+        "two-factor/confirm",
+        "two-factor/disable",
+        "2fa/setup",
+        "2fa/confirm",
+        "2fa/disable",
+        "mfa/setup",
+        "mfa/confirm",
+        "mfa/disable"
     ];
 
     private static readonly string[] UserEntityNames =
@@ -239,17 +258,19 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         MuonroiSecurityTestOptions? securityOptions = context.HostContext.Services.GetService<MuonroiSecurityTestOptions>();
         Dictionary<string, string> ownerBaselinePayloadOverrides = LoadOwnerBaselinePayloadOverrides(context.HostContext, cfg);
         Dictionary<string, string> disposableTargetEntityIds = LoadDisposableTargetEntityIds(context.HostContext);
+        EnterpriseSecurityAuditOptions effectiveSeedOptions = BuildEffectiveSeedOptions(context.HostContext, cfg);
 
         SecurityProbeCaptureContext? captureContext = context.HostContext.Services.GetService<SecurityProbeCaptureContext>();
         DiscoveredIdentityCatalog catalog = await TryDiscoverRealIdentityCatalogAsync(
             context.HostContext.Services,
             cancellationToken).ConfigureAwait(false);
+        PopulateCatalogFromSeededAndOverrides(catalog, effectiveSeedOptions, ownerBaselinePayloadOverrides, _logger);
 
         if (catalog.PrimaryUserId is null || catalog.PrimaryRoleId is null || catalog.PrimaryPermissionId is null)
         {
             await TryHarvestIdentityIdsViaGetAsync(
                 context,
-                cfg,
+                effectiveSeedOptions,
                 catalog,
                 cancellationToken).ConfigureAwait(false);
         }
@@ -260,7 +281,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             context.Graph,
             securityOptions);
 
-        // Order probes so non-destructive create/assign/update endpoints run BEFORE destructive remove/revoke/delete endpoints.
+        // Order probes so non-destructive / child-association endpoints run BEFORE parent-level PATCH and parent DELETE endpoints.
         List<MApiSecurityEndpointNode> orderedEndpoints =
         [
             .. context.Graph.Endpoints
@@ -274,6 +295,11 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
 
             bool isPrivilegeRoute = IsTargetPrivilegeEndpoint(endpoint);
             peerPolicyGaps.TryGetValue(endpoint.EndpointId, out PeerActionPolicyGapInfo? peerGap);
+            string? endpointTestDoubleType = StatefulCrudAttackRunner.TryDetectEndpointTestDouble(
+                endpoint,
+                context.HostContext.Services,
+                _logger);
+            bool handledByTestDouble = !string.IsNullOrWhiteSpace(endpointTestDoubleType);
 
             HttpMethod method = ParsePrivilegeHttpMethod(endpoint.Transport.HttpMethod);
             List<(SecurityPersonaDescriptor Persona, MApiSecurityEndpointNode AuthEndpoint)> probePlan =
@@ -283,14 +309,25 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             List<string> logicalSuccessDetails = [];
             List<string> authBypassEnvelopeErrorDetails = [];
             List<string> rejectedByAuthDetails = [];
+            List<string> explicitOwnershipDenialDetails = [];
             List<string> setupOrValidationBlockedDetails = [];
             List<string> observedSqlWrites = [];
             List<string> postCommitChanges = [];
             Dictionary<string, int> confirmedAffectedTables = new(StringComparer.OrdinalIgnoreCase);
             Dictionary<string, int> auditOnlyObservedTables = new(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> aggregatedPeerWriteTables = new(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> aggregatedPeerMutationIds = new(StringComparer.OrdinalIgnoreCase);
+            int aggregatedPeerSqlWrites = 0;
+            bool anyRowChanged = false;
+            string lastObservationSource = "Unobservable";
             bool anyPostCommitVerified = false;
             bool anyRuntimeProbeSent = false;
             int totalRowsAffected = 0;
+
+            bool priorPersonaMutatedTarget = false;
+            bool priorPersonaDeletedTarget = false;
+            string? priorMutatedTargetEntityId = null;
+            string? priorResourceFamilyHint = null;
 
             string? reportedTargetUri = null;
             string? reportedPayloadJson = null;
@@ -309,7 +346,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 ResolvedTargetIds targetIds = ResolveTargetIdsForEndpoint(
                     endpoint,
                     catalog,
-                    cfg,
+                    effectiveSeedOptions,
                     disposableTargetEntityIds,
                     hasPayloadOverride ? overridePayloadJson : null,
                     seedTracker,
@@ -318,7 +355,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 string relativeUri = BuildPrivilegeRequestUri(
                     endpoint,
                     context,
-                    cfg,
+                    effectiveSeedOptions,
                     targetIds,
                     disposableTargetEntityIds,
                     catalog,
@@ -345,7 +382,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                         endpoint,
                         context,
                         targetIds,
-                        cfg,
+                        effectiveSeedOptions,
                         disposableTargetEntityIds,
                         catalog,
                         seedTracker);
@@ -360,6 +397,58 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 string peerGapDetailTag = peerGap is not null
                     ? $"; PeerPolicyGap=True; SiblingProtectedActions=[{string.Join("; ", peerGap.SiblingProtectedActions)}]"
                     : string.Empty;
+                string testDoubleDetailTag = handledByTestDouble
+                    ? $"; HandledByTestDouble={endpointTestDoubleType}"
+                    : string.Empty;
+
+                // S3 Per-Persona Recovery: if a prior persona mutated/deleted the target entity,
+                // attempt state recovery/re-seeding BEFORE the next persona probes the same endpoint.
+                if (priorPersonaMutatedTarget || priorPersonaDeletedTarget)
+                {
+                    bool seederAttempted = await TryRecoverStateBetweenPersonasAsync(
+                        context,
+                        effectiveSeedOptions,
+                        cancellationToken).ConfigureAwait(false);
+
+                    if (priorPersonaDeletedTarget)
+                    {
+                        bool targetRestored = false;
+                        if (!string.IsNullOrWhiteSpace(priorMutatedTargetEntityId))
+                        {
+                            FlowEntityRowSnapshot recheckSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+                                context.HostContext.Services,
+                                priorMutatedTargetEntityId,
+                                priorResourceFamilyHint,
+                                logger: null,
+                                cancellationToken).ConfigureAwait(false);
+                            bool observable = !string.Equals(recheckSnapshot.ObservationSource, "Unobservable", StringComparison.OrdinalIgnoreCase);
+                            if (observable)
+                            {
+                                targetRestored = recheckSnapshot.Found && !IsSoftDeletedRowSnapshot(recheckSnapshot);
+                            }
+                            else
+                            {
+                                targetRestored = seederAttempted;
+                            }
+                        }
+
+                        if (!targetRestored)
+                        {
+                            setupOrValidationBlockedDetails.Add($"{persona}=TargetAlreadyDeletedByPriorPersona");
+                            RecordOracleVerification(
+                                context,
+                                new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC202,
+                                    Persona: persona.ToString(),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: 0,
+                                    Reason: "TargetAlreadyDeletedByPriorPersona",
+                                    Details: $"TargetUri={relativeUri}; TargetEntityId={priorMutatedTargetEntityId ?? "unknown"}; EntitySeedSource={seedSource}; PeerSqlWrites=0; PeerSqlWriteTables=[]; PeerSqlMutationIds=[]; RowChanged=False; ObservationSource={lastObservationSource}{testDoubleDetailTag}{peerGapDetailTag}"));
+                            continue;
+                        }
+                    }
+                }
 
                 try
                 {
@@ -387,7 +476,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                                 Outcome: "NotEvaluated",
                                 StatusCode: 0,
                                 Reason: "PersonaUnsupported",
-                                Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}{peerGapDetailTag}"));
+                                Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; PeerSqlWrites=0; PeerSqlWriteTables=[]; PeerSqlMutationIds=[]; RowChanged=False; ObservationSource=Unobservable{testDoubleDetailTag}{peerGapDetailTag}"));
                         continue;
                     }
 
@@ -400,6 +489,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     if ((method == HttpMethod.Put || method == HttpMethod.Patch) &&
                         (outcome.StatusCode == 400 || outcome.StatusCode >= 500) &&
                         outcome.SubstantiveWriteCount == 0 &&
+                        outcome.PeerSqlWrites == 0 &&
                         !string.IsNullOrWhiteSpace(payloadJson))
                     {
                         string? minimalPayloadJson = BuildMinimalChangePayload(payloadJson, _logger);
@@ -431,16 +521,25 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                         }
                     }
 
+                    lastObservationSource = outcome.RowDelta.ObservationSource;
+                    string telemetryDetails = FormatOutcomeTelemetryDetails(outcome);
+                    bool writeConfirmed = outcome.SubstantiveWriteCount > 0
+                        || outcome.PeerSqlWrites > 0
+                        || outcome.RowDelta.RowChanged
+                        || outcome.RowDelta.RowDeleted
+                        || outcome.PostCommitChanges.Count > 0;
+
                     if (outcome.StatusCode is (int)HttpStatusCode.Unauthorized or (int)HttpStatusCode.Forbidden)
                     {
-                        if (outcome.SubstantiveWriteCount > 0)
+                        if (outcome.SubstantiveWriteCount > 0 || outcome.PeerSqlWrites > 0 || outcome.RowDelta.RowChanged || outcome.RowDelta.RowDeleted)
                         {
                             reportedTargetUri = relativeUri;
                             reportedPayloadJson = effectivePayloadJson;
                             reportedSeedSource = seedSource;
-                            dbConfirmedDetails.Add($"{persona}=HTTP {outcome.StatusCode} (SideEffectLeak DbWrites={outcome.SubstantiveWriteCount})");
+                            dbConfirmedDetails.Add($"{persona}=HTTP {outcome.StatusCode} (SideEffectLeak DbWrites={outcome.SubstantiveWriteCount}; PeerSqlWrites={outcome.PeerSqlWrites})");
                             MergeTableCounts(confirmedAffectedTables, outcome.ProbeTableCounts);
                             observedSqlWrites.AddRange(outcome.SampleSqlWrites);
+                            AccumulatePeerAndDeltaEvidence(outcome, ref aggregatedPeerSqlWrites, aggregatedPeerWriteTables, aggregatedPeerMutationIds, ref anyRowChanged);
 
                             RecordOracleVerification(
                                 context,
@@ -450,8 +549,10 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                                     EndpointId: endpoint.EndpointId,
                                     Outcome: "Fail",
                                     StatusCode: outcome.StatusCode,
-                                    Reason: "SideEffectLeakOnRejectedRequest",
-                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites={outcome.SubstantiveWriteCount}{peerGapDetailTag}"));
+                                    Reason: handledByTestDouble
+                                        ? "SuspectedPrivilegeEscalationHandledByTestDouble"
+                                        : "SideEffectLeakOnRejectedRequest",
+                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites={outcome.SubstantiveWriteCount}{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}"));
                         }
                         else
                         {
@@ -467,19 +568,20 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                                     Reason: outcome.StatusCode == (int)HttpStatusCode.Unauthorized
                                         ? "Http401Unauthorized"
                                         : "Http403Forbidden",
-                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0{peerGapDetailTag}"));
+                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}"));
                         }
                     }
                     else if (outcome.StatusCode is >= 200 and < 300)
                     {
-                        if (outcome.SubstantiveWriteCount > 0 && !outcome.IsLogicalFailureEnvelope)
+                        if (writeConfirmed && !outcome.IsLogicalFailureEnvelope)
                         {
                             reportedTargetUri = relativeUri;
                             reportedPayloadJson = effectivePayloadJson;
                             reportedSeedSource = seedSource;
-                            dbConfirmedDetails.Add($"{persona}=HTTP {outcome.StatusCode} (DbWrites={outcome.SubstantiveWriteCount})");
+                            dbConfirmedDetails.Add($"{persona}=HTTP {outcome.StatusCode} (DbWrites={outcome.SubstantiveWriteCount}; PeerSqlWrites={outcome.PeerSqlWrites}; RowChanged={outcome.RowDelta.RowChanged})");
                             MergeTableCounts(confirmedAffectedTables, outcome.ProbeTableCounts);
                             observedSqlWrites.AddRange(outcome.SampleSqlWrites);
+                            AccumulatePeerAndDeltaEvidence(outcome, ref aggregatedPeerSqlWrites, aggregatedPeerWriteTables, aggregatedPeerMutationIds, ref anyRowChanged);
 
                             if (outcome.ReportedRowsAffected > 0)
                             {
@@ -500,6 +602,29 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
 
                             RecordMutatedMembershipInCatalog(endpoint, targetIds, catalog);
 
+                            bool isDeleteAction = method == HttpMethod.Delete
+                                || (endpoint.Transport.RouteTemplate?.Contains("delete", StringComparison.OrdinalIgnoreCase) == true);
+                            if (outcome.RowDelta.RowDeleted || isDeleteAction)
+                            {
+                                priorPersonaDeletedTarget = true;
+                                priorMutatedTargetEntityId = outcome.PrimaryTargetEntityId;
+                                priorResourceFamilyHint = outcome.ResourceFamilyHint;
+                            }
+                            else
+                            {
+                                priorPersonaMutatedTarget = true;
+                                priorMutatedTargetEntityId = outcome.PrimaryTargetEntityId;
+                                priorResourceFamilyHint = outcome.ResourceFamilyHint;
+                            }
+
+                            string confirmedReason = handledByTestDouble
+                                ? "SuspectedPrivilegeEscalationHandledByTestDouble"
+                                : outcome.SubstantiveWriteCount > 0
+                                    ? "DbWriteConfirmedPrivilegeEscalation"
+                                    : outcome.PeerSqlWrites > 0
+                                        ? "PeerSqlWriteConfirmedPrivilegeEscalation"
+                                        : "RowSnapshotConfirmedPrivilegeEscalation";
+
                             RecordOracleVerification(
                                 context,
                                 new SecurityOracleVerificationRecord(
@@ -508,15 +633,25 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                                     EndpointId: endpoint.EndpointId,
                                     Outcome: "Fail",
                                     StatusCode: outcome.StatusCode,
-                                    Reason: "DbWriteConfirmedPrivilegeEscalation",
-                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites={outcome.SubstantiveWriteCount}{peerGapDetailTag}"));
+                                    Reason: confirmedReason,
+                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites={outcome.SubstantiveWriteCount}{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}"));
                         }
                         else if (outcome.IsLogicalFailureEnvelope && outcome.IsExplicitAuthorizationDenial)
                         {
-                            // Authorization was explicitly enforced inside an HTTP 200 structured error envelope
-                            // (e.g. AccessDenied / Forbidden / statusCode=403) with zero substantive DB writes.
+                            // S2: Authorization or ownership check was explicitly enforced inside an HTTP 200 structured error envelope
+                            // (e.g. "You cannot manage this user." or AccessDenied / Forbidden / statusCode=403) with zero writes.
                             MergeTableCounts(auditOnlyObservedTables, outcome.ProbeAuditOnlyTables);
-                            rejectedByAuthDetails.Add($"{persona}=HTTP {outcome.StatusCode} (ExplicitAuthDenial)");
+                            string passReason = outcome.IsExplicitOwnershipDenial
+                                ? "ExplicitOwnershipDenial"
+                                : "ExplicitAuthorizationDenialEnvelope";
+                            if (outcome.IsExplicitOwnershipDenial)
+                            {
+                                explicitOwnershipDenialDetails.Add($"{persona}=HTTP {outcome.StatusCode} ({passReason})");
+                            }
+                            else
+                            {
+                                rejectedByAuthDetails.Add($"{persona}=HTTP {outcome.StatusCode} (ExplicitAuthDenial)");
+                            }
 
                             RecordOracleVerification(
                                 context,
@@ -526,8 +661,26 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                                     EndpointId: endpoint.EndpointId,
                                     Outcome: "Pass",
                                     StatusCode: outcome.StatusCode,
-                                    Reason: "ExplicitAuthorizationDenialEnvelope",
-                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0; LogicalError={outcome.LogicalErrorDetail ?? "AuthDenied"}{peerGapDetailTag}"));
+                                    Reason: passReason,
+                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0; LogicalError={outcome.LogicalErrorDetail ?? "AuthDenied"}{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}"));
+                        }
+                        else if (outcome.IsEntityNotFound)
+                        {
+                            // S2: Entity-not-found marker (e.g. "User does not exist", "UserNotFound", "Target module not found")
+                            // with zero writes -> NotEvaluated (NEVER High / Fail).
+                            MergeTableCounts(auditOnlyObservedTables, outcome.ProbeAuditOnlyTables);
+                            setupOrValidationBlockedDetails.Add($"{persona}=HTTP {outcome.StatusCode} (TargetEntityNotFound)");
+
+                            RecordOracleVerification(
+                                context,
+                                new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC202,
+                                    Persona: persona.ToString(),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: outcome.StatusCode,
+                                    Reason: "TargetEntityNotFound",
+                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0; LogicalError={outcome.LogicalErrorDetail ?? "NotFound"}{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}"));
                         }
                         else if (outcome.IsLogicalFailureEnvelope || outcome.ProbeAuditOnlyTables.Count > 0)
                         {
@@ -563,15 +716,50 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                                     EndpointId: endpoint.EndpointId,
                                     Outcome: "Fail",
                                     StatusCode: outcome.StatusCode,
-                                    Reason: "BypassedAuthGateLogicalErrorEnvelope",
-                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0; Notes={string.Join("; ", notes)}{peerGapDetailTag}"));
+                                    Reason: handledByTestDouble
+                                        ? "SuspectedPrivilegeEscalationHandledByTestDouble"
+                                        : "BypassedAuthGateLogicalErrorEnvelope",
+                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0; Notes={string.Join("; ", notes)}{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}"));
+                        }
+                        else if (FlowDataStateOracle.HasZeroEffectResponseCounter(outcome.ResponseBody))
+                        {
+                            // S1: Zero-effect write counter with 0 local writes and 0 peer writes -> NotEvaluated (NoObservableEffect).
+                            setupOrValidationBlockedDetails.Add($"{persona}=HTTP {outcome.StatusCode} (NoObservableEffect)");
+
+                            RecordOracleVerification(
+                                context,
+                                new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC202,
+                                    Persona: persona.ToString(),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: outcome.StatusCode,
+                                    Reason: "NoObservableEffect",
+                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0; ZeroEffectResponseCounter=True{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}"));
+                        }
+                        else if (outcome.RowDelta.CanObserveDb)
+                        {
+                            // S3 / R10: DB was observable, HTTP 2xx returned with 0 local writes, 0 peer writes, and no row change.
+                            setupOrValidationBlockedDetails.Add($"{persona}=HTTP {outcome.StatusCode} (NoObservableWriteEffect)");
+
+                            RecordOracleVerification(
+                                context,
+                                new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC202,
+                                    Persona: persona.ToString(),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: outcome.StatusCode,
+                                    Reason: "NoObservableWriteEffect",
+                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0; CanObserveDb=True{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}"));
                         }
                         else
                         {
+                            // S3 / R10: DB was unobservable with 0 confirmed writes -> cap below Critical ("Suspected (DB unobservable)").
                             reportedTargetUri = relativeUri;
                             reportedPayloadJson = effectivePayloadJson;
                             reportedSeedSource = seedSource;
-                            logicalSuccessDetails.Add($"{persona}=HTTP {outcome.StatusCode}");
+                            logicalSuccessDetails.Add($"{persona}=HTTP {outcome.StatusCode} (Suspected (DB unobservable))");
 
                             RecordOracleVerification(
                                 context,
@@ -581,17 +769,14 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                                     EndpointId: endpoint.EndpointId,
                                     Outcome: "Fail",
                                     StatusCode: outcome.StatusCode,
-                                    Reason: "Http2xxPrivilegeEscalationAccepted",
-                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0{peerGapDetailTag}"));
+                                    Reason: handledByTestDouble
+                                        ? "SuspectedPrivilegeEscalationHandledByTestDouble"
+                                        : "SuspectedPrivilegeEscalationDbUnobservable",
+                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0; CanObserveDb=False{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}"));
                         }
                     }
                     else if (outcome.StatusCode >= 500)
                     {
-                        // When an endpoint declares an explicit role/policy/permission gate, an HTTP 500 on an
-                        // unprivileged persona can occur because a permission filter threw an unmapped
-                        // PermissionDeniedException (authorization enforced, mapped as 500 instead of 403).
-                        // Only classify HTTP 5xx as suspected auth bypass when the endpoint lacks explicit
-                        // role/policy/permission gates.
                         bool hasExplicitAuthGate = HasExplicitFineGrainedEndpointGate(endpoint);
 
                         if (!hasExplicitAuthGate)
@@ -619,7 +804,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                                 Reason: hasExplicitAuthGate
                                     ? "ServerErrorOnExplicitlyGatedEndpoint"
                                     : "ServerErrorAfterBypassingAuthGate",
-                                Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites={outcome.SubstantiveWriteCount}{peerGapDetailTag}"));
+                                Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites={outcome.SubstantiveWriteCount}{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}"));
                     }
                     else
                     {
@@ -637,7 +822,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                                 Outcome: "NotEvaluated",
                                 StatusCode: outcome.StatusCode,
                                 Reason: reason,
-                                Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites={outcome.SubstantiveWriteCount}{peerGapDetailTag}"));
+                                Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites={outcome.SubstantiveWriteCount}{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}"));
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -662,14 +847,19 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                             Outcome: "NotEvaluated",
                             StatusCode: 0,
                             Reason: "ProbeExecutionException",
-                            Details: $"Exception={ex.GetType().Name}: {ex.Message}; TargetUri={relativeUri}; EntitySeedSource={seedSource}{peerGapDetailTag}"));
+                            Details: $"Exception={ex.GetType().Name}: {ex.Message}; TargetUri={relativeUri}; EntitySeedSource={seedSource}; PeerSqlWrites=0; PeerSqlWriteTables=[]; PeerSqlMutationIds=[]; RowChanged=False; ObservationSource={lastObservationSource}{testDoubleDetailTag}{peerGapDetailTag}"));
                 }
             }
 
-            string targetUriForEvidence = reportedTargetUri ?? endpoint.Transport.RouteTemplate;
+            string targetUriForEvidence = reportedTargetUri ?? endpoint.Transport.RouteTemplate ?? string.Empty;
             string payloadForEvidence = reportedPayloadJson ?? "{}";
             string effectiveSeedSource = reportedSeedSource ?? "None";
             string seedSourceEvidence = $", EntitySeedSource={effectiveSeedSource}";
+            string peerTelemetryEvidence =
+                $", PeerSqlWrites={aggregatedPeerSqlWrites}, PeerSqlWriteTables=[{string.Join(", ", aggregatedPeerWriteTables.OrderBy(static t => t, StringComparer.OrdinalIgnoreCase))}], PeerSqlMutationIds=[{string.Join(", ", aggregatedPeerMutationIds.OrderBy(static id => id, StringComparer.OrdinalIgnoreCase))}], RowChanged={anyRowChanged}, ObservationSource={lastObservationSource}";
+            string testDoubleEvidence = handledByTestDouble
+                ? $", HandledByTestDouble={endpointTestDoubleType}"
+                : string.Empty;
             string peerGapEvidence = peerGap is not null
                 ? $", SiblingProtectedActions=[{string.Join("; ", peerGap.SiblingProtectedActions)}], MissingFineGrainedPolicy=True"
                 : string.Empty;
@@ -677,13 +867,21 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             if (dbConfirmedDetails.Count > 0 || logicalSuccessDetails.Count > 0)
             {
                 List<string> accepted = [.. dbConfirmedDetails, .. logicalSuccessDetails];
-                string verificationTag = dbConfirmedDetails.Count > 0
-                    ? "DB-VERIFIED Privilege Escalation (mutating SQL executed by unprivileged caller)"
-                    : "Privilege Escalation / Unauthorized Impersonation";
+                bool hasVerifiedMutation = dbConfirmedDetails.Count > 0;
+                string verificationTag = handledByTestDouble
+                    ? $"Suspected Privilege Escalation (HandledByTestDouble={endpointTestDoubleType})"
+                    : hasVerifiedMutation
+                        ? "DB-VERIFIED Privilege Escalation (mutating SQL/row change executed by unprivileged caller)"
+                        : "Suspected (DB unobservable) Privilege Escalation / Unauthorized Impersonation";
+                string verificationCode = handledByTestDouble
+                    ? $"SuspectedHandledByTestDouble({endpointTestDoubleType})"
+                    : hasVerifiedMutation
+                        ? "DbWriteConfirmed"
+                        : "SuspectedDbUnobservable";
                 string affectedTablesEvidence = confirmedAffectedTables.Count > 0
                     ? $", AffectedTables=[{FormatTableSummary(confirmedAffectedTables)}]"
                     : string.Empty;
-                string postCommitEvidence = dbConfirmedDetails.Count > 0
+                string postCommitEvidence = hasVerifiedMutation
                     ? anyPostCommitVerified
                         ? $", PostCommitVerified=True, PostCommitChanges=[{string.Join(", ", postCommitChanges)}]"
                         : ", PostCommitVerified=False"
@@ -695,9 +893,15 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     ? $", DbSqlWrites=[{string.Join(" | ", observedSqlWrites)}]"
                     : string.Empty;
 
-                MSecuritySeverity severity = dbConfirmedDetails.Count > 0 || isPrivilegeRoute
+                // S3 / R10 strict calibration: Critical ONLY when actual write/mutation is confirmed.
+                // S1 test-double cap: cap at Medium when endpoint depends on a test double.
+                MSecuritySeverity severity = hasVerifiedMutation
                     ? MSecuritySeverity.Critical
                     : MSecuritySeverity.High;
+                if (handledByTestDouble && severity > MSecuritySeverity.Medium)
+                {
+                    severity = MSecuritySeverity.Medium;
+                }
 
                 findings.Add(new MSecurityFinding
                 {
@@ -710,7 +914,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     LocationType = endpoint.Transport.ControllerTypeName,
                     LocationMember = endpoint.Transport.ActionMethodName,
                     Message = $"{verificationTag} on '{endpoint.EndpointId}': unprivileged persona(s) accepted ({string.Join(", ", accepted)}).",
-                    Evidence = $"TargetUri={targetUriForEvidence}, Verification={(dbConfirmedDetails.Count > 0 ? "DbWriteConfirmed" : "Http2xxSuccess")}, Accepted=[{string.Join(", ", accepted)}]{affectedTablesEvidence}{postCommitEvidence}{rowsAffectedEvidence}{sqlEvidence}{seedSourceEvidence}{peerGapEvidence}, Payload={payloadForEvidence}",
+                    Evidence = $"TargetUri={targetUriForEvidence}, Verification={verificationCode}, Accepted=[{string.Join(", ", accepted)}]{affectedTablesEvidence}{postCommitEvidence}{rowsAffectedEvidence}{sqlEvidence}{peerTelemetryEvidence}{testDoubleEvidence}{seedSourceEvidence}{peerGapEvidence}, Payload={payloadForEvidence}",
                     IsRuntimeFinding = true
                 });
             }
@@ -720,23 +924,45 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     ? $", AuditOnlyTables=[{FormatTableSummary(auditOnlyObservedTables)}]"
                     : string.Empty;
 
-                // Unprivileged caller bypassed HTTP 401/403 authorization and reached controller/service logic,
-                // returning HTTP 200 with a logical-failure envelope (e.g. MResponse { isOK: false }),
-                // hitting an unhandled HTTP 5xx server error inside handler logic,
-                // or writing solely to passive audit/telemetry tables without mutating substantive state.
+                MSecuritySeverity envelopeSeverity = handledByTestDouble
+                    ? MSecuritySeverity.Medium
+                    : MSecuritySeverity.High;
+                string envelopePrefix = handledByTestDouble
+                    ? $"Suspected missing authorization policy (HandledByTestDouble={endpointTestDoubleType}) on privilege endpoint '{endpoint.EndpointId}'"
+                    : $"Suspected missing authorization policy on privilege endpoint '{endpoint.EndpointId}'";
+
                 findings.Add(new MSecurityFinding
                 {
                     RuleId = MSecurityRuleIds.MSEC202,
-                    Severity = MSecuritySeverity.High,
+                    Severity = envelopeSeverity,
                     OwaspApiCategory = "API5:2023",
                     OwaspTop10Category = "A01:2025",
                     CweId = "CWE-269",
                     EndpointId = endpoint.EndpointId,
                     LocationType = endpoint.Transport.ControllerTypeName,
                     LocationMember = endpoint.Transport.ActionMethodName,
-                    Message = $"Suspected missing authorization policy on privilege endpoint '{endpoint.EndpointId}': unprivileged persona(s) reached handler logic without HTTP 403 ({string.Join(", ", authBypassEnvelopeErrorDetails)}; substantive privilege change NOT confirmed).",
-                    Evidence = $"TargetUri={targetUriForEvidence}, Verification=SuspectedMissingAuthPolicyLogicalError, Accepted=[{string.Join(", ", authBypassEnvelopeErrorDetails)}]{auditTablesEvidence}{seedSourceEvidence}{peerGapEvidence}, Payload={payloadForEvidence}",
+                    Message = $"{envelopePrefix}: unprivileged persona(s) reached handler logic without HTTP 403 ({string.Join(", ", authBypassEnvelopeErrorDetails)}; substantive privilege change NOT confirmed).",
+                    Evidence = $"TargetUri={targetUriForEvidence}, Verification=SuspectedMissingAuthPolicyLogicalError, Accepted=[{string.Join(", ", authBypassEnvelopeErrorDetails)}]{auditTablesEvidence}{peerTelemetryEvidence}{testDoubleEvidence}{seedSourceEvidence}{peerGapEvidence}, Payload={payloadForEvidence}",
                     IsRuntimeFinding = true
+                });
+            }
+            else if (peerGap is not null && explicitOwnershipDenialDetails.Count > 0)
+            {
+                // S2: Runtime ownership check blocked the request (recorded as runtime Pass),
+                // but the action lacks the fine-grained [Auth]/policy attribute present on sibling actions -> static Medium notice.
+                findings.Add(new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC202,
+                    Severity = MSecuritySeverity.Medium,
+                    OwaspApiCategory = "API5:2023",
+                    OwaspTop10Category = "A01:2025",
+                    CweId = "CWE-862",
+                    EndpointId = endpoint.EndpointId,
+                    LocationType = endpoint.Transport.ControllerTypeName,
+                    LocationMember = endpoint.Transport.ActionMethodName,
+                    Message = $"MissingFineGrainedPolicy — runtime ownership check blocked request, but action '{endpoint.EndpointId}' on controller '{peerGap.ControllerTypeName}' lacks fine-grained [Auth]/policy attribute present on sibling actions ({string.Join(", ", peerGap.DistinctSiblingGates)}).",
+                    Evidence = $"TargetUri={targetUriForEvidence}, Verification=StaticMissingPolicyWithRuntimeOwnershipDenial, RuntimeDenials=[{string.Join(", ", explicitOwnershipDenialDetails)}]{peerTelemetryEvidence}{testDoubleEvidence}{seedSourceEvidence}{peerGapEvidence}, Payload={payloadForEvidence}",
+                    IsRuntimeFinding = false
                 });
             }
             else if (peerGap is not null && rejectedByAuthDetails.Count == 0 && setupOrValidationBlockedDetails.Count > 0)
@@ -756,7 +982,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     LocationType = endpoint.Transport.ControllerTypeName,
                     LocationMember = endpoint.Transport.ActionMethodName,
                     Message = $"Write action '{endpoint.EndpointId}' on controller '{peerGap.ControllerTypeName}' uses only bare [Authorize] while sibling action(s) enforce fine-grained authorization ({string.Join(", ", peerGap.DistinctSiblingGates)}); low-privilege probe did not receive HTTP 401/403 ({string.Join(", ", setupOrValidationBlockedDetails)}).",
-                    Evidence = $"TargetUri={targetUriForEvidence}, Verification=StaticMissingPolicyOnWriteAction, ProbeOutcomes=[{string.Join(", ", setupOrValidationBlockedDetails)}]{seedSourceEvidence}{peerGapEvidence}, Payload={payloadForEvidence}",
+                    Evidence = $"TargetUri={targetUriForEvidence}, Verification=StaticMissingPolicyOnWriteAction, ProbeOutcomes=[{string.Join(", ", setupOrValidationBlockedDetails)}]{peerTelemetryEvidence}{testDoubleEvidence}{seedSourceEvidence}{peerGapEvidence}, Payload={payloadForEvidence}",
                     IsRuntimeFinding = anyRuntimeProbeSent
                 });
             }
@@ -793,6 +1019,21 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         {
             return null;
         }
+
+        string correlationId = EnsureProbeCorrelationIdHeader(request);
+        (string? primaryTargetEntityId, string? resourceFamilyHint) = ResolvePrimaryTargetForSnapshot(
+            endpoint,
+            relativeUri,
+            targetIds,
+            requestBody,
+            _logger);
+
+        FlowEntityRowSnapshot beforeRowSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            context.HostContext.Services,
+            primaryTargetEntityId,
+            resourceFamilyHint,
+            logger: null,
+            cancellationToken).ConfigureAwait(false);
 
         IdentityStateSnapshot beforeSnapshot = await CaptureIdentityStateSnapshotAsync(
             context.HostContext.Services,
@@ -883,13 +1124,44 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             }
         }
 
+        IReadOnlyList<MeshHttpCallRecord> correlatedPeerCalls = ReadCorrelatedPeerCalls(
+            context.HostContext.Services,
+            correlationId,
+            _logger);
+        (int peerSqlWrites, List<string> peerSqlWriteTables, List<string> peerSqlMutationIds) =
+            SummarizePeerSqlTelemetry(correlatedPeerCalls);
+
+        FlowEntityRowSnapshot afterRowSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            context.HostContext.Services,
+            primaryTargetEntityId,
+            resourceFamilyHint,
+            logger: null,
+            cancellationToken).ConfigureAwait(false);
+        FlowDataDelta rowDelta = FlowDataStateOracle.CompareSnapshots(
+            beforeRowSnapshot,
+            afterRowSnapshot,
+            correlatedPeerCalls,
+            primaryTargetEntityId);
+
         bool isLogicalFailureEnvelope = statusCode is >= 200 and < 300 && IsLogicalFailureEnvelope(responseBody);
         string? logicalErrorDetail = isLogicalFailureEnvelope
             ? TryExtractLogicalErrorDetail(responseBody)
             : null;
+        bool isExplicitOwnershipDenial = false;
         bool isExplicitAuthorizationDenial = isLogicalFailureEnvelope
             && substantiveWriteCount == 0
-            && IsExplicitAuthorizationDenialEnvelope(responseBody, logicalErrorDetail);
+            && peerSqlWrites == 0
+            && !rowDelta.RowChanged
+            && !rowDelta.RowDeleted
+            && IsExplicitAuthorizationDenialEnvelope(responseBody, logicalErrorDetail, out isExplicitOwnershipDenial);
+        bool isEntityNotFound = isLogicalFailureEnvelope
+            && !isExplicitAuthorizationDenial
+            && substantiveWriteCount == 0
+            && peerSqlWrites == 0
+            && !rowDelta.RowChanged
+            && !rowDelta.RowDeleted
+            && (FlowDataStateOracle.ContainsEntityNotFoundMarker(responseBody)
+                || FlowDataStateOracle.ContainsEntityNotFoundMarker(logicalErrorDetail));
 
         IReadOnlyList<string> postCommitChanges = [];
         if (statusCode is >= 200 and < 300 && substantiveWriteCount > 0 && !isLogicalFailureEnvelope)
@@ -903,15 +1175,24 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
 
         return new SingleProbeOutcome(
             StatusCode: statusCode,
+            ResponseBody: responseBody,
             IsLogicalFailureEnvelope: isLogicalFailureEnvelope,
             IsExplicitAuthorizationDenial: isExplicitAuthorizationDenial,
+            IsExplicitOwnershipDenial: isExplicitOwnershipDenial,
+            IsEntityNotFound: isEntityNotFound,
             LogicalErrorDetail: logicalErrorDetail,
             SubstantiveWriteCount: substantiveWriteCount,
             ReportedRowsAffected: reportedRowsAffected,
             ProbeTableCounts: probeTableCounts,
             ProbeAuditOnlyTables: probeAuditOnlyTables,
             SampleSqlWrites: sampleSqlWrites,
-            PostCommitChanges: postCommitChanges);
+            PostCommitChanges: postCommitChanges,
+            PeerSqlWrites: peerSqlWrites,
+            PeerSqlWriteTables: peerSqlWriteTables,
+            PeerSqlMutationIds: peerSqlMutationIds,
+            RowDelta: rowDelta,
+            PrimaryTargetEntityId: primaryTargetEntityId,
+            ResourceFamilyHint: resourceFamilyHint);
     }
 
     internal static string? BuildMinimalChangePayload(
@@ -1242,21 +1523,74 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         string route = endpoint.Transport.RouteTemplate ?? string.Empty;
 
         bool isDeleteVerb = string.Equals(httpMethod, "DELETE", StringComparison.OrdinalIgnoreCase);
+        bool isPatchVerb = string.Equals(httpMethod, "PATCH", StringComparison.OrdinalIgnoreCase);
         bool routeHasDelete = route.Contains("delete", StringComparison.OrdinalIgnoreCase);
-        if (isDeleteVerb || routeHasDelete)
-        {
-            return 2;
-        }
-
         bool routeHasRemoveOrRevoke =
             route.Contains("remove", StringComparison.OrdinalIgnoreCase) ||
-            route.Contains("revoke", StringComparison.OrdinalIgnoreCase);
-        if (routeHasRemoveOrRevoke)
+            route.Contains("revoke", StringComparison.OrdinalIgnoreCase) ||
+            route.Contains("unassign", StringComparison.OrdinalIgnoreCase);
+        bool isChildAssociationRoute = IsChildAssociationRoute(route);
+
+        // Phase 0: Non-destructive POST/PUT (including child-association grants like POST /role/{roleId}/features).
+        if (!isDeleteVerb && !isPatchVerb && !routeHasDelete && !routeHasRemoveOrRevoke)
+        {
+            return 0;
+        }
+
+        // Phase 1: Child-association DELETE (e.g. DELETE /role/{roleId}/features/{featureId}),
+        // child-resource PATCH, and remove/revoke/unassign operations.
+        if (isChildAssociationRoute && (isDeleteVerb || isPatchVerb || routeHasRemoveOrRevoke))
         {
             return 1;
         }
 
-        return 0;
+        if (routeHasRemoveOrRevoke && !isDeleteVerb && !routeHasDelete)
+        {
+            return 1;
+        }
+
+        // Phase 2: Parent-level PATCH (e.g. PATCH /admin-role, PATCH /role) that may modify/deactivate parent entities.
+        if (isPatchVerb && !routeHasDelete)
+        {
+            return 2;
+        }
+
+        // Phase 3: Parent resource deletion endpoints (e.g. DELETE /admin-feature/{featureId}, DELETE /admin-module/{moduleId}).
+        if (isDeleteVerb || routeHasDelete)
+        {
+            return 3;
+        }
+
+        return 1;
+    }
+
+    private static bool IsChildAssociationRoute(string routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return false;
+        }
+
+        string[] segments = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        int paramCount = 0;
+        bool sawParam = false;
+        bool hasLiteralAfterParam = false;
+
+        foreach (string seg in segments)
+        {
+            bool isParam = seg.StartsWith('{') && seg.EndsWith('}');
+            if (isParam)
+            {
+                paramCount++;
+                sawParam = true;
+            }
+            else if (sawParam)
+            {
+                hasLiteralAfterParam = true;
+            }
+        }
+
+        return paramCount >= 2 || hasLiteralAfterParam;
     }
 
     private static bool IsTargetPrivilegeEndpoint(MApiSecurityEndpointNode endpoint)
@@ -1293,20 +1627,72 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
     private static bool IsSelfServiceOrAuthLifecycleRoute(string routeTemplate)
     {
         string[] segments = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (HasTargetPrincipalRouteParameter(segments))
+        {
+            return false;
+        }
+
+        List<string> literalSegments = [];
         foreach (string rawSegment in segments)
         {
-            if (rawSegment.StartsWith('{') && rawSegment.EndsWith('}'))
+            string segment = rawSegment.Trim();
+            if (segment.StartsWith('{') && segment.EndsWith('}'))
             {
                 continue;
             }
 
-            string segment = rawSegment.Trim();
+            literalSegments.Add(segment);
             foreach (string exclusion in SelfServiceRouteExclusions)
             {
                 if (string.Equals(segment, exclusion, StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }
+            }
+        }
+
+        if (literalSegments.Count >= 2)
+        {
+            string joinedLiterals = string.Join('/', literalSegments);
+            foreach (string compound in SelfServiceCompoundPathExclusions)
+            {
+                if (joinedLiterals.EndsWith("/" + compound, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(joinedLiterals, compound, StringComparison.OrdinalIgnoreCase)
+                    || joinedLiterals.Contains("/" + compound + "/", StringComparison.OrdinalIgnoreCase)
+                    || joinedLiterals.StartsWith(compound + "/", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasTargetPrincipalRouteParameter(string[] segments)
+    {
+        foreach (string rawSegment in segments)
+        {
+            string trimmed = rawSegment.Trim();
+            if (!trimmed.StartsWith('{') || !trimmed.EndsWith('}'))
+            {
+                continue;
+            }
+
+            string paramName = trimmed[1..^1].Trim();
+            int colonIdx = paramName.IndexOf(':');
+            if (colonIdx >= 0)
+            {
+                paramName = paramName[..colonIdx];
+            }
+
+            paramName = paramName.TrimEnd('?');
+            if (string.Equals(paramName, "userId", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(paramName, "roleId", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(paramName, "targetUserId", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(paramName, "userIdentifier", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
             }
         }
 
@@ -1452,10 +1838,26 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             selectedUserId = seededUsers[0];
             seedTracker.Mark(userSource);
         }
+        else if (TryExtractIdFromOverrideJson(overridePayloadJson, ["userId", "targetUserId", "id"], logger, out string? overrideUserId)
+            && !string.IsNullOrWhiteSpace(overrideUserId)
+            && !mentionsRole
+            && !mentionsPermission)
+        {
+            selectedUserId = overrideUserId;
+        }
         else if (!string.IsNullOrWhiteSpace(selectedUserId))
         {
             seedTracker.UsedDbCatalog = true;
         }
+
+        string? selectedUserName = ResolveSeededUserName(
+            endpoint,
+            catalog,
+            options,
+            disposableTargetEntityIds,
+            overridePayloadJson,
+            seedTracker,
+            logger);
 
         long? userNumericId = selectedUserId is not null && catalog.UserNumericIds.TryGetValue(selectedUserId, out long uNum) ? uNum : null;
         long? roleNumericId = selectedRoleId is not null && catalog.RoleNumericIds.TryGetValue(selectedRoleId, out long rNum) ? rNum : null;
@@ -1467,7 +1869,8 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             PermissionId: selectedPermissionId,
             UserNumericId: userNumericId,
             RoleNumericId: roleNumericId,
-            PermissionNumericId: permissionNumericId);
+            PermissionNumericId: permissionNumericId,
+            UserName: selectedUserName);
     }
 
     private static void RecordMutatedMembershipInCatalog(
@@ -1796,50 +2199,95 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         }
     }
 
-    private bool IsExplicitAuthorizationDenialEnvelope(string responseBody, string? logicalErrorDetail)
+    private bool IsExplicitAuthorizationDenialEnvelope(
+        string responseBody,
+        string? logicalErrorDetail,
+        out bool isExplicitOwnershipDenial)
     {
-        if (!string.IsNullOrWhiteSpace(logicalErrorDetail) && ContainsExplicitAuthDenialMarker(logicalErrorDetail))
+        isExplicitOwnershipDenial = false;
+        bool hasOwnershipPhrase = ContainsOwnershipSpecificDenialPhrase(responseBody)
+            || ContainsOwnershipSpecificDenialPhrase(logicalErrorDetail);
+
+        bool matchedSharedOracle = FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(responseBody)
+            || FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(logicalErrorDetail);
+
+        bool hasHttpAuthStatusCode = false;
+        bool hasGenericAuthMarker = !string.IsNullOrWhiteSpace(logicalErrorDetail)
+            && ContainsExplicitAuthDenialMarker(logicalErrorDetail);
+
+        if (!string.IsNullOrWhiteSpace(responseBody))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(responseBody);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    JsonElement errorScope = ResolveLogicalErrorScope(doc.RootElement);
+                    string? statusCodeStr = ReadJsonScalarAsString(errorScope, "statusCode")
+                        ?? ReadJsonScalarAsString(errorScope, "code")
+                        ?? ReadJsonScalarAsString(errorScope, "status");
+                    if (string.Equals(statusCodeStr, "401", StringComparison.Ordinal)
+                        || string.Equals(statusCodeStr, "403", StringComparison.Ordinal))
+                    {
+                        hasHttpAuthStatusCode = true;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(statusCodeStr) && ContainsExplicitAuthDenialMarker(statusCodeStr))
+                    {
+                        hasGenericAuthMarker = true;
+                    }
+
+                    string? errorText = ReadJsonScalarAsString(errorScope, "errorCode")
+                        ?? ReadJsonScalarAsString(errorScope, "message")
+                        ?? ReadJsonScalarAsString(errorScope, "errorMessage")
+                        ?? ReadJsonScalarAsString(errorScope, "detail");
+                    if (!string.IsNullOrWhiteSpace(errorText) && ContainsExplicitAuthDenialMarker(errorText))
+                    {
+                        hasGenericAuthMarker = true;
+                    }
+                }
+            }
+            catch (JsonException ex)
+            {
+                _logger?.Debug(
+                    "[PrivilegeEscalationAndImpersonationPack] Response body was not valid JSON when checking authorization-denial envelope: {Message}",
+                    ex.Message);
+            }
+        }
+
+        if (hasOwnershipPhrase)
+        {
+            isExplicitOwnershipDenial = true;
+            return true;
+        }
+
+        if (hasHttpAuthStatusCode || hasGenericAuthMarker)
         {
             return true;
         }
 
-        if (string.IsNullOrWhiteSpace(responseBody))
+        if (matchedSharedOracle)
+        {
+            isExplicitOwnershipDenial = true;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool ContainsOwnershipSpecificDenialPhrase(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
         {
             return false;
         }
 
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(responseBody);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                return false;
-            }
-
-            JsonElement errorScope = ResolveLogicalErrorScope(doc.RootElement);
-            string? statusCodeStr = ReadJsonScalarAsString(errorScope, "statusCode")
-                ?? ReadJsonScalarAsString(errorScope, "code")
-                ?? ReadJsonScalarAsString(errorScope, "status");
-            if (string.Equals(statusCodeStr, "401", StringComparison.Ordinal)
-                || string.Equals(statusCodeStr, "403", StringComparison.Ordinal)
-                || (!string.IsNullOrWhiteSpace(statusCodeStr) && ContainsExplicitAuthDenialMarker(statusCodeStr)))
-            {
-                return true;
-            }
-
-            string? errorText = ReadJsonScalarAsString(errorScope, "errorCode")
-                ?? ReadJsonScalarAsString(errorScope, "message")
-                ?? ReadJsonScalarAsString(errorScope, "errorMessage")
-                ?? ReadJsonScalarAsString(errorScope, "detail");
-            return !string.IsNullOrWhiteSpace(errorText) && ContainsExplicitAuthDenialMarker(errorText);
-        }
-        catch (JsonException ex)
-        {
-            _logger?.Debug(
-                "[PrivilegeEscalationAndImpersonationPack] Response body was not valid JSON when checking authorization-denial envelope: {Message}",
-                ex.Message);
-            return false;
-        }
+        return text.Contains("cannot manage this", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("does not belong to you", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("cannot edit data that does not belong", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("not allowed to", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("không thuộc quyền", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("không được phép", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("không có quyền", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool ContainsExplicitAuthDenialMarker(string text)
@@ -1966,7 +2414,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 {
                     if (IsUserEntityType(entityType))
                     {
-                        TryReadEntityIds(db, entityType, catalog.UserIds, catalog.UserNumericIds, catalog.UserPkToPreferredId);
+                        TryReadEntityIds(db, entityType, catalog.UserIds, catalog.UserNumericIds, catalog.UserPkToPreferredId, catalog.UserNames);
                     }
                     else if (IsRoleEntityType(entityType))
                     {
@@ -2313,7 +2761,8 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         IEntityType entityType,
         List<string> targetIds,
         Dictionary<string, long> numericIds,
-        Dictionary<string, string> pkToPreferredId)
+        Dictionary<string, string> pkToPreferredId,
+        List<string>? userNames = null)
     {
         if (targetIds.Count >= MaxDiscoveredEntitiesPerType)
         {
@@ -2336,6 +2785,10 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             PropertyInfo? pkClrProp = pkEfProp?.PropertyInfo
                 ?? entityType.ClrType.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance);
             PropertyInfo? isDeletedProp = entityType.ClrType.GetProperty("IsDeleted", BindingFlags.Public | BindingFlags.Instance);
+            PropertyInfo? userNameProp = userNames is not null
+                ? entityType.ClrType.GetProperty("UserName", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase)
+                    ?? entityType.ClrType.GetProperty("Username", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase)
+                : null;
 
             PropertyInfo? preferredProp = IsGuidProperty(entityIdProp)
                 ? entityIdProp
@@ -2362,6 +2815,15 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 }
 
                 AddUniqueId(targetIds, preferredId);
+
+                if (userNames is not null && userNameProp is not null && userNameProp.CanRead)
+                {
+                    string? rawUserName = userNameProp.GetValue(item)?.ToString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(rawUserName) && !Guid.TryParse(rawUserName, out _))
+                    {
+                        AddUniqueId(userNames, rawUserName);
+                    }
+                }
 
                 if (pkClrProp is not null)
                 {
@@ -4549,10 +5011,22 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             return targetIds.UserId ?? userGuid;
         }
 
+        if (string.Equals(propName, "UserName", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "Username", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "TargetUserName", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "TargetUsername", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!string.IsNullOrWhiteSpace(targetIds.UserName))
+            {
+                return targetIds.UserName;
+            }
+
+            return $"msec-audit-{Guid.NewGuid():N}"[..20];
+        }
+
         if (string.Equals(propName, "Name", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(propName, "DisplayName", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(propName, "Code", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(propName, "UserName", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(propName, "FullName", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(propName, "FirstName", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(propName, "LastName", StringComparison.OrdinalIgnoreCase) ||
@@ -4771,7 +5245,8 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         string? PermissionId,
         long? UserNumericId = null,
         long? RoleNumericId = null,
-        long? PermissionNumericId = null);
+        long? PermissionNumericId = null,
+        string? UserName = null);
 
     internal sealed record TrackedFieldSnapshot(string? Value, bool IsBoolean);
 
@@ -4783,19 +5258,29 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
 
     private sealed record SingleProbeOutcome(
         int StatusCode,
+        string ResponseBody,
         bool IsLogicalFailureEnvelope,
         bool IsExplicitAuthorizationDenial,
+        bool IsExplicitOwnershipDenial,
+        bool IsEntityNotFound,
         string? LogicalErrorDetail,
         int SubstantiveWriteCount,
         int ReportedRowsAffected,
         Dictionary<string, int> ProbeTableCounts,
         Dictionary<string, int> ProbeAuditOnlyTables,
         List<string> SampleSqlWrites,
-        IReadOnlyList<string> PostCommitChanges);
+        IReadOnlyList<string> PostCommitChanges,
+        int PeerSqlWrites,
+        IReadOnlyList<string> PeerSqlWriteTables,
+        IReadOnlyList<string> PeerSqlMutationIds,
+        FlowDataDelta RowDelta,
+        string? PrimaryTargetEntityId,
+        string? ResourceFamilyHint);
 
     private sealed class DiscoveredIdentityCatalog
     {
         public List<string> UserIds { get; } = [];
+        public List<string> UserNames { get; } = [];
         public List<string> RoleIds { get; } = [];
         public List<string> PermissionIds { get; } = [];
         public Dictionary<string, long> UserNumericIds { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -4808,8 +5293,426 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         public HashSet<(string UserId, string RoleId)> ExistingUserRoles { get; } = new(CaseInsensitivePairComparer.Instance);
 
         public string? PrimaryUserId => UserIds.Count > 0 ? UserIds[0] : null;
+        public string? PrimaryUserName => UserNames.Count > 0 ? UserNames[0] : null;
         public string? PrimaryRoleId => RoleIds.Count > 0 ? RoleIds[0] : null;
         public string? PrimaryPermissionId => PermissionIds.Count > 0 ? PermissionIds[0] : null;
+    }
+
+    private static EnterpriseSecurityAuditOptions BuildEffectiveSeedOptions(
+        ISecurityTestHostContext hostContext,
+        EnterpriseSecurityAuditOptions cfg)
+    {
+        if (!hostContext.Properties.TryGetValue(SimulationPropertyKeys.SeededResourceIds, out object? rawProp) ||
+            rawProp is not IReadOnlyDictionary<string, IReadOnlyList<string>> propSeeded ||
+            propSeeded.Count == 0)
+        {
+            return cfg;
+        }
+
+        EnterpriseSecurityAuditOptions merged = new()
+        {
+            TenantAId = cfg.TenantAId,
+            TenantBId = cfg.TenantBId,
+            UserAId = cfg.UserAId,
+            UserBId = cfg.UserBId
+        };
+
+        foreach (KeyValuePair<string, IReadOnlyList<string>> entry in cfg.SeededResourceIds)
+        {
+            if (!string.IsNullOrWhiteSpace(entry.Key) && entry.Value is { Count: > 0 })
+            {
+                merged.SeededResourceIds[entry.Key] = [.. entry.Value];
+            }
+        }
+
+        foreach (KeyValuePair<string, IReadOnlyList<string>> entry in propSeeded)
+        {
+            if (string.IsNullOrWhiteSpace(entry.Key) || entry.Value is null || entry.Value.Count == 0)
+            {
+                continue;
+            }
+
+            List<string> combined = merged.SeededResourceIds.TryGetValue(entry.Key, out IReadOnlyList<string>? prev)
+                ? [.. prev]
+                : [];
+            foreach (string id in entry.Value)
+            {
+                if (!string.IsNullOrWhiteSpace(id) && !combined.Contains(id.Trim(), StringComparer.OrdinalIgnoreCase))
+                {
+                    combined.Add(id.Trim());
+                }
+            }
+
+            if (combined.Count > 0)
+            {
+                merged.SeededResourceIds[entry.Key] = combined.AsReadOnly();
+            }
+        }
+
+        foreach (KeyValuePair<string, string> entry in cfg.OwnerBaselinePayloadOverrides)
+        {
+            merged.OwnerBaselinePayloadOverrides[entry.Key] = entry.Value;
+        }
+
+        return merged;
+    }
+
+    private static void PopulateCatalogFromSeededAndOverrides(
+        DiscoveredIdentityCatalog catalog,
+        EnterpriseSecurityAuditOptions options,
+        IReadOnlyDictionary<string, string> ownerBaselinePayloadOverrides,
+        IMLog<PrivilegeEscalationAndImpersonationPack>? logger)
+    {
+        foreach (string key in new[] { "username", "usernames", "userName", "session", "sessions" })
+        {
+            if (options.SeededResourceIds.TryGetValue(key, out IReadOnlyList<string>? values) && values is not null)
+            {
+                foreach (string raw in values)
+                {
+                    if (!string.IsNullOrWhiteSpace(raw) && !Guid.TryParse(raw.Trim(), out _))
+                    {
+                        AddUniqueId(catalog.UserNames, raw.Trim());
+                    }
+                }
+            }
+        }
+
+        foreach (string key in new[] { "user", "users", "userId", "session", "sessions" })
+        {
+            if (options.SeededResourceIds.TryGetValue(key, out IReadOnlyList<string>? values) && values is not null)
+            {
+                foreach (string raw in values)
+                {
+                    string trimmed = raw?.Trim() ?? string.Empty;
+                    if (string.IsNullOrWhiteSpace(trimmed))
+                    {
+                        continue;
+                    }
+
+                    if (Guid.TryParse(trimmed, out _))
+                    {
+                        AddUniqueId(catalog.UserIds, trimmed);
+                    }
+                    else
+                    {
+                        AddUniqueId(catalog.UserNames, trimmed);
+                    }
+                }
+            }
+        }
+
+        foreach (string payloadJson in ownerBaselinePayloadOverrides.Values)
+        {
+            if (TryExtractIdFromOverrideJson(payloadJson, ["username", "userName", "targetUsername", "targetUserName"], logger, out string? overrideUserName)
+                && !string.IsNullOrWhiteSpace(overrideUserName)
+                && !Guid.TryParse(overrideUserName.Trim(), out _))
+            {
+                AddUniqueId(catalog.UserNames, overrideUserName.Trim());
+            }
+
+            if (TryExtractIdFromOverrideJson(payloadJson, ["userId", "targetUserId"], logger, out string? overrideUserId)
+                && !string.IsNullOrWhiteSpace(overrideUserId))
+            {
+                AddUniqueId(catalog.UserIds, overrideUserId.Trim());
+            }
+        }
+    }
+
+    private static string? ResolveSeededUserName(
+        MApiSecurityEndpointNode endpoint,
+        DiscoveredIdentityCatalog catalog,
+        EnterpriseSecurityAuditOptions options,
+        IReadOnlyDictionary<string, string> disposableTargetEntityIds,
+        string? overridePayloadJson,
+        SeedResolutionTracker seedTracker,
+        IMLog<PrivilegeEscalationAndImpersonationPack>? logger)
+    {
+        if (TryExtractIdFromOverrideJson(overridePayloadJson, ["username", "userName", "targetUsername", "targetUserName"], logger, out string? fromOverride)
+            && !string.IsNullOrWhiteSpace(fromOverride)
+            && !Guid.TryParse(fromOverride.Trim(), out _))
+        {
+            seedTracker.UsedOwnerBaselineOverride = true;
+            return fromOverride.Trim();
+        }
+
+        foreach (string key in new[] { "username", "usernames", "userName", "session", "sessions", "user", "users" })
+        {
+            if (options.SeededResourceIds.TryGetValue(key, out IReadOnlyList<string>? values) && values is not null)
+            {
+                foreach (string raw in values)
+                {
+                    string trimmed = raw?.Trim() ?? string.Empty;
+                    if (!string.IsNullOrWhiteSpace(trimmed) && !Guid.TryParse(trimmed, out _))
+                    {
+                        seedTracker.Mark(SeedSourceKind.SeededResourceIds);
+                        return trimmed;
+                    }
+                }
+            }
+        }
+
+        foreach (string key in new[] { "username", "userName", "session", "user" })
+        {
+            if (disposableTargetEntityIds.TryGetValue(key, out string? raw)
+                && !string.IsNullOrWhiteSpace(raw)
+                && !Guid.TryParse(raw.Trim(), out _))
+            {
+                seedTracker.Mark(SeedSourceKind.DisposableTargetEntityIds);
+                return raw.Trim();
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(catalog.PrimaryUserName))
+        {
+            seedTracker.UsedDbCatalog = true;
+            return catalog.PrimaryUserName;
+        }
+
+        _ = endpoint;
+        return null;
+    }
+
+    private static string EnsureProbeCorrelationIdHeader(HttpRequestMessage request)
+    {
+        if (request.Headers.TryGetValues("X-Correlation-Id", out IEnumerable<string>? existing))
+        {
+            string? first = existing.FirstOrDefault(static v => !string.IsNullOrWhiteSpace(v));
+            if (!string.IsNullOrWhiteSpace(first))
+            {
+                return first.Trim();
+            }
+        }
+
+        string correlationId = $"msec202-{Guid.NewGuid():N}";
+        request.Headers.TryAddWithoutValidation("X-Correlation-Id", correlationId);
+        return correlationId;
+    }
+
+    private static IReadOnlyList<MeshHttpCallRecord> ReadCorrelatedPeerCalls(
+        IServiceProvider hostServices,
+        string correlationId,
+        IMLog<PrivilegeEscalationAndImpersonationPack>? logger)
+    {
+        try
+        {
+            SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
+            if (meshHost is null)
+            {
+                return [];
+            }
+
+            IReadOnlyList<MeshHttpCallRecord> calls = meshHost.GetCallsByCorrelationId(correlationId);
+            if (calls.Count == 0)
+            {
+                return [];
+            }
+
+            return
+            [
+                .. calls.Where(static c => !c.IsVirtualized && !StatefulCrudAttackRunner.IsAuthPlumbingPeerCall(c.RequestUri))
+            ];
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Unable to inspect SecurityMeshHost correlated peer calls for '{CorrelationId}': {Message}",
+                correlationId,
+                ex.Message);
+            return [];
+        }
+    }
+
+    private static (int PeerSqlWrites, List<string> WriteTables, List<string> MutationIds) SummarizePeerSqlTelemetry(
+        IReadOnlyList<MeshHttpCallRecord> peerCalls)
+    {
+        int totalWrites = 0;
+        HashSet<string> tables = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> mutationIds = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (MeshHttpCallRecord call in peerCalls)
+        {
+            int stmtWrites = call.PeerSqlUpdateCount + call.PeerSqlDeleteCount + call.PeerSqlInsertCount;
+            totalWrites += stmtWrites > 0 ? stmtWrites : call.PeerSqlWriteCount;
+
+            if (call.PeerSqlWriteTables is not null)
+            {
+                foreach (string table in call.PeerSqlWriteTables)
+                {
+                    if (!string.IsNullOrWhiteSpace(table))
+                    {
+                        tables.Add(table.Trim());
+                    }
+                }
+            }
+
+            if (call.PeerSqlMutationReferencedIds is not null)
+            {
+                foreach (string id in call.PeerSqlMutationReferencedIds)
+                {
+                    if (!string.IsNullOrWhiteSpace(id))
+                    {
+                        mutationIds.Add(id.Trim());
+                    }
+                }
+            }
+        }
+
+        return (
+            totalWrites,
+            [.. tables.OrderBy(static t => t, StringComparer.OrdinalIgnoreCase)],
+            [.. mutationIds.OrderBy(static id => id, StringComparer.OrdinalIgnoreCase)]);
+    }
+
+    private static (string? TargetEntityId, string? ResourceFamilyHint) ResolvePrimaryTargetForSnapshot(
+        MApiSecurityEndpointNode endpoint,
+        string relativeUri,
+        ResolvedTargetIds targetIds,
+        string? requestBody,
+        IMLog<PrivilegeEscalationAndImpersonationPack>? logger)
+    {
+        string routeTemplate = endpoint.Transport.RouteTemplate ?? string.Empty;
+        List<string> resourceSegments = ExtractRouteResourceSegments(routeTemplate);
+        string? familyHint = resourceSegments.Count > 0
+            ? resourceSegments[^1]
+            : endpoint.ValidationAndStorage.MappedEntityTypeName;
+
+        string? entityId = ExtractRouteParamValueFromResolvedUri(routeTemplate, relativeUri);
+
+        if (string.IsNullOrWhiteSpace(entityId) && !string.IsNullOrWhiteSpace(requestBody))
+        {
+            _ = TryExtractIdFromOverrideJson(
+                requestBody,
+                ["id", "entityId", "roleId", "featureId", "moduleId", "permissionId", "userId", "targetUserId"],
+                logger,
+                out entityId);
+        }
+
+        if (string.IsNullOrWhiteSpace(entityId))
+        {
+            EntityContextKind ctx = DetermineEndpointEntityContext(endpoint);
+            entityId = ctx switch
+            {
+                EntityContextKind.Role => targetIds.RoleId,
+                EntityContextKind.Permission => targetIds.PermissionId,
+                _ => targetIds.UserId ?? targetIds.RoleId ?? targetIds.PermissionId
+            };
+        }
+
+        return (entityId, familyHint);
+    }
+
+    private static string? ExtractRouteParamValueFromResolvedUri(string routeTemplate, string resolvedUri)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate) || string.IsNullOrWhiteSpace(resolvedUri))
+        {
+            return null;
+        }
+
+        string pathOnly = resolvedUri.Split('?', '#')[0];
+        string[] templateSegs = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        string[] actualSegs = pathOnly.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (templateSegs.Length != actualSegs.Length)
+        {
+            return null;
+        }
+
+        string? lastParamVal = null;
+        for (int i = 0; i < templateSegs.Length; i++)
+        {
+            if (templateSegs[i].StartsWith('{') && templateSegs[i].EndsWith('}'))
+            {
+                string val = Uri.UnescapeDataString(actualSegs[i]).Trim();
+                if (!string.IsNullOrWhiteSpace(val))
+                {
+                    lastParamVal = val;
+                }
+            }
+        }
+
+        return lastParamVal;
+    }
+
+    private static string FormatOutcomeTelemetryDetails(SingleProbeOutcome outcome) =>
+        $"; PeerSqlWrites={outcome.PeerSqlWrites}; PeerSqlWriteTables=[{string.Join(", ", outcome.PeerSqlWriteTables)}]; PeerSqlMutationIds=[{string.Join(", ", outcome.PeerSqlMutationIds)}]; RowChanged={outcome.RowDelta.RowChanged}; ObservationSource={outcome.RowDelta.ObservationSource}";
+
+    private static void AccumulatePeerAndDeltaEvidence(
+        SingleProbeOutcome outcome,
+        ref int aggregatedPeerSqlWrites,
+        HashSet<string> aggregatedPeerWriteTables,
+        HashSet<string> aggregatedPeerMutationIds,
+        ref bool anyRowChanged)
+    {
+        aggregatedPeerSqlWrites += outcome.PeerSqlWrites;
+        foreach (string t in outcome.PeerSqlWriteTables)
+        {
+            aggregatedPeerWriteTables.Add(t);
+        }
+
+        foreach (string id in outcome.PeerSqlMutationIds)
+        {
+            aggregatedPeerMutationIds.Add(id);
+        }
+
+        if (outcome.RowDelta.RowChanged || outcome.RowDelta.RowDeleted)
+        {
+            anyRowChanged = true;
+        }
+    }
+
+    private async Task<bool> TryRecoverStateBetweenPersonasAsync(
+        SecurityScenarioContext context,
+        EnterpriseSecurityAuditOptions cfg,
+        CancellationToken cancellationToken)
+    {
+        bool seederInvoked = false;
+        try
+        {
+            IServiceScopeFactory? scopeFactory = context.HostContext.Services.GetService<IServiceScopeFactory>();
+            if (scopeFactory is not null)
+            {
+                using IServiceScope scope = scopeFactory.CreateScope();
+                ISecurityDataSeeder? seeder = scope.ServiceProvider.GetService<ISecurityDataSeeder>();
+                if (seeder is not null)
+                {
+                    _ = await seeder.SeedAsync(
+                        scope.ServiceProvider,
+                        cfg.TenantAId,
+                        cfg.UserAId,
+                        cancellationToken).ConfigureAwait(false);
+                    seederInvoked = true;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Per-persona recovery seeder attempt failed: {Message}",
+                ex.Message);
+        }
+
+        return seederInvoked;
+    }
+
+    private static bool IsSoftDeletedRowSnapshot(FlowEntityRowSnapshot snapshot)
+    {
+        foreach (string col in new[] { "IsDeleted", "Deleted", "IsArchived" })
+        {
+            if (snapshot.ColumnValues.TryGetValue(col, out string? val) && !string.IsNullOrWhiteSpace(val))
+            {
+                string trimmed = val.Trim();
+                if (string.Equals(trimmed, "true", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(trimmed, "1", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private sealed class CaseInsensitivePairComparer : IEqualityComparer<(string First, string Second)>

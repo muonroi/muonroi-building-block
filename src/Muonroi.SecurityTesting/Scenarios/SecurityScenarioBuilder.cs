@@ -1,13 +1,44 @@
+using Muonroi.SecurityTesting.Runtime;
+
 namespace Muonroi.SecurityTesting.Scenarios;
 
 /// <summary>
+/// Immutable execution outcome of a single HTTP step within a declarative multi-step
+/// <see cref="SecurityScenarioBuilder"/> business-flow scenario.
+/// </summary>
+/// <param name="StepName">Logical name of the step (for example <c>CreateOrder</c>).</param>
+/// <param name="Method">HTTP method sent.</param>
+/// <param name="RequestUri">Resolved relative URI sent after variable interpolation.</param>
+/// <param name="Persona">Security persona used to authenticate the step.</param>
+/// <param name="RequestBody">Resolved request JSON payload, if any.</param>
+/// <param name="StatusCode">Observed HTTP status code.</param>
+/// <param name="ResponseBody">Raw HTTP response body text.</param>
+/// <param name="ContentType">Response <c>Content-Type</c> media type, if present.</param>
+/// <param name="IsSuccess"><see langword="true"/> when <paramref name="StatusCode"/> is HTTP <c>2xx</c> and the body is not a structured error envelope.</param>
+public sealed record SecurityFlowStepOutcome(
+    string StepName,
+    string Method,
+    string RequestUri,
+    SecurityPersonaDescriptor Persona,
+    string? RequestBody,
+    int StatusCode,
+    string ResponseBody,
+    string? ContentType,
+    bool IsSuccess);
+
+/// <summary>
 /// Fluent builder for authoring custom domain business-logic <see cref="ISecurityAttackScenario"/> probes
-/// (single-request probes and synchronized simultaneous concurrency bursts) in a few lines of code.
+/// (single-request probes, synchronized simultaneous concurrency bursts, and declarative multi-step flows)
+/// in a few lines of code.
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 public sealed class SecurityScenarioBuilder
 {
+    private static readonly Regex TemplateVariableRegex = new(
+        @"\{\{\s*(?<name>[A-Za-z0-9_.-]+)\s*\}\}",
+        RegexOptions.Compiled);
+
     private readonly string _name;
     private readonly string _ruleId;
     private readonly List<IScenarioStep> _steps = [];
@@ -129,6 +160,97 @@ public sealed class SecurityScenarioBuilder
     }
 
     /// <summary>
+    /// Appends a declarative multi-step HTTP flow step authenticated as <paramref name="persona"/>,
+    /// interpolating <c>{{varName}}</c> placeholders in <paramref name="relativeUriTemplate"/> and
+    /// <paramref name="jsonBodyTemplate"/> from the scenario's shared flow variable dictionary.
+    /// </summary>
+    /// <param name="stepName">Logical step name recorded in flow evidence.</param>
+    /// <param name="method">HTTP verb to send.</param>
+    /// <param name="relativeUriTemplate">Target relative URI template (supports <c>{{varName}}</c> placeholders).</param>
+    /// <param name="persona">Security persona used to authenticate this step.</param>
+    /// <param name="jsonBodyTemplate">Optional JSON payload template (supports <c>{{varName}}</c> placeholders).</param>
+    /// <param name="extractVariables">Optional callback extracting variables from the step outcome into the shared flow dictionary.</param>
+    /// <param name="continueIf">Optional predicate; when it returns <see langword="false"/>, subsequent flow steps are skipped cleanly.</param>
+    /// <returns>The same <see cref="SecurityScenarioBuilder"/> for chaining.</returns>
+    public SecurityScenarioBuilder AddFlowStep(
+        string stepName,
+        HttpMethod method,
+        string relativeUriTemplate,
+        SecurityPersonaDescriptor persona,
+        string? jsonBodyTemplate = null,
+        Action<SecurityFlowStepOutcome, IDictionary<string, string>>? extractVariables = null,
+        Func<SecurityFlowStepOutcome, bool>? continueIf = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(stepName);
+        ArgumentNullException.ThrowIfNull(method);
+        ArgumentException.ThrowIfNullOrWhiteSpace(relativeUriTemplate);
+
+        return AddFlowStep(
+            stepName,
+            method,
+            vars => InterpolateTemplate(relativeUriTemplate, vars),
+            persona,
+            jsonBodyTemplate is not null ? vars => InterpolateTemplate(jsonBodyTemplate, vars) : null,
+            extractVariables,
+            continueIf);
+    }
+
+    /// <summary>
+    /// Appends a declarative multi-step HTTP flow step authenticated as <paramref name="persona"/>
+    /// with dynamic URI and payload factories backed by the scenario's shared flow variable dictionary.
+    /// </summary>
+    /// <param name="stepName">Logical step name recorded in flow evidence.</param>
+    /// <param name="method">HTTP verb to send.</param>
+    /// <param name="relativeUriFactory">Factory producing the relative URI from the shared flow variables.</param>
+    /// <param name="persona">Security persona used to authenticate this step.</param>
+    /// <param name="jsonBodyFactory">Optional factory producing the JSON request body from the shared flow variables.</param>
+    /// <param name="extractVariables">Optional callback extracting variables from the step outcome into the shared flow dictionary.</param>
+    /// <param name="continueIf">Optional predicate; when it returns <see langword="false"/>, subsequent flow steps are skipped cleanly.</param>
+    /// <returns>The same <see cref="SecurityScenarioBuilder"/> for chaining.</returns>
+    public SecurityScenarioBuilder AddFlowStep(
+        string stepName,
+        HttpMethod method,
+        Func<IReadOnlyDictionary<string, string>, string> relativeUriFactory,
+        SecurityPersonaDescriptor persona,
+        Func<IReadOnlyDictionary<string, string>, string?>? jsonBodyFactory = null,
+        Action<SecurityFlowStepOutcome, IDictionary<string, string>>? extractVariables = null,
+        Func<SecurityFlowStepOutcome, bool>? continueIf = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(stepName);
+        ArgumentNullException.ThrowIfNull(method);
+        ArgumentNullException.ThrowIfNull(relativeUriFactory);
+
+        _steps.Add(new DeclarativeFlowStep(
+            stepName,
+            method,
+            relativeUriFactory,
+            persona,
+            jsonBodyFactory,
+            extractVariables,
+            continueIf));
+        return this;
+    }
+
+    /// <summary>
+    /// Registers an invariant assertion evaluated across all collected <see cref="SecurityFlowStepOutcome"/>s
+    /// and extracted flow variables. Returning a non-empty string emits a security finding with the
+    /// formatted multi-step chain evidence.
+    /// </summary>
+    /// <param name="invariantDetector">
+    /// Asynchronous evaluator receiving the scenario context, collected step outcomes, and shared variable dictionary.
+    /// Return a non-empty violation description when an invariant is broken, or <see langword="null"/> when secure.
+    /// </param>
+    /// <returns>The same <see cref="SecurityScenarioBuilder"/> for chaining.</returns>
+    public SecurityScenarioBuilder AssertFlowInvariant(
+        Func<SecurityScenarioContext, IReadOnlyList<SecurityFlowStepOutcome>, IReadOnlyDictionary<string, string>, Task<string?>> invariantDetector)
+    {
+        ArgumentNullException.ThrowIfNull(invariantDetector);
+
+        _steps.Add(new FlowInvariantAssertionStep(invariantDetector));
+        return this;
+    }
+
+    /// <summary>
     /// Materializes an immutable <see cref="ISecurityAttackScenario"/> from the configured probes and bursts.
     /// </summary>
     /// <returns>The executable <see cref="ISecurityAttackScenario"/>.</returns>
@@ -167,11 +289,35 @@ public sealed class SecurityScenarioBuilder
         return value.Length <= maxChars ? value : value[..maxChars] + "...";
     }
 
+    private static string InterpolateTemplate(string template, IReadOnlyDictionary<string, string> variables)
+    {
+        if (string.IsNullOrEmpty(template) || variables.Count == 0 || !template.Contains("{{", StringComparison.Ordinal))
+        {
+            return template;
+        }
+
+        return TemplateVariableRegex.Replace(template, match =>
+        {
+            string key = match.Groups["name"].Value;
+            return variables.TryGetValue(key, out string? value) ? value : match.Value;
+        });
+    }
+
+    private sealed class FlowExecutionState
+    {
+        public Dictionary<string, string> Variables { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public List<SecurityFlowStepOutcome> Outcomes { get; } = [];
+
+        public bool IsStopped { get; set; }
+    }
+
     private interface IScenarioStep
     {
         Task<(MSecurityFinding? Finding, int ProbesExecuted)> ExecuteAsync(
             BuiltSecurityScenario owner,
             SecurityScenarioContext context,
+            FlowExecutionState flowState,
             ILogger logger,
             CancellationToken cancellationToken);
     }
@@ -186,9 +332,11 @@ public sealed class SecurityScenarioBuilder
         public async Task<(MSecurityFinding? Finding, int ProbesExecuted)> ExecuteAsync(
             BuiltSecurityScenario owner,
             SecurityScenarioContext context,
+            FlowExecutionState flowState,
             ILogger logger,
             CancellationToken cancellationToken)
         {
+            _ = flowState;
             using HttpRequestMessage? request = await context
                 .CreateAuthenticatedRequestAsync(method, relativeUri, persona, endpoint: null, jsonBody: jsonBody, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
@@ -263,9 +411,11 @@ public sealed class SecurityScenarioBuilder
         public async Task<(MSecurityFinding? Finding, int ProbesExecuted)> ExecuteAsync(
             BuiltSecurityScenario owner,
             SecurityScenarioContext context,
+            FlowExecutionState flowState,
             ILogger logger,
             CancellationToken cancellationToken)
         {
+            _ = flowState;
             List<HttpRequestMessage> preparedRequests = new(concurrency);
             try
             {
@@ -381,6 +531,181 @@ public sealed class SecurityScenarioBuilder
         }
     }
 
+    private sealed class DeclarativeFlowStep(
+        string stepName,
+        HttpMethod method,
+        Func<IReadOnlyDictionary<string, string>, string> relativeUriFactory,
+        SecurityPersonaDescriptor persona,
+        Func<IReadOnlyDictionary<string, string>, string?>? jsonBodyFactory,
+        Action<SecurityFlowStepOutcome, IDictionary<string, string>>? extractVariables,
+        Func<SecurityFlowStepOutcome, bool>? continueIf) : IScenarioStep
+    {
+        public async Task<(MSecurityFinding? Finding, int ProbesExecuted)> ExecuteAsync(
+            BuiltSecurityScenario owner,
+            SecurityScenarioContext context,
+            FlowExecutionState flowState,
+            ILogger logger,
+            CancellationToken cancellationToken)
+        {
+            if (flowState.IsStopped)
+            {
+                return (null, 0);
+            }
+
+            string relativeUri = relativeUriFactory(flowState.Variables);
+            string? jsonBody = jsonBodyFactory is not null ? jsonBodyFactory(flowState.Variables) : null;
+
+            using HttpRequestMessage? request = await context
+                .CreateAuthenticatedRequestAsync(method, relativeUri, persona, endpoint: null, jsonBody: jsonBody, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+
+            if (request is null)
+            {
+                flowState.IsStopped = true;
+                return (null, 0);
+            }
+
+            try
+            {
+                using HttpResponseMessage response = await context.Client
+                    .SendAsync(request, cancellationToken)
+                    .ConfigureAwait(false);
+
+                string body = await response.Content
+                    .ReadAsStringAsync(cancellationToken)
+                    .ConfigureAwait(false);
+
+                int statusCode = (int)response.StatusCode;
+                string? contentType = response.Content.Headers.ContentType?.MediaType;
+                bool isSuccess = statusCode is >= 200 and <= 299
+                    && !ResponseEnvelopeInspector.TryDetectStructuredErrorEnvelope(body, out _);
+
+                SecurityFlowStepOutcome outcome = new(
+                    stepName,
+                    method.Method,
+                    relativeUri,
+                    persona,
+                    jsonBody,
+                    statusCode,
+                    body,
+                    contentType,
+                    isSuccess);
+
+                flowState.Outcomes.Add(outcome);
+
+                if (extractVariables is not null)
+                {
+                    try
+                    {
+                        extractVariables(outcome, flowState.Variables);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogWarning(
+                            ex,
+                            "[SecurityScenarioBuilder] Flow step '{StepName}' variable extractor failed in scenario '{ScenarioName}': {Message}",
+                            stepName,
+                            owner.Name,
+                            ex.Message);
+                    }
+                }
+
+                if (continueIf is not null && !continueIf(outcome))
+                {
+                    flowState.IsStopped = true;
+                }
+
+                return (null, 1);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(
+                    ex,
+                    "[SecurityScenarioBuilder] Flow step '{StepName}' failed in scenario '{ScenarioName}' on {Method} {Uri} for persona {Persona}: {Message}",
+                    stepName,
+                    owner.Name,
+                    method.Method,
+                    relativeUri,
+                    persona,
+                    ex.Message);
+
+                flowState.Outcomes.Add(new SecurityFlowStepOutcome(
+                    stepName,
+                    method.Method,
+                    relativeUri,
+                    persona,
+                    jsonBody,
+                    StatusCode: 500,
+                    ResponseBody: ex.Message,
+                    ContentType: null,
+                    IsSuccess: false));
+                flowState.IsStopped = true;
+                return (null, 1);
+            }
+        }
+    }
+
+    private sealed class FlowInvariantAssertionStep(
+        Func<SecurityScenarioContext, IReadOnlyList<SecurityFlowStepOutcome>, IReadOnlyDictionary<string, string>, Task<string?>> invariantDetector) : IScenarioStep
+    {
+        public async Task<(MSecurityFinding? Finding, int ProbesExecuted)> ExecuteAsync(
+            BuiltSecurityScenario owner,
+            SecurityScenarioContext context,
+            FlowExecutionState flowState,
+            ILogger logger,
+            CancellationToken cancellationToken)
+        {
+            _ = cancellationToken;
+            try
+            {
+                string? violation = await invariantDetector(
+                        context,
+                        flowState.Outcomes.AsReadOnly(),
+                        flowState.Variables)
+                    .ConfigureAwait(false);
+
+                if (string.IsNullOrWhiteSpace(violation))
+                {
+                    return (null, 0);
+                }
+
+                string chainSummary = string.Join(
+                    " -> ",
+                    flowState.Outcomes.Select(static (o, idx) =>
+                        $"{idx + 1}:{o.StepName}({o.Persona} {o.Method} {o.RequestUri} => HTTP {o.StatusCode}, IsSuccess={o.IsSuccess})"));
+
+                string endpointId = flowState.Outcomes.Count > 0
+                    ? $"{flowState.Outcomes[^1].Method} {flowState.Outcomes[^1].RequestUri}"
+                    : owner.Name;
+
+                string evidence = $"FlowSteps=[{chainSummary}]; InvariantViolation={violation}";
+                MSecurityFinding finding = owner.CreateFinding(
+                    endpointId,
+                    $"Multi-step business-flow scenario '{owner.Name}' violated security invariant after {flowState.Outcomes.Count} step(s).",
+                    evidence);
+
+                return (finding, 0);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(
+                    ex,
+                    "[SecurityScenarioBuilder] Flow invariant evaluator failed in scenario '{ScenarioName}': {Message}",
+                    owner.Name,
+                    ex.Message);
+                return (null, 0);
+            }
+        }
+    }
+
     private sealed class BuiltSecurityScenario(
         string name,
         string ruleId,
@@ -404,13 +729,14 @@ public sealed class SecurityScenarioBuilder
                 ?? (ILogger)NullLogger<SecurityScenarioBuilder>.Instance;
 
             List<MSecurityFinding> findings = [];
+            FlowExecutionState flowState = new();
             int totalProbes = 0;
 
             foreach (IScenarioStep step in steps)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 (MSecurityFinding? finding, int stepProbes) = await step
-                    .ExecuteAsync(this, context, logger, cancellationToken)
+                    .ExecuteAsync(this, context, flowState, logger, cancellationToken)
                     .ConfigureAwait(false);
 
                 totalProbes += stepProbes;

@@ -132,7 +132,72 @@ ISecurityAttackScenario couponRaceScenario = SecurityScenarioBuilder
 
 > If `vulnerabilityDetector` is omitted on `AddConcurrentBurst(...)`, the builder automatically flags the burst whenever `> 1` concurrent request returns HTTP `2xx`.
 
-### Step 3: Register Your Custom Scenarios
+### Step 3: Declarative Multi-Step Business Flow Scenarios (`AddFlowStep` + `AssertFlowInvariant`)
+
+For cross-persona stateful workflows (for example, User A creates an order, User B attempts to approve it, and User A reads the order back to verify its state did not change), chain `AddFlowStep(...)` calls with `{{varName}}` template interpolation and a final `AssertFlowInvariant(...)`:
+
+```csharp
+using System.Text.Json;
+using Muonroi.Core.Abstractions.SecurityTesting;
+using Muonroi.SecurityTesting.Runtime;
+using Muonroi.SecurityTesting.Scenarios;
+
+ISecurityAttackScenario crossPersonaOrderApprovalFlow = SecurityScenarioBuilder
+    .Create("CrossPersonaOrderApprovalInvariant", MSecurityRuleIds.MSEC303)
+    .WithSeverity(MSecuritySeverity.Critical)
+    .WithTaxonomy(owaspApi: "API1:2023", owaspTop10: "A01:2025", cweId: "CWE-639")
+    .AddFlowStep(
+        stepName: "CreateOrder",
+        method: HttpMethod.Post,
+        relativeUriTemplate: "/api/v1/orders",
+        persona: SecurityPersonaDescriptor.AuthorizedOwner,
+        jsonBodyTemplate: """{"amount":250.00,"currency":"USD"}""",
+        extractVariables: (outcome, vars) =>
+        {
+            string? orderId = ResponseEnvelopeInspector.TryHarvestEntityId(response: null, outcome.ResponseBody, singularResourceName: "order");
+            if (!string.IsNullOrWhiteSpace(orderId))
+            {
+                vars["orderId"] = orderId;
+            }
+        },
+        continueIf: static outcome => outcome.IsSuccess)
+    .AddFlowStep(
+        stepName: "UnauthorizedApprove",
+        method: HttpMethod.Post,
+        relativeUriTemplate: "/api/v1/orders/{{orderId}}/approve",
+        persona: SecurityPersonaDescriptor.IntraTenantNonOwner,
+        jsonBodyTemplate: """{"orderId":"{{orderId}}","reason":"self-approved"}""")
+    .AddFlowStep(
+        stepName: "VerifyOrderState",
+        method: HttpMethod.Get,
+        relativeUriTemplate: "/api/v1/orders/{{orderId}}",
+        persona: SecurityPersonaDescriptor.AuthorizedOwner)
+    .AssertFlowInvariant((ctx, outcomes, vars) =>
+    {
+        SecurityFlowStepOutcome? approveStep = outcomes.FirstOrDefault(static o => o.StepName == "UnauthorizedApprove");
+        SecurityFlowStepOutcome? verifyStep = outcomes.FirstOrDefault(static o => o.StepName == "VerifyOrderState");
+
+        if (approveStep is { IsSuccess: true })
+        {
+            return Task.FromResult<string?>(
+                $"Non-owner persona approved order '{vars.GetValueOrDefault("orderId")}' (HTTP {approveStep.StatusCode}).");
+        }
+
+        if (verifyStep is { IsSuccess: true }
+            && verifyStep.ResponseBody.Contains("\"Approved\"", StringComparison.OrdinalIgnoreCase))
+        {
+            return Task.FromResult<string?>(
+                $"Order '{vars.GetValueOrDefault("orderId")}' transitioned to Approved despite rejected approval step.");
+        }
+
+        return Task.FromResult<string?>(null);
+    })
+    .Build();
+```
+
+> Each `SecurityFlowStepOutcome.IsSuccess` automatically inspects both HTTP `2xx` status codes and structured error envelopes (via `ResponseEnvelopeInspector.TryDetectStructuredErrorEnvelope`), so HTTP `200` responses carrying `{"isSuccess":false}` are accurately classified as failures.
+
+### Step 4: Register Your Custom Scenarios
 
 Attach scenarios via `MuonroiSecurityTestOptions.CustomScenarios` (or register `ISecurityAttackScenario` singletons in DI via `configureTestServices`):
 
@@ -143,6 +208,7 @@ await AspNetSecurityAudit.RunAndAssertAsync<Program>(options =>
     options.AuthAdapter = myAuthAdapter;
     options.CustomScenarios.Add(skipDraftApprovalScenario);
     options.CustomScenarios.Add(couponRaceScenario);
+    options.CustomScenarios.Add(crossPersonaOrderApprovalFlow);
 });
 ```
 

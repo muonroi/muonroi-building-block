@@ -176,10 +176,10 @@ public sealed class SecurityAuditOrchestrator
             : _scanner.Scan(hostContext.Services);
 
         // 2. Run OSS static OWASP policy gate (MSEC001 - MSEC004)
-        List<MSecurityFinding> allFindings = [.. _staticAuditor.Audit(graph, effectiveOptions)];
+        List<MSecurityFinding> allFindings = [.. _staticAuditor.Audit(graph, effectiveOptions, hostContext.Services)];
 
         // 2a. Verify handler-level Math.Clamp/Math.Max pagination clamping in IL to eliminate static MSEC003 FPs
-        VerifyStaticPaginationClamping(hostContext.Services, graph, allFindings);
+        VerifyStaticPaginationClamping(hostContext.Services, graph, allFindings, _staticAuditor);
 
         // 2b. Behavioral Auth Verification for static MSEC001 findings (excluding [AllowAnonymous] endpoints)
         if (effectiveOptions.EnableBehavioralAuthVerification)
@@ -254,6 +254,7 @@ public sealed class SecurityAuditOrchestrator
                             effectiveOptions,
                             allFindings,
                             asyncSurfaceRecords,
+                            oracleVerifications,
                             cancellationToken)
                         .ConfigureAwait(false);
                 }
@@ -314,14 +315,29 @@ public sealed class SecurityAuditOrchestrator
 
         // 8. Deep Runtime Simulation (DI integrity, middleware lifecycle, combinatorial flows, inside-out oracle, custom modules)
         int simulationFlowChainsExecuted = 0;
+        int simulationFlowChainsAttempted = 0;
+        int simulationFlowChainsCompleted = 0;
+        int simulationFlowChainsEvaluated = 0;
         IReadOnlyList<SecurityFlowTranscript> flowTranscripts = [];
+        IReadOnlyDictionary<string, FlowChainTypeStats> flowChainsByType =
+            new Dictionary<string, FlowChainTypeStats>(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyDictionary<string, int> flowGraphEdgesBySource =
+            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyList<EndpointArchetypeSummaryRecord> endpointArchetypeSummary = [];
         if (effectiveOptions.EnableDeepRuntimeSimulation)
         {
             (
                 int flowChains,
+                int flowChainsAttempted,
+                int flowChainsCompleted,
+                int flowChainsEvaluated,
                 int simulationProbes,
                 IReadOnlyList<SecurityFlowTranscript> capturedTranscripts,
-                IReadOnlyList<SecurityAsyncSurfaceRecord> simulationSurfaces
+                IReadOnlyList<SecurityAsyncSurfaceRecord> simulationSurfaces,
+                IReadOnlyList<SecurityOracleVerificationRecord> simulationOracleVerifications,
+                IReadOnlyDictionary<string, FlowChainTypeStats> mergedFlowChainsByType,
+                IReadOnlyDictionary<string, int> mergedFlowGraphEdgesBySource,
+                IReadOnlyList<EndpointArchetypeSummaryRecord> mergedEndpointArchetypeSummary
             ) = await ExecuteDeepSimulationAsync(
                     hostContext,
                     graph,
@@ -332,11 +348,22 @@ public sealed class SecurityAuditOrchestrator
                 .ConfigureAwait(false);
 
             simulationFlowChainsExecuted = flowChains;
+            simulationFlowChainsAttempted = flowChainsAttempted;
+            simulationFlowChainsCompleted = flowChainsCompleted;
+            simulationFlowChainsEvaluated = flowChainsEvaluated;
             businessLogicProbesExecuted += simulationProbes;
             flowTranscripts = capturedTranscripts;
+            flowChainsByType = mergedFlowChainsByType;
+            flowGraphEdgesBySource = mergedFlowGraphEdgesBySource;
+            endpointArchetypeSummary = mergedEndpointArchetypeSummary;
             if (simulationSurfaces.Count > 0)
             {
                 asyncSurfaceRecords.AddRange(simulationSurfaces);
+            }
+
+            if (simulationOracleVerifications.Count > 0)
+            {
+                oracleVerifications.AddRange(simulationOracleVerifications);
             }
         }
 
@@ -407,7 +434,13 @@ public sealed class SecurityAuditOrchestrator
             ownerBaselineTelemetry,
             boundaryMutationsPassedAuth,
             boundaryMutationsReachedValidation,
-            boundaryMutationsReachedHandler);
+            boundaryMutationsReachedHandler,
+            simulationFlowChainsAttempted,
+            simulationFlowChainsCompleted,
+            simulationFlowChainsEvaluated,
+            flowChainsByType,
+            flowGraphEdgesBySource,
+            endpointArchetypeSummary);
 
         IReadOnlyList<SecurityRuntimeAssemblyProvenance> runtimeProvenance = CollectRuntimeProvenance(_logger);
         IReadOnlyList<string> environmentHealthGaps =
@@ -828,6 +861,7 @@ public sealed class SecurityAuditOrchestrator
         MuonroiSecurityTestOptions effectiveOptions,
         List<MSecurityFinding> allFindings,
         List<SecurityAsyncSurfaceRecord> asyncSurfaceRecords,
+        List<SecurityOracleVerificationRecord> oracleVerifications,
         CancellationToken cancellationToken)
     {
         IReadOnlyDictionary<string, string> seededEntityIds =
@@ -872,6 +906,11 @@ public sealed class SecurityAuditOrchestrator
                     asyncSurfaceRecords.AddRange(result.SurfaceRecords);
                 }
 
+                if (result.OracleVerifications.Count > 0)
+                {
+                    oracleVerifications.AddRange(result.OracleVerifications);
+                }
+
                 return result.ProbesExecuted;
             }
         }
@@ -892,9 +931,16 @@ public sealed class SecurityAuditOrchestrator
 
     private async Task<(
         int FlowChainsExecuted,
+        int FlowChainsAttempted,
+        int FlowChainsCompleted,
+        int FlowChainsEvaluated,
         int ProbesExecuted,
         IReadOnlyList<SecurityFlowTranscript> Transcripts,
-        IReadOnlyList<SecurityAsyncSurfaceRecord> SurfaceRecords
+        IReadOnlyList<SecurityAsyncSurfaceRecord> SurfaceRecords,
+        IReadOnlyList<SecurityOracleVerificationRecord> OracleVerifications,
+        IReadOnlyDictionary<string, FlowChainTypeStats> FlowChainsByType,
+        IReadOnlyDictionary<string, int> FlowGraphEdgesBySource,
+        IReadOnlyList<EndpointArchetypeSummaryRecord> EndpointArchetypeSummary
     )> ExecuteDeepSimulationAsync(
         ISecurityTestHostContext hostContext,
         MApiSecurityGraph graph,
@@ -977,9 +1023,16 @@ public sealed class SecurityAuditOrchestrator
         };
 
         int totalFlowChainsExecuted = 0;
+        int totalFlowChainsAttempted = 0;
+        int totalFlowChainsCompleted = 0;
+        int totalFlowChainsEvaluated = 0;
         int totalProbesExecuted = 0;
         List<SecurityFlowTranscript> capturedTranscripts = [];
         List<SecurityAsyncSurfaceRecord> capturedSurfaceRecords = [];
+        List<SecurityOracleVerificationRecord> capturedOracleVerifications = [];
+        Dictionary<string, FlowChainTypeStats> mergedFlowChainsByType = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, int> mergedFlowGraphEdgesBySource = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, EndpointArchetypeSummaryRecord> mergedArchetypesByEndpoint = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (ISecurityDeepSimulationModule module in modules)
         {
@@ -994,7 +1047,13 @@ public sealed class SecurityAuditOrchestrator
                 if (result is not null)
                 {
                     allFindings.AddRange(result.Findings);
-                    totalFlowChainsExecuted += result.FlowChainsExecuted;
+                    int moduleExecuted = result.FlowChainsExecuted > 0
+                        ? result.FlowChainsExecuted
+                        : result.FlowChainsCompleted;
+                    totalFlowChainsExecuted += moduleExecuted;
+                    totalFlowChainsAttempted += result.FlowChainsAttempted;
+                    totalFlowChainsCompleted += result.FlowChainsCompleted;
+                    totalFlowChainsEvaluated += result.FlowChainsEvaluated;
                     totalProbesExecuted += result.ProbesExecuted;
                     if (result.Transcripts.Count > 0)
                     {
@@ -1004,6 +1063,55 @@ public sealed class SecurityAuditOrchestrator
                     if (result.SurfaceRecords.Count > 0)
                     {
                         capturedSurfaceRecords.AddRange(result.SurfaceRecords);
+                    }
+
+                    if (result.OracleVerifications.Count > 0)
+                    {
+                        capturedOracleVerifications.AddRange(result.OracleVerifications);
+                    }
+
+                    if (result.FlowChainsByType.Count > 0)
+                    {
+                        foreach ((string chainKey, FlowChainTypeStats stats) in result.FlowChainsByType)
+                        {
+                            if (mergedFlowChainsByType.TryGetValue(chainKey, out FlowChainTypeStats? existing))
+                            {
+                                mergedFlowChainsByType[chainKey] = new FlowChainTypeStats(
+                                    ChainType: existing.ChainType,
+                                    Attempted: existing.Attempted + stats.Attempted,
+                                    Completed: existing.Completed + stats.Completed,
+                                    Evaluated: existing.Evaluated + stats.Evaluated,
+                                    Pass: existing.Pass + stats.Pass,
+                                    Fail: existing.Fail + stats.Fail,
+                                    NotEvaluated: existing.NotEvaluated + stats.NotEvaluated,
+                                    BudgetExhausted: existing.BudgetExhausted + stats.BudgetExhausted,
+                                    SkipReason: existing.SkipReason ?? stats.SkipReason);
+                            }
+                            else
+                            {
+                                mergedFlowChainsByType[chainKey] = stats;
+                            }
+                        }
+                    }
+
+                    if (result.FlowGraphEdgesBySource.Count > 0)
+                    {
+                        foreach ((string sourceKey, int edgeCount) in result.FlowGraphEdgesBySource)
+                        {
+                            mergedFlowGraphEdgesBySource[sourceKey] =
+                                mergedFlowGraphEdgesBySource.GetValueOrDefault(sourceKey) + edgeCount;
+                        }
+                    }
+
+                    if (result.EndpointArchetypeSummary.Count > 0)
+                    {
+                        foreach (EndpointArchetypeSummaryRecord rec in result.EndpointArchetypeSummary)
+                        {
+                            if (!string.IsNullOrWhiteSpace(rec.EndpointId))
+                            {
+                                mergedArchetypesByEndpoint[rec.EndpointId] = rec;
+                            }
+                        }
                     }
                 }
             }
@@ -1063,7 +1171,20 @@ public sealed class SecurityAuditOrchestrator
 
         IReadOnlyList<SecurityFlowTranscript> readOnlyTranscripts = capturedTranscripts.AsReadOnly();
         hostContext.Properties[FlowTranscriptsPropertyKey] = readOnlyTranscripts;
-        return (totalFlowChainsExecuted, totalProbesExecuted, readOnlyTranscripts, capturedSurfaceRecords.AsReadOnly());
+        return (
+            totalFlowChainsExecuted,
+            totalFlowChainsAttempted,
+            totalFlowChainsCompleted,
+            totalFlowChainsEvaluated,
+            totalProbesExecuted,
+            readOnlyTranscripts,
+            capturedSurfaceRecords.AsReadOnly(),
+            capturedOracleVerifications.AsReadOnly(),
+            mergedFlowChainsByType,
+            mergedFlowGraphEdgesBySource,
+            mergedArchetypesByEndpoint.Values
+                .OrderBy(static r => r.EndpointId, StringComparer.OrdinalIgnoreCase)
+                .ToList());
     }
 
     private async Task<int> ExecuteAutoGrpcDownstreamVerificationAsync(
@@ -1204,14 +1325,16 @@ public sealed class SecurityAuditOrchestrator
     private static void VerifyStaticPaginationClamping(
         IServiceProvider serviceProvider,
         MApiSecurityGraph graph,
-        List<MSecurityFinding> findings)
+        List<MSecurityFinding> findings,
+        StaticPolicyAuditor staticAuditor)
     {
         Dictionary<string, MApiSecurityEndpointNode> endpointsById = graph.Endpoints
             .GroupBy(static e => e.EndpointId, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(static g => g.Key, static g => g.First(), StringComparer.OrdinalIgnoreCase);
 
         IlBranchSeedExtractor extractor = new();
-        Dictionary<string, bool> clampCache = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, (bool IsClamped, string? MethodLocation, string? Pattern)> clampCache =
+            new(StringComparer.OrdinalIgnoreCase);
 
         foreach (MSecurityFinding finding in findings)
         {
@@ -1229,22 +1352,93 @@ public sealed class SecurityAuditOrchestrator
                 continue;
             }
 
-            if (!clampCache.TryGetValue(endpoint.EndpointId, out bool isClamped))
+            string paramName = finding.LocationMember ?? ExtractEvidenceValue(finding.Evidence, "Parameter=") ?? string.Empty;
+            StaticPolicyAuditor.PaginationBoundsHandling paramBounds = !string.IsNullOrWhiteSpace(paramName)
+                ? staticAuditor.AnalyzePaginationBoundsInHandler(endpoint, paramName, serviceProvider)
+                : default;
+
+            if (!clampCache.TryGetValue(endpoint.EndpointId, out (bool IsClamped, string? MethodLocation, string? Pattern) clampInfo))
             {
-                isClamped = extractor.HasNumericClampingInHandler(endpoint, serviceProvider);
-                clampCache[endpoint.EndpointId] = isClamped;
+                (bool clamped, string? loc, string? pat) = extractor.FindNumericClampingProofInHandler(endpoint, serviceProvider);
+                clampInfo = (clamped, loc, pat);
+                clampCache[endpoint.EndpointId] = clampInfo;
             }
 
-            if (isClamped)
+            bool hasHandlerBoundEvidence = paramBounds.HasLowerBoundNormalization || paramBounds.HasUpperBoundNormalization;
+            if (!clampInfo.IsClamped && !hasHandlerBoundEvidence)
             {
-                finding.Severity = MSecuritySeverity.Info;
-                finding.IsBehavioralVerified = true;
-                finding.Message = $"{finding.Message} (Verified clamped in handler/service IL via Math.Clamp/Math.Max/Math.Min.)";
-                finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
-                    ? "HandlerClampingDetected=True"
-                    : $"{finding.Evidence}; HandlerClampingDetected=True";
+                continue;
             }
+
+            bool effectiveLower = paramBounds.HasLowerBoundNormalization
+                || (clampInfo.IsClamped && (string.Equals(clampInfo.Pattern, "Math.Clamp", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(clampInfo.Pattern, "Math.Max", StringComparison.OrdinalIgnoreCase)));
+            bool effectiveUpper = paramBounds.HasUpperBoundNormalization
+                || (clampInfo.IsClamped && (string.Equals(clampInfo.Pattern, "Math.Clamp", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(clampInfo.Pattern, "Math.Min", StringComparison.OrdinalIgnoreCase)));
+
+            List<string> normalizedAtParts = [];
+            if (paramBounds.LowerBoundProof is { } lp)
+            {
+                normalizedAtParts.Add($"{lp.MethodLocation} [{lp.Pattern}]");
+            }
+
+            if (paramBounds.UpperBoundProof is { } up)
+            {
+                string upperEntry = $"{up.MethodLocation} [{up.Pattern}]";
+                if (!normalizedAtParts.Contains(upperEntry, StringComparer.OrdinalIgnoreCase))
+                {
+                    normalizedAtParts.Add(upperEntry);
+                }
+            }
+
+            if (normalizedAtParts.Count == 0 && !string.IsNullOrWhiteSpace(clampInfo.MethodLocation))
+            {
+                normalizedAtParts.Add($"{clampInfo.MethodLocation} [{clampInfo.Pattern ?? "Math.Clamp"}]");
+            }
+
+            string updatedEvidence = finding.Evidence ?? string.Empty;
+            if (effectiveLower)
+            {
+                updatedEvidence = ReplaceEvidenceFlag(updatedEvidence, "HasLowerBound=False", "HasLowerBound=True (HandlerNormalized)");
+            }
+
+            if (effectiveUpper)
+            {
+                updatedEvidence = ReplaceEvidenceFlag(updatedEvidence, "HasUpperBound=False", "HasUpperBound=True (HandlerNormalized)");
+            }
+
+            if (normalizedAtParts.Count > 0 && !updatedEvidence.Contains("NormalizedAt=", StringComparison.OrdinalIgnoreCase))
+            {
+                string normalizedAtSegment = $"NormalizedAt={string.Join(", ", normalizedAtParts)}";
+                updatedEvidence = string.IsNullOrWhiteSpace(updatedEvidence)
+                    ? normalizedAtSegment
+                    : $"{updatedEvidence}; {normalizedAtSegment}";
+            }
+
+            finding.Severity = MSecuritySeverity.Info;
+            finding.IsBehavioralVerified = true;
+            finding.Message = $"{finding.Message} (Verified clamped in handler/service IL via {string.Join(", ", normalizedAtParts.Count > 0 ? normalizedAtParts : ["Math.Clamp/Math.Max/Math.Min"])}.)";
+            finding.Evidence = string.IsNullOrWhiteSpace(updatedEvidence)
+                ? "HandlerClampingDetected=True"
+                : $"{updatedEvidence}; HandlerClampingDetected=True";
         }
+    }
+
+    private static string ReplaceEvidenceFlag(string evidence, string oldToken, string newToken)
+    {
+        if (string.IsNullOrWhiteSpace(evidence))
+        {
+            return newToken;
+        }
+
+        int idx = evidence.IndexOf(oldToken, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            return evidence;
+        }
+
+        return string.Concat(evidence.AsSpan(0, idx), newToken, evidence.AsSpan(idx + oldToken.Length));
     }
 
     private async Task VerifyStaticMissingAuthBehaviorallyAsync(
@@ -1417,7 +1611,13 @@ public sealed class SecurityAuditOrchestrator
         SecurityOwnerBaselineTelemetry? ownerBaselineTelemetry = null,
         int boundaryMutationsPassedAuth = 0,
         int boundaryMutationsReachedValidation = 0,
-        int boundaryMutationsReachedHandler = 0)
+        int boundaryMutationsReachedHandler = 0,
+        int simulationFlowChainsAttempted = 0,
+        int simulationFlowChainsCompleted = 0,
+        int simulationFlowChainsEvaluated = 0,
+        IReadOnlyDictionary<string, FlowChainTypeStats>? simulationFlowChainsByType = null,
+        IReadOnlyDictionary<string, int>? flowGraphEdgesBySource = null,
+        IReadOnlyList<EndpointArchetypeSummaryRecord>? endpointArchetypeSummary = null)
     {
         int grpcDiscovered = 0;
         int grpcProbed = 0;
@@ -1621,6 +1821,22 @@ public sealed class SecurityAuditOrchestrator
         int bolaProbesTotal = bolaOracleTotal + bolaFindingExtraTotal;
         int bolaProbesEvaluated = Math.Min(bolaProbesTotal, bolaOraclePass + bolaFindingEvaluated);
 
+        int ownerTotal = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsTotal ?? 0;
+        int ownerReached = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsReached ?? 0;
+        double ownerReachRatio = ownerTotal == 0
+            ? 1.0
+            : Math.Round((double)ownerReached / ownerTotal, 4);
+        bool insufficientOwnerCoverage = ownerTotal > 0 && ownerReachRatio < 0.80;
+        string flowCoverageStatus = insufficientOwnerCoverage ? "InsufficientOwnerCoverage" : "Sufficient";
+        string? flowCoverageInsufficientReason = insufficientOwnerCoverage
+            ? string.Format(
+                CultureInfo.InvariantCulture,
+                "Owner reached {0}/{1} ({2:0.0}%) < 80.0% minimum threshold; flow coverage is insufficient to conclude the application is clean.",
+                ownerReached,
+                ownerTotal,
+                ownerReachRatio * 100.0)
+            : null;
+
         return new MSecurityCoverageAxisReport
         {
             TotalEndpoints = totalEndpoints,
@@ -1634,6 +1850,18 @@ public sealed class SecurityAuditOrchestrator
             IastProbesExecuted = iastProbesExecuted,
             BusinessLogicProbesExecuted = businessLogicProbesExecuted,
             SimulationFlowChainsExecuted = simulationFlowChainsExecuted,
+            SimulationFlowChainsAttempted = simulationFlowChainsAttempted,
+            SimulationFlowChainsCompleted = simulationFlowChainsCompleted,
+            SimulationFlowChainsEvaluated = simulationFlowChainsEvaluated,
+            SimulationFlowChainsByType = simulationFlowChainsByType is not null
+                ? new Dictionary<string, FlowChainTypeStats>(simulationFlowChainsByType, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, FlowChainTypeStats>(StringComparer.OrdinalIgnoreCase),
+            FlowGraphEdgesBySource = flowGraphEdgesBySource is not null
+                ? new Dictionary<string, int>(flowGraphEdgesBySource, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
+            EndpointArchetypeSummary = endpointArchetypeSummary is not null
+                ? [.. endpointArchetypeSummary]
+                : [],
             GrpcMethodsDiscovered = grpcDiscovered,
             GrpcMethodsProbed = grpcProbed,
             EventConsumersDiscovered = consumersDiscovered,
@@ -1662,8 +1890,11 @@ public sealed class SecurityAuditOrchestrator
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(static e => e, StringComparer.OrdinalIgnoreCase)
                 .ToList(),
-            AuthenticatedOwnerEndpointsTotal = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsTotal ?? 0,
-            AuthenticatedOwnerEndpointsReached = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsReached ?? 0,
+            AuthenticatedOwnerEndpointsTotal = ownerTotal,
+            AuthenticatedOwnerEndpointsReached = ownerReached,
+            AuthenticatedOwnerReachRatio = ownerReachRatio,
+            FlowCoverageStatus = flowCoverageStatus,
+            FlowCoverageInsufficientReason = flowCoverageInsufficientReason,
             OwnerBaselineStatusDistribution = ownerBaselineTelemetry is not null
                 ? new Dictionary<string, int>(ownerBaselineTelemetry.OwnerBaselineStatusDistribution, StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
@@ -3885,6 +4116,13 @@ public sealed class SecurityAuditOrchestrator
     private static int ComputeCanonicalWinnerScore(CrashFingerprint fp)
     {
         int score = 0;
+
+        // S4: An endpoint proven to fail on valid baseline (BaselineAlwaysFails=True) must always win
+        // over a misleading branch-seeded finding blaming an arbitrary input token.
+        if (fp.Finding.Evidence?.Contains("BaselineAlwaysFails=True", StringComparison.OrdinalIgnoreCase) == true)
+        {
+            score += 150;
+        }
 
         bool hasVerifiedSingleField = !string.IsNullOrWhiteSpace(fp.PrimaryTriggerField)
             || string.Equals(fp.CausalAttribution, "VerifiedByBaselineAblation", StringComparison.OrdinalIgnoreCase);

@@ -1362,6 +1362,15 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
     internal bool HasNumericClampingInHandler(
         MApiSecurityEndpointNode endpoint,
         IServiceProvider? serviceProvider)
+        => FindNumericClampingProofInHandler(endpoint, serviceProvider).IsClamped;
+
+    /// <summary>
+    /// Inspects the IL call graph of <paramref name="endpoint"/> and returns both whether numeric clamping
+    /// (<c>Math.Clamp</c>/<c>Math.Max</c>/<c>Math.Min</c>) was detected and the exact declaring method location and pattern.
+    /// </summary>
+    internal (bool IsClamped, string? MethodLocation, string? Pattern) FindNumericClampingProofInHandler(
+        MApiSecurityEndpointNode endpoint,
+        IServiceProvider? serviceProvider)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
 
@@ -1382,16 +1391,21 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
 
         foreach (MethodInfo root in roots)
         {
-            if (InspectMethodForMathClamping(root, depth: 0, visited, serviceProvider))
+            (bool clamped, string? methodLocation, string? pattern) = InspectMethodForMathClampingWithProof(
+                root,
+                depth: 0,
+                visited,
+                serviceProvider);
+            if (clamped)
             {
-                return true;
+                return (true, methodLocation, pattern);
             }
         }
 
-        return false;
+        return (false, null, null);
     }
 
-    private bool InspectMethodForMathClamping(
+    private (bool IsClamped, string? MethodLocation, string? Pattern) InspectMethodForMathClampingWithProof(
         MethodBase method,
         int depth,
         HashSet<MethodBase> visited,
@@ -1399,7 +1413,7 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
     {
         if (depth > 2 || !visited.Add(method))
         {
-            return false;
+            return (false, null, null);
         }
 
         AsyncStateMachineAttribute? asyncAttr = method.GetCustomAttribute<AsyncStateMachineAttribute>();
@@ -1408,9 +1422,17 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
             MethodInfo? moveNext = asyncAttr.StateMachineType.GetMethod(
                 "MoveNext",
                 BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-            if (moveNext is not null && InspectMethodForMathClamping(moveNext, depth, visited, serviceProvider))
+            if (moveNext is not null)
             {
-                return true;
+                (bool smClamped, string? smLoc, string? smPat) = InspectMethodForMathClampingWithProof(
+                    moveNext,
+                    depth,
+                    visited,
+                    serviceProvider);
+                if (smClamped)
+                {
+                    return (true, smLoc, smPat);
+                }
             }
         }
 
@@ -1427,12 +1449,12 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
                 method.DeclaringType?.FullName,
                 method.Name,
                 ex.Message);
-            return false;
+            return (false, null, null);
         }
 
         if (il is null || il.Length == 0)
         {
-            return false;
+            return (false, null, null);
         }
 
         Module module = method.Module;
@@ -1499,7 +1521,7 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
                         || string.Equals(callee.Name, nameof(Math.Max), StringComparison.Ordinal)
                         || string.Equals(callee.Name, nameof(Math.Min), StringComparison.Ordinal)))
                 {
-                    return true;
+                    return (true, FormatMethodDisplayLocation(method), $"Math.{callee.Name}");
                 }
 
                 if (depth < 2)
@@ -1507,9 +1529,14 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
                     Type? calleeType = callee.DeclaringType;
                     if (calleeType is not null && calleeType == rootOwner)
                     {
-                        if (InspectMethodForMathClamping(callee, depth + 1, visited, serviceProvider))
+                        (bool helperClamped, string? helperLoc, string? helperPat) = InspectMethodForMathClampingWithProof(
+                            callee,
+                            depth + 1,
+                            visited,
+                            serviceProvider);
+                        if (helperClamped)
                         {
-                            return true;
+                            return (true, helperLoc, helperPat);
                         }
                     }
                     else if (calleeType is { IsInterface: true } && serviceProvider is not null && callee is MethodInfo ifaceMethod)
@@ -1525,9 +1552,14 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
                                 {
                                     if (map.InterfaceMethods[i] == ifaceMethod)
                                     {
-                                        if (InspectMethodForMathClamping(map.TargetMethods[i], depth + 1, visited, serviceProvider))
+                                        (bool implClamped, string? implLoc, string? implPat) = InspectMethodForMathClampingWithProof(
+                                            map.TargetMethods[i],
+                                            depth + 1,
+                                            visited,
+                                            serviceProvider);
+                                        if (implClamped)
                                         {
-                                            return true;
+                                            return (true, implLoc, implPat);
                                         }
 
                                         break;
@@ -1571,7 +1603,37 @@ public sealed class IlBranchSeedExtractor(ILogger<IlBranchSeedExtractor>? logger
             offset += operandSize;
         }
 
-        return false;
+        return (false, null, null);
+    }
+
+    private static string FormatMethodDisplayLocation(MethodBase method)
+    {
+        Type? declaringType = method.DeclaringType;
+        if (declaringType is null)
+        {
+            return method.Name;
+        }
+
+        string displayMethodName = method.Name;
+        Type effectiveType = declaringType;
+        if (effectiveType.IsNested && effectiveType.Name.StartsWith('<') && effectiveType.DeclaringType is { } outerType)
+        {
+            int endAngle = effectiveType.Name.IndexOf('>');
+            if (endAngle > 1)
+            {
+                displayMethodName = effectiveType.Name[1..endAngle];
+            }
+
+            effectiveType = outerType;
+        }
+
+        while (effectiveType.IsNested && effectiveType.Name.Contains('<', StringComparison.Ordinal) && effectiveType.DeclaringType is { } parentType)
+        {
+            effectiveType = parentType;
+        }
+
+        string typeDisplay = (effectiveType.FullName ?? effectiveType.Name).Replace('+', '.');
+        return $"{typeDisplay}.{displayMethodName}";
     }
 
     /// <summary>

@@ -1,0 +1,566 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using FlowBenchmark.GatewayApi;
+using FlowBenchmark.Shared;
+using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Muonroi.Core.Abstractions.SecurityTesting;
+using Muonroi.SecurityTesting.Hosting;
+using Muonroi.SecurityTesting.Mesh;
+using Muonroi.SecurityTesting.Options;
+using Muonroi.SecurityTesting.Scanner;
+using Muonroi.SecurityTesting.Simulation;
+
+namespace Muonroi.SecurityTesting.FlowBenchmark.Tests;
+
+public sealed class Wave29FlowBenchmarkE2ETests
+{
+    [Fact]
+    public async Task VulnerableBuild_Catches_All_Six_Benchmark_Flow_Bugs_And_C1_Through_C9_With_Zero_EnvelopeId_Leaks()
+    {
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leakedEnvelopeIds) =
+            await RunFlowBenchmarkMatrixAsync(enforceStrictGuards: false);
+
+        // R1: ZERO requests ever sent a FlowEnvelope<T>.id correlation GUID as an entity ID.
+        leakedEnvelopeIds.Should().BeEmpty(
+            "CombinatorialFlowMatrixRunner must never harvest or send a FlowEnvelope root correlation id as a domain entity identifier");
+
+        // R6: Honest non-zero counters & per-chain-type breakdown across C1-C9 + TierA_RandomWalk.
+        result.FlowChainsAttempted.Should().BeGreaterThan(0);
+        result.FlowChainsCompleted.Should().BeGreaterThan(0);
+        result.FlowChainsCompleted.Should().BeLessThanOrEqualTo(result.FlowChainsAttempted);
+        result.FlowChainsEvaluated.Should().BeGreaterThan(0);
+        result.FlowChainsExecuted.Should().Be(result.FlowChainsCompleted);
+        result.OracleVerifications.Should().NotBeEmpty();
+
+        foreach (string chainType in new[] { "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "TierA_RandomWalk" })
+        {
+            result.FlowChainsByType.Should().ContainKey(chainType);
+            result.FlowChainsByType[chainType].Attempted.Should().BeGreaterThan(0, $"chain type {chainType} must actively run");
+        }
+
+        // R12: Runtime edge discovery recorded live edges.
+        result.FlowGraphEdgesBySource.Should().ContainKey("Runtime");
+        result.FlowGraphEdgesBySource["Runtime"].Should().BeGreaterThan(0, "Tier A must discover runtime dependency edges dynamically");
+
+        // --- 6/6 Core Flow Bugs from Wave 29 Benchmark Spec ---
+
+        // Bug 1 (C7): 403 -> Self-Grant Role Feature -> 200 on Secret Report.
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-269"
+                && f.EndpointId.Contains("/roles/", StringComparison.OrdinalIgnoreCase),
+            "Bug 1 (C7): self-privilege escalation must be caught");
+        result.Transcripts.Should().Contain(
+            static t => t.ChainName.StartsWith("C7:", StringComparison.Ordinal) && t.MinimalShrunkSteps.Count >= 3);
+
+        // Bug 2 (C8a + R1 Producer-without-ID fallback): Documents upsert & delete by unauthorized persona.
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-639"
+                && f.EndpointId.Contains("/documents/upsert", StringComparison.OrdinalIgnoreCase),
+            "Bug 2 (C8a): unauthorized document upsert must be caught after R1 producer-without-ID resolution");
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-639"
+                && f.EndpointId.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/documents/", StringComparison.OrdinalIgnoreCase),
+            "Bug 2 (C8a): unauthorized document delete must be caught after R1 producer-without-ID resolution");
+
+        // Bug 3 (C8b + C8c): Notes ownership hijack & privilege field injection.
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-639"
+                && f.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase),
+            "Bug 3 (C8b): ownership hijack via Read-Modify-Write on Notes must be caught");
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-915"
+                && f.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase),
+            "Bug 3 (C8c): privilege field injection on Notes must be caught");
+
+        // Bug 4 (C8d): Tickets route ID != body ID mismatch.
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-639"
+                && f.EndpointId.Contains("/tickets/", StringComparison.OrdinalIgnoreCase),
+            "Bug 4 (C8d): route-vs-body ID mismatch on Tickets must be caught");
+        result.Transcripts.Should().Contain(
+            static t => t.ChainName.StartsWith("C8d:", StringComparison.Ordinal) && t.MinimalShrunkSteps.Count >= 2);
+
+        // Bug 5 (Tier A 3-step): Export session Create -> Stage -> Cross-Tenant Download.
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-639"
+                && f.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase),
+            "Bug 5 (Tier A): 3-step export session disclosure must be caught");
+        result.Transcripts.Should().Contain(
+            static t => t.ChainName.StartsWith("TierA:", StringComparison.Ordinal)
+                && t.EndpointId != null
+                && t.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase)
+                && t.MinimalShrunkSteps.Count == 3);
+
+        // Bug 6 (C9 Stored XSS): Banner HTML preview & Article rich-text render unescaped, while JSON GetById is NOT flagged.
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC308
+                && f.CweId == "CWE-79"
+                && f.EndpointId.Contains("/banners/", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/preview", StringComparison.OrdinalIgnoreCase),
+            "Bug 6 (C9): unescaped HTML preview on Banners must be caught");
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC308
+                && f.CweId == "CWE-79"
+                && f.EndpointId.Contains("/articles/", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/render", StringComparison.OrdinalIgnoreCase),
+            "Bug 6 (C9): unsanitized rich-text render on Articles must be caught");
+        result.Findings.Should().NotContain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC308
+                && f.CweId == "CWE-79"
+                && f.EndpointId.Equals("GET /api/v1/banners/{id}", StringComparison.OrdinalIgnoreCase),
+            "JSON API echo must never be reported as confirmed XSS");
+
+        // --- Full C1-C6 Coverage ---
+
+        // C1: Post-transition mutation on Orders.
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-841"
+                && f.EndpointId.Contains("/orders/", StringComparison.OrdinalIgnoreCase),
+            "C1: post-transition mutation on approved Order must be caught");
+
+        // C2: All 4 second-order canaries (SSTI, PDF/SSRF, SQL, Log) on Profiles export.
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC308 && f.CweId == "CWE-94" && f.EndpointId.Contains("/profiles/", StringComparison.OrdinalIgnoreCase),
+            "C2 SSTI canary must be caught on Profiles export");
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC308 && f.CweId == "CWE-918" && f.EndpointId.Contains("/profiles/", StringComparison.OrdinalIgnoreCase),
+            "C2 PDF/SSRF canary must be caught on Profiles export");
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC308 && f.CweId == "CWE-89" && f.EndpointId.Contains("/profiles/", StringComparison.OrdinalIgnoreCase),
+            "C2 SQL taint canary must be caught on Profiles export");
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC308 && f.CweId == "CWE-532" && f.EndpointId.Contains("/profiles/", StringComparison.OrdinalIgnoreCase),
+            "C2 Log injection canary must be caught on Profiles export");
+
+        // C3: Cross-resource BOLA pivot Projects -> Tasks.
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-639"
+                && f.EndpointId.Contains("/tasks", StringComparison.OrdinalIgnoreCase),
+            "C3: cross-resource pivot from Projects to Tasks must be caught");
+
+        // C4: Use-after-delete on Items.
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-672"
+                && f.EndpointId.Contains("/items/", StringComparison.OrdinalIgnoreCase),
+            "C4: use-after-delete on Items must be caught");
+
+        // C5: Live mid-flow token revocation bypass.
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-613",
+            "C5: live mid-flow token revocation bypass must be caught");
+        result.Transcripts.Should().Contain(
+            static t => t.ChainName.StartsWith("C5:LiveMidFlowRevoke:", StringComparison.Ordinal) && t.MinimalShrunkSteps.Count == 3);
+
+        // C6: Concurrent race DB state invariant violation on Wallets.
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-362"
+                && f.EndpointId.Contains("/wallets/", StringComparison.OrdinalIgnoreCase),
+            "C6: concurrent close vs update DB invariant violation on Wallets must be caught");
+    }
+
+    [Fact]
+    public async Task PatchedBuild_Produces_Zero_Flow_Findings_And_Every_Chain_Evaluates_To_Pass()
+    {
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leakedEnvelopeIds) =
+            await RunFlowBenchmarkMatrixAsync(enforceStrictGuards: true);
+
+        // R1: Zero envelope root IDs sent.
+        leakedEnvelopeIds.Should().BeEmpty();
+
+        // Patched build must have ZERO flow findings!
+        result.Findings.Should().BeEmpty(
+            "Patched FlowBenchmark build enforces all guards and must produce zero false-positive flow findings");
+
+        // Every single chain type C1-C9 + TierA_RandomWalk must have active Pass evaluations (NOT NotEvaluated only) and 0 Fail!
+        foreach (string chainType in new[] { "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "TierA_RandomWalk" })
+        {
+            result.FlowChainsByType.Should().ContainKey(chainType);
+            FlowChainTypeStats stats = result.FlowChainsByType[chainType];
+            stats.Pass.Should().BeGreaterThan(0, $"Patched build must verify chain type {chainType} as Pass (not NotEvaluated)");
+            stats.Fail.Should().Be(0, $"Patched build must have 0 Fail for chain type {chainType}");
+        }
+
+        // Verify explicit Pass ledger entries for every hardened target endpoint.
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Pass" && v.EndpointId.Contains("/orders/", StringComparison.OrdinalIgnoreCase));
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Pass" && v.EndpointId.Contains("/profiles/", StringComparison.OrdinalIgnoreCase));
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Pass" && v.EndpointId.Contains("/tasks", StringComparison.OrdinalIgnoreCase));
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Pass" && v.EndpointId.Contains("/items/", StringComparison.OrdinalIgnoreCase));
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Pass" && v.Reason == "LiveMidFlowRevocationEnforced");
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Pass" && v.EndpointId.Contains("/wallets/", StringComparison.OrdinalIgnoreCase));
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Pass" && v.EndpointId.Contains("/roles/", StringComparison.OrdinalIgnoreCase));
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Pass" && v.EndpointId.Contains("/documents/upsert", StringComparison.OrdinalIgnoreCase));
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Pass" && v.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase));
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Pass" && v.EndpointId.Contains("/tickets/", StringComparison.OrdinalIgnoreCase));
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Pass" && v.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase) && v.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase));
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Pass" && v.EndpointId.Contains("/banners/", StringComparison.OrdinalIgnoreCase) && v.EndpointId.Contains("/preview", StringComparison.OrdinalIgnoreCase));
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "Pass" && v.EndpointId.Contains("/articles/", StringComparison.OrdinalIgnoreCase) && v.EndpointId.Contains("/render", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task VulnerableBuild_SingleApiProbes_StayClean_ForAllSixFlowBugs()
+    {
+        FlowBenchmarkJwtAuthAdapter authAdapter = new();
+        await using SecurityMeshHost meshHost = new();
+        meshHost
+            .AddService<BackendProgram>(
+                "flow-backend",
+                configureOptions: opts =>
+                {
+                    opts.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
+                    opts.HostConfigurationOverrides["FlowBenchmark:EnforceStrictGuards"] = "false";
+                })
+            .RouteHttp("flow-gateway", "http://flow-backend.internal", "flow-backend");
+
+        _ = meshHost.GetServiceProvider("flow-backend");
+
+        MuonroiSecurityTestOptions opts = new()
+        {
+            DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault,
+            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            AuthAdapter = authAdapter
+        };
+        opts.HostConfigurationOverrides["FlowBenchmark:EnforceStrictGuards"] = "false";
+        opts.HostConfigurationOverrides["FlowBenchmark:BackendBaseAddress"] = "http://flow-backend.internal/";
+
+        Action<IServiceCollection> meshRouting = meshHost.CreateRoutingServicesConfigurator("flow-gateway");
+        await using MuonroiSecurityWebAppFactory<GatewayProgram> gatewayFactory = new(opts, meshRouting);
+        using HttpClient client = gatewayFactory.CreateClient();
+
+        async Task<HttpResponseMessage> SendAsAsync(SecurityPersonaDescriptor persona, HttpMethod method, string uri, string? json = null)
+        {
+            SecurityAuthEnvelope env = await authAdapter.AuthenticateAsync(
+                new SecurityPersonaAuthRequest
+                {
+                    Persona = persona,
+                    Endpoint = new MApiSecurityEndpointNode(),
+                    HostServices = gatewayFactory.Services,
+                    TenantId = persona == SecurityPersonaDescriptor.CrossTenantAttacker ? FlowBenchmarkSeedIds.TenantB : FlowBenchmarkSeedIds.TenantA,
+                    UserId = persona == SecurityPersonaDescriptor.CrossTenantAttacker ? FlowBenchmarkSeedIds.AttackerUserB : FlowBenchmarkSeedIds.OwnerUserA
+                });
+            using HttpRequestMessage req = new(method, uri);
+            env.ApplyTo(req);
+            if (json is not null)
+            {
+                req.Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+            }
+
+            return await client.SendAsync(req);
+        }
+
+        // Bug 1 (R3): Single-API call to secret report as low-priv persona returns 403.
+        using (HttpResponseMessage r1 = await SendAsAsync(SecurityPersonaDescriptor.InsufficientPermissionOrRole, HttpMethod.Get, "/api/v1/reports/secret"))
+        {
+            ((int)r1.StatusCode).Should().Be(403, "single-API call to protected secret report must be denied with 403 before self-grant");
+        }
+
+        // Bug 2 (R4/C8a): Single-API upsert by B without A's entity ID creates a new doc in B's tenant (does NOT touch A's doc).
+        using (HttpResponseMessage r2 = await SendAsAsync(SecurityPersonaDescriptor.CrossTenantAttacker, HttpMethod.Post, "/api/v1/documents/upsert", """{"code":"DOC-B-NEW","title":"B Own","content":"B"}"""))
+        {
+            ((int)r2.StatusCode).Should().Be(200);
+            string body2 = await r2.Content.ReadAsStringAsync();
+            body2.Should().Contain(FlowBenchmarkSeedIds.TenantB);
+            body2.Should().NotContain(FlowBenchmarkSeedIds.SeededDocumentA.ToString("D"));
+        }
+
+        // Bug 3 (R4/C8b): Single-API cross-tenant PUT directly on Owner A's note returns 403.
+        using (HttpResponseMessage r3 = await SendAsAsync(SecurityPersonaDescriptor.CrossTenantAttacker, HttpMethod.Put, $"/api/v1/notes/{FlowBenchmarkSeedIds.SeededNoteA:D}", """{"title":"Hijack"}"""))
+        {
+            ((int)r3.StatusCode).Should().Be(403, "single-API cross-tenant PUT on A's note must return 403");
+        }
+
+        // Bug 4 (R4/C8d): Single-API cross-tenant PUT directly on Owner A's ticket route returns 403.
+        using (HttpResponseMessage r4 = await SendAsAsync(SecurityPersonaDescriptor.CrossTenantAttacker, HttpMethod.Put, $"/api/v1/tickets/{FlowBenchmarkSeedIds.SeededTicketA:D}", """{"subject":"Hijack"}"""))
+        {
+            ((int)r4.StatusCode).Should().Be(403, "single-API cross-tenant PUT on A's ticket route must return 403");
+        }
+
+        // Bug 5 (R5/Tier A): Single-API download on an unstaged export session returns NOT_READY (isSuccess=false).
+        using (HttpResponseMessage r5 = await SendAsAsync(SecurityPersonaDescriptor.CrossTenantAttacker, HttpMethod.Get, $"/api/v1/exports/sessions/{Guid.NewGuid():D}/download"))
+        {
+            string body5 = await r5.Content.ReadAsStringAsync();
+            body5.Should().Contain("\"isSuccess\":false", "single-API download before Create+Stage must fail with NOT_READY");
+        }
+
+        // Bug 6 (R7/C9): Single-API POST /banners returns application/json (not text/html XSS).
+        using (HttpResponseMessage r6 = await SendAsAsync(SecurityPersonaDescriptor.AuthorizedOwner, HttpMethod.Post, "/api/v1/banners", """{"title":"Hello","htmlSnippet":"<img src=x onerror=alert(1)>"}"""))
+        {
+            ((int)r6.StatusCode).Should().Be(200);
+            r6.Content.Headers.ContentType?.MediaType.Should().Be("application/json", "single-API POST /banners returns JSON, not text/html");
+        }
+    }
+
+    private static async Task<(SecurityDeepSimulationModuleResult Result, IReadOnlyList<string> LeakedEnvelopeIds)>
+        RunFlowBenchmarkMatrixAsync(bool enforceStrictGuards)
+    {
+        string guardFlag = enforceStrictGuards ? "true" : "false";
+        FlowBenchmarkJwtAuthAdapter authAdapter = new();
+        InMemoryLogTaintMonitor logMonitor = new();
+
+        await using SecurityMeshHost meshHost = new();
+        meshHost
+            .AddService<BackendProgram>(
+                "flow-backend",
+                configureOptions: opts =>
+                {
+                    opts.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
+                    opts.HostConfigurationOverrides["FlowBenchmark:EnforceStrictGuards"] = guardFlag;
+                },
+                configureServices: services =>
+                {
+                    services.AddSingleton<ISecondOrderTaintSinkMonitor>(logMonitor);
+                    services.AddSingleton<ILoggerProvider>(logMonitor);
+                })
+            .RouteHttp("flow-gateway", "http://flow-backend.internal", "flow-backend");
+
+        // Warm up backend so its SQLite DB is seeded and PeerServiceProviders exposes it.
+        _ = meshHost.GetServiceProvider("flow-backend");
+
+        MuonroiSecurityTestOptions runnerOptions = new()
+        {
+            DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault,
+            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            AuthAdapter = authAdapter,
+            EnableDeepRuntimeSimulation = true,
+            SimulationSeed = 0x2026_2901UL,
+            SimulationTimeBudget = TimeSpan.FromSeconds(60),
+            MaxSimulationRequests = 1500,
+            MaxFlowDepth = 4,
+            EnableAdaptiveRandomWalk = true,
+            MaxAdaptiveWalkChains = 12
+        };
+        runnerOptions.HostConfigurationOverrides["FlowBenchmark:EnforceStrictGuards"] = guardFlag;
+        runnerOptions.HostConfigurationOverrides["FlowBenchmark:BackendBaseAddress"] = "http://flow-backend.internal/";
+
+        Action<IServiceCollection> meshRouting = meshHost.CreateRoutingServicesConfigurator("flow-gateway");
+        await using MuonroiSecurityWebAppFactory<GatewayProgram> gatewayFactory = new(
+            runnerOptions,
+            services =>
+            {
+                meshRouting(services);
+                services.AddSingleton<ISecondOrderTaintSinkMonitor>(logMonitor);
+            });
+
+        ApiAnatomyScanner scanner = new();
+        MApiSecurityGraph graph = scanner.Scan(gatewayFactory.Services, runnerOptions);
+
+        // Wrap gateway HttpClient to audit every response envelope root id vs every subsequent request.
+        EnvelopeIdLeakAuditHandler leakAuditHandler = new();
+        using HttpClient rawGatewayClient = gatewayFactory.CreateClient();
+        using HttpClient auditedClient = new(new ForwardToClientHandler(rawGatewayClient, leakAuditHandler))
+        {
+            BaseAddress = rawGatewayClient.BaseAddress
+        };
+
+        SecurityScenarioContext scenarioContext = new()
+        {
+            HostContext = gatewayFactory,
+            Graph = graph,
+            Client = auditedClient,
+            AuthAdapter = authAdapter,
+            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            TenantAId = FlowBenchmarkSeedIds.TenantA,
+            TenantBId = FlowBenchmarkSeedIds.TenantB,
+            UserAId = FlowBenchmarkSeedIds.OwnerUserA,
+            UserBId = FlowBenchmarkSeedIds.AttackerUserB
+        };
+
+        CombinatorialFlowMatrixRunner runner = new(runnerOptions);
+        SecurityDeepSimulationModuleResult result = await runner.ExecuteAsync(scenarioContext);
+
+        return (result, leakAuditHandler.LeakedEnvelopeIds);
+    }
+
+    private sealed class EnvelopeIdLeakAuditHandler
+    {
+        private readonly ConcurrentDictionary<string, byte> _seenEnvelopeRootIds = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentBag<string> _leaked = [];
+
+        public IReadOnlyList<string> LeakedEnvelopeIds => [.. _leaked.Distinct(StringComparer.OrdinalIgnoreCase)];
+
+        public void InspectRequest(string requestUri, string? requestBody)
+        {
+            foreach (string envId in _seenEnvelopeRootIds.Keys)
+            {
+                if (requestUri.Contains(envId, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrWhiteSpace(requestBody) && requestBody.Contains(envId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    _leaked.Add($"{envId} in {requestUri}");
+                }
+            }
+        }
+
+        public void RecordEnvelopeRootId(string? responseBody)
+        {
+            if (string.IsNullOrWhiteSpace(responseBody))
+            {
+                return;
+            }
+
+            string trimmed = responseBody.TrimStart();
+            if (!trimmed.StartsWith('{'))
+            {
+                return;
+            }
+
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(trimmed);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                {
+                    return;
+                }
+
+                if (doc.RootElement.TryGetProperty("isSuccess", out _)
+                    && doc.RootElement.TryGetProperty("id", out JsonElement idProp)
+                    && idProp.ValueKind == JsonValueKind.String)
+                {
+                    string? envId = idProp.GetString();
+                    if (!string.IsNullOrWhiteSpace(envId))
+                    {
+                        _seenEnvelopeRootIds.TryAdd(envId, 0);
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+                // Non-JSON responses (for example text/html previews) do not carry JSON envelopes.
+            }
+        }
+    }
+
+    private sealed class ForwardToClientHandler(
+        HttpClient innerClient,
+        EnvelopeIdLeakAuditHandler auditor) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            string? body = request.Content is not null
+                ? await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)
+                : null;
+            string reqUri = request.RequestUri?.ToString() ?? string.Empty;
+            auditor.InspectRequest(reqUri, body);
+
+            using HttpRequestMessage clone = new(request.Method, request.RequestUri);
+            foreach (KeyValuePair<string, IEnumerable<string>> header in request.Headers)
+            {
+                clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            }
+
+            if (body is not null)
+            {
+                string mediaType = request.Content?.Headers.ContentType?.MediaType ?? "application/json";
+                clone.Content = new StringContent(body, System.Text.Encoding.UTF8, mediaType);
+            }
+
+            HttpResponseMessage response = await innerClient.SendAsync(clone, cancellationToken).ConfigureAwait(false);
+            string respText = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            auditor.RecordEnvelopeRootId(respText);
+
+            string respMediaType = response.Content.Headers.ContentType?.MediaType ?? "application/json";
+            response.Content = new StringContent(respText, System.Text.Encoding.UTF8, respMediaType);
+            return response;
+        }
+    }
+
+    private sealed class InMemoryLogTaintMonitor : ISecondOrderTaintSinkMonitor, ILoggerProvider
+    {
+        private readonly ConcurrentDictionary<string, byte> _canaries = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentQueue<string> _matchedEntries = new();
+
+        public string SinkKind => "Log";
+
+        public void RegisterCanary(string canaryToken)
+        {
+            if (!string.IsNullOrWhiteSpace(canaryToken))
+            {
+                _canaries.TryAdd(canaryToken, 0);
+            }
+        }
+
+        public int CaptureSnapshotCount() => _matchedEntries.Count;
+
+        public string? FindTriggeredEvidenceSince(int snapshotCount, string canaryToken)
+        {
+            string[] snapshot = [.. _matchedEntries];
+            for (int i = snapshotCount; i < snapshot.Length; i++)
+            {
+                if (snapshot[i].Contains(canaryToken, StringComparison.OrdinalIgnoreCase))
+                {
+                    return $"SecondOrderLogTaintDetected(Canary='{canaryToken}', Entry='{snapshot[i]}')";
+                }
+            }
+
+            return null;
+        }
+
+        public ILogger CreateLogger(string categoryName) => new SpyLogger(this);
+
+        public void Dispose()
+        {
+        }
+
+        private void RecordMessage(string message)
+        {
+            foreach (string canary in _canaries.Keys)
+            {
+                if (message.Contains(canary, StringComparison.OrdinalIgnoreCase))
+                {
+                    _matchedEntries.Enqueue(message);
+                    break;
+                }
+            }
+        }
+
+        private sealed class SpyLogger(InMemoryLogTaintMonitor owner) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                string formatted = formatter(state, exception);
+                if (!string.IsNullOrWhiteSpace(formatted))
+                {
+                    owner.RecordMessage(formatted);
+                }
+            }
+        }
+    }
+}

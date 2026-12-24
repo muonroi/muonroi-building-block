@@ -224,6 +224,26 @@ public sealed class HtmlExecutiveReportWriter
         sb.AppendLine("      </div>");
         sb.AppendLine("    </header>");
 
+        if (string.Equals(coverage.FlowCoverageStatus, "InsufficientOwnerCoverage", StringComparison.OrdinalIgnoreCase))
+        {
+            string reachPct = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0:0.0}%",
+                coverage.AuthenticatedOwnerReachRatio * 100.0);
+            string insufficientReason = !string.IsNullOrWhiteSpace(coverage.FlowCoverageInsufficientReason)
+                ? coverage.FlowCoverageInsufficientReason
+                : $"Owner reached {coverage.AuthenticatedOwnerEndpointsReached}/{coverage.AuthenticatedOwnerEndpointsTotal} ({reachPct}) < 80.0% minimum threshold; flow coverage is insufficient to conclude the application is clean.";
+
+            sb.AppendLine("    <div class=\"coverage-warning-banner\" role=\"alert\" data-flow-coverage-status=\"InsufficientOwnerCoverage\" style=\"margin:16px 0;padding:14px 18px;border-radius:10px;border:1px solid #f59e0b;background:#fffbeb;color:#92400e;\">");
+            sb.Append("      <strong>&#9888; Insufficient Owner Flow Coverage (")
+                .Append(Encode(coverage.FlowCoverageStatus))
+                .Append(" &mdash; ")
+                .Append(Encode(reachPct))
+                .AppendLine("):</strong> ")
+                .Append(Encode(insufficientReason))
+                .AppendLine("    </div>");
+        }
+
         // Developer Quick-Start Guide (Collapsible)
         sb.AppendLine("    <details class=\"dev-guide\">");
         sb.AppendLine("      <summary class=\"dev-guide-summary\">&#128214; Developer Guide: How to Read This Report &amp; Reproduce Findings</summary>");
@@ -255,7 +275,13 @@ public sealed class HtmlExecutiveReportWriter
         AppendKpiCard(sb, "Persona Probes", coverage.PersonaProbesExecuted, "kpi-accent-violet", "Auth, BOLA & BFLA checks");
         AppendKpiCard(sb, "IAST Probes", coverage.IastProbesExecuted, "kpi-accent-cyan", "SQL, SSRF, Log & Upload");
         AppendKpiCard(sb, "Business-Logic Probes", coverage.BusinessLogicProbesExecuted, "kpi-accent-amber", "Packs, IL & coverage fuzz");
-        AppendKpiCard(sb, "Combinatorial Flow Chains", coverage.SimulationFlowChainsExecuted, "kpi-accent-teal", "Stateful multi-step graphs");
+        string flowChainSubtitle = string.Format(
+            CultureInfo.InvariantCulture,
+            "Attempted {0} · Completed {1} · Evaluated {2}",
+            coverage.SimulationFlowChainsAttempted,
+            coverage.SimulationFlowChainsCompleted,
+            coverage.SimulationFlowChainsEvaluated);
+        AppendKpiCard(sb, "Combinatorial Flow Chains", coverage.SimulationFlowChainsExecuted, "kpi-accent-teal", flowChainSubtitle);
         AppendKpiCard(
             sb,
             "Shrunk Flow Transcripts",
@@ -268,6 +294,25 @@ public sealed class HtmlExecutiveReportWriter
             coverage.UnhandledServerErrors,
             coverage.UnhandledServerErrors > 0 ? "kpi-danger" : "kpi-success",
             "Runtime stability faults");
+        if (coverage.AuthenticatedOwnerEndpointsTotal > 0)
+        {
+            string ownerReachLabel = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0}/{1} ({2:0.0}%) · {3}",
+                coverage.AuthenticatedOwnerEndpointsReached,
+                coverage.AuthenticatedOwnerEndpointsTotal,
+                coverage.AuthenticatedOwnerReachRatio * 100.0,
+                coverage.FlowCoverageStatus);
+            AppendKpiCard(
+                sb,
+                "Owner Reach %",
+                (int)Math.Round(coverage.AuthenticatedOwnerReachRatio * 100.0, MidpointRounding.AwayFromZero),
+                string.Equals(coverage.FlowCoverageStatus, "InsufficientOwnerCoverage", StringComparison.OrdinalIgnoreCase)
+                    ? "kpi-danger"
+                    : "kpi-success",
+                ownerReachLabel);
+        }
+
         sb.AppendLine("      </div>");
         sb.AppendLine("    </section>");
 

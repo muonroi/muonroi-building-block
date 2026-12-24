@@ -155,7 +155,9 @@ public sealed class BusinessLogicAttackPacksTests
         Assert.Contains(msec202, f => f.EndpointId == "POST /api/users/promote");
         Assert.All(msec202, f =>
         {
-            Assert.Equal(MSecuritySeverity.Critical, f.Severity);
+            // R10/S3 calibration: minimal API endpoints without an observable DbContext or confirmed peer SQL writes
+            // are capped at High ("Suspected (DB unobservable)") rather than Critical.
+            Assert.Equal(MSecuritySeverity.High, f.Severity);
             Assert.Equal("API5:2023", f.OwaspApiCategory);
             Assert.Equal("A01:2025", f.OwaspTop10Category);
             Assert.Equal("CWE-269", f.CweId);

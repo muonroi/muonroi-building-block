@@ -768,12 +768,194 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             postureSource,
             exposureAssumption);
 
+        // S7: Group repetitive MSEC310 findings by (CrashCategory, RootExceptionType, Severity)
+        GroupRepetitiveMsec310Findings(findings);
+
         return new SecurityDeepSimulationModuleResult
         {
             Findings = findings,
             ProbesExecuted = probesExecuted,
             SurfaceRecords = surfaceRecords
         };
+    }
+
+    private static void GroupRepetitiveMsec310Findings(List<MSecurityFinding> findings)
+    {
+        List<MSecurityFinding> msec310 = findings
+            .Where(static f => string.Equals(f.RuleId, MSecurityRuleIds.MSEC310, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (msec310.Count <= 1)
+        {
+            return;
+        }
+
+        List<IGrouping<(string CrashCategory, string RootExceptionType, MSecuritySeverity Severity), MSecurityFinding>> groups = msec310
+            .GroupBy(static f => (
+                CrashCategory: ExtractEvidenceField(f.Evidence, "CrashCategory=") ?? "InputOrHandlerException",
+                RootExceptionType: ExtractEvidenceField(f.Evidence, "RootExceptionType=") ?? "Unknown",
+                Severity: f.Severity))
+            .Where(static g => g.Count() > 1)
+            .ToList();
+
+        if (groups.Count == 0)
+        {
+            return;
+        }
+
+        HashSet<MSecurityFinding> toRemove = new(ReferenceEqualityComparer.Instance);
+        List<(int InsertIndex, MSecurityFinding Grouped)> replacements = [];
+
+        foreach (IGrouping<(string CrashCategory, string RootExceptionType, MSecuritySeverity Severity), MSecurityFinding> group in groups)
+        {
+            List<MSecurityFinding> items = [.. group];
+            int firstIndex = findings.IndexOf(items[0]);
+            foreach (MSecurityFinding item in items)
+            {
+                toRemove.Add(item);
+            }
+
+            MSecurityFinding rep = items[0];
+            List<string> affectedMethods = items
+                .Select(static f =>
+                {
+                    if (!string.IsNullOrWhiteSpace(f.LocationMember))
+                    {
+                        return f.LocationMember;
+                    }
+
+                    string ep = f.EndpointId ?? string.Empty;
+                    int slash = ep.LastIndexOf('/');
+                    return slash >= 0 && slash + 1 < ep.Length ? ep[(slash + 1)..] : ep;
+                })
+                .Where(static m => !string.IsNullOrWhiteSpace(m))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(static m => m, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            List<string> affectedEndpoints = items
+                .Select(static f => f.EndpointId)
+                .Where(static e => !string.IsNullOrWhiteSpace(e))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(static e => e, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            List<string> distinctServices = affectedEndpoints
+                .Select(static e =>
+                {
+                    string path = e.StartsWith("GRPC ", StringComparison.OrdinalIgnoreCase) ? e[5..].Trim() : e.Trim();
+                    string[] segs = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                    return segs.Length >= 2 ? segs[0] : string.Empty;
+                })
+                .Where(static s => !string.IsNullOrWhiteSpace(s))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            string shortEx = group.Key.RootExceptionType;
+            int dotIdx = shortEx.LastIndexOf('.');
+            if (dotIdx >= 0 && dotIdx + 1 < shortEx.Length)
+            {
+                shortEx = shortEx[(dotIdx + 1)..];
+            }
+
+            string groupedEndpointId = distinctServices.Count == 1
+                ? $"GRPC /{distinctServices[0]}/* [{shortEx}]"
+                : $"GRPC /* [{shortEx}]";
+
+            string cause = ExtractEvidenceField(rep.Evidence, "Cause=") ?? "ApplicationUnhandledError";
+            string grpcStatus = ExtractEvidenceField(rep.Evidence, "GrpcStatus=") ?? "13";
+            string reachability = ExtractEvidenceField(rep.Evidence, "TriggerReachability=") ?? "DirectClientInput";
+            string leakedStack = ExtractEvidenceField(rep.Evidence, "LeakedStackTrace=") ?? "False";
+            string exposure = ExtractEvidenceField(rep.Evidence, "ExposureAssumption=") ?? "InProcessUnverified_IfInternalGrpcPortExposed";
+            string? repHandlerFrame = items
+                .Select(static f => ExtractEvidenceField(f.Evidence, "HandlerFrame=") ?? ExtractEvidenceField(f.Evidence, "TopAppFrame="))
+                .FirstOrDefault(static frame => !string.IsNullOrWhiteSpace(frame) && !string.Equals(frame, "none", StringComparison.OrdinalIgnoreCase));
+            string? repTopAppFrame = items
+                .Select(static f => ExtractEvidenceField(f.Evidence, "TopAppFrame="))
+                .FirstOrDefault(static frame => !string.IsNullOrWhiteSpace(frame) && !string.Equals(frame, "none", StringComparison.OrdinalIgnoreCase));
+            string? repTraceId = items
+                .Select(static f => ExtractEvidenceField(f.Evidence, "TraceId="))
+                .FirstOrDefault(static t => !string.IsNullOrWhiteSpace(t));
+            string? repRootMessage = ExtractEvidenceField(rep.Evidence, "RootExceptionMessage=");
+
+            List<string> evidenceParts =
+            [
+                $"Cause={cause}",
+                $"CrashCategory={group.Key.CrashCategory}",
+                $"RootExceptionType={group.Key.RootExceptionType}",
+                $"AffectedMethodCount={items.Count.ToString(CultureInfo.InvariantCulture)}",
+                $"AffectedMethods=[{string.Join(", ", affectedMethods)}]",
+                $"AffectedEndpoints=[{string.Join(", ", affectedEndpoints)}]",
+                $"GrpcStatus={grpcStatus}",
+                $"TriggerReachability={reachability}",
+                $"LeakedStackTrace={leakedStack}"
+            ];
+
+            if (!string.IsNullOrWhiteSpace(repRootMessage))
+            {
+                evidenceParts.Add($"RootExceptionMessage={repRootMessage}");
+            }
+
+            if (!string.IsNullOrWhiteSpace(repTopAppFrame))
+            {
+                evidenceParts.Add($"TopAppFrame={repTopAppFrame}");
+            }
+
+            if (!string.IsNullOrWhiteSpace(repHandlerFrame))
+            {
+                evidenceParts.Add($"HandlerFrame={repHandlerFrame}");
+            }
+
+            if (!string.IsNullOrWhiteSpace(repTraceId))
+            {
+                evidenceParts.Add($"TraceId={repTraceId}");
+            }
+
+            evidenceParts.Add($"ExposureAssumption={exposure}");
+
+            MSecurityFinding groupedFinding = new()
+            {
+                RuleId = MSecurityRuleIds.MSEC310,
+                Severity = group.Key.Severity,
+                OwaspApiCategory = rep.OwaspApiCategory,
+                OwaspTop10Category = rep.OwaspTop10Category,
+                CweId = rep.CweId,
+                EndpointId = groupedEndpointId,
+                LocationType = rep.LocationType,
+                LocationMember = "*",
+                IsRuntimeFinding = true,
+                Message =
+                    $"Inbound gRPC methods ({items.Count} affected: {string.Join(", ", affectedMethods.Take(5))}{(affectedMethods.Count > 5 ? ", ..." : string.Empty)}) crashed with {group.Key.CrashCategory} / {group.Key.RootExceptionType} (representative: {rep.EndpointId}).",
+                Evidence = string.Join("; ", evidenceParts)
+            };
+
+            replacements.Add((firstIndex, groupedFinding));
+        }
+
+        findings.RemoveAll(f => toRemove.Contains(f));
+        foreach ((int _, MSecurityFinding grouped) in replacements.OrderBy(static r => r.InsertIndex))
+        {
+            findings.Add(grouped);
+        }
+    }
+
+    private static string? ExtractEvidenceField(string? evidence, string prefix)
+    {
+        if (string.IsNullOrWhiteSpace(evidence))
+        {
+            return null;
+        }
+
+        int idx = evidence.IndexOf(prefix, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            return null;
+        }
+
+        int start = idx + prefix.Length;
+        int end = evidence.IndexOf(';', start);
+        string val = (end >= 0 ? evidence[start..end] : evidence[start..]).Trim();
+        return string.IsNullOrWhiteSpace(val) ? null : val;
     }
 
     private static void EmitUnauthenticatedGrpcFindings(
@@ -920,6 +1102,11 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             {
                 sb.Append("; HandlerFrame=").Append(effectiveHandlerFrame);
             }
+        }
+
+        if (!string.IsNullOrWhiteSpace(outcome.TraceId))
+        {
+            sb.Append("; TraceId=").Append(outcome.TraceId);
         }
 
         sb.Append("; ExposureAssumption=").Append(exposureAssumption);
@@ -1928,7 +2115,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                 RootExceptionMessage: capturedRoot?.RootExceptionMessage,
                 TopAppFrame: capturedRoot?.TopAppFrame,
                 HandlerFrame: capturedRoot?.HandlerFrame,
-                IsUnknownUnhandledCrash: isUnknownUnhandledCrash);
+                IsUnknownUnhandledCrash: isUnknownUnhandledCrash,
+                TraceId: probeId);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -2769,7 +2957,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         string? RootExceptionMessage = null,
         string? TopAppFrame = null,
         string? HandlerFrame = null,
-        bool IsUnknownUnhandledCrash = false)
+        bool IsUnknownUnhandledCrash = false,
+        string? TraceId = null)
     {
         public bool IsUnhandledCrashStatus => GrpcStatus == 13 || IsUnknownUnhandledCrash;
 

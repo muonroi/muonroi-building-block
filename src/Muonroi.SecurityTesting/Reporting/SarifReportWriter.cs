@@ -70,7 +70,15 @@ public sealed class SarifReportWriter
                         ["personaProbesExecuted"] = report.Coverage.PersonaProbesExecuted,
                         ["iastProbesExecuted"] = report.Coverage.IastProbesExecuted,
                         ["businessLogicProbesExecuted"] = report.Coverage.BusinessLogicProbesExecuted,
-                        ["simulationFlowChainsExecuted"] = report.Coverage.SimulationFlowChainsExecuted
+                        ["simulationFlowChainsExecuted"] = report.Coverage.SimulationFlowChainsExecuted,
+                        ["simulationFlowChainsAttempted"] = report.Coverage.SimulationFlowChainsAttempted,
+                        ["simulationFlowChainsCompleted"] = report.Coverage.SimulationFlowChainsCompleted,
+                        ["simulationFlowChainsEvaluated"] = report.Coverage.SimulationFlowChainsEvaluated,
+                        ["simulationFlowChainsByType"] = report.Coverage.SimulationFlowChainsByType,
+                        ["flowGraphEdgesBySource"] = report.Coverage.FlowGraphEdgesBySource,
+                        ["authenticatedOwnerReachRatio"] = report.Coverage.AuthenticatedOwnerReachRatio,
+                        ["flowCoverageStatus"] = report.Coverage.FlowCoverageStatus,
+                        ["flowCoverageInsufficientReason"] = report.Coverage.FlowCoverageInsufficientReason
                     }
                 }
             ]

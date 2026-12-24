@@ -58,21 +58,34 @@ public sealed class ResourceFamilyGroup
 /// <param name="ProducerJsonProperty">JSON property name extracted from the producer's 2xx response (for example <c>id</c>).</param>
 /// <param name="Consumer">The downstream endpoint referencing the produced resource identifier.</param>
 /// <param name="ConsumerParameterOrProperty">The target parameter or JSON property name on the consumer (for example <c>orderId</c>).</param>
-/// <param name="TargetBindingSource">Where the reference binds on the consumer (<c>Body</c>, <c>Query</c>, or <c>Route</c>).</param>
+/// <param name="TargetBindingSource">Where the reference binds on the consumer (<c>Body</c>, <c>Query</c>, <c>Route</c>, or <c>SqlTable</c>).</param>
 /// <param name="IsExplicit">Whether this link came from an explicit <see cref="SecurityResourceFlowLink"/> option entry.</param>
+/// <param name="EdgeSource">Origin of the dependency edge (<c>Explicit</c>, <c>Name</c>, <c>Sql</c>, or <c>Runtime</c>).</param>
 public sealed record InferredResourceLink(
     ClassifiedEndpointNode Producer,
     string ProducerJsonProperty,
     ClassifiedEndpointNode Consumer,
     string ConsumerParameterOrProperty,
     string TargetBindingSource,
-    bool IsExplicit);
+    bool IsExplicit,
+    string EdgeSource = "Name");
 
 /// <summary>
 /// FK-less API resource dependency graph constructed by <see cref="ResourceFlowGraphBuilder"/>.
 /// </summary>
 public sealed class ResourceFlowGraph
 {
+    private readonly object _runtimeEdgeSync = new();
+    private readonly List<InferredResourceLink> _runtimeLinks = [];
+    private readonly HashSet<string> _runtimeLinkKeys = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, int> _edgesBySource = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Explicit"] = 0,
+        ["Name"] = 0,
+        ["Sql"] = 0,
+        ["Runtime"] = 0
+    };
+
     /// <summary>Gets all classified endpoint nodes in deterministic order.</summary>
     public IReadOnlyList<ClassifiedEndpointNode> Nodes { get; init; } = [];
 
@@ -91,6 +104,97 @@ public sealed class ResourceFlowGraph
 
     /// <summary>Gets all endpoints classified as <see cref="SecurityEndpointArchetype.ConsumerExporter"/>.</summary>
     public IReadOnlyList<ClassifiedEndpointNode> ConsumerExporters { get; init; } = [];
+
+    /// <summary>Gets all endpoints classified as privilege/role/permission grant or assignment endpoints.</summary>
+    public IReadOnlyList<ClassifiedEndpointNode> PrivilegeGrants { get; init; } = [];
+
+    /// <summary>Gets the count of resource-flow edges grouped by source (<c>Explicit</c>, <c>Name</c>, <c>Sql</c>, <c>Runtime</c>).</summary>
+    public IReadOnlyDictionary<string, int> EdgesBySource
+    {
+        get
+        {
+            lock (_runtimeEdgeSync)
+            {
+                return new Dictionary<string, int>(_edgesBySource, StringComparer.OrdinalIgnoreCase);
+            }
+        }
+        init
+        {
+            lock (_runtimeEdgeSync)
+            {
+                _edgesBySource = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["Explicit"] = 0,
+                    ["Name"] = 0,
+                    ["Sql"] = 0,
+                    ["Runtime"] = 0
+                };
+
+                if (value is not null)
+                {
+                    foreach ((string k, int v) in value)
+                    {
+                        _edgesBySource[k] = v;
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>Gets dynamically discovered runtime edges recorded during simulation execution.</summary>
+    public IReadOnlyList<InferredResourceLink> RuntimeLinks
+    {
+        get
+        {
+            lock (_runtimeEdgeSync)
+            {
+                return [.. _runtimeLinks];
+            }
+        }
+    }
+
+    /// <summary>
+    /// Records a dynamically discovered <c>Runtime</c> resource dependency edge observed during live simulation.
+    /// </summary>
+    /// <returns><see langword="true"/> when a new unique runtime edge was added; otherwise <see langword="false"/>.</returns>
+    public bool RecordRuntimeEdge(
+        ClassifiedEndpointNode producer,
+        string producerJsonProperty,
+        ClassifiedEndpointNode consumer,
+        string consumerParameterOrProperty,
+        string targetBindingSource = "Route")
+    {
+        ArgumentNullException.ThrowIfNull(producer);
+        ArgumentNullException.ThrowIfNull(consumer);
+        if (string.IsNullOrWhiteSpace(consumerParameterOrProperty))
+        {
+            return false;
+        }
+
+        string prop = string.IsNullOrWhiteSpace(producerJsonProperty) ? "id" : producerJsonProperty.Trim();
+        string key = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{producer.Endpoint.EndpointId}|{prop}|{consumer.Endpoint.EndpointId}|{consumerParameterOrProperty.Trim()}|Runtime");
+
+        lock (_runtimeEdgeSync)
+        {
+            if (!_runtimeLinkKeys.Add(key))
+            {
+                return false;
+            }
+
+            _runtimeLinks.Add(new InferredResourceLink(
+                producer,
+                prop,
+                consumer,
+                consumerParameterOrProperty.Trim(),
+                targetBindingSource,
+                IsExplicit: false,
+                EdgeSource: "Runtime"));
+            _edgesBySource["Runtime"] = _edgesBySource.GetValueOrDefault("Runtime") + 1;
+            return true;
+        }
+    }
 }
 
 /// <summary>
@@ -108,28 +212,6 @@ public sealed class ResourceFlowGraph
     Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 public sealed class ResourceValuePool(ILogger? logger = null)
 {
-    private static readonly HashSet<string> AmbientIdentifierProperties = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "tenantId",
-        "creatorUserId",
-        "lastModifierUserId",
-        "deleterUserId",
-        "ownerId",
-        "correlationId",
-        "traceId",
-        "requestId"
-    };
-
-    private static readonly string[] EnvelopeWrapperProperties =
-    [
-        "data",
-        "result",
-        "value",
-        "item",
-        "payload",
-        "entity"
-    ];
-
     private readonly object _sync = new();
     private readonly Dictionary<(string ResourceFamily, SecurityPersonaDescriptor Persona), List<PooledResourceValue>> _byFamilyAndPersona = [];
     private readonly Dictionary<string, List<PooledResourceValue>> _byFamily = new(StringComparer.OrdinalIgnoreCase);
@@ -203,7 +285,10 @@ public sealed class ResourceValuePool(ILogger? logger = null)
         }
 
         string trimmed = responseBody.Trim();
-        if (!trimmed.StartsWith('{') && !trimmed.StartsWith('"') && !char.IsDigit(trimmed[0]))
+        if (!trimmed.StartsWith('{')
+            && !trimmed.StartsWith('[')
+            && !trimmed.StartsWith('"')
+            && !char.IsDigit(trimmed[0]))
         {
             return null;
         }
@@ -211,40 +296,20 @@ public sealed class ResourceValuePool(ILogger? logger = null)
         try
         {
             using JsonDocument doc = JsonDocument.Parse(trimmed);
-            JsonElement root = doc.RootElement;
-
-            if (root.ValueKind is JsonValueKind.String or JsonValueKind.Number)
-            {
-                string? scalar = ConvertScalarToString(root);
-                if (!string.IsNullOrWhiteSpace(scalar))
-                {
-                    RecordValue(resourceFamily, ownerPersona, preferredProperty ?? "id", scalar);
-                    return scalar;
-                }
-
-                return null;
-            }
-
-            if (root.ValueKind != JsonValueKind.Object)
-            {
-                return null;
-            }
-
-            List<(string PropertyName, string Value, int Priority)> candidates = [];
             string singular = ResourceFlowGraphBuilder.SingularizeResourceName(resourceFamily);
-            CollectIdentifierCandidates(root, singular, preferredProperty, depth: 0, candidates);
+            IReadOnlyList<(string PropertyName, string Value, int Priority)> candidates =
+                Runtime.ResponseEnvelopeInspector.ExtractEntityIdentifierCandidates(
+                    doc.RootElement,
+                    singular,
+                    preferredProperty);
 
             if (candidates.Count == 0)
             {
                 return null;
             }
 
-            List<(string PropertyName, string Value, int Priority)> ordered = candidates
-                .OrderBy(static c => c.Priority)
-                .ToList();
-
             HashSet<string> recordedPairs = new(StringComparer.OrdinalIgnoreCase);
-            foreach ((string propName, string val, int _) in ordered)
+            foreach ((string propName, string val, int _) in candidates)
             {
                 string pairKey = $"{propName}={val}";
                 if (recordedPairs.Add(pairKey))
@@ -253,7 +318,7 @@ public sealed class ResourceValuePool(ILogger? logger = null)
                 }
             }
 
-            return ordered[0].Value;
+            return candidates[0].Value;
         }
         catch (JsonException ex)
         {
@@ -375,85 +440,6 @@ public sealed class ResourceValuePool(ILogger? logger = null)
         }
     }
 
-    private static void CollectIdentifierCandidates(
-        JsonElement obj,
-        string singularResourceName,
-        string? preferredProperty,
-        int depth,
-        List<(string PropertyName, string Value, int Priority)> candidates)
-    {
-        if (depth > 2 || obj.ValueKind != JsonValueKind.Object)
-        {
-            return;
-        }
-
-        string ownResourceIdName = $"{singularResourceName}Id";
-        string ownResourceSnakeIdName = $"{singularResourceName}_id";
-        int depthOffset = depth * 10;
-
-        foreach (JsonProperty prop in obj.EnumerateObject())
-        {
-            if (prop.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number)
-            {
-                string? scalar = ConvertScalarToString(prop.Value);
-                if (string.IsNullOrWhiteSpace(scalar))
-                {
-                    continue;
-                }
-
-                if (!string.IsNullOrWhiteSpace(preferredProperty)
-                    && string.Equals(prop.Name, preferredProperty, StringComparison.OrdinalIgnoreCase))
-                {
-                    candidates.Add((prop.Name, scalar, 0 + depthOffset));
-                    continue;
-                }
-
-                if (string.Equals(prop.Name, "id", StringComparison.OrdinalIgnoreCase))
-                {
-                    candidates.Add((prop.Name, scalar, 1 + depthOffset));
-                }
-                else if (string.Equals(prop.Name, ownResourceIdName, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(prop.Name, ownResourceSnakeIdName, StringComparison.OrdinalIgnoreCase))
-                {
-                    candidates.Add((prop.Name, scalar, 2 + depthOffset));
-                }
-                else if (string.Equals(prop.Name, "entityId", StringComparison.OrdinalIgnoreCase))
-                {
-                    candidates.Add((prop.Name, scalar, 3 + depthOffset));
-                }
-                else if ((prop.Name.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
-                        || prop.Name.EndsWith("_id", StringComparison.OrdinalIgnoreCase))
-                    && !AmbientIdentifierProperties.Contains(prop.Name))
-                {
-                    candidates.Add((prop.Name, scalar, 4 + depthOffset));
-                }
-                else if (string.Equals(prop.Name, "code", StringComparison.OrdinalIgnoreCase)
-                    || (prop.Name.EndsWith("Key", StringComparison.OrdinalIgnoreCase)
-                        && !prop.Name.Contains("signing", StringComparison.OrdinalIgnoreCase)
-                        && !prop.Name.Contains("public", StringComparison.OrdinalIgnoreCase)
-                        && !prop.Name.Contains("secret", StringComparison.OrdinalIgnoreCase)))
-                {
-                    candidates.Add((prop.Name, scalar, 5 + depthOffset));
-                }
-            }
-            else if (prop.Value.ValueKind == JsonValueKind.Object
-                && EnvelopeWrapperProperties.Contains(prop.Name, StringComparer.OrdinalIgnoreCase))
-            {
-                CollectIdentifierCandidates(prop.Value, singularResourceName, preferredProperty, depth + 1, candidates);
-            }
-        }
-    }
-
-    private static string? ConvertScalarToString(JsonElement element)
-    {
-        return element.ValueKind switch
-        {
-            JsonValueKind.String => element.GetString(),
-            JsonValueKind.Number => element.GetRawText(),
-            _ => null
-        };
-    }
-
     private sealed record PooledResourceValue(
         string PropertyName,
         string Value,
@@ -492,12 +478,152 @@ public sealed class ResourceFlowGraphBuilder
         "finalize",
         "complete",
         "lock",
+        "unlock",
         "pay",
         "close",
         "publish",
+        "unpublish",
         "submit",
-        "settle"
+        "settle",
+        "assign",
+        "unassign",
+        "activate",
+        "deactivate",
+        "restore",
+        "confirm",
+        "move",
+        "pin",
+        "unpin",
+        "revoke",
+        "grant",
+        "suspend",
+        "resume",
+        "stage",
+        "lock-user",
+        "move-module",
+        "assign-user-to-tenant"
     };
+
+    private static readonly HashSet<string> PrivilegeGrantTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "role",
+        "roles",
+        "permission",
+        "permissions",
+        "feature",
+        "features",
+        "privilege",
+        "privileges",
+        "grant",
+        "assign",
+        "impersonate"
+    };
+
+    private static readonly HashSet<string> NonGrantAuthTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "login",
+        "logout",
+        "signin",
+        "signout",
+        "refresh",
+        "password",
+        "turnstile",
+        "pow",
+        "otp",
+        "2fa",
+        "twofactor"
+    };
+
+    private static readonly HashSet<string> NoisySqlEdgeTables = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "audit",
+        "audits",
+        "auditlog",
+        "auditlogs",
+        "log",
+        "logs",
+        "systemlog",
+        "systemlogs",
+        "user",
+        "users",
+        "session",
+        "sessions",
+        "outbox",
+        "inbox",
+        "cap",
+        "tcis_bus",
+        "migrations",
+        "__efmigrationshistory",
+        "hangfire",
+        "quartz",
+        "event",
+        "events",
+        "eventlog",
+        "eventlogs",
+        "notificationdelivery",
+        "refreshtoken",
+        "refreshtokens",
+        "usertoken",
+        "usertokens",
+        "usersession",
+        "usersessions",
+        "dataprotectionkeys"
+    };
+
+    private static readonly HashSet<string> StatusOnlySqlColumns = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "status",
+        "state",
+        "stage",
+        "phase",
+        "isactive",
+        "ispublished",
+        "islocked",
+        "isapproved",
+        "isenabled",
+        "ispinned",
+        "isarchived",
+        "isverified",
+        "isconfirmed",
+        "issuspended",
+        "lockoutenabled",
+        "lockoutend",
+        "publishedat",
+        "publisheddate",
+        "approvedat",
+        "approveddate",
+        "lockedat",
+        "closedat",
+        "cancelledat",
+        "completedat",
+        "revokedat",
+        "activatedat",
+        "deactivatedat"
+    };
+
+    private static readonly HashSet<string> AuditOnlySqlColumns = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "lastmodificationtime",
+        "lastmodificationtimets",
+        "lastmodificationuserid",
+        "lastmodifieruserid",
+        "updatedat",
+        "updatedby",
+        "updateddate",
+        "modifiedat",
+        "modifiedby",
+        "modifieddate",
+        "concurrencystamp",
+        "rowversion"
+    };
+
+    private static readonly Regex SqlUpdateSetClauseRegex = new(
+        @"^\s*UPDATE\s+[^\s]+\s+SET\s+(?<setClause>.+?)(?:\s+WHERE\b|\s+RETURNING\b|\s+OUTPUT\b|;|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+
+    private static readonly Regex SqlAssignmentColumnRegex = new(
+        @"(?:^|,)\s*(?:(?:\[[^\]]+\]|""[^""]+""|`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)\.)?(?:\[(?<col1>[^\]]+)\]|""(?<col2>[^""]+)""|`(?<col3>[^`]+)`|(?<col4>[A-Za-z_][A-Za-z0-9_]*))\s*=",
+        RegexOptions.Compiled);
 
     private static readonly HashSet<string> ConsumerExporterSegments = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -787,15 +913,106 @@ public sealed class ResourceFlowGraphBuilder
     }
 
     /// <summary>
-    /// Builds the complete FK-less <see cref="ResourceFlowGraph"/> from <paramref name="graph"/>
-    /// and any optional explicit <see cref="SecurityResourceFlowLink"/> hints.
+    /// Determines whether a SQL <c>UPDATE</c> command modifies exclusively status/state/lifecycle columns
+    /// (plus optional audit timestamp/modifier columns), qualifying the endpoint for <see cref="SecurityEndpointArchetype.Transition"/> reclassification.
+    /// </summary>
+    /// <param name="sqlCommandText">Raw SQL command text observed during execution.</param>
+    /// <returns><see langword="true"/> when the SQL <c>UPDATE</c> mutates only status/state columns; otherwise <see langword="false"/>.</returns>
+    public static bool IsStatusOnlySqlUpdate(string? sqlCommandText)
+    {
+        if (string.IsNullOrWhiteSpace(sqlCommandText))
+        {
+            return false;
+        }
+
+        Match match = SqlUpdateSetClauseRegex.Match(sqlCommandText);
+        if (!match.Success)
+        {
+            return false;
+        }
+
+        string setClause = match.Groups["setClause"].Value;
+        MatchCollection colMatches = SqlAssignmentColumnRegex.Matches(setClause);
+        if (colMatches.Count == 0)
+        {
+            return false;
+        }
+
+        bool sawStatusColumn = false;
+        foreach (Match colMatch in colMatches)
+        {
+            string rawCol = colMatch.Groups["col1"].Success ? colMatch.Groups["col1"].Value
+                : colMatch.Groups["col2"].Success ? colMatch.Groups["col2"].Value
+                : colMatch.Groups["col3"].Success ? colMatch.Groups["col3"].Value
+                : colMatch.Groups["col4"].Value;
+            string normalized = rawCol.Replace("_", string.Empty, StringComparison.Ordinal).Trim().ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(normalized))
+            {
+                return false;
+            }
+
+            if (StatusOnlySqlColumns.Contains(normalized)
+                || normalized.EndsWith("status", StringComparison.Ordinal)
+                || normalized.EndsWith("state", StringComparison.Ordinal))
+            {
+                sawStatusColumn = true;
+                continue;
+            }
+
+            if (AuditOnlySqlColumns.Contains(normalized))
+            {
+                continue;
+            }
+
+            return false;
+        }
+
+        return sawStatusColumn;
+    }
+
+    /// <summary>
+    /// Produces a deterministic list of <see cref="EndpointArchetypeSummaryRecord"/> entries describing
+    /// every classified endpoint in <paramref name="graph"/>.
+    /// </summary>
+    public static IReadOnlyList<EndpointArchetypeSummaryRecord> BuildArchetypeSummary(
+        ResourceFlowGraph graph,
+        IReadOnlyDictionary<string, string>? classificationSourcesByEndpoint = null)
+    {
+        ArgumentNullException.ThrowIfNull(graph);
+
+        List<EndpointArchetypeSummaryRecord> summary = new(graph.Nodes.Count);
+        foreach (ClassifiedEndpointNode node in graph.Nodes)
+        {
+            string source = classificationSourcesByEndpoint is not null
+                && classificationSourcesByEndpoint.TryGetValue(node.Endpoint.EndpointId, out string? customSource)
+                && !string.IsNullOrWhiteSpace(customSource)
+                    ? customSource
+                    : "StaticRouteAndVerb";
+
+            summary.Add(new EndpointArchetypeSummaryRecord(
+                EndpointId: node.Endpoint.EndpointId,
+                HttpMethod: node.Endpoint.Transport.HttpMethod,
+                RouteTemplate: node.Endpoint.Transport.RouteTemplate,
+                Archetype: node.Archetype.ToString(),
+                ResourceFamily: node.ResourceFamily,
+                ClassificationSource: source));
+        }
+
+        return summary;
+    }
+
+    /// <summary>
+    /// Builds the complete FK-less <see cref="ResourceFlowGraph"/> from <paramref name="graph"/>,
+    /// optional explicit <see cref="SecurityResourceFlowLink"/> hints, and optional observed SQL table access maps.
     /// </summary>
     /// <param name="graph">The scanned five-layer API security graph.</param>
     /// <param name="explicitLinks">Optional explicit producer-to-consumer resource links.</param>
+    /// <param name="observedSqlTablesByEndpoint">Optional runtime-observed SQL tables keyed by <c>EndpointId</c>.</param>
     /// <returns>The constructed <see cref="ResourceFlowGraph"/>.</returns>
     public ResourceFlowGraph Build(
         MApiSecurityGraph graph,
-        IEnumerable<SecurityResourceFlowLink>? explicitLinks = null)
+        IEnumerable<SecurityResourceFlowLink>? explicitLinks = null,
+        IReadOnlyDictionary<string, IReadOnlyCollection<string>>? observedSqlTablesByEndpoint = null)
     {
         ArgumentNullException.ThrowIfNull(graph);
 
@@ -818,9 +1035,9 @@ public sealed class ResourceFlowGraphBuilder
                 ResourceFamily = familyKey,
                 SingularName = SingularizeResourceName(familyKey),
                 Endpoints = members,
-                Producers = members.Where(static m => m.Archetype == SecurityEndpointArchetype.Producer).ToList(),
+                Producers = members.Where(static m => m.Archetype == SecurityEndpointArchetype.Producer || IsUpsertEndpoint(m.Endpoint)).ToList(),
                 Readers = members.Where(static m => m.Archetype == SecurityEndpointArchetype.Reader).ToList(),
-                Mutators = members.Where(static m => m.Archetype == SecurityEndpointArchetype.Mutator).ToList(),
+                Mutators = members.Where(static m => m.Archetype == SecurityEndpointArchetype.Mutator || IsUpsertEndpoint(m.Endpoint)).ToList(),
                 Transitions = members.Where(static m => m.Archetype == SecurityEndpointArchetype.Transition).ToList(),
                 Deleters = members.Where(static m => m.Archetype == SecurityEndpointArchetype.Deleter).ToList(),
                 ConsumerExporters = members.Where(static m => m.Archetype == SecurityEndpointArchetype.ConsumerExporter).ToList(),
@@ -876,14 +1093,15 @@ public sealed class ResourceFlowGraphBuilder
                     consumerNode,
                     explicitLink.ConsumerParameterOrProperty,
                     bindingSource,
-                    IsExplicit: true));
+                    IsExplicit: true,
+                    EdgeSource: "Explicit"));
             }
         }
 
-        // 2. FK-less heuristic inference: match producer singular resource name (e.g. order -> orderId)
-        // against cross-resource consumer route/query/body parameters and DTO field constraints.
+        // 2. FK-less Name-based inference (both same-family lifecycle edges and cross-resource edges,
+        // including PrivilegeSession consumers so role/permission/feature grant flows are connected).
         List<ClassifiedEndpointNode> producers = classifiedNodes
-            .Where(static n => n.Archetype == SecurityEndpointArchetype.Producer)
+            .Where(static n => n.Archetype == SecurityEndpointArchetype.Producer || IsUpsertEndpoint(n.Endpoint))
             .ToList();
 
         foreach (ClassifiedEndpointNode producer in producers)
@@ -897,13 +1115,31 @@ public sealed class ResourceFlowGraphBuilder
 
             foreach (ClassifiedEndpointNode consumer in classifiedNodes)
             {
-                if (string.Equals(consumer.ResourceFamily, producer.ResourceFamily, StringComparison.OrdinalIgnoreCase))
+                if (ReferenceEquals(consumer, producer))
                 {
                     continue;
                 }
 
-                if (consumer.Archetype == SecurityEndpointArchetype.PrivilegeSession)
+                bool sameFamily = string.Equals(consumer.ResourceFamily, producer.ResourceFamily, StringComparison.OrdinalIgnoreCase);
+                if (sameFamily)
                 {
+                    if (consumer.Archetype is not (SecurityEndpointArchetype.Mutator or SecurityEndpointArchetype.Deleter or SecurityEndpointArchetype.Transition))
+                    {
+                        continue;
+                    }
+
+                    foreach ((string fieldName, string bindingSource) in FindSameFamilyIdReferences(consumer.Endpoint, candidateFkNames))
+                    {
+                        AddLinkIfUnique(new InferredResourceLink(
+                            producer,
+                            "id",
+                            consumer,
+                            fieldName,
+                            bindingSource,
+                            IsExplicit: false,
+                            EdgeSource: "Name"));
+                    }
+
                     continue;
                 }
 
@@ -915,10 +1151,109 @@ public sealed class ResourceFlowGraphBuilder
                         consumer,
                         fieldName,
                         bindingSource,
-                        IsExplicit: false));
+                        IsExplicit: false,
+                        EdgeSource: "Name"));
                 }
             }
         }
+
+        // 2b. Same-family Reader -> Mutator/Deleter/Transition edges when Reader supplies IDs for mutation/deletion/transition.
+        foreach (ResourceFamilyGroup family in families.Values)
+        {
+            if (string.Equals(family.ResourceFamily, "root", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            HashSet<string> familyIdNames = BuildForeignReferenceNames(family.SingularName);
+            List<ClassifiedEndpointNode> targets = [.. family.Mutators, .. family.Deleters, .. family.Transitions];
+
+            foreach (ClassifiedEndpointNode reader in family.Readers)
+            {
+                foreach (ClassifiedEndpointNode target in targets)
+                {
+                    if (ReferenceEquals(reader, target))
+                    {
+                        continue;
+                    }
+
+                    foreach ((string fieldName, string bindingSource) in FindSameFamilyIdReferences(target.Endpoint, familyIdNames))
+                    {
+                        AddLinkIfUnique(new InferredResourceLink(
+                            reader,
+                            "id",
+                            target,
+                            fieldName,
+                            bindingSource,
+                            IsExplicit: false,
+                            EdgeSource: "Name"));
+                    }
+                }
+            }
+        }
+
+        // 3. SQL-table edge inference (EdgeSource = "Sql"): connect any writing endpoint to any other endpoint
+        // reading or writing the SAME non-noisy database table.
+        Dictionary<ClassifiedEndpointNode, HashSet<string>> tablesByNode = [];
+        foreach (ClassifiedEndpointNode node in classifiedNodes)
+        {
+            HashSet<string> tables = ExtractNonNoisySqlTables(node.Endpoint, observedSqlTablesByEndpoint);
+            if (tables.Count > 0)
+            {
+                tablesByNode[node] = tables;
+            }
+        }
+
+        foreach ((ClassifiedEndpointNode writer, HashSet<string> writerTables) in tablesByNode)
+        {
+            if (!IsSqlWriterNode(writer))
+            {
+                continue;
+            }
+
+            foreach ((ClassifiedEndpointNode consumer, HashSet<string> consumerTables) in tablesByNode)
+            {
+                if (ReferenceEquals(writer, consumer))
+                {
+                    continue;
+                }
+
+                foreach (string sharedTable in writerTables)
+                {
+                    if (!consumerTables.Contains(sharedTable))
+                    {
+                        continue;
+                    }
+
+                    AddLinkIfUnique(new InferredResourceLink(
+                        writer,
+                        "id",
+                        consumer,
+                        $"sql:{sharedTable}",
+                        TargetBindingSource: "SqlTable",
+                        IsExplicit: false,
+                        EdgeSource: "Sql"));
+                }
+            }
+        }
+
+        Dictionary<string, int> edgesBySource = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Explicit"] = 0,
+            ["Name"] = 0,
+            ["Sql"] = 0,
+            ["Runtime"] = 0
+        };
+
+        foreach (InferredResourceLink link in links)
+        {
+            string source = string.IsNullOrWhiteSpace(link.EdgeSource) ? "Name" : link.EdgeSource;
+            edgesBySource[source] = edgesBySource.GetValueOrDefault(source) + 1;
+        }
+
+        List<ClassifiedEndpointNode> privilegeGrants = classifiedNodes
+            .Where(IsPrivilegeGrantNode)
+            .ToList();
 
         return new ResourceFlowGraph
         {
@@ -926,9 +1261,209 @@ public sealed class ResourceFlowGraphBuilder
             Families = families,
             CrossResourceLinks = links,
             Producers = producers,
-            Mutators = classifiedNodes.Where(static n => n.Archetype == SecurityEndpointArchetype.Mutator).ToList(),
-            ConsumerExporters = classifiedNodes.Where(static n => n.Archetype == SecurityEndpointArchetype.ConsumerExporter).ToList()
+            Mutators = classifiedNodes.Where(static n => n.Archetype == SecurityEndpointArchetype.Mutator || IsUpsertEndpoint(n.Endpoint)).ToList(),
+            ConsumerExporters = classifiedNodes.Where(static n => n.Archetype == SecurityEndpointArchetype.ConsumerExporter).ToList(),
+            PrivilegeGrants = privilegeGrants,
+            EdgesBySource = edgesBySource
         };
+    }
+
+    private static bool IsUpsertEndpoint(MApiSecurityEndpointNode endpoint)
+    {
+        string verb = (endpoint.Transport.HttpMethod ?? "GET").Trim().ToUpperInvariant();
+        if (verb is not ("POST" or "PUT" or "PATCH"))
+        {
+            return false;
+        }
+
+        string route = endpoint.Transport.RouteTemplate ?? string.Empty;
+        string action = endpoint.Transport.ActionMethodName ?? string.Empty;
+        string bodyType = ExtractShortTypeName(endpoint.Transport.RequestBodyTypeName);
+
+        return route.Contains("upsert", StringComparison.OrdinalIgnoreCase)
+            || route.Contains("create-or-update", StringComparison.OrdinalIgnoreCase)
+            || route.Contains("create_or_update", StringComparison.OrdinalIgnoreCase)
+            || action.Contains("Upsert", StringComparison.OrdinalIgnoreCase)
+            || action.Contains("CreateOrUpdate", StringComparison.OrdinalIgnoreCase)
+            || bodyType.Contains("Upsert", StringComparison.OrdinalIgnoreCase)
+            || bodyType.Contains("CreateOrUpdate", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsPrivilegeGrantNode(ClassifiedEndpointNode node)
+    {
+        string verb = (node.Endpoint.Transport.HttpMethod ?? "GET").Trim().ToUpperInvariant();
+        if (verb is not ("POST" or "PUT" or "PATCH"))
+        {
+            return false;
+        }
+
+        IReadOnlyList<string> literalSegments = ExtractLiteralSegments(node.Endpoint.Transport.RouteTemplate);
+        IReadOnlyList<string> routeTokens = ExpandCompoundTokens(literalSegments);
+        if (routeTokens.Any(NonGrantAuthTokens.Contains))
+        {
+            return false;
+        }
+
+        string actionName = node.Endpoint.Transport.ActionMethodName ?? string.Empty;
+        return node.Archetype == SecurityEndpointArchetype.PrivilegeSession
+            || routeTokens.Any(PrivilegeGrantTokens.Contains)
+            || StartsWithAnyToken(actionName, PrivilegeGrantTokens);
+    }
+
+    private static bool IsSqlWriterNode(ClassifiedEndpointNode node)
+    {
+        if (node.Archetype is SecurityEndpointArchetype.Producer
+            or SecurityEndpointArchetype.Mutator
+            or SecurityEndpointArchetype.Transition
+            or SecurityEndpointArchetype.Deleter)
+        {
+            return true;
+        }
+
+        string verb = (node.Endpoint.Transport.HttpMethod ?? "GET").Trim().ToUpperInvariant();
+        return verb is "POST" or "PUT" or "PATCH" or "DELETE";
+    }
+
+    private static HashSet<string> ExtractNonNoisySqlTables(
+        MApiSecurityEndpointNode endpoint,
+        IReadOnlyDictionary<string, IReadOnlyCollection<string>>? observedSqlTablesByEndpoint)
+    {
+        HashSet<string> tables = new(StringComparer.OrdinalIgnoreCase);
+
+        void TryAddTable(string? rawTable)
+        {
+            string? normalized = NormalizeSqlTableName(rawTable);
+            if (!string.IsNullOrWhiteSpace(normalized) && !IsNoisySqlTable(rawTable, normalized))
+            {
+                tables.Add(normalized);
+            }
+        }
+
+        foreach (string touched in endpoint.ValidationAndStorage.TouchedTables)
+        {
+            TryAddTable(touched);
+        }
+
+        if (!string.IsNullOrWhiteSpace(endpoint.ValidationAndStorage.MappedEntityTypeName))
+        {
+            TryAddTable(ExtractShortTypeName(endpoint.ValidationAndStorage.MappedEntityTypeName));
+        }
+
+        if (endpoint.RuleEngineAndSinks?.ExternalSinks is not null)
+        {
+            foreach (MExternalSinkDescriptor sink in endpoint.RuleEngineAndSinks.ExternalSinks)
+            {
+                if (string.Equals(sink.SinkKind, "Sql", StringComparison.OrdinalIgnoreCase))
+                {
+                    TryAddTable(sink.TargetName);
+                }
+            }
+        }
+
+        if (observedSqlTablesByEndpoint is not null
+            && observedSqlTablesByEndpoint.TryGetValue(endpoint.EndpointId, out IReadOnlyCollection<string>? observed))
+        {
+            foreach (string table in observed)
+            {
+                TryAddTable(table);
+            }
+        }
+
+        return tables;
+    }
+
+    private static string? NormalizeSqlTableName(string? rawTable)
+    {
+        if (string.IsNullOrWhiteSpace(rawTable))
+        {
+            return null;
+        }
+
+        string cleaned = rawTable
+            .Trim()
+            .Replace("[", string.Empty, StringComparison.Ordinal)
+            .Replace("]", string.Empty, StringComparison.Ordinal)
+            .Replace("\"", string.Empty, StringComparison.Ordinal)
+            .Replace("`", string.Empty, StringComparison.Ordinal);
+
+        int dotIdx = cleaned.LastIndexOf('.');
+        if (dotIdx >= 0 && dotIdx + 1 < cleaned.Length)
+        {
+            cleaned = cleaned[(dotIdx + 1)..];
+        }
+
+        cleaned = cleaned.Trim().ToLowerInvariant();
+        return string.IsNullOrWhiteSpace(cleaned) ? null : cleaned;
+    }
+
+    private static bool IsNoisySqlTable(string? rawTable, string normalizedTable)
+    {
+        if (!string.IsNullOrWhiteSpace(rawTable))
+        {
+            string lowerRaw = rawTable.Trim().ToLowerInvariant();
+            if (lowerRaw.StartsWith("tcis_bus.", StringComparison.Ordinal)
+                || lowerRaw.StartsWith("cap.", StringComparison.Ordinal)
+                || lowerRaw.StartsWith("hangfire.", StringComparison.Ordinal)
+                || lowerRaw.StartsWith("quartz.", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        string compact = normalizedTable.Replace("_", string.Empty, StringComparison.Ordinal).Replace("-", string.Empty, StringComparison.Ordinal);
+        return NoisySqlEdgeTables.Contains(normalizedTable)
+            || NoisySqlEdgeTables.Contains(compact)
+            || normalizedTable.StartsWith("tcis_bus", StringComparison.Ordinal)
+            || normalizedTable.StartsWith("cap_", StringComparison.Ordinal)
+            || normalizedTable.StartsWith("hangfire", StringComparison.Ordinal)
+            || normalizedTable.StartsWith("quartz", StringComparison.Ordinal);
+    }
+
+    private static IReadOnlyList<(string FieldName, string BindingSource)> FindSameFamilyIdReferences(
+        MApiSecurityEndpointNode consumer,
+        HashSet<string> candidateFkNames)
+    {
+        HashSet<string> sameFamilyIdNames = new(candidateFkNames, StringComparer.OrdinalIgnoreCase)
+        {
+            "id",
+            "entityId",
+            "entity_id"
+        };
+
+        List<(string FieldName, string BindingSource)> matches = [.. FindMatchingConsumerReferences(consumer, sameFamilyIdNames)];
+        HashSet<string> seen = new(matches.Select(static m => m.FieldName), StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(consumer.Transport.RouteTemplate))
+        {
+            foreach (string rawSeg in consumer.Transport.RouteTemplate.Split('/', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (!rawSeg.StartsWith('{') || !rawSeg.EndsWith('}'))
+                {
+                    continue;
+                }
+
+                string inner = rawSeg[1..^1];
+                int sepIdx = inner.IndexOfAny([':', '?', '=']);
+                string paramName = (sepIdx >= 0 ? inner[..sepIdx] : inner).TrimStart('*');
+                if (string.IsNullOrWhiteSpace(paramName)
+                    || string.Equals(paramName, "version", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(paramName, "apiVersion", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if ((sameFamilyIdNames.Contains(paramName)
+                        || paramName.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                        || paramName.EndsWith("Guid", StringComparison.OrdinalIgnoreCase)
+                        || paramName.EndsWith("Identifier", StringComparison.OrdinalIgnoreCase))
+                    && seen.Add(paramName))
+                {
+                    matches.Add((paramName, "Route"));
+                }
+            }
+        }
+
+        return matches;
     }
 
     private static IReadOnlyList<string> ExtractLiteralSegments(string? routeTemplate)

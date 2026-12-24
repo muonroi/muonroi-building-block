@@ -242,30 +242,67 @@ public sealed class BranchGuidedFuzzSimulationModule(
                         string attributedField = plan.TargetField;
                         string attributedSeedValue = plan.SeedValue;
                         string? causalAttribution = null;
+                        bool baselineAlwaysFails = false;
 
-                        if (string.Equals(cause, "ApplicationUnhandledError", StringComparison.Ordinal)
-                            && plan.JsonBody is not null
-                            && baselineContext is not null)
+                        if (string.Equals(cause, "ApplicationUnhandledError", StringComparison.Ordinal))
                         {
-                            (CausalAttributionResult attribution, BaselineProbeOutcome baselineOutcome, int extraProbes) =
-                                await ResolveCausalAttributionAsync(
-                                        context,
-                                        endpoint,
-                                        baselineContext,
-                                        cachedBaselineOutcome,
-                                        plan,
-                                        statusCode,
-                                        exceptionTypeName: null,
-                                        responseBody,
-                                        probeDiagnostics,
-                                        effectiveLogger,
-                                        cancellationToken)
-                                    .ConfigureAwait(false);
-                            cachedBaselineOutcome = baselineOutcome;
-                            probesExecuted += extraProbes;
-                            attributedField = attribution.TargetField;
-                            attributedSeedValue = attribution.SeedValue;
-                            causalAttribution = attribution.AttributionTag;
+                            if (IsOwnerBaselineFailed5xxEndpoint(context.HostContext, endpoint.EndpointId))
+                            {
+                                baselineAlwaysFails = true;
+                                attributedField = "BaselineControl";
+                                attributedSeedValue = "(owner-baseline-5xx)";
+                                causalAttribution = "OwnerBaselineAlwaysFails";
+                            }
+                            else if (plan.JsonBody is not null && baselineContext is not null)
+                            {
+                                (CausalAttributionResult attribution, BaselineProbeOutcome baselineOutcome, int extraProbes) =
+                                    await ResolveCausalAttributionAsync(
+                                            context,
+                                            endpoint,
+                                            baselineContext,
+                                            cachedBaselineOutcome,
+                                            plan,
+                                            statusCode,
+                                            exceptionTypeName: null,
+                                            responseBody,
+                                            probeDiagnostics,
+                                            effectiveLogger,
+                                            cancellationToken)
+                                        .ConfigureAwait(false);
+                                cachedBaselineOutcome = baselineOutcome;
+                                probesExecuted += extraProbes;
+                                attributedField = attribution.TargetField;
+                                attributedSeedValue = attribution.SeedValue;
+                                causalAttribution = attribution.AttributionTag;
+                                if (string.Equals(causalAttribution, "UnmutatedBaselineCrashed", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    baselineAlwaysFails = true;
+                                }
+                            }
+                            else if (plan.JsonBody is null)
+                            {
+                                (bool queryBaselineCrashed, BaselineProbeOutcome queryBaselineOutcome, int extraProbes) =
+                                    await CheckBodylessBaselineFailureAsync(
+                                            context,
+                                            endpoint,
+                                            cachedBaselineOutcome,
+                                            statusCode,
+                                            exceptionTypeName: null,
+                                            responseBody,
+                                            probeDiagnostics,
+                                            effectiveLogger,
+                                            cancellationToken)
+                                        .ConfigureAwait(false);
+                                cachedBaselineOutcome = queryBaselineOutcome;
+                                probesExecuted += extraProbes;
+                                if (queryBaselineCrashed)
+                                {
+                                    baselineAlwaysFails = true;
+                                    attributedField = "BaselineControl";
+                                    attributedSeedValue = "(unmutated-baseline)";
+                                    causalAttribution = "OwnerBaselineAlwaysFails";
+                                }
+                            }
                         }
 
                         string message = isDownstreamSandboxFault
@@ -280,8 +317,11 @@ public sealed class BranchGuidedFuzzSimulationModule(
                                             ? $"{endpoint.EndpointId}: database schema provisioning gap — missing object '{missingLabel}' caused HTTP {statusCode} (environment/migration gap, not an input-validation or security defect)."
                                             : isServiceRegistrationGap
                                                 ? $"{endpoint.EndpointId}: DI/module service registration gap — missing service '{missingServiceLabel}'{disabledFlagsClause} caused HTTP {statusCode} (configuration/module-mode defect, not an input-validation crash)."
-                                                : $"{endpoint.EndpointId}: IL branch-seeded payload ({attributedField}='{attributedSeedValue}') reached an internal code branch that threw HTTP {statusCode}" +
-                                                  (leaksTrace ? " and exposed a raw stack trace." : ".");
+                                                : baselineAlwaysFails
+                                                    ? $"{endpoint.EndpointId}: fails on valid owner baseline with HTTP {statusCode} regardless of branch input" +
+                                                      (leaksTrace ? " and exposed a raw stack trace." : ".")
+                                                    : $"{endpoint.EndpointId}: IL branch-seeded payload ({attributedField}='{attributedSeedValue}') reached an internal code branch that threw HTTP {statusCode}" +
+                                                      (leaksTrace ? " and exposed a raw stack trace." : ".");
 
                         string schemaSegment = isSchemaGap ? $"; MissingObject={missingLabel}" : string.Empty;
                         string diGapSegment = isServiceRegistrationGap
@@ -290,6 +330,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
                         string causalSegment = string.IsNullOrWhiteSpace(causalAttribution)
                             ? string.Empty
                             : $"; CausalAttribution={causalAttribution}";
+                        string baselineFlagSegment = baselineAlwaysFails ? "; BaselineAlwaysFails=True" : string.Empty;
 
                         findings.Add(new MSecurityFinding
                         {
@@ -303,7 +344,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
                             LocationMember = endpoint.Transport.ActionMethodName ?? attributedField,
                             Message = message,
                             Evidence =
-                                $"ProbeId={probeId}; ProbeUrl={plan.Url}; Cause={cause}{schemaSegment}{diGapSegment}; Field={attributedField}; SeedValue={attributedSeedValue}; SeedKind={plan.SeedKind}{causalSegment}; InspectedIlMethods={corpus.InspectedMethodCount}; Status=HTTP {statusCode}; LeakedStackTrace={leaksTrace}{exceptionSegment}",
+                                $"ProbeId={probeId}; ProbeUrl={plan.Url}; Cause={cause}{baselineFlagSegment}{schemaSegment}{diGapSegment}; Field={attributedField}; SeedValue={attributedSeedValue}; SeedKind={plan.SeedKind}{causalSegment}; InspectedIlMethods={corpus.InspectedMethodCount}; Status=HTTP {statusCode}; LeakedStackTrace={leaksTrace}{exceptionSegment}",
                             IsRuntimeFinding = true,
                             IsSuppressedByBaseline = false
                         });
@@ -388,35 +429,73 @@ public sealed class BranchGuidedFuzzSimulationModule(
                         string attributedField = plan.TargetField;
                         string attributedSeedValue = plan.SeedValue;
                         string? causalAttribution = null;
+                        bool baselineAlwaysFails = false;
 
-                        if (string.Equals(cause, "ApplicationUnhandledError", StringComparison.Ordinal)
-                            && plan.JsonBody is not null
-                            && baselineContext is not null)
+                        if (string.Equals(cause, "ApplicationUnhandledError", StringComparison.Ordinal))
                         {
-                            (CausalAttributionResult attribution, BaselineProbeOutcome baselineOutcome, int extraProbes) =
-                                await ResolveCausalAttributionAsync(
-                                        context,
-                                        endpoint,
-                                        baselineContext,
-                                        cachedBaselineOutcome,
-                                        plan,
-                                        statusCode: 500,
-                                        exceptionTypeName: ex.GetType().Name,
-                                        responseBody: ex.Message,
-                                        probeDiagnostics: $"ServerException={ex.GetType().Name}: {ex.Message}",
-                                        effectiveLogger,
-                                        cancellationToken)
-                                    .ConfigureAwait(false);
-                            cachedBaselineOutcome = baselineOutcome;
-                            probesExecuted += extraProbes;
-                            attributedField = attribution.TargetField;
-                            attributedSeedValue = attribution.SeedValue;
-                            causalAttribution = attribution.AttributionTag;
+                            if (IsOwnerBaselineFailed5xxEndpoint(context.HostContext, endpoint.EndpointId))
+                            {
+                                baselineAlwaysFails = true;
+                                attributedField = "BaselineControl";
+                                attributedSeedValue = "(owner-baseline-5xx)";
+                                causalAttribution = "OwnerBaselineAlwaysFails";
+                            }
+                            else if (plan.JsonBody is not null && baselineContext is not null)
+                            {
+                                (CausalAttributionResult attribution, BaselineProbeOutcome baselineOutcome, int extraProbes) =
+                                    await ResolveCausalAttributionAsync(
+                                            context,
+                                            endpoint,
+                                            baselineContext,
+                                            cachedBaselineOutcome,
+                                            plan,
+                                            statusCode: 500,
+                                            exceptionTypeName: ex.GetType().Name,
+                                            responseBody: ex.Message,
+                                            probeDiagnostics: $"ServerException={ex.GetType().Name}: {ex.Message}",
+                                            effectiveLogger,
+                                            cancellationToken)
+                                        .ConfigureAwait(false);
+                                cachedBaselineOutcome = baselineOutcome;
+                                probesExecuted += extraProbes;
+                                attributedField = attribution.TargetField;
+                                attributedSeedValue = attribution.SeedValue;
+                                causalAttribution = attribution.AttributionTag;
+                                if (string.Equals(causalAttribution, "UnmutatedBaselineCrashed", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    baselineAlwaysFails = true;
+                                }
+                            }
+                            else if (plan.JsonBody is null)
+                            {
+                                (bool queryBaselineCrashed, BaselineProbeOutcome queryBaselineOutcome, int extraProbes) =
+                                    await CheckBodylessBaselineFailureAsync(
+                                            context,
+                                            endpoint,
+                                            cachedBaselineOutcome,
+                                            statusCode: 500,
+                                            exceptionTypeName: ex.GetType().Name,
+                                            responseBody: ex.Message,
+                                            probeDiagnostics: $"ServerException={ex.GetType().Name}: {ex.Message}",
+                                            effectiveLogger,
+                                            cancellationToken)
+                                        .ConfigureAwait(false);
+                                cachedBaselineOutcome = queryBaselineOutcome;
+                                probesExecuted += extraProbes;
+                                if (queryBaselineCrashed)
+                                {
+                                    baselineAlwaysFails = true;
+                                    attributedField = "BaselineControl";
+                                    attributedSeedValue = "(unmutated-baseline)";
+                                    causalAttribution = "OwnerBaselineAlwaysFails";
+                                }
+                            }
                         }
 
                         string causalSegment = string.IsNullOrWhiteSpace(causalAttribution)
                             ? string.Empty
                             : $"; CausalAttribution={causalAttribution}";
+                        string baselineFlagSegment = baselineAlwaysFails ? "; BaselineAlwaysFails=True" : string.Empty;
 
                         findings.Add(new MSecurityFinding
                         {
@@ -446,9 +525,11 @@ public sealed class BranchGuidedFuzzSimulationModule(
                                             ? $"{endpoint.EndpointId}: database schema provisioning gap — missing object '{missingLabel}' ({ex.GetType().Name})."
                                             : isServiceRegistrationGap
                                                 ? $"{endpoint.EndpointId}: DI/module service registration gap — missing service '{missingServiceLabel}'{disabledFlagsClause} ({ex.GetType().Name}; configuration/module-mode defect, not an input-validation crash)."
-                                                : $"{endpoint.EndpointId}: IL branch-seeded payload ({attributedField}='{attributedSeedValue}') caused an unhandled server exception ({ex.GetType().Name}).",
+                                                : baselineAlwaysFails
+                                                    ? $"{endpoint.EndpointId}: fails on valid owner baseline with HTTP 500 regardless of branch input ({ex.GetType().Name})."
+                                                    : $"{endpoint.EndpointId}: IL branch-seeded payload ({attributedField}='{attributedSeedValue}') caused an unhandled server exception ({ex.GetType().Name}).",
                             Evidence =
-                                $"ProbeUrl={plan.Url}; Cause={cause}{(isSchemaGap ? $"; MissingObject={missingLabel}" : string.Empty)}{diGapSegment}; Field={attributedField}; SeedValue={attributedSeedValue}; SeedKind={plan.SeedKind}{causalSegment}; Exception={ex.GetType().FullName}: {ex.Message}",
+                                $"ProbeUrl={plan.Url}; Cause={cause}{baselineFlagSegment}{(isSchemaGap ? $"; MissingObject={missingLabel}" : string.Empty)}{diGapSegment}; Field={attributedField}; SeedValue={attributedSeedValue}; SeedKind={plan.SeedKind}{causalSegment}; Exception={ex.GetType().FullName}: {ex.Message}",
                             IsRuntimeFinding = true,
                             IsSuppressedByBaseline = false
                         });
@@ -790,6 +871,139 @@ public sealed class BranchGuidedFuzzSimulationModule(
             new CausalAttributionResult("BaselinePayload", "(unmutated-baseline)", "UnmutatedBaselineCrashed"),
             baselineOutcome,
             extraProbes);
+    }
+
+    private static bool IsOwnerBaselineFailed5xxEndpoint(
+        ISecurityTestHostContext hostContext,
+        string endpointId)
+    {
+        if (string.IsNullOrWhiteSpace(endpointId)
+            || !hostContext.Properties.TryGetValue(SimulationPropertyKeys.OwnerBaselineFailed5xxRoutes, out object? raw)
+            || raw is null)
+        {
+            return false;
+        }
+
+        if (raw is IReadOnlySet<string> roSet)
+        {
+            return roSet.Contains(endpointId);
+        }
+
+        if (raw is ISet<string> set)
+        {
+            return set.Contains(endpointId);
+        }
+
+        if (raw is IReadOnlyDictionary<string, string> dict)
+        {
+            return dict.ContainsKey(endpointId);
+        }
+
+        if (raw is IEnumerable<string> enumerable)
+        {
+            return enumerable.Any(e => string.Equals(e, endpointId, StringComparison.OrdinalIgnoreCase));
+        }
+
+        return false;
+    }
+
+    private static async Task<(bool BaselineAlwaysFails, BaselineProbeOutcome BaselineOutcome, int ExtraProbes)>
+        CheckBodylessBaselineFailureAsync(
+            SecurityScenarioContext context,
+            MApiSecurityEndpointNode endpoint,
+            BaselineProbeOutcome? cachedBaseline,
+            int statusCode,
+            string? exceptionTypeName,
+            string responseBody,
+            string? probeDiagnostics,
+            ILogger logger,
+            CancellationToken cancellationToken)
+    {
+        int extraProbes = 0;
+        BaselineProbeOutcome baselineOutcome;
+
+        if (cachedBaseline is not null)
+        {
+            baselineOutcome = cachedBaseline;
+        }
+        else
+        {
+            FluentValidationBoundaryExtractor boundaryExtractor = new();
+            IReadOnlyDictionary<string, IReadOnlyList<string>>? seededResourceIds =
+                context.HostContext.Properties.TryGetValue(SimulationPropertyKeys.SeededResourceIds, out object? rawRes)
+                && rawRes is IReadOnlyDictionary<string, IReadOnlyList<string>> typedRes
+                    ? typedRes
+                    : null;
+            string baselineUrl = boundaryExtractor.BuildBaselineRequestPathAndQuery(
+                endpoint,
+                seededResourceIds,
+                context.SeededEntityIds);
+            string baselineProbeId = MiddlewareLifecycleProbe.CreateProbeId();
+            BranchProbePlan baselinePlan = new(
+                baselineUrl,
+                JsonBody: null,
+                TargetField: "BaselineControl",
+                SeedValue: "(unmutated-baseline)",
+                SeedKind: "Baseline");
+
+            extraProbes++;
+            try
+            {
+                using HttpRequestMessage baselineRequest = await BuildRequestAsync(
+                        context,
+                        endpoint,
+                        baselinePlan,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                baselineRequest.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, baselineProbeId);
+
+                using HttpResponseMessage response = await context.Client
+                    .SendAsync(baselineRequest, cancellationToken)
+                    .ConfigureAwait(false);
+                int baseStatus = (int)response.StatusCode;
+                string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                string? diagnostics = baseStatus >= 500
+                    ? MiddlewareLifecycleProbe.TryFindProbeException(context.HostContext, baselineProbeId)
+                    : null;
+                baselineOutcome = new BaselineProbeOutcome(baseStatus >= 500, baseStatus, null, body, diagnostics);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(
+                    ex,
+                    "[BranchGuidedFuzzSimulationModule] Unmutated GET/query baseline probe threw {ExceptionType} on {EndpointId}: {Message}",
+                    ex.GetType().Name,
+                    endpoint.EndpointId,
+                    ex.Message);
+                string? diagnostics = MiddlewareLifecycleProbe.TryFindProbeException(context.HostContext, baselineProbeId)
+                    ?? $"ServerException={ex.GetType().Name}: {ex.Message}";
+                baselineOutcome = new BaselineProbeOutcome(true, 500, ex.GetType().Name, ex.Message, diagnostics);
+            }
+        }
+
+        if (!baselineOutcome.Crashed)
+        {
+            return (false, baselineOutcome, extraProbes);
+        }
+
+        string? probeExType = ExtractExceptionShortName(probeDiagnostics, exceptionTypeName);
+        string? baselineExType = ExtractExceptionShortName(baselineOutcome.Diagnostics, baselineOutcome.ExceptionTypeName);
+        string probeSig = ValidationCoverageRunner.ComputeFailureSignature(statusCode, probeExType, responseBody, logger);
+        string baselineSig = ValidationCoverageRunner.ComputeFailureSignature(
+            baselineOutcome.StatusCode,
+            baselineExType,
+            baselineOutcome.ResponseBody,
+            logger);
+
+        bool sameRootCause = (!string.IsNullOrWhiteSpace(probeExType) && !string.IsNullOrWhiteSpace(baselineExType))
+            ? string.Equals(probeExType, baselineExType, StringComparison.OrdinalIgnoreCase)
+            : string.Equals(probeSig, baselineSig, StringComparison.OrdinalIgnoreCase);
+
+        return (sameRootCause, baselineOutcome, extraProbes);
     }
 
     private static async Task<BaselineProbeOutcome> ProbeUnmutatedBaselineAsync(

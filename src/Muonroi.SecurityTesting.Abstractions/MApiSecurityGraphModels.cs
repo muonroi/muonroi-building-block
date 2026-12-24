@@ -399,6 +399,9 @@ public sealed class MValidationAndStorageMetadata
 
     /// <summary>Gets or sets property names marked with <c>MTraceSensitiveAttribute</c> on request, entity, or response types.</summary>
     public IReadOnlyList<string> SensitivePropertyNames { get; set; } = [];
+
+    /// <summary>Gets or sets database table names touched by this endpoint (populated statically or via runtime SQL profiling).</summary>
+    public IReadOnlyList<string> TouchedTables { get; set; } = [];
 }
 
 /// <summary>
@@ -591,6 +594,15 @@ public sealed class MSecurityCoverageAxisReport
     /// <summary>Gets or sets the number of multi-step combinatorial API flow chains executed during deep runtime simulation (<c>MSEC301</c>–<c>MSEC308</c>).</summary>
     public int SimulationFlowChainsExecuted { get; set; }
 
+    /// <summary>Gets or sets the number of multi-step combinatorial API flow chains attempted during deep runtime simulation.</summary>
+    public int SimulationFlowChainsAttempted { get; set; }
+
+    /// <summary>Gets or sets the number of multi-step combinatorial API flow chains that completed all planned steps.</summary>
+    public int SimulationFlowChainsCompleted { get; set; }
+
+    /// <summary>Gets or sets the number of multi-step combinatorial API flow chains that reached an actionable oracle evaluation.</summary>
+    public int SimulationFlowChainsEvaluated { get; set; }
+
     /// <summary>Gets or sets the total number of inbound gRPC methods discovered.</summary>
     public int GrpcMethodsDiscovered { get; set; }
 
@@ -665,6 +677,26 @@ public sealed class MSecurityCoverageAxisReport
 
     /// <summary>Gets or sets non-public write endpoints without route entity parameters whose request body DTO accepts writable entity-identifier properties.</summary>
     public List<string> BodyIdBolaCandidateEndpoints { get; set; } = [];
+
+    /// <summary>Gets or sets per-chain-type execution and verdict statistics merged from deep simulation modules.</summary>
+    public IReadOnlyDictionary<string, FlowChainTypeStats> SimulationFlowChainsByType { get; set; } =
+        new Dictionary<string, FlowChainTypeStats>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gets or sets resource-flow graph edge counts grouped by inference source (<c>Explicit</c>, <c>Name</c>, <c>Sql</c>, <c>Runtime</c>).</summary>
+    public IReadOnlyDictionary<string, int> FlowGraphEdgesBySource { get; set; } =
+        new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gets or sets endpoint archetype classification summaries produced during flow simulation.</summary>
+    public IReadOnlyList<EndpointArchetypeSummaryRecord> EndpointArchetypeSummary { get; set; } = [];
+
+    /// <summary>Gets or sets the ratio of authenticated endpoints reached by the owner baseline (0.0 to 1.0; defaults to 1.0 when zero authenticated endpoints exist).</summary>
+    public double AuthenticatedOwnerReachRatio { get; set; }
+
+    /// <summary>Gets or sets the flow coverage sufficiency verdict (<c>Sufficient</c> or <c>InsufficientOwnerCoverage</c>).</summary>
+    public string FlowCoverageStatus { get; set; } = "Sufficient";
+
+    /// <summary>Gets or sets the diagnostic explanation when <see cref="FlowCoverageStatus"/> is <c>InsufficientOwnerCoverage</c>.</summary>
+    public string? FlowCoverageInsufficientReason { get; set; }
 }
 
 /// <summary>
@@ -699,6 +731,26 @@ public sealed class SecurityOwnerBaselineTelemetry
 
     /// <summary>Gets or sets non-public write endpoints without route entity parameters whose request body DTO accepts writable entity-identifier properties.</summary>
     public List<string> BodyIdBolaCandidateEndpoints { get; set; } = [];
+
+    /// <summary>Gets or sets per-chain-type execution and verdict statistics merged from deep simulation modules.</summary>
+    public IReadOnlyDictionary<string, FlowChainTypeStats> SimulationFlowChainsByType { get; set; } =
+        new Dictionary<string, FlowChainTypeStats>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gets or sets resource-flow graph edge counts grouped by inference source (<c>Explicit</c>, <c>Name</c>, <c>Sql</c>, <c>Runtime</c>).</summary>
+    public IReadOnlyDictionary<string, int> FlowGraphEdgesBySource { get; set; } =
+        new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gets or sets endpoint archetype classification summaries produced during flow simulation.</summary>
+    public IReadOnlyList<EndpointArchetypeSummaryRecord> EndpointArchetypeSummary { get; set; } = [];
+
+    /// <summary>Gets or sets the ratio of authenticated endpoints reached by the owner baseline (0.0 to 1.0; defaults to 1.0 when zero authenticated endpoints exist).</summary>
+    public double AuthenticatedOwnerReachRatio { get; set; }
+
+    /// <summary>Gets or sets the flow coverage sufficiency verdict (<c>Sufficient</c> or <c>InsufficientOwnerCoverage</c>).</summary>
+    public string FlowCoverageStatus { get; set; } = "Sufficient";
+
+    /// <summary>Gets or sets the diagnostic explanation when <see cref="FlowCoverageStatus"/> is <c>InsufficientOwnerCoverage</c>.</summary>
+    public string? FlowCoverageInsufficientReason { get; set; }
 }
 
 /// <summary>

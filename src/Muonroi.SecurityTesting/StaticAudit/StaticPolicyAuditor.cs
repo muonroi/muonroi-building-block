@@ -210,6 +210,20 @@ public sealed class StaticPolicyAuditor
     /// <param name="options">Optional security test options controlling the active <see cref="SecurityAuditProfile"/>.</param>
     /// <returns>An ordered read-only list of static <see cref="MSecurityFinding"/> entries.</returns>
     public IReadOnlyList<MSecurityFinding> Audit(MApiSecurityGraph graph, MuonroiSecurityTestOptions? options)
+        => Audit(graph, options, serviceProvider: null);
+
+    /// <summary>
+    /// Audits the specified <paramref name="graph"/> using profile-aware rules from <paramref name="options"/>
+    /// and optional host <paramref name="serviceProvider"/> for DI-resolved service IL pagination clamping inspection.
+    /// </summary>
+    /// <param name="graph">The scanned API security graph.</param>
+    /// <param name="options">Optional security test options controlling the active <see cref="SecurityAuditProfile"/>.</param>
+    /// <param name="serviceProvider">Optional host service provider used to resolve DI service interfaces during IL clamping analysis.</param>
+    /// <returns>An ordered read-only list of static <see cref="MSecurityFinding"/> entries.</returns>
+    public IReadOnlyList<MSecurityFinding> Audit(
+        MApiSecurityGraph graph,
+        MuonroiSecurityTestOptions? options,
+        IServiceProvider? serviceProvider)
     {
         ArgumentNullException.ThrowIfNull(graph);
 
@@ -225,7 +239,7 @@ public sealed class StaticPolicyAuditor
             AuditAnonymousAccountRegistrationEndpoint(graph, endpoint, findings);
             AuditEntityBoundaryExposure(endpoint, findings);
             AuditUncheckedRecordWithOnBody(endpoint, findings);
-            AuditValidationAndPaginationDrift(endpoint, findings);
+            AuditValidationAndPaginationDrift(endpoint, findings, serviceProvider);
         }
 
         _logger.LogInformation(
@@ -783,7 +797,10 @@ public sealed class StaticPolicyAuditor
         });
     }
 
-    private void AuditValidationAndPaginationDrift(MApiSecurityEndpointNode endpoint, List<MSecurityFinding> findings)
+    private void AuditValidationAndPaginationDrift(
+        MApiSecurityEndpointNode endpoint,
+        List<MSecurityFinding> findings,
+        IServiceProvider? serviceProvider = null)
     {
         MValidationAndStorageMetadata storage = endpoint.ValidationAndStorage;
         IlBranchSeedExtractor ilAnalyzer = new();
@@ -923,7 +940,7 @@ public sealed class StaticPolicyAuditor
             PaginationBoundsHandling handlerBounds = default;
             if (!hasConstraintLowerBound || !hasConstraintUpperBound)
             {
-                handlerBounds = AnalyzePaginationBoundsInHandler(endpoint, param.Name);
+                handlerBounds = AnalyzePaginationBoundsInHandler(endpoint, param.Name, serviceProvider);
                 hasHandlerLowerBound = handlerBounds.HasLowerBoundNormalization;
                 hasHandlerUpperBound = handlerBounds.HasUpperBoundNormalization;
             }
@@ -1002,7 +1019,8 @@ public sealed class StaticPolicyAuditor
 
     internal PaginationBoundsHandling AnalyzePaginationBoundsInHandler(
         MApiSecurityEndpointNode endpoint,
-        string parameterName)
+        string parameterName,
+        IServiceProvider? serviceProvider = null)
     {
         if (string.IsNullOrWhiteSpace(parameterName))
         {
@@ -1078,6 +1096,7 @@ public sealed class StaticPolicyAuditor
                 overrideTargetArgIndex: -1,
                 depth: 0,
                 visited,
+                serviceProvider,
                 ref hasLower,
                 ref hasUpper,
                 ref lowerProof,
@@ -1204,6 +1223,7 @@ public sealed class StaticPolicyAuditor
         int overrideTargetArgIndex,
         int depth,
         HashSet<MethodBase> visited,
+        IServiceProvider? serviceProvider,
         ref bool hasLowerBound,
         ref bool hasUpperBound,
         ref PaginationBoundProof? lowerBoundProof,
@@ -1232,6 +1252,7 @@ public sealed class StaticPolicyAuditor
                         overrideTargetArgIndex: -1,
                         depth,
                         visited,
+                        serviceProvider,
                         ref hasLowerBound,
                         ref hasUpperBound,
                         ref lowerBoundProof,
@@ -1372,9 +1393,10 @@ public sealed class StaticPolicyAuditor
             // Check constant pushed immediately BEFORE the tainted load (e.g. `Math.Max(1, pageIndex)` or `1 > pageIndex`).
             long? precedingConstant = FindPrecedingIntegerConstant(ops, loadIdx, module, genericTypeArgs, genericMethodArgs);
             long? followingConstant = null;
+            string? dynamicUpperBoundLabel = null;
             int constantCount = 0;
 
-            int windowEnd = Math.Min(ops.Count, loadIdx + 10);
+            int windowEnd = Math.Min(ops.Count, loadIdx + 12);
             for (int k = loadIdx + 1; k < windowEnd; k++)
             {
                 ushort op = ops[k].OpCode;
@@ -1392,6 +1414,15 @@ public sealed class StaticPolicyAuditor
                     }
 
                     followingConstant ??= constVal;
+                    continue;
+                }
+
+                // Allow loading a dynamic upper-bound variable/field/property (e.g. `pageSize > maxPageSize`,
+                // `Math.Clamp(pageSize, 1, maxPageSize)`, `Math.Min(pageSize, _options.MaxPageSize)`).
+                if (dynamicUpperBoundLabel is null
+                    && TryDescribeDynamicUpperBoundLoad(ops[k], method, module, genericTypeArgs, genericMethodArgs, out string? dynLabel))
+                {
+                    dynamicUpperBoundLabel = dynLabel;
                     continue;
                 }
 
@@ -1418,6 +1449,11 @@ public sealed class StaticPolicyAuditor
                             }
                         }
                     }
+                    else if (!string.IsNullOrWhiteSpace(dynamicUpperBoundLabel) && !hasUpperBound)
+                    {
+                        hasUpperBound = true;
+                        upperBoundProof = new PaginationBoundProof(methodLocation, $"<= {dynamicUpperBoundLabel} check");
+                    }
 
                     break;
                 }
@@ -1432,6 +1468,12 @@ public sealed class StaticPolicyAuditor
 
                     if (IsNullableNumericUnwrapCall(callee))
                     {
+                        continue;
+                    }
+
+                    if (dynamicUpperBoundLabel is null && IsMaxBoundGetterCall(callee, out string? getterLabel))
+                    {
+                        dynamicUpperBoundLabel = getterLabel;
                         continue;
                     }
 
@@ -1476,7 +1518,9 @@ public sealed class StaticPolicyAuditor
                             if (!hasUpperBound)
                             {
                                 hasUpperBound = true;
-                                string pattern = boundValue.HasValue ? $"Math.Min({boundValue.Value})" : "Math.Min";
+                                string pattern = boundValue.HasValue
+                                    ? $"Math.Min({boundValue.Value})"
+                                    : (!string.IsNullOrWhiteSpace(dynamicUpperBoundLabel) ? $"Math.Min({dynamicUpperBoundLabel})" : "Math.Min");
                                 upperBoundProof = new PaginationBoundProof(methodLocation, pattern);
                             }
                         }
@@ -1503,6 +1547,7 @@ public sealed class StaticPolicyAuditor
                             helperArgIndex,
                             depth + 1,
                             visited,
+                            serviceProvider,
                             ref hasLowerBound,
                             ref hasUpperBound,
                             ref lowerBoundProof,
@@ -1512,6 +1557,15 @@ public sealed class StaticPolicyAuditor
                     break;
                 }
 
+                // Skip receiver load `ldarg.0` / `ldfld` when immediately followed by a max-bound property getter or field
+                if (dynamicUpperBoundLabel is null
+                    && op is 0x02 or 0x7B or 0x7C
+                    && k + 1 < windowEnd
+                    && ops[k + 1].OpCode is 0x28 or 0x6F or 0x7B or 0x7C)
+                {
+                    continue;
+                }
+
                 // Any other opcode (newobj, arithmetic, stloc/stfld, unrelated ldarg/ldloc/ldfld,
                 // equality check ceq/beq/bne, br/brtrue/brfalse, ret/throw, etc.) ends the immediate
                 // expression consuming `parameterName`.
@@ -1519,8 +1573,8 @@ public sealed class StaticPolicyAuditor
             }
         }
 
-        // Also follow same-owner helper calls taking a query/request object (e.g. `NormalizePaging(request)`).
-        if (depth < 2 && rootOwner is not null && (!hasLowerBound || !hasUpperBound))
+        // Also follow same-owner helper calls AND DI-resolved service interface calls (e.g. `NormalizePaging(request)` or `_service.GetDetailsAsync(pageIndex, pageSize)`).
+        if (depth < 2 && (!hasLowerBound || !hasUpperBound))
         {
             for (int i = 0; i < ops.Count; i++)
             {
@@ -1530,25 +1584,146 @@ public sealed class StaticPolicyAuditor
                 }
 
                 MethodBase? callee = TryResolveMethodForPagination(module, ops[i].IntOperand, genericTypeArgs, genericMethodArgs);
-                if (callee is null
-                    || callee.DeclaringType is null
-                    || ResolveNonStateMachineOwner(callee.DeclaringType) != rootOwner)
+                if (callee is null || callee.DeclaringType is null)
                 {
                     continue;
                 }
 
-                InspectMethodForPaginationBounds(
-                    callee,
-                    parameterName,
-                    overrideTargetArgIndex: -1,
-                    depth + 1,
-                    visited,
-                    ref hasLowerBound,
-                    ref hasUpperBound,
-                    ref lowerBoundProof,
-                    ref upperBoundProof);
+                if (rootOwner is not null && ResolveNonStateMachineOwner(callee.DeclaringType) == rootOwner)
+                {
+                    InspectMethodForPaginationBounds(
+                        callee,
+                        parameterName,
+                        overrideTargetArgIndex: -1,
+                        depth + 1,
+                        visited,
+                        serviceProvider,
+                        ref hasLowerBound,
+                        ref hasUpperBound,
+                        ref lowerBoundProof,
+                        ref upperBoundProof);
+                    continue;
+                }
+
+                if (callee.DeclaringType.IsInterface && serviceProvider is not null && callee is MethodInfo ifaceMethod)
+                {
+                    MethodInfo? implMethod = TryResolveInterfaceImplementationMethod(serviceProvider, callee.DeclaringType, ifaceMethod);
+                    if (implMethod is not null)
+                    {
+                        InspectMethodForPaginationBounds(
+                            implMethod,
+                            parameterName,
+                            overrideTargetArgIndex: -1,
+                            depth + 1,
+                            visited,
+                            serviceProvider,
+                            ref hasLowerBound,
+                            ref hasUpperBound,
+                            ref lowerBoundProof,
+                            ref upperBoundProof);
+                    }
+                }
             }
         }
+    }
+
+    private MethodInfo? TryResolveInterfaceImplementationMethod(
+        IServiceProvider serviceProvider,
+        Type interfaceType,
+        MethodInfo interfaceMethod)
+    {
+        try
+        {
+            using IServiceScope scope = serviceProvider.CreateScope();
+            object? impl = scope.ServiceProvider.GetService(interfaceType);
+            if (impl is null)
+            {
+                return null;
+            }
+
+            InterfaceMapping map = impl.GetType().GetInterfaceMap(interfaceType);
+            for (int i = 0; i < map.InterfaceMethods.Length; i++)
+            {
+                if (map.InterfaceMethods[i] == interfaceMethod)
+                {
+                    return map.TargetMethods[i];
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "[StaticPolicyAuditor] Skipped DI interface pagination inspection for '{Interface}.{Method}': {Message}",
+                interfaceType.FullName,
+                interfaceMethod.Name,
+                ex.Message);
+        }
+
+        return null;
+    }
+
+    private bool TryDescribeDynamicUpperBoundLoad(
+        DecodedPaginationIlOp op,
+        MethodBase currentMethod,
+        Module module,
+        Type[] genericTypeArgs,
+        Type[] genericMethodArgs,
+        out string? label)
+    {
+        label = null;
+        if (TryGetPaginationLdargIndex(op, out int argIdx))
+        {
+            int paramPos = currentMethod.IsStatic ? argIdx : argIdx - 1;
+            ParameterInfo[] parameters = currentMethod.GetParameters();
+            if (paramPos >= 0 && paramPos < parameters.Length && IsMaxBoundIdentifier(parameters[paramPos].Name))
+            {
+                label = parameters[paramPos].Name;
+                return true;
+            }
+        }
+
+        if (op.OpCode is 0x7B or 0x7C or 0x7E)
+        {
+            FieldInfo? field = TryResolveFieldForPagination(module, op.IntOperand, genericTypeArgs, genericMethodArgs);
+            if (field is not null && IsMaxBoundIdentifier(field.Name))
+            {
+                label = field.Name;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsMaxBoundGetterCall(MethodBase callee, out string? label)
+    {
+        label = null;
+        if (!callee.Name.StartsWith("get_", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string propName = callee.Name[4..];
+        if (!IsMaxBoundIdentifier(propName))
+        {
+            return false;
+        }
+
+        label = propName;
+        return true;
+    }
+
+    private static bool IsMaxBoundIdentifier(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        return name.Contains("Max", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Limit", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Cap", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string FormatPaginationMethodLocation(MethodBase method)

@@ -901,6 +901,19 @@ public sealed class ValidationCoverageRunner
         List<MSecurityFinding> runtimeFindings,
         CancellationToken cancellationToken)
     {
+        // S4: If the owner baseline already proved this endpoint succeeds with a valid seeded/GUID input,
+        // NEVER misclassify it as BaselineAlwaysFails=True — emit the genuine MSEC003 boundary findings directly.
+        if (IsEndpointInHostRouteSet(hostContext, SimulationPropertyKeys.OwnerBaselineSucceededRoutes, endpoint.EndpointId))
+        {
+            EmitAttributedEndpointFindings(endpoint, endpointCrashes, reportedCrashKeys, runtimeFindings);
+            return;
+        }
+
+        bool knownOwnerBaselineFailed5xx = IsEndpointInHostRouteSet(
+            hostContext,
+            SimulationPropertyKeys.OwnerBaselineFailed5xxRoutes,
+            endpoint.EndpointId);
+
         BaselineControlOutcome baseline = await RunBaselineControlProbeAsync(
                 client,
                 hostContext,
@@ -910,18 +923,36 @@ public sealed class ValidationCoverageRunner
                 cancellationToken)
             .ConfigureAwait(false);
 
-        if (!baseline.FailedWithServerError)
+        if (!baseline.FailedWithServerError && !knownOwnerBaselineFailed5xx)
         {
             // Valid control/baseline request returned < 500 (e.g. 2xx or 4xx): keep normal runtime MSEC003 findings.
             EmitAttributedEndpointFindings(endpoint, endpointCrashes, reportedCrashKeys, runtimeFindings);
             return;
         }
 
+        if (!baseline.FailedWithServerError && knownOwnerBaselineFailed5xx)
+        {
+            ObservedBoundaryCrash representative = endpointCrashes[0];
+            baseline = baseline with
+            {
+                FailedWithServerError = true,
+                StatusSummary = representative.StatusSummary,
+                ResponseSnippet = representative.ResponseSnippet,
+                FailureSignature = representative.FailureSignature,
+                RootExceptionSignature = representative.RootExceptionSignature ?? string.Empty,
+                ProbeDiagnostics = representative.ProbeDiagnostics,
+                TopAppFrame = representative.TopAppFrame,
+                MeshGrpcError = representative.MeshGrpcError,
+                LeaksStackTrace = representative.LeaksStackTrace
+            };
+        }
+
         // Valid baseline ALSO returned HTTP 5xx (or threw unhandled).
         // First check whether a format-sensitive JSON body string field (e.g. Base64 Nonce or GUID UserId)
         // caused the synthesized baseline body to fail — if safe ablation fixes it, keep normal MSEC003 attributed
         // to that specific field instead of treating the endpoint as unconditionally broken.
-        if (baseline.BaselineBodyObj is { Count: > 0 } baselineObj
+        if (!knownOwnerBaselineFailed5xx
+            && baseline.BaselineBodyObj is { Count: > 0 } baselineObj
             && !string.IsNullOrWhiteSpace(baseline.BaselinePayloadJson))
         {
             string? isolatedField = await TryIsolateCausalBodyStringFieldAsync(
@@ -990,6 +1021,7 @@ public sealed class ValidationCoverageRunner
 
         if (suppressedBaselineCrashes.Count > 0)
         {
+            RecordOwnerBaselineFailed5xxRoute(hostContext, endpoint.EndpointId);
             string dedupKey = $"{endpoint.EndpointId}|__BASELINE_ALWAYS_FAILS__";
             if (reportedCrashKeys.Add(dedupKey))
             {
@@ -1003,6 +1035,70 @@ public sealed class ValidationCoverageRunner
         }
     }
 
+    private static bool IsEndpointInHostRouteSet(
+        ISecurityTestHostContext hostContext,
+        string propertyKey,
+        string endpointId)
+    {
+        if (string.IsNullOrWhiteSpace(endpointId)
+            || !hostContext.Properties.TryGetValue(propertyKey, out object? raw)
+            || raw is null)
+        {
+            return false;
+        }
+
+        if (raw is IReadOnlySet<string> roSet)
+        {
+            return roSet.Contains(endpointId);
+        }
+
+        if (raw is ISet<string> set)
+        {
+            return set.Contains(endpointId);
+        }
+
+        if (raw is IReadOnlyDictionary<string, string> dict)
+        {
+            return dict.ContainsKey(endpointId);
+        }
+
+        if (raw is IEnumerable<string> enumerable)
+        {
+            return enumerable.Any(e => string.Equals(e, endpointId, StringComparison.OrdinalIgnoreCase));
+        }
+
+        return false;
+    }
+
+    private static void RecordOwnerBaselineFailed5xxRoute(
+        ISecurityTestHostContext hostContext,
+        string endpointId)
+    {
+        if (string.IsNullOrWhiteSpace(endpointId))
+        {
+            return;
+        }
+
+        if (hostContext.Properties.TryGetValue(SimulationPropertyKeys.OwnerBaselineFailed5xxRoutes, out object? raw))
+        {
+            if (raw is ISet<string> existingSet)
+            {
+                existingSet.Add(endpointId);
+                return;
+            }
+
+            if (raw is IEnumerable<string> existingEnum)
+            {
+                HashSet<string> merged = new(existingEnum, StringComparer.OrdinalIgnoreCase) { endpointId };
+                hostContext.Properties[SimulationPropertyKeys.OwnerBaselineFailed5xxRoutes] = merged;
+                return;
+            }
+        }
+
+        hostContext.Properties[SimulationPropertyKeys.OwnerBaselineFailed5xxRoutes] =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { endpointId };
+    }
+
     private async Task<BaselineControlOutcome> RunBaselineControlProbeAsync(
         HttpClient client,
         ISecurityTestHostContext hostContext,
@@ -1011,7 +1107,18 @@ public sealed class ValidationCoverageRunner
         bool isDevelopment,
         CancellationToken cancellationToken)
     {
-        string requestUrl = _extractor.BuildBaselineRequestPathAndQuery(endpoint);
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? seededResourceIds =
+            hostContext.Properties.TryGetValue(SimulationPropertyKeys.SeededResourceIds, out object? rawRes)
+            && rawRes is IReadOnlyDictionary<string, IReadOnlyList<string>> typedRes
+                ? typedRes
+                : null;
+        IReadOnlyDictionary<string, string>? seededEntityIds =
+            hostContext.Properties.TryGetValue("Muonroi.EnterpriseSecurity.SeededEntityIds", out object? rawEnt)
+            && rawEnt is IReadOnlyDictionary<string, string> typedEnt
+                ? typedEnt
+                : null;
+
+        string requestUrl = _extractor.BuildBaselineRequestPathAndQuery(endpoint, seededResourceIds, seededEntityIds);
         JsonObject? baselineObj = _extractor.BuildBaselinePayload(endpoint);
         string? baselinePayload = baselineObj is { Count: > 0 } ? baselineObj.ToJsonString() : null;
         string httpMethod = endpoint.Transport.HttpMethod;
