@@ -210,7 +210,16 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
 
         IReadOnlyList<string> unsupportedPersonas = summary.UnsupportedPersonas ?? [];
         IReadOnlyList<string> skippedRoleGatedEndpoints = summary.SkippedRoleGatedEndpoints ?? [];
-        IReadOnlyList<SecurityOracleVerificationRecord> oracleVerifications = summary.OracleVerifications ?? [];
+        List<SecurityOracleVerificationRecord> mergedOracleVerifications = [.. (summary.OracleVerifications ?? [])];
+        if (hostContext.Properties.TryGetValue(
+                PrivilegeEscalationAndImpersonationPack.ScenarioOracleVerificationsPropertyKey,
+                out object? scenarioOraclesObj) &&
+            scenarioOraclesObj is IEnumerable<SecurityOracleVerificationRecord> scenarioOracles)
+        {
+            mergedOracleVerifications.AddRange(scenarioOracles);
+        }
+
+        IReadOnlyList<SecurityOracleVerificationRecord> oracleVerifications = mergedOracleVerifications;
 
         hostContext.Properties["Muonroi.EnterpriseSecurity.PersonaProbesExecuted"] = summary.PersonaProbesExecuted;
         hostContext.Properties["Muonroi.EnterpriseSecurity.IastProbesExecuted"] = iastProbesExecuted;

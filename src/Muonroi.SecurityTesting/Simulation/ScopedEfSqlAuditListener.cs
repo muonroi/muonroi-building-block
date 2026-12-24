@@ -22,6 +22,22 @@ internal sealed record ObservedSqlCommand(
     IReadOnlyList<string>? ReferencedIdValues = null);
 
 /// <summary>
+/// Aggregated SQL read/write telemetry computed from captured <see cref="ObservedSqlCommand"/> entries,
+/// separating <c>INSERT</c>, <c>UPDATE</c>, and <c>DELETE</c>/<c>MERGE</c> counts as well as entity IDs
+/// referenced specifically in mutating (<c>UPDATE</c>/<c>DELETE</c>/<c>MERGE</c>) vs <c>INSERT</c> statements.
+/// </summary>
+internal sealed record ScopedSqlCommandSummary(
+    int ReadCount,
+    int WriteCount,
+    int InsertCount,
+    int UpdateCount,
+    int DeleteCount,
+    IReadOnlyList<string>? WriteTables,
+    IReadOnlyList<string>? ReferencedIds,
+    IReadOnlyList<string>? MutationReferencedIds,
+    IReadOnlyList<string>? InsertReferencedIds);
+
+/// <summary>
 /// Thread-safe, AsyncLocal-scoped EF Core and ADO.NET (<c>SqlClientDiagnosticListener</c>)
 /// <see cref="DiagnosticListener"/> observer used by deep simulation modules to verify database reads,
 /// mutations, idempotency, SQL taint, and multi-tenant <c>WHERE TenantId</c> scoping across EF Core and Dapper.
@@ -163,7 +179,10 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         }
 
         bool hasTenantPredicate = HasTenantFilterInWhere(sql);
-        IReadOnlyList<string>? referencedIdValues = ExtractReferencedIdValues(dbCommand, sql);
+        IReadOnlyList<string>? allReferencedIdValues = ExtractReferencedIdValues(dbCommand, sql);
+        string[]? batchSegments = classified.Count > 1
+            ? sql.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : null;
         DateTimeOffset observedAtUtc = DateTimeOffset.UtcNow;
 
         lock (state.Commands)
@@ -172,8 +191,9 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             // multi-statement SQL) records one ObservedSqlCommand per
             // mutated table, so "INSERT INTO SystemLogs...; UPDATE Orders..."
             // can never hide the substantive write behind the passive one.
-            foreach ((string operation, string tableName) in classified)
+            for (int idx = 0; idx < classified.Count; idx++)
             {
+                (string operation, string tableName) = classified[idx];
                 if (isEfCoreEvent)
                 {
                     state.RecordEfCoreCommand(dbCommand, operation, tableName, sql, observedAtUtc);
@@ -184,7 +204,17 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
                     continue;
                 }
 
-                state.Commands.Add(new ObservedSqlCommand(operation, tableName, sql, hasTenantPredicate, observedAtUtc, referencedIdValues));
+                IReadOnlyList<string>? cmdReferencedIds = allReferencedIdValues;
+                if (batchSegments is { Length: > 1 })
+                {
+                    string? matchedSegment = FindMatchingBatchSegment(batchSegments, operation, tableName);
+                    if (!string.IsNullOrWhiteSpace(matchedSegment))
+                    {
+                        cmdReferencedIds = ExtractReferencedIdValuesForSegment(dbCommand, matchedSegment);
+                    }
+                }
+
+                state.Commands.Add(new ObservedSqlCommand(operation, tableName, sql, hasTenantPredicate, observedAtUtc, cmdReferencedIds));
             }
         }
     }
@@ -196,6 +226,154 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             || string.Equals(operation, "DELETE", StringComparison.OrdinalIgnoreCase)
             || string.Equals(operation, "MERGE", StringComparison.OrdinalIgnoreCase)
             || string.Equals(operation, "REPLACE", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsInsertOperation(string operation)
+    {
+        return string.Equals(operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(operation, "REPLACE", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsUpdateOperation(string operation)
+    {
+        return string.Equals(operation, "UPDATE", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsDeleteOrMergeOperation(string operation)
+    {
+        return string.Equals(operation, "DELETE", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(operation, "MERGE", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsMutationOperation(string operation)
+    {
+        return IsUpdateOperation(operation) || IsDeleteOrMergeOperation(operation);
+    }
+
+    /// <summary>
+    /// Summarizes a list of captured <see cref="ObservedSqlCommand"/> entries into read/write/insert/update/delete
+    /// counts, distinct mutated tables, all non-infrastructure referenced IDs, and separated
+    /// <see cref="ScopedSqlCommandSummary.MutationReferencedIds"/> (<c>UPDATE</c>/<c>DELETE</c>/<c>MERGE</c>) and
+    /// <see cref="ScopedSqlCommandSummary.InsertReferencedIds"/> (<c>INSERT</c>/<c>REPLACE</c>).
+    /// </summary>
+    internal static ScopedSqlCommandSummary SummarizeCommands(
+        IReadOnlyList<ObservedSqlCommand> commands,
+        Func<string?, bool>? isPassiveTable = null,
+        int maxReferencedIds = 64)
+    {
+        if (commands.Count == 0)
+        {
+            return new ScopedSqlCommandSummary(
+                ReadCount: 0,
+                WriteCount: 0,
+                InsertCount: 0,
+                UpdateCount: 0,
+                DeleteCount: 0,
+                WriteTables: null,
+                ReferencedIds: null,
+                MutationReferencedIds: null,
+                InsertReferencedIds: null);
+        }
+
+        Func<string?, bool> passiveCheck = isPassiveTable
+            ?? (static t => IsTelemetryOrInfrastructureTable(t ?? string.Empty));
+
+        int readCount = 0;
+        int writeCount = 0;
+        int insertCount = 0;
+        int updateCount = 0;
+        int deleteCount = 0;
+        List<string> writeTables = [];
+        HashSet<string> seenWriteTables = new(StringComparer.OrdinalIgnoreCase);
+        List<string> referencedIds = [];
+        HashSet<string> seenReferencedIds = new(StringComparer.OrdinalIgnoreCase);
+        List<string> mutationReferencedIds = [];
+        HashSet<string> seenMutationReferencedIds = new(StringComparer.OrdinalIgnoreCase);
+        List<string> insertReferencedIds = [];
+        HashSet<string> seenInsertReferencedIds = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (ObservedSqlCommand cmd in commands)
+        {
+            bool isPassive = passiveCheck(cmd.TableName);
+            bool isSelect = string.Equals(cmd.Operation, "SELECT", StringComparison.OrdinalIgnoreCase);
+            bool isWrite = IsWriteOperation(cmd.Operation);
+            bool isInsert = IsInsertOperation(cmd.Operation);
+            bool isUpdate = IsUpdateOperation(cmd.Operation);
+            bool isDeleteOrMerge = IsDeleteOrMergeOperation(cmd.Operation);
+
+            if (isSelect)
+            {
+                readCount++;
+            }
+            else if (isWrite && !isPassive)
+            {
+                writeCount++;
+                if (isInsert)
+                {
+                    insertCount++;
+                }
+                else if (isUpdate)
+                {
+                    updateCount++;
+                }
+                else if (isDeleteOrMerge)
+                {
+                    deleteCount++;
+                }
+
+                if (!string.IsNullOrWhiteSpace(cmd.TableName) && seenWriteTables.Add(cmd.TableName))
+                {
+                    writeTables.Add(cmd.TableName);
+                }
+            }
+
+            if (!isPassive && cmd.ReferencedIdValues is { Count: > 0 })
+            {
+                foreach (string idVal in cmd.ReferencedIdValues)
+                {
+                    if (string.IsNullOrWhiteSpace(idVal))
+                    {
+                        continue;
+                    }
+
+                    if (referencedIds.Count < maxReferencedIds && seenReferencedIds.Add(idVal))
+                    {
+                        referencedIds.Add(idVal);
+                    }
+
+                    if ((isUpdate || isDeleteOrMerge)
+                        && mutationReferencedIds.Count < maxReferencedIds
+                        && seenMutationReferencedIds.Add(idVal))
+                    {
+                        mutationReferencedIds.Add(idVal);
+                    }
+                    else if (isInsert
+                        && insertReferencedIds.Count < maxReferencedIds
+                        && seenInsertReferencedIds.Add(idVal))
+                    {
+                        insertReferencedIds.Add(idVal);
+                    }
+                }
+            }
+        }
+
+        IReadOnlyList<string>? sortedWriteTables = null;
+        if (writeTables.Count > 0)
+        {
+            writeTables.Sort(StringComparer.OrdinalIgnoreCase);
+            sortedWriteTables = writeTables;
+        }
+
+        return new ScopedSqlCommandSummary(
+            ReadCount: readCount,
+            WriteCount: writeCount,
+            InsertCount: insertCount,
+            UpdateCount: updateCount,
+            DeleteCount: deleteCount,
+            WriteTables: sortedWriteTables,
+            ReferencedIds: referencedIds.Count > 0 ? referencedIds : Array.Empty<string>(),
+            MutationReferencedIds: mutationReferencedIds.Count > 0 ? mutationReferencedIds : Array.Empty<string>(),
+            InsertReferencedIds: insertReferencedIds.Count > 0 ? insertReferencedIds : Array.Empty<string>());
     }
 
     /// <summary>
@@ -452,6 +630,74 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
 
     internal static IReadOnlyList<string>? ExtractReferencedIdValues(DbCommand dbCommand, string sql)
     {
+        return ExtractReferencedIdValuesCore(dbCommand, sql, filterParametersBySqlReference: false);
+    }
+
+    private static IReadOnlyList<string>? ExtractReferencedIdValuesForSegment(DbCommand dbCommand, string segmentSql)
+    {
+        return ExtractReferencedIdValuesCore(dbCommand, segmentSql, filterParametersBySqlReference: true);
+    }
+
+    private static string? FindMatchingBatchSegment(string[] segments, string operation, string tableName)
+    {
+        foreach (string segment in segments)
+        {
+            IReadOnlyList<(string Operation, string TableName)> segClassified = ClassifySqlCommands(segment);
+            foreach ((string segOp, string segTable) in segClassified)
+            {
+                if (string.Equals(segOp, operation, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(segTable, tableName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return segment;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static bool SegmentReferencesParameter(string segmentSql, string paramName)
+    {
+        if (string.IsNullOrWhiteSpace(segmentSql) || string.IsNullOrWhiteSpace(paramName))
+        {
+            return false;
+        }
+
+        string trimmed = paramName.Trim();
+        string bare = trimmed.TrimStart('@', ':', '$', '?');
+        if (string.IsNullOrEmpty(bare))
+        {
+            return false;
+        }
+
+        int searchFrom = 0;
+        while (searchFrom < segmentSql.Length)
+        {
+            int idx = segmentSql.IndexOf(bare, searchFrom, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            bool validPrefix = idx > 0 && segmentSql[idx - 1] is '@' or ':' or '$';
+            int afterIdx = idx + bare.Length;
+            bool validSuffix = afterIdx >= segmentSql.Length || (!char.IsLetterOrDigit(segmentSql[afterIdx]) && segmentSql[afterIdx] != '_');
+            if (validPrefix && validSuffix)
+            {
+                return true;
+            }
+
+            searchFrom = idx + bare.Length;
+        }
+
+        return false;
+    }
+
+    private static IReadOnlyList<string>? ExtractReferencedIdValuesCore(
+        DbCommand dbCommand,
+        string sql,
+        bool filterParametersBySqlReference)
+    {
         List<string> values = [];
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
 
@@ -468,6 +714,11 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
 
                 string paramName = param.ParameterName ?? string.Empty;
                 if (IsSensitiveParameterName(paramName))
+                {
+                    continue;
+                }
+
+                if (filterParametersBySqlReference && !SegmentReferencesParameter(sql, paramName))
                 {
                     continue;
                 }

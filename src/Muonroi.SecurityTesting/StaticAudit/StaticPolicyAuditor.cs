@@ -920,9 +920,10 @@ public sealed class StaticPolicyAuditor
 
             bool hasHandlerLowerBound = false;
             bool hasHandlerUpperBound = false;
+            PaginationBoundsHandling handlerBounds = default;
             if (!hasConstraintLowerBound || !hasConstraintUpperBound)
             {
-                PaginationBoundsHandling handlerBounds = AnalyzePaginationBoundsInHandler(endpoint, param.Name);
+                handlerBounds = AnalyzePaginationBoundsInHandler(endpoint, param.Name);
                 hasHandlerLowerBound = handlerBounds.HasLowerBoundNormalization;
                 hasHandlerUpperBound = handlerBounds.HasUpperBoundNormalization;
             }
@@ -939,6 +940,33 @@ public sealed class StaticPolicyAuditor
                     ? "True (HandlerNormalized)"
                     : hasUpperBound.ToString();
 
+                List<string> evidenceParts =
+                [
+                    $"Parameter={param.Name}",
+                    $"HasLowerBound={lowerBoundEvidence}",
+                    $"HasUpperBound={upperBoundEvidence}"
+                ];
+
+                List<string> normalizedAtParts = [];
+                if (hasHandlerLowerBound && !hasConstraintLowerBound && handlerBounds.LowerBoundProof is { } lowerProof)
+                {
+                    normalizedAtParts.Add($"{lowerProof.MethodLocation} [{lowerProof.Pattern}]");
+                }
+
+                if (hasHandlerUpperBound && !hasConstraintUpperBound && handlerBounds.UpperBoundProof is { } upperProof)
+                {
+                    string upperEntry = $"{upperProof.MethodLocation} [{upperProof.Pattern}]";
+                    if (!normalizedAtParts.Contains(upperEntry, StringComparer.OrdinalIgnoreCase))
+                    {
+                        normalizedAtParts.Add(upperEntry);
+                    }
+                }
+
+                if (normalizedAtParts.Count > 0)
+                {
+                    evidenceParts.Add($"NormalizedAt={string.Join(", ", normalizedAtParts)}");
+                }
+
                 findings.Add(new MSecurityFinding
                 {
                     RuleId = MSecurityRuleIds.MSEC003,
@@ -950,16 +978,22 @@ public sealed class StaticPolicyAuditor
                     LocationType = endpoint.Transport.ControllerTypeName,
                     LocationMember = param.Name,
                     Message = $"Pagination query parameter '{param.Name}' on {endpoint.EndpointId} lacks explicit numeric bounds validation, risking resource exhaustion or negative-offset crashes.",
-                    Evidence = $"Parameter={param.Name}; HasLowerBound={lowerBoundEvidence}; HasUpperBound={upperBoundEvidence}",
+                    Evidence = string.Join("; ", evidenceParts),
                     IsRuntimeFinding = false
                 });
             }
         }
     }
 
+    internal readonly record struct PaginationBoundProof(
+        string MethodLocation,
+        string Pattern);
+
     internal readonly record struct PaginationBoundsHandling(
         bool HasLowerBoundNormalization,
-        bool HasUpperBoundNormalization);
+        bool HasUpperBoundNormalization,
+        PaginationBoundProof? LowerBoundProof = null,
+        PaginationBoundProof? UpperBoundProof = null);
 
     private readonly record struct DecodedPaginationIlOp(
         ushort OpCode,
@@ -1032,6 +1066,8 @@ public sealed class StaticPolicyAuditor
 
         bool hasLower = false;
         bool hasUpper = false;
+        PaginationBoundProof? lowerProof = null;
+        PaginationBoundProof? upperProof = null;
         HashSet<MethodBase> visited = [];
 
         foreach (MethodBase root in roots)
@@ -1043,7 +1079,9 @@ public sealed class StaticPolicyAuditor
                 depth: 0,
                 visited,
                 ref hasLower,
-                ref hasUpper);
+                ref hasUpper,
+                ref lowerProof,
+                ref upperProof);
 
             if (hasLower && hasUpper)
             {
@@ -1051,7 +1089,7 @@ public sealed class StaticPolicyAuditor
             }
         }
 
-        return new PaginationBoundsHandling(hasLower, hasUpper);
+        return new PaginationBoundsHandling(hasLower, hasUpper, lowerProof, upperProof);
     }
 
     private static void CollectDtoPropertyNormalizerMethods(
@@ -1167,7 +1205,9 @@ public sealed class StaticPolicyAuditor
         int depth,
         HashSet<MethodBase> visited,
         ref bool hasLowerBound,
-        ref bool hasUpperBound)
+        ref bool hasUpperBound,
+        ref PaginationBoundProof? lowerBoundProof,
+        ref PaginationBoundProof? upperBoundProof)
     {
         if (depth > 2 || !visited.Add(method))
         {
@@ -1193,7 +1233,9 @@ public sealed class StaticPolicyAuditor
                         depth,
                         visited,
                         ref hasLowerBound,
-                        ref hasUpperBound);
+                        ref hasUpperBound,
+                        ref lowerBoundProof,
+                        ref upperBoundProof);
                 }
             }
         }
@@ -1208,6 +1250,7 @@ public sealed class StaticPolicyAuditor
         Type[] genericTypeArgs = method.DeclaringType is { IsGenericType: true } dt ? dt.GetGenericArguments() : [];
         Type[] genericMethodArgs = method is MethodInfo mi && mi.IsGenericMethod ? mi.GetGenericArguments() : [];
         Type? rootOwner = ResolveNonStateMachineOwner(method.DeclaringType);
+        string methodLocation = FormatPaginationMethodLocation(method);
 
         int directParamArgIndex = overrideTargetArgIndex;
         if (directParamArgIndex < 0)
@@ -1320,15 +1363,18 @@ public sealed class StaticPolicyAuditor
             }
         }
 
-        // Evaluate bounds checks and normalization calls anchored on every tainted load of `parameterName`.
+        // Evaluate bounds checks and normalization calls anchored strictly on the immediate expression
+        // consuming each tainted load of `parameterName`. Any unrelated opcode (such as `newobj`,
+        // unrelated loads, branches, or calls) terminates the window immediately so adjacent
+        // state-machine or collection checks can never be misattributed to this parameter.
         foreach (int loadIdx in taintedLoadIndices)
         {
             // Check constant pushed immediately BEFORE the tainted load (e.g. `Math.Max(1, pageIndex)` or `1 > pageIndex`).
             long? precedingConstant = FindPrecedingIntegerConstant(ops, loadIdx, module, genericTypeArgs, genericMethodArgs);
             long? followingConstant = null;
-            bool sawArithmetic = false;
+            int constantCount = 0;
 
-            int windowEnd = Math.Min(ops.Count, loadIdx + 12);
+            int windowEnd = Math.Min(ops.Count, loadIdx + 10);
             for (int k = loadIdx + 1; k < windowEnd; k++)
             {
                 ushort op = ops[k].OpCode;
@@ -1337,40 +1383,39 @@ public sealed class StaticPolicyAuditor
                     continue;
                 }
 
-                if (op is 0x2A or 0x7A) // ret, throw
-                {
-                    break;
-                }
-
-                if (op is 0x58 or 0x59 or 0x5A or 0x5B or 0x5C or 0xD6 or 0xD7 or 0xD8 or 0xD9) // add/sub/mul/div/rem
-                {
-                    sawArithmetic = true;
-                    break;
-                }
-
-                if (TryGetPaginationStlocIndex(ops[k], out _) || op == 0x7D) // stloc / stfld ends immediate expression
-                {
-                    break;
-                }
-
                 if (TryReadIntegerConstant(ops[k], module, genericTypeArgs, genericMethodArgs, out long constVal))
                 {
+                    constantCount++;
+                    if (constantCount > 2)
+                    {
+                        break;
+                    }
+
                     followingConstant ??= constVal;
                     continue;
                 }
 
-                if (!sawArithmetic && IsOrderedComparisonOpcode(op))
+                if (IsOrderedComparisonOpcode(op))
                 {
                     long? boundValue = followingConstant ?? precedingConstant;
                     if (boundValue.HasValue)
                     {
                         if (boundValue.Value is 0L or 1L)
                         {
-                            hasLowerBound = true;
+                            if (!hasLowerBound)
+                            {
+                                hasLowerBound = true;
+                                string pattern = boundValue.Value == 0L ? "<= 0 check" : "< 1 check";
+                                lowerBoundProof = new PaginationBoundProof(methodLocation, pattern);
+                            }
                         }
                         else if (boundValue.Value > 1L)
                         {
-                            hasUpperBound = true;
+                            if (!hasUpperBound)
+                            {
+                                hasUpperBound = true;
+                                upperBoundProof = new PaginationBoundProof(methodLocation, $"<= {boundValue.Value} check");
+                            }
                         }
                     }
 
@@ -1392,8 +1437,18 @@ public sealed class StaticPolicyAuditor
 
                     if (IsMathClampCall(callee))
                     {
-                        hasLowerBound = true;
-                        hasUpperBound = true;
+                        if (!hasLowerBound)
+                        {
+                            hasLowerBound = true;
+                            lowerBoundProof = new PaginationBoundProof(methodLocation, "Math.Clamp");
+                        }
+
+                        if (!hasUpperBound)
+                        {
+                            hasUpperBound = true;
+                            upperBoundProof = new PaginationBoundProof(methodLocation, "Math.Clamp");
+                        }
+
                         break;
                     }
 
@@ -1402,7 +1457,12 @@ public sealed class StaticPolicyAuditor
                         long? boundValue = followingConstant ?? precedingConstant;
                         if (!boundValue.HasValue || boundValue.Value >= 0L)
                         {
-                            hasLowerBound = true;
+                            if (!hasLowerBound)
+                            {
+                                hasLowerBound = true;
+                                string pattern = boundValue.HasValue ? $"Math.Max({boundValue.Value})" : "Math.Max";
+                                lowerBoundProof = new PaginationBoundProof(methodLocation, pattern);
+                            }
                         }
 
                         break;
@@ -1413,7 +1473,12 @@ public sealed class StaticPolicyAuditor
                         long? boundValue = followingConstant ?? precedingConstant;
                         if (!boundValue.HasValue || boundValue.Value > 1L)
                         {
-                            hasUpperBound = true;
+                            if (!hasUpperBound)
+                            {
+                                hasUpperBound = true;
+                                string pattern = boundValue.HasValue ? $"Math.Min({boundValue.Value})" : "Math.Min";
+                                upperBoundProof = new PaginationBoundProof(methodLocation, pattern);
+                            }
                         }
 
                         break;
@@ -1439,11 +1504,18 @@ public sealed class StaticPolicyAuditor
                             depth + 1,
                             visited,
                             ref hasLowerBound,
-                            ref hasUpperBound);
+                            ref hasUpperBound,
+                            ref lowerBoundProof,
+                            ref upperBoundProof);
                     }
 
                     break;
                 }
+
+                // Any other opcode (newobj, arithmetic, stloc/stfld, unrelated ldarg/ldloc/ldfld,
+                // equality check ceq/beq/bne, br/brtrue/brfalse, ret/throw, etc.) ends the immediate
+                // expression consuming `parameterName`.
+                break;
             }
         }
 
@@ -1472,9 +1544,41 @@ public sealed class StaticPolicyAuditor
                     depth + 1,
                     visited,
                     ref hasLowerBound,
-                    ref hasUpperBound);
+                    ref hasUpperBound,
+                    ref lowerBoundProof,
+                    ref upperBoundProof);
             }
         }
+    }
+
+    private static string FormatPaginationMethodLocation(MethodBase method)
+    {
+        Type? declaringType = method.DeclaringType;
+        if (declaringType is null)
+        {
+            return method.Name;
+        }
+
+        string displayMethodName = method.Name;
+        Type effectiveType = declaringType;
+        if (effectiveType.IsNested && effectiveType.Name.StartsWith('<') && effectiveType.DeclaringType is { } outerType)
+        {
+            int endAngle = effectiveType.Name.IndexOf('>');
+            if (endAngle > 1)
+            {
+                displayMethodName = effectiveType.Name[1..endAngle];
+            }
+
+            effectiveType = outerType;
+        }
+
+        while (effectiveType.IsNested && effectiveType.Name.Contains('<', StringComparison.Ordinal) && effectiveType.DeclaringType is { } parentType)
+        {
+            effectiveType = parentType;
+        }
+
+        string typeDisplay = (effectiveType.FullName ?? effectiveType.Name).Replace('+', '.');
+        return $"{typeDisplay}.{displayMethodName}";
     }
 
     private bool IsDirectPaginationLoad(
@@ -1539,7 +1643,8 @@ public sealed class StaticPolicyAuditor
         Type[] genericTypeArgs,
         Type[] genericMethodArgs)
     {
-        int start = Math.Max(0, loadIdx - 5);
+        bool loadHasReceiver = ops[loadIdx].OpCode is 0x28 or 0x6F or 0x7B or 0x7C;
+        int start = Math.Max(0, loadIdx - (loadHasReceiver ? 5 : 2));
         for (int j = loadIdx - 1; j >= start; j--)
         {
             ushort op = ops[j].OpCode;
@@ -1548,8 +1653,9 @@ public sealed class StaticPolicyAuditor
                 continue;
             }
 
-            // Skip receiver loads preceding `callvirt get_PageIndex` (e.g. `ldarg.0; ldfld request; callvirt get_PageIndex`)
-            if (op is 0x02 or 0x03 or 0x04 or 0x05 or 0x0E or 0x0F or 0x7B or 0x7C or 0x06 or 0x07 or 0x08 or 0x09 or 0x11 or 0x12)
+            // Skip receiver loads ONLY when ops[loadIdx] consumes a receiver (`callvirt get_PageIndex` or `ldfld`)
+            if (loadHasReceiver
+                && op is 0x02 or 0x03 or 0x04 or 0x05 or 0x0E or 0x0F or 0x7B or 0x7C or 0x06 or 0x07 or 0x08 or 0x09 or 0x11 or 0x12)
             {
                 continue;
             }

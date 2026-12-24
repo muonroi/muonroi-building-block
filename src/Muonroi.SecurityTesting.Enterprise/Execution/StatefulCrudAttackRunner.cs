@@ -353,6 +353,51 @@ public sealed class StatefulCrudAttackRunner
         "NOSUCH"
     ];
 
+    private static readonly string[] ExplicitOwnershipDenialPhrases =
+    [
+        "cannot manage this",
+        "cannot delete data that does not belong",
+        "does not belong to you",
+        "not belong to you",
+        "does not belong to",
+        "cannot modify this",
+        "cannot update data that does not belong",
+        "not allowed to manage",
+        "not allowed to delete",
+        "not allowed to modify",
+        "not allowed to update",
+        "permission denied",
+        "you do not have permission",
+        "not authorized to manage",
+        "not authorized to delete",
+        "not authorized to modify",
+        "not authorized to update",
+        "not authorized to access"
+    ];
+
+    private static readonly string[] NotFoundErrorMessagePhrases =
+    [
+        "not found",
+        "không tìm thấy",
+        "khong tim thay",
+        "does not exist",
+        "not_found",
+        "record not found",
+        "entity not found",
+        "cannot find",
+        "no such",
+        "does not existed",
+        "not exist"
+    ];
+
+    private static readonly HashSet<string> SyntheticPlaceholderEntityIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        EndpointPayloadSynthesizer.DefaultDisposableEntityGuid,
+        "44444444-4444-4444-4444-444444444444",
+        "22222222-2222-2222-2222-222222222222",
+        "seed-1"
+    };
+
     private static readonly string[] DuplicateOrCollisionErrorTokens =
     [
         "EXISTED",
@@ -587,6 +632,12 @@ public sealed class StatefulCrudAttackRunner
             nameof(HarvestFirstEntityIdFromDbSetCoreAsync),
             BindingFlags.NonPublic | BindingFlags.Static)
         ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(HarvestFirstEntityIdFromDbSetCoreAsync)}' was not found.");
+
+    private static readonly MethodInfo EntityExistsByPrimaryKeyGenericMethod =
+        typeof(StatefulCrudAttackRunner).GetMethod(
+            nameof(EntityExistsByPrimaryKeyCoreAsync),
+            BindingFlags.NonPublic | BindingFlags.Static)
+        ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(EntityExistsByPrimaryKeyCoreAsync)}' was not found.");
 
     private readonly PersonaTokenMinter _tokenMinter;
     private readonly SecurityProbeCaptureContext _captureContext;
@@ -1037,6 +1088,14 @@ public sealed class StatefulCrudAttackRunner
                     {
                         IndexSeededEntityId(seededIds, kvp.Key, kvp.Value);
                         runState.EntitySeedSources[kvp.Value] = seederSource;
+                        runState.KnownSeededRealEntityIds.Add(kvp.Value);
+                        string? family = kvp.Key.Contains('/', StringComparison.Ordinal)
+                            ? EndpointPayloadSynthesizer.InferEndpointResourceFamily(kvp.Key)
+                            : EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(kvp.Key);
+                        if (!string.IsNullOrWhiteSpace(family))
+                        {
+                            runState.EntityResourceFamilies.TryAdd(kvp.Value, family);
+                        }
                     }
                 }
             }
@@ -1251,6 +1310,13 @@ public sealed class StatefulCrudAttackRunner
                             {
                                 RegisterHarvestedEntityForEndpoint(seededIds, endpoint, basePath, harvestedId);
                                 runState.EntitySeedSources[harvestedId] = "GetCollectionHarvest";
+                                runState.KnownSeededRealEntityIds.Add(harvestedId);
+                                string? family = EndpointPayloadSynthesizer.InferEndpointResourceFamily(endpoint.Transport.RouteTemplate)
+                                    ?? EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(primarySegment);
+                                if (!string.IsNullOrWhiteSpace(family))
+                                {
+                                    runState.EntityResourceFamilies.TryAdd(harvestedId, family);
+                                }
                             }
                         }
                     }
@@ -1310,6 +1376,13 @@ public sealed class StatefulCrudAttackRunner
                             {
                                 IndexResourceTokenVariants(seededIds, trailingChildSegment, harvestedId);
                                 runState.EntitySeedSources[harvestedId] = "GetCollectionHarvest";
+                                runState.KnownSeededRealEntityIds.Add(harvestedId);
+                                string? family = EndpointPayloadSynthesizer.InferEndpointResourceFamily(endpoint.Transport.RouteTemplate)
+                                    ?? EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(trailingChildSegment);
+                                if (!string.IsNullOrWhiteSpace(family))
+                                {
+                                    runState.EntityResourceFamilies.TryAdd(harvestedId, family);
+                                }
                             }
                         }
                     }
@@ -1405,9 +1478,44 @@ public sealed class StatefulCrudAttackRunner
                 string? harvestedId = EndpointPayloadSynthesizer.TryHarvestEntityId(outcome.Response, initialResponseBody);
                 if (!string.IsNullOrWhiteSpace(harvestedId))
                 {
-                    RegisterHarvestedEntityForEndpoint(seededIds, endpoint, basePath, harvestedId, runState.Graph);
-                    runState.EntitySeedSources[harvestedId] = "ProducerPost";
-                    harvested = true;
+                    (bool verified, bool verificationAttempted) = await VerifyProducerHarvestedEntityAsync(
+                        hostContext.Services,
+                        client,
+                        runState.Graph,
+                        endpoint,
+                        harvestedId,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        runState,
+                        cancellationToken);
+
+                    if (verified || !verificationAttempted)
+                    {
+                        RegisterHarvestedEntityForEndpoint(seededIds, endpoint, basePath, harvestedId, runState.Graph);
+                        runState.EntitySeedSources[harvestedId] = "ProducerPost";
+                        if (verified)
+                        {
+                            runState.VerifiedProducerPostEntityIds.Add(harvestedId);
+                            runState.KnownSeededRealEntityIds.Add(harvestedId);
+                        }
+
+                        string? inferredFamily = EndpointPayloadSynthesizer.InferEndpointResourceFamily(endpoint.Transport.RouteTemplate);
+                        if (!string.IsNullOrWhiteSpace(inferredFamily))
+                        {
+                            runState.EntityResourceFamilies.TryAdd(harvestedId, inferredFamily);
+                        }
+
+                        harvested = true;
+                    }
+                    else
+                    {
+                        runState.EntitySeedSources.TryAdd(harvestedId, "ProducerPostUnverified");
+                        _logger?.Debug(
+                            "[StatefulCrudAttackRunner] Discarded unverified ProducerPost harvested ID '{HarvestedId}' from '{EndpointId}' (neither owner read-back nor local/peer DbContext confirmed entity existence).",
+                            harvestedId,
+                            endpoint.EndpointId);
+                    }
                 }
             }
         }
@@ -1477,11 +1585,42 @@ public sealed class StatefulCrudAttackRunner
                         retryOutcome.ResponseBody);
                     if (!string.IsNullOrWhiteSpace(retryHarvestedId))
                     {
-                        RegisterHarvestedEntityForEndpoint(seededIds, endpoint, basePath, retryHarvestedId, runState.Graph);
-                        runState.EntitySeedSources[retryHarvestedId] = "ProducerPost";
-                        runState.SuccessfulSeedOverrides[endpoint.EndpointId] =
-                            new Dictionary<string, JsonNode?>(accumulatedOverrides, StringComparer.OrdinalIgnoreCase);
-                        harvested = true;
+                        (bool retryVerified, bool retryVerificationAttempted) = await VerifyProducerHarvestedEntityAsync(
+                            hostContext.Services,
+                            client,
+                            runState.Graph,
+                            endpoint,
+                            retryHarvestedId,
+                            authAdapter,
+                            effectiveProfile,
+                            cfg,
+                            runState,
+                            cancellationToken);
+
+                        if (retryVerified || !retryVerificationAttempted)
+                        {
+                            RegisterHarvestedEntityForEndpoint(seededIds, endpoint, basePath, retryHarvestedId, runState.Graph);
+                            runState.EntitySeedSources[retryHarvestedId] = "ProducerPost";
+                            if (retryVerified)
+                            {
+                                runState.VerifiedProducerPostEntityIds.Add(retryHarvestedId);
+                                runState.KnownSeededRealEntityIds.Add(retryHarvestedId);
+                            }
+
+                            string? inferredFamily = EndpointPayloadSynthesizer.InferEndpointResourceFamily(endpoint.Transport.RouteTemplate);
+                            if (!string.IsNullOrWhiteSpace(inferredFamily))
+                            {
+                                runState.EntityResourceFamilies.TryAdd(retryHarvestedId, inferredFamily);
+                            }
+
+                            runState.SuccessfulSeedOverrides[endpoint.EndpointId] =
+                                new Dictionary<string, JsonNode?>(accumulatedOverrides, StringComparer.OrdinalIgnoreCase);
+                            harvested = true;
+                        }
+                        else
+                        {
+                            runState.EntitySeedSources.TryAdd(retryHarvestedId, "ProducerPostUnverified");
+                        }
                     }
 
                     break;
@@ -1490,10 +1629,292 @@ public sealed class StatefulCrudAttackRunner
         }
     }
 
+    private async Task<(bool Verified, bool VerificationAttempted)> VerifyProducerHarvestedEntityAsync(
+        IServiceProvider hostServices,
+        HttpClient client,
+        MApiSecurityGraph? graph,
+        MApiSecurityEndpointNode producerEndpoint,
+        string harvestedId,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(harvestedId) ||
+            SyntheticPlaceholderEntityIds.Contains(harvestedId.Trim()))
+        {
+            return (false, true);
+        }
+
+        bool verificationAttempted = false;
+
+        // Verification Path 1: Owner GET read-back on a sibling GET-by-ID endpoint.
+        if (graph is not null)
+        {
+            MApiSecurityEndpointNode? siblingGet = TryFindSiblingGetEndpoint(graph, producerEndpoint);
+            if (siblingGet is not null)
+            {
+                verificationAttempted = true;
+                OwnerBaselineCapture? readBack = await EnsureOwnerBaselineAsync(
+                    client,
+                    hostServices,
+                    siblingGet,
+                    harvestedId,
+                    authAdapter,
+                    effectiveProfile,
+                    cfg,
+                    runState,
+                    allowDestructiveDelete: false,
+                    cancellationToken,
+                    allowValidationRetry: false);
+
+                if (readBack is not null
+                    && (int)readBack.StatusCode is >= 200 and < 300
+                    && !IsOwnerBaselineStructuredErrorEnvelope(readBack, out _, _logger)
+                    && ClassifyResponseDataState(readBack.ResponseBody) == ResponseDataState.NonEmptyData)
+                {
+                    return (true, true);
+                }
+            }
+        }
+
+        // Verification Path 2: Confirm entity exists in a local DbContext or peer DbContext via SecurityMeshHost.PeerServiceProviders.
+        IReadOnlyList<string> resourceFamilies = EndpointPayloadSynthesizer.ResolveResourceFamilyCandidates(
+            "id",
+            producerEndpoint.Transport.RouteTemplate);
+        (bool existsInDb, bool inspectedAnyDb) = await ExistsInAnyLocalOrPeerDbContextAsync(
+            hostServices,
+            harvestedId,
+            resourceFamilies,
+            cancellationToken);
+        if (existsInDb)
+        {
+            return (true, true);
+        }
+
+        return (false, verificationAttempted || inspectedAnyDb);
+    }
+
+    private async Task<(bool Exists, bool InspectedAnyDb)> ExistsInAnyLocalOrPeerDbContextAsync(
+        IServiceProvider hostServices,
+        string entityId,
+        IReadOnlyList<string> resourceFamilies,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(entityId))
+        {
+            return (false, false);
+        }
+
+        (bool localExists, bool localInspected) = await ExistsInServiceProviderDbContextsAsync(
+            hostServices,
+            "LocalHost",
+            entityId,
+            resourceFamilies,
+            cancellationToken);
+        if (localExists)
+        {
+            return (true, true);
+        }
+
+        bool inspectedAny = localInspected;
+        SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
+        if (meshHost is not null)
+        {
+            foreach (KeyValuePair<string, IServiceProvider> peer in meshHost.PeerServiceProviders)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                (bool peerExists, bool peerInspected) = await ExistsInServiceProviderDbContextsAsync(
+                    peer.Value,
+                    $"Peer:{peer.Key}",
+                    entityId,
+                    resourceFamilies,
+                    cancellationToken);
+                inspectedAny |= peerInspected;
+                if (peerExists)
+                {
+                    return (true, true);
+                }
+            }
+        }
+
+        return (false, inspectedAny);
+    }
+
+    private async Task<(bool Exists, bool InspectedAnyDb)> ExistsInServiceProviderDbContextsAsync(
+        IServiceProvider rootServices,
+        string providerLabel,
+        string entityId,
+        IReadOnlyList<string> resourceFamilies,
+        CancellationToken cancellationToken)
+    {
+        bool inspectedAnyDb = false;
+        try
+        {
+            await using AsyncServiceScope scope = rootServices.CreateAsyncScope();
+            IReadOnlyList<DbContext> dbContexts = ResolveScopedDbContextsResilient(
+                scope.ServiceProvider,
+                $"VerifyHarvestedEntity:{providerLabel}");
+            if (dbContexts.Count == 0)
+            {
+                return (false, false);
+            }
+
+            inspectedAnyDb = true;
+            List<(DbContext Db, IEntityType EntityType, PropertyInfo PkProp, int Priority)> candidates = [];
+            foreach (DbContext db in dbContexts)
+            {
+                foreach (IEntityType entityType in db.Model.GetEntityTypes())
+                {
+                    if (entityType.IsOwned() || entityType.HasSharedClrType)
+                    {
+                        continue;
+                    }
+
+                    PropertyInfo? pkProp = ResolveSinglePrimaryKeyProperty(entityType);
+                    if (pkProp is null || !TryConvertPrimaryKeyValue(entityId, pkProp.PropertyType, out _))
+                    {
+                        continue;
+                    }
+
+                    int priority = 0;
+                    string? entityFamily = EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(
+                        StripCommonEntitySuffix(entityType.ClrType.Name));
+                    string? tableFamily = EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(
+                        ResolveRelationalTableName(entityType));
+
+                    foreach (string family in resourceFamilies)
+                    {
+                        if (EndpointPayloadSynthesizer.AreResourceFamiliesCompatible(entityFamily, family) ||
+                            EndpointPayloadSynthesizer.AreResourceFamiliesCompatible(tableFamily, family))
+                        {
+                            priority = 10;
+                            break;
+                        }
+                    }
+
+                    candidates.Add((db, entityType, pkProp, priority));
+                }
+            }
+
+            foreach ((DbContext db, IEntityType entityType, PropertyInfo pkProp, int _) in candidates.OrderByDescending(static c => c.Priority))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!TryConvertPrimaryKeyValue(entityId, pkProp.PropertyType, out object? convertedKey) || convertedKey is null)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    Task<bool> existsTask = (Task<bool>)(EntityExistsByPrimaryKeyGenericMethod
+                        .MakeGenericMethod(entityType.ClrType)
+                        .Invoke(null, [db, pkProp, convertedKey, cancellationToken])
+                        ?? Task.FromResult(false));
+
+                    if (await existsTask)
+                    {
+                        return (true, true);
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger?.Debug(
+                        "[StatefulCrudAttackRunner] Primary-key existence check failed for '{ProviderLabel}' entity '{EntityType}': {Message}",
+                        providerLabel,
+                        entityType.ClrType.Name,
+                        ex.Message);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[StatefulCrudAttackRunner] Could not inspect DbContexts on '{ProviderLabel}' while verifying entity '{EntityId}': {Message}",
+                providerLabel,
+                entityId,
+                ex.Message);
+        }
+
+        return (false, inspectedAnyDb);
+    }
+
+    private static bool TryConvertPrimaryKeyValue(string rawId, Type pkType, out object? converted)
+    {
+        converted = null;
+        Type unwrapped = Nullable.GetUnderlyingType(pkType) ?? pkType;
+
+        if (unwrapped == typeof(Guid))
+        {
+            if (Guid.TryParse(rawId.Trim(), out Guid g) && g != Guid.Empty)
+            {
+                converted = g;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (unwrapped == typeof(string))
+        {
+            converted = rawId.Trim();
+            return true;
+        }
+
+        if (unwrapped == typeof(int) && int.TryParse(rawId.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int i))
+        {
+            converted = i;
+            return true;
+        }
+
+        if (unwrapped == typeof(long) && long.TryParse(rawId.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long l))
+        {
+            converted = l;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static async Task<bool> EntityExistsByPrimaryKeyCoreAsync<TEntity>(
+        DbContext db,
+        PropertyInfo pkProp,
+        object convertedKey,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
+        List<TEntity> rows = await db.Set<TEntity>()
+            .AsNoTracking()
+            .IgnoreQueryFilters()
+            .Take(250)
+            .ToListAsync(cancellationToken);
+
+        foreach (TEntity row in rows)
+        {
+            object? pkVal = pkProp.GetValue(row);
+            if (pkVal is not null && Equals(pkVal, convertedKey))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private sealed class UnseededFamilyDescriptor
     {
         public string? MappedEntityTypeName { get; set; }
         public HashSet<string> RouteParamNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> RawFamilyNames { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
     private async Task HarvestUnseededFamiliesFromDbContextsAsync(
@@ -1506,45 +1927,87 @@ public sealed class StatefulCrudAttackRunner
     {
         Dictionary<string, UnseededFamilyDescriptor> unseededFamilies = new(StringComparer.OrdinalIgnoreCase);
 
-        foreach (MApiSecurityEndpointNode endpoint in graph.Endpoints)
+        void RegisterUnseededFamily(string? family, string? paramName, string? mappedEntityType)
         {
-            if (!EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint))
+            if (string.IsNullOrWhiteSpace(family) ||
+                NonResourceActionSegments.Contains(family) ||
+                TryLookupSeededFamilyId(seededIds, family, out _))
             {
-                continue;
+                return;
             }
 
-            List<(string ParamName, string? PrecedingSegment)> routeParams =
-                ExtractRouteParameterPrecedingSegments(endpoint.Transport.RouteTemplate);
-            for (int i = 0; i < routeParams.Count; i++)
+            string rawTrimmed = family.Trim();
+            string normalized = EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(rawTrimmed) ?? rawTrimmed;
+            if (TryLookupSeededFamilyId(seededIds, normalized, out _) ||
+                runState.SeededResourceIds.ContainsKey(normalized))
             {
-                string paramName = routeParams[i].ParamName;
-                string? family = routeParams[i].PrecedingSegment;
-                if (string.IsNullOrWhiteSpace(family) ||
-                    NonResourceActionSegments.Contains(family) ||
-                    TryLookupSeededFamilyId(seededIds, family, out _))
+                return;
+            }
+
+            if (!unseededFamilies.TryGetValue(normalized, out UnseededFamilyDescriptor? descriptor))
+            {
+                descriptor = new UnseededFamilyDescriptor();
+                unseededFamilies[normalized] = descriptor;
+            }
+
+            descriptor.RawFamilyNames.Add(rawTrimmed);
+
+            if (string.IsNullOrWhiteSpace(descriptor.MappedEntityTypeName) &&
+                !string.IsNullOrWhiteSpace(mappedEntityType))
+            {
+                descriptor.MappedEntityTypeName = mappedEntityType;
+            }
+
+            if (!string.IsNullOrWhiteSpace(paramName))
+            {
+                descriptor.RouteParamNames.Add(paramName);
+            }
+        }
+
+        foreach (MApiSecurityEndpointNode endpoint in graph.Endpoints)
+        {
+            if (EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint))
+            {
+                List<(string ParamName, string? PrecedingSegment)> routeParams =
+                    ExtractRouteParameterPrecedingSegments(endpoint.Transport.RouteTemplate);
+                for (int i = 0; i < routeParams.Count; i++)
                 {
-                    continue;
+                    string paramName = routeParams[i].ParamName;
+                    string? family = routeParams[i].PrecedingSegment;
+                    string? mappedEntityType = i == routeParams.Count - 1
+                        ? endpoint.ValidationAndStorage.MappedEntityTypeName
+                        : null;
+                    RegisterUnseededFamily(family, paramName, mappedEntityType);
+
+                    IReadOnlyList<string> inferredCandidates = EndpointPayloadSynthesizer.ResolveResourceFamilyCandidates(
+                        paramName,
+                        endpoint.Transport.RouteTemplate);
+                    if (inferredCandidates.Count > 0)
+                    {
+                        RegisterUnseededFamily(inferredCandidates[0], paramName, mappedEntityType);
+                    }
                 }
-
-                string? mappedEntityType = i == routeParams.Count - 1
-                    ? endpoint.ValidationAndStorage.MappedEntityTypeName
-                    : null;
-
-                if (!unseededFamilies.TryGetValue(family, out UnseededFamilyDescriptor? descriptor))
+            }
+            else if (IsMutatingHttpMethod(endpoint.Transport.HttpMethod) && HasBodyEntityIdentifierProperty(endpoint))
+            {
+                Type? bodyType = EndpointPayloadSynthesizer.ResolveClrType(endpoint.Transport.RequestBodyTypeName);
+                if (bodyType is not null)
                 {
-                    descriptor = new UnseededFamilyDescriptor();
-                    unseededFamilies[family] = descriptor;
-                }
+                    foreach (PropertyInfo prop in bodyType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+                    {
+                        if (!prop.CanWrite || !IsBodyEntityIdentifierCandidate(prop.Name, prop.PropertyType))
+                        {
+                            continue;
+                        }
 
-                if (string.IsNullOrWhiteSpace(descriptor.MappedEntityTypeName) &&
-                    !string.IsNullOrWhiteSpace(mappedEntityType))
-                {
-                    descriptor.MappedEntityTypeName = mappedEntityType;
-                }
-
-                if (!string.IsNullOrWhiteSpace(paramName))
-                {
-                    descriptor.RouteParamNames.Add(paramName);
+                        IReadOnlyList<string> candidates = EndpointPayloadSynthesizer.ResolveResourceFamilyCandidates(
+                            prop.Name,
+                            endpoint.Transport.RouteTemplate);
+                        if (candidates.Count > 0)
+                        {
+                            RegisterUnseededFamily(candidates[0], prop.Name, endpoint.ValidationAndStorage.MappedEntityTypeName);
+                        }
+                    }
                 }
             }
         }
@@ -1554,167 +2017,226 @@ public sealed class StatefulCrudAttackRunner
             return;
         }
 
-        try
+        List<(string ProviderLabel, IServiceProvider Services, bool IsPeer)> providersToInspect =
+        [
+            ("LocalHost", hostServices, false)
+        ];
+
+        SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
+        if (meshHost is not null)
         {
-            await using AsyncServiceScope scope = hostServices.CreateAsyncScope();
-            IConfiguration? config = scope.ServiceProvider.GetService<IConfiguration>();
-            ResolvedTenantCandidate tenantCandidate = await ResolveTenantCandidateInScopeAsync(
-                scope.ServiceProvider,
-                config,
-                cfg.TenantAId,
-                runState.ServiceDescriptors,
-                cancellationToken);
-            BootstrappedTenantScope bootstrappedTenant = ApplyResolvedTenantSynchronouslyInScope(
-                scope.ServiceProvider,
-                tenantCandidate,
-                runState.ServiceDescriptors);
+            foreach (KeyValuePair<string, IServiceProvider> peer in meshHost.PeerServiceProviders)
+            {
+                providersToInspect.Add(($"Peer:{peer.Key}", peer.Value, true));
+            }
+        }
+
+        HashSet<string> discoveredFamilies = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach ((string providerLabel, IServiceProvider providerServices, bool isPeer) in providersToInspect)
+        {
+            if (discoveredFamilies.Count >= unseededFamilies.Count)
+            {
+                break;
+            }
 
             try
             {
-                IReadOnlyList<DbContext> dbContexts = ResolveScopedDbContextsResilient(
+                await using AsyncServiceScope scope = providerServices.CreateAsyncScope();
+                IConfiguration? config = scope.ServiceProvider.GetService<IConfiguration>();
+                ResolvedTenantCandidate tenantCandidate = await ResolveTenantCandidateInScopeAsync(
                     scope.ServiceProvider,
-                    "HarvestUnseededFamilies");
-                if (dbContexts.Count == 0)
+                    config,
+                    cfg.TenantAId,
+                    isPeer ? [] : runState.ServiceDescriptors,
+                    cancellationToken);
+                BootstrappedTenantScope bootstrappedTenant = ApplyResolvedTenantSynchronouslyInScope(
+                    scope.ServiceProvider,
+                    tenantCandidate,
+                    isPeer ? [] : runState.ServiceDescriptors);
+
+                try
                 {
-                    return;
-                }
-
-                IReadOnlyList<string> acceptedTenantTokens = BuildAcceptedTenantTokens(cfg.TenantAId, tenantCandidate);
-                List<(DbContext Db, IEntityType EntityType, PropertyInfo PkProp)> entityCandidates = [];
-
-                foreach (DbContext db in dbContexts)
-                {
-                    foreach (IEntityType entityType in db.Model.GetEntityTypes())
-                    {
-                        if (entityType.IsOwned() || entityType.HasSharedClrType)
-                        {
-                            continue;
-                        }
-
-                        PropertyInfo? pkProp = ResolveSinglePrimaryKeyProperty(entityType);
-                        if (pkProp is null)
-                        {
-                            continue;
-                        }
-
-                        entityCandidates.Add((db, entityType, pkProp));
-                    }
-                }
-
-                if (entityCandidates.Count == 0)
-                {
-                    return;
-                }
-
-                foreach (KeyValuePair<string, UnseededFamilyDescriptor> kvp in unseededFamilies)
-                {
-                    string family = kvp.Key;
-                    UnseededFamilyDescriptor descriptor = kvp.Value;
-
-                    List<(DbContext Db, IEntityType EntityType, PropertyInfo PkProp, int Score)> rankedCandidates = [];
-                    foreach ((DbContext db, IEntityType entityType, PropertyInfo pkProp) in entityCandidates)
-                    {
-                        int score = ScoreEntityTypeForRouteResource(
-                            entityType,
-                            pkProp,
-                            family,
-                            descriptor.RouteParamNames,
-                            descriptor.MappedEntityTypeName);
-                        if (score > 0)
-                        {
-                            rankedCandidates.Add((db, entityType, pkProp, score));
-                        }
-                    }
-
-                    if (rankedCandidates.Count == 0)
+                    IReadOnlyList<DbContext> dbContexts = ResolveScopedDbContextsResilient(
+                        scope.ServiceProvider,
+                        $"HarvestUnseededFamilies:{providerLabel}");
+                    if (dbContexts.Count == 0)
                     {
                         continue;
                     }
 
-                    SortRankedEntityCandidates(rankedCandidates);
+                    IReadOnlyList<string> acceptedTenantTokens = BuildAcceptedTenantTokens(cfg.TenantAId, tenantCandidate);
+                    List<(DbContext Db, IEntityType EntityType, PropertyInfo PkProp)> entityCandidates = [];
 
-                    bool hasExactMatch = rankedCandidates[0].Score >= ExactEntityMatchMinScore;
-                    IEnumerable<(DbContext Db, IEntityType EntityType, PropertyInfo PkProp, int Score)> candidatesToProbe = hasExactMatch
-                        ? rankedCandidates.Where(static c => c.Score >= ExactEntityMatchMinScore)
-                        : rankedCandidates;
-
-                    bool discoveredAny = false;
-                    if (TryResolveDisposableTargetIdForFamily(
-                        family,
-                        descriptor.RouteParamNames,
-                        runState.DisposableTargetEntityIds,
-                        runState.ProtectedPersonaIds,
-                        out string disposableFamilyId))
+                    foreach (DbContext db in dbContexts)
                     {
-                        IndexResourceTokenVariants(seededIds, family, disposableFamilyId);
-                        runState.EntitySeedSources[disposableFamilyId] = "DisposableTargetEntityIds";
-                        discoveredAny = true;
+                        foreach (IEntityType entityType in db.Model.GetEntityTypes())
+                        {
+                            if (entityType.IsOwned() || entityType.HasSharedClrType)
+                            {
+                                continue;
+                            }
+
+                            PropertyInfo? pkProp = ResolveSinglePrimaryKeyProperty(entityType);
+                            if (pkProp is null)
+                            {
+                                continue;
+                            }
+
+                            entityCandidates.Add((db, entityType, pkProp));
+                        }
                     }
 
-                    bool familyHasMutatingEndpoint = FamilyHasMutatingOrDestructiveEndpoint(graph, family);
-                    foreach ((DbContext db, IEntityType entityType, PropertyInfo pkProp, int _) in candidatesToProbe)
+                    if (entityCandidates.Count == 0)
                     {
-                        if (discoveredAny)
+                        continue;
+                    }
+
+                    foreach (KeyValuePair<string, UnseededFamilyDescriptor> kvp in unseededFamilies)
+                    {
+                        string family = kvp.Key;
+                        if (discoveredFamilies.Contains(family))
                         {
-                            break;
+                            continue;
                         }
 
-                        cancellationToken.ThrowIfCancellationRequested();
-                        string dbContextName = db.GetType().Name;
+                        UnseededFamilyDescriptor descriptor = kvp.Value;
 
-                        try
+                        List<(DbContext Db, IEntityType EntityType, PropertyInfo PkProp, int Score)> rankedCandidates = [];
+                        foreach ((DbContext db, IEntityType entityType, PropertyInfo pkProp) in entityCandidates)
                         {
-                            Task<string?> invokeTask = (Task<string?>)(HarvestFirstDbIdGenericMethod
-                                .MakeGenericMethod(entityType.ClrType)
-                                .Invoke(null, [db, pkProp, acceptedTenantTokens, cfg.UserAId, runState.ProtectedPersonaIds, familyHasMutatingEndpoint, cancellationToken])
-                                ?? Task.FromResult<string?>(null));
-
-                            string? discoveredId = await invokeTask;
-                            if (!string.IsNullOrWhiteSpace(discoveredId))
+                            int score = ScoreEntityTypeForRouteResource(
+                                entityType,
+                                pkProp,
+                                family,
+                                descriptor.RouteParamNames,
+                                descriptor.MappedEntityTypeName);
+                            if (score > 0)
                             {
-                                IndexResourceTokenVariants(seededIds, family, discoveredId);
-                                IndexSeededEntityId(seededIds, entityType.ClrType.FullName ?? entityType.ClrType.Name, discoveredId);
-                                runState.EntitySeedSources[discoveredId] = "DatabaseDiscovery";
-                                discoveredAny = true;
-                                break;
+                                rankedCandidates.Add((db, entityType, pkProp, score));
                             }
                         }
-                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                        {
-                            throw;
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger?.Warn(
-                                "[StatefulCrudAttackRunner] EF Core fallback ID harvest failed for DbContext '{DbContext}', entity '{EntityType}', family '{Family}': {Message}",
-                                dbContextName,
-                                entityType.ClrType.Name,
-                                family,
-                                ex.Message);
-                        }
-                    }
 
-                    if (hasExactMatch && !discoveredAny)
-                    {
-                        RecordEmptyExactEntity(runState.EmptyExactEntities, family, rankedCandidates[0].EntityType.ClrType.Name);
+                        if (rankedCandidates.Count == 0)
+                        {
+                            continue;
+                        }
+
+                        SortRankedEntityCandidates(rankedCandidates);
+
+                        bool hasExactMatch = rankedCandidates[0].Score >= ExactEntityMatchMinScore;
+                        IEnumerable<(DbContext Db, IEntityType EntityType, PropertyInfo PkProp, int Score)> candidatesToProbe = hasExactMatch
+                            ? rankedCandidates.Where(static c => c.Score >= ExactEntityMatchMinScore)
+                            : rankedCandidates;
+
+                        bool discoveredAny = false;
+                        if (TryResolveDisposableTargetIdForFamily(
+                            family,
+                            descriptor.RouteParamNames,
+                            runState.DisposableTargetEntityIds,
+                            runState.ProtectedPersonaIds,
+                            out string disposableFamilyId))
+                        {
+                            IndexResourceTokenVariants(seededIds, family, disposableFamilyId);
+                            runState.EntitySeedSources[disposableFamilyId] = "DisposableTargetEntityIds";
+                            runState.EntityResourceFamilies.TryAdd(disposableFamilyId, family);
+                            runState.KnownSeededRealEntityIds.Add(disposableFamilyId);
+                            discoveredAny = true;
+                        }
+
+                        bool familyHasMutatingEndpoint = FamilyHasMutatingOrDestructiveEndpoint(graph, family);
+                        foreach ((DbContext db, IEntityType entityType, PropertyInfo pkProp, int _) in candidatesToProbe)
+                        {
+                            if (discoveredAny)
+                            {
+                                break;
+                            }
+
+                            cancellationToken.ThrowIfCancellationRequested();
+                            string dbContextName = db.GetType().Name;
+
+                            try
+                            {
+                                Task<string?> invokeTask = (Task<string?>)(HarvestFirstDbIdGenericMethod
+                                    .MakeGenericMethod(entityType.ClrType)
+                                    .Invoke(null, [db, pkProp, acceptedTenantTokens, cfg.UserAId, runState.ProtectedPersonaIds, familyHasMutatingEndpoint, cancellationToken])
+                                    ?? Task.FromResult<string?>(null));
+
+                                string? discoveredId = await invokeTask;
+                                if (!string.IsNullOrWhiteSpace(discoveredId))
+                                {
+                                    IndexResourceTokenVariants(seededIds, family, discoveredId);
+                                    foreach (string rawName in descriptor.RawFamilyNames)
+                                    {
+                                        IndexResourceTokenVariants(seededIds, rawName, discoveredId);
+                                    }
+
+                                    IndexSeededEntityId(seededIds, entityType.ClrType.FullName ?? entityType.ClrType.Name, discoveredId);
+                                    runState.EntitySeedSources[discoveredId] = isPeer ? "PeerDatabaseDiscovery" : "DatabaseDiscovery";
+                                    runState.EntityResourceFamilies.TryAdd(discoveredId, family);
+                                    runState.KnownSeededRealEntityIds.Add(discoveredId);
+                                    if (!runState.SeededResourceIds.TryGetValue(family, out List<string>? familyIds))
+                                    {
+                                        familyIds = [];
+                                        runState.SeededResourceIds[family] = familyIds;
+                                    }
+
+                                    if (!familyIds.Contains(discoveredId, StringComparer.OrdinalIgnoreCase))
+                                    {
+                                        familyIds.Add(discoveredId);
+                                    }
+
+                                    discoveredAny = true;
+                                    break;
+                                }
+                            }
+                            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                            {
+                                throw;
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger?.Warn(
+                                    "[StatefulCrudAttackRunner] EF Core fallback ID harvest failed for {ProviderLabel} DbContext '{DbContext}', entity '{EntityType}', family '{Family}': {Message}",
+                                    providerLabel,
+                                    dbContextName,
+                                    entityType.ClrType.Name,
+                                    family,
+                                    ex.Message);
+                            }
+                        }
+
+                        if (discoveredAny)
+                        {
+                            discoveredFamilies.Add(family);
+                        }
+                        else if (hasExactMatch && !isPeer)
+                        {
+                            RecordEmptyExactEntity(runState.EmptyExactEntities, family, rankedCandidates[0].EntityType.ClrType.Name);
+                            foreach (string rawName in descriptor.RawFamilyNames)
+                            {
+                                RecordEmptyExactEntity(runState.EmptyExactEntities, rawName, rankedCandidates[0].EntityType.ClrType.Name);
+                            }
+                        }
                     }
                 }
+                finally
+                {
+                    bootstrappedTenant.Dispose();
+                }
             }
-            finally
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                bootstrappedTenant.Dispose();
+                throw;
             }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _logger?.Warn(
-                "[StatefulCrudAttackRunner] EF Core fallback ID harvester encountered error for families [{Families}]: {Message}",
-                string.Join(", ", unseededFamilies.Keys),
-                ex.Message);
+            catch (Exception ex)
+            {
+                _logger?.Warn(
+                    "[StatefulCrudAttackRunner] EF Core fallback ID harvester encountered error on {ProviderLabel} for families [{Families}]: {Message}",
+                    providerLabel,
+                    string.Join(", ", unseededFamilies.Keys),
+                    ex.Message);
+            }
         }
     }
 
@@ -3371,8 +3893,8 @@ public sealed class StatefulCrudAttackRunner
                                 out bool isActionOnlyPeerHit);
                             int crossTenantStatus = (int)crossTenantOutcome.Response.StatusCode;
                             string message = isActionOnlyPeerHit
-                                ? $"Cross-Tenant BOLA on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' invoked real peer call(s) [{FormatRealPeerCallsShortSummary(crossTenantRealMeshCalls)}] for Tenant-A entity '{seededEntityId}' and received HTTP {crossTenantStatus.ToString(CultureInfo.InvariantCulture)} success, triggering the cross-tenant operation without authorization rejection. No target credentials, tokens, or entity record fields were observed in the HTTP response."
-                                : $"Cross-Tenant BOLA on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' accessed or mutated entity '{seededEntityId}' owned by '{ownerTenant}/{ownerUser}'.";
+                                ? $"Cross-Tenant BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' invoked real peer call(s) [{FormatRealPeerCallsShortSummary(crossTenantRealMeshCalls)}] for Tenant-A entity '{seededEntityId}' and received HTTP {crossTenantStatus.ToString(CultureInfo.InvariantCulture)} success, triggering the cross-tenant operation without authorization rejection. No target credentials, tokens, or entity record fields were observed in the HTTP response."
+                                : $"Cross-Tenant BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' accessed or mutated entity '{seededEntityId}' owned by '{ownerTenant}/{ownerUser}'.";
 
                             findings.Add(new MSecurityFinding
                             {
@@ -3661,7 +4183,9 @@ public sealed class StatefulCrudAttackRunner
         {
             bool allowDeleteBodyBaseline = isDeleteMethod &&
                 (runState.OwnerBaselinePayloadOverrides.ContainsKey(endpoint.EndpointId) ||
-                 runState.DisposableTargetEntityIds.Count > 0);
+                 runState.DisposableTargetEntityIds.Count > 0 ||
+                 cfg.SeededResourceIds.Count > 0 ||
+                 runState.SeededResourceIds.Count > 0);
             ownerBaseline = await EnsureOwnerBaselineAsync(
                 client,
                 hostServices,
@@ -3702,6 +4226,7 @@ public sealed class StatefulCrudAttackRunner
                 endpoint,
                 ownerBaseline,
                 ownerRequestBody,
+                cfg,
                 runState,
                 _logger,
                 out bodyFieldName,
@@ -3716,7 +4241,8 @@ public sealed class StatefulCrudAttackRunner
             runState.ProtectedPersonaIds,
             _logger,
             out bodyFieldName,
-            out targetEntityId))
+            out targetEntityId,
+            runState.KnownSeededRealEntityIds))
         {
             resolvedBodyTarget = true;
         }
@@ -3724,6 +4250,7 @@ public sealed class StatefulCrudAttackRunner
             endpoint,
             ownerBaseline,
             ownerRequestBody,
+            cfg,
             runState,
             _logger,
             out bodyFieldName,
@@ -3736,6 +4263,18 @@ public sealed class StatefulCrudAttackRunner
 
         if (!resolvedBodyTarget)
         {
+            int ownerStatusCodeUnseeded = (int)ownerBaseline.StatusCode;
+            string ownerDataStateUnseeded = ResolveOwnerDataState(ownerBaseline);
+            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC103,
+                Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "NotEvaluated",
+                StatusCode: 0,
+                Reason: "NoSeededEntityForResourceFamily",
+                Details: $"BodyIdBola=True; TargetEntityId=None; OwnerStatus={ownerStatusCodeUnseeded}; OwnerDataState={ownerDataStateUnseeded}",
+                OwnerStatusCode: ownerStatusCodeUnseeded,
+                OwnerDataState: ownerDataStateUnseeded));
             return 0;
         }
 
@@ -3815,7 +4354,7 @@ public sealed class StatefulCrudAttackRunner
                             OwnerStatusCode: ownerStatusCode,
                             OwnerDataState: ownerDataState));
                     }
-                    else if (bolaHit && IsPureCreateInsertWithoutTargetReadOrUpdate(endpoint, crossTenantOutcome.Scope, realBusinessMeshCalls))
+                    else if (bolaHit && IsPureCreateInsertWithoutTargetReadOrUpdate(endpoint, crossTenantOutcome.Scope, realBusinessMeshCalls, targetEntityId))
                     {
                         runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                             RuleId: MSecurityRuleIds.MSEC103,
@@ -3825,6 +4364,31 @@ public sealed class StatefulCrudAttackRunner
                             StatusCode: status,
                             Reason: "PureCreateInsertInAttackerTenant",
                             Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; PureInsertOnly=True{auditSuffix}",
+                            OwnerStatusCode: ownerStatusCode,
+                            OwnerDataState: ownerDataState));
+                    }
+                    else if (bolaHit &&
+                             realBusinessMeshCalls.Count > 0 &&
+                             !hasSideEffects &&
+                             realBusinessMeshCalls.Any(static c => c.PeerSqlReadCount > 0) &&
+                             realBusinessMeshCalls.All(static c =>
+                                 c.PeerSqlWriteCount == 0 &&
+                                 c.PeerSqlInsertCount == 0 &&
+                                 c.PeerSqlUpdateCount == 0 &&
+                                 c.PeerSqlDeleteCount == 0) &&
+                             !ResponseExposesEntityData(crossTenantOutcome.ResponseBody, _logger))
+                    {
+                        string realPeerEvidenceSegment = FormatRealPeerCallsEvidenceSegment(
+                            realBusinessMeshCalls,
+                            crossTenantOutcome.HitVirtualGrpcDownstream);
+                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC103,
+                            Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: status,
+                            Reason: "PeerSqlSelectOnlyWithoutTargetMutation",
+                            Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{realPeerEvidenceSegment}{auditSuffix}",
                             OwnerStatusCode: ownerStatusCode,
                             OwnerDataState: ownerDataState));
                     }
@@ -3850,8 +4414,8 @@ public sealed class StatefulCrudAttackRunner
                             _logger,
                             out bool isActionOnlyPeerHit);
                         string message = isActionOnlyPeerHit
-                            ? $"Cross-Tenant Body-ID BOLA on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' invoked real peer call(s) [{FormatRealPeerCallsShortSummary(realBusinessMeshCalls)}] for Tenant-A entity '{targetEntityId}' (body field '{bodyFieldName}') and received HTTP {status.ToString(CultureInfo.InvariantCulture)} success, triggering the cross-tenant operation without authorization rejection. No target credentials, tokens, or entity record fields were observed in the HTTP response."
-                            : $"Cross-Tenant Body-ID BOLA on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' modified or accessed Tenant-A entity '{targetEntityId}' (body field '{bodyFieldName}') owned by '{ownerTenant}/{ownerUser}'.";
+                            ? $"Cross-Tenant Body-ID BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' invoked real peer call(s) [{FormatRealPeerCallsShortSummary(realBusinessMeshCalls)}] for entity '{targetEntityId}' (body field '{bodyFieldName}') and received HTTP {status.ToString(CultureInfo.InvariantCulture)} success, triggering the operation without authorization rejection. No target credentials, tokens, or entity record fields were observed in the HTTP response."
+                            : $"Cross-Tenant Body-ID BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' modified or accessed entity '{targetEntityId}' (body field '{bodyFieldName}') owned by '{ownerTenant}/{ownerUser}'.";
 
                         findings.Add(new MSecurityFinding
                         {
@@ -4429,31 +4993,94 @@ public sealed class StatefulCrudAttackRunner
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
-            else if (ownerVerified)
-            {
-                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
-                    RuleId: MSecurityRuleIds.MSEC103,
-                    Persona: personaName,
-                    EndpointId: endpoint.EndpointId,
-                    Outcome: "Pass",
-                    StatusCode: status,
-                    Reason: "EmptyOrNullDataEnvelope",
-                    Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
-                    OwnerStatusCode: ownerStatusCode,
-                    OwnerDataState: ownerDataState));
-            }
             else
             {
-                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
-                    RuleId: MSecurityRuleIds.MSEC103,
-                    Persona: personaName,
-                    EndpointId: endpoint.EndpointId,
-                    Outcome: "NotEvaluated",
-                    StatusCode: status,
-                    Reason: "TargetNotOwnedByBaseline",
-                    Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
-                    OwnerStatusCode: ownerStatusCode,
-                    OwnerDataState: ownerDataState));
+                IReadOnlyList<MeshHttpCallRecord> correlatedPeerCalls = InspectCorrelatedAllNonPlumbingRealPeerMeshCalls(
+                    hostServices,
+                    probeOutcome.ProbeCorrelationId);
+                bool hasAnyPeerSqlWrite = correlatedPeerCalls.Any(static c =>
+                    c.PeerSqlWriteCount > 0 ||
+                    c.PeerSqlInsertCount > 0 ||
+                    c.PeerSqlUpdateCount > 0 ||
+                    c.PeerSqlDeleteCount > 0);
+                bool hasExplicitOwnershipDenial = HasExplicitOwnershipDenialMessage(probeOutcome.ResponseBody, _logger);
+                bool hasCaptured2xxOwnerBaseline = ownerBaseline is not null
+                    && ownerStatusCode is >= 200 and < 300
+                    && !string.Equals(ownerDataState, "NotCaptured", StringComparison.Ordinal);
+                bool attackerIndicatesNotFound = ContainsNotFoundErrorMessage(probeOutcome.ResponseBody, _logger);
+
+                if (hasExplicitOwnershipDenial &&
+                    !scope.HasSideEffects &&
+                    !hasAnyPeerSqlWrite &&
+                    ownerVerified)
+                {
+                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC103,
+                        Persona: personaName,
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "Pass",
+                        StatusCode: status,
+                        Reason: "ExplicitOwnershipDenial",
+                        Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
+                        OwnerStatusCode: ownerStatusCode,
+                        OwnerDataState: ownerDataState));
+                }
+                else if (!hasCaptured2xxOwnerBaseline)
+                {
+                    // N1 guard: EmptyOrNullDataEnvelope MUST NEVER produce Pass when OwnerDataState == NotCaptured
+                    // or OwnerStatus == None / non-2xx.
+                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC103,
+                        Persona: personaName,
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: status,
+                        Reason: "TargetNotOwnedByBaseline",
+                        Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
+                        OwnerStatusCode: ownerStatusCode,
+                        OwnerDataState: ownerDataState));
+                }
+                else if (attackerIndicatesNotFound)
+                {
+                    // N1 guard: An attacker response indicating "not found" in an HTTP 2xx envelope proves the target ID
+                    // was missing rather than a clean empty-data tenant filter; never record Pass as EmptyOrNullDataEnvelope.
+                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC103,
+                        Persona: personaName,
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: status,
+                        Reason: "TargetNotFoundByAttacker",
+                        Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
+                        OwnerStatusCode: ownerStatusCode,
+                        OwnerDataState: ownerDataState));
+                }
+                else if (ownerVerified)
+                {
+                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC103,
+                        Persona: personaName,
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "Pass",
+                        StatusCode: status,
+                        Reason: "EmptyOrNullDataEnvelope",
+                        Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
+                        OwnerStatusCode: ownerStatusCode,
+                        OwnerDataState: ownerDataState));
+                }
+                else
+                {
+                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC103,
+                        Persona: personaName,
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: status,
+                        Reason: "TargetNotOwnedByBaseline",
+                        Details: $"TargetEntityId={seededEntityId}; ResponseDataState={dataState}; OwnerStatus={ownerStatusLabel}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
+                        OwnerStatusCode: ownerStatusCode,
+                        OwnerDataState: ownerDataState));
+                }
             }
 
             return;
@@ -4641,6 +5268,24 @@ public sealed class StatefulCrudAttackRunner
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
             }
+            else if (!isValidationRejection &&
+                     !scope.HasSideEffects &&
+                     HasExplicitOwnershipDenialMessage(probeOutcome.ResponseBody, _logger) &&
+                     (ownerWasVerified2xx || IsVerifiedSameResourceSeedSource(seedSource, seededEntityId, runState)) &&
+                     InspectCorrelatedAllNonPlumbingRealPeerMeshCalls(hostServices, probeOutcome.ProbeCorrelationId)
+                         .All(static c => c.PeerSqlWriteCount == 0 && c.PeerSqlInsertCount == 0 && c.PeerSqlUpdateCount == 0 && c.PeerSqlDeleteCount == 0))
+            {
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC103,
+                    Persona: personaName,
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "Pass",
+                    StatusCode: status,
+                    Reason: "ExplicitOwnershipDenial",
+                    Details: $"TargetEntityId={seededEntityId}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+            }
             else
             {
                 bool isBusinessPreconditionFallback =
@@ -4795,7 +5440,7 @@ public sealed class StatefulCrudAttackRunner
             return (cachedMutatingBaseline, mutatingOwnerVerified);
         }
 
-        bool hasVerifiedSeedSource = IsVerifiedSameResourceSeedSource(seedSource);
+        bool hasVerifiedSeedSource = IsVerifiedSameResourceSeedSource(seedSource, seededEntityId, runState);
         return (null, hasVerifiedSeedSource);
     }
 
@@ -4878,9 +5523,27 @@ public sealed class StatefulCrudAttackRunner
     private static string BuildOwnerBaselineCacheKey(string endpointId, string? targetEntityId) =>
         $"{endpointId}||{targetEntityId ?? string.Empty}";
 
-    private static bool IsVerifiedSameResourceSeedSource(string? seedSource) =>
-        !string.IsNullOrWhiteSpace(seedSource)
-        && !string.Equals(seedSource, "Unknown", StringComparison.OrdinalIgnoreCase);
+    private static bool IsVerifiedSameResourceSeedSource(
+        string? seedSource,
+        string? entityId = null,
+        RunTrackingState? runState = null)
+    {
+        if (string.IsNullOrWhiteSpace(seedSource) ||
+            string.Equals(seedSource, "Unknown", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(seedSource, "ProducerPostUnverified", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (string.Equals(seedSource, "ProducerPost", StringComparison.OrdinalIgnoreCase))
+        {
+            return runState is not null &&
+                !string.IsNullOrWhiteSpace(entityId) &&
+                runState.VerifiedProducerPostEntityIds.Contains(entityId);
+        }
+
+        return true;
+    }
 
     private static MApiSecurityEndpointNode? TryFindSiblingGetEndpoint(
         MApiSecurityGraph graph,
@@ -5444,7 +6107,8 @@ public sealed class StatefulCrudAttackRunner
             endpoint,
             targetEntityId,
             runState.SeededIds,
-            parameterOverrides);
+            parameterOverrides,
+            cfg);
 
         string requestUri = EndpointPayloadSynthesizer.BuildRequestUri(
             endpoint,
@@ -6415,7 +7079,34 @@ public sealed class StatefulCrudAttackRunner
         CancellationToken cancellationToken)
     {
         bool protectPersonas = IsMutatingOrDestructiveForPersonaProtection(endpoint);
+        IReadOnlySet<string>? personaGuard = protectPersonas ? runState.ProtectedPersonaIds : null;
 
+        // Priority 1: EnterpriseSecurityAuditOptions.SeededResourceIds (strict typed compound -> broad family order).
+        List<(string ParamName, string? PrecedingSegment)> routeParams =
+            ExtractRouteParameterPrecedingSegments(endpoint.Transport.RouteTemplate);
+        string targetParamName = routeParams.Count > 0 ? routeParams[^1].ParamName : "id";
+        if (EndpointPayloadSynthesizer.TryResolveTypedResourceId(
+                targetParamName,
+                endpoint.Transport.RouteTemplate,
+                cfg,
+                disposableTargetEntityIds: null,
+                personaGuard,
+                out string seededResourceId))
+        {
+            runState.EntitySeedSources.TryAdd(seededResourceId, "SeededResourceIds");
+            runState.KnownSeededRealEntityIds.Add(seededResourceId);
+            IReadOnlyList<string> resolvedFamilies = EndpointPayloadSynthesizer.ResolveResourceFamilyCandidates(
+                targetParamName,
+                endpoint.Transport.RouteTemplate);
+            if (resolvedFamilies.Count > 0)
+            {
+                runState.EntityResourceFamilies.TryAdd(seededResourceId, resolvedFamilies[0]);
+            }
+
+            return seededResourceId;
+        }
+
+        // Priority 2: Typed DisposableTargetEntityIds matching endpoint/resource family.
         if (protectPersonas &&
             TryResolveDisposableTargetIdForEndpoint(
                 endpoint,
@@ -6424,19 +7115,24 @@ public sealed class StatefulCrudAttackRunner
                 out string disposableId))
         {
             runState.EntitySeedSources.TryAdd(disposableId, "DisposableTargetEntityIds");
+            runState.KnownSeededRealEntityIds.Add(disposableId);
             return disposableId;
         }
 
+        // Priority 3: Typed harvested/seeded map with strict resource-family compatibility check.
         string? mapped = ResolveSeededEntityIdFromMap(endpoint, seededIds);
         if (!string.IsNullOrWhiteSpace(mapped))
         {
-            if (!protectPersonas || !EndpointPayloadSynthesizer.IsProtectedPersonaId(mapped, runState.ProtectedPersonaIds))
+            bool personaSafe = !protectPersonas || !EndpointPayloadSynthesizer.IsProtectedPersonaId(mapped, runState.ProtectedPersonaIds);
+            bool familyCompatible = IsEntityCompatibleWithEndpointFamily(mapped, targetParamName, endpoint.Transport.RouteTemplate, runState);
+            if (personaSafe && familyCompatible)
             {
                 return mapped;
             }
         }
 
-        string? dbDiscovered = await TryDiscoverSeededEntityIdFromDatabaseAsync(
+        // Priority 4: Local and Peer DbContext discovery matching exact entity/table for the resource family.
+        (string? dbDiscovered, bool fromPeerDb) = await TryDiscoverSeededEntityIdFromDatabaseAsync(
             endpoint,
             hostServices,
             cfg,
@@ -6447,10 +7143,75 @@ public sealed class StatefulCrudAttackRunner
         {
             string basePath = EndpointPayloadSynthesizer.NormalizeResourceBasePath(endpoint.Transport.RouteTemplate);
             RegisterHarvestedEntityForEndpoint(seededIds, endpoint, basePath, dbDiscovered);
-            runState.EntitySeedSources[dbDiscovered] = "DatabaseDiscovery";
+            runState.EntitySeedSources[dbDiscovered] = fromPeerDb ? "PeerDatabaseDiscovery" : "DatabaseDiscovery";
+            runState.KnownSeededRealEntityIds.Add(dbDiscovered);
+            IReadOnlyList<string> families = EndpointPayloadSynthesizer.ResolveResourceFamilyCandidates(
+                targetParamName,
+                endpoint.Transport.RouteTemplate);
+            if (families.Count > 0)
+            {
+                runState.EntityResourceFamilies.TryAdd(dbDiscovered, families[0]);
+            }
         }
 
         return dbDiscovered;
+    }
+
+    private static bool IsEntityCompatibleWithEndpointFamily(
+        string entityId,
+        string paramName,
+        string? routeTemplate,
+        RunTrackingState runState)
+    {
+        if (!runState.EntityResourceFamilies.TryGetValue(entityId, out string? taggedFamily) ||
+            string.IsNullOrWhiteSpace(taggedFamily))
+        {
+            return true;
+        }
+
+        List<string> expectedFamilies =
+        [
+            .. EndpointPayloadSynthesizer.ResolveResourceFamilyCandidates(paramName, routeTemplate)
+        ];
+
+        // On multi-ID or nested routes (e.g. /workspaces/{id}/pending/{visitId} or /workspaces/{id}/versions),
+        // an owned parent route parameter's resource family (e.g. "workspace") is also valid when the leaf
+        // sub-parameter is unseeded.
+        foreach ((string routeParamName, string? precedingSegment) in ExtractRouteParameterPrecedingSegments(routeTemplate))
+        {
+            if (!string.IsNullOrWhiteSpace(precedingSegment))
+            {
+                string? normPreceding = EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(precedingSegment);
+                if (!string.IsNullOrWhiteSpace(normPreceding) &&
+                    !expectedFamilies.Contains(normPreceding, StringComparer.OrdinalIgnoreCase))
+                {
+                    expectedFamilies.Add(normPreceding);
+                }
+            }
+
+            foreach (string candidate in EndpointPayloadSynthesizer.ResolveResourceFamilyCandidates(routeParamName, routeTemplate))
+            {
+                if (!expectedFamilies.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+                {
+                    expectedFamilies.Add(candidate);
+                }
+            }
+        }
+
+        if (expectedFamilies.Count == 0)
+        {
+            return true;
+        }
+
+        foreach (string expected in expectedFamilies)
+        {
+            if (EndpointPayloadSynthesizer.AreResourceFamiliesCompatible(taggedFamily, expected))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static string? ResolveSeededEntityIdFromMap(
@@ -6783,16 +7544,10 @@ public sealed class StatefulCrudAttackRunner
             using JsonDocument doc = JsonDocument.Parse(responseBody);
             JsonElement root = doc.RootElement;
 
-            if (root.ValueKind == JsonValueKind.Object)
+            if (root.ValueKind == JsonValueKind.Object &&
+                EndpointPayloadSynthesizer.IsStructuredErrorEnvelopeObject(root, depth: 0))
             {
-                foreach (string statusKey in EnvelopeStatusFalseKeys)
-                {
-                    if (TryGetJsonPropertyIgnoreCase(root, statusKey, out JsonElement statusVal) &&
-                        statusVal.ValueKind == JsonValueKind.False)
-                    {
-                        return null;
-                    }
-                }
+                return null;
             }
 
             if (TryFindCollectionArray(root, depth: 0, out JsonElement arrayElement))
@@ -7150,7 +7905,7 @@ public sealed class StatefulCrudAttackRunner
             || string.Equals(singLeft, singRight, StringComparison.OrdinalIgnoreCase);
     }
 
-    private async Task<string?> TryDiscoverSeededEntityIdFromDatabaseAsync(
+    private async Task<(string? EntityId, bool FromPeerDb)> TryDiscoverSeededEntityIdFromDatabaseAsync(
         MApiSecurityEndpointNode endpoint,
         IServiceProvider hostServices,
         EnterpriseSecurityAuditOptions cfg,
@@ -7158,26 +7913,76 @@ public sealed class StatefulCrudAttackRunner
         bool strictlyExcludeProtectedPersonaIds,
         CancellationToken cancellationToken)
     {
+        List<(string ProviderLabel, IServiceProvider Services, bool IsPeer)> providersToInspect =
+        [
+            ("LocalHost", hostServices, false)
+        ];
+
+        SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
+        if (meshHost is not null)
+        {
+            foreach (KeyValuePair<string, IServiceProvider> peer in meshHost.PeerServiceProviders)
+            {
+                providersToInspect.Add(($"Peer:{peer.Key}", peer.Value, true));
+            }
+        }
+
+        foreach ((string providerLabel, IServiceProvider providerServices, bool isPeer) in providersToInspect)
+        {
+            string? discovered = await TryDiscoverSeededEntityIdFromProviderAsync(
+                endpoint,
+                providerServices,
+                providerLabel,
+                isPeer,
+                cfg,
+                runState,
+                strictlyExcludeProtectedPersonaIds,
+                cancellationToken);
+            if (!string.IsNullOrWhiteSpace(discovered))
+            {
+                return (discovered, isPeer);
+            }
+        }
+
+        return (null, false);
+    }
+
+    private async Task<string?> TryDiscoverSeededEntityIdFromProviderAsync(
+        MApiSecurityEndpointNode endpoint,
+        IServiceProvider providerServices,
+        string providerLabel,
+        bool isPeer,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        bool strictlyExcludeProtectedPersonaIds,
+        CancellationToken cancellationToken)
+    {
         try
         {
-            await using AsyncServiceScope scope = hostServices.CreateAsyncScope();
+            await using AsyncServiceScope scope = providerServices.CreateAsyncScope();
             IConfiguration? config = scope.ServiceProvider.GetService<IConfiguration>();
+            IReadOnlyList<ServiceDescriptor> descriptors = isPeer ? [] : runState.ServiceDescriptors;
             ResolvedTenantCandidate tenantCandidate = await ResolveTenantCandidateInScopeAsync(
                 scope.ServiceProvider,
                 config,
                 cfg.TenantAId,
-                runState.ServiceDescriptors,
+                descriptors,
                 cancellationToken);
             BootstrappedTenantScope bootstrappedTenant = ApplyResolvedTenantSynchronouslyInScope(
                 scope.ServiceProvider,
                 tenantCandidate,
-                runState.ServiceDescriptors);
+                descriptors);
 
             try
             {
                 IReadOnlyList<DbContext> dbContexts = ResolveScopedDbContextsResilient(
                     scope.ServiceProvider,
-                    $"TryDiscoverSeededEntityId:{endpoint.EndpointId}");
+                    $"TryDiscoverSeededEntityId:{providerLabel}:{endpoint.EndpointId}");
+                if (dbContexts.Count == 0)
+                {
+                    return null;
+                }
+
                 Type? preferredEntityType = EndpointPayloadSynthesizer.ResolveClrType(endpoint.ValidationAndStorage.MappedEntityTypeName);
                 List<(string ParamName, string? PrecedingSegment)> routeParams =
                     ExtractRouteParameterPrecedingSegments(endpoint.Transport.RouteTemplate);
@@ -7283,7 +8088,8 @@ public sealed class StatefulCrudAttackRunner
                     catch (Exception ex)
                     {
                         _logger?.Warn(
-                            "[StatefulCrudAttackRunner] Database entity discovery failed for DbContext '{DbContext}', entity '{EntityType}', endpoint '{EndpointId}': {Message}",
+                            "[StatefulCrudAttackRunner] Database entity discovery failed for {ProviderLabel} DbContext '{DbContext}', entity '{EntityType}', endpoint '{EndpointId}': {Message}",
+                            providerLabel,
                             dbContextName,
                             entityType.ClrType.Name,
                             endpoint.EndpointId,
@@ -7291,7 +8097,7 @@ public sealed class StatefulCrudAttackRunner
                     }
                 }
 
-                if (hasExactMatch)
+                if (hasExactMatch && !isPeer)
                 {
                     string emptyEntityName = rankedCandidates[0].EntityType.ClrType.Name;
                     runState.EmptyExactEntities[endpoint.EndpointId] = emptyEntityName;
@@ -7314,7 +8120,8 @@ public sealed class StatefulCrudAttackRunner
         catch (Exception ex)
         {
             _logger?.Warn(
-                "[StatefulCrudAttackRunner] Database entity discovery failed for endpoint '{EndpointId}': {Message}",
+                "[StatefulCrudAttackRunner] Database entity discovery failed on {ProviderLabel} for endpoint '{EndpointId}': {Message}",
+                providerLabel,
                 endpoint.EndpointId,
                 ex.Message);
         }
@@ -7942,9 +8749,29 @@ public sealed class StatefulCrudAttackRunner
                 string? freshId = EndpointPayloadSynthesizer.TryHarvestEntityId(reseedOutcome.Response, reseedBody);
                 if (!string.IsNullOrWhiteSpace(freshId))
                 {
-                    RegisterHarvestedEntityForEndpoint(seededIds, producer, producerBasePath, freshId);
-                    runState.EntitySeedSources[freshId] = "ProducerPost";
-                    return freshId;
+                    (bool verified, bool verificationAttempted) = await VerifyProducerHarvestedEntityAsync(
+                        hostServices,
+                        client,
+                        graph,
+                        producer,
+                        freshId,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        runState,
+                        cancellationToken);
+                    if (verified || !verificationAttempted)
+                    {
+                        RegisterHarvestedEntityForEndpoint(seededIds, producer, producerBasePath, freshId);
+                        runState.EntitySeedSources[freshId] = "ProducerPost";
+                        if (verified)
+                        {
+                            runState.VerifiedProducerPostEntityIds.Add(freshId);
+                            runState.KnownSeededRealEntityIds.Add(freshId);
+                        }
+
+                        return freshId;
+                    }
                 }
             }
         }
@@ -7987,10 +8814,30 @@ public sealed class StatefulCrudAttackRunner
                                 retryOutcome.ResponseBody);
                             if (!string.IsNullOrWhiteSpace(freshId))
                             {
-                                RegisterHarvestedEntityForEndpoint(seededIds, producer, producerBasePath, freshId);
-                                runState.EntitySeedSources[freshId] = "ProducerPost";
-                                runState.SuccessfulSeedOverrides[producer.EndpointId] = retryOverrides;
-                                return freshId;
+                                (bool retryVerified, bool retryVerificationAttempted) = await VerifyProducerHarvestedEntityAsync(
+                                    hostServices,
+                                    client,
+                                    graph,
+                                    producer,
+                                    freshId,
+                                    authAdapter,
+                                    effectiveProfile,
+                                    cfg,
+                                    runState,
+                                    cancellationToken);
+                                if (retryVerified || !retryVerificationAttempted)
+                                {
+                                    RegisterHarvestedEntityForEndpoint(seededIds, producer, producerBasePath, freshId);
+                                    runState.EntitySeedSources[freshId] = "ProducerPost";
+                                    if (retryVerified)
+                                    {
+                                        runState.VerifiedProducerPostEntityIds.Add(freshId);
+                                        runState.KnownSeededRealEntityIds.Add(freshId);
+                                    }
+
+                                    runState.SuccessfulSeedOverrides[producer.EndpointId] = retryOverrides;
+                                    return freshId;
+                                }
                             }
                         }
                     }
@@ -9560,7 +10407,8 @@ public sealed class StatefulCrudAttackRunner
                 endpoint,
                 targetEntityId,
                 runState.SeededIds,
-                null);
+                null,
+                cfg);
             string requestUri = EndpointPayloadSynthesizer.BuildRequestUri(
                 endpoint,
                 cfg,
@@ -10938,7 +11786,8 @@ public sealed class StatefulCrudAttackRunner
         MApiSecurityEndpointNode endpoint,
         string? targetEntityId,
         Dictionary<string, string> seededIds,
-        IReadOnlyDictionary<string, string>? explicitOverrides = null)
+        IReadOnlyDictionary<string, string>? explicitOverrides = null,
+        EnterpriseSecurityAuditOptions? cfg = null)
     {
         List<(string ParamName, string? PrecedingSegment)> entityParams =
             ExtractRouteParameterPrecedingSegments(endpoint.Transport.RouteTemplate);
@@ -10958,16 +11807,30 @@ public sealed class StatefulCrudAttackRunner
 
             if (!isLeaf)
             {
-                if (TryLookupSeededFamilyId(seededIds, precedingSegment, out string parentId) ||
-                    TryLookupSeededFamilyByParamHint(seededIds, paramName, parentAssignedIds, out parentId))
+                if (EndpointPayloadSynthesizer.TryResolveTypedResourceId(
+                        paramName,
+                        endpoint.Transport.RouteTemplate,
+                        cfg,
+                        disposableTargetEntityIds: null,
+                        protectedPersonaIds: null,
+                        out string typedParentId) ||
+                    TryLookupSeededFamilyId(seededIds, precedingSegment, out typedParentId) ||
+                    TryLookupSeededFamilyByParamHint(seededIds, paramName, parentAssignedIds, out typedParentId))
                 {
-                    merged[paramName] = parentId;
-                    parentAssignedIds.Add(parentId);
+                    merged[paramName] = typedParentId;
+                    parentAssignedIds.Add(typedParentId);
                 }
             }
             else
             {
-                bool hasFamilyId = TryLookupSeededFamilyId(seededIds, precedingSegment, out string leafFamilyId)
+                bool hasFamilyId = EndpointPayloadSynthesizer.TryResolveTypedResourceId(
+                        paramName,
+                        endpoint.Transport.RouteTemplate,
+                        cfg,
+                        disposableTargetEntityIds: null,
+                        protectedPersonaIds: null,
+                        out string leafFamilyId)
+                    || TryLookupSeededFamilyId(seededIds, precedingSegment, out leafFamilyId)
                     || TryLookupSeededFamilyByParamHint(seededIds, paramName, parentAssignedIds, out leafFamilyId);
 
                 if (entityParams.Count == 1)
@@ -13385,7 +14248,15 @@ public sealed class StatefulCrudAttackRunner
 
         public Dictionary<string, string> SeededIds { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+        public Dictionary<string, List<string>> SeededResourceIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+
         public Dictionary<string, string> EntitySeedSources { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public Dictionary<string, string> EntityResourceFamilies { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public HashSet<string> VerifiedProducerPostEntityIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public HashSet<string> KnownSeededRealEntityIds { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public Dictionary<string, string> EmptyExactEntities { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -13524,7 +14395,51 @@ public sealed class StatefulCrudAttackRunner
             {
                 if (!string.IsNullOrWhiteSpace(entry.Key) && !string.IsNullOrWhiteSpace(entry.Value))
                 {
-                    runState.DisposableTargetEntityIds[entry.Key.Trim()] = entry.Value.Trim();
+                    string trimmedVal = entry.Value.Trim();
+                    runState.DisposableTargetEntityIds[entry.Key.Trim()] = trimmedVal;
+                    runState.KnownSeededRealEntityIds.Add(trimmedVal);
+                }
+            }
+        }
+
+        foreach (KeyValuePair<string, IReadOnlyList<string>> seededFamily in cfg.SeededResourceIds)
+        {
+            if (string.IsNullOrWhiteSpace(seededFamily.Key) || seededFamily.Value is null || seededFamily.Value.Count == 0)
+            {
+                continue;
+            }
+
+            string normalizedFamily = EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(seededFamily.Key)
+                ?? seededFamily.Key.Trim();
+            if (!runState.SeededResourceIds.TryGetValue(normalizedFamily, out List<string>? familyList))
+            {
+                familyList = [];
+                runState.SeededResourceIds[normalizedFamily] = familyList;
+            }
+
+            foreach (string rawId in seededFamily.Value)
+            {
+                string trimmedId = rawId?.Trim() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(trimmedId) ||
+                    string.Equals(trimmedId, "0", StringComparison.Ordinal) ||
+                    (Guid.TryParse(trimmedId, out Guid parsedGuid) && parsedGuid == Guid.Empty))
+                {
+                    continue;
+                }
+
+                if (!familyList.Contains(trimmedId, StringComparer.OrdinalIgnoreCase))
+                {
+                    familyList.Add(trimmedId);
+                }
+
+                runState.KnownSeededRealEntityIds.Add(trimmedId);
+                runState.EntitySeedSources.TryAdd(trimmedId, "SeededResourceIds");
+                runState.EntityResourceFamilies.TryAdd(trimmedId, normalizedFamily);
+                runState.SeededIds.TryAdd(normalizedFamily, trimmedId);
+                string? compactKey = EndpointPayloadSynthesizer.NormalizeCompactResourceKey(normalizedFamily);
+                if (!string.IsNullOrWhiteSpace(compactKey))
+                {
+                    runState.SeededIds.TryAdd(compactKey, trimmedId);
                 }
             }
         }
@@ -13715,19 +14630,39 @@ public sealed class StatefulCrudAttackRunner
             return null;
         }
 
-        if (runState.DisposableTargetEntityIds.Count == 0 && runState.SeededIds.Count == 0)
+        if (runState.DisposableTargetEntityIds.Count == 0 &&
+            runState.SeededIds.Count == 0 &&
+            runState.SeededResourceIds.Count == 0)
         {
             return null;
         }
 
         Dictionary<string, string> combined = new(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, List<string>> entry in runState.SeededResourceIds)
+        {
+            if (string.IsNullOrWhiteSpace(entry.Key) || entry.Value.Count == 0)
+            {
+                continue;
+            }
+
+            foreach (string id in entry.Value)
+            {
+                if (!string.IsNullOrWhiteSpace(id) &&
+                    !EndpointPayloadSynthesizer.IsProtectedPersonaId(id, runState.ProtectedPersonaIds))
+                {
+                    combined.TryAdd(entry.Key, id);
+                    break;
+                }
+            }
+        }
+
         foreach (KeyValuePair<string, string> entry in runState.DisposableTargetEntityIds)
         {
             if (!string.IsNullOrWhiteSpace(entry.Key) &&
                 !string.IsNullOrWhiteSpace(entry.Value) &&
                 !EndpointPayloadSynthesizer.IsProtectedPersonaId(entry.Value, runState.ProtectedPersonaIds))
             {
-                combined[entry.Key] = entry.Value;
+                combined.TryAdd(entry.Key, entry.Value);
             }
         }
 
@@ -13835,7 +14770,8 @@ public sealed class StatefulCrudAttackRunner
         IReadOnlySet<string> protectedPersonaIds,
         IMLog<StatefulCrudAttackRunner>? logger,
         out string fieldName,
-        out string entityId)
+        out string entityId,
+        IReadOnlySet<string>? knownRealEntityIds = null)
     {
         fieldName = string.Empty;
         entityId = string.Empty;
@@ -13854,8 +14790,35 @@ public sealed class StatefulCrudAttackRunner
 
             foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
             {
-                if (!IsBodyEntityIdentifierCandidate(prop.Name, clrType: null))
+                bool isScalarCandidate = IsBodyEntityIdentifierCandidate(prop.Name, clrType: null);
+                bool isArrayCandidate = !isScalarCandidate &&
+                    prop.Value.ValueKind == JsonValueKind.Array &&
+                    EndpointPayloadSynthesizer.IsEntityIdCollectionPropertyName(prop.Name);
+
+                if (!isScalarCandidate && !isArrayCandidate)
                 {
+                    continue;
+                }
+
+                if (isArrayCandidate)
+                {
+                    foreach (JsonElement elem in prop.Value.EnumerateArray())
+                    {
+                        string? arrVal = elem.ValueKind switch
+                        {
+                            JsonValueKind.String => elem.GetString()?.Trim(),
+                            JsonValueKind.Number => elem.GetRawText().Trim(),
+                            _ => null
+                        };
+
+                        if (IsConcretePreExistingEntityId(arrVal, protectedPersonaIds, knownRealEntityIds))
+                        {
+                            fieldName = prop.Name;
+                            entityId = arrVal ?? string.Empty;
+                            return !string.IsNullOrWhiteSpace(entityId);
+                        }
+                    }
+
                     continue;
                 }
 
@@ -13866,17 +14829,14 @@ public sealed class StatefulCrudAttackRunner
                     _ => null
                 };
 
-                if (string.IsNullOrWhiteSpace(rawVal) ||
-                    string.Equals(rawVal, "0", StringComparison.Ordinal) ||
-                    (Guid.TryParse(rawVal, out Guid g) && g == Guid.Empty) ||
-                    EndpointPayloadSynthesizer.IsProtectedPersonaId(rawVal, protectedPersonaIds))
+                if (!IsConcretePreExistingEntityId(rawVal, protectedPersonaIds, knownRealEntityIds))
                 {
                     continue;
                 }
 
                 fieldName = prop.Name;
-                entityId = rawVal;
-                return true;
+                entityId = rawVal ?? string.Empty;
+                return !string.IsNullOrWhiteSpace(entityId);
             }
         }
         catch (JsonException ex)
@@ -13889,10 +14849,33 @@ public sealed class StatefulCrudAttackRunner
         return false;
     }
 
+    private static bool IsConcretePreExistingEntityId(
+        string? rawVal,
+        IReadOnlySet<string> protectedPersonaIds,
+        IReadOnlySet<string>? knownRealEntityIds)
+    {
+        if (string.IsNullOrWhiteSpace(rawVal) ||
+            string.Equals(rawVal, "0", StringComparison.Ordinal) ||
+            (Guid.TryParse(rawVal, out Guid g) && g == Guid.Empty) ||
+            EndpointPayloadSynthesizer.IsProtectedPersonaId(rawVal, protectedPersonaIds))
+        {
+            return false;
+        }
+
+        if (SyntheticPlaceholderEntityIds.Contains(rawVal) &&
+            (knownRealEntityIds is null || !knownRealEntityIds.Contains(rawVal)))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     private static bool TryBuildUpsertBodyIdBolaPayload(
         MApiSecurityEndpointNode endpoint,
         OwnerBaselineCapture ownerBaseline,
         string? ownerRequestBody,
+        EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
         IMLog<StatefulCrudAttackRunner>? logger,
         out string fieldName,
@@ -13914,7 +14897,7 @@ public sealed class StatefulCrudAttackRunner
             return false;
         }
 
-        if (!TryResolveUpsertTargetEntityId(endpoint, idFieldName, ownerBaseline, runState, logger, out string candidateId))
+        if (!TryResolveUpsertTargetEntityId(endpoint, idFieldName, ownerBaseline, cfg, runState, logger, out string candidateId))
         {
             return false;
         }
@@ -14125,10 +15108,24 @@ public sealed class StatefulCrudAttackRunner
         MApiSecurityEndpointNode endpoint,
         string idFieldName,
         OwnerBaselineCapture ownerBaseline,
+        EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
         IMLog<StatefulCrudAttackRunner>? logger,
-        out string candidateId) =>
-        TryResolveUpsertTargetEntityId(
+        out string candidateId)
+    {
+        // Priority 0: Strict typed EnterpriseSecurityAuditOptions.SeededResourceIds resolution.
+        if (EndpointPayloadSynthesizer.TryResolveTypedResourceId(
+                idFieldName,
+                endpoint.Transport.RouteTemplate,
+                cfg,
+                disposableTargetEntityIds: null,
+                runState.ProtectedPersonaIds,
+                out candidateId))
+        {
+            return true;
+        }
+
+        return TryResolveUpsertTargetEntityId(
             endpoint,
             idFieldName,
             ownerBaseline.ResponseBody,
@@ -14139,6 +15136,7 @@ public sealed class StatefulCrudAttackRunner
             runState.SuccessfulOwnerBodiesByEndpoint,
             logger,
             out candidateId);
+    }
 
     internal static bool TryResolveUpsertTargetEntityId(
         MApiSecurityEndpointNode endpoint,
@@ -14417,7 +15415,8 @@ public sealed class StatefulCrudAttackRunner
         try
         {
             using JsonDocument doc = JsonDocument.Parse(trimmed);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                EndpointPayloadSynthesizer.IsStructuredErrorEnvelopeObject(doc.RootElement, depth: 0))
             {
                 return false;
             }
@@ -14634,7 +15633,10 @@ public sealed class StatefulCrudAttackRunner
                 }
             }
             else if (prop.Value.ValueKind == JsonValueKind.Object
-                && string.Equals(prop.Name, "error", StringComparison.OrdinalIgnoreCase))
+                && (string.Equals(prop.Name, "error", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "data", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "result", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "payload", StringComparison.OrdinalIgnoreCase)))
             {
                 CollectEnvelopeErrorTexts(prop.Value, target);
             }
@@ -15100,22 +16102,89 @@ public sealed class StatefulCrudAttackRunner
         || string.Equals(name, "accountId", StringComparison.OrdinalIgnoreCase)
         || string.Equals(name, "recordId", StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsPureCreateInsertWithoutTargetReadOrUpdate(
+    internal static bool IsPureCreateInsertWithoutTargetReadOrUpdate(
         MApiSecurityEndpointNode endpoint,
         SecurityProbeCaptureScope scope,
-        IReadOnlyList<MeshHttpCallRecord> realBusinessMeshCalls)
+        IReadOnlyList<MeshHttpCallRecord> realBusinessMeshCalls,
+        string? targetEntityId = null)
     {
         if (!string.Equals(endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
 
-        if (!scope.HasObservedSqlCommand || scope.ExecutedWriteSqlCommands.Count == 0)
+        bool hasLocalWrites = scope.HasObservedSqlCommand && scope.ExecutedWriteSqlCommands.Count > 0;
+        bool hasLocalMutateExisting = false;
+        if (hasLocalWrites)
+        {
+            foreach (string writeSql in scope.ExecutedWriteSqlCommands)
+            {
+                if (string.IsNullOrWhiteSpace(writeSql) ||
+                    Regex.IsMatch(writeSql, @"\b(UPDATE|DELETE|MERGE)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                {
+                    hasLocalMutateExisting = true;
+                    break;
+                }
+            }
+        }
+
+        if (hasLocalMutateExisting)
         {
             return false;
         }
 
-        if (realBusinessMeshCalls.Any(static c => c.PeerSqlReadCount > 0 || c.PeerSqlWriteCount > 0))
+        bool anyPeerSqlActivity = realBusinessMeshCalls.Any(static c =>
+            c.PeerSqlReadCount > 0 ||
+            c.PeerSqlWriteCount > 0 ||
+            c.PeerSqlInsertCount > 0 ||
+            c.PeerSqlUpdateCount > 0 ||
+            c.PeerSqlDeleteCount > 0);
+
+        // Branch 1: Peer-side pure-create INSERT detection (e.g., upsert POST entering entity == null create branch
+        // in a peer microservice, executing SELECT 0 rows + INSERT with a brand-new ID in Tenant B).
+        if (anyPeerSqlActivity)
+        {
+            bool anyPeerInsert = realBusinessMeshCalls.Any(static c => c.PeerSqlInsertCount > 0);
+            if (!anyPeerInsert)
+            {
+                return false;
+            }
+
+            foreach (MeshHttpCallRecord call in realBusinessMeshCalls)
+            {
+                if (call.PeerSqlUpdateCount > 0 || call.PeerSqlDeleteCount > 0)
+                {
+                    return false;
+                }
+
+                // If a peer call performed writes not accounted for by INSERT (e.g. legacy breakdown unavailable
+                // or non-INSERT write), do not classify as pure-create INSERT.
+                if (call.PeerSqlWriteCount > 0 && call.PeerSqlInsertCount < call.PeerSqlWriteCount)
+                {
+                    return false;
+                }
+
+                if (!string.IsNullOrWhiteSpace(targetEntityId))
+                {
+                    if (call.PeerSqlMutationReferencedIds is { Count: > 0 } &&
+                        call.PeerSqlMutationReferencedIds.Any(id => string.Equals(id, targetEntityId, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        return false;
+                    }
+
+                    if (call.PeerSqlInsertReferencedIds is { Count: > 0 } &&
+                        call.PeerSqlInsertReferencedIds.Any(id => string.Equals(id, targetEntityId, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        // Branch 2: Local-only pure-create INSERT detection (0 SELECTs, only INSERT writes).
+        if (!hasLocalWrites)
         {
             return false;
         }
@@ -15298,9 +16367,23 @@ public sealed class StatefulCrudAttackRunner
 
     private static bool IsTargetCorrelatedPreDenialWrite(MeshHttpCallRecord call, string targetEntityId)
     {
-        // When SQL parameter capture was not populated (legacy/synthetic record with null PeerSqlReferencedIds),
-        // preserve pre-denial write detection. Whenever PeerSqlReferencedIds is captured (non-null, including empty),
-        // require explicit correlation to targetEntityId so caller-only session/audit writes do not trigger MSEC103.
+        // Prefer statement-scoped mutation/insert referenced IDs when captured so SELECT-only references
+        // never masquerade as write correlation.
+        if (call.PeerSqlMutationReferencedIds is not null || call.PeerSqlInsertReferencedIds is not null)
+        {
+            if (string.IsNullOrWhiteSpace(targetEntityId))
+            {
+                return false;
+            }
+
+            bool inMutationIds = call.PeerSqlMutationReferencedIds is { Count: > 0 } &&
+                call.PeerSqlMutationReferencedIds.Any(id => string.Equals(id, targetEntityId, StringComparison.OrdinalIgnoreCase));
+            bool inInsertIds = call.PeerSqlInsertReferencedIds is { Count: > 0 } &&
+                call.PeerSqlInsertReferencedIds.Any(id => string.Equals(id, targetEntityId, StringComparison.OrdinalIgnoreCase));
+            return inMutationIds || inInsertIds;
+        }
+
+        // Legacy/synthetic fallback when statement-scoped ID lists were not populated.
         if (call.PeerSqlReferencedIds is null)
         {
             return true;
@@ -15334,11 +16417,114 @@ public sealed class StatefulCrudAttackRunner
             || responseBody.Contains("PredicateValidator", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool HasExplicitCrossTenantDenialCode(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger)
+    internal static bool HasExplicitOwnershipDenialMessage(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody) ||
+            IsDuplicateOrCollisionErrorEnvelope(responseBody, errorSummary: null, logger))
+        {
+            return false;
+        }
+
+        List<string> texts = [];
+        string? code = ExtractRejectionCode(responseBody, logger);
+        if (!string.IsNullOrWhiteSpace(code))
+        {
+            texts.Add(code);
+        }
+
+        if (TryDetectStructuredErrorEnvelope(responseBody, out string? envSummary, logger) &&
+            !string.IsNullOrWhiteSpace(envSummary))
+        {
+            texts.Add(envSummary);
+        }
+
+        string trimmed = responseBody.Trim();
+        if (trimmed.StartsWith('{'))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(trimmed);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    CollectEnvelopeErrorTexts(doc.RootElement, texts);
+                }
+            }
+            catch (JsonException ex)
+            {
+                logger?.Debug(
+                    "[StatefulCrudAttackRunner] Could not parse response body JSON while checking explicit ownership denial phrases: {Message}",
+                    ex.Message);
+            }
+        }
+        else
+        {
+            texts.Add(trimmed);
+        }
+
+        foreach (string text in texts)
+        {
+            if (ContainsAnyToken(text, ExplicitOwnershipDenialPhrases))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool ContainsNotFoundErrorMessage(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        List<string> texts = [];
+        string trimmed = responseBody.Trim();
+        if (trimmed.StartsWith('{'))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(trimmed);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    CollectEnvelopeErrorTexts(doc.RootElement, texts);
+                }
+            }
+            catch (JsonException ex)
+            {
+                logger?.Debug(
+                    "[StatefulCrudAttackRunner] Could not parse response body JSON while checking not-found error messages: {Message}",
+                    ex.Message);
+                texts.Add(trimmed);
+            }
+        }
+        else
+        {
+            texts.Add(trimmed);
+        }
+
+        foreach (string text in texts)
+        {
+            if (ContainsAnyToken(text, NotFoundErrorMessagePhrases))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool HasExplicitCrossTenantDenialCode(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger = null)
     {
         if (IsDuplicateOrCollisionErrorEnvelope(responseBody, errorSummary: null, logger))
         {
             return false;
+        }
+
+        if (HasExplicitOwnershipDenialMessage(responseBody, logger))
+        {
+            return true;
         }
 
         string? code = ExtractRejectionCode(responseBody, logger);
@@ -15352,6 +16538,36 @@ public sealed class StatefulCrudAttackRunner
             && ContainsAnyToken(envSummary, BodyIdCrossTenantDenialCodeTokens))
         {
             return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(responseBody))
+        {
+            string trimmed = responseBody.Trim();
+            if (trimmed.StartsWith('{'))
+            {
+                try
+                {
+                    using JsonDocument doc = JsonDocument.Parse(trimmed);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        List<string> texts = [];
+                        CollectEnvelopeErrorTexts(doc.RootElement, texts);
+                        foreach (string text in texts)
+                        {
+                            if (ContainsAnyToken(text, BodyIdCrossTenantDenialCodeTokens))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                catch (JsonException ex)
+                {
+                    logger?.Debug(
+                        "[StatefulCrudAttackRunner] Could not parse response body JSON while checking explicit cross-tenant denial tokens: {Message}",
+                        ex.Message);
+                }
+            }
         }
 
         return false;
@@ -15401,7 +16617,8 @@ public sealed class StatefulCrudAttackRunner
                 key,
                 disposableTargetEntityIds,
                 protectedPersonaIds,
-                out resolvedId))
+                out resolvedId,
+                endpoint.Transport.RouteTemplate))
             {
                 return true;
             }
@@ -15575,7 +16792,8 @@ public sealed class StatefulCrudAttackRunner
                 endpoint,
                 targetEntityId,
                 runState.SeededIds,
-                null);
+                null,
+                cfg);
             string requestUri = EndpointPayloadSynthesizer.BuildRequestUri(
                 endpoint,
                 cfg,

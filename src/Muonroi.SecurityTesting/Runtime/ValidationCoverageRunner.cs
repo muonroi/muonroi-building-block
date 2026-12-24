@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Muonroi.SecurityTesting.Mesh;
 using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Simulation;
 
@@ -297,10 +298,19 @@ public sealed class ValidationCoverageRunner
                         bool leaksTrace = !isDevelopment && ContainsStackTrace(rawBody);
                         string responseBody = Truncate(rawBody, 400);
                         string? probeDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, probeId);
-                        string? topAppFrame = leaksTrace ? TryExtractTopAppFrameFromBody(rawBody) : null;
+                        string? topAppFrame = (leaksTrace ? TryExtractTopAppFrameFromBody(rawBody) : null)
+                            ?? TryFindProbeTopAppFrame(hostContext, probeId);
+                        string? meshGrpcError = TryExtractMeshGrpcError(hostContext, probeId);
                         string failureSignature = ComputeFailureSignature(
                             statusCode,
                             exceptionTypeName: null,
+                            responseBody,
+                            _logger);
+                        string rootExceptionSignature = ComputeNormalizedRootExceptionSignature(
+                            statusCode,
+                            probeDiagnostics,
+                            topAppFrame,
+                            meshGrpcError,
                             responseBody,
                             _logger);
                         endpointCrashes.Add(new ObservedBoundaryCrash(
@@ -312,7 +322,9 @@ public sealed class ValidationCoverageRunner
                             probeDiagnostics,
                             topAppFrame,
                             leaksTrace,
-                            EscapedUnhandled: false));
+                            EscapedUnhandled: false,
+                            MeshGrpcError: meshGrpcError,
+                            RootExceptionSignature: rootExceptionSignature));
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -349,10 +361,19 @@ public sealed class ValidationCoverageRunner
                             : $"{probeDiagnostics}; {exSegment}";
                     }
 
-                    string? topAppFrame = TryExtractTopAppFrame(ex);
+                    string? topAppFrame = TryExtractTopAppFrame(ex)
+                        ?? TryFindProbeTopAppFrame(hostContext, probeId);
+                    string? meshGrpcError = TryExtractMeshGrpcError(hostContext, probeId);
                     string failureSignature = ComputeFailureSignature(
                         statusCode: 500,
                         exceptionTypeName: ex.GetType().Name,
+                        ex.Message,
+                        _logger);
+                    string rootExceptionSignature = ComputeNormalizedRootExceptionSignature(
+                        statusCode: 500,
+                        probeDiagnostics,
+                        topAppFrame,
+                        meshGrpcError,
                         ex.Message,
                         _logger);
                     endpointCrashes.Add(new ObservedBoundaryCrash(
@@ -364,23 +385,26 @@ public sealed class ValidationCoverageRunner
                         probeDiagnostics,
                         topAppFrame,
                         LeaksStackTrace: false,
-                        EscapedUnhandled: true));
+                        EscapedUnhandled: true,
+                        MeshGrpcError: meshGrpcError,
+                        RootExceptionSignature: rootExceptionSignature));
                 }
             }
 
-            if (endpointCrashes.Count > 1)
+            if (endpointCrashes.Count > 0)
             {
-                endpointCrashes = await ApplyBaselineAblationIfNeededAsync(
+                await EvaluateBaselineAndEmitEndpointFindingsAsync(
                         client,
                         hostContext,
                         endpoint,
                         endpointCrashes,
                         ownerEnvelope,
+                        isDevelopment,
+                        reportedCrashKeys,
+                        runtimeFindings,
                         cancellationToken)
                     .ConfigureAwait(false);
             }
-
-            EmitAttributedEndpointFindings(endpoint, endpointCrashes, reportedCrashKeys, runtimeFindings);
 
             // If we have a verified 2xx read-only owner canary and this mutating authenticated endpoint ran,
             // verify the owner session is still alive and proactively recover if it flipped to 401.
@@ -866,61 +890,195 @@ public sealed class ValidationCoverageRunner
         return WhitespaceCollapseRegex.Replace(scrubbed, " ").Trim();
     }
 
-    private async Task<List<ObservedBoundaryCrash>> ApplyBaselineAblationIfNeededAsync(
+    private async Task EvaluateBaselineAndEmitEndpointFindingsAsync(
         HttpClient client,
         ISecurityTestHostContext hostContext,
         MApiSecurityEndpointNode endpoint,
         List<ObservedBoundaryCrash> endpointCrashes,
         SecurityAuthEnvelope? ownerEnvelope,
+        bool isDevelopment,
+        HashSet<string> reportedCrashKeys,
+        List<MSecurityFinding> runtimeFindings,
         CancellationToken cancellationToken)
     {
-        List<ObservedBoundaryCrash> singleBodyCrashes = endpointCrashes
-            .Where(static c => !IsPairwiseMutation(c.Mutation)
-                && string.Equals(c.Mutation.TargetSource, "Body", StringComparison.OrdinalIgnoreCase)
-                && !string.IsNullOrWhiteSpace(c.Mutation.JsonPayload))
-            .ToList();
+        BaselineControlOutcome baseline = await RunBaselineControlProbeAsync(
+                client,
+                hostContext,
+                endpoint,
+                ownerEnvelope,
+                isDevelopment,
+                cancellationToken)
+            .ConfigureAwait(false);
 
-        HashSet<string> distinctSingleBodyFields = singleBodyCrashes
-            .Select(static c => c.Mutation.TargetField)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        if (distinctSingleBodyFields.Count < 2)
+        if (!baseline.FailedWithServerError)
         {
-            return endpointCrashes;
+            // Valid control/baseline request returned < 500 (e.g. 2xx or 4xx): keep normal runtime MSEC003 findings.
+            EmitAttributedEndpointFindings(endpoint, endpointCrashes, reportedCrashKeys, runtimeFindings);
+            return;
         }
 
+        // Valid baseline ALSO returned HTTP 5xx (or threw unhandled).
+        // First check whether a format-sensitive JSON body string field (e.g. Base64 Nonce or GUID UserId)
+        // caused the synthesized baseline body to fail — if safe ablation fixes it, keep normal MSEC003 attributed
+        // to that specific field instead of treating the endpoint as unconditionally broken.
+        if (baseline.BaselineBodyObj is { Count: > 0 } baselineObj
+            && !string.IsNullOrWhiteSpace(baseline.BaselinePayloadJson))
+        {
+            string? isolatedField = await TryIsolateCausalBodyStringFieldAsync(
+                    client,
+                    endpoint,
+                    baseline.RequestUrl,
+                    baselineObj,
+                    baseline.BaselinePayloadJson,
+                    ownerEnvelope,
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            if (isolatedField is not null)
+            {
+                List<ObservedBoundaryCrash> ablated = [];
+                foreach (ObservedBoundaryCrash crash in endpointCrashes)
+                {
+                    if (!MatchesBaselineFailure(crash, baseline))
+                    {
+                        ablated.Add(crash);
+                        continue;
+                    }
+
+                    if (string.Equals(crash.Mutation.TargetField, isolatedField, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ablated.Add(crash with { CausalAttribution = "VerifiedByBaselineAblation" });
+                    }
+                }
+
+                EmitAttributedEndpointFindings(
+                    endpoint,
+                    ablated.Count > 0 ? ablated : endpointCrashes,
+                    reportedCrashKeys,
+                    runtimeFindings);
+                return;
+            }
+        }
+
+        // Partition per-field crashes: a TargetField is purely baseline-shadowed only when EVERY crash
+        // observed on that TargetField shares the valid baseline's root exception signature.
+        // If a TargetField produced a distinct failure signature (not matching baseline), preserve its
+        // distinct MSEC003 finding instead of emitting both MSEC307 and MSEC003 for the same field.
+        HashSet<string> fieldsWithDistinctCrash = new(StringComparer.OrdinalIgnoreCase);
+        foreach (ObservedBoundaryCrash crash in endpointCrashes)
+        {
+            if (!MatchesBaselineFailure(crash, baseline))
+            {
+                fieldsWithDistinctCrash.Add(crash.Mutation.TargetField);
+            }
+        }
+
+        List<ObservedBoundaryCrash> suppressedBaselineCrashes = [];
+        List<ObservedBoundaryCrash> distinctCrashes = [];
+        foreach (ObservedBoundaryCrash crash in endpointCrashes)
+        {
+            if (!fieldsWithDistinctCrash.Contains(crash.Mutation.TargetField)
+                && MatchesBaselineFailure(crash, baseline))
+            {
+                suppressedBaselineCrashes.Add(crash);
+            }
+            else if (!MatchesBaselineFailure(crash, baseline))
+            {
+                distinctCrashes.Add(crash);
+            }
+        }
+
+        if (suppressedBaselineCrashes.Count > 0)
+        {
+            string dedupKey = $"{endpoint.EndpointId}|__BASELINE_ALWAYS_FAILS__";
+            if (reportedCrashKeys.Add(dedupKey))
+            {
+                runtimeFindings.Add(CreateBaselineAlwaysFailsMsec307Finding(endpoint, baseline, suppressedBaselineCrashes));
+            }
+        }
+
+        if (distinctCrashes.Count > 0)
+        {
+            EmitAttributedEndpointFindings(endpoint, distinctCrashes, reportedCrashKeys, runtimeFindings);
+        }
+    }
+
+    private async Task<BaselineControlOutcome> RunBaselineControlProbeAsync(
+        HttpClient client,
+        ISecurityTestHostContext hostContext,
+        MApiSecurityEndpointNode endpoint,
+        SecurityAuthEnvelope? ownerEnvelope,
+        bool isDevelopment,
+        CancellationToken cancellationToken)
+    {
+        string requestUrl = _extractor.BuildBaselineRequestPathAndQuery(endpoint);
         JsonObject? baselineObj = _extractor.BuildBaselinePayload(endpoint);
-        if (baselineObj is null || baselineObj.Count == 0)
-        {
-            return endpointCrashes;
-        }
-
-        string requestUrl = singleBodyCrashes[0].Mutation.RequestPathAndQuery;
+        string? baselinePayload = baselineObj is { Count: > 0 } ? baselineObj.ToJsonString() : null;
         string httpMethod = endpoint.Transport.HttpMethod;
         string baselineProbeId = MiddlewareLifecycleProbe.CreateProbeId();
-        string baselinePayload = baselineObj.ToJsonString();
-
-        string? baselineSignature = null;
-        string? baselineDiagnostics = null;
-        bool baselineCrashed = false;
 
         try
         {
-            using HttpRequestMessage baseReq = new(new HttpMethod(httpMethod), requestUrl)
-            {
-                Content = new StringContent(baselinePayload, Encoding.UTF8, "application/json")
-            };
+            using HttpRequestMessage baseReq = new(new HttpMethod(httpMethod), requestUrl);
             baseReq.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, baselineProbeId);
+            baseReq.Headers.TryAddWithoutValidation("X-Correlation-Id", baselineProbeId);
+            if (baselinePayload is not null)
+            {
+                baseReq.Content = new StringContent(baselinePayload, Encoding.UTF8, "application/json");
+            }
+
             ownerEnvelope?.ApplyTo(baseReq);
+
             using HttpResponseMessage baseResp = await client.SendAsync(baseReq, cancellationToken).ConfigureAwait(false);
             int baseStatus = (int)baseResp.StatusCode;
-            if (baseStatus >= 500)
+            if (baseStatus < 500)
             {
-                baselineCrashed = true;
-                string baseBody = await ReadTruncatedBodyAsync(baseResp, cancellationToken).ConfigureAwait(false);
-                baselineDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, baselineProbeId);
-                baselineSignature = ComputeFailureSignature(baseStatus, exceptionTypeName: null, baseBody, _logger);
+                return new BaselineControlOutcome(
+                    FailedWithServerError: false,
+                    RequestUrl: requestUrl,
+                    BaselineBodyObj: baselineObj,
+                    BaselinePayloadJson: baselinePayload,
+                    ProbeId: baselineProbeId,
+                    StatusSummary: $"HTTP {baseStatus} ({baseResp.StatusCode})",
+                    ResponseSnippet: string.Empty,
+                    FailureSignature: string.Empty,
+                    RootExceptionSignature: string.Empty,
+                    ProbeDiagnostics: null,
+                    TopAppFrame: null,
+                    MeshGrpcError: null,
+                    LeaksStackTrace: false);
             }
+
+            string rawBody = await baseResp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            bool leaksTrace = !isDevelopment && ContainsStackTrace(rawBody);
+            string snippet = Truncate(rawBody, 400);
+            string? probeDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, baselineProbeId);
+            string? topAppFrame = (leaksTrace ? TryExtractTopAppFrameFromBody(rawBody) : null)
+                ?? TryFindProbeTopAppFrame(hostContext, baselineProbeId);
+            string? meshGrpcError = TryExtractMeshGrpcError(hostContext, baselineProbeId);
+            string failureSig = ComputeFailureSignature(baseStatus, exceptionTypeName: null, snippet, _logger);
+            string rootSig = ComputeNormalizedRootExceptionSignature(
+                baseStatus,
+                probeDiagnostics,
+                topAppFrame,
+                meshGrpcError,
+                snippet,
+                _logger);
+
+            return new BaselineControlOutcome(
+                FailedWithServerError: true,
+                RequestUrl: requestUrl,
+                BaselineBodyObj: baselineObj,
+                BaselinePayloadJson: baselinePayload,
+                ProbeId: baselineProbeId,
+                StatusSummary: $"HTTP {baseStatus} ({baseResp.StatusCode})",
+                ResponseSnippet: snippet,
+                FailureSignature: failureSig,
+                RootExceptionSignature: rootSig,
+                ProbeDiagnostics: probeDiagnostics,
+                TopAppFrame: topAppFrame,
+                MeshGrpcError: meshGrpcError,
+                LeaksStackTrace: leaksTrace);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -930,20 +1088,60 @@ public sealed class ValidationCoverageRunner
         {
             _logger.LogDebug(
                 ex,
-                "[ValidationCoverageRunner] Baseline causal check crashed on {EndpointId}: {Message}",
+                "[ValidationCoverageRunner] Valid baseline control probe threw on {EndpointId} ({Url}): {Message}",
                 endpoint.EndpointId,
+                requestUrl,
                 ex.Message);
-            baselineCrashed = true;
-            baselineDiagnostics = $"ServerException={ex.GetType().Name}: {Truncate(ex.Message, 280)}";
-            baselineSignature = ComputeFailureSignature(500, ex.GetType().Name, ex.Message, _logger);
-        }
 
-        if (!baselineCrashed || string.IsNullOrWhiteSpace(baselineSignature))
-        {
-            return endpointCrashes;
-        }
+            string? probeDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, baselineProbeId);
+            if (string.IsNullOrWhiteSpace(probeDiagnostics)
+                || !probeDiagnostics.Contains("ServerException=", StringComparison.OrdinalIgnoreCase))
+            {
+                string exSegment = $"ServerException={ex.GetType().Name}: {Truncate(ex.Message, 280)}";
+                probeDiagnostics = string.IsNullOrWhiteSpace(probeDiagnostics)
+                    ? exSegment
+                    : $"{probeDiagnostics}; {exSegment}";
+            }
 
-        // Baseline itself crashed: isolate single causal string field via generic ablation.
+            string? topAppFrame = TryExtractTopAppFrame(ex)
+                ?? TryFindProbeTopAppFrame(hostContext, baselineProbeId);
+            string? meshGrpcError = TryExtractMeshGrpcError(hostContext, baselineProbeId);
+            string snippet = Truncate(ex.Message, 400);
+            string failureSig = ComputeFailureSignature(500, ex.GetType().Name, ex.Message, _logger);
+            string rootSig = ComputeNormalizedRootExceptionSignature(
+                500,
+                probeDiagnostics,
+                topAppFrame,
+                meshGrpcError,
+                snippet,
+                _logger);
+
+            return new BaselineControlOutcome(
+                FailedWithServerError: true,
+                RequestUrl: requestUrl,
+                BaselineBodyObj: baselineObj,
+                BaselinePayloadJson: baselinePayload,
+                ProbeId: baselineProbeId,
+                StatusSummary: $"Unhandled {ex.GetType().Name} (HTTP 500 equivalent)",
+                ResponseSnippet: snippet,
+                FailureSignature: failureSig,
+                RootExceptionSignature: rootSig,
+                ProbeDiagnostics: probeDiagnostics,
+                TopAppFrame: topAppFrame,
+                MeshGrpcError: meshGrpcError,
+                LeaksStackTrace: false);
+        }
+    }
+
+    private async Task<string?> TryIsolateCausalBodyStringFieldAsync(
+        HttpClient client,
+        MApiSecurityEndpointNode endpoint,
+        string requestUrl,
+        JsonObject baselineObj,
+        string baselinePayload,
+        SecurityAuthEnvelope? ownerEnvelope,
+        CancellationToken cancellationToken)
+    {
         List<string> stringKeys = [];
         foreach (KeyValuePair<string, JsonNode?> kv in baselineObj)
         {
@@ -953,7 +1151,7 @@ public sealed class ValidationCoverageRunner
             }
         }
 
-        string? isolatedField = null;
+        string httpMethod = endpoint.Transport.HttpMethod;
         foreach (string key in stringKeys)
         {
             string currentVal = baselineObj[key]?.ToString() ?? string.Empty;
@@ -983,8 +1181,7 @@ public sealed class ValidationCoverageRunner
                         .ConfigureAwait(false);
                     if ((int)ablationResp.StatusCode < 500)
                     {
-                        isolatedField = ResolveFieldDisplayName(endpoint, key);
-                        break;
+                        return ResolveFieldDisplayName(endpoint, key);
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1002,59 +1199,248 @@ public sealed class ValidationCoverageRunner
                         ex.Message);
                 }
             }
-
-            if (isolatedField is not null)
-            {
-                break;
-            }
         }
 
-        List<ObservedBoundaryCrash> filtered = [];
-        bool addedFallbackBaseline = false;
-        foreach (ObservedBoundaryCrash crash in endpointCrashes)
-        {
-            bool matchesBaseline = string.Equals(crash.FailureSignature, baselineSignature, StringComparison.OrdinalIgnoreCase);
-            if (!matchesBaseline)
-            {
-                filtered.Add(crash);
-                continue;
-            }
-
-            if (isolatedField is not null)
-            {
-                if (string.Equals(crash.Mutation.TargetField, isolatedField, StringComparison.OrdinalIgnoreCase))
-                {
-                    filtered.Add(crash with { CausalAttribution = "VerifiedByBaselineAblation" });
-                }
-
-                continue;
-            }
-
-            if (!addedFallbackBaseline)
-            {
-                addedFallbackBaseline = true;
-                BoundaryMutationCase baselineMutation = new()
-                {
-                    EndpointId = crash.Mutation.EndpointId,
-                    HttpMethod = crash.Mutation.HttpMethod,
-                    RequestPathAndQuery = crash.Mutation.RequestPathAndQuery,
-                    MutationKind = "BaselinePayload",
-                    TargetField = "BaselinePayload",
-                    TargetSource = "Body",
-                    JsonPayload = baselinePayload,
-                    Description = "Unmutated baseline payload triggered HTTP 5xx"
-                };
-                filtered.Add(crash with
-                {
-                    Mutation = baselineMutation,
-                    ProbeDiagnostics = crash.ProbeDiagnostics ?? baselineDiagnostics,
-                    CausalAttribution = "UnmutatedBaselineCrashed"
-                });
-            }
-        }
-
-        return filtered.Count > 0 ? filtered : endpointCrashes;
+        return null;
     }
+
+    private static bool MatchesBaselineFailure(ObservedBoundaryCrash crash, BaselineControlOutcome baseline)
+    {
+        if (!string.IsNullOrWhiteSpace(crash.RootExceptionSignature)
+            && !string.IsNullOrWhiteSpace(baseline.RootExceptionSignature))
+        {
+            return string.Equals(crash.RootExceptionSignature, baseline.RootExceptionSignature, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return string.Equals(crash.FailureSignature, baseline.FailureSignature, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static string ComputeNormalizedRootExceptionSignature(
+        int statusCode,
+        string? probeDiagnostics,
+        string? topAppFrame,
+        string? meshGrpcError,
+        string? responseSnippet,
+        ILogger? logger = null)
+    {
+        string? serverException = ExtractSegmentValue(probeDiagnostics, "ServerException=");
+        if (!string.IsNullOrWhiteSpace(serverException))
+        {
+            string normalizedEx = NormalizeDynamicText(serverException);
+            string coreEx = Truncate(normalizedEx, 180);
+            string framePart = !string.IsNullOrWhiteSpace(topAppFrame)
+                ? $"|FRAME:{topAppFrame.Trim()}"
+                : string.Empty;
+            return $"{statusCode}|ROOTEX:{coreEx}{framePart}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(meshGrpcError))
+        {
+            string normalizedMesh = NormalizeDynamicText(meshGrpcError);
+            return $"{statusCode}|MESH:{Truncate(normalizedMesh, 180)}";
+        }
+
+        return ComputeFailureSignature(statusCode, exceptionTypeName: null, responseSnippet, logger);
+    }
+
+    private static string? ExtractSegmentValue(string? diagnostics, string keyPrefix)
+    {
+        if (string.IsNullOrWhiteSpace(diagnostics))
+        {
+            return null;
+        }
+
+        int idx = diagnostics.IndexOf(keyPrefix, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            return null;
+        }
+
+        string rest = diagnostics[(idx + keyPrefix.Length)..];
+        int sepIdx = rest.IndexOf("; ", StringComparison.Ordinal);
+        return (sepIdx >= 0 ? rest[..sepIdx] : rest).Trim();
+    }
+
+    private static string? TryFindProbeTopAppFrame(ISecurityTestHostContext hostContext, string? probeId)
+    {
+        if (string.IsNullOrWhiteSpace(probeId)
+            || !hostContext.Properties.TryGetValue(MiddlewareLifecycleProbe.MiddlewareObservationsPropertyKey, out object? raw)
+            || raw is not IReadOnlyList<MiddlewareLifecycleObservation> observations)
+        {
+            return null;
+        }
+
+        for (int i = observations.Count - 1; i >= 0; i--)
+        {
+            MiddlewareLifecycleObservation obs = observations[i];
+            if (string.Equals(obs.ProbeId, probeId, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(obs.TopAppFrame))
+            {
+                return obs.TopAppFrame;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? TryExtractMeshGrpcError(ISecurityTestHostContext hostContext, string? correlationId)
+    {
+        if (string.IsNullOrWhiteSpace(correlationId))
+        {
+            return null;
+        }
+
+        SecurityMeshHost? meshHost = hostContext.Services?.GetService<SecurityMeshHost>();
+        if (meshHost is null)
+        {
+            return null;
+        }
+
+        IReadOnlyList<MeshHttpCallRecord> calls = meshHost.GetCallsByCorrelationId(correlationId);
+        foreach (MeshHttpCallRecord call in calls)
+        {
+            bool isGrpcError = !string.IsNullOrWhiteSpace(call.GrpcStatus)
+                && !string.Equals(call.GrpcStatus.Trim(), "0", StringComparison.Ordinal);
+            bool isHttpServerError = call.StatusCode >= 500 || call.StatusCode == 0;
+            if (!isGrpcError && !isHttpServerError && string.IsNullOrWhiteSpace(call.ExceptionSummary))
+            {
+                continue;
+            }
+
+            string path = Uri.TryCreate(call.RequestUri, UriKind.Absolute, out Uri? parsedUri)
+                ? parsedUri.AbsolutePath
+                : call.RequestUri;
+            StringBuilder sb = new();
+            sb.Append(call.TargetService).Append(' ').Append(path)
+                .Append(" (GrpcStatus=").Append(call.GrpcStatus ?? "none")
+                .Append(", HttpStatus=").Append(call.StatusCode.ToString(CultureInfo.InvariantCulture));
+            if (!string.IsNullOrWhiteSpace(call.ExceptionSummary))
+            {
+                sb.Append(", Error=").Append(call.ExceptionSummary.Replace(';', ','));
+            }
+
+            sb.Append(')');
+            return sb.ToString();
+        }
+
+        return null;
+    }
+
+    private static MSecurityFinding CreateBaselineAlwaysFailsMsec307Finding(
+        MApiSecurityEndpointNode endpoint,
+        BaselineControlOutcome baseline,
+        List<ObservedBoundaryCrash> suppressedCrashes)
+    {
+        List<string> suppressedFields = suppressedCrashes
+            .Select(static c => c.Mutation.TargetField)
+            .Where(static f => !string.IsNullOrWhiteSpace(f))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(static f => f, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        string? effectiveDiagnostics = !string.IsNullOrWhiteSpace(baseline.ProbeDiagnostics)
+            ? baseline.ProbeDiagnostics
+            : suppressedCrashes.Select(static c => c.ProbeDiagnostics).FirstOrDefault(static d => !string.IsNullOrWhiteSpace(d));
+        string? effectiveMeshGrpcError = !string.IsNullOrWhiteSpace(baseline.MeshGrpcError)
+            ? baseline.MeshGrpcError
+            : suppressedCrashes.Select(static c => c.MeshGrpcError).FirstOrDefault(static e => !string.IsNullOrWhiteSpace(e));
+        string? effectiveTopAppFrame = !string.IsNullOrWhiteSpace(baseline.TopAppFrame)
+            ? baseline.TopAppFrame
+            : suppressedCrashes.Select(static c => c.TopAppFrame).FirstOrDefault(static f => !string.IsNullOrWhiteSpace(f));
+
+        string combinedDiagnostics = string.IsNullOrWhiteSpace(effectiveDiagnostics)
+            ? baseline.ResponseSnippet
+            : $"{effectiveDiagnostics} {baseline.ResponseSnippet}";
+
+        string? missingObject = null;
+        bool isSchemaGap = !baseline.LeaksStackTrace
+            && RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(baseline.ResponseSnippet, combinedDiagnostics, out missingObject);
+        bool isDownstreamUnavailable = !baseline.LeaksStackTrace
+            && !isSchemaGap
+            && RuntimeFailureClassifier.IsDownstreamUnavailable(500, baseline.ResponseSnippet, combinedDiagnostics);
+
+        string cause = isSchemaGap
+            ? "SchemaProvisioningGap"
+            : isDownstreamUnavailable
+                ? "DownstreamUnavailable"
+                : "ApplicationUnhandledError";
+
+        MSecuritySeverity severity = (isSchemaGap || isDownstreamUnavailable)
+            ? MSecuritySeverity.Info
+            : MSecuritySeverity.Medium;
+
+        List<string> evidenceParts =
+        [
+            $"ProbeId={baseline.ProbeId}",
+            $"Cause={cause}",
+            "BaselineAlwaysFails=True",
+            $"BaselineUrl={baseline.RequestUrl}",
+            $"SuppressedBoundaryFieldCount={suppressedFields.Count}",
+            $"SuppressedBoundaryFields=[{string.Join(",", suppressedFields)}]",
+            $"Failure={baseline.StatusSummary}",
+            $"Detail={baseline.ResponseSnippet}",
+            $"LeakedStackTrace={baseline.LeaksStackTrace}"
+        ];
+
+        if (!string.IsNullOrWhiteSpace(baseline.BaselinePayloadJson))
+        {
+            evidenceParts.Add($"Payload={Truncate(baseline.BaselinePayloadJson, 240)}");
+        }
+
+        if (isSchemaGap)
+        {
+            evidenceParts.Add($"MissingObject={(string.IsNullOrWhiteSpace(missingObject) ? "unknown" : missingObject)}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(effectiveDiagnostics))
+        {
+            evidenceParts.Add(effectiveDiagnostics);
+        }
+
+        if (!string.IsNullOrWhiteSpace(effectiveMeshGrpcError))
+        {
+            evidenceParts.Add($"MeshGrpcError={effectiveMeshGrpcError}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(effectiveTopAppFrame))
+        {
+            evidenceParts.Add($"TopAppFrame={effectiveTopAppFrame}");
+        }
+
+        string message =
+            $"{endpoint.EndpointId} fails on valid baseline input ({baseline.RequestUrl}) with {baseline.StatusSummary} regardless of boundary mutation ({suppressedFields.Count} per-parameter MSEC003 boundary finding(s) suppressed).";
+
+        return new MSecurityFinding
+        {
+            RuleId = MSecurityRuleIds.MSEC307,
+            Severity = severity,
+            OwaspApiCategory = "API8:2023",
+            OwaspTop10Category = "A10:2025",
+            CweId = baseline.LeaksStackTrace ? "CWE-209" : "CWE-755",
+            EndpointId = endpoint.EndpointId,
+            LocationType = endpoint.Transport.ControllerTypeName,
+            LocationMember = endpoint.Transport.ActionMethodName ?? "BaselineControl",
+            Message = message,
+            Evidence = string.Join("; ", evidenceParts),
+            IsRuntimeFinding = true,
+            IsSuppressedByBaseline = false
+        };
+    }
+
+    private sealed record BaselineControlOutcome(
+        bool FailedWithServerError,
+        string RequestUrl,
+        JsonObject? BaselineBodyObj,
+        string? BaselinePayloadJson,
+        string ProbeId,
+        string StatusSummary,
+        string ResponseSnippet,
+        string FailureSignature,
+        string RootExceptionSignature,
+        string? ProbeDiagnostics,
+        string? TopAppFrame,
+        string? MeshGrpcError,
+        bool LeaksStackTrace);
 
     private static string ResolveFieldDisplayName(MApiSecurityEndpointNode endpoint, string jsonKey)
     {
@@ -1073,7 +1459,9 @@ public sealed class ValidationCoverageRunner
         string? TopAppFrame,
         bool LeaksStackTrace,
         bool EscapedUnhandled,
-        string? CausalAttribution = null);
+        string? CausalAttribution = null,
+        string? MeshGrpcError = null,
+        string? RootExceptionSignature = null);
 
     private static HttpRequestMessage BuildHttpRequest(
         BoundaryMutationCase mutation,
@@ -1083,6 +1471,7 @@ public sealed class ValidationCoverageRunner
         HttpMethod method = new(mutation.HttpMethod);
         HttpRequestMessage request = new(method, mutation.RequestPathAndQuery);
         request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
+        request.Headers.TryAddWithoutValidation("X-Correlation-Id", probeId);
         if (mutation.JsonPayload is not null)
         {
             string effectivePayload = RefreshPlaceholderCreateIdIfNeeded(mutation);
@@ -1154,12 +1543,6 @@ public sealed class ValidationCoverageRunner
                 client.DefaultRequestHeaders.TryAddWithoutValidation(key, value);
             }
         }
-    }
-
-    private static async Task<string> ReadTruncatedBodyAsync(HttpResponseMessage response, CancellationToken ct)
-    {
-        string raw = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        return Truncate(raw, 400);
     }
 
     private static MSecurityFinding CreateRuntimeFinding(

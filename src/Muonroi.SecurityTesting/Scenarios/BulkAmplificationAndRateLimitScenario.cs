@@ -1,4 +1,5 @@
 using System.Collections;
+using Muonroi.SecurityTesting.Mesh;
 
 namespace Muonroi.SecurityTesting.Scenarios;
 
@@ -99,13 +100,25 @@ public sealed class BulkAmplificationAndRateLimitScenario : ISecurityAttackScena
                 continue;
             }
 
+            string correlationId = $"msec205-{Guid.NewGuid():N}"[..20];
+            if (!request.Headers.Contains("X-Correlation-Id"))
+            {
+                request.Headers.TryAddWithoutValidation("X-Correlation-Id", correlationId);
+            }
+
             probesExecuted++;
+            SecurityMeshHost? meshHost = context.HostContext.Services.GetService<SecurityMeshHost>();
+            int? ownerBaselineStatus = TryGetOwnerBaselineStatus(context.HostContext, endpoint.EndpointId);
 
             try
             {
                 using HttpResponseMessage response = await context.Client
                     .SendAsync(request, cancellationToken)
                     .ConfigureAwait(false);
+
+                IReadOnlyList<MeshHttpCallRecord> peerCalls = meshHost?.GetCallsByCorrelationId(correlationId) ?? [];
+                int peerCallCount = peerCalls.Count;
+                string? topPeerMethod = ResolveTopPeerMethod(peerCalls);
 
                 int statusCode = (int)response.StatusCode;
                 if (statusCode is >= 200 and <= 299)
@@ -115,18 +128,44 @@ public sealed class BulkAmplificationAndRateLimitScenario : ISecurityAttackScena
                         .ConfigureAwait(false);
                     string snippet = body.Length <= 200 ? body : body[..200] + "...";
 
+                    BatchResponseAnalysis analysis = AnalyzeBatchResponse(body, logger);
+                    bool ownerBaselineFailed = ownerBaselineStatus is >= 400 and <= 499;
+                    bool allPeerCallsFailed = peerCallCount > 0 && peerCalls.All(IsFailedPeerCall);
+                    MSecuritySeverity severity = CalibrateSeverity(
+                        analysis,
+                        ownerBaselineFailed,
+                        peerCallCount,
+                        allPeerCallsFailed);
+
+                    string evidence = BuildEvidence(
+                        probeUrl,
+                        _itemCount,
+                        $"HTTP {statusCode} ({response.StatusCode})",
+                        peerCallCount,
+                        topPeerMethod,
+                        analysis,
+                        ownerBaselineStatus,
+                        snippet);
+
+                    string message = severity == MSecuritySeverity.Medium
+                        ? $"Batch/bulk endpoint '{endpoint.EndpointId}' accepted an unbounded {_itemCount}-item payload with HTTP {statusCode} ({response.StatusCode}) without verified batch persistence (PeerCallCount={peerCallCount}"
+                          + (analysis.SuccessCount.HasValue ? $", SuccessCount={analysis.SuccessCount.Value}" : string.Empty)
+                          + (analysis.IsErrorEnvelope ? ", IsErrorEnvelope=True" : string.Empty)
+                          + "). Enforce an explicit maximum batch item limit to prevent downstream amplification."
+                        : $"Batch/bulk endpoint '{endpoint.EndpointId}' accepted an unbounded {_itemCount}-item payload with HTTP {statusCode} ({response.StatusCode}). Enforce an explicit maximum batch item limit.";
+
                     findings.Add(new MSecurityFinding
                     {
                         RuleId = MSecurityRuleIds.MSEC205,
-                        Severity = MSecuritySeverity.High,
+                        Severity = severity,
                         OwaspApiCategory = "API4:2023",
                         OwaspTop10Category = "A04:2025",
                         CweId = "CWE-770",
                         EndpointId = endpoint.EndpointId,
                         LocationType = endpoint.Transport.ControllerTypeName ?? nameof(BulkAmplificationAndRateLimitScenario),
                         LocationMember = endpoint.Transport.ActionMethodName ?? Name,
-                        Message = $"Batch/bulk endpoint '{endpoint.EndpointId}' accepted an unbounded {_itemCount}-item payload with HTTP {statusCode} ({response.StatusCode}). Enforce an explicit maximum batch item limit.",
-                        Evidence = $"ProbeUrl={probeUrl}; ItemCount={_itemCount}; Status=HTTP {statusCode} ({response.StatusCode}); Body={snippet}",
+                        Message = message,
+                        Evidence = evidence,
                         IsRuntimeFinding = true,
                         IsSuppressedByBaseline = false
                     });
@@ -137,6 +176,17 @@ public sealed class BulkAmplificationAndRateLimitScenario : ISecurityAttackScena
                         .ReadAsStringAsync(cancellationToken)
                         .ConfigureAwait(false);
                     string snippet = body.Length <= 200 ? body : body[..200] + "...";
+                    BatchResponseAnalysis analysis = AnalyzeBatchResponse(body, logger);
+
+                    string evidence = BuildEvidence(
+                        probeUrl,
+                        _itemCount,
+                        $"HTTP {statusCode} ({response.StatusCode})",
+                        peerCallCount,
+                        topPeerMethod,
+                        analysis,
+                        ownerBaselineStatus,
+                        snippet);
 
                     findings.Add(new MSecurityFinding
                     {
@@ -149,7 +199,7 @@ public sealed class BulkAmplificationAndRateLimitScenario : ISecurityAttackScena
                         LocationType = endpoint.Transport.ControllerTypeName ?? nameof(BulkAmplificationAndRateLimitScenario),
                         LocationMember = endpoint.Transport.ActionMethodName ?? Name,
                         Message = $"Batch/bulk endpoint '{endpoint.EndpointId}' crashed with HTTP {statusCode} ({response.StatusCode}) under a {_itemCount}-item bulk amplification payload.",
-                        Evidence = $"ProbeUrl={probeUrl}; ItemCount={_itemCount}; Status=HTTP {statusCode} ({response.StatusCode}); Body={snippet}",
+                        Evidence = evidence,
                         IsRuntimeFinding = true,
                         IsSuppressedByBaseline = false
                     });
@@ -161,6 +211,10 @@ public sealed class BulkAmplificationAndRateLimitScenario : ISecurityAttackScena
             }
             catch (Exception ex)
             {
+                IReadOnlyList<MeshHttpCallRecord> peerCalls = meshHost?.GetCallsByCorrelationId(correlationId) ?? [];
+                int peerCallCount = peerCalls.Count;
+                string? topPeerMethod = ResolveTopPeerMethod(peerCalls);
+
                 logger.LogWarning(
                     ex,
                     "[BulkAmplificationAndRateLimitScenario] Bulk amplification probe threw {ExceptionType} on {EndpointId} ({ProbeUrl}): {Message}",
@@ -168,6 +222,19 @@ public sealed class BulkAmplificationAndRateLimitScenario : ISecurityAttackScena
                     endpoint.EndpointId,
                     probeUrl,
                     ex.Message);
+
+                List<string> exEvidence =
+                [
+                    $"ProbeUrl={probeUrl}",
+                    $"ItemCount={_itemCount}",
+                    $"PeerCallCount={peerCallCount}"
+                ];
+                if (peerCallCount > 0 && !string.IsNullOrWhiteSpace(topPeerMethod))
+                {
+                    exEvidence.Add($"TopPeerMethod={topPeerMethod}");
+                }
+
+                exEvidence.Add($"Exception={ex.GetType().Name}: {ex.Message}");
 
                 findings.Add(new MSecurityFinding
                 {
@@ -180,7 +247,7 @@ public sealed class BulkAmplificationAndRateLimitScenario : ISecurityAttackScena
                     LocationType = endpoint.Transport.ControllerTypeName ?? nameof(BulkAmplificationAndRateLimitScenario),
                     LocationMember = endpoint.Transport.ActionMethodName ?? Name,
                     Message = $"Batch/bulk endpoint '{endpoint.EndpointId}' threw unhandled {ex.GetType().Name} under a {_itemCount}-item bulk amplification payload.",
-                    Evidence = $"ProbeUrl={probeUrl}; ItemCount={_itemCount}; Exception={ex.GetType().Name}: {ex.Message}",
+                    Evidence = string.Join("; ", exEvidence),
                     IsRuntimeFinding = true,
                     IsSuppressedByBaseline = false
                 });
@@ -192,6 +259,289 @@ public sealed class BulkAmplificationAndRateLimitScenario : ISecurityAttackScena
             Findings = findings,
             ProbesExecuted = probesExecuted
         };
+    }
+
+    internal readonly record struct BatchResponseAnalysis(
+        int? SuccessCount,
+        int? FailedCount,
+        int? TotalRecords,
+        bool IsErrorEnvelope);
+
+    internal static BatchResponseAnalysis AnalyzeBatchResponse(string? body, ILogger? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return default;
+        }
+
+        string trimmed = body.TrimStart();
+        if (!trimmed.StartsWith('{'))
+        {
+            return default;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return default;
+            }
+
+            JsonElement root = doc.RootElement;
+            JsonElement? dataObj = TryGetObjectPropertyIgnoreCase(root, "data");
+
+            bool isErrorEnvelope = HasFalseBooleanFlag(root)
+                || (dataObj.HasValue && HasFalseBooleanFlag(dataObj.Value));
+
+            int? successCount = ExtractSuccessCount(dataObj) ?? ExtractSuccessCount(root);
+            int? failedCount = TryGetIntPropertyIgnoreCase(dataObj, "failedCount")
+                ?? TryGetIntPropertyIgnoreCase(dataObj, "errorCount")
+                ?? TryGetIntPropertyIgnoreCase(root, "failedCount")
+                ?? TryGetIntPropertyIgnoreCase(root, "errorCount");
+            int? totalRecords = TryGetIntPropertyIgnoreCase(dataObj, "totalRecords")
+                ?? TryGetIntPropertyIgnoreCase(dataObj, "totalCount")
+                ?? TryGetIntPropertyIgnoreCase(dataObj, "total")
+                ?? TryGetIntPropertyIgnoreCase(root, "totalRecords")
+                ?? TryGetIntPropertyIgnoreCase(root, "totalCount")
+                ?? TryGetIntPropertyIgnoreCase(root, "total");
+
+            return new BatchResponseAnalysis(successCount, failedCount, totalRecords, isErrorEnvelope);
+        }
+        catch (JsonException ex)
+        {
+            logger?.LogDebug(
+                ex,
+                "[BulkAmplificationAndRateLimitScenario] Could not parse batch response JSON for severity calibration: {Message}",
+                ex.Message);
+            return default;
+        }
+    }
+
+    internal static MSecuritySeverity CalibrateSeverity(
+        BatchResponseAnalysis analysis,
+        bool ownerBaselineFailed,
+        int peerCallCount,
+        bool allPeerCallsFailed)
+    {
+        if (analysis.SuccessCount is > 0 && !analysis.IsErrorEnvelope)
+        {
+            return MSecuritySeverity.High;
+        }
+
+        bool zeroSuccessWithWork = analysis.SuccessCount == 0
+            && (analysis.FailedCount is > 0
+                || analysis.TotalRecords is > 0
+                || analysis.IsErrorEnvelope
+                || peerCallCount > 0);
+
+        if (zeroSuccessWithWork || analysis.IsErrorEnvelope || ownerBaselineFailed || allPeerCallsFailed)
+        {
+            return MSecuritySeverity.Medium;
+        }
+
+        return MSecuritySeverity.High;
+    }
+
+    internal static string? ResolveTopPeerMethod(IReadOnlyList<MeshHttpCallRecord> peerCalls)
+    {
+        if (peerCalls.Count == 0)
+        {
+            return null;
+        }
+
+        Dictionary<string, int> counts = new(StringComparer.OrdinalIgnoreCase);
+        foreach (MeshHttpCallRecord call in peerCalls)
+        {
+            string label = FormatPeerCallMethodLabel(call);
+            counts[label] = counts.TryGetValue(label, out int existing) ? existing + 1 : 1;
+        }
+
+        return counts
+            .OrderByDescending(static kv => kv.Value)
+            .ThenBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(static kv => kv.Key)
+            .FirstOrDefault();
+    }
+
+    private static string FormatPeerCallMethodLabel(MeshHttpCallRecord call)
+    {
+        string path = Uri.TryCreate(call.RequestUri, UriKind.Absolute, out Uri? parsed)
+            ? parsed.AbsolutePath
+            : call.RequestUri;
+
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            path = call.RequestUri;
+        }
+
+        return !string.IsNullOrWhiteSpace(call.GrpcStatus)
+            ? path
+            : $"{call.Method} {path}";
+    }
+
+    private static bool IsFailedPeerCall(MeshHttpCallRecord call)
+    {
+        if (!string.IsNullOrWhiteSpace(call.GrpcStatus))
+        {
+            return !string.Equals(call.GrpcStatus.Trim(), "0", StringComparison.Ordinal);
+        }
+
+        return call.StatusCode == 0 || call.StatusCode >= 400 || !string.IsNullOrWhiteSpace(call.ExceptionSummary);
+    }
+
+    private static string BuildEvidence(
+        string probeUrl,
+        int itemCount,
+        string statusText,
+        int peerCallCount,
+        string? topPeerMethod,
+        BatchResponseAnalysis analysis,
+        int? ownerBaselineStatus,
+        string snippet)
+    {
+        List<string> parts =
+        [
+            $"ProbeUrl={probeUrl}",
+            $"ItemCount={itemCount}",
+            $"Status={statusText}",
+            $"PeerCallCount={peerCallCount}"
+        ];
+
+        if (peerCallCount > 0 && !string.IsNullOrWhiteSpace(topPeerMethod))
+        {
+            parts.Add($"TopPeerMethod={topPeerMethod}");
+        }
+
+        if (analysis.SuccessCount.HasValue)
+        {
+            parts.Add($"SuccessCount={analysis.SuccessCount.Value}");
+        }
+
+        if (analysis.FailedCount.HasValue)
+        {
+            parts.Add($"FailedCount={analysis.FailedCount.Value}");
+        }
+
+        if (analysis.TotalRecords.HasValue)
+        {
+            parts.Add($"TotalRecords={analysis.TotalRecords.Value}");
+        }
+
+        if (analysis.IsErrorEnvelope)
+        {
+            parts.Add("IsErrorEnvelope=True");
+        }
+
+        if (ownerBaselineStatus.HasValue)
+        {
+            parts.Add($"OwnerBaselineStatus={ownerBaselineStatus.Value}");
+        }
+
+        parts.Add($"Body={snippet}");
+        return string.Join("; ", parts);
+    }
+
+    private static int? TryGetOwnerBaselineStatus(ISecurityTestHostContext hostContext, string endpointId)
+    {
+        if (string.IsNullOrWhiteSpace(endpointId))
+        {
+            return null;
+        }
+
+        string[] candidateKeys = ["OwnerBaselineStatusByEndpoint", "OwnerBaselineStatuses"];
+        foreach (string key in candidateKeys)
+        {
+            if (hostContext.Properties.TryGetValue(key, out object? raw))
+            {
+                if (raw is IReadOnlyDictionary<string, int> roDict && roDict.TryGetValue(endpointId, out int status))
+                {
+                    return status;
+                }
+
+                if (raw is IDictionary<string, int> dict && dict.TryGetValue(endpointId, out int dictStatus))
+                {
+                    return dictStatus;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static JsonElement? TryGetObjectPropertyIgnoreCase(JsonElement obj, string propertyName)
+    {
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, propertyName, StringComparison.OrdinalIgnoreCase)
+                && prop.Value.ValueKind == JsonValueKind.Object)
+            {
+                return prop.Value;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool HasFalseBooleanFlag(JsonElement obj)
+    {
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            if (prop.Value.ValueKind == JsonValueKind.False
+                && (string.Equals(prop.Name, "isSuccess", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "success", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "succeeded", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "ok", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static int? ExtractSuccessCount(JsonElement? obj)
+    {
+        if (!obj.HasValue)
+        {
+            return null;
+        }
+
+        int? direct = TryGetIntPropertyIgnoreCase(obj, "successCount")
+            ?? TryGetIntPropertyIgnoreCase(obj, "succeeded");
+        if (direct.HasValue)
+        {
+            return direct.Value;
+        }
+
+        int? inserted = TryGetIntPropertyIgnoreCase(obj, "insertedCount");
+        int? updated = TryGetIntPropertyIgnoreCase(obj, "updatedCount");
+        if (inserted.HasValue || updated.HasValue)
+        {
+            return (inserted ?? 0) + (updated ?? 0);
+        }
+
+        return TryGetIntPropertyIgnoreCase(obj, "processedCount");
+    }
+
+    private static int? TryGetIntPropertyIgnoreCase(JsonElement? obj, string propertyName)
+    {
+        if (!obj.HasValue || obj.Value.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        foreach (JsonProperty prop in obj.Value.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, propertyName, StringComparison.OrdinalIgnoreCase)
+                && prop.Value.ValueKind == JsonValueKind.Number
+                && prop.Value.TryGetInt32(out int intVal))
+            {
+                return intVal;
+            }
+        }
+
+        return null;
     }
 
     internal static bool IsBatchEndpointCandidate(MApiSecurityEndpointNode endpoint)

@@ -27,6 +27,11 @@ namespace Muonroi.SecurityTesting.Mesh;
 /// <param name="PeerSqlWriteCount">Number of substantive (non-infrastructure) SQL write commands (<c>INSERT</c>/<c>UPDATE</c>/<c>DELETE</c>/<c>MERGE</c>/<c>REPLACE</c>) executed by the target peer service during this hop.</param>
 /// <param name="PeerSqlWriteTables">Optional distinct ordered list of substantive table names mutated by the target peer service during this hop, or <see langword="null"/> when no substantive writes occurred.</param>
 /// <param name="PeerSqlReferencedIds">Optional distinct sanitized entity identifier values (GUIDs or positive ID parameters, never secrets) referenced by non-infrastructure SQL commands executed by the target peer service during this hop, or <see langword="null"/> when SQL parameter capture was unavailable.</param>
+/// <param name="PeerSqlInsertCount">Number of substantive (non-infrastructure) SQL <c>INSERT</c>/<c>REPLACE</c> commands executed by the target peer service during this hop.</param>
+/// <param name="PeerSqlUpdateCount">Number of substantive (non-infrastructure) SQL <c>UPDATE</c> commands executed by the target peer service during this hop.</param>
+/// <param name="PeerSqlDeleteCount">Number of substantive (non-infrastructure) SQL <c>DELETE</c>/<c>MERGE</c> commands executed by the target peer service during this hop.</param>
+/// <param name="PeerSqlMutationReferencedIds">Optional distinct sanitized entity identifier values referenced specifically in substantive <c>UPDATE</c>/<c>DELETE</c>/<c>MERGE</c> statements (excluding <c>SELECT</c> reads and pure <c>INSERT</c> statements), or <see langword="null"/> when SQL capture was unavailable.</param>
+/// <param name="PeerSqlInsertReferencedIds">Optional distinct sanitized entity identifier values referenced specifically in substantive <c>INSERT</c>/<c>REPLACE</c> statements, or <see langword="null"/> when SQL capture was unavailable.</param>
 public sealed record MeshHttpCallRecord(
     string SourceService,
     string TargetService,
@@ -44,7 +49,12 @@ public sealed record MeshHttpCallRecord(
     int PeerSqlReadCount = 0,
     int PeerSqlWriteCount = 0,
     IReadOnlyList<string>? PeerSqlWriteTables = null,
-    IReadOnlyList<string>? PeerSqlReferencedIds = null);
+    IReadOnlyList<string>? PeerSqlReferencedIds = null,
+    int PeerSqlInsertCount = 0,
+    int PeerSqlUpdateCount = 0,
+    int PeerSqlDeleteCount = 0,
+    IReadOnlyList<string>? PeerSqlMutationReferencedIds = null,
+    IReadOnlyList<string>? PeerSqlInsertReferencedIds = null);
 
 /// <summary>
 /// Represents an integration or domain event envelope routed through <see cref="InMemoryMeshEventBridge"/>.
@@ -334,6 +344,31 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
             }
 
             return matches;
+        }
+    }
+
+    /// <summary>
+    /// Gets a thread-safe snapshot mapping logical service names to their root <see cref="IServiceProvider"/>
+    /// for all services that have been started/cached in this mesh, enabling gateway audits to inspect peer
+    /// <c>DbContext</c> instances when verifying or discovering seeded entities.
+    /// </summary>
+    public IReadOnlyDictionary<string, IServiceProvider> PeerServiceProviders
+    {
+        get
+        {
+            Dictionary<string, IServiceProvider> snapshot = new(StringComparer.OrdinalIgnoreCase);
+            lock (_sync)
+            {
+                foreach ((string name, IMeshServiceHost host) in _services)
+                {
+                    if (host.TryGetStartedServices() is { } startedServices)
+                    {
+                        snapshot[name] = startedServices;
+                    }
+                }
+            }
+
+            return snapshot;
         }
     }
 
@@ -982,8 +1017,7 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 .ConfigureAwait(false);
 
             sw.Stop();
-            (int peerSqlReadCount, int peerSqlWriteCount, IReadOnlyList<string>? peerSqlWriteTables, IReadOnlyList<string>? peerSqlReferencedIds) =
-                SummarizePeerSqlCommands(capturedPeerSql);
+            ScopedSqlCommandSummary peerSqlSummary = SummarizePeerSqlCommands(capturedPeerSql);
 
             string? grpcStatus = TryExtractResponseHeaderValue(bufferedResponse, "grpc-status");
             string effectiveCorrelationId = TryExtractHeaderValue(outboundRequest, "X-Correlation-Id")
@@ -1007,10 +1041,15 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 IsVirtualized: false,
                 ExceptionSummary: null,
                 ElapsedMs: sw.ElapsedMilliseconds,
-                PeerSqlReadCount: peerSqlReadCount,
-                PeerSqlWriteCount: peerSqlWriteCount,
-                PeerSqlWriteTables: peerSqlWriteTables,
-                PeerSqlReferencedIds: peerSqlReferencedIds);
+                PeerSqlReadCount: peerSqlSummary.ReadCount,
+                PeerSqlWriteCount: peerSqlSummary.WriteCount,
+                PeerSqlWriteTables: peerSqlSummary.WriteTables,
+                PeerSqlReferencedIds: peerSqlSummary.ReferencedIds,
+                PeerSqlInsertCount: peerSqlSummary.InsertCount,
+                PeerSqlUpdateCount: peerSqlSummary.UpdateCount,
+                PeerSqlDeleteCount: peerSqlSummary.DeleteCount,
+                PeerSqlMutationReferencedIds: peerSqlSummary.MutationReferencedIds,
+                PeerSqlInsertReferencedIds: peerSqlSummary.InsertReferencedIds);
 
             lock (_sync)
             {
@@ -1022,8 +1061,7 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         catch (Exception ex)
         {
             sw.Stop();
-            (int peerSqlReadCount, int peerSqlWriteCount, IReadOnlyList<string>? peerSqlWriteTables, IReadOnlyList<string>? peerSqlReferencedIds) =
-                SummarizePeerSqlCommands(capturedPeerSql);
+            ScopedSqlCommandSummary peerSqlSummary = SummarizePeerSqlCommands(capturedPeerSql);
 
             string exceptionSummary = $"{ex.GetType().Name}: {Truncate(ex.Message, 200)}";
             _logger.LogWarning(
@@ -1051,10 +1089,15 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 IsVirtualized: false,
                 ExceptionSummary: exceptionSummary,
                 ElapsedMs: sw.ElapsedMilliseconds,
-                PeerSqlReadCount: peerSqlReadCount,
-                PeerSqlWriteCount: peerSqlWriteCount,
-                PeerSqlWriteTables: peerSqlWriteTables,
-                PeerSqlReferencedIds: peerSqlReferencedIds);
+                PeerSqlReadCount: peerSqlSummary.ReadCount,
+                PeerSqlWriteCount: peerSqlSummary.WriteCount,
+                PeerSqlWriteTables: peerSqlSummary.WriteTables,
+                PeerSqlReferencedIds: peerSqlSummary.ReferencedIds,
+                PeerSqlInsertCount: peerSqlSummary.InsertCount,
+                PeerSqlUpdateCount: peerSqlSummary.UpdateCount,
+                PeerSqlDeleteCount: peerSqlSummary.DeleteCount,
+                PeerSqlMutationReferencedIds: peerSqlSummary.MutationReferencedIds,
+                PeerSqlInsertReferencedIds: peerSqlSummary.InsertReferencedIds);
 
             lock (_sync)
             {
@@ -1207,67 +1250,13 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         return peerTask;
     }
 
-    private static (int ReadCount, int WriteCount, IReadOnlyList<string>? WriteTables, IReadOnlyList<string>? ReferencedIds) SummarizePeerSqlCommands(
+    private static ScopedSqlCommandSummary SummarizePeerSqlCommands(
         IReadOnlyList<ObservedSqlCommand> commands)
     {
-        if (commands.Count == 0)
-        {
-            return (0, 0, null, null);
-        }
-
-        const int maxReferencedIdsPerHop = 64;
-        int readCount = 0;
-        int writeCount = 0;
-        List<string> writeTables = [];
-        HashSet<string> seenWriteTables = new(StringComparer.OrdinalIgnoreCase);
-        List<string> referencedIds = [];
-        HashSet<string> seenReferencedIds = new(StringComparer.OrdinalIgnoreCase);
-
-        foreach (ObservedSqlCommand cmd in commands)
-        {
-            bool isPassiveTable = IsPassiveInfrastructureTable(cmd.TableName);
-
-            if (string.Equals(cmd.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
-            {
-                readCount++;
-            }
-            else if (ScopedEfSqlAuditListener.IsWriteOperation(cmd.Operation) && !isPassiveTable)
-            {
-                writeCount++;
-                if (!string.IsNullOrWhiteSpace(cmd.TableName) && seenWriteTables.Add(cmd.TableName))
-                {
-                    writeTables.Add(cmd.TableName);
-                }
-            }
-
-            if (!isPassiveTable && cmd.ReferencedIdValues is { Count: > 0 })
-            {
-                foreach (string idVal in cmd.ReferencedIdValues)
-                {
-                    if (referencedIds.Count >= maxReferencedIdsPerHop)
-                    {
-                        break;
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(idVal) && seenReferencedIds.Add(idVal))
-                    {
-                        referencedIds.Add(idVal);
-                    }
-                }
-            }
-        }
-
-        IReadOnlyList<string> effectiveReferencedIds = referencedIds.Count > 0
-            ? referencedIds
-            : Array.Empty<string>();
-
-        if (writeTables.Count == 0)
-        {
-            return (readCount, writeCount, null, effectiveReferencedIds);
-        }
-
-        writeTables.Sort(StringComparer.OrdinalIgnoreCase);
-        return (readCount, writeCount, writeTables, effectiveReferencedIds);
+        return ScopedEfSqlAuditListener.SummarizeCommands(
+            commands,
+            IsPassiveInfrastructureTable,
+            maxReferencedIds: 64);
     }
 
     internal static bool IsPassiveInfrastructureTable(string? tableName)
@@ -1648,6 +1637,8 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
 
         IServiceProvider Services { get; }
 
+        IServiceProvider? TryGetStartedServices();
+
         HttpClient CreateClient();
 
         Task EnsureWarmedUpAsync(CancellationToken cancellationToken);
@@ -1666,14 +1657,40 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
     {
         private readonly SemaphoreSlim _warmupLock = new(1, 1);
         private readonly SemaphoreSlim _seedLock = new(1, 1);
+        private IServiceProvider? _cachedServices;
         private bool _warmedUp;
         private bool _seeded;
 
         public Uri BaseAddress => factory.ClientOptions.BaseAddress;
 
-        public IServiceProvider Services => factory.Services;
+        public IServiceProvider Services
+        {
+            get
+            {
+                IServiceProvider? cached = Volatile.Read(ref _cachedServices);
+                if (cached is not null)
+                {
+                    return cached;
+                }
 
-        public HttpClient CreateClient() => factory.CreateSecurityClient();
+                IServiceProvider started = factory.Services;
+                Volatile.Write(ref _cachedServices, started);
+                return started;
+            }
+        }
+
+        public IServiceProvider? TryGetStartedServices() => Volatile.Read(ref _cachedServices);
+
+        public HttpClient CreateClient()
+        {
+            HttpClient client = factory.CreateSecurityClient();
+            if (Volatile.Read(ref _cachedServices) is null)
+            {
+                Volatile.Write(ref _cachedServices, factory.Services);
+            }
+
+            return client;
+        }
 
         public async Task EnsureWarmedUpAsync(CancellationToken cancellationToken)
         {
@@ -1691,7 +1708,7 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 }
 
                 // 1. Force eager peer host startup (Testcontainer, migrations, IHostedService bootstrappers, health preflight).
-                _ = factory.Services;
+                _ = Services;
 
                 // 2. Issue a lightweight warm-up request directly against TestServer (not recorded in MeshCrossServiceCalls)
                 //    so ASP.NET Core routing, middleware, DI singletons, and TestServer pipeline are hot before the entry
@@ -1748,7 +1765,7 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
 
                 try
                 {
-                    await seedPeerAsync(factory.Services, cancellationToken).ConfigureAwait(false);
+                    await seedPeerAsync(Services, cancellationToken).ConfigureAwait(false);
                     _seeded = true;
                 }
                 catch (Exception ex)
@@ -1773,7 +1790,7 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
             factory.SecurityOptions.AutoVirtualizeExternalDependencies = true;
             factory.SecurityOptions.AutoVirtualizeGrpcDownstreams = true;
 
-            SecurityAuditOrchestrator orchestrator = factory.Services.GetService<SecurityAuditOrchestrator>()
+            SecurityAuditOrchestrator orchestrator = Services.GetService<SecurityAuditOrchestrator>()
                 ?? new SecurityAuditOrchestrator();
 
             return orchestrator.RunAuditAsync(factory, factory.SecurityOptions, cancellationToken);

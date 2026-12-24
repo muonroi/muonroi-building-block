@@ -42,6 +42,19 @@ public sealed class FluentValidationBoundaryExtractor
     private static readonly Regex RouteTokenRegex = new(@"\{([^}]+)\}", RegexOptions.Compiled);
 
     /// <summary>
+    /// Builds a valid baseline request path and query string (materializing route parameters and valid pagination /
+    /// required query parameters) for <paramref name="endpoint"/>.
+    /// </summary>
+    internal string BuildBaselineRequestPathAndQuery(MApiSecurityEndpointNode endpoint)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+
+        string basePath = MaterializeRouteTemplate(endpoint.Transport.RouteTemplate, endpoint.Transport.Parameters);
+        Dictionary<string, string> baselineQuery = BuildBaselineQueryParameters(endpoint.Transport.Parameters);
+        return AppendQueryString(basePath, baselineQuery);
+    }
+
+    /// <summary>
     /// Builds a valid baseline JSON object satisfying all known field and database column constraints on <paramref name="endpoint"/>.
     /// </summary>
     /// <param name="endpoint">The target endpoint security node.</param>

@@ -163,4 +163,13 @@ public sealed class EnterpriseSecurityAuditOptions
     /// Merged with <see cref="SecurityOwnerBaselineTelemetry.OwnerBaselinePayloadOverridesPropertyKey"/> when both are configured.
     /// </summary>
     public Dictionary<string, string> OwnerBaselinePayloadOverrides { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Gets optional typed disposable Tenant-A entity identifiers keyed by resource family
+    /// (for example <c>"admin-role"</c>, <c>"eport-role"</c>, <c>"admin-module"</c>, <c>"article-version"</c>,
+    /// <c>"customer"</c>, <c>"user"</c>). Used by payload synthesis, BOLA targeting, and privilege-escalation
+    /// probes to populate route and body identifier fields with valid type-matched entities without
+    /// substituting unrelated resource IDs.
+    /// </summary>
+    public Dictionary<string, IReadOnlyList<string>> SeededResourceIds { get; } = new(StringComparer.OrdinalIgnoreCase);
 }
