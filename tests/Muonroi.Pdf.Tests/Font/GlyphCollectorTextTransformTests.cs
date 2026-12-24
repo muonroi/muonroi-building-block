@@ -130,86 +130,9 @@ public sealed class GlyphCollectorTextTransformTests
         Encoding.Latin1.GetString(pdfBytes, 0, Math.Min(pdfBytes.Length, 8))
             .Should().StartWith("%PDF-");
 
-        // Decompress all FlateDecode streams and search for the uppercase diacritic U+1EBE (Ế).
-        // The ToUnicode CMap emits entries as <GGGG> <CCCC> pairs; the codepoint hex must appear.
-        string cmaps = ExtractAndDecompressPdfStreams(pdfBytes);
-
-        bool hasUppercaseDiacritic = cmaps.Contains("1EBE", StringComparison.OrdinalIgnoreCase);
-        hasUppercaseDiacritic.Should().BeTrue(
-            because: "U+1EBE Ế must be in the font subset cmap when text-transform:uppercase is applied (G22)");
-    }
-
-    // ── Stream decompression helper (same approach as VietnameseDiacriticTests) ─────────────────
-
-    private static string ExtractAndDecompressPdfStreams(byte[] pdfBytes)
-    {
-        var sb = new StringBuilder();
-        ReadOnlySpan<byte> streamMarkerCrLf = "stream\r\n"u8;
-        ReadOnlySpan<byte> streamMarkerLf = "stream\n"u8;
-        ReadOnlySpan<byte> endStreamMarker = "endstream"u8;
-
-        int pos = 0;
-        while (pos < pdfBytes.Length)
-        {
-            int startCrLf = IndexOf(pdfBytes, streamMarkerCrLf, pos);
-            int startLf = IndexOf(pdfBytes, streamMarkerLf, pos);
-
-            if (startCrLf < 0 && startLf < 0) break;
-
-            int chosen;
-            int dataOffset;
-            if (startCrLf >= 0 && (startLf < 0 || startCrLf <= startLf))
-            {
-                chosen = startCrLf;
-                dataOffset = chosen + streamMarkerCrLf.Length;
-            }
-            else
-            {
-                chosen = startLf;
-                dataOffset = chosen + streamMarkerLf.Length;
-            }
-
-            int endPos = IndexOf(pdfBytes, endStreamMarker, dataOffset);
-            if (endPos < 0) break;
-
-            int dictStart = Math.Max(0, chosen - 512);
-            string header = Encoding.Latin1.GetString(pdfBytes, dictStart, chosen - dictStart);
-            bool isFlate = header.Contains("/FlateDecode") || header.Contains("/Fl ");
-
-            if (isFlate && endPos > dataOffset)
-            {
-                try
-                {
-                    using var compressed = new MemoryStream(pdfBytes, dataOffset, endPos - dataOffset);
-                    int b0 = compressed.ReadByte();
-                    int b1 = compressed.ReadByte();
-                    if (b0 >= 0 && b1 >= 0)
-                    {
-                        using var deflate = new DeflateStream(compressed, CompressionMode.Decompress);
-                        using var output = new MemoryStream();
-                        deflate.CopyTo(output);
-                        sb.Append(Encoding.Latin1.GetString(output.ToArray()));
-                    }
-                }
-                catch
-                {
-                    // Ignore decompression failures (binary streams, image data, etc.)
-                }
-            }
-
-            pos = endPos + endStreamMarker.Length;
-        }
-
-        return sb.ToString();
-    }
-
-    private static int IndexOf(byte[] haystack, ReadOnlySpan<byte> needle, int start)
-    {
-        for (int i = start; i <= haystack.Length - needle.Length; i++)
-        {
-            if (haystack.AsSpan(i, needle.Length).SequenceEqual(needle))
-                return i;
-        }
-        return -1;
+        // Check the actual ToUnicode entry, not glyph names in the compressed TTF.
+        string pdfText = Encoding.Latin1.GetString(pdfBytes);
+        pdfText.Should().MatchRegex(@"(?m)^<(?!0000)[0-9A-F]{4}> <1EBE>\r?$",
+            because: "uppercase text must map a nonzero glyph to U+1EBE (G22)");
     }
 }

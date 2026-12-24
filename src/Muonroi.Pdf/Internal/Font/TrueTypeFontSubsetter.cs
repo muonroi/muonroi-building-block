@@ -290,7 +290,13 @@ internal sealed class TrueTypeFontSubsetter
         // Build rebuilt table data
         byte[] glyfData = BuildGlyfTable(src, srcTables, sortedGids, oldToNew, srcLocFormat);
         byte[] locaData = BuildLocaTable(src, srcTables, sortedGids, srcLocFormat); // long format
-        byte[] hmtxData = BuildHmtxTable(src, srcTables, sortedGids);
+        byte[] hheaData = CopyTable(src, srcTables, "hhea");
+        if (hheaData.Length < 36)
+            throw new PdfFormatException("FONT-FORMAT", "Missing or truncated hhea table");
+        int metricCount = BinaryPrimitives.ReadUInt16BigEndian(hheaData.AsSpan(34));
+        byte[] hmtxData = BuildHmtxTable(src, srcTables, sortedGids, metricCount);
+        // The subset writes a full advance/bearing pair for every retained glyph.
+        BinaryPrimitives.WriteUInt16BigEndian(hheaData.AsSpan(34), (ushort)newGlyphCount);
         (byte[] cmapData, IReadOnlyDictionary<int, ushort> cpToNewGid) = BuildCmapTable(src, srcTables, usedCodepoints, oldToNew);
         byte[] maxpData = PatchMaxp(src, srcTables, (ushort)newGlyphCount);
         byte[] headData = PatchHead(src, srcTables); // checksumAdjustment set at end
@@ -301,7 +307,7 @@ internal sealed class TrueTypeFontSubsetter
             ["cmap"] = cmapData,
             ["glyf"] = glyfData,
             ["head"] = headData,
-            ["hhea"] = CopyTable(src, srcTables, "hhea"),
+            ["hhea"] = hheaData,
             ["hmtx"] = hmtxData,
             ["loca"] = locaData,
             ["maxp"] = maxpData,
@@ -309,8 +315,14 @@ internal sealed class TrueTypeFontSubsetter
 
         if (srcTables.ContainsKey("OS/2")) outTables["OS/2"] = CopyTable(src, srcTables, "OS/2");
         if (srcTables.ContainsKey("name")) outTables["name"] = CopyTable(src, srcTables, "name");
-        if (srcTables.ContainsKey("post")) outTables["post"] = CopyTable(src, srcTables, "post");
-        if (srcTables.ContainsKey("kern")) outTables["kern"] = CopyTable(src, srcTables, "kern");
+        // Glyph IDs have changed. PDF uses explicit positions and ToUnicode, so
+        // copying the source kern pairs or glyph-name indices would be incorrect.
+        if (srcTables.TryGetValue("post", out var post) && post.length >= 32)
+        {
+            byte[] header = src.Slice((int)post.offset, 32).ToArray();
+            BinaryPrimitives.WriteUInt32BigEndian(header, 0x00030000u); // post 3.0 has no glyph names.
+            outTables["post"] = header;
+        }
         if (srcTables.ContainsKey("cvt ")) outTables["cvt "] = CopyTable(src, srcTables, "cvt ");
         if (srcTables.ContainsKey("fpgm")) outTables["fpgm"] = CopyTable(src, srcTables, "fpgm");
         if (srcTables.ContainsKey("prep")) outTables["prep"] = CopyTable(src, srcTables, "prep");
@@ -524,21 +536,23 @@ internal sealed class TrueTypeFontSubsetter
 
     private static byte[] BuildHmtxTable(ReadOnlySpan<byte> src,
         Dictionary<string, (uint offset, uint length)> tables,
-        ushort[] sortedGids)
+        ushort[] sortedGids, int metricCount)
     {
-        if (!tables.TryGetValue("hmtx", out var hmtx) || !tables.TryGetValue("hhea", out var hhea))
-            return [];
+        if (!tables.TryGetValue("hmtx", out var hmtx) || metricCount == 0 || hmtx.length < metricCount * 4)
+            throw new PdfFormatException("FONT-FORMAT", "Missing or invalid horizontal metrics");
 
-        int numberOfHMetrics = BinaryPrimitives.ReadUInt16BigEndian(src.Slice((int)hhea.offset + 34, 2));
+        var metrics = src.Slice((int)hmtx.offset, (int)hmtx.length);
         byte[] result = new byte[sortedGids.Length * 4];
-
         for (int ni = 0; ni < sortedGids.Length; ni++)
         {
-            ushort gid = sortedGids[ni];
-            int srcIdx = gid < numberOfHMetrics ? gid : numberOfHMetrics - 1;
-            int srcOff = (int)hmtx.offset + srcIdx * 4;
-            if (srcOff + 4 <= src.Length)
-                src.Slice(srcOff, 4).CopyTo(result.AsSpan(ni * 4));
+            int gid = sortedGids[ni];
+            int advance = Math.Min(gid, metricCount - 1) * 4;
+            // After the last complete metric only the advance is shared.
+            int bearing = gid < metricCount ? advance + 2 : metricCount * 4 + (gid - metricCount) * 2;
+            if (bearing + 2 > metrics.Length)
+                throw new PdfFormatException("FONT-FORMAT", $"Missing horizontal bearing for glyph {gid}");
+            metrics.Slice(advance, 2).CopyTo(result.AsSpan(ni * 4));
+            metrics.Slice(bearing, 2).CopyTo(result.AsSpan(ni * 4 + 2));
         }
 
         return result;
