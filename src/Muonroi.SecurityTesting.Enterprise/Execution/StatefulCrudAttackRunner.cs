@@ -721,7 +721,7 @@ public sealed class StatefulCrudAttackRunner
             HostContext = hostContext,
             ServiceDescriptors = ExtractServiceDescriptors(hostContext)
         };
-        LoadPayloadAndDisposableOverrides(hostContext, cfg, runState);
+        LoadPayloadAndDisposableOverrides(hostContext, cfg, runState, _logger);
 
         List<MSecurityFinding> findings = [];
         int personaProbes = 0;
@@ -903,6 +903,15 @@ public sealed class StatefulCrudAttackRunner
                 runState,
                 findings,
                 cancellationToken);
+
+            if (IsDestructiveEndpoint(endpoint))
+            {
+                _ = await TryRecoverOwnerSessionSafeAsync(
+                    authAdapter,
+                    hostContext.Services,
+                    $"PostDestructiveBodyIdBola:{endpoint.EndpointId}",
+                    cancellationToken);
+            }
         }
 
         // Phase 2B: Destructive MSEC101 (Broken Authentication) & MSEC102 (BFLA) after Phase 3 BOLA completes.
@@ -8511,6 +8520,18 @@ public sealed class StatefulCrudAttackRunner
             return false;
         }
 
+        string actionName = endpoint.Transport.ActionMethodName?.Trim() ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(actionName) &&
+            (actionName.StartsWith("Delete", StringComparison.OrdinalIgnoreCase) ||
+             actionName.StartsWith("Remove", StringComparison.OrdinalIgnoreCase) ||
+             actionName.StartsWith("Purge", StringComparison.OrdinalIgnoreCase) ||
+             actionName.StartsWith("Deactivate", StringComparison.OrdinalIgnoreCase) ||
+             actionName.StartsWith("Revoke", StringComparison.OrdinalIgnoreCase) ||
+             actionName.StartsWith("Archive", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
         string template = endpoint.Transport.RouteTemplate;
         if (string.IsNullOrWhiteSpace(template))
         {
@@ -14366,7 +14387,8 @@ public sealed class StatefulCrudAttackRunner
     private static void LoadPayloadAndDisposableOverrides(
         ISecurityTestHostContext hostContext,
         EnterpriseSecurityAuditOptions cfg,
-        RunTrackingState runState)
+        RunTrackingState runState,
+        IMLog<StatefulCrudAttackRunner>? logger = null)
     {
         foreach (KeyValuePair<string, string> entry in cfg.OwnerBaselinePayloadOverrides)
         {
@@ -14386,6 +14408,14 @@ public sealed class StatefulCrudAttackRunner
                     runState.OwnerBaselinePayloadOverrides[entry.Key.Trim()] = entry.Value;
                 }
             }
+        }
+
+        // Register concrete entity identifiers explicitly supplied in OwnerBaselinePayloadOverrides
+        // as known real seeded entity IDs so IsConcretePreExistingEntityId never treats a user-supplied
+        // disposable GUID as a synthetic placeholder (even if it happens to coincide with a default GUID).
+        foreach (KeyValuePair<string, string> overrideEntry in runState.OwnerBaselinePayloadOverrides)
+        {
+            RegisterEntityIdsFromOverrideJson(overrideEntry.Value, runState, logger);
         }
 
         if (hostContext.Properties.TryGetValue(SecurityOwnerBaselineTelemetry.DisposableTargetEntityIdsPropertyKey, out object? rawDisposableIds) &&
@@ -14455,6 +14485,81 @@ public sealed class StatefulCrudAttackRunner
                 }
             }
         }
+    }
+
+    private static void RegisterEntityIdsFromOverrideJson(
+        string overrideJson,
+        RunTrackingState runState,
+        IMLog<StatefulCrudAttackRunner>? logger)
+    {
+        if (string.IsNullOrWhiteSpace(overrideJson))
+        {
+            return;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(overrideJson);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                bool isScalarId = IsBodyEntityIdentifierCandidate(prop.Name, clrType: null);
+                bool isArrayId = !isScalarId &&
+                    prop.Value.ValueKind == JsonValueKind.Array &&
+                    EndpointPayloadSynthesizer.IsEntityIdCollectionPropertyName(prop.Name);
+                if (!isScalarId && !isArrayId)
+                {
+                    continue;
+                }
+
+                if (isArrayId)
+                {
+                    foreach (JsonElement elem in prop.Value.EnumerateArray())
+                    {
+                        string? itemVal = elem.ValueKind switch
+                        {
+                            JsonValueKind.String => elem.GetString()?.Trim(),
+                            JsonValueKind.Number => elem.GetRawText().Trim(),
+                            _ => null
+                        };
+                        TryRecordOverrideEntityId(itemVal, runState);
+                    }
+
+                    continue;
+                }
+
+                string? scalarVal = prop.Value.ValueKind switch
+                {
+                    JsonValueKind.String => prop.Value.GetString()?.Trim(),
+                    JsonValueKind.Number => prop.Value.GetRawText().Trim(),
+                    _ => null
+                };
+                TryRecordOverrideEntityId(scalarVal, runState);
+            }
+        }
+        catch (JsonException ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Could not parse OwnerBaselinePayloadOverrides JSON for seeded ID registration: {Message}",
+                ex.Message);
+        }
+    }
+
+    private static void TryRecordOverrideEntityId(string? rawId, RunTrackingState runState)
+    {
+        if (string.IsNullOrWhiteSpace(rawId) ||
+            string.Equals(rawId, "0", StringComparison.Ordinal) ||
+            (Guid.TryParse(rawId, out Guid g) && g == Guid.Empty))
+        {
+            return;
+        }
+
+        runState.KnownSeededRealEntityIds.Add(rawId);
+        runState.EntitySeedSources.TryAdd(rawId, "OwnerBaselinePayloadOverride");
     }
 
     private async Task InitializeProtectedPersonaIdsAsync(
@@ -14922,6 +15027,26 @@ public sealed class StatefulCrudAttackRunner
             else if (key.Contains("email", StringComparison.OrdinalIgnoreCase))
             {
                 clonedObj[key] = JsonValue.Create($"bola.{uniq8}@example.com");
+            }
+            else if (key.Contains("taxno", StringComparison.OrdinalIgnoreCase) ||
+                     key.Contains("taxcode", StringComparison.OrdinalIgnoreCase))
+            {
+                clonedObj[key] = JsonValue.Create($"99{uniq8[..6]}");
+            }
+            else if (key.Contains("slug", StringComparison.OrdinalIgnoreCase))
+            {
+                clonedObj[key] = JsonValue.Create($"bola-slug-{uniq8}");
+            }
+            else if ((key.Equals("code", StringComparison.OrdinalIgnoreCase) ||
+                      key.EndsWith("Code", StringComparison.OrdinalIgnoreCase)) &&
+                     !key.Equals("countryCode", StringComparison.OrdinalIgnoreCase) &&
+                     !key.Equals("siteCode", StringComparison.OrdinalIgnoreCase) &&
+                     !key.Equals("currencyCode", StringComparison.OrdinalIgnoreCase) &&
+                     !key.Equals("languageCode", StringComparison.OrdinalIgnoreCase) &&
+                     !key.Equals("statusCode", StringComparison.OrdinalIgnoreCase) &&
+                     !key.Equals("errorCode", StringComparison.OrdinalIgnoreCase))
+            {
+                clonedObj[key] = JsonValue.Create($"BOLA_{uniq8.ToUpperInvariant()}");
             }
         }
 
