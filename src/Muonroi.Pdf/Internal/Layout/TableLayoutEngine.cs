@@ -38,7 +38,10 @@ internal sealed class TableLayoutEngine
 
         int columnCount = ComputeColumnCount(rows);
 
-        ResolveCellPadding(rows, tableWidth);
+        // Percentage padding depends on the final grid. Counting a provisional
+        // value as an intrinsic minimum forces overlapping spans to grow twice.
+        // Reset it on every pass, including remeasurement of nested tables.
+        var percentagePadding = CollectPercentagePadding(rows);
 
         // Assign column indices before computing widths (width calc needs ColumnIndex for spanning).
         AssignColumnIndices(rows, columnCount);
@@ -51,8 +54,23 @@ internal sealed class TableLayoutEngine
         if (!fixedLayout && columnCount > 0)
             usedWidth = MathF.Max(tableWidth, colWidths.Sum() + borderSpacing * (columnCount + 1));
 
-        if (usedWidth > tableWidth)
-            ResolveCellPadding(rows, usedWidth);
+        if (percentagePadding is not null)
+        {
+            foreach (var (cell, left, right) in percentagePadding)
+            {
+                float basis = usedWidth;
+                if (!fixedLayout && left + right > 0f)
+                {
+                    // The content and fixed edges already own their minimum.
+                    // Give the percentage insets only the remaining span, in ratio.
+                    float span = CellWidth(cell.ColumnIndex, cell.Colspan, colWidths, borderSpacing);
+                    float free = MathF.Max(0f, span - ContentWidths(cell, context.TextMetrics).min);
+                    basis = MathF.Min(basis, free * 100f / (left + right));
+                }
+                cell.PaddingLeft += basis * left / 100f;
+                cell.PaddingRight += basis * right / 100f;
+            }
+        }
 
         // Absolute X start of each column.
         float[] colX = new float[columnCount];
@@ -79,7 +97,11 @@ internal sealed class TableLayoutEngine
             {
                 if (cell.Rowspan <= 1) continue;
                 float cellWidth = CellWidth(cell.ColumnIndex, cell.Colspan, colWidths, borderSpacing);
-                float needed = MeasureCell(cell, cellWidth, context);
+                // A declared height is a floor for the whole span. Measure the
+                // content independently so an explicit height cannot hide lines.
+                float natural = MeasureCell(cell, cellWidth, context, naturalHeight: true);
+                float declared = cell.Height + cell.PaddingTop + cell.PaddingBottom + cell.BorderTop + cell.BorderBottom;
+                float needed = MathF.Max(natural, declared);
 
                 int lastRow = Math.Min(r + cell.Rowspan - 1, rows.Count - 1);
                 float spanned = SpannedHeight(rowHeights, r, lastRow, borderSpacing);
@@ -191,18 +213,22 @@ internal sealed class TableLayoutEngine
         return tableHeight;
     }
 
-    // Resolve horizontal percentages using the table width on each pass. A nested
-    // table can be measured at a different width from its final containing cell.
-    private static void ResolveCellPadding(List<List<TableCellBox>> rows, float width)
+    private static List<(TableCellBox Cell, float Left, float Right)>? CollectPercentagePadding(
+        List<List<TableCellBox>> rows)
     {
+        List<(TableCellBox, float, float)>? result = null;
         foreach (var row in rows)
         foreach (var cell in row)
         {
-            if (TryParsePercent(cell.Source?.Style.GetValue("padding-left"), out float leftPct))
-                cell.PaddingLeft = width * leftPct / 100f;
-            if (TryParsePercent(cell.Source?.Style.GetValue("padding-right"), out float rightPct))
-                cell.PaddingRight = width * rightPct / 100f;
+            bool left = TryParsePercent(cell.Source?.Style.GetValue("padding-left"), out float leftPct);
+            bool right = TryParsePercent(cell.Source?.Style.GetValue("padding-right"), out float rightPct);
+            if (!left && !right) continue;
+
+            if (left) cell.PaddingLeft = 0f;
+            if (right) cell.PaddingRight = 0f;
+            (result ??= new()).Add((cell, leftPct, rightPct));
         }
+        return result;
     }
 
     private void LayoutCell(TableCellBox cell, float cellX, float cellY,

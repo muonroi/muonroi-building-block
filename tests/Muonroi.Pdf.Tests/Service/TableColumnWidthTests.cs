@@ -29,6 +29,58 @@ public sealed class TableColumnWidthTests
         return InflateStreams(bytes);
     }
 
+    [Theory]
+    [InlineData("padding-left:40%", 200)]
+    [InlineData("padding-right:40%", 200)]
+    [InlineData("padding-left:80px", 280)]
+    public async Task SpanningCell_OnlyFixedPaddingRaisesIntrinsicMinimum(string padding, int expectedWidth)
+    {
+        string pdf = await RenderAsync(
+            "<tr><td style='width:60px'></td><td style='width:60px'></td><td style='width:80px'></td></tr>" +
+            $"<tr><td colspan='2' style='{padding}'><div style='width:120px;height:12px'></div></td>" +
+            "<td><div style='width:80px;height:12px'></div></td></tr>");
+        FillRect(pdf, Green).W.Should().BeApproximately(expectedWidth * Px, 0.1f);
+    }
+
+    [Fact]
+    public async Task PercentageIndent_CannotPushSpanningContentIntoNextColumn()
+    {
+        string pdf = await RenderAsync(
+            "<tr><td style='width:60px'></td><td style='width:60px'></td><td style='width:80px'></td></tr>" +
+            "<tr><td colspan='2' style='padding-left:40%;padding-right:10%'>" +
+            "<div style='width:120px;height:12px;background:#ff0000'></div></td>" +
+            "<td style='background:#0000ff'><div style='width:80px;height:12px'></div></td></tr>");
+        var content = FillRect(pdf, Red);
+        (content.X + content.W).Should().BeLessThanOrEqualTo(FillRect(pdf, Blue).X + 0.1f);
+    }
+
+    [Fact]
+    public async Task PercentagePadding_PreservesRatioWithinRemainingWidth()
+    {
+        string pdf = await RenderAsync(
+            "<tr><td colspan='2' style='padding-left:30%;padding-right:10%'>" +
+            "<div style='width:160px;height:12px;background:#ff0000'></div></td></tr>" +
+            "<tr><td></td><td></td></tr>");
+        (FillRect(pdf, Red).X - FillRect(pdf, Green).X).Should().BeApproximately(30 * Px, 0.1f);
+    }
+
+    [Theory]
+    [InlineData(21, 40)]
+    [InlineData(60, 60)]
+    public async Task Rowspan_ReservesLargerOfDeclaredAndNaturalHeight(int declared, int expected)
+    {
+        string pdf = await RenderAsync(
+            $"<tr><td rowspan='4' style='height:{declared}px;vertical-align:top;background:#ff0000'>" +
+            "<div style='height:20px'>LINE ONE</div><div style='height:20px'>LINE TWO</div></td>" +
+            "<td style='height:6px'></td></tr>" +
+            string.Concat(Enumerable.Repeat("<tr><td style='height:5px'></td></tr>", 3)) +
+            "<tr><td colspan='2' style='height:15px;background:#0000ff'>MARKER</td></tr>");
+        var span = FillRect(pdf, Red);
+        var marker = FillRect(pdf, Blue);
+        span.H.Should().BeApproximately(expected * Px, 0.1f);
+        (marker.Y + marker.H).Should().BeApproximately(span.Y, 0.1f);
+    }
+
     [Fact]
     public async Task DenseBorderedPagePreservesEveryStrokeAcrossCompressedChunks()
     {
