@@ -5,6 +5,28 @@ namespace Muonroi.Pdf.Internal.Image;
 
 internal static class DataUriDecoder
 {
+    /// <summary>
+    /// Extracts the base64 <c>data:</c> URI from a CSS <c>background-image</c> value such as
+    /// <c>url(data:...)</c> or <c>url('data:...')</c>. Shared by the image pipeline (which
+    /// decodes it) and the box builder (which references it) so both agree on the key.
+    /// </summary>
+    internal static bool TryExtractCssDataUri(string? cssValue, out string dataUri)
+    {
+        dataUri = string.Empty;
+        if (string.IsNullOrEmpty(cssValue)) return false;
+        int open = cssValue.IndexOf("url(", StringComparison.OrdinalIgnoreCase);
+        if (open < 0) return false;
+        int start = open + "url(".Length;
+        int end = cssValue.LastIndexOf(')');
+        if (end <= start) return false;
+        string uri = cssValue[start..end].Trim().Trim('\'', '"');
+        if (!uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+            || !uri.Contains("base64", StringComparison.OrdinalIgnoreCase))
+            return false;
+        dataUri = uri;
+        return true;
+    }
+
     internal static (ReadOnlyMemory<byte> Bytes, string ContentType) Decode(string dataUri)
     {
         if (!dataUri.StartsWith("data:", StringComparison.Ordinal))

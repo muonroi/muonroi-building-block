@@ -56,7 +56,9 @@ internal sealed class LayoutEngine
         IImageDecoder imageDecoder,
         CancellationToken ct,
         RunningContentSpec? running = null,
-        IReadOnlySet<int>? additionalCodepoints = null)
+        IReadOnlySet<int>? additionalCodepoints = null,
+        int pageNumberOffset = 0,
+        int? totalPagesOverride = null)
     {
         TrueTypeTextMetrics? realMetrics = null;
         IReadOnlyDictionary<string, ReadOnlyMemory<byte>> fontBytesMap = new Dictionary<string, ReadOnlyMemory<byte>>();
@@ -85,7 +87,7 @@ internal sealed class LayoutEngine
             ? new LayoutEngine(realMetrics)
             : this;
 
-        var pass1 = engineToUse.RunLayout(doc, options, totalPages: 0, resolvedImages, running, allowModernLayout);
+        var pass1 = engineToUse.RunLayout(doc, options, totalPages: 0, resolvedImages, running, allowModernLayout, pageNumberOffset);
 
         if (pass1.PageCount > PdfConfigs.PdfLimits.Defaults.MaxPages)
             throw new PdfInputLimitException(
@@ -96,7 +98,9 @@ internal sealed class LayoutEngine
 
         ct.ThrowIfCancellationRequested();
 
-        var pass2 = engineToUse.RunLayout(doc, options, totalPages: pass1.PageCount, resolvedImages, running, allowModernLayout);
+        // Merged documents (RenderMultiPageAsync) pass the whole document's page count so
+        // counter(pages) is global; a standalone document uses its own pass-1 count.
+        var pass2 = engineToUse.RunLayout(doc, options, totalPages: totalPagesOverride ?? pass1.PageCount, resolvedImages, running, allowModernLayout, pageNumberOffset);
 
         var embeddedFonts = new List<EmbeddedFontInfo>();
         if (fontResolver != null && fontBytesMap.Count > 0 && fontCollection != null)
@@ -217,10 +221,17 @@ internal sealed class LayoutEngine
         return pass2;
     }
 
-    private PositionedPageList RunLayout(IStyledDocument doc, PdfRenderOptions options, int totalPages, IReadOnlyDictionary<string, DecodedImage>? resolvedImages = null, RunningContentSpec? running = null, bool allowModernLayout = false)
+    private PositionedPageList RunLayout(IStyledDocument doc, PdfRenderOptions options, int totalPages, IReadOnlyDictionary<string, DecodedImage>? resolvedImages = null, RunningContentSpec? running = null, bool allowModernLayout = false, int pageNumberOffset = 0)
     {
-        var (pageWidthPt, pageHeightPt) = GetPageDimensions(options);
+        // Zoom: lay out on a virtual page of (physical / zoom); the writer scales it back, so
+        // physical page size and margins are preserved while CSS lengths shrink or grow.
+        float zoom = PageZoom.Of(options);
+        var (physicalWidthPt, physicalHeightPt) = GetPageDimensions(options);
+        float pageWidthPt = physicalWidthPt / zoom;
+        float pageHeightPt = physicalHeightPt / zoom;
         var margins = ResolveMargins(options, doc.PageRule);
+        if (!PageZoom.IsIdentity(zoom))
+            margins = new PdfMargins(margins.TopMm / zoom, margins.RightMm / zoom, margins.BottomMm / zoom, margins.LeftMm / zoom);
 
         float topMarginPt = (float)(margins.TopMm * Units.MmToPt);
         float bottomMarginPt = (float)(margins.BottomMm * Units.MmToPt);
@@ -231,7 +242,7 @@ internal sealed class LayoutEngine
         // expand the effective margins — body is pushed below the header band / above the footer
         // band so the two never overlap (locked decision: HeightMm grows the margin).
         RenderedRunningContent? rc = BuildRunningContent(
-            running, pageWidthPt, pageHeightPt, leftMarginPt, rightMarginPt, totalPages, resolvedImages);
+            running, pageWidthPt, pageHeightPt, leftMarginPt, rightMarginPt, totalPages, resolvedImages, zoom);
 
         float effectiveTopPt = topMarginPt;
         float effectiveBottomPt = bottomMarginPt;
@@ -275,7 +286,8 @@ internal sealed class LayoutEngine
             totalPages,
             rc,
             context.TableHeaders,
-            context.RepeatRows);
+            context.RepeatRows,
+            pageNumberOffset);
     }
 
     // Phase 13: lay out each header/footer column fragment with the SAME text metrics as the body,
@@ -298,7 +310,8 @@ internal sealed class LayoutEngine
         float leftMarginPt,
         float rightMarginPt,
         int totalPages,
-        IReadOnlyDictionary<string, DecodedImage>? resolvedImages)
+        IReadOnlyDictionary<string, DecodedImage>? resolvedImages,
+        float zoom = 1f)
     {
         _ = pageHeightPt;
         if (spec is null || (!spec.HasHeader && !spec.HasFooter)) return null;
@@ -324,13 +337,14 @@ internal sealed class LayoutEngine
         hMax = Math.Max(hMax, RenderColumnInto(rc.HeaderElements, spec.HeaderLeft, xLeft, colWidth, pageWidthPt, totalPages, resolvedImages));
         hMax = Math.Max(hMax, RenderColumnInto(rc.HeaderElements, spec.HeaderCenter, xCenter, colWidth, pageWidthPt, totalPages, resolvedImages));
         hMax = Math.Max(hMax, RenderColumnInto(rc.HeaderElements, spec.HeaderRight, xRight, colWidth, pageWidthPt, totalPages, resolvedImages));
-        rc.HeaderBandPt = Math.Max(spec.HeaderHeightPt, hMax);
+        // HeightMm is a physical reservation; layout runs in the zoomed virtual space.
+        rc.HeaderBandPt = Math.Max(spec.HeaderHeightPt / zoom, hMax);
 
         float fMax = 0f;
         fMax = Math.Max(fMax, RenderColumnInto(rc.FooterElements, spec.FooterLeft, xLeft, colWidth, pageWidthPt, totalPages, resolvedImages));
         fMax = Math.Max(fMax, RenderColumnInto(rc.FooterElements, spec.FooterCenter, xCenter, colWidth, pageWidthPt, totalPages, resolvedImages));
         fMax = Math.Max(fMax, RenderColumnInto(rc.FooterElements, spec.FooterRight, xRight, colWidth, pageWidthPt, totalPages, resolvedImages));
-        rc.FooterBandPt = Math.Max(spec.FooterHeightPt, fMax);
+        rc.FooterBandPt = Math.Max(spec.FooterHeightPt / zoom, fMax);
 
         return rc;
     }

@@ -241,6 +241,9 @@ internal sealed class MPdfService(
 
         var sw = Stopwatch.StartNew();
 
+        // Phase A: parse + cascade (with options.UserStyleSheet, same as RenderAsync) + policy, and
+        // build each fragment's running header/footer (API bands win; otherwise its @page margin boxes).
+        var prepared = new List<(IStyledDocument Styled, RunningContentSpec? Running)>(htmlPages.Count);
         foreach (string fragmentHtml in htmlPages)
         {
             int htmlBytes = Encoding.UTF8.GetByteCount(fragmentHtml);
@@ -248,7 +251,7 @@ internal sealed class MPdfService(
                 throw new PdfInputLimitException("HTML-MAX-BYTES", "MaxHtmlBytes", htmlBytes, _configs.Limits.MaxHtmlBytes);
 
             IParsedDocument parsed = await _htmlParser.ParseAsync(fragmentHtml, cts.Token).ConfigureAwait(false);
-            IStyledDocument styled = await _cascadeEngine.CascadeAsync(parsed, null, cts.Token).ConfigureAwait(false);
+            IStyledDocument styled = await _cascadeEngine.CascadeAsync(parsed, options.UserStyleSheet, cts.Token).ConfigureAwait(false);
 
             if (styled is not IPdfDocumentContext documentContext)
                 throw new InvalidOperationException("Styled document must implement IPdfDocumentContext for policy validation.");
@@ -260,13 +263,49 @@ internal sealed class MPdfService(
             if (policy.Violations.Count > 0)
                 diagnostics.AddRange(policy.Violations);
 
-            var layout = new LayoutEngine();
-            IPositionedPageList fragmentPages = await layout.LayoutAsync(
-                styled, options, _configs.Limits, _configs.Policy.AllowModernLayout,
-                _fontResolver, _resourceResolver, _imageDecoder, cts.Token,
-                additionalCodepoints: FormFieldCodepoints(options))
-                .ConfigureAwait(false);
+            RunningContentSpec? running = await BuildRunningContentAsync(options, styled.PageRule, cts.Token).ConfigureAwait(false);
+            prepared.Add((styled, running));
+        }
 
+        // Phase B: layout. Two document-wide concerns need a second pass over the fragments:
+        //  * counter(page)/counter(pages) number the MERGED document (global offset + total);
+        //  * fonts are subset per fragment but the merge keeps ONE subset per family, so every
+        //    fragment must subset against the union of all fragments' codepoints — otherwise
+        //    glyphs used only in a later fragment are written as GID 0000 (.notdef).
+        IReadOnlySet<int>? formFieldCodepoints = FormFieldCodepoints(options);
+        var layouts = new IPositionedPageList[prepared.Count];
+        for (int i = 0; i < prepared.Count; i++)
+            layouts[i] = await LayoutFragmentAsync(
+                prepared[i].Styled, prepared[i].Running, options, 0, null, formFieldCodepoints, cts.Token).ConfigureAwait(false);
+
+        if (prepared.Count > 1)
+        {
+            bool usesCounters = UsesPageCounters(htmlPages, options);
+            HashSet<int> union = UnionCodepoints(layouts);
+            if (usesCounters)
+            {
+                // Global page numbers can contain digits no fragment-local number produced.
+                for (int digit = '0'; digit <= '9'; digit++) union.Add(digit);
+            }
+
+            if (usesCounters || !AllFragmentsCover(layouts))
+            {
+                if (formFieldCodepoints is not null) union.UnionWith(formFieldCodepoints);
+                int? globalTotal = usesCounters ? layouts.Sum(PageCountOf) : null;
+                int offset = 0;
+                for (int i = 0; i < prepared.Count; i++)
+                {
+                    layouts[i] = await LayoutFragmentAsync(
+                        prepared[i].Styled, prepared[i].Running, options,
+                        usesCounters ? offset : 0, globalTotal, union, cts.Token).ConfigureAwait(false);
+                    offset += PageCountOf(layouts[i]);
+                }
+            }
+        }
+
+        // Phase C: layout-level merge into one page list.
+        foreach (IPositionedPageList fragmentPages in layouts)
+        {
             if (fragmentPages is PositionedPageList pageList)
             {
                 foreach (PositionedPage page in pageList.Pages)
@@ -317,5 +356,61 @@ internal sealed class MPdfService(
 
         return new PdfRenderResult(
             allPages.PageCount, byteCount, totalElapsed, string.Empty, _cssPolicy.Id, diagnostics);
+    }
+
+    private Task<IPositionedPageList> LayoutFragmentAsync(
+        IStyledDocument styled,
+        RunningContentSpec? running,
+        PdfRenderOptions options,
+        int pageNumberOffset,
+        int? totalPagesOverride,
+        IReadOnlySet<int>? additionalCodepoints,
+        CancellationToken ct) =>
+        new LayoutEngine().LayoutAsync(
+            styled, options, _configs.Limits, _configs.Policy.AllowModernLayout,
+            _fontResolver, _resourceResolver, _imageDecoder, ct, running,
+            additionalCodepoints, pageNumberOffset, totalPagesOverride);
+
+    private static HashSet<int> UnionCodepoints(IEnumerable<IPositionedPageList> layouts)
+    {
+        var union = new HashSet<int>();
+        foreach (IPositionedPageList layout in layouts)
+        {
+            if (layout is not PositionedPageList list) continue;
+            foreach (EmbeddedFontInfo fi in list.EmbeddedFonts)
+                union.UnionWith(fi.UsedCodepoints);
+        }
+        return union;
+    }
+
+    // True when every embedded font subset of every fragment already contains all codepoints used
+    // by that family anywhere in the document (no second layout pass needed for fonts).
+    private static bool AllFragmentsCover(IEnumerable<IPositionedPageList> layouts)
+    {
+        var perFamily = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
+        var lists = layouts.OfType<PositionedPageList>().ToList();
+        foreach (EmbeddedFontInfo fi in lists.SelectMany(l => l.EmbeddedFonts))
+        {
+            if (!perFamily.TryGetValue(fi.Family, out HashSet<int>? set))
+                perFamily[fi.Family] = set = new HashSet<int>();
+            set.UnionWith(fi.UsedCodepoints);
+        }
+
+        return lists.SelectMany(l => l.EmbeddedFonts)
+            .All(fi => fi.UsedCodepoints.IsSupersetOf(perFamily[fi.Family]));
+    }
+
+    private static int PageCountOf(IPositionedPageList pages) =>
+        (pages as PositionedPageList)?.PageCount ?? 0;
+
+    // True when any API header/footer column or any fragment (body text or @page margin box)
+    // references counter(page)/counter(pages).
+    private static bool UsesPageCounters(IReadOnlyList<string> htmlPages, PdfRenderOptions options)
+    {
+        static bool Has(string? s) => s is not null && s.Contains("counter(", StringComparison.Ordinal);
+        static bool BandHas(PdfHeaderFooter? hf) =>
+            hf is not null && (Has(hf.LeftHtml) || Has(hf.CenterHtml) || Has(hf.RightHtml));
+
+        return BandHas(options.Header) || BandHas(options.Footer) || htmlPages.Any(Has);
     }
 }

@@ -132,8 +132,8 @@ internal sealed class CascadeResolver
             ["h4"]         = new[] { ("margin-top", "17.92px"), ("margin-bottom", "17.92px"), ("font-size", "16px") },
             ["h5"]         = new[] { ("margin-top", "24px"),    ("margin-bottom", "24px"),    ("font-size", "13.28px") },
             ["h6"]         = new[] { ("margin-top", "26.72px"), ("margin-bottom", "26.72px"), ("font-size", "12px") },
-            ["ul"]         = new[] { ("margin-top", "17.92px"), ("margin-bottom", "17.92px"), ("margin-left", "40px") },
-            ["ol"]         = new[] { ("margin-top", "17.92px"), ("margin-bottom", "17.92px"), ("margin-left", "40px"), ("list-style-type", "decimal") },
+            ["ul"]         = new[] { ("margin-top", "17.92px"), ("margin-bottom", "17.92px"), ("padding-left", "40px") },
+            ["ol"]         = new[] { ("margin-top", "17.92px"), ("margin-bottom", "17.92px"), ("padding-left", "40px"), ("list-style-type", "decimal") },
             ["blockquote"] = new[] { ("margin-top", "17.92px"), ("margin-bottom", "17.92px"), ("margin-left", "40px"), ("margin-right", "40px") },
             ["table"]      = new[] { ("border-spacing", "2px") },
         };
@@ -715,6 +715,18 @@ internal sealed class CascadeResolver
     // -----------------------------------------------------------------------
     // Step 6 — Inheritance
     // -----------------------------------------------------------------------
+
+    /// <summary>
+    /// Computed style of a text node: a text node has no declarations of its own, so it carries
+    /// exactly the inherited properties of its parent element (CSS 2.1 §6.2). Values in
+    /// <paramref name="parentResolved"/> are already unit-resolved (em/rem → px).
+    /// </summary>
+    internal static Dictionary<string, string> ResolveTextNode(IReadOnlyDictionary<string, string>? parentResolved)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        ApplyInheritance(map, parentResolved);
+        return map;
+    }
 
     private static void ApplyInheritance(
         Dictionary<string, string> map,

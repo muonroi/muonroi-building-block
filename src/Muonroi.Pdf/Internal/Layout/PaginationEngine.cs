@@ -29,7 +29,8 @@ internal sealed class PaginationEngine
         int totalPages,
         RenderedRunningContent? running,
         IReadOnlyList<TableHeaderRepeatGroup>? tableHeaders = null,
-        IReadOnlyList<RepeatRowBand>? repeatRows = null)
+        IReadOnlyList<RepeatRowBand>? repeatRows = null,
+        int pageNumberOffset = 0)
     {
         var result = new PositionedPageList();
 
@@ -44,8 +45,8 @@ internal sealed class PaginationEngine
         }
 
         CollectLinkAnnotations(result);
-        SubstituteBodyCounters(result, totalPages);
-        StampRunningContent(result, running, pageWidth, pageHeight, totalPages);
+        SubstituteBodyCounters(result, totalPages, pageNumberOffset);
+        StampRunningContent(result, running, pageWidth, pageHeight, totalPages, pageNumberOffset);
 
         return result;
     }
@@ -168,6 +169,13 @@ internal sealed class PaginationEngine
             // on a fresh page leaving the heading orphaned.
             bool naturalBreak = el.Position.Height <= pageBodyHeight &&
                 (elBottom - pageBodyStart + activeHeaderShiftY) > pageBodyHeight;
+
+            // A natural break is futile when this element starts no lower than the content already
+            // on the page: the new page would begin at the same offset and the element would
+            // overflow identically, leaving only the earlier same-Y boxes (e.g. a full-page
+            // wrapper's background) behind on a blank page. Let it overflow into the margin instead.
+            if (naturalBreak && placed.Count > 0 && el.Position.Y <= placed.Min(pe => pe.ContY) + 0.5f)
+                naturalBreak = false;
 
             // Never break away from an empty page: a forced break on the first element
             // (or an element taller than a page, PITFALL 4) must land here, not leave
@@ -336,11 +344,13 @@ internal sealed class PaginationEngine
     }
 
     // Counter substitution for BODY inline text (header/footer counters are substituted at stamp time).
-    private static void SubstituteBodyCounters(PositionedPageList result, int totalPages)
+    // pageNumberOffset: pages preceding this layout in a merged document (RenderMultiPageAsync), so
+    // counter(page) is the GLOBAL page number; 0 for a standalone document.
+    private static void SubstituteBodyCounters(PositionedPageList result, int totalPages, int pageNumberOffset)
     {
         for (int p = 0; p < result.Pages.Count; p++)
         {
-            int oneBased = p + 1;
+            int oneBased = pageNumberOffset + p + 1;
             foreach (var el in result.Pages[p].Elements)
             {
                 if (el.Source is not InlineBox inlineBox) continue;
@@ -361,7 +371,8 @@ internal sealed class PaginationEngine
         RenderedRunningContent? running,
         float pageWidth,
         float pageHeight,
-        int totalPages)
+        int totalPages,
+        int pageNumberOffset)
     {
         if (running is null || (!running.HasHeader && !running.HasFooter)) return;
 
@@ -371,7 +382,7 @@ internal sealed class PaginationEngine
         for (int p = 0; p < result.Pages.Count; p++)
         {
             var page = result.Pages[p];
-            int oneBased = p + 1;
+            int oneBased = pageNumberOffset + p + 1;
 
             // Header band at top: Y stays band-local (band starts at page top, Y=0).
             foreach (var el in running.HeaderElements)

@@ -232,7 +232,7 @@ internal sealed class FlexLayoutEngine
         var measureOut = new List<PositionedElement>();
         // Save/restore WidthRaw so the % is not double-applied across measure/place passes (T-18-06).
         var savedWidthRaw = box.WidthRaw;
-        float measuredHeight = _blockEngine.Layout(box, measureCtx, measureOut, 0);
+        float measuredHeight = _blockEngine.Layout(box, measureCtx, measureOut, 0, widthIsBorderBox: true);
         box.WidthRaw = savedWidthRaw;
 
         // Intrinsic main width (row): max emitted right-edge X − originX (max-content pass).
@@ -501,7 +501,7 @@ internal sealed class FlexLayoutEngine
 
         var itemOut = new List<PositionedElement>();
         // Recurse through the EXISTING dispatch so nested flex/block/inline/table compose.
-        _blockEngine.Layout(box, itemCtx, itemOut, pageIndex);
+        _blockEngine.Layout(box, itemCtx, itemOut, pageIndex, widthIsBorderBox: true);
 
         box.WidthRaw = savedWidthRaw;
         box.Width = savedWidth;

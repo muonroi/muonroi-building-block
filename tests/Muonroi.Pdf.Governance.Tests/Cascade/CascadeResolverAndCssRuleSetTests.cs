@@ -230,7 +230,10 @@ public sealed class CascadeResolverAndCssRuleSetTests
         FindById(doc.Root, "hr").Style.GetValue("display").Should().Be("block");
 
         // Lists and blockquote
-        FindById(doc.Root, "ul").Style.GetValue("margin-left").Should().Be("40px");
+        // HTML UA stylesheet: lists indent with padding-inline-start, not margin, so an author
+        // `ul{padding-left:20px}` replaces the indent instead of adding to it.
+        FindById(doc.Root, "ul").Style.GetValue("padding-left").Should().Be("40px");
+        FindById(doc.Root, "ul").Style.GetValue("margin-left").Should().BeNull();
         FindById(doc.Root, "ol").Style.GetValue("list-style-type").Should().Be("decimal");
         FindById(doc.Root, "li").Style.GetValue("display").Should().Be("block");
         FindById(doc.Root, "bq").Style.GetValue("margin-right").Should().Be("40px");

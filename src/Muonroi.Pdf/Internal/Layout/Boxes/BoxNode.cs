@@ -3,6 +3,12 @@ namespace Muonroi.Pdf.Internal.Layout.Boxes;
 internal abstract class BoxNode
 {
     public string Display { get; set; } = "block";
+
+    /// <summary>
+    /// True for boxes that take part in their parent's inline formatting context: text and
+    /// inline elements, forced line breaks and atomic inline-blocks (CSS 2.1 §9.2.2).
+    /// </summary>
+    public bool IsInlineLevel => this is InlineBox or LineBreakBox or BlockBox { IsInlineBlock: true };
     public string? PageBreakBefore { get; set; }
     public string? PageBreakAfter { get; set; }
     public string? PageBreakInside { get; set; }
@@ -21,6 +27,12 @@ internal abstract class BoxNode
     public float MarginRight { get; set; }
     public float MarginBottom { get; set; }
     public float MarginLeft { get; set; }
+
+    /// <summary>CSS <c>margin-left: auto</c> (CSS 2.1 §10.3.3: absorbs the free space of a fixed-width block).</summary>
+    public bool MarginLeftAuto { get; set; }
+
+    /// <summary>CSS <c>margin-right: auto</c> (CSS 2.1 §10.3.3).</summary>
+    public bool MarginRightAuto { get; set; }
 
     public float PaddingTop { get; set; }
     public float PaddingRight { get; set; }
@@ -48,6 +60,12 @@ internal abstract class BoxNode
 
     /// <summary>Data URI extracted from CSS background-image: url(data:...). Null = no background image.</summary>
     public string? BackgroundImageSrc { get; set; }
+
+    /// <summary>Intrinsic size (pt) of the decoded background image; 0 when unknown.</summary>
+    public float BackgroundImageNaturalWidth { get; set; }
+
+    /// <summary>Intrinsic size (pt) of the decoded background image; 0 when unknown.</summary>
+    public float BackgroundImageNaturalHeight { get; set; }
 
     /// <summary>Parsed CSS linear-gradient background (Phase 14). Null = no gradient.</summary>
     public LinearGradient? BackgroundGradient { get; set; }

@@ -18,6 +18,15 @@ public sealed record PdfRenderOptions
     /// <summary>Page margins in millimetres. Default 10 mm uniform.</summary>
     public PdfMargins Margins { get; init; } = PdfMargins.Default10mm;
 
+    /// <summary>
+    /// Uniform content scale. The document (body and running header/footer) is laid out on a
+    /// virtual page of <c>page size / Zoom</c> and painted onto the real page scaled by
+    /// <c>Zoom</c>; the physical page size and margins do not change. Default <c>1</c>
+    /// (1 CSS px = 0.75 pt). Use about <c>0.8</c> to reproduce wkhtmltopdf/DinkToPdf output,
+    /// whose page stream applies a 0.8 scale (1 CSS px ≈ 0.6 pt). Valid range: (0, 10].
+    /// </summary>
+    public float Zoom { get; init; } = 1f;
+
     /// <summary>Optional running header.</summary>
     public PdfHeaderFooter? Header { get; init; }
 

@@ -41,6 +41,11 @@ internal sealed class BoxTreeBuilder
         if (node.IsText)
         {
             var textBox = new InlineBox { Source = node, Text = node.TextContent };
+            // A text node's computed style is the inherited subset of its parent element
+            // (color, font-size, font-family, ...). Without this the text rendered 12pt black
+            // regardless of the parent's styles.
+            float textFontSize = ParseLength(node.Style.GetValue("font-size")) is float tfs and > 0f ? tfs : 12f;
+            ApplyInlineTextStyle(node.Style, textBox, textFontSize);
             return textBox;
         }
 
@@ -52,6 +57,26 @@ internal sealed class BoxTreeBuilder
         // the body PositionedElement when it has no visual content.
         if (string.Equals(node.LocalName, "body", StringComparison.OrdinalIgnoreCase))
             box.IsBodyRoot = true;
+
+        if (box is BlockBox { IsInlineBlock: true } inlineBlock)
+        {
+            var strut = new InlineBox { Source = node };
+            ApplyInlineTextStyle(node.Style, strut,
+                ParseLength(node.Style.GetValue("font-size")) is float sfs and > 0f ? sfs : 12f);
+            inlineBlock.InlineStrut = strut;
+        }
+
+        // An inline element with element children keeps them (nested inline styles, <br>,
+        // inline-blocks) instead of flattening its text content into one run. Text-only inline
+        // elements stay a single run. <nobr> stays one unbreakable token.
+        if (box is InlineBox inlineContainer && inlineContainer.Text is not null
+            && !string.Equals(node.LocalName, "nobr", StringComparison.OrdinalIgnoreCase)
+            && node.Children.Any(c => !c.IsText))
+        {
+            inlineContainer.Text = null;
+            inlineContainer.Children.AddRange(CollectChildren(node));
+            PropagateInlineContainerProps(inlineContainer);
+        }
 
         // Recurse into block containers and table structure — inline boxes are atomic
         switch (box)
@@ -235,7 +260,8 @@ internal sealed class BoxTreeBuilder
         return effectiveDisplay switch
         {
             "block" or "list-item" or "flow-root" => new BlockBox { Source = node },
-            "inline" or "inline-block" => new InlineBox { Source = node, Text = node.TextContent },
+            "inline" => new InlineBox { Source = node, Text = node.TextContent },
+            "inline-block" => new BlockBox { Source = node, IsInlineBlock = true },
             "table" => new TableBox { Source = node },
             "table-row-group" or "tbody" => new TableRowGroupBox { Source = node, GroupType = TableRowGroupType.Body },
             "table-header-group" or "thead" => new TableRowGroupBox { Source = node, GroupType = TableRowGroupType.Header },
@@ -261,6 +287,8 @@ internal sealed class BoxTreeBuilder
         box.MarginRight = ParseLength(style.GetValue("margin-right"), fontSize);
         box.MarginBottom = ParseLength(style.GetValue("margin-bottom"), fontSize);
         box.MarginLeft = ParseLength(style.GetValue("margin-left"), fontSize);
+        box.MarginLeftAuto = IsAuto(style.GetValue("margin-left"));
+        box.MarginRightAuto = IsAuto(style.GetValue("margin-right"));
 
         // Fix C1: IE-era HTML body legacy margin attributes (leftmargin, topmargin, rightmargin,
         // bottommargin). These are NOT CSS properties — AngleSharp never puts them in computed style.
@@ -413,16 +441,13 @@ internal sealed class BoxTreeBuilder
             box.BackgroundColor = bgColor.Trim();
 
         var bgImage = style.GetValue("background-image");
-        if (!string.IsNullOrEmpty(bgImage) && bgImage.Contains("data:", StringComparison.OrdinalIgnoreCase)
-            && bgImage.Contains("base64", StringComparison.OrdinalIgnoreCase))
+        if (Muonroi.Pdf.Internal.Image.DataUriDecoder.TryExtractCssDataUri(bgImage, out string bgUri))
         {
-            int start = bgImage.IndexOf("url(", StringComparison.OrdinalIgnoreCase) + 4;
-            int end = bgImage.LastIndexOf(')');
-            if (start > 4 && end > start)
+            box.BackgroundImageSrc = bgUri;
+            if (_resolvedImages?.TryGetValue(bgUri, out DecodedImage? bgDecoded) == true)
             {
-                string uri = bgImage[start..end].Trim().Trim('\'', '"');
-                if (uri.StartsWith("data:", StringComparison.Ordinal))
-                    box.BackgroundImageSrc = uri;
+                box.BackgroundImageNaturalWidth = bgDecoded.Width * Units.PxToPt;
+                box.BackgroundImageNaturalHeight = bgDecoded.Height * Units.PxToPt;
             }
         }
 
@@ -536,99 +561,7 @@ internal sealed class BoxTreeBuilder
 
         if (box is InlineBox inline)
         {
-            // AngleSharp's GetComputedStyle returns "" (not null) when font-family is not cascaded.
-            // Guard against both null and empty so the box keeps its default "serif" in that case,
-            // which the writer recognises. An empty FontFamily causes OwnedPdfWriter to silently
-            // skip the element (FontFamily guard at line ~671). See BuildChildrenWithListMarker
-            // for the same pattern applied to list markers.
-            var fontFamily = NormalizeFontFamily(style.GetValue("font-family"));
-            if (!string.IsNullOrWhiteSpace(fontFamily)) inline.FontFamily = fontFamily;
-            inline.FontSize = fontSize;
-
-            // G18: inline.Bold was already initialised by the shared code above (which handles
-            // the UA bold default for h1-h6 and explicit author declarations). Only override here
-            // when the computed style provides a non-empty explicit value for this inline box
-            // itself (e.g. <strong> has font-weight:bold in UA; explicit "normal" overrides UA).
-            var fontWeight = style.GetValue("font-weight");
-            if (!string.IsNullOrEmpty(fontWeight))
-                inline.Bold = fontWeight is "bold"
-                    || (int.TryParse(fontWeight, out int weight) && weight >= 700);
-
-            var fontStyle = style.GetValue("font-style");
-            inline.Italic = fontStyle is "italic" or "oblique";
-
-            inline.Color = style.GetValue("color");
-
-            var verticalAlign = style.GetValue("vertical-align");
-            if (!string.IsNullOrWhiteSpace(verticalAlign)) inline.VerticalAlign = verticalAlign;
-
-            // line-height: normal/null → 1.0f; unitless → factor; px → factor relative to fontSize; % → /100
-            var lineHeightVal = style.GetValue("line-height");
-            if (!string.IsNullOrEmpty(lineHeightVal) && lineHeightVal != "normal")
-            {
-                ReadOnlySpan<char> lhSpan = lineHeightVal.AsSpan().Trim();
-                if (lhSpan.EndsWith("px", StringComparison.Ordinal))
-                {
-                    float px = TryParseFloat(lhSpan[..^2]);
-                    float ptVal = px * (float)Units.PxToPt;
-                    if (fontSize > 0f) inline.LineHeightFactor = ptVal / fontSize;
-                }
-                else if (lhSpan.EndsWith("%", StringComparison.Ordinal))
-                {
-                    float pct = TryParseFloat(lhSpan[..^1]);
-                    inline.LineHeightFactor = pct / 100f;
-                }
-                else if (float.TryParse(lhSpan, System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out float factor) && factor > 0f)
-                {
-                    inline.LineHeightFactor = factor;
-                }
-            }
-
-            // text-decoration: only overwrite if the CSS cascade provides a non-empty value.
-            // An empty string from AngleSharp's GetComputedStyle must not clear a value that was
-            // set explicitly by CreateBox (e.g. for <u>, <s>, <del> elements).
-            var textDecoration = style.GetValue("text-decoration");
-            if (!string.IsNullOrEmpty(textDecoration))
-                inline.TextDecoration = textDecoration.Trim().ToLowerInvariant();
-
-            var textTransform = style.GetValue("text-transform");
-            if (!string.IsNullOrEmpty(textTransform) && textTransform == "uppercase")
-                inline.TextTransform = "uppercase";
-
-            var whiteSpace = style.GetValue("white-space");
-            if (!string.IsNullOrEmpty(whiteSpace) && whiteSpace is "pre-wrap" or "pre-line" or "nowrap")
-            {
-                // Don't overwrite a CreateBox-set "nowrap" (from <nobr>) with a weaker value
-                if (inline.WhiteSpace != "nowrap" || whiteSpace == "nowrap")
-                    inline.WhiteSpace = whiteSpace;
-            }
-
-            // Phase 12.4: parse word-break / overflow-wrap / word-wrap.
-            // All three CSS properties produce character-break behavior on overflow; we
-            // normalize to two values: "break-all" (always break) or "break-word" (break only
-            // when a token would otherwise overflow the line). word-break has highest precedence.
-            string? wb = null;
-            var wordBreak = style.GetValue("word-break");
-            if (!string.IsNullOrEmpty(wordBreak))
-            {
-                wb = wordBreak switch
-                {
-                    "break-all" => "break-all",
-                    "break-word" => "break-word",
-                    _ => null,
-                };
-            }
-            if (wb is null)
-            {
-                var overflowWrap = style.GetValue("overflow-wrap");
-                if (string.IsNullOrEmpty(overflowWrap))
-                    overflowWrap = style.GetValue("word-wrap"); // legacy alias
-                if (!string.IsNullOrEmpty(overflowWrap) && overflowWrap is "break-word" or "anywhere")
-                    wb = "break-word";
-            }
-            if (wb is not null)
-                inline.WordBreak = wb;
+            ApplyInlineTextStyle(style, inline, fontSize);
         }
         else if (box is TableBox table)
         {
@@ -1018,6 +951,9 @@ internal sealed class BoxTreeBuilder
     }
 
     // Pitfall 7: percent widths stored as -1f sentinel — resolved during layout, not here
+    private static bool IsAuto(string? val) =>
+        string.Equals(val?.Trim(), "auto", StringComparison.OrdinalIgnoreCase);
+
     private static float ParseLength(string? val, float emBase = 12f)
     {
         if (string.IsNullOrWhiteSpace(val) || val == "auto" || val == "normal")
@@ -1092,11 +1028,8 @@ internal sealed class BoxTreeBuilder
 
     private void BuildChildrenWithListMarker(IStyledNode liNode, BlockBox liBox)
     {
-        // Set default left padding for list indentation
-        float paddingLeft = ParseLength(liNode.Style.GetValue("padding-left"));
-        if (paddingLeft <= 0f)
-            paddingLeft = 40f * (float)Units.PxToPt; // 40px browser default → pt
-        liBox.PaddingLeft = paddingLeft;
+        // List indentation comes from the <ul>/<ol> UA padding-left (40px), which now offsets
+        // its children; the <li> keeps its own author padding (CSS initial 0).
 
         // Determine list type and marker text
         string markerText = DetermineListMarker(liNode);
@@ -1131,7 +1064,7 @@ internal sealed class BoxTreeBuilder
         // If so, put just the marker into an AnonymousBox and keep the block children as-is,
         // so block structure is preserved. For the common case (plain text <li>) all children
         // are inline and should share the marker's row.
-        bool hasBlockChild = normalized.Any(n => n is BlockBox or AnonymousBox or TableBox);
+        bool hasBlockChild = normalized.Any(n => n is BlockBox { IsInlineBlock: false } or AnonymousBox or TableBox);
         if (hasBlockChild)
         {
             // Marker gets its own anonymous row above the block children — acceptable fallback.
@@ -1180,7 +1113,7 @@ internal sealed class BoxTreeBuilder
     // flex item regardless of its box type.
     private void BuildChildren(IStyledNode node, FlexContainerBox parent)
     {
-        var raw = CollectChildren(node);
+        var raw = BlockifyItems(CollectChildren(node));
         parent.Children.AddRange(NormalizeChildren(raw));
     }
 
@@ -1189,8 +1122,18 @@ internal sealed class BoxTreeBuilder
     // grid item regardless of its box type.
     private void BuildChildren(IStyledNode node, GridContainerBox parent)
     {
-        var raw = CollectChildren(node);
+        var raw = BlockifyItems(CollectChildren(node));
         parent.Children.AddRange(NormalizeChildren(raw));
+    }
+
+    // CSS Display 3 §2.7: flex and grid items are blockified, so an inline-block child is an
+    // ordinary block-level item of the container, not an atomic inline.
+    private static List<BoxNode> BlockifyItems(List<BoxNode> children)
+    {
+        foreach (BoxNode child in children)
+            if (child is BlockBox { IsInlineBlock: true } item)
+                item.IsInlineBlock = false;
+        return children;
     }
 
     private void BuildChildren(IStyledNode node, TableCellBox parent)
@@ -1488,21 +1431,124 @@ internal sealed class BoxTreeBuilder
         ];
     }
 
+    // Inherited inline text properties (font-family/size/weight/style, color, line-height,
+    // text-decoration, text-transform, white-space, word-break). Shared by element InlineBoxes
+    // (via ResolveCssProperties) and text-node InlineBoxes, whose computed style is the
+    // inherited subset of the parent element (CSS 2.1 §6.2).
+    private static void ApplyInlineTextStyle(IComputedStyle style, InlineBox inline, float fontSize)
+    {
+        // AngleSharp's GetComputedStyle returns "" (not null) when font-family is not cascaded.
+        // Guard against both null and empty so the box keeps its default "serif" in that case,
+        // which the writer recognises. An empty FontFamily causes OwnedPdfWriter to silently
+        // skip the element (FontFamily guard at line ~671). See BuildChildrenWithListMarker
+        // for the same pattern applied to list markers.
+        var fontFamily = NormalizeFontFamily(style.GetValue("font-family"));
+        if (!string.IsNullOrWhiteSpace(fontFamily)) inline.FontFamily = fontFamily;
+        inline.FontSize = fontSize;
+
+        // G18: inline.Bold was already initialised by the shared code above (which handles
+        // the UA bold default for h1-h6 and explicit author declarations). Only override here
+        // when the computed style provides a non-empty explicit value for this inline box
+        // itself (e.g. <strong> has font-weight:bold in UA; explicit "normal" overrides UA).
+        var fontWeight = style.GetValue("font-weight");
+        if (!string.IsNullOrEmpty(fontWeight))
+            inline.Bold = fontWeight is "bold"
+                || (int.TryParse(fontWeight, out int weight) && weight >= 700);
+
+        var fontStyle = style.GetValue("font-style");
+        inline.Italic = fontStyle is "italic" or "oblique";
+
+        inline.Color = style.GetValue("color");
+
+        var verticalAlign = style.GetValue("vertical-align");
+        if (!string.IsNullOrWhiteSpace(verticalAlign)) inline.VerticalAlign = verticalAlign;
+
+        // line-height: normal/null → 1.0f; unitless → factor; px → factor relative to fontSize; % → /100.
+        // Negative values are invalid (CSS 2.1 §10.8.1) and ignored, keeping 'normal'.
+        var lineHeightVal = style.GetValue("line-height");
+        if (!string.IsNullOrEmpty(lineHeightVal) && lineHeightVal != "normal")
+        {
+            ReadOnlySpan<char> lhSpan = lineHeightVal.AsSpan().Trim();
+            if (lhSpan.EndsWith("px", StringComparison.Ordinal))
+            {
+                float px = TryParseFloat(lhSpan[..^2]);
+                float ptVal = px * (float)Units.PxToPt;
+                if (fontSize > 0f && ptVal > 0f) inline.LineHeightFactor = ptVal / fontSize;
+            }
+            else if (lhSpan.EndsWith("%", StringComparison.Ordinal))
+            {
+                float pct = TryParseFloat(lhSpan[..^1]);
+                if (pct > 0f) inline.LineHeightFactor = pct / 100f;
+            }
+            else if (float.TryParse(lhSpan, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out float factor) && factor > 0f)
+            {
+                inline.LineHeightFactor = factor;
+            }
+        }
+
+        // text-decoration: only overwrite if the CSS cascade provides a non-empty value.
+        // An empty string from AngleSharp's GetComputedStyle must not clear a value that was
+        // set explicitly by CreateBox (e.g. for <u>, <s>, <del> elements).
+        var textDecoration = style.GetValue("text-decoration");
+        if (!string.IsNullOrEmpty(textDecoration))
+            inline.TextDecoration = textDecoration.Trim().ToLowerInvariant();
+
+        var textTransform = style.GetValue("text-transform");
+        if (!string.IsNullOrEmpty(textTransform) && textTransform == "uppercase")
+            inline.TextTransform = "uppercase";
+
+        var whiteSpace = style.GetValue("white-space");
+        if (!string.IsNullOrEmpty(whiteSpace) && whiteSpace is "pre-wrap" or "pre-line" or "nowrap")
+        {
+            // Don't overwrite a CreateBox-set "nowrap" (from <nobr>) with a weaker value
+            if (inline.WhiteSpace != "nowrap" || whiteSpace == "nowrap")
+                inline.WhiteSpace = whiteSpace;
+        }
+
+        // Phase 12.4: parse word-break / overflow-wrap / word-wrap.
+        // All three CSS properties produce character-break behavior on overflow; we
+        // normalize to two values: "break-all" (always break) or "break-word" (break only
+        // when a token would otherwise overflow the line). word-break has highest precedence.
+        string? wb = null;
+        var wordBreak = style.GetValue("word-break");
+        if (!string.IsNullOrEmpty(wordBreak))
+        {
+            wb = wordBreak switch
+            {
+                "break-all" => "break-all",
+                "break-word" => "break-word",
+                _ => null,
+            };
+        }
+        if (wb is null)
+        {
+            var overflowWrap = style.GetValue("overflow-wrap");
+            if (string.IsNullOrEmpty(overflowWrap))
+                overflowWrap = style.GetValue("word-wrap"); // legacy alias
+            if (!string.IsNullOrEmpty(overflowWrap) && overflowWrap is "break-word" or "anywhere")
+                wb = "break-word";
+        }
+        if (wb is not null)
+            inline.WordBreak = wb;
+    }
+
     // G18: CSS inheritance for font-weight and text-transform.
-    // Walks the subtree rooted at 'node' and copies 'Bold'/'TextTransform' onto each InlineBox
-    // descendant that has not had an explicit author override (i.e. its current value is the
-    // CSS initial/default: Bold=false, TextTransform=null).
-    // This is intentionally narrow — it only propagates these two properties and only in the
-    // downward direction (parent → child), which is sufficient for the h1-h6 heading case.
+    // Walks the subtree rooted at 'node' and copies 'Bold'/'TextTransform'/'WordBreak'/'WhiteSpace'
+    // onto each InlineBox descendant that has not had an explicit author override.
+    // The owned cascade already inherits these properties (CSS 2.1 §6.2), so a box whose own
+    // computed style carries the property keeps its value: an explicit font-weight:normal inside
+    // a bold block must stay normal. Propagation only fills boxes the cascade left without one
+    // (e.g. synthetic boxes, or a computed style that does not resolve the property).
     private static void PropagateInheritedTextProps(BoxNode node, bool parentBold, string? parentTextTransform, string? parentWordBreak = null, string? parentWhiteSpace = null)
     {
         foreach (var child in node.Children)
         {
             if (child is InlineBox inlineChild)
             {
-                // Apply parent's Bold only if the child still carries the default (false).
-                // A child with Bold=true already had an explicit override (e.g. <strong>).
-                if (!inlineChild.Bold && parentBold)
+                // Apply parent's Bold only if the child still carries the default (false)
+                // and its computed style has no font-weight of its own.
+                if (!inlineChild.Bold && parentBold && !HasComputed(inlineChild, "font-weight"))
                     inlineChild.Bold = true;
                 // Apply parent's TextTransform only if the child has none set.
                 if (inlineChild.TextTransform == null && parentTextTransform != null)
@@ -1512,20 +1558,50 @@ internal sealed class BoxTreeBuilder
                     inlineChild.WordBreak = parentWordBreak;
                 // G29: same selective-override pattern for white-space (don't weaken a
                 // <nobr>-set "nowrap" — only fill when the child has none).
-                if (inlineChild.WhiteSpace == null && parentWhiteSpace != null)
+                if (inlineChild.WhiteSpace == null && parentWhiteSpace != null
+                    && !HasComputed(inlineChild, "white-space"))
                     inlineChild.WhiteSpace = parentWhiteSpace;
+
+                // An inline element with children (nested inline styles) passes its own
+                // effective values on to them.
+                if (inlineChild.Children.Count > 0)
+                    PropagateInheritedTextProps(inlineChild, inlineChild.Bold,
+                        inlineChild.TextTransform, inlineChild.WordBreak, inlineChild.WhiteSpace);
             }
             else
             {
                 // Recurse through anonymous boxes and nested blocks so that deeply nested
                 // text-node InlineBoxes also receive the inherited values.
                 // Effective inherited value for the child itself (may refine parent's):
-                bool childBold = child.Bold || parentBold;
+                bool childBold = HasComputed(child, "font-weight") ? child.Bold : child.Bold || parentBold;
                 string? childTextTransform = child.TextTransform ?? parentTextTransform;
                 string? childWordBreak = child.WordBreak ?? parentWordBreak;
-                string? childWhiteSpace = child.WhiteSpace ?? parentWhiteSpace;
+                string? childWhiteSpace = child.WhiteSpace
+                    ?? (HasComputed(child, "white-space") ? null : parentWhiteSpace);
                 if (childBold || childTextTransform != null || childWordBreak != null || childWhiteSpace != null)
                     PropagateInheritedTextProps(child, childBold, childTextTransform, childWordBreak, childWhiteSpace);
+            }
+        }
+    }
+
+    private static bool HasComputed(BoxNode box, string property) =>
+        !string.IsNullOrEmpty(box.Source?.Style.GetValue(property));
+
+    // An inline element's non-inherited decorations still paint over its descendants' text
+    // (CSS 2.1 §16.3.1 text-decoration, §14.2 background of the inline box) and a link covers
+    // all of its content. Copy them onto descendant runs that do not set their own.
+    private static void PropagateInlineContainerProps(InlineBox container)
+    {
+        foreach (BoxNode child in container.Children)
+        {
+            if (child is InlineBox run)
+            {
+                if (run.TextDecoration is null or "none" && container.TextDecoration is not null)
+                    run.TextDecoration = container.TextDecoration;
+                run.LinkHref ??= container.LinkHref;
+                run.BackgroundColor ??= container.BackgroundColor;
+                if (run.Children.Count > 0)
+                    PropagateInlineContainerProps(run);
             }
         }
     }
@@ -1571,7 +1647,7 @@ internal sealed class BoxTreeBuilder
         bool hasBlockLevel = false;
         foreach (var child in children)
         {
-            if (child is BlockBox or AnonymousBox or TableBox or ReplacedBox or SvgBox)
+            if (child is BlockBox { IsInlineBlock: false } or AnonymousBox or TableBox or ReplacedBox or SvgBox)
             {
                 hasBlockLevel = true;
                 break;
@@ -1586,7 +1662,7 @@ internal sealed class BoxTreeBuilder
 
         foreach (var child in children)
         {
-            if (child is BlockBox or AnonymousBox or TableBox or ReplacedBox or SvgBox)
+            if (child is BlockBox { IsInlineBlock: false } or AnonymousBox or TableBox or ReplacedBox or SvgBox)
             {
                 if (pendingInline.Count > 0)
                 {

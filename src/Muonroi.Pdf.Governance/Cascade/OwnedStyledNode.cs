@@ -41,6 +41,11 @@ internal sealed class OwnedStyledNode : IStyledNode
                 _resolvedMap = _resolver.Resolve(el, _parentResolved);
                 _cachedStyle = new OwnedComputedStyle(_resolvedMap);
             }
+            else if (_node.IsText)
+            {
+                // Text nodes inherit color/font-*/line-height/... from their parent element.
+                _cachedStyle = new OwnedComputedStyle(CascadeResolver.ResolveTextNode(_parentResolved));
+            }
             else
             {
                 _cachedStyle = OwnedComputedStyle.Empty;

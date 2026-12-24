@@ -94,6 +94,11 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             : options.WriterMode;
 
         (float pageWidthPt, float pageHeightPt) = GetPageDimensions(options);
+        // PdfRenderOptions.Zoom: layout coordinates live on a virtual page of (physical / zoom);
+        // the content stream is scaled back by zoom. MediaBox, author-positioned form fields and
+        // signature rects stay in physical space.
+        float zoom = PageZoom.Of(options);
+        float layoutHeightPt = pageHeightPt / zoom;
 
         var store = new StreamingPdfObjectStore(
             mode: effectiveMode,
@@ -223,11 +228,11 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                     string? dict = null;
                     if (el.Source?.BackgroundGradient is { Stops.Count: >= 2 } linGrad)
                     {
-                        dict = BuildAxialShadingDict(linGrad, el.Position, pageHeightPt);
+                        dict = BuildAxialShadingDict(linGrad, el.Position, layoutHeightPt);
                     }
                     else if (el.Source?.BackgroundRadialGradient is { Stops.Count: >= 2 } radGrad)
                     {
-                        dict = BuildRadialShadingDict(radGrad, el.Position, pageHeightPt, out string? ellipseCm);
+                        dict = BuildRadialShadingDict(radGrad, el.Position, layoutHeightPt, out string? ellipseCm);
                         if (ellipseCm is not null)
                             radialEllipseCms[el] = ellipseCm;
                     }
@@ -293,7 +298,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             byte[] rawContent = BuildContentStream(
                 page,
                 i,
-                pageHeightPt,
+                layoutHeightPt,
                 fontResources,
                 imageResources,
                 cpToNewGidMap,
@@ -301,6 +306,8 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 radialEllipseCms,
                 extGStateByKey,
                 structTree);
+            if (!PageZoom.IsIdentity(zoom))
+                rawContent = WrapWithPageScale(rawContent, zoom);
             byte[] compressedContent = CompressFlateDecode(rawContent);
             byte[] contentPayload = encryptor is not null
                 ? encryptor.EncryptData(compressedContent, contentObjIds[i])
@@ -385,10 +392,10 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 if (annot.Href.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                float llx = annot.X;
-                float lly = pageHeightPt - annot.Y - annot.Height;
-                float urx = annot.X + annot.Width;
-                float ury = pageHeightPt - annot.Y;
+                float llx = annot.X * zoom;
+                float lly = (layoutHeightPt - annot.Y - annot.Height) * zoom;
+                float urx = (annot.X + annot.Width) * zoom;
+                float ury = (layoutHeightPt - annot.Y) * zoom;
 
                 store.WriteObject(annotObjId, w =>
                 {
@@ -1677,6 +1684,38 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 currentSize = 0f;
             }
 
+            // Plain (square-cornered) borders on block-level boxes: each declared side is stroked in
+            // its own colour, inset by half its width so the stroke stays inside the border box.
+            // Table cells draw their own borders below; inline text runs carry no box border.
+            if (el.Source is { BorderRadius: <= 0f } squareBox
+                && el.Source is not TableCellBox and not InlineBox
+                && (squareBox.BorderTop > 0f || squareBox.BorderRight > 0f
+                    || squareBox.BorderBottom > 0f || squareBox.BorderLeft > 0f))
+            {
+                sb.AppendLine("ET");
+                sb.AppendLine("q");
+                if (GsFor(squareBox.Opacity) is { } sqGs)
+                    sb.AppendLine($"/{sqGs} gs");
+                if (TransformFor(el) is { } sqRot)
+                    AppendCm(sb, sqRot);
+                float left = el.Position.X;
+                float right = el.Position.X + el.Position.Width;
+                float top = pageHeightPt - el.Position.Y;
+                float bottom = pageHeightPt - el.Position.Y - el.Position.Height;
+                AppendBorderSide(sb, squareBox, "top", squareBox.BorderTop,
+                    left, top - squareBox.BorderTop / 2f, right, top - squareBox.BorderTop / 2f);
+                AppendBorderSide(sb, squareBox, "right", squareBox.BorderRight,
+                    right - squareBox.BorderRight / 2f, bottom, right - squareBox.BorderRight / 2f, top);
+                AppendBorderSide(sb, squareBox, "bottom", squareBox.BorderBottom,
+                    left, bottom + squareBox.BorderBottom / 2f, right, bottom + squareBox.BorderBottom / 2f);
+                AppendBorderSide(sb, squareBox, "left", squareBox.BorderLeft,
+                    left + squareBox.BorderLeft / 2f, bottom, left + squareBox.BorderLeft / 2f, top);
+                sb.AppendLine("Q");
+                sb.AppendLine("BT");
+                currentFamily = null;
+                currentSize = 0f;
+            }
+
             // Inline <svg> vector rendering (pure PDF path operators).
             if (el.Source is SvgBox svgBox)
             {
@@ -1707,13 +1746,32 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 srcToResName.TryGetValue(bgSrc, out string? bgImgRes))
             {
                 sb.AppendLine("ET");
-                float bgImgX = el.Position.X;
-                float bgImgY = pageHeightPt - el.Position.Y - el.Position.Height;
-                float bgImgW = el.Position.Width;
-                float bgImgH = el.Position.Height;
+                BoxNode bgBox = el.Source;
+                // background-origin: padding-box; background-clip: border-box (CSS initial values).
+                var paddingBox = new Rect(
+                    el.Position.X + bgBox.BorderLeft,
+                    el.Position.Y + bgBox.BorderTop,
+                    el.Position.Width - bgBox.BorderLeft - bgBox.BorderRight,
+                    el.Position.Height - bgBox.BorderTop - bgBox.BorderBottom);
+                IComputedStyle? bgStyle = bgBox.Source?.Style;
+                IReadOnlyList<Rect> tiles = BackgroundImageLayout.Tiles(paddingBox,
+                    bgBox.BackgroundImageNaturalWidth, bgBox.BackgroundImageNaturalHeight,
+                    bgStyle?.GetValue("background-size"),
+                    bgStyle?.GetValue("background-position"),
+                    bgStyle?.GetValue("background-repeat"));
+                CultureInfo inv = CultureInfo.InvariantCulture;
                 sb.AppendLine("q");
-                sb.AppendLine($"{bgImgW.ToString("F4", CultureInfo.InvariantCulture)} 0 0 {bgImgH.ToString("F4", CultureInfo.InvariantCulture)} {bgImgX.ToString("F4", CultureInfo.InvariantCulture)} {bgImgY.ToString("F4", CultureInfo.InvariantCulture)} cm");
-                sb.AppendLine($"/{bgImgRes} Do");
+                sb.Append(el.Position.X.ToString("F4", inv)).Append(' ')
+                  .Append((pageHeightPt - el.Position.Y - el.Position.Height).ToString("F4", inv)).Append(' ')
+                  .Append(el.Position.Width.ToString("F4", inv)).Append(' ')
+                  .Append(el.Position.Height.ToString("F4", inv)).AppendLine(" re W n");
+                foreach (Rect tile in tiles)
+                {
+                    sb.AppendLine("q");
+                    sb.AppendLine($"{tile.Width.ToString("F4", inv)} 0 0 {tile.Height.ToString("F4", inv)} {tile.X.ToString("F4", inv)} {(pageHeightPt - tile.Y - tile.Height).ToString("F4", inv)} cm");
+                    sb.AppendLine($"/{bgImgRes} Do");
+                    sb.AppendLine("Q");
+                }
                 sb.AppendLine("Q");
                 sb.AppendLine("BT");
                 currentFamily = null;
@@ -2198,6 +2256,29 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         return sb.ToString();
     }
 
+    // Strokes one border side as a line. Skips zero widths and border-style none/hidden. The
+    // colour falls back to the element's `color` (CSS initial value currentColor), then black.
+    private static void AppendBorderSide(StringBuilder sb, BoxNode box, string side, float width,
+        float x1, float y1, float x2, float y2)
+    {
+        if (width <= 0f) return;
+        string? style = box.Source?.Style?.GetValue($"border-{side}-style")?.Trim();
+        if (style is "none" or "hidden") return;
+
+        string? color = box.Source?.Style?.GetValue($"border-{side}-color")?.Trim();
+        if (string.IsNullOrEmpty(color) || string.Equals(color, "currentcolor", StringComparison.OrdinalIgnoreCase))
+            color = box.Source?.Style?.GetValue("color");
+        (float r, float g, float b, _) = ParseColorWithAlpha(string.IsNullOrEmpty(color) ? "black" : color);
+
+        CultureInfo inv = CultureInfo.InvariantCulture;
+        sb.Append(r.ToString("F4", inv)).Append(' ')
+          .Append(g.ToString("F4", inv)).Append(' ')
+          .Append(b.ToString("F4", inv)).AppendLine(" RG");
+        sb.Append(width.ToString("F4", inv)).AppendLine(" w");
+        sb.Append(x1.ToString("F4", inv)).Append(' ').Append(y1.ToString("F4", inv)).Append(" m ")
+          .Append(x2.ToString("F4", inv)).Append(' ').Append(y2.ToString("F4", inv)).AppendLine(" l S");
+    }
+
     // ── helper: color ─────────────────────────────────────────────────────────
 
     private static (float R, float G, float B) ParseColor(string? cssColor)
@@ -2373,6 +2454,19 @@ internal sealed class OwnedPdfWriter : IPdfWriter
     }
 
     // ── helper: page dimensions ───────────────────────────────────────────────
+
+    // Scales a whole page content stream: q zoom 0 0 zoom 0 0 cm ... Q.
+    private static byte[] WrapWithPageScale(byte[] content, float zoom)
+    {
+        string z = zoom.ToString("F4", CultureInfo.InvariantCulture);
+        byte[] prefix = Encoding.ASCII.GetBytes($"q\n{z} 0 0 {z} 0 0 cm\n");
+        byte[] suffix = Encoding.ASCII.GetBytes("\nQ\n");
+        var result = new byte[prefix.Length + content.Length + suffix.Length];
+        prefix.CopyTo(result, 0);
+        content.CopyTo(result, prefix.Length);
+        suffix.CopyTo(result, prefix.Length + content.Length);
+        return result;
+    }
 
     private static (float Width, float Height) GetPageDimensions(PdfRenderOptions options)
     {

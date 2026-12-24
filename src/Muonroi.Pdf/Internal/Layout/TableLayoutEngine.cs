@@ -15,12 +15,18 @@ internal sealed class TableLayoutEngine
 
     public float Layout(TableBox table, LayoutContext context, List<PositionedElement> output, int pageIndex)
     {
-        float tableWidth = table.Width > 0f ? table.Width : context.AvailableWidth;
+        // CSS 2.1 §10.2: a percentage width resolves against the containing block.
+        float tableWidth = TryParsePercent(table.WidthRaw, out float tablePct)
+            ? context.AvailableWidth * tablePct / 100f
+            : table.Width > 0f ? table.Width : context.AvailableWidth;
         float borderSpacing = table.BorderSpacing;
         if (string.Equals(table.BorderCollapse, "collapse", StringComparison.OrdinalIgnoreCase))
             borderSpacing = 0f;
         float startY = context.CurrentY;
-        float tableX = context.PageMarginLeftPt;
+        // A table nested in a cell (or any positioned block) starts at that container's content
+        // edge, the same origin BlockLayoutEngine uses for the TableBox element itself.
+        float tableX = (context.ContentOriginX > 0f ? context.ContentOriginX : context.PageMarginLeftPt)
+            + table.MarginLeft;
 
         var rows = CollectRows(table, out int headerRowCount, out var rowBoxes);
         if (rows.Count == 0) return 0f;
@@ -111,10 +117,14 @@ internal sealed class TableLayoutEngine
                     shareRepeatLists: true);
                 var cellOut = new List<PositionedElement>();
                 var savedWidthRaw = cell.WidthRaw;
+                float savedWidth = cell.Width;
                 cell.Width = cellWidth;
                 cell.WidthRaw = null;
                 _blockEngine.Layout(cell, cellCtx, cellOut, pageIndex);
+                // Restore the author width: a nested table is laid out again on every measuring
+                // pass of its ancestors and must size its columns from CSS, not the last pass.
                 cell.WidthRaw = savedWidthRaw;
+                cell.Width = savedWidth;
 
                 var cellElement = new PositionedElement
                 {
@@ -248,10 +258,12 @@ internal sealed class TableLayoutEngine
         // Column solver has already resolved cell.Width from WidthRaw; clear WidthRaw
         // so ResolveWidth inside Layout does not reapply the % against the column width.
         var savedWidthRaw = cell.WidthRaw;
+        float savedWidth = cell.Width;
         cell.Width = cellWidth;
         cell.WidthRaw = null;
         float height = _blockEngine.Layout(cell, mc, new List<PositionedElement>(), 0);
         cell.WidthRaw = savedWidthRaw;  // restore defensively for any subsequent reads
+        cell.Width = savedWidth;
         return height;
     }
 
@@ -472,6 +484,7 @@ internal sealed class TableLayoutEngine
     {
         float[] minW = new float[columnCount];
         float[] prefW = new float[columnCount];
+        bool[] pctCol = new bool[columnCount];
 
         // Step A: non-spanning cells.
         foreach (var row in rows)
@@ -490,6 +503,7 @@ internal sealed class TableLayoutEngine
                 float declared = tableWidth * pct / 100f;
                 pf = MathF.Max(pf, declared);
                 mn = MathF.Max(mn, declared);
+                pctCol[c] = true;
             }
             if (mn > minW[c]) minW[c] = mn;
             if (pf > prefW[c]) prefW[c] = pf;
@@ -532,7 +546,24 @@ internal sealed class TableLayoutEngine
         float totalPref = prefW.Sum();
         float[] result = new float[columnCount];
 
-        if (totalPref <= avail)
+        int autoCols = pctCol.Count(p => !p);
+        if (totalPref <= avail && autoCols > 0 && autoCols < columnCount)
+        {
+            // Percentage columns keep their declared width; the spare width goes to the auto
+            // columns in proportion to their max-content width (as browsers do), so a
+            // `<td style="width:20%">` next to an auto title column stays at 20%.
+            float spare = avail - totalPref;
+            float autoPref = 0f;
+            for (int c = 0; c < columnCount; c++)
+                if (!pctCol[c]) autoPref += prefW[c];
+            for (int c = 0; c < columnCount; c++)
+            {
+                float share = pctCol[c] ? 0f
+                    : autoPref > 0f ? spare * prefW[c] / autoPref : spare / autoCols;
+                result[c] = prefW[c] + share;
+            }
+        }
+        else if (totalPref <= avail)
         {
             float bonus = columnCount > 0 ? (avail - totalPref) / columnCount : 0f;
             for (int c = 0; c < columnCount; c++)
@@ -555,40 +586,146 @@ internal sealed class TableLayoutEngine
         return result;
     }
 
-    // Approximate min-content (longest word) and preferred-content (full line) widths.
-    private static (float min, float preferred) ContentWidths(TableCellBox cell, ITextMetrics metrics)
-    {
-        float min = 0f, pref = 0f;
-        AccumulateWidths(cell, metrics, ref min, ref pref);
-        return (min, pref);
-    }
+    // CSS 2.1 §17.5.2.2: a cell's min-content (narrowest without overflow) and max-content
+    // (preferred, no wrapping) widths, including the cell's own padding and border.
+    private static (float min, float preferred) ContentWidths(TableCellBox cell, ITextMetrics metrics) =>
+        IntrinsicWidths(cell, metrics);
 
-    private static void AccumulateWidths(BoxNode box, ITextMetrics metrics, ref float min, ref float pref)
+    /// <summary>
+    /// Min-content and max-content widths of <paramref name="box"/> including its padding and
+    /// border (and its margins, except for table cells). Also the shrink-to-fit basis of
+    /// inline-blocks (CSS 2.1 §10.3.9).
+    /// </summary>
+    internal static (float Min, float Pref) IntrinsicWidths(BoxNode box, ITextMetrics metrics)
     {
-        if (box is InlineBox inline && !string.IsNullOrEmpty(inline.Text))
+        switch (box)
         {
-            float wordW = 0f, lineW = 0f;
-            foreach (char c in inline.Text)
+            case InlineBox inline when inline.Text != null || inline.Children.Count == 0:
+                return TextWidths(inline, metrics);
+            case ReplacedBox img:
             {
-                float cw = metrics.GetCharWidth(c, inline.FontFamily, inline.FontSize, inline.Bold, inline.Italic);
-                if (c is ' ' or '\t' or '\n')
+                // An image is atomic: it neither wraps nor shrinks below its used width.
+                float w = img.Width > 0f ? img.Width
+                    : img.NaturalWidth > 0f
+                        ? (img.Height > 0f && img.NaturalHeight > 0f
+                            ? img.Height * img.NaturalWidth / img.NaturalHeight
+                            : img.NaturalWidth)
+                        : 0f;
+                if (img.MaxWidth >= 0f && w > img.MaxWidth) w = img.MaxWidth;
+                w += HorizontalExtras(img) + img.MarginLeft + img.MarginRight;
+                return (w, w);
+            }
+            case TableRowBox row:
+            {
+                // Cells of a nested table's row sit side by side.
+                float rowMin = 0f, rowPref = 0f;
+                foreach (BoxNode cell in row.Children)
                 {
-                    if (wordW > min) min = wordW;
-                    lineW += cw;
-                    wordW = 0f;
+                    (float cMin, float cPref) = IntrinsicWidths(cell, metrics);
+                    rowMin += cMin;
+                    rowPref += cPref;
                 }
-                else
+                return (rowMin, rowPref);
+            }
+        }
+
+        float min = 0f, pref = 0f, line = 0f;
+        InlineBox? lineFont = null;
+        bool lineStarted = false;
+        // Under white-space:nowrap/pre the inline siblings of a line cannot wrap apart, so the
+        // whole line is also the minimum.
+        string? whiteSpace = box.WhiteSpace ?? box.Source?.Style.GetValue("white-space");
+        bool noWrap = whiteSpace is "nowrap" or "pre";
+        foreach (BoxNode child in box.Children)
+        {
+            (float cMin, float cPref) = IntrinsicWidths(child, metrics);
+            if (cMin > min) min = cMin;
+            if (child.IsInlineLevel && child is not LineBreakBox)
+            {
+                // Inline siblings share a line in the max-content layout, separated by the
+                // inter-word space the inline layout puts between them.
+                InlineBox? font = child as InlineBox ?? (child as BlockBox)?.InlineStrut;
+                if (lineStarted && cPref > 0f && (lineFont ?? font) is { } spaceFont)
+                    line += metrics.GetCharWidth(' ', spaceFont.FontFamily, spaceFont.FontSize, spaceFont.Bold, spaceFont.Italic);
+                if (cPref > 0f)
                 {
-                    wordW += cw;
-                    lineW += cw;
+                    line += cPref;
+                    lineStarted = true;
+                    lineFont = font ?? lineFont;
                 }
             }
-            if (wordW > min) min = wordW;
-            if (lineW > pref) pref = lineW;
-            return;
+            else
+            {
+                if (line > pref) pref = line;
+                if (noWrap && line > min) min = line;
+                line = 0f;
+                lineStarted = false;
+                if (child is not LineBreakBox && cPref > pref) pref = cPref;
+            }
         }
-        foreach (var child in box.Children)
-            AccumulateWidths(child, metrics, ref min, ref pref);
+        if (line > pref) pref = line;
+        if (noWrap && line > min) min = line;
+        if (pref < min) pref = min;
+
+        // CSS 2.1 §10.4: min-width raises both contributions of a non-cell box.
+        if (box is not TableCellBox && box.MinWidth > 0f)
+        {
+            if (box.MinWidth > min) min = box.MinWidth;
+            if (box.MinWidth > pref) pref = box.MinWidth;
+        }
+
+        // An author length width (percentages resolve later, against the table) fixes the
+        // box's contribution; content wider than it still sets the minimum.
+        if (box.Width > 0f)
+        {
+            if (box.Width > min) min = box.Width;
+            pref = box is TableCellBox ? MathF.Max(min, box.Width) : box.Width;
+        }
+
+        float extras = HorizontalExtras(box) + (box is TableCellBox ? 0f : box.MarginLeft + box.MarginRight);
+        return (min + extras, pref + extras);
+    }
+
+    private static float HorizontalExtras(BoxNode box) =>
+        box.PaddingLeft + box.PaddingRight + box.BorderLeft + box.BorderRight;
+
+    // Min = longest unbreakable word (the whole text under white-space:nowrap); pref = full line.
+    private static (float Min, float Pref) TextWidths(InlineBox inline, ITextMetrics metrics)
+    {
+        if (string.IsNullOrEmpty(inline.Text)) return (0f, 0f);
+        bool preserve = inline.WhiteSpace is "pre" or "pre-wrap";
+        float min = 0f, wordW = 0f, lineW = 0f;
+        bool prevSpace = true; // leading whitespace collapses away (CSS 2.1 §16.6.1)
+        bool pendingSpace = false; // trailing whitespace collapses away too
+        foreach (char c in inline.Text)
+        {
+            if (c is ' ' or '\t' or '\n' or '\r')
+            {
+                if (wordW > min) min = wordW;
+                wordW = 0f;
+                if (preserve)
+                {
+                    lineW += metrics.GetCharWidth(' ', inline.FontFamily, inline.FontSize, inline.Bold, inline.Italic);
+                    continue;
+                }
+                // A run of source whitespace renders as one space between words.
+                if (!prevSpace) pendingSpace = true;
+                prevSpace = true;
+                continue;
+            }
+            if (pendingSpace)
+            {
+                lineW += metrics.GetCharWidth(' ', inline.FontFamily, inline.FontSize, inline.Bold, inline.Italic);
+                pendingSpace = false;
+            }
+            prevSpace = false;
+            float cw = metrics.GetCharWidth(c, inline.FontFamily, inline.FontSize, inline.Bold, inline.Italic);
+            wordW += cw;
+            lineW += cw;
+        }
+        if (wordW > min) min = wordW;
+        if (inline.WhiteSpace is "nowrap" or "pre") min = lineW;
+        return (min, lineW);
     }
 
     // G20: parse a CSS percentage string (e.g. "16%", " 16% ") into a float value 0-100.
