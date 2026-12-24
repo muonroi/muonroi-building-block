@@ -40,7 +40,8 @@ internal sealed record ScopedSqlCommandSummary(
     IReadOnlyList<string>? MutationReferencedIds,
     IReadOnlyList<string>? InsertReferencedIds,
     IReadOnlyList<PeerSqlWriteEventRecord>? WriteEvents = null,
-    IReadOnlyList<string>? ReadTables = null);
+    IReadOnlyList<string>? ReadTables = null,
+    bool HasTenantPredicate = false);
 
 /// <summary>
 /// Thread-safe, AsyncLocal-scoped EF Core and ADO.NET (<c>SqlClientDiagnosticListener</c>)
@@ -314,6 +315,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         int insertCount = 0;
         int updateCount = 0;
         int deleteCount = 0;
+        bool hasTenantPredicate = false;
         List<string> readTables = [];
         HashSet<string> seenReadTables = new(StringComparer.OrdinalIgnoreCase);
         List<string> writeTables = [];
@@ -329,6 +331,11 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         foreach (ObservedSqlCommand cmd in commands)
         {
             bool isPassive = passiveCheck(cmd.TableName);
+            if (!isPassive && cmd.HasTenantPredicate)
+            {
+                hasTenantPredicate = true;
+            }
+
             bool isSelect = string.Equals(cmd.Operation, "SELECT", StringComparison.OrdinalIgnoreCase);
             bool isWrite = IsWriteOperation(cmd.Operation);
             bool isInsert = IsInsertOperation(cmd.Operation);
@@ -444,7 +451,8 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             MutationReferencedIds: mutationReferencedIds.Count > 0 ? mutationReferencedIds : Array.Empty<string>(),
             InsertReferencedIds: insertReferencedIds.Count > 0 ? insertReferencedIds : Array.Empty<string>(),
             WriteEvents: writeEvents.Count > 0 ? writeEvents : null,
-            ReadTables: sortedReadTables);
+            ReadTables: sortedReadTables,
+            HasTenantPredicate: hasTenantPredicate);
     }
 
     private static IEnumerable<string> ExtractReadTablesFromSelectSql(string sql)

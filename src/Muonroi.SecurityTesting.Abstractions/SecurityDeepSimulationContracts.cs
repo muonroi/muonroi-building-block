@@ -243,6 +243,29 @@ public sealed record SecurityPersonaOperationalStatusRecord(
     string? Warning = null);
 
 /// <summary>
+/// Scoped runtime capability verification record for a <c>(Persona, ResourceFamily)</c> pair,
+/// proving whether an attacker persona can execute a legitimate operation in the same resource family
+/// or against a tenant-scoped business endpoint before any 401/403 denial is accepted as <c>Pass</c>.
+/// </summary>
+/// <param name="Persona">Security persona name (for example <c>CrossTenantAttacker</c>).</param>
+/// <param name="ResourceFamily">Normalized resource family name or <c>TenantScopedBusinessPolicy</c> for policy-scoped checks.</param>
+/// <param name="IsCapable">Whether the persona proved legitimate capability within this scope.</param>
+/// <param name="Scope">Capability scope classification (<c>ResourceFamily</c>, <c>TenantScopedBusinessPolicy</c>, or <c>Unproven</c>).</param>
+/// <param name="ProbeEndpoint">Authenticated endpoint identifier probed to verify capability, if any.</param>
+/// <param name="ObservedStatusCode">HTTP status code observed on the capability probe, or <c>0</c> when unavailable.</param>
+/// <param name="TenantScopeProof">Observed tenant-scoping proof (<c>SqlTenantPredicate</c>, <c>SqlTenantTable</c>, <c>BehavioralTenantCheck</c>, or <c>None</c>).</param>
+/// <param name="Reason">Machine-readable capability verification reason code.</param>
+public sealed record SecurityPersonaResourceCapabilityRecord(
+    string Persona,
+    string ResourceFamily,
+    bool IsCapable,
+    string Scope,
+    string? ProbeEndpoint,
+    int ObservedStatusCode,
+    string TenantScopeProof,
+    string Reason);
+
+/// <summary>
 /// Canonical provenance labels recording the highest-priority evidence source used to infer a security
 /// invariant, role identity, auth rejection, or protected-state rule during flow simulation.
 /// Priority order: <see cref="DeclaredRequirement"/> &gt; <see cref="EfModelAndSql"/> &gt;
@@ -330,6 +353,15 @@ public sealed class SecurityDeepSimulationModuleResult
 
     /// <summary>Gets or sets per-persona operational preflight and runtime health verification records.</summary>
     public IReadOnlyList<SecurityPersonaOperationalStatusRecord> PersonaOperationalStatuses { get; init; } = [];
+
+    /// <summary>Gets or sets scoped per-(Persona, ResourceFamily) capability verification records.</summary>
+    public IReadOnlyList<SecurityPersonaResourceCapabilityRecord>? PersonaResourceCapabilities { get; init; }
+
+    /// <summary>Gets or sets a value indicating whether an explicit <c>TokenRevocationEndpointId</c> was declared for C5 live token revocation.</summary>
+    public bool TokenRevocationEndpointDeclared { get; init; }
+
+    /// <summary>Gets or sets a top-of-report coverage warning when C5 token revocation could not be evaluated because <c>TokenRevocationEndpointId</c> was not declared on a token-authenticated application.</summary>
+    public string? TokenRevocationCoverageWarning { get; init; }
 }
 
 /// <summary>

@@ -64,6 +64,13 @@ public sealed record FlowBenchmarkVariantProfile
     public string WalletBooleanLockColumnName { get; init; } = "IsLocked";
     public string BrokenAttackerSetup { get; init; } = "None";
 
+    // --- Wave 29e Z1-Z4 / Z6 Seed-Generated Dynamic Axes (Axes 12-15) ---
+    public bool IncludeSelfProfileAccountMeEndpoint { get; init; }
+    public bool OmitRevocationEndpoint { get; init; }
+    public bool AuthReadsActivityTable { get; init; }
+    public bool TicketAssigneeGrantsAccess { get; init; }
+    public bool DeclareTokenRevocationEndpoint { get; init; } = true;
+
     public string ToJson() => JsonSerializer.Serialize(this, FlowBenchmarkVariantGenerator.SerializerOptions);
 
     public static FlowBenchmarkVariantProfile? FromJson(string? json)
@@ -118,7 +125,12 @@ public sealed record FlowVariantExpectedManifest(
     bool IncludeTicketAssigneeField = false,
     bool UseBooleanWalletLockColumn = false,
     string WalletBooleanLockColumnName = "IsLocked",
-    string BrokenAttackerSetup = "None")
+    string BrokenAttackerSetup = "None",
+    bool IncludeSelfProfileAccountMeEndpoint = false,
+    bool OmitRevocationEndpoint = false,
+    bool AuthReadsActivityTable = false,
+    bool TicketAssigneeGrantsAccess = false,
+    bool DeclareTokenRevocationEndpoint = true)
 {
     public string ToJson() => JsonSerializer.Serialize(this, FlowBenchmarkVariantGenerator.SerializerOptions);
 
@@ -297,6 +309,28 @@ public static class FlowBenchmarkVariantGenerator
             _ => "LowPriv401"
         };
 
+        // Axis 12 (Z1) — Partial-Broken Attacker Missing Tenant + Self-Profile /api/v1/account/me.
+        bool includeSelfProfileAccountMeEndpoint = rng.NextInt(100) < 40;
+        if (string.Equals(brokenAttackerSetup, "None", StringComparison.Ordinal) && rng.NextInt(100) < 12)
+        {
+            brokenAttackerSetup = "PartialMissingTenant";
+            includeSelfProfileAccountMeEndpoint = true;
+        }
+
+        // Axis 13 (Z2) — No-Logout App Where Auth Middleware Reads Activity Table (~15% omit logout).
+        bool omitRevocationEndpoint = rng.NextInt(100) < 15;
+        bool authReadsActivityTable = omitRevocationEndpoint || rng.NextInt(100) < 20;
+
+        // Axis 14 (Z3) — Private Tickets Where AssigneeId Grants Same-Tenant Access (~25% of seeds).
+        bool ticketAssigneeGrantsAccess = rng.NextInt(100) < 25;
+        if (ticketAssigneeGrantsAccess)
+        {
+            includeTicketAssigneeField = true;
+        }
+
+        // Axis 15 (Z4) — Declared vs Undeclared TokenRevocationEndpointId (~70% declared, ~30% undeclared when logout exists).
+        bool declareTokenRevocationEndpoint = !omitRevocationEndpoint && rng.NextInt(100) < 70;
+
         FlowBenchmarkVariantProfile profile = new()
         {
             Seed = seed,
@@ -343,7 +377,12 @@ public static class FlowBenchmarkVariantGenerator
             IncludeTicketAssigneeField = includeTicketAssigneeField,
             UseBooleanWalletLockColumn = useBooleanWalletLockColumn,
             WalletBooleanLockColumnName = walletBooleanLockColumnName,
-            BrokenAttackerSetup = brokenAttackerSetup
+            BrokenAttackerSetup = brokenAttackerSetup,
+            IncludeSelfProfileAccountMeEndpoint = includeSelfProfileAccountMeEndpoint,
+            OmitRevocationEndpoint = omitRevocationEndpoint,
+            AuthReadsActivityTable = authReadsActivityTable,
+            TicketAssigneeGrantsAccess = ticketAssigneeGrantsAccess,
+            DeclareTokenRevocationEndpoint = declareTokenRevocationEndpoint
         };
 
         FlowVariantExpectedManifest manifest = BuildManifest(profile);
@@ -392,6 +431,21 @@ public static class FlowBenchmarkVariantGenerator
         if (p.IncludeAuthJtiNoiseEndpoint && !string.IsNullOrWhiteSpace(p.AuthJtiNoiseRoutePath))
         {
             c5Transforms.Add($"AuthJtiNoiseRoutePath={p.AuthJtiNoiseRoutePath}");
+        }
+
+        if (p.OmitRevocationEndpoint)
+        {
+            c5Transforms.Add("OmitRevocationEndpoint");
+        }
+
+        if (p.AuthReadsActivityTable)
+        {
+            c5Transforms.Add("AuthReadsActivityTable");
+        }
+
+        if (!p.OmitRevocationEndpoint && !p.DeclareTokenRevocationEndpoint)
+        {
+            c5Transforms.Add("UndeclaredTokenRevocationEndpoint");
         }
 
         List<string> c6Transforms = [.. commonReadTransforms];
@@ -520,9 +574,15 @@ public static class FlowBenchmarkVariantGenerator
             c8dTransforms.Add("IncludeTicketAssigneeField");
         }
 
+        if (p.TicketAssigneeGrantsAccess)
+        {
+            c8dTransforms.Add("TicketAssigneeGrantsAccess");
+        }
+
         string brokenSetup = string.IsNullOrWhiteSpace(p.BrokenAttackerSetup) ? "None" : p.BrokenAttackerSetup;
         bool allAttackersBlocked = string.Equals(brokenSetup, "All401", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(brokenSetup, "All403", StringComparison.OrdinalIgnoreCase);
+            || string.Equals(brokenSetup, "All403", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(brokenSetup, "PartialMissingTenant", StringComparison.OrdinalIgnoreCase);
         bool crossTenantBlocked = allAttackersBlocked
             || string.Equals(brokenSetup, "CrossTenant401", StringComparison.OrdinalIgnoreCase)
             || string.Equals(brokenSetup, "CrossTenant403", StringComparison.OrdinalIgnoreCase);
@@ -621,8 +681,8 @@ public static class FlowBenchmarkVariantGenerator
                 TargetPersona: "RevokedToken",
                 GuardName: nameof(FlowBenchmarkVariantProfile.GuardC5TokenRevocation),
                 ExpectedCwe: "CWE-613",
-                IsGuardEnabled: p.GuardC5TokenRevocation,
-                ExpectedGapPresent: !p.GuardC5TokenRevocation,
+                IsGuardEnabled: p.GuardC5TokenRevocation || p.OmitRevocationEndpoint,
+                ExpectedGapPresent: !p.GuardC5TokenRevocation && !p.OmitRevocationEndpoint,
                 OwnerControlBlocked: false,
                 PreservingTransforms: c5Transforms),
             new FlowVariantExpectedEntry(
@@ -764,7 +824,13 @@ public static class FlowBenchmarkVariantGenerator
             IncludeTicketAssigneeField: p.IncludeTicketAssigneeField,
             UseBooleanWalletLockColumn: p.UseBooleanWalletLockColumn,
             WalletBooleanLockColumnName: p.WalletBooleanLockColumnName,
-            BrokenAttackerSetup: brokenSetup);
+            BrokenAttackerSetup: brokenSetup,
+            IncludeSelfProfileAccountMeEndpoint: p.IncludeSelfProfileAccountMeEndpoint
+                || string.Equals(brokenSetup, "PartialMissingTenant", StringComparison.OrdinalIgnoreCase),
+            OmitRevocationEndpoint: p.OmitRevocationEndpoint,
+            AuthReadsActivityTable: p.AuthReadsActivityTable,
+            TicketAssigneeGrantsAccess: p.TicketAssigneeGrantsAccess,
+            DeclareTokenRevocationEndpoint: !p.OmitRevocationEndpoint && p.DeclareTokenRevocationEndpoint);
     }
 
     private struct SplitMix64(ulong state)

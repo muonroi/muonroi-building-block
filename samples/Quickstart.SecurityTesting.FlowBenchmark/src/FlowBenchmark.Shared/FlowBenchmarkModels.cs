@@ -126,7 +126,19 @@ public sealed class FlowBenchmarkOptions
         ? VariantProfile.AuthJtiNoiseRoutePath.TrimStart('/')
         : "api/v1/auth/heartbeat";
 
-    public bool EffectiveIncludeTicketAssigneeField => VariantProfile?.IncludeTicketAssigneeField ?? false;
+    public bool EffectiveIncludeTicketAssigneeField =>
+        (VariantProfile?.IncludeTicketAssigneeField ?? false)
+        || EffectiveTicketAssigneeGrantsAccess;
+
+    public bool EffectiveIncludeSelfProfileAccountMeEndpoint =>
+        (VariantProfile?.IncludeSelfProfileAccountMeEndpoint ?? false)
+        || string.Equals(VariantProfile?.BrokenAttackerSetup, "PartialMissingTenant", StringComparison.OrdinalIgnoreCase);
+
+    public bool EffectiveOmitRevocationEndpoint => VariantProfile?.OmitRevocationEndpoint ?? false;
+
+    public bool EffectiveAuthReadsActivityTable => VariantProfile?.AuthReadsActivityTable ?? false;
+
+    public bool EffectiveTicketAssigneeGrantsAccess => VariantProfile?.TicketAssigneeGrantsAccess ?? false;
 
     public bool EffectiveUseBooleanWalletLockColumn => VariantProfile?.UseBooleanWalletLockColumn ?? false;
 

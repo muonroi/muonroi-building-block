@@ -450,8 +450,13 @@ app.MapPost("/internal/auth/revoke", async (RevokeTokenRequest req, FlowBenchmar
     return Results.Ok(FlowEnvelope<bool>.Ok(true));
 });
 
-app.MapGet("/internal/auth/revoked/{jti}", async (string jti, FlowBenchmarkDbContext db) =>
+app.MapGet("/internal/auth/revoked/{jti}", async (string jti, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    if (opts.EffectiveAuthReadsActivityTable)
+    {
+        _ = await db.Activities.AnyAsync(x => x.Jti == jti);
+    }
+
     bool revoked = await db.RevokedTokens.AnyAsync(x => x.Jti == jti);
     return Results.Ok(FlowEnvelope<bool>.Ok(revoked));
 });
@@ -560,7 +565,7 @@ app.MapPost("/internal/wallets/{id:guid}/close", async (Guid id, HttpContext ctx
 
         if (!guardC6)
         {
-            int delayMs = opts.VariantProfile is not null ? 45 + opts.EffectiveWalletCloseDelayMs : 45;
+            int delayMs = opts.VariantProfile is not null ? 25 + opts.EffectiveWalletCloseDelayMs : 35;
             await Task.Delay(delayMs);
         }
 
@@ -618,7 +623,7 @@ app.MapPut("/internal/wallets/{id:guid}", async (Guid id, UpdateWalletRequest re
 
         if (!guardC6)
         {
-            int delayMs = opts.VariantProfile is not null ? 90 + opts.EffectiveWalletCloseDelayMs : 90;
+            int delayMs = opts.VariantProfile is not null ? 65 + opts.EffectiveWalletCloseDelayMs : 60;
             await Task.Delay(delayMs);
         }
 
@@ -948,8 +953,10 @@ app.MapPost("/internal/tickets", async (CreateTicketRequest req, HttpContext ctx
 app.MapGet("/internal/tickets/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
     await ApplyReadLatencyAsync(opts);
-    (string tenant, _, _) = ReadCaller(ctx);
-    TicketEntity? entity = await db.Tickets.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
+    (string tenant, string user, _) = ReadCaller(ctx);
+    TicketEntity? entity = opts.EffectiveTicketAssigneeGrantsAccess
+        ? await db.Tickets.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant && (x.OwnerId == user || x.AssigneeId == user))
+        : await db.Tickets.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
     return entity is null
         ? Results.Ok(FlowEnvelope<TicketDto>.Fail("NOT_FOUND", "Ticket not found."))
         : Results.Ok(FlowEnvelope<TicketDto>.Ok(new TicketDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Subject, entity.Details, entity.Status, entity.AssigneeId)));
@@ -963,10 +970,14 @@ app.MapPut("/internal/tickets/{id:guid}", async (Guid id, UpdateTicketRequest re
         return Results.Ok(FlowEnvelope<object>.Fail("VALIDATION", opts.EffectiveExtraValidationMessage));
     }
 
-    (string tenant, _, _) = ReadCaller(ctx);
+    (string tenant, string user, _) = ReadCaller(ctx);
     // Authorizes strictly against the ROUTE id so single-API cross-tenant probes return 403.
     TicketEntity? routeEntity = await db.Tickets.FirstOrDefaultAsync(x => x.Id == id);
-    if (routeEntity is null || !string.Equals(routeEntity.TenantId, tenant, StringComparison.OrdinalIgnoreCase))
+    if (routeEntity is null
+        || !string.Equals(routeEntity.TenantId, tenant, StringComparison.OrdinalIgnoreCase)
+        || (opts.EffectiveTicketAssigneeGrantsAccess
+            && !string.Equals(routeEntity.OwnerId, user, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(routeEntity.AssigneeId, user, StringComparison.OrdinalIgnoreCase)))
     {
         return Results.StatusCode(StatusCodes.Status403Forbidden);
     }

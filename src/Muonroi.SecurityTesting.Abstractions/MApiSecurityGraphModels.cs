@@ -715,6 +715,15 @@ public sealed class MSecurityCoverageAxisReport
 
     /// <summary>Gets or sets per-persona operational preflight and runtime health statuses observed during deep simulation.</summary>
     public IReadOnlyList<SecurityPersonaOperationalStatusRecord> PersonaOperationalStatuses { get; set; } = [];
+
+    /// <summary>Gets or sets scoped per-(Persona, ResourceFamily) capability verification records observed during deep simulation.</summary>
+    public IReadOnlyList<SecurityPersonaResourceCapabilityRecord>? PersonaResourceCapabilities { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether an explicit <c>TokenRevocationEndpointId</c> was declared for C5 live token revocation.</summary>
+    public bool TokenRevocationEndpointDeclared { get; set; }
+
+    /// <summary>Gets or sets a top-of-report coverage warning when C5 token revocation was not evaluated because <c>TokenRevocationEndpointId</c> was not declared on a token-authenticated application.</summary>
+    public string? TokenRevocationCoverageWarning { get; set; }
 }
 
 /// <summary>

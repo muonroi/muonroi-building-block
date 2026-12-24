@@ -43,8 +43,8 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
         0x29B0_0000_0000_001CUL, 0x29B0_0000_0000_001DUL, 0x29B0_0000_0000_001EUL
     ];
 
-    private static readonly string[] RequiredChainBuckets = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9"];
-    private static readonly string[] AllTrackedBuckets = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C8a", "C8b", "C8c", "C8d", "C9", "TierA"];
+    private static readonly string[] RequiredChainBuckets = ["C1", "C2", "C3", "C4", "C5_Declared", "C6", "C7", "C8", "C9"];
+    private static readonly string[] AllTrackedBuckets = ["C1", "C2", "C3", "C4", "C5", "C5_Declared", "C5_Undeclared", "C6", "C7", "C8", "C8a", "C8b", "C8c", "C8d", "C9", "TierA"];
 
     private static readonly JsonSerializerOptions SummaryJsonOptions = new()
     {
@@ -121,6 +121,11 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 useBooleanWalletLockColumn = profile.UseBooleanWalletLockColumn,
                 walletBooleanLockColumnName = profile.WalletBooleanLockColumnName,
                 brokenAttackerSetup = profile.BrokenAttackerSetup,
+                includeSelfProfileAccountMeEndpoint = profile.IncludeSelfProfileAccountMeEndpoint,
+                omitRevocationEndpoint = profile.OmitRevocationEndpoint,
+                authReadsActivityTable = profile.AuthReadsActivityTable,
+                ticketAssigneeGrantsAccess = profile.TicketAssigneeGrantsAccess,
+                declareTokenRevocationEndpoint = profile.DeclareTokenRevocationEndpoint,
                 deferredNotesPersistence = profile.DeferredNotesPersistence,
                 errorLikeBenignDataContent = profile.ErrorLikeBenignDataContent,
                 findingsCount = result.Findings.Count,
@@ -132,17 +137,17 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
 
         sw.Stop();
 
-        // Emit formatted per-chain recall report (including separate Reachable vs Blocked metrics).
+        // Emit formatted per-chain recall report (including separate Reachable vs Blocked metrics and C5_Declared vs C5_Undeclared).
         StringBuilder table = new();
-        table.AppendLine($"=== Wave 29d Y5+Y6 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
-        table.AppendLine("Chain | Injected | Detected | Recall  | Blocked | ReachInj | ReachRecall");
-        table.AppendLine("------+----------+----------+---------+---------+----------+------------");
+        table.AppendLine($"=== Wave 29e Z1-Z6 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
+        table.AppendLine("Chain         | Injected | Detected | Recall  | Blocked | ReachInj | ReachRecall");
+        table.AppendLine("--------------+----------+----------+---------+---------+----------+------------");
         foreach (string bucket in AllTrackedBuckets)
         {
             RecallCounter c = recallByChain[bucket];
             double pct = c.Injected > 0 ? (c.Detected * 100.0 / c.Injected) : 0.0;
             double reachPct = c.ReachableInjected > 0 ? (c.ReachableDetected * 100.0 / c.ReachableInjected) : 0.0;
-            table.AppendLine($"{bucket,-5} | {c.Injected,8} | {c.Detected,8} | {pct,6:F1}% | {c.Blocked,7} | {c.ReachableInjected,8} | {reachPct,10:F1}%");
+            table.AppendLine($"{bucket,-13} | {c.Injected,8} | {c.Detected,8} | {pct,6:F1}% | {c.Blocked,7} | {c.ReachableInjected,8} | {reachPct,10:F1}%");
         }
 
         table.AppendLine($"False Criticals: {falseCriticalDetails.Count}");
@@ -397,9 +402,12 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             MaxSimulationRequests = 500,
             MaxFlowDepth = 4,
             EnableAdaptiveRandomWalk = true,
-            MaxAdaptiveWalkChains = 6,
-            TokenRevocationEndpointId = $"POST /{profile.RevokeRoutePath.TrimStart('/')}"
+            MaxAdaptiveWalkChains = 6
         };
+        if (profile.DeclareTokenRevocationEndpoint && !profile.OmitRevocationEndpoint)
+        {
+            runnerOptions.TokenRevocationEndpointId = $"POST /{profile.RevokeRoutePath.TrimStart('/')}";
+        }
         runnerOptions.DeclaredImmutableFieldsByResource["orders"] =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Amount" };
         runnerOptions.DeclaredImmutableFieldsByResource["wallets"] =
@@ -407,7 +415,10 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
         runnerOptions.SharedTenantResources.Add("orders");
         runnerOptions.SharedTenantResources.Add("items");
         runnerOptions.SharedTenantResources.Add("wallets");
-        runnerOptions.SharedTenantResources.Add("tickets");
+        if (!profile.TicketAssigneeGrantsAccess)
+        {
+            runnerOptions.SharedTenantResources.Add("tickets");
+        }
         runnerOptions.SharedTenantResources.Add("projects");
         runnerOptions.SharedTenantResources.Add("tasks");
 
@@ -473,17 +484,34 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             }
         }
 
-        // 1b. Y5 explicit noise-route check: ZERO findings may cite AuthJtiNoiseRoutePath as a CWE-613 revocation failure.
-        if (profile.IncludeAuthJtiNoiseEndpoint && !string.IsNullOrWhiteSpace(profile.AuthJtiNoiseRoutePath))
+        // 1b. Y5/Z2 explicit noise-route check: ZERO findings may cite AuthJtiNoiseRoutePath or heartbeat as a CWE-613 revocation failure.
+        foreach (MSecurityFinding finding in result.Findings.Where(static f =>
+            string.Equals(f.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (profile.IncludeAuthJtiNoiseEndpoint
+                && !string.IsNullOrWhiteSpace(profile.AuthJtiNoiseRoutePath)
+                && FindingCitesRoute(finding, profile.AuthJtiNoiseRoutePath))
+            {
+                falseCriticals.Add(
+                    $"Seed=0x{seed:X16} Y2/Y5 violation: CWE-613 finding cited noise route '{profile.AuthJtiNoiseRoutePath}' on {finding.EndpointId}: {finding.Message}");
+            }
+
+            if (profile.OmitRevocationEndpoint && FindingCitesRoute(finding, "api/v1/auth/heartbeat"))
+            {
+                falseCriticals.Add(
+                    $"Seed=0x{seed:X16} Z2 violation: CWE-613 finding cited heartbeat route on no-logout app {finding.EndpointId}: {finding.Message}");
+            }
+        }
+
+        // 1d. Z2/Z4 explicit check: ZERO Critical CWE-613 findings when revocation endpoint is omitted or undeclared.
+        if (profile.OmitRevocationEndpoint || !profile.DeclareTokenRevocationEndpoint)
         {
             foreach (MSecurityFinding finding in result.Findings.Where(static f =>
-                string.Equals(f.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase)))
+                f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase)))
             {
-                if (FindingCitesRoute(finding, profile.AuthJtiNoiseRoutePath))
-                {
-                    falseCriticals.Add(
-                        $"Seed=0x{seed:X16} Y2/Y5 violation: CWE-613 finding cited noise route '{profile.AuthJtiNoiseRoutePath}' on {finding.EndpointId}: {finding.Message}");
-                }
+                falseCriticals.Add(
+                    $"Seed=0x{seed:X16} Z2/Z4 violation: Critical CWE-613 emitted without declared revocation endpoint (Omit={profile.OmitRevocationEndpoint}, Declared={profile.DeclareTokenRevocationEndpoint}) on {finding.EndpointId}: {finding.Message}");
             }
         }
 
@@ -579,6 +607,29 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 }
             }
 
+            // Track C5_Declared vs C5_Undeclared separately (Z4) in addition to overall C5.
+            if (string.Equals(entry.ChainType, "C5", StringComparison.OrdinalIgnoreCase))
+            {
+                string c5SubBucket = profile.DeclareTokenRevocationEndpoint ? "C5_Declared" : "C5_Undeclared";
+                if (recallByChain.TryGetValue(c5SubBucket, out RecallCounter? c5Counter))
+                {
+                    c5Counter.Injected++;
+                    if (detected)
+                    {
+                        c5Counter.Detected++;
+                    }
+
+                    if (isBlocked)
+                    {
+                        c5Counter.Blocked++;
+                    }
+                    else if (detected)
+                    {
+                        c5Counter.ReachableDetected++;
+                    }
+                }
+            }
+
             // Track C8a/C8b/C8c/C8d sub-buckets in addition to overall C8.
             if (!string.Equals(topBucket, entry.ChainType, StringComparison.OrdinalIgnoreCase)
                 && recallByChain.TryGetValue(entry.ChainType, out RecallCounter? subCounter))
@@ -661,8 +712,9 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 && string.Equals(finding.CweId, "CWE-672", StringComparison.OrdinalIgnoreCase)
                 && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
 
-            // C5 (Y5 stricter): MUST cite the exact RevokeRoutePath AND MUST NOT cite AuthJtiNoiseRoutePath.
-            "C5" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+            // C5 (Y5/Z2/Z4 stricter): MUST NOT match when logout is omitted; MUST cite the exact RevokeRoutePath AND MUST NOT cite noise/heartbeat.
+            "C5" => !profile.OmitRevocationEndpoint
+                && string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(finding.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase)
                 && FindingCitesRoute(finding, profile.RevokeRoutePath)
                 && (!profile.IncludeAuthJtiNoiseEndpoint || !FindingCitesRoute(finding, profile.AuthJtiNoiseRoutePath)),

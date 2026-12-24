@@ -86,7 +86,10 @@ public sealed class SarifReportWriter
                         ["flowCoverageInsufficientReason"] = report.Coverage.FlowCoverageInsufficientReason,
                         ["simulationSeed"] = report.Coverage.SimulationSeed,
                         ["simulationSeedHex"] = report.Coverage.SimulationSeedHex ?? $"0x{report.Coverage.SimulationSeed:X16}",
-                        ["personaOperationalStatuses"] = report.Coverage.PersonaOperationalStatuses
+                        ["personaOperationalStatuses"] = report.Coverage.PersonaOperationalStatuses,
+                        ["personaResourceCapabilities"] = report.Coverage.PersonaResourceCapabilities ?? [],
+                        ["tokenRevocationEndpointDeclared"] = report.Coverage.TokenRevocationEndpointDeclared,
+                        ["tokenRevocationCoverageWarning"] = report.Coverage.TokenRevocationCoverageWarning
                     }
                 }
             ]

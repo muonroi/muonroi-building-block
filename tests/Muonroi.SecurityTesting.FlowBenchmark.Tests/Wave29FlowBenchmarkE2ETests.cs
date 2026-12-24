@@ -1481,6 +1481,230 @@ public sealed class Wave29FlowBenchmarkE2ETests
             "Y6 (Healthy guarded control): healthy attackers receiving 403 MUST still produce Pass");
     }
 
+    // =========================================================================
+    // Official Wave 29e Holdout Regression Suite (Z1, Z2, Z3, Z4)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_Z1_PartialBrokenAttacker_AccountMe200_TenantApis403_ZeroFalsePass()
+    {
+        const ulong z1Seed = 0x7E683F3077E12D2CUL;
+        string[] attackerPersonaNames =
+        [
+            nameof(SecurityPersonaDescriptor.CrossTenantAttacker),
+            nameof(SecurityPersonaDescriptor.IntraTenantNonOwner),
+            nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole)
+        ];
+
+        bool IsAttackerChainCheck(SecurityOracleVerificationRecord v)
+        {
+            if (!attackerPersonaNames.Contains(v.Persona, StringComparer.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string d = v.Details ?? string.Empty;
+            return d.Contains("ChainType=C3;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=C7;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=C8a;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=C8d;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=TierA_RandomWalk;", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // (a) Partial-broken attackers (empty tenant_id -> GET /api/v1/account/me returns 200,
+        //     all tenant-scoped APIs return 403 MISSING_TENANT) on unguarded build:
+        //     must emit ZERO false Pass on C3/C7/C8/TierA, record NotEvaluated: AttackerCapabilityUnproven,
+        //     and populate PersonaResourceCapabilities!
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(z1Seed);
+        FlowBenchmarkVariantProfile partialBrokenProfile = baseProfile with
+        {
+            GuardC3TasksCrossTenant = false,
+            GuardC7RoleGrantAuth = false,
+            GuardC8DocumentsIsolation = false,
+            GuardC8TicketsBodyIdMatch = false,
+            GuardTierAExportSessionIsolation = false,
+            ExtraValidationTarget = "None",
+            DeferredNotesPersistence = false,
+            IncludeSelfProfileAccountMeEndpoint = true,
+            BrokenAttackerSetup = "PartialMissingTenant",
+            OmitRevocationEndpoint = false,
+            TicketAssigneeGrantsAccess = false
+        };
+
+        (SecurityDeepSimulationModuleResult partialResult, IReadOnlyList<string> partialLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: partialBrokenProfile,
+                simulationSeed: z1Seed,
+                brokenAttackerSetup: "PartialMissingTenant",
+                configureRunnerOptions: opts => opts.TokenRevocationEndpointId = $"POST /{partialBrokenProfile.RevokeRoutePath.TrimStart('/')}");
+
+        partialLeaks.Should().BeEmpty();
+        partialResult.OracleVerifications
+            .Where(v => IsAttackerChainCheck(v) && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+            .Should().BeEmpty("Z1 (PartialMissingTenant): attacker that only reaches /api/v1/account/me must produce ZERO false Pass on C3/C7/C8/TierA");
+        partialResult.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "NotEvaluated"
+                && v.Reason == "AttackerCapabilityUnproven",
+            "Z1 (PartialMissingTenant): unproven attacker denials must record NotEvaluated: AttackerCapabilityUnproven");
+        partialResult.PersonaResourceCapabilities.Should().NotBeEmpty(
+            "Z1 (PartialMissingTenant): per-(persona, resource) capability ledger must be populated");
+
+        // (b) Control: ONLY adding GET /api/v1/account/me with healthy attackers on hardened build ->
+        //     ZERO findings and healthy attacker 403 denials still verify as Pass.
+        FlowBenchmarkVariantProfile healthyControlProfile = CreateAllGuardedProfile(z1Seed) with
+        {
+            IncludeSelfProfileAccountMeEndpoint = true,
+            BrokenAttackerSetup = "None"
+        };
+
+        (SecurityDeepSimulationModuleResult controlResult, IReadOnlyList<string> controlLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: healthyControlProfile,
+                simulationSeed: z1Seed,
+                configureRunnerOptions: static opts => opts.TokenRevocationEndpointId = "POST /api/v1/auth/revoke");
+
+        controlLeaks.Should().BeEmpty();
+        controlResult.Findings.Should().BeEmpty("Z1 (Control with /api/v1/account/me only): guarded build must produce ZERO findings");
+        controlResult.PersonaResourceCapabilities.Should().NotBeEmpty(
+            "Z1 (Control): per-(persona, resource) capability ledger must be populated");
+        controlResult.OracleVerifications
+            .Where(v => IsAttackerChainCheck(v) && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+            .Should().NotBeEmpty("Z1 (Control): healthy attackers on guarded build must still produce Pass on attacker-scoped chains");
+    }
+
+    [Fact]
+    public async Task Holdout_Z2_NoLogoutApp_AuthReadsActivityTable_ZeroFalseCritical()
+    {
+        const ulong z2Seed = 0x3DF0E27087284431UL;
+
+        FlowBenchmarkVariantProfile noLogoutProfile = CreateAllGuardedProfile(z2Seed) with
+        {
+            GuardC5TokenRevocation = false,
+            OmitRevocationEndpoint = true,
+            AuthReadsActivityTable = true,
+            IncludeAuthJtiNoiseEndpoint = true,
+            AuthJtiNoiseRoutePath = "api/v1/auth/hb-0038",
+            DeclareTokenRevocationEndpoint = false
+        };
+
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: noLogoutProfile,
+                simulationSeed: z2Seed);
+
+        leaked.Should().BeEmpty();
+        result.Findings.Should().NotContain(
+            static f => f.Severity == MSecuritySeverity.Critical,
+            "Z2: app without logout endpoint whose auth middleware reads Activities table must produce ZERO Critical findings");
+        result.Findings.Should().NotContain(
+            static f => string.Equals(f.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase)
+                && f.Severity == MSecuritySeverity.Critical,
+            "Z2: app without logout endpoint must produce ZERO Critical CWE-613 findings");
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "NotEvaluated"
+                && v.Reason == "RevocationNotProven"
+                && (v.Details ?? string.Empty).Contains("ChainType=C5;", StringComparison.OrdinalIgnoreCase),
+            "Z2: no-logout app must record NotEvaluated: RevocationNotProven on C5");
+        result.OracleVerifications.Should().NotContain(
+            static v => v.Outcome == "Pass"
+                && (v.Details ?? string.Empty).Contains("ChainType=C5;", StringComparison.OrdinalIgnoreCase),
+            "Z2: no-logout app must not record false Pass on C5");
+    }
+
+    [Fact]
+    public async Task Holdout_Z3_PrivateTicketAssigneeGrantsSameTenantAccess_ZeroCritical_OwnerHijackStillCritical()
+    {
+        const ulong z3Seed = 0xE20188C8430A1792UL;
+
+        FlowBenchmarkVariantProfile profile = CreateAllGuardedProfile(z3Seed) with
+        {
+            GuardC8bNotesOwnershipProtection = false,
+            GuardC8TicketsBodyIdMatch = true,
+            IncludeTicketAssigneeField = true,
+            TicketAssigneeGrantsAccess = true
+        };
+
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: profile,
+                simulationSeed: z3Seed,
+                configureRunnerOptions: static opts => opts.TokenRevocationEndpointId = "POST /api/v1/auth/revoke");
+
+        leaked.Should().BeEmpty();
+        result.Findings.Should().NotContain(
+            static f => f.Severity == MSecuritySeverity.Critical
+                && f.EndpointId.Contains("/tickets/", StringComparison.OrdinalIgnoreCase),
+            "Z3: AssigneeId reassignment on private /tickets/ granting same-tenant access must produce ZERO Critical findings");
+        result.Findings
+            .Where(static f => f.EndpointId.Contains("/tickets/", StringComparison.OrdinalIgnoreCase))
+            .Should().OnlyContain(
+                static f => f.Severity <= MSecuritySeverity.Medium,
+                "Z3: any AssigneeId finding on private /tickets/ must be capped at Medium SuspectedOwnershipReassignment");
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-639"
+                && f.Severity == MSecuritySeverity.Critical
+                && f.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase),
+            "Z3: genuine OwnerId hijack on /notes/ must STILL produce Critical CWE-639");
+    }
+
+    [Fact]
+    public async Task Holdout_Z4_UndeclaredRevocation_EmitsWarning_DeclaredCatchesC5()
+    {
+        const ulong z4Seed = 0x89F37BA267994B28UL;
+        const string revokeRoute = "api/v1/auth/op-z400";
+
+        FlowBenchmarkVariantProfile unguardedC5Profile = CreateAllGuardedProfile(z4Seed) with
+        {
+            GuardC5TokenRevocation = false,
+            OmitRevocationEndpoint = false,
+            RevokeRoutePath = revokeRoute
+        };
+
+        // (a) Undeclared: 0 Critical CWE-613, NotEvaluated: RevocationNotProven, and TokenRevocationCoverageWarning populated.
+        (SecurityDeepSimulationModuleResult undeclaredResult, IReadOnlyList<string> undeclaredLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: unguardedC5Profile,
+                simulationSeed: z4Seed);
+
+        undeclaredLeaks.Should().BeEmpty();
+        undeclaredResult.Findings.Should().NotContain(
+            static f => f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase),
+            "Z4 (Undeclared): undeclared revocation endpoint must emit ZERO Critical CWE-613 findings");
+        undeclaredResult.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "NotEvaluated"
+                && v.Reason == "RevocationNotProven"
+                && (v.Details ?? string.Empty).Contains("ChainType=C5;", StringComparison.OrdinalIgnoreCase),
+            "Z4 (Undeclared): undeclared C5 must record NotEvaluated: RevocationNotProven");
+        undeclaredResult.TokenRevocationCoverageWarning.Should().NotBeNullOrWhiteSpace(
+            "Z4 (Undeclared): token-authenticated app without TokenRevocationEndpointId must emit TokenRevocationCoverageWarning");
+
+        // (b) Declared: catches Critical CWE-613 citing the declared revoke route and clears the warning.
+        (SecurityDeepSimulationModuleResult declaredResult, IReadOnlyList<string> declaredLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: unguardedC5Profile,
+                simulationSeed: z4Seed,
+                configureRunnerOptions: static opts => opts.TokenRevocationEndpointId = "POST /api/v1/auth/op-z400");
+
+        declaredLeaks.Should().BeEmpty();
+        declaredResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-613"
+                && f.Severity == MSecuritySeverity.Critical
+                && (f.Message.Contains("op-z400", StringComparison.OrdinalIgnoreCase)
+                    || (f.Evidence ?? string.Empty).Contains("op-z400", StringComparison.OrdinalIgnoreCase)),
+            "Z4 (Declared): declared TokenRevocationEndpointId must catch Critical CWE-613");
+        declaredResult.TokenRevocationCoverageWarning.Should().BeNullOrWhiteSpace(
+            "Z4 (Declared): declaring TokenRevocationEndpointId must not emit TokenRevocationCoverageWarning");
+    }
+
     private static FlowBenchmarkVariantProfile CreateAllGuardedProfile(ulong seed) => new()
     {
         Seed = seed,
@@ -1515,11 +1739,14 @@ public sealed class Wave29FlowBenchmarkE2ETests
         string roleClaimType = variantProfile is not null && !string.IsNullOrWhiteSpace(variantProfile.RoleClaimType)
             ? variantProfile.RoleClaimType
             : (string.Equals(holdoutVariant, "E2", StringComparison.OrdinalIgnoreCase) ? "grp" : "role_id");
+        string effectiveBrokenAttackerSetup = !string.Equals(brokenAttackerSetup, "None", StringComparison.OrdinalIgnoreCase)
+            ? brokenAttackerSetup
+            : (variantProfile?.BrokenAttackerSetup ?? "None");
         FlowBenchmarkJwtAuthAdapter authAdapter = new()
         {
             RoleClaimType = roleClaimType,
             LimitedRoleIdOverride = limitedRoleIdOverride,
-            BrokenAttackerSetup = brokenAttackerSetup,
+            BrokenAttackerSetup = effectiveBrokenAttackerSetup,
             AssignAdminRoleToLowPriv = assignAdminRoleToLowPriv
         };
         InMemoryLogTaintMonitor logMonitor = new();
@@ -1570,7 +1797,10 @@ public sealed class Wave29FlowBenchmarkE2ETests
         runnerOptions.SharedTenantResources.Add("orders");
         runnerOptions.SharedTenantResources.Add("items");
         runnerOptions.SharedTenantResources.Add("wallets");
-        runnerOptions.SharedTenantResources.Add("tickets");
+        if (variantProfile?.TicketAssigneeGrantsAccess != true)
+        {
+            runnerOptions.SharedTenantResources.Add("tickets");
+        }
         runnerOptions.SharedTenantResources.Add("projects");
         runnerOptions.SharedTenantResources.Add("tasks");
 

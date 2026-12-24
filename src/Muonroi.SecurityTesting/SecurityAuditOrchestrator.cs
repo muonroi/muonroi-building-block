@@ -383,6 +383,12 @@ public sealed class SecurityAuditOrchestrator
             new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         IReadOnlyList<EndpointArchetypeSummaryRecord> endpointArchetypeSummary = [];
         IReadOnlyList<SecurityPersonaOperationalStatusRecord> personaOperationalStatuses = [];
+        IReadOnlyList<SecurityPersonaResourceCapabilityRecord> personaResourceCapabilities = [];
+        bool tokenRevocationEndpointDeclared = !string.IsNullOrWhiteSpace(effectiveOptions.TokenRevocationEndpointId)
+            || (hostContext.Properties.TryGetValue(SimulationPropertyKeys.TokenRevocationEndpointId, out object? rawTokenRevokeId)
+                && rawTokenRevokeId is string rawTokenRevokeStr
+                && !string.IsNullOrWhiteSpace(rawTokenRevokeStr));
+        string? tokenRevocationCoverageWarning = null;
         if (effectiveOptions.EnableDeepRuntimeSimulation)
         {
             (
@@ -397,7 +403,10 @@ public sealed class SecurityAuditOrchestrator
                 IReadOnlyDictionary<string, FlowChainTypeStats> mergedFlowChainsByType,
                 IReadOnlyDictionary<string, int> mergedFlowGraphEdgesBySource,
                 IReadOnlyList<EndpointArchetypeSummaryRecord> mergedEndpointArchetypeSummary,
-                IReadOnlyList<SecurityPersonaOperationalStatusRecord> mergedPersonaOperationalStatuses
+                IReadOnlyList<SecurityPersonaOperationalStatusRecord> mergedPersonaOperationalStatuses,
+                IReadOnlyList<SecurityPersonaResourceCapabilityRecord> mergedPersonaResourceCapabilities,
+                bool mergedTokenRevocationDeclared,
+                string? mergedTokenRevocationWarning
             ) = await ExecuteDeepSimulationAsync(
                     hostContext,
                     graph,
@@ -417,6 +426,9 @@ public sealed class SecurityAuditOrchestrator
             flowGraphEdgesBySource = mergedFlowGraphEdgesBySource;
             endpointArchetypeSummary = mergedEndpointArchetypeSummary;
             personaOperationalStatuses = mergedPersonaOperationalStatuses;
+            personaResourceCapabilities = mergedPersonaResourceCapabilities;
+            tokenRevocationEndpointDeclared = tokenRevocationEndpointDeclared || mergedTokenRevocationDeclared;
+            tokenRevocationCoverageWarning = tokenRevocationEndpointDeclared ? null : mergedTokenRevocationWarning;
             if (simulationSurfaces.Count > 0)
             {
                 asyncSurfaceRecords.AddRange(simulationSurfaces);
@@ -503,7 +515,10 @@ public sealed class SecurityAuditOrchestrator
             flowGraphEdgesBySource,
             endpointArchetypeSummary,
             effectiveSeed,
-            personaOperationalStatuses);
+            personaOperationalStatuses,
+            personaResourceCapabilities,
+            tokenRevocationEndpointDeclared,
+            tokenRevocationCoverageWarning);
 
         IReadOnlyList<SecurityRuntimeAssemblyProvenance> runtimeProvenance = CollectRuntimeProvenance(_logger);
         IReadOnlyList<string> environmentHealthGaps =
@@ -1004,7 +1019,10 @@ public sealed class SecurityAuditOrchestrator
         IReadOnlyDictionary<string, FlowChainTypeStats> FlowChainsByType,
         IReadOnlyDictionary<string, int> FlowGraphEdgesBySource,
         IReadOnlyList<EndpointArchetypeSummaryRecord> EndpointArchetypeSummary,
-        IReadOnlyList<SecurityPersonaOperationalStatusRecord> PersonaOperationalStatuses
+        IReadOnlyList<SecurityPersonaOperationalStatusRecord> PersonaOperationalStatuses,
+        IReadOnlyList<SecurityPersonaResourceCapabilityRecord> PersonaResourceCapabilities,
+        bool TokenRevocationEndpointDeclared,
+        string? TokenRevocationCoverageWarning
     )> ExecuteDeepSimulationAsync(
         ISecurityTestHostContext hostContext,
         MApiSecurityGraph graph,
@@ -1098,6 +1116,9 @@ public sealed class SecurityAuditOrchestrator
         Dictionary<string, int> mergedFlowGraphEdgesBySource = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, EndpointArchetypeSummaryRecord> mergedArchetypesByEndpoint = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, SecurityPersonaOperationalStatusRecord> mergedPersonaStatuses = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<(string Persona, string ResourceFamily), SecurityPersonaResourceCapabilityRecord> mergedPersonaCapabilities = [];
+        bool anyModuleTokenRevocationDeclared = false;
+        string? mergedTokenRevocationCoverageWarning = null;
 
         foreach (ISecurityDeepSimulationModule module in modules)
         {
@@ -1218,6 +1239,37 @@ public sealed class SecurityAuditOrchestrator
                             }
                         }
                     }
+
+                    if (result.PersonaResourceCapabilities is { Count: > 0 })
+                    {
+                        foreach (SecurityPersonaResourceCapabilityRecord cap in result.PersonaResourceCapabilities)
+                        {
+                            if (string.IsNullOrWhiteSpace(cap.Persona) || string.IsNullOrWhiteSpace(cap.ResourceFamily))
+                            {
+                                continue;
+                            }
+
+                            (string Persona, string ResourceFamily) capKey = (
+                                cap.Persona.ToUpperInvariant(),
+                                cap.ResourceFamily.ToUpperInvariant());
+                            if (!mergedPersonaCapabilities.TryGetValue(capKey, out SecurityPersonaResourceCapabilityRecord? existingCap)
+                                || (!existingCap.IsCapable && cap.IsCapable))
+                            {
+                                mergedPersonaCapabilities[capKey] = cap;
+                            }
+                        }
+                    }
+
+                    if (result.TokenRevocationEndpointDeclared)
+                    {
+                        anyModuleTokenRevocationDeclared = true;
+                        mergedTokenRevocationCoverageWarning = null;
+                    }
+                    else if (!anyModuleTokenRevocationDeclared
+                        && !string.IsNullOrWhiteSpace(result.TokenRevocationCoverageWarning))
+                    {
+                        mergedTokenRevocationCoverageWarning = result.TokenRevocationCoverageWarning;
+                    }
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1292,7 +1344,13 @@ public sealed class SecurityAuditOrchestrator
                 .ToList(),
             mergedPersonaStatuses.Values
                 .OrderBy(static p => p.Persona, StringComparer.OrdinalIgnoreCase)
-                .ToList());
+                .ToList(),
+            mergedPersonaCapabilities.Values
+                .OrderBy(static c => c.Persona, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(static c => c.ResourceFamily, StringComparer.OrdinalIgnoreCase)
+                .ToList(),
+            anyModuleTokenRevocationDeclared,
+            mergedTokenRevocationCoverageWarning);
     }
 
     private async Task<int> ExecuteAutoGrpcDownstreamVerificationAsync(
@@ -1727,7 +1785,10 @@ public sealed class SecurityAuditOrchestrator
         IReadOnlyDictionary<string, int>? flowGraphEdgesBySource = null,
         IReadOnlyList<EndpointArchetypeSummaryRecord>? endpointArchetypeSummary = null,
         ulong simulationSeed = 0UL,
-        IReadOnlyList<SecurityPersonaOperationalStatusRecord>? personaOperationalStatuses = null)
+        IReadOnlyList<SecurityPersonaOperationalStatusRecord>? personaOperationalStatuses = null,
+        IReadOnlyList<SecurityPersonaResourceCapabilityRecord>? personaResourceCapabilities = null,
+        bool tokenRevocationEndpointDeclared = false,
+        string? tokenRevocationCoverageWarning = null)
     {
         int grpcDiscovered = 0;
         int grpcProbed = 0;
@@ -2034,6 +2095,11 @@ public sealed class SecurityAuditOrchestrator
             PersonaOperationalStatuses = personaOperationalStatuses is not null
                 ? [.. personaOperationalStatuses]
                 : [],
+            PersonaResourceCapabilities = personaResourceCapabilities is not null
+                ? [.. personaResourceCapabilities]
+                : [],
+            TokenRevocationEndpointDeclared = tokenRevocationEndpointDeclared,
+            TokenRevocationCoverageWarning = tokenRevocationEndpointDeclared ? null : tokenRevocationCoverageWarning,
             OwnerBaselineStatusDistribution = ownerBaselineTelemetry is not null
                 ? new Dictionary<string, int>(ownerBaselineTelemetry.OwnerBaselineStatusDistribution, StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),

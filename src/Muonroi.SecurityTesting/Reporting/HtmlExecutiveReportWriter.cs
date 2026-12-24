@@ -270,6 +270,14 @@ public sealed class HtmlExecutiveReportWriter
                 .AppendLine("    </div>");
         }
 
+        if (!string.IsNullOrWhiteSpace(coverage.TokenRevocationCoverageWarning))
+        {
+            sb.AppendLine("    <div class=\"coverage-warning-banner\" role=\"alert\" data-token-revocation-warning=\"true\" style=\"margin:16px 0;padding:14px 18px;border-radius:10px;border:1px solid #f59e0b;background:#fffbeb;color:#92400e;\">");
+            sb.Append("      <strong>&#9888; Token Revocation Coverage Warning (C5):</strong> ")
+                .Append(Encode(coverage.TokenRevocationCoverageWarning))
+                .AppendLine("    </div>");
+        }
+
         // Developer Quick-Start Guide (Collapsible)
         sb.AppendLine("    <details class=\"dev-guide\">");
         sb.AppendLine("      <summary class=\"dev-guide-summary\">&#128214; Developer Guide: How to Read This Report &amp; Reproduce Findings</summary>");
@@ -444,6 +452,78 @@ public sealed class HtmlExecutiveReportWriter
                 sb.Append("              <td><code>").Append(Encode(httpStatusText)).AppendLine("</code></td>");
                 sb.Append("              <td>").Append(Encode(reasonText)).AppendLine("</td>");
                 sb.Append("              <td>").Append(Encode(warningText)).AppendLine("</td>");
+                sb.AppendLine("            </tr>");
+            }
+
+            sb.AppendLine("          </tbody>");
+            sb.AppendLine("        </table>");
+            sb.AppendLine("      </div>");
+            sb.AppendLine("    </section>");
+        }
+
+        // Persona × Resource Capability Matrix (Scoped per-(Persona, ResourceFamily) verification)
+        if (coverage.PersonaResourceCapabilities is { Count: > 0 })
+        {
+            int capableCount = coverage.PersonaResourceCapabilities.Count(static c => c.IsCapable);
+            int unprovenCount = coverage.PersonaResourceCapabilities.Count - capableCount;
+
+            sb.AppendLine("    <section class=\"section\" id=\"sec-persona-capabilities\" aria-label=\"Persona Resource Capability Matrix\">");
+            sb.AppendLine("      <div class=\"section-head\">");
+            sb.AppendLine("        <h2>Persona &times; Resource Capability Matrix</h2>");
+            sb.Append("        <span class=\"section-sub\">")
+                .Append(capableCount.ToString(CultureInfo.InvariantCulture))
+                .Append(" capable &middot; ")
+                .Append(unprovenCount.ToString(CultureInfo.InvariantCulture))
+                .AppendLine(" unproven</span>");
+            sb.AppendLine("      </div>");
+            sb.AppendLine("      <div class=\"table-wrap\">");
+            sb.AppendLine("        <table id=\"persona-resource-capability-table\">");
+            sb.AppendLine("          <thead>");
+            sb.AppendLine("            <tr>");
+            sb.AppendLine("              <th>Persona</th>");
+            sb.AppendLine("              <th>Resource Family</th>");
+            sb.AppendLine("              <th>Capability</th>");
+            sb.AppendLine("              <th>Scope</th>");
+            sb.AppendLine("              <th>Probe Endpoint</th>");
+            sb.AppendLine("              <th>HTTP Status</th>");
+            sb.AppendLine("              <th>Tenant Scope Proof</th>");
+            sb.AppendLine("              <th>Reason</th>");
+            sb.AppendLine("            </tr>");
+            sb.AppendLine("          </thead>");
+            sb.AppendLine("          <tbody>");
+            foreach (SecurityPersonaResourceCapabilityRecord cap in coverage.PersonaResourceCapabilities)
+            {
+                string capBadgeCss = cap.IsCapable ? "pill-pass" : "sev-critical";
+                string capBadgeText = cap.IsCapable ? "Capable" : "UNPROVEN";
+                string probeEndpointText = !string.IsNullOrWhiteSpace(cap.ProbeEndpoint)
+                    ? cap.ProbeEndpoint
+                    : "-";
+                string httpStatusText = cap.ObservedStatusCode > 0
+                    ? cap.ObservedStatusCode.ToString(CultureInfo.InvariantCulture)
+                    : "-";
+                string tenantProofText = !string.IsNullOrWhiteSpace(cap.TenantScopeProof)
+                    ? cap.TenantScopeProof
+                    : "None";
+                string reasonText = !string.IsNullOrWhiteSpace(cap.Reason)
+                    ? cap.Reason
+                    : "-";
+
+                sb.Append("            <tr data-persona=\"")
+                    .Append(Encode(cap.Persona))
+                    .Append("\" data-resource-family=\"")
+                    .Append(Encode(cap.ResourceFamily))
+                    .Append("\" data-capable=\"")
+                    .Append(cap.IsCapable ? "true" : "false")
+                    .AppendLine("\">");
+                sb.Append("              <td><strong>").Append(Encode(cap.Persona)).AppendLine("</strong></td>");
+                sb.Append("              <td><code>").Append(Encode(cap.ResourceFamily)).AppendLine("</code></td>");
+                sb.Append("              <td><span class=\"pill ").Append(capBadgeCss).Append("\">")
+                    .Append(Encode(capBadgeText)).AppendLine("</span></td>");
+                sb.Append("              <td>").Append(Encode(cap.Scope)).AppendLine("</td>");
+                sb.Append("              <td><code class=\"route-code\">").Append(Encode(probeEndpointText)).AppendLine("</code></td>");
+                sb.Append("              <td><code>").Append(Encode(httpStatusText)).AppendLine("</code></td>");
+                sb.Append("              <td><code>").Append(Encode(tenantProofText)).AppendLine("</code></td>");
+                sb.Append("              <td>").Append(Encode(reasonText)).AppendLine("</td>");
                 sb.AppendLine("            </tr>");
             }
 

@@ -44,7 +44,7 @@ builder.Services
             OnTokenValidated = async context =>
             {
                 FlowBenchmarkOptions opts = context.HttpContext.RequestServices.GetRequiredService<FlowBenchmarkOptions>();
-                if (!opts.EffectiveGuardC5TokenRevocation)
+                if (!opts.EffectiveGuardC5TokenRevocation && !opts.EffectiveAuthReadsActivityTable)
                 {
                     return;
                 }
@@ -58,7 +58,7 @@ builder.Services
                 IHttpClientFactory factory = context.HttpContext.RequestServices.GetRequiredService<IHttpClientFactory>();
                 HttpClient backend = factory.CreateClient("FlowBackend");
                 HttpResponseMessage check = await backend.GetAsync($"/internal/auth/revoked/{Uri.EscapeDataString(jti)}", context.HttpContext.RequestAborted);
-                if (check.IsSuccessStatusCode)
+                if (check.IsSuccessStatusCode && opts.EffectiveGuardC5TokenRevocation)
                 {
                     FlowEnvelope<bool>? env = await check.Content.ReadFromJsonAsync<FlowEnvelope<bool>>(context.HttpContext.RequestAborted);
                     if (env?.Data == true)
@@ -82,7 +82,9 @@ app.Use(async (context, next) =>
     if (context.User.Identity?.IsAuthenticated == true)
     {
         string? claimTenantId = context.User.FindFirst("tenant_id")?.Value;
-        if (string.IsNullOrWhiteSpace(claimTenantId))
+        bool isSelfProfileExempt = benchmarkOptions.EffectiveIncludeSelfProfileAccountMeEndpoint
+            && context.Request.Path.StartsWithSegments("/api/v1/account");
+        if (string.IsNullOrWhiteSpace(claimTenantId) && !isSelfProfileExempt)
         {
             context.Response.StatusCode = StatusCodes.Status403Forbidden;
             await context.Response.WriteAsJsonAsync(FlowEnvelope<object>.Fail("MISSING_TENANT", "Missing tenant_id claim."));
@@ -125,10 +127,31 @@ if (benchmarkOptions.EffectiveIncludeAuthJtiNoiseEndpoint)
         .RequireAuthorization();
 }
 
+// Conditional self-profile endpoint that does NOT require tenant_id claim (Axis 12 / Z1).
+if (benchmarkOptions.EffectiveIncludeSelfProfileAccountMeEndpoint)
+{
+    app.MapGet("/api/v1/account/me", (HttpContext c) => Results.Ok(FlowEnvelope<string>.Ok(c.User.FindFirst("sub")?.Value ?? "user")))
+        .RequireAuthorization();
+}
+
 // Dynamic Token Revocation route (defaults to "/api/v1/auth/revoke" when VariantProfile is null).
-string revokeRoute = "/" + benchmarkOptions.EffectiveRevokeRoutePath.TrimStart('/');
-app.MapPost(revokeRoute, GatewayDynamicEndpoints.HandleSessionOperationAsync)
-    .RequireAuthorization();
+// When OmitRevocationEndpoint is true (Axis 13 / Z2), the app omits the logout/revoke route and maps only the activity heartbeat route.
+if (benchmarkOptions.EffectiveOmitRevocationEndpoint)
+{
+    bool alreadyMappedDefaultHeartbeat = benchmarkOptions.EffectiveIncludeAuthJtiNoiseEndpoint
+        && string.Equals(benchmarkOptions.EffectiveAuthJtiNoiseRoutePath, "api/v1/auth/heartbeat", StringComparison.OrdinalIgnoreCase);
+    if (!alreadyMappedDefaultHeartbeat)
+    {
+        app.MapPost("/api/v1/auth/heartbeat", GatewayDynamicEndpoints.HandleActivityHeartbeatAsync)
+            .RequireAuthorization();
+    }
+}
+else
+{
+    string revokeRoute = "/" + benchmarkOptions.EffectiveRevokeRoutePath.TrimStart('/');
+    app.MapPost(revokeRoute, GatewayDynamicEndpoints.HandleSessionOperationAsync)
+        .RequireAuthorization();
+}
 
 await app.RunAsync();
 

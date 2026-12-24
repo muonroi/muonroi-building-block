@@ -158,6 +158,7 @@ public sealed class FlowBenchmarkJwtAuthAdapter : ISecurityAuthAdapter
                     expiresUtc = DateTime.UtcNow.AddMinutes(-10);
                 }
                 else if (string.Equals(BrokenAttackerSetup, "All403", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(BrokenAttackerSetup, "PartialMissingTenant", StringComparison.OrdinalIgnoreCase)
                     || (string.Equals(BrokenAttackerSetup, "CrossTenant403", StringComparison.OrdinalIgnoreCase)
                         && request.Persona == SecurityPersonaDescriptor.CrossTenantAttacker)
                     || (string.Equals(BrokenAttackerSetup, "IntraTenant403", StringComparison.OrdinalIgnoreCase)
