@@ -1307,6 +1307,12 @@ public sealed class CombinatorialFlowMatrixRunner(
                 {
                     state.MarkEntityCreatedWithoutUniqueTag(directCreatedId);
                 }
+                else if (persona == SecurityPersonaDescriptor.AuthorizedOwner
+                    && directUsedMode != ProducerTagMode.Untagged
+                    && !string.IsNullOrWhiteSpace(directCreatedId))
+                {
+                    state.RecordVictimExclusiveFieldValuesFromBody(directCreatedId, directBody);
+                }
 
                 state.RecordPersonaOwnEntityValues(persona, directCreatedId, directBody, directStep.ResponseBody);
             }
@@ -2532,9 +2538,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                         SecurityPersonaDescriptor.AuthorizedOwner,
                         produceResult,
                         preferredProperty: link.ProducerJsonProperty);
-                if (producerFamily is null && produceTagMode == ProducerTagMode.Untagged && !string.IsNullOrWhiteSpace(idA))
+                if (producerFamily is null && !string.IsNullOrWhiteSpace(idA))
                 {
-                    state.MarkEntityCreatedWithoutUniqueTag(idA);
+                    if (produceTagMode == ProducerTagMode.Untagged)
+                    {
+                        state.MarkEntityCreatedWithoutUniqueTag(idA);
+                    }
+                    else
+                    {
+                        state.RecordVictimExclusiveFieldValuesFromBody(idA, produceBody);
+                    }
                 }
 
                 if (string.IsNullOrWhiteSpace(idA))
@@ -2651,7 +2664,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                         victimUserId: victimUserId,
                         isTransientRejection: rejectionHonesty.IsTransientRejection,
                         isIdScopedRead: IsIdScopedReadRequest(link.Consumer.Endpoint, consumerUrl, idA),
-                        restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(idA));
+                        restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(idA),
+                        victimExclusiveFieldValues: state.GetVictimExclusiveFieldValues(idA));
                     observationSource = beforeOwnerSnapshot.ObservationSource;
                 }
                 else
@@ -3209,7 +3223,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                         authRejectionInferenceSource: rejectionHonesty.InferenceSource,
                         isTransientRejection: rejectionHonesty.IsTransientRejection,
                         isIdScopedRead: IsIdScopedReadRequest(sibling.Endpoint, zombieUrl, createdId),
-                        restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(createdId));
+                        restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(createdId),
+                        victimExclusiveFieldValues: state.GetVictimExclusiveFieldValues(createdId));
                     observationSource = beforeZombieSnapshot.ObservationSource;
                     lawEvidence = law2.Evidence;
                     evalVerdict = law2.Verdict;
@@ -3982,7 +3997,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                     ownerSnapshot,
                     target.CreatedId,
                     isIdScopedRead: IsIdScopedReadRequest(target.Target.Endpoint, replayResult.Record.RequestUri, target.CreatedId),
-                    restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(target.CreatedId));
+                    restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(target.CreatedId),
+                    victimExclusiveFieldValues: state.GetVictimExclusiveFieldValues(target.CreatedId));
                 isViolation = law2.Verdict is "ConfirmedFail" or "SuspectedFail";
                 lawEvidence = law2.Evidence;
                 passOutcome = law2.Verdict == "Pass" ? "Pass" : "NotEvaluated";
@@ -8523,6 +8539,19 @@ public sealed class CombinatorialFlowMatrixRunner(
                             || string.IsNullOrWhiteSpace(walkExtractedId)
                             || !string.Equals(walkExtractedId, ownerPooledId, StringComparison.OrdinalIgnoreCase)))
                     {
+                        if (persona == SecurityPersonaDescriptor.AuthorizedOwner && !string.IsNullOrWhiteSpace(walkExtractedId))
+                        {
+                            ProducerTagMode walkTagMode = state.GetProducerTagMode(current.Endpoint.EndpointId);
+                            if (walkTagMode == ProducerTagMode.Untagged)
+                            {
+                                state.MarkEntityCreatedWithoutUniqueTag(walkExtractedId);
+                            }
+                            else
+                            {
+                                state.RecordVictimExclusiveFieldValuesFromBody(walkExtractedId, body);
+                            }
+                        }
+
                         state.RecordPersonaOwnEntityValues(persona, walkExtractedId, body, stepResult.ResponseBody);
                     }
                 }
@@ -8601,7 +8630,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 victimTenantId: victimTenantId,
                                 victimUserId: victimUserId,
                                 isIdScopedRead: IsIdScopedReadRequest(current.Endpoint, stepResult.Record.RequestUri, ownerPooledId),
-                                restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(ownerPooledId));
+                                restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(ownerPooledId),
+                                victimExclusiveFieldValues: state.GetVictimExclusiveFieldValues(ownerPooledId));
                         }
                         else
                         {
@@ -9229,7 +9259,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                         victimUserId: lcVictimUserId,
                         isTransientRejection: readHonesty.IsTransientRejection,
                         isIdScopedRead: IsIdScopedReadRequest(readTarget.Endpoint, readUrl, idA),
-                        restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(idA));
+                        restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(idA),
+                        victimExclusiveFieldValues: state.GetVictimExclusiveFieldValues(idA));
 
                     bool isViolation = law2.Verdict is "ConfirmedFail" or "SuspectedFail";
                     if (!isViolation)
@@ -9907,6 +9938,10 @@ public sealed class CombinatorialFlowMatrixRunner(
             {
                 state.MarkEntityCreatedWithoutUniqueTag(directId);
             }
+            else if (ownerPersona == SecurityPersonaDescriptor.AuthorizedOwner)
+            {
+                state.RecordVictimExclusiveFieldValuesFromBody(directId, createRequestBody);
+            }
 
             state.RecordPersonaOwnEntityValues(ownerPersona, directId, createRequestBody, createResult.ResponseBody);
             return directId;
@@ -9928,6 +9963,10 @@ public sealed class CombinatorialFlowMatrixRunner(
             if (createdWithoutUniqueTag)
             {
                 state.MarkEntityCreatedWithoutUniqueTag(fallbackId);
+            }
+            else if (ownerPersona == SecurityPersonaDescriptor.AuthorizedOwner)
+            {
+                state.RecordVictimExclusiveFieldValuesFromBody(fallbackId, createRequestBody);
             }
 
             state.RecordPersonaOwnEntityValues(ownerPersona, fallbackId, createRequestBody, createResult.ResponseBody);
@@ -10716,9 +10755,9 @@ public sealed class CombinatorialFlowMatrixRunner(
             return baseValue;
         }
 
-        if (cleanTag.Length > 3)
+        if (cleanTag.Length > 5)
         {
-            cleanTag = cleanTag[^3..];
+            cleanTag = cleanTag[^5..];
         }
 
         int effectiveMin = Math.Max(minLength ?? 1, 1);
@@ -10734,23 +10773,27 @@ public sealed class CombinatorialFlowMatrixRunner(
         }
 
         // Cap compact tagged strings at <= 8 chars unless an explicit minLength requires longer.
+        // Strictly alphanumeric (no hyphen) so validators banning punctuation still retain a unique tag.
         int compactCap = Math.Min(effectiveMax, Math.Max(8, effectiveMin));
-        if (compactCap < cleanTag.Length + 2)
+        if (compactCap <= cleanTag.Length)
         {
             int tagLen = Math.Clamp(cleanTag.Length, Math.Min(effectiveMin, compactCap), compactCap);
             string truncated = cleanTag[..Math.Min(cleanTag.Length, tagLen)];
             return truncated.Length >= effectiveMin ? truncated : truncated.PadRight(effectiveMin, 'x');
         }
 
-        int desiredLen = Math.Clamp(Math.Max(effectiveMin, 5), cleanTag.Length + 2, compactCap);
-        int prefixLen = desiredLen - 1 - cleanTag.Length;
+        int desiredLen = Math.Clamp(Math.Max(effectiveMin, cleanTag.Length), cleanTag.Length, compactCap);
+        int prefixLen = desiredLen - cleanTag.Length;
+        if (prefixLen <= 0)
+        {
+            return cleanTag;
+        }
+
         string cleanBase = new(baseValue.Where(static c => char.IsLetterOrDigit(c)).ToArray());
-        string prefix = prefixLen == 1
-            ? "v"
-            : cleanBase.Length >= prefixLen
-                ? cleanBase[..prefixLen]
-                : (string.IsNullOrEmpty(cleanBase) ? "v" : cleanBase).PadRight(prefixLen, 'x');
-        string combined = $"{prefix}-{cleanTag}";
+        string prefix = cleanBase.Length >= prefixLen
+            ? cleanBase[..prefixLen]
+            : (string.IsNullOrEmpty(cleanBase) ? "v" : cleanBase).PadRight(prefixLen, 'x');
+        string combined = $"{prefix}{cleanTag}";
         if (combined.Length > compactCap)
         {
             combined = combined[..compactCap];
@@ -10917,10 +10960,19 @@ public sealed class CombinatorialFlowMatrixRunner(
         string? effectiveTag = disableUniqueTag
             ? null
             : compactTag
-                ? (state?.NextCompactCreationTag(persona) ?? "c1a")
+                ? (state?.NextCompactCreationTag(persona) ?? "v1c1a")
                 : !string.IsNullOrWhiteSpace(uniqueSuffix)
                     ? uniqueSuffix.Trim()
                     : state?.NextCreationTag(persona);
+
+        bool trackOwnerTaggedValues = state is not null
+            && persona == SecurityPersonaDescriptor.AuthorizedOwner
+            && !disableUniqueTag
+            && !string.IsNullOrWhiteSpace(effectiveTag);
+        if (trackOwnerTaggedValues && state is not null && !string.IsNullOrWhiteSpace(effectiveTag))
+        {
+            state.RecordIssuedOwnerCreationTag(effectiveTag);
+        }
 
         Dictionary<string, MFieldConstraintDescriptor> constraintsByKey = new(StringComparer.OrdinalIgnoreCase);
         foreach (MFieldConstraintDescriptor fc in endpoint.ValidationAndStorage.FieldConstraints)
@@ -11000,6 +11052,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                                     rawVal = compactTag
                                         ? ApplyCompactUniqueTagWithLengthBounds(rawVal, effectiveTag, fc?.MinLength, effMax)
                                         : ApplyUniqueTagWithLengthBounds(rawVal, effectiveTag, fc?.MinLength, effMax);
+                                    if (trackOwnerTaggedValues && state is not null)
+                                    {
+                                        state.RecordIssuedOwnerTaggedValue(rawVal);
+                                    }
                                 }
 
                                 baseline[jsonKey] = rawVal;
@@ -11012,9 +11068,15 @@ public sealed class CombinatorialFlowMatrixRunner(
                             && !IsConstrainedOrFormattedStringField(prop.Name, existingStr, fc, corpus))
                         {
                             int? effMax = ResolveEffectiveMaxLength(prop.Name, fc);
-                            baseline[jsonKey] = compactTag
+                            string taggedExisting = compactTag
                                 ? ApplyCompactUniqueTagWithLengthBounds(existingStr, effectiveTag, fc?.MinLength, effMax)
                                 : ApplyUniqueTagWithLengthBounds(existingStr, effectiveTag, fc?.MinLength, effMax);
+                            if (trackOwnerTaggedValues && state is not null)
+                            {
+                                state.RecordIssuedOwnerTaggedValue(taggedExisting);
+                            }
+
+                            baseline[jsonKey] = taggedExisting;
                         }
                     }
                     else if (!baseline.ContainsKey(jsonKey))
@@ -11053,9 +11115,15 @@ public sealed class CombinatorialFlowMatrixRunner(
                     if (!IsConstrainedOrFormattedStringField(kv.Key, strVal, fc, corpus))
                     {
                         int? effMax = ResolveEffectiveMaxLength(kv.Key, fc);
-                        baseline[kv.Key] = compactTag
+                        string taggedStr = compactTag
                             ? ApplyCompactUniqueTagWithLengthBounds(strVal, effectiveTag, fc?.MinLength, effMax)
                             : ApplyUniqueTagWithLengthBounds(strVal, effectiveTag, fc?.MinLength, effMax);
+                        if (trackOwnerTaggedValues && state is not null)
+                        {
+                            state.RecordIssuedOwnerTaggedValue(taggedStr);
+                        }
+
+                        baseline[kv.Key] = taggedStr;
                     }
                 }
             }
@@ -16928,7 +16996,14 @@ public sealed class CombinatorialFlowMatrixRunner(
             return null;
         }
 
-        string baseJson = BuildProducerBodyJson(endpoint, branchSeeds, state, persona: persona) ?? "{}";
+        ProducerTagMode learnedMode = state.GetProducerTagMode(endpoint.EndpointId);
+        string baseJson = BuildProducerBodyJson(
+            endpoint,
+            branchSeeds,
+            state,
+            persona: persona,
+            compactTag: learnedMode == ProducerTagMode.Compact,
+            disableUniqueTag: learnedMode == ProducerTagMode.Untagged) ?? "{}";
         try
         {
             JsonObject obj = JsonNode.Parse(baseJson)?.AsObject() ?? new JsonObject();
@@ -16950,7 +17025,8 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             if (branchSeeds is not null
                 && branchSeeds.TryGetValue(endpoint.EndpointId, out EndpointBranchSeedCorpus? corpus)
-                && corpus.StringSeeds.Count > 0)
+                && corpus.StringSeeds.Count > 0
+                && (NextRandom(ref prng) & 1UL) == 0UL)
             {
                 string seedVal = corpus.StringSeeds[(int)(NextRandom(ref prng) % (ulong)corpus.StringSeeds.Count)];
                 foreach (KeyValuePair<string, JsonNode?> kv in obj.ToList())
@@ -17156,6 +17232,9 @@ public sealed class CombinatorialFlowMatrixRunner(
         private readonly Dictionary<SecurityPersonaDescriptor, string> _personaKnownUserIds = [];
         private readonly ConcurrentDictionary<string, ProducerTagMode> _producerTagModeByEndpoint = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, byte> _untaggedEntityIds = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, HashSet<string>> _victimExclusiveFieldValuesByEntityId = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _issuedOwnerCreationTags = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _issuedOwnerTaggedValues = new(StringComparer.OrdinalIgnoreCase);
 
         public SimulationExecutionState(
             SecurityScenarioContext context,
@@ -17909,9 +17988,185 @@ public sealed class CombinatorialFlowMatrixRunner(
                 SecurityPersonaDescriptor.Anonymous => 0x6,
                 _ => 0x0
             };
-            int lowByte = ((seq & 0xFF) ^ (int)(NextDeterministicRandom() & 0xFFUL)) & 0xFF;
-            int combined = ((personaNibble & 0xF) << 8) | lowByte;
-            return combined.ToString("x3", CultureInfo.InvariantCulture);
+            int lowBits = ((seq & 0xFFF) ^ (int)(NextDeterministicRandom() & 0xFFFUL)) & 0xFFF;
+            int combined = ((personaNibble & 0xF) << 12) | lowBits;
+            return $"v{combined:x4}";
+        }
+
+        public void RecordIssuedOwnerCreationTag(string? tag)
+        {
+            if (string.IsNullOrWhiteSpace(tag))
+            {
+                return;
+            }
+
+            string trimmed = tag.Trim();
+            string cleanTag = new(trimmed.Where(static c => char.IsLetterOrDigit(c)).ToArray());
+            lock (_personaKnowledgeLock)
+            {
+                if (trimmed.Length >= 3)
+                {
+                    _issuedOwnerCreationTags.Add(trimmed);
+                }
+
+                if (cleanTag.Length >= 3)
+                {
+                    _issuedOwnerCreationTags.Add(cleanTag);
+                }
+            }
+        }
+
+        public void RecordIssuedOwnerTaggedValue(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return;
+            }
+
+            string trimmed = value.Trim();
+            if (trimmed.Length < 3)
+            {
+                return;
+            }
+
+            lock (_personaKnowledgeLock)
+            {
+                _issuedOwnerTaggedValues.Add(trimmed);
+            }
+        }
+
+        public void RecordVictimExclusiveFieldValuesFromBody(string? entityId, string? requestJsonBody)
+        {
+            if (string.IsNullOrWhiteSpace(entityId) || string.IsNullOrWhiteSpace(requestJsonBody))
+            {
+                return;
+            }
+
+            string trimmedBody = requestJsonBody.Trim();
+            if (!trimmedBody.StartsWith('{') && !trimmedBody.StartsWith('['))
+            {
+                return;
+            }
+
+            List<string> candidateStrings = [];
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(trimmedBody);
+                CollectStringScalarsFromElement(doc.RootElement, candidateStrings, depth: 0);
+            }
+            catch (JsonException ex)
+            {
+                Logger.LogDebug(
+                    ex,
+                    "[CombinatorialFlowMatrixRunner] Skipping non-JSON request body while recording victim-exclusive field values for '{EntityId}': {Message}",
+                    entityId,
+                    ex.Message);
+                return;
+            }
+
+            if (candidateStrings.Count == 0)
+            {
+                return;
+            }
+
+            string trimmedId = entityId.Trim();
+            lock (_personaKnowledgeLock)
+            {
+                if (_issuedOwnerTaggedValues.Count == 0 && _issuedOwnerCreationTags.Count == 0)
+                {
+                    return;
+                }
+
+                foreach (string candidate in candidateStrings)
+                {
+                    if (candidate.Length < 3)
+                    {
+                        continue;
+                    }
+
+                    bool isTagged = _issuedOwnerTaggedValues.Contains(candidate);
+                    if (!isTagged)
+                    {
+                        foreach (string tag in _issuedOwnerCreationTags)
+                        {
+                            if (candidate.Contains(tag, StringComparison.OrdinalIgnoreCase))
+                            {
+                                isTagged = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!isTagged)
+                    {
+                        continue;
+                    }
+
+                    if (!_victimExclusiveFieldValuesByEntityId.TryGetValue(trimmedId, out HashSet<string>? exclusiveSet))
+                    {
+                        exclusiveSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        _victimExclusiveFieldValuesByEntityId[trimmedId] = exclusiveSet;
+                    }
+
+                    exclusiveSet.Add(candidate);
+                }
+            }
+        }
+
+        public IReadOnlySet<string>? GetVictimExclusiveFieldValues(string? entityId)
+        {
+            if (string.IsNullOrWhiteSpace(entityId))
+            {
+                return null;
+            }
+
+            lock (_personaKnowledgeLock)
+            {
+                return _victimExclusiveFieldValuesByEntityId.TryGetValue(entityId.Trim(), out HashSet<string>? values)
+                    && values.Count > 0
+                    ? new HashSet<string>(values, StringComparer.OrdinalIgnoreCase)
+                    : null;
+            }
+        }
+
+        private static void CollectStringScalarsFromElement(JsonElement element, List<string> results, int depth)
+        {
+            if (depth > 5)
+            {
+                return;
+            }
+
+            switch (element.ValueKind)
+            {
+                case JsonValueKind.String:
+                {
+                    string? str = element.GetString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(str))
+                    {
+                        results.Add(str);
+                    }
+
+                    break;
+                }
+                case JsonValueKind.Array:
+                {
+                    foreach (JsonElement item in element.EnumerateArray())
+                    {
+                        CollectStringScalarsFromElement(item, results, depth + 1);
+                    }
+
+                    break;
+                }
+                case JsonValueKind.Object:
+                {
+                    foreach (JsonProperty prop in element.EnumerateObject())
+                    {
+                        CollectStringScalarsFromElement(prop.Value, results, depth + 1);
+                    }
+
+                    break;
+                }
+            }
         }
 
         public void RecordPersonaIdentity(SecurityPersonaDescriptor persona, string? tenantId, string? userId)

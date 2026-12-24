@@ -71,7 +71,8 @@ public sealed class FlowBenchmarkDbContext(
     public static void SeedBaselineData(
         FlowBenchmarkDbContext db,
         bool errorLikeBenignDataContent = false,
-        bool seedIdenticalCrossTenantBanners = false)
+        bool seedIdenticalCrossTenantBanners = false,
+        bool seedBothTenantsWithSharedBannerStatus = false)
     {
         if (!db.Roles.Any())
         {
@@ -181,6 +182,28 @@ public sealed class FlowBenchmarkDbContext(
                     OwnerId = FlowBenchmarkSeedIds.AttackerUserB,
                     Title = "Welcome Banner",
                     HtmlSnippet = "<b>Welcome</b>"
+                });
+        }
+        else if (seedBothTenantsWithSharedBannerStatus && !db.Banners.Any())
+        {
+            db.Banners.AddRange(
+                new BannerEntity
+                {
+                    Id = FlowBenchmarkSeedIds.SeededBannerA,
+                    TenantId = FlowBenchmarkSeedIds.TenantA,
+                    OwnerId = FlowBenchmarkSeedIds.OwnerUserA,
+                    Title = "Tenant A notice",
+                    HtmlSnippet = "Welcome A",
+                    Status = "Published"
+                },
+                new BannerEntity
+                {
+                    Id = Guid.Parse("7b0c5a52-6f0e-4d0b-9a55-0c1d2e3f4a5b"),
+                    TenantId = FlowBenchmarkSeedIds.TenantB,
+                    OwnerId = FlowBenchmarkSeedIds.AttackerUserB,
+                    Title = "Tenant B notice",
+                    HtmlSnippet = "Welcome",
+                    Status = "Published"
                 });
         }
 
@@ -317,6 +340,7 @@ public sealed class BannerEntity
     public string OwnerId { get; set; } = string.Empty;
     public string Title { get; set; } = string.Empty;
     public string HtmlSnippet { get; set; } = string.Empty;
+    public string Status { get; set; } = "Published";
 }
 
 public sealed class ArticleEntity

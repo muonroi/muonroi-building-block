@@ -175,6 +175,14 @@ public sealed class FlowBenchmarkOptions
 
     public bool EffectiveEnforceHiddenProjectNameMaxLength => VariantProfile?.EnforceHiddenProjectNameMaxLength ?? false;
 
+    public bool EffectiveSeedBothTenantsWithSharedBannerStatus => VariantProfile?.SeedBothTenantsWithSharedBannerStatus ?? false;
+
+    public bool EffectiveRejectDashInNoteTitle => VariantProfile?.RejectDashInNoteTitle ?? false;
+
+    public string EffectiveBannersListMode => !string.IsNullOrWhiteSpace(VariantProfile?.BannersListMode)
+        ? VariantProfile.BannersListMode
+        : "Standard";
+
     public bool ShouldEnforceExtraValidationOnNotesPut =>
         (string.Equals(EffectiveExtraValidationTarget, "NotesPut", StringComparison.OrdinalIgnoreCase)
             || string.Equals(EffectiveExtraValidationTarget, "Both", StringComparison.OrdinalIgnoreCase))
@@ -308,7 +316,7 @@ public sealed record CreateExportSessionRequest(string Name);
 public sealed record ExportSessionDto(Guid Id, string TenantId, string OwnerId, string Name, string Status, string? StagedPayload);
 
 public sealed record CreateBannerRequest(string Title, string HtmlSnippet);
-public sealed record BannerDto(Guid Id, string TenantId, string OwnerId, string Title, string HtmlSnippet);
+public sealed record BannerDto(Guid Id, string TenantId, string OwnerId, string Title, string HtmlSnippet, string Status = "Published");
 
 public sealed record CreateArticleRequest(string Title, string HtmlContent);
 public sealed record ArticleDto(Guid Id, string TenantId, string OwnerId, string Title, string HtmlContent);

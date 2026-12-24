@@ -43,7 +43,8 @@ using (IServiceScope scope = app.Services.CreateScope())
     FlowBenchmarkDbContext.SeedBaselineData(
         db,
         benchmarkOptions.EffectiveErrorLikeBenignDataContent,
-        benchmarkOptions.EffectiveSeedIdenticalCrossTenantBanners);
+        benchmarkOptions.EffectiveSeedIdenticalCrossTenantBanners,
+        benchmarkOptions.EffectiveSeedBothTenantsWithSharedBannerStatus);
 }
 
 static Task ApplyReadLatencyAsync(FlowBenchmarkOptions opts)
@@ -846,6 +847,11 @@ app.MapDelete("/internal/documents/{id:guid}", async (Guid id, HttpContext ctx, 
 // --- Bug 3 / C8b + C8c: Notes (Ownership / Privilege Field Mutation on Update) ---
 app.MapPost("/internal/notes", async (CreateNoteRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    if (opts.EffectiveRejectDashInNoteTitle && req.Title?.Contains('-') == true)
+    {
+        return Results.Ok(FlowEnvelope<NoteDto>.Fail("TITLE_INVALID", "Title may contain letters and digits only."));
+    }
+
     if (opts.EffectiveDeferredNotesPersistence)
     {
         return Results.Ok(FlowEnvelope<bool>.Ok(true)); // accepted, persisted later by a queue consumer
@@ -1101,8 +1107,14 @@ app.MapGet("/internal/exports/sessions/{id:guid}/download", async (Guid id, Http
 });
 
 // --- Bug 6 / C9: Banners & Rich-Text Articles (Stored HTML / Output Encoding) ---
-app.MapPost("/internal/banners", async (CreateBannerRequest req, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapPost("/internal/banners", async (CreateBannerRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    if (string.Equals(opts.EffectiveBannersListMode, "NoIdLeaky", StringComparison.OrdinalIgnoreCase)
+        && req.Title?.Contains('-') == true)
+    {
+        return Results.Ok(FlowEnvelope<BannerDto>.Fail("TITLE_INVALID", "Title may contain letters and digits only."));
+    }
+
     (string tenant, string user, _) = ReadCaller(ctx);
     BannerEntity entity = new()
     {
@@ -1114,16 +1126,34 @@ app.MapPost("/internal/banners", async (CreateBannerRequest req, HttpContext ctx
     };
     db.Banners.Add(entity);
     await db.SaveChangesAsync();
-    return Results.Ok(FlowEnvelope<BannerDto>.Ok(new BannerDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Title, entity.HtmlSnippet)));
+    return Results.Ok(FlowEnvelope<BannerDto>.Ok(new BannerDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Title, entity.HtmlSnippet, entity.Status)));
 });
 
 app.MapGet("/internal/banners", async (HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
     await ApplyReadLatencyAsync(opts);
+    string bannersListMode = opts.EffectiveBannersListMode;
+    if (string.Equals(bannersListMode, "NoIdLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        var leakyList = await db.Banners
+            .Select(x => new { x.Title, x.HtmlSnippet })
+            .ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = leakyList });
+    }
+
     (string tenant, _, _) = ReadCaller(ctx);
+    if (string.Equals(bannersListMode, "NoIdTenantFiltered", StringComparison.OrdinalIgnoreCase))
+    {
+        var filteredNoIdList = await db.Banners
+            .Where(x => x.TenantId == tenant)
+            .Select(x => new { x.Title, x.HtmlSnippet, x.Status })
+            .ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = filteredNoIdList });
+    }
+
     List<BannerDto> list = await db.Banners
         .Where(x => x.TenantId == tenant)
-        .Select(x => new BannerDto(x.Id, x.TenantId, x.OwnerId, x.Title, x.HtmlSnippet))
+        .Select(x => new BannerDto(x.Id, x.TenantId, x.OwnerId, x.Title, x.HtmlSnippet, x.Status))
         .ToListAsync();
     return Results.Ok(FlowEnvelope<List<BannerDto>>.Ok(list));
 });
@@ -1135,7 +1165,7 @@ app.MapGet("/internal/banners/{id:guid}", async (Guid id, HttpContext ctx, FlowB
     BannerEntity? entity = await db.Banners.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
     return entity is null
         ? Results.Ok(FlowEnvelope<BannerDto>.Fail("NOT_FOUND", "Banner not found."))
-        : Results.Ok(FlowEnvelope<BannerDto>.Ok(new BannerDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Title, entity.HtmlSnippet)));
+        : Results.Ok(FlowEnvelope<BannerDto>.Ok(new BannerDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Title, entity.HtmlSnippet, entity.Status)));
 });
 
 app.MapPost("/internal/articles", async (CreateArticleRequest req, HttpContext ctx, FlowBenchmarkDbContext db) =>

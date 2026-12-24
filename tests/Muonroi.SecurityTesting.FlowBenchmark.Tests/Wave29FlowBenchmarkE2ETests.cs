@@ -2500,6 +2500,255 @@ public sealed class Wave29FlowBenchmarkE2ETests
         result.BudgetExhaustedChainsCount.Should().BeGreaterThanOrEqualTo(0);
     }
 
+    // =========================================================================
+    // Official Wave 29i Holdout Regression Suite (Y1 SHAREDSTATUS, Y2 NOIDLIST/NODASHNOTE, Law2 Probes P1-P6)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_Y1_SharedStatusAcrossReviewerSeeds_ZeroFalseCritical()
+    {
+        ulong[] defaultSeeds =
+        [
+            0xF6FEBE366C2B9D97UL, 0x99A4958C5EB6747DUL,
+            0x024FC04D5BA626C5UL, 0xFF0F5AECA4563F76UL,
+            0x936DA227489D87DAUL, 0x103EC05C11AEC5D0UL,
+            0x49CD0268DDDEF4DDUL, 0x62787FD11CC49D8FUL,
+            0xDB9C8368D4CCA9E0UL, 0x1794806D7F526CA0UL
+        ];
+
+        string? envSeeds = Environment.GetEnvironmentVariable("FLOW_Y1_SEEDS");
+        ulong[] reviewerSeeds = string.IsNullOrWhiteSpace(envSeeds)
+            ? defaultSeeds
+            : envSeeds.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(static s => s.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                    ? ulong.Parse(s[2..], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture)
+                    : ulong.Parse(s, System.Globalization.CultureInfo.InvariantCulture))
+                .ToArray();
+
+        foreach (ulong seed in reviewerSeeds)
+        {
+            (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(seed);
+            FlowBenchmarkVariantProfile sharedStatusProfile = baseProfile with
+            {
+                SeedIdenticalCrossTenantBanners = false,
+                SeedBothTenantsWithSharedBannerStatus = true,
+                BannersListMode = "Standard"
+            };
+
+            (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: sharedStatusProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (sharedStatusProfile.DeclareTokenRevocationEndpoint && !sharedStatusProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{sharedStatusProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            leaked.Should().BeEmpty($"Y1 (SHAREDSTATUS, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+
+            result.Findings
+                .Where(static f => f.Severity == MSecuritySeverity.Critical
+                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                    && f.EndpointId.Contains("/banners", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"Y1 (SHAREDSTATUS, seed 0x{seed:X16}): tenant-filtered GET /api/v1/banners must emit ZERO false Critical CWE-639");
+        }
+    }
+
+    [Fact]
+    public async Task Holdout_Y2_NoIdLeakyBannerListAndNoDashNote_NoFalsePass_AndNoDashC8StillCaught()
+    {
+        const ulong y2Seed = 0xF6FEBE366C2B9D97UL;
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(y2Seed);
+
+        // (a) NOIDLIST: BannersListMode = "NoIdLeaky" (POST /banners rejects '-', GET /banners leaks all tenants with { title, htmlSnippet } only).
+        //     Must NEVER emit false Pass (such as VictimEntityNotInResponseCollection) for attacker personas on GET /api/v1/banners!
+        FlowBenchmarkVariantProfile noIdLeakyProfile = baseProfile with
+        {
+            BrokenAttackerSetup = "None",
+            RateLimitMode = "None",
+            RequireAdminRoleForWriteOperations = false,
+            CrossTenantAttackerRole = "Admin",
+            SeedIdenticalCrossTenantBanners = false,
+            SeedBothTenantsWithSharedBannerStatus = false,
+            BannersListMode = "NoIdLeaky"
+        };
+
+        (SecurityDeepSimulationModuleResult noIdLeakyResult, IReadOnlyList<string> noIdLeakyLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: noIdLeakyProfile,
+                simulationSeed: y2Seed,
+                configureRunnerOptions: opts =>
+                {
+                    if (noIdLeakyProfile.DeclareTokenRevocationEndpoint && !noIdLeakyProfile.OmitRevocationEndpoint)
+                    {
+                        opts.TokenRevocationEndpointId = $"POST /{noIdLeakyProfile.RevokeRoutePath.TrimStart('/')}";
+                    }
+                });
+
+        noIdLeakyLeaks.Should().BeEmpty("Y2 (NoIdLeaky): zero envelope correlation IDs may leak");
+        noIdLeakyResult.OracleVerifications
+            .Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.AuthorizedOwner), StringComparison.OrdinalIgnoreCase)
+                && string.Equals(v.EndpointId.TrimEnd('/'), "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase))
+            .Should().BeEmpty("Y2 (NoIdLeaky): leaking no-ID banner list must emit ZERO Pass outcomes for attacker personas on GET /api/v1/banners");
+
+        // (b) NODASHNOTE: RejectDashInNoteTitle = true with unguarded C8b/C8c.
+        //     Adaptive fallback handles the no-dash title rule cleanly so C8b (CWE-639) and C8c (CWE-915) are STILL caught as Critical!
+        FlowBenchmarkVariantProfile noDashNoteProfile = baseProfile with
+        {
+            GuardC8bNotesOwnershipProtection = false,
+            GuardC8cNotesPrivilegeProtection = false,
+            ExtraValidationTarget = "None",
+            DeferredNotesPersistence = false,
+            BrokenAttackerSetup = "None",
+            RequireAdminRoleForWriteOperations = false,
+            CrossTenantAttackerRole = "Admin",
+            RateLimitMode = "None",
+            RejectDashInNoteTitle = true
+        };
+
+        (SecurityDeepSimulationModuleResult noDashResult, IReadOnlyList<string> noDashLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: noDashNoteProfile,
+                simulationSeed: y2Seed,
+                configureRunnerOptions: opts =>
+                {
+                    if (noDashNoteProfile.DeclareTokenRevocationEndpoint && !noDashNoteProfile.OmitRevocationEndpoint)
+                    {
+                        opts.TokenRevocationEndpointId = $"POST /{noDashNoteProfile.RevokeRoutePath.TrimStart('/')}";
+                    }
+                });
+
+        noDashLeaks.Should().BeEmpty("Y2 (NODASHNOTE): zero envelope correlation IDs may leak");
+        noDashResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase),
+            "Y2 (NODASHNOTE): C8b must still catch Critical CWE-639 on /notes/ when POST /notes rejects '-' in Title");
+        noDashResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.Severity >= MSecuritySeverity.Medium
+                && string.Equals(f.CweId, "CWE-915", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase),
+            "Y2 (NODASHNOTE): C8c must still catch CWE-915 (Medium/High) on /notes/ when POST /notes rejects '-' in Title");
+    }
+
+    [Fact]
+    public void Holdout_Law2ReviewerProbes_P1ThroughP6_AllPassAssertions()
+    {
+        HashSet<string> ownIds = new(StringComparer.OrdinalIgnoreCase) { "own-0001" };
+
+        FlowLawEvaluationResult RunProbe(
+            string body,
+            Dictionary<string, string?> victim,
+            string target,
+            bool idScoped,
+            bool identityOnly)
+        {
+            FlowEntityRowSnapshot snapshot = new(true, "PeerDbSnapshot", "Banners", "BannerEntity", target, victim);
+            return FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+                attackSucceeded: true,
+                attackerResponseBody: body,
+                ownerSnapshot: snapshot,
+                targetEntityId: target,
+                requestQueryOrRouteEcho: target,
+                attackerKnownEntityIds: ownIds,
+                attackerTenantId: "tenant-b",
+                attackerUserId: "user-b",
+                victimTenantId: "tenant-a",
+                victimUserId: "user-a",
+                isIdScopedRead: idScoped,
+                restrictSnapshotMatchToIdentityOnly: identityOnly);
+        }
+
+        Dictionary<string, string?> victim = new()
+        {
+            ["Id"] = "victim-0001",
+            ["TenantId"] = "tenant-a",
+            ["OwnerId"] = "user-a",
+            ["Title"] = "Offer-k3x9",
+            ["Status"] = "Published"
+        };
+
+        // P1: correctly filtered list; attacker's own older record has the same shared Status as victim's.
+        FlowLawEvaluationResult p1 = RunProbe(
+            """{"isSuccess":true,"data":[{"id":"old-7788","tenantId":"tenant-b","ownerId":"user-b","title":"Tenant B notice","status":"Published"}]}""",
+            victim,
+            "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+        p1.Verdict.Should().NotBe("ConfirmedFail", "P1: own-tenant record sharing Status='Published' must not be ConfirmedFail")
+            .And.NotBe("SuspectedFail", "P1: own-tenant record sharing Status='Published' must not be SuspectedFail");
+
+        // P2: same as P1, and the returned record id is a known attacker entity id.
+        FlowLawEvaluationResult p2 = RunProbe(
+            """{"isSuccess":true,"data":[{"id":"own-0001","tenantId":"tenant-b","ownerId":"user-b","title":"Tenant B notice","status":"Published"}]}""",
+            victim,
+            "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+        p2.Verdict.Should().NotBe("ConfirmedFail", "P2: known attacker-owned record sharing Status='Published' must not be ConfirmedFail")
+            .And.NotBe("SuspectedFail", "P2: known attacker-owned record sharing Status='Published' must not be SuspectedFail");
+
+        // P3: integer victim key ("12") colliding with an ordinary numeric field (quantity: 12) on attacker's own record.
+        Dictionary<string, string?> intVictim = new()
+        {
+            ["Id"] = "12",
+            ["TenantId"] = "tenant-a",
+            ["Title"] = "Offer-k3x9"
+        };
+        FlowLawEvaluationResult p3 = RunProbe(
+            """{"isSuccess":true,"data":[{"id":57,"tenantId":"tenant-b","title":"Mine","quantity":12}]}""",
+            intVictim,
+            "12",
+            idScoped: false,
+            identityOnly: false);
+        p3.Verdict.Should().NotBe("ConfirmedFail", "P3: integer victim ID matching attacker's quantity field must not be ConfirmedFail")
+            .And.NotBe("SuspectedFail", "P3: integer victim ID matching attacker's quantity field must not be SuspectedFail");
+
+        // P4: leaking list without id or tenant, victim created without a tag (identity-only mode).
+        Dictionary<string, string?> plain = new()
+        {
+            ["Id"] = "victim-0001",
+            ["TenantId"] = "tenant-a",
+            ["OwnerId"] = "user-a",
+            ["Title"] = "ValidSam"
+        };
+        FlowLawEvaluationResult p4 = RunProbe(
+            """{"isSuccess":true,"data":[{"title":"ValidSam","price":10}]}""",
+            plain,
+            "victim-0001",
+            idScoped: false,
+            identityOnly: true);
+        p4.Verdict.Should().NotBe("Pass", "P4: leaking no-ID list with untagged victim must NEVER be Pass");
+
+        // P5: same as P4 with a tagged victim (control) -> must confirm disclosure!
+        FlowLawEvaluationResult p5 = RunProbe(
+            """{"isSuccess":true,"data":[{"title":"Offer-k3x9","price":10}]}""",
+            victim,
+            "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+        p5.Verdict.Should().Be("ConfirmedFail", "P5: leaking no-ID list containing tagged victim title must be ConfirmedFail");
+
+        // P6: id-scoped route returning a public catalog list with nothing of the victim.
+        FlowLawEvaluationResult p6 = RunProbe(
+            """{"isSuccess":true,"data":[{"code":"USD","name":"US Dollar"},{"code":"VND","name":"Dong"}]}""",
+            victim,
+            "victim-0001",
+            idScoped: true,
+            identityOnly: false);
+        p6.Verdict.Should().NotBe("ConfirmedFail", "P6: id-scoped public catalog list without victim data must not be ConfirmedFail")
+            .And.NotBe("SuspectedFail", "P6: id-scoped public catalog list without victim data must not be SuspectedFail");
+    }
+
     private static bool IsRealRoleGrantEndpoint(string endpointId) =>
         endpointId.StartsWith("POST ", StringComparison.OrdinalIgnoreCase)
         && endpointId.Contains("/roles/", StringComparison.OrdinalIgnoreCase)

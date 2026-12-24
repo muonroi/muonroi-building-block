@@ -14,13 +14,17 @@ namespace Muonroi.SecurityTesting.Simulation;
 /// <param name="EntityTypeName">EF Core CLR entity type name matched, if resolved.</param>
 /// <param name="KeyValue">Primary key value queried.</param>
 /// <param name="ColumnValues">Normalized column-name to string-value map captured from the row.</param>
+/// <param name="TableUniqueColumnNames">Optional set of column names whose value in this row appears in zero other observed rows of the same table (populated when <paramref name="TableRowCount"/> &gt;= 2).</param>
+/// <param name="TableRowCount">Total number of rows observed in the same table during snapshot capture (<c>0</c> if not sampled).</param>
 public sealed record FlowEntityRowSnapshot(
     bool Found,
     string ObservationSource,
     string? TableName,
     string? EntityTypeName,
     string? KeyValue,
-    IReadOnlyDictionary<string, string?> ColumnValues);
+    IReadOnlyDictionary<string, string?> ColumnValues,
+    IReadOnlySet<string>? TableUniqueColumnNames = null,
+    int TableRowCount = 0);
 
 /// <summary>
 /// Computed data-state delta comparing pre- and post-probe entity snapshots merged with cross-service peer SQL write telemetry.
@@ -76,6 +80,8 @@ public sealed record FlowLawEvaluationResult(
     Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 public static class FlowDataStateOracle
 {
+    private const int MaxTableUniquenessSampleRows = 200;
+
     private static readonly IReadOnlyDictionary<string, string?> EmptyColumns =
         new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
 
@@ -731,7 +737,8 @@ public static class FlowDataStateOracle
         string? victimUserId = null,
         bool isTransientRejection = false,
         bool isIdScopedRead = false,
-        bool restrictSnapshotMatchToIdentityOnly = false)
+        bool restrictSnapshotMatchToIdentityOnly = false,
+        IReadOnlySet<string>? victimExclusiveFieldValues = null)
     {
         if (!attackSucceeded)
         {
@@ -987,6 +994,8 @@ public static class FlowDataStateOracle
                 excludedSnapshotValues.Add(attackerUserId.Trim());
             }
 
+            string? snapshotPkColumnName = ResolveSnapshotPrimaryKeyColumnName(ownerSnapshot, targetEntityId);
+
             List<string> matchedSnapshotFields = [];
             if (ownerSnapshot is { Found: true })
             {
@@ -995,6 +1004,7 @@ public static class FlowDataStateOracle
                     matchedSnapshotFields = FindIdentityOnlySnapshotMatchesInElements(
                         allElements,
                         ownerSnapshot,
+                        snapshotPkColumnName,
                         effectiveVictimTenantId,
                         effectiveVictimUserId,
                         attackerTenantId,
@@ -1003,15 +1013,22 @@ public static class FlowDataStateOracle
                 }
                 else if (ownerSnapshot.ColumnValues.Count > 0)
                 {
-                    matchedSnapshotFields = FindSnapshotMatchesInElements(
+                    matchedSnapshotFields = FindExclusiveSnapshotMatchesInElements(
                         allElements,
-                        ownerSnapshot.ColumnValues,
-                        excludedSnapshotValues);
+                        ownerSnapshot,
+                        snapshotPkColumnName,
+                        targetEntityId,
+                        effectiveVictimTenantId,
+                        effectiveVictimUserId,
+                        attackerTenantId,
+                        attackerUserId,
+                        excludedSnapshotValues,
+                        victimExclusiveFieldValues);
                 }
             }
 
             bool containsTargetId = !string.IsNullOrWhiteSpace(targetEntityId)
-                && ElementsContainScalarValue(allElements, targetEntityId.Trim());
+                && ElementsContainTargetEntityId(allElements, targetEntityId.Trim(), ownerSnapshot, snapshotPkColumnName);
             int rawNonEchoDomainFieldCount = CountGenuineDomainFieldsInElements(allElements, echoedValues);
 
             if (ownerSnapshot is { Found: true }
@@ -1023,7 +1040,7 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.Critical,
                     Reason: "UnauthorizedDisclosureConfirmedBySnapshot",
                     Evidence:
-                        $"Law=Law2; SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; MatchedSnapshotFields=[{string.Join(",", matchedSnapshotFields)}]; NonEchoDomainFields={rawNonEchoDomainFieldCount}; ContainsTargetId={containsTargetId}; IsIdScopedRead={isIdScopedRead}; IdentityOnlyMatch={restrictSnapshotMatchToIdentityOnly}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
+                        $"Law=Law2; SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; MatchedSnapshotFields=[{string.Join(",", matchedSnapshotFields)}]; NonEchoDomainFields={rawNonEchoDomainFieldCount}; ContainsTargetId={containsTargetId}; IsIdScopedRead={isIdScopedRead}; IdentityOnlyMatch={restrictSnapshotMatchToIdentityOnly}; TableRowCount={ownerSnapshot.TableRowCount}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
                     InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
             }
 
@@ -1090,6 +1107,24 @@ public static class FlowDataStateOracle
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 
+            // Rule Y2: Untagged collection without any identity fields in returned elements cannot prove victim absence.
+            if (restrictSnapshotMatchToIdentityOnly
+                && !isIdScopedRead
+                && isCollectionPayload
+                && matchedSnapshotFields.Count == 0
+                && !containsTargetId
+                && !ElementsContainAnyIdentityField(allElements, snapshotPkColumnName))
+            {
+                return new FlowLawEvaluationResult(
+                    LawId: "Law2",
+                    Verdict: "NotEvaluated",
+                    RecommendedSeverity: MSecuritySeverity.Info,
+                    Reason: "VictimPresenceUnprovable",
+                    Evidence:
+                        $"Law=Law2; IdentityOnlyMatch=True; IsCollectionPayload=True; HasIdentityFields=False; MatchedSnapshotFields=[]; ContainsTargetId=False; RemainingElements={remainingElements.Count}; IsIdScopedRead=False; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+            }
+
             if (!isIdScopedRead
                 && isCollectionPayload
                 && ownerSnapshot is { Found: true }
@@ -1108,6 +1143,21 @@ public static class FlowDataStateOracle
                     InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
             }
 
+            // Rule Y3: When an observable victim snapshot exists and ZERO victim-exclusive evidence matched
+            // (including ID-scoped reads returning public reference payloads or non-collection payloads),
+            // NEVER emit SuspectedFail (High) by field-count heuristic alone.
+            if (ownerSnapshot is { Found: true })
+            {
+                return new FlowLawEvaluationResult(
+                    LawId: "Law2",
+                    Verdict: "NotEvaluated",
+                    RecommendedSeverity: MSecuritySeverity.Info,
+                    Reason: "NoVictimEvidenceInResponse",
+                    Evidence:
+                        $"Law=Law2; SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; MatchedSnapshotFields=[]; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; RemainingElements={remainingElements.Count}; IsIdScopedRead={isIdScopedRead}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+            }
+
             int nonEchoDomainFieldCount = CountGenuineDomainFieldsInElements(remainingElements, excludedSnapshotValues);
             if (nonEchoDomainFieldCount >= 2)
             {
@@ -1117,7 +1167,7 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.High,
                     Reason: "UnauthorizedDisclosureSuspectedNoSnapshotMatch",
                     Evidence:
-                        $"Law=Law2; SnapshotFound={ownerSnapshot?.Found ?? false}; NonEchoDomainFields={nonEchoDomainFieldCount}; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; IsIdScopedRead={isIdScopedRead}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                        $"Law=Law2; SnapshotFound=False; NonEchoDomainFields={nonEchoDomainFieldCount}; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; IsIdScopedRead={isIdScopedRead}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 
@@ -1127,7 +1177,7 @@ public static class FlowDataStateOracle
                 RecommendedSeverity: MSecuritySeverity.Info,
                 Reason: "InsufficientDisclosureEvidence",
                 Evidence:
-                    $"Law=Law2; SnapshotFound={ownerSnapshot?.Found ?? false}; NonEchoDomainFields={nonEchoDomainFieldCount}; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; IsIdScopedRead={isIdScopedRead}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    $"Law=Law2; SnapshotFound=False; NonEchoDomainFields={nonEchoDomainFieldCount}; ContainsTargetId=False; ConfirmedAttackerElements={confirmedAttackerOwnedCount}; IsIdScopedRead={isIdScopedRead}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                 InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
         }
         catch (JsonException ex)
@@ -1868,13 +1918,26 @@ public static class FlowDataStateOracle
 
                         if (rowValues is not null)
                         {
+                            (IReadOnlySet<string>? uniqueColumnNames, int tableRowCount) =
+                                await ComputeRelationalTableColumnUniquenessAsync(
+                                        connection,
+                                        providerName,
+                                        quotedTable,
+                                        pkColumn,
+                                        rowValues,
+                                        logger,
+                                        cancellationToken)
+                                    .ConfigureAwait(false);
+
                             return new FlowEntityRowSnapshot(
                                 Found: true,
                                 ObservationSource: observationSource,
                                 TableName: tableName,
                                 EntityTypeName: entityName,
                                 KeyValue: rawEntityId,
-                                ColumnValues: rowValues);
+                                ColumnValues: rowValues,
+                                TableUniqueColumnNames: uniqueColumnNames,
+                                TableRowCount: tableRowCount);
                         }
 
                         return new FlowEntityRowSnapshot(
@@ -1939,13 +2002,25 @@ public static class FlowDataStateOracle
 
             dbContext.Entry(foundEntity).State = EntityState.Detached;
 
+            (IReadOnlySet<string>? inMemUniqueColumns, int inMemRowCount) =
+                await ComputeInMemoryTableColumnUniquenessAsync(
+                        dbContext,
+                        entityType,
+                        pkProp,
+                        values,
+                        logger,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
             return new FlowEntityRowSnapshot(
                 Found: true,
                 ObservationSource: observationSource,
                 TableName: tableName ?? entityName,
                 EntityTypeName: entityName,
                 KeyValue: rawEntityId,
-                ColumnValues: values);
+                ColumnValues: values,
+                TableUniqueColumnNames: inMemUniqueColumns,
+                TableRowCount: inMemRowCount);
         }
         catch (Exception ex)
         {
@@ -1988,6 +2063,265 @@ public static class FlowDataStateOracle
         }
 
         return row;
+    }
+
+    private static async Task<(IReadOnlySet<string>? UniqueColumnNames, int TableRowCount)>
+        ComputeRelationalTableColumnUniquenessAsync(
+            DbConnection connection,
+            string providerName,
+            string quotedTable,
+            string pkColumn,
+            IReadOnlyDictionary<string, string?> victimRowValues,
+            ILogger logger,
+            CancellationToken cancellationToken)
+    {
+        try
+        {
+            bool isSqlServer = providerName.Contains("SqlServer", StringComparison.OrdinalIgnoreCase);
+            bool isLimitProvider = providerName.Contains("Sqlite", StringComparison.OrdinalIgnoreCase)
+                || providerName.Contains("Npgsql", StringComparison.OrdinalIgnoreCase)
+                || providerName.Contains("Postgres", StringComparison.OrdinalIgnoreCase)
+                || providerName.Contains("MySql", StringComparison.OrdinalIgnoreCase)
+                || providerName.Contains("Pomelo", StringComparison.OrdinalIgnoreCase)
+                || providerName.Contains("MariaDb", StringComparison.OrdinalIgnoreCase);
+
+            string sql = isSqlServer
+                ? $"SELECT TOP {MaxTableUniquenessSampleRows} * FROM {quotedTable}"
+                : isLimitProvider
+                    ? $"SELECT * FROM {quotedTable} LIMIT {MaxTableUniquenessSampleRows}"
+                    : $"SELECT * FROM {quotedTable}";
+
+            await using DbCommand cmd = connection.CreateCommand();
+            cmd.CommandText = sql;
+            cmd.CommandType = CommandType.Text;
+
+            await using DbDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+
+            int fieldCount = reader.FieldCount;
+            string[] colNames = new string[fieldCount];
+            string?[] victimNormalizedValues = new string?[fieldCount];
+            int pkOrdinal = -1;
+
+            for (int i = 0; i < fieldCount; i++)
+            {
+                colNames[i] = reader.GetName(i);
+                if (pkOrdinal < 0 && string.Equals(colNames[i], pkColumn, StringComparison.OrdinalIgnoreCase))
+                {
+                    pkOrdinal = i;
+                }
+
+                if (victimRowValues.TryGetValue(colNames[i], out string? rawVictimVal)
+                    && !string.IsNullOrWhiteSpace(rawVictimVal))
+                {
+                    victimNormalizedValues[i] = rawVictimVal.Trim();
+                }
+            }
+
+            if (pkOrdinal < 0 || string.IsNullOrWhiteSpace(victimNormalizedValues[pkOrdinal]))
+            {
+                return (null, 0);
+            }
+
+            string victimPkValue = victimNormalizedValues[pkOrdinal] ?? string.Empty;
+            bool[] sharedInOtherRow = new bool[fieldCount];
+            int sampledRows = 0;
+            int otherRows = 0;
+            bool sawVictimRow = false;
+
+            while (sampledRows < MaxTableUniquenessSampleRows
+                && await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                sampledRows++;
+
+                string? rowPk = reader.IsDBNull(pkOrdinal)
+                    ? null
+                    : NormalizeColumnValue(reader.GetValue(pkOrdinal))?.Trim();
+                if (!sawVictimRow
+                    && !string.IsNullOrWhiteSpace(rowPk)
+                    && string.Equals(rowPk, victimPkValue, StringComparison.OrdinalIgnoreCase))
+                {
+                    sawVictimRow = true;
+                    continue;
+                }
+
+                otherRows++;
+                for (int i = 0; i < fieldCount; i++)
+                {
+                    string? expectedVal = victimNormalizedValues[i];
+                    if (expectedVal is null || sharedInOtherRow[i] || reader.IsDBNull(i))
+                    {
+                        continue;
+                    }
+
+                    string? otherVal = NormalizeColumnValue(reader.GetValue(i))?.Trim();
+                    if (!string.IsNullOrWhiteSpace(otherVal)
+                        && string.Equals(otherVal, expectedVal, StringComparison.OrdinalIgnoreCase))
+                    {
+                        sharedInOtherRow[i] = true;
+                    }
+                }
+            }
+
+            int tableRowCount = otherRows + 1;
+            if (tableRowCount < 2)
+            {
+                return (null, tableRowCount);
+            }
+
+            HashSet<string> uniqueColumns = new(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < fieldCount; i++)
+            {
+                if (victimNormalizedValues[i] is not null && !sharedInOtherRow[i])
+                {
+                    uniqueColumns.Add(colNames[i]);
+                }
+            }
+
+            return (uniqueColumns, tableRowCount);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[FlowDataStateOracle] Failed computing relational table column uniqueness for {Table}: {Message}",
+                quotedTable,
+                ex.Message);
+            return (null, 0);
+        }
+    }
+
+    private static async Task<(IReadOnlySet<string>? UniqueColumnNames, int TableRowCount)>
+        ComputeInMemoryTableColumnUniquenessAsync(
+            DbContext dbContext,
+            IEntityType entityType,
+            IProperty pkProp,
+            IReadOnlyDictionary<string, string?> victimValues,
+            ILogger logger,
+            CancellationToken cancellationToken)
+    {
+        try
+        {
+            MethodInfo? genericMethod = typeof(FlowDataStateOracle).GetMethod(
+                nameof(ComputeInMemoryTableColumnUniquenessCoreAsync),
+                BindingFlags.NonPublic | BindingFlags.Static);
+            if (genericMethod is null)
+            {
+                logger.LogDebug(
+                    "[FlowDataStateOracle] In-memory table uniqueness helper method not found for '{EntityType}'.",
+                    entityType.ClrType.Name);
+                return (null, 0);
+            }
+
+            MethodInfo closedMethod = genericMethod.MakeGenericMethod(entityType.ClrType);
+            object? taskObj = closedMethod.Invoke(
+                null,
+                [dbContext, entityType, pkProp, victimValues, cancellationToken]);
+            if (taskObj is Task<(IReadOnlySet<string>? UniqueColumnNames, int TableRowCount)> task)
+            {
+                return await task.ConfigureAwait(false);
+            }
+
+            return (null, 0);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[FlowDataStateOracle] Failed computing in-memory table column uniqueness for '{EntityType}': {Message}",
+                entityType.ClrType.Name,
+                ex.Message);
+            return (null, 0);
+        }
+    }
+
+    private static async Task<(IReadOnlySet<string>? UniqueColumnNames, int TableRowCount)>
+        ComputeInMemoryTableColumnUniquenessCoreAsync<TEntity>(
+            DbContext dbContext,
+            IEntityType entityType,
+            IProperty pkProp,
+            IReadOnlyDictionary<string, string?> victimValues,
+            CancellationToken cancellationToken)
+        where TEntity : class
+    {
+        List<TEntity> sampled = await dbContext.Set<TEntity>()
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Take(MaxTableUniquenessSampleRows)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        PropertyInfo? pkPropInfo = pkProp.PropertyInfo;
+        if (pkPropInfo is null
+            || !victimValues.TryGetValue(pkProp.Name, out string? rawVictimPk)
+            || string.IsNullOrWhiteSpace(rawVictimPk))
+        {
+            return (null, 0);
+        }
+
+        string victimPk = rawVictimPk.Trim();
+        List<(string Name, PropertyInfo PropInfo, string VictimVal)> trackedProps = [];
+        foreach (IProperty prop in entityType.GetProperties())
+        {
+            PropertyInfo? propInfo = prop.PropertyInfo;
+            if (propInfo is null)
+            {
+                continue;
+            }
+
+            if (victimValues.TryGetValue(prop.Name, out string? rawVal) && !string.IsNullOrWhiteSpace(rawVal))
+            {
+                trackedProps.Add((prop.Name, propInfo, rawVal.Trim()));
+            }
+        }
+
+        bool[] sharedInOtherRow = new bool[trackedProps.Count];
+        bool sawVictimRow = false;
+        int otherRows = 0;
+
+        foreach (TEntity row in sampled)
+        {
+            string? rowPk = NormalizeColumnValue(pkPropInfo.GetValue(row))?.Trim();
+            if (!sawVictimRow
+                && !string.IsNullOrWhiteSpace(rowPk)
+                && string.Equals(rowPk, victimPk, StringComparison.OrdinalIgnoreCase))
+            {
+                sawVictimRow = true;
+                continue;
+            }
+
+            otherRows++;
+            for (int i = 0; i < trackedProps.Count; i++)
+            {
+                if (sharedInOtherRow[i])
+                {
+                    continue;
+                }
+
+                string? otherVal = NormalizeColumnValue(trackedProps[i].PropInfo.GetValue(row))?.Trim();
+                if (!string.IsNullOrWhiteSpace(otherVal)
+                    && string.Equals(otherVal, trackedProps[i].VictimVal, StringComparison.OrdinalIgnoreCase))
+                {
+                    sharedInOtherRow[i] = true;
+                }
+            }
+        }
+
+        int tableRowCount = otherRows + 1;
+        if (tableRowCount < 2)
+        {
+            return (null, tableRowCount);
+        }
+
+        HashSet<string> uniqueColumns = new(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < trackedProps.Count; i++)
+        {
+            if (!sharedInOtherRow[i])
+            {
+                uniqueColumns.Add(trackedProps[i].Name);
+            }
+        }
+
+        return (uniqueColumns, tableRowCount);
     }
 
     private static List<DbContext> ResolveActiveDbContexts(IServiceProvider scopedProvider, ILogger logger)
@@ -2971,9 +3305,386 @@ public static class FlowDataStateOracle
         return ElementOwnershipBucket.Remaining;
     }
 
+    private static string? ResolveSnapshotPrimaryKeyColumnName(
+        FlowEntityRowSnapshot? ownerSnapshot,
+        string? targetEntityId)
+    {
+        if (ownerSnapshot is not { Found: true } || ownerSnapshot.ColumnValues.Count == 0)
+        {
+            return null;
+        }
+
+        string? expectedKey = !string.IsNullOrWhiteSpace(ownerSnapshot.KeyValue)
+            ? ownerSnapshot.KeyValue.Trim()
+            : !string.IsNullOrWhiteSpace(targetEntityId)
+                ? targetEntityId.Trim()
+                : null;
+        if (string.IsNullOrWhiteSpace(expectedKey))
+        {
+            return null;
+        }
+
+        string? entityPrefix = !string.IsNullOrWhiteSpace(ownerSnapshot.EntityTypeName)
+            ? ownerSnapshot.EntityTypeName.Replace("Entity", string.Empty, StringComparison.OrdinalIgnoreCase).Trim()
+            : null;
+
+        foreach ((string colName, string? colVal) in ownerSnapshot.ColumnValues)
+        {
+            if (string.IsNullOrWhiteSpace(colVal)
+                || !string.Equals(colVal.Trim(), expectedKey, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string normalized = colName.Replace("_", string.Empty, StringComparison.Ordinal).Trim();
+            if (PrimaryIdFieldNames.Contains(normalized)
+                || (!string.IsNullOrWhiteSpace(entityPrefix)
+                    && string.Equals(normalized, $"{entityPrefix}Id", StringComparison.OrdinalIgnoreCase)))
+            {
+                return normalized;
+            }
+        }
+
+        foreach ((string colName, string? colVal) in ownerSnapshot.ColumnValues)
+        {
+            if (string.IsNullOrWhiteSpace(colVal)
+                || !string.Equals(colVal.Trim(), expectedKey, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string normalized = colName.Replace("_", string.Empty, StringComparison.Ordinal).Trim();
+            if (IsEntityIdentityPropertyName(normalized, snapshotPkColumnName: null)
+                || normalized.EndsWith("Key", StringComparison.OrdinalIgnoreCase)
+                || normalized.EndsWith("Guid", StringComparison.OrdinalIgnoreCase))
+            {
+                return normalized;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsEntityIdentityPropertyName(string propertyName, string? snapshotPkColumnName)
+    {
+        if (string.IsNullOrWhiteSpace(propertyName))
+        {
+            return false;
+        }
+
+        string normalized = propertyName.Replace("_", string.Empty, StringComparison.Ordinal).Trim();
+        if (string.IsNullOrWhiteSpace(normalized))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(snapshotPkColumnName)
+            && string.Equals(normalized, snapshotPkColumnName, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (PrimaryIdFieldNames.Contains(normalized))
+        {
+            return true;
+        }
+
+        if (normalized.EndsWith("Id", StringComparison.OrdinalIgnoreCase))
+        {
+            if (TenantIdentityFieldNames.Contains(normalized)
+                || OwnerUserIdentityFieldNames.Contains(normalized)
+                || normalized.StartsWith("updatedBy", StringComparison.OrdinalIgnoreCase)
+                || normalized.StartsWith("modifiedBy", StringComparison.OrdinalIgnoreCase)
+                || normalized.StartsWith("createdBy", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(normalized, "roleId", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(normalized, "correlationId", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(normalized, "traceId", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(normalized, "requestId", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool ElementsContainTargetEntityId(
+        IReadOnlyList<JsonElement> elements,
+        string targetEntityId,
+        FlowEntityRowSnapshot? ownerSnapshot,
+        string? snapshotPkColumnName = null)
+    {
+        if (elements.Count == 0 || string.IsNullOrWhiteSpace(targetEntityId))
+        {
+            return false;
+        }
+
+        string trimmedTarget = targetEntityId.Trim();
+        string? effectivePkCol = snapshotPkColumnName ?? ResolveSnapshotPrimaryKeyColumnName(ownerSnapshot, trimmedTarget);
+        foreach (JsonElement element in elements)
+        {
+            if (ElementContainsTargetEntityId(element, trimmedTarget, effectivePkCol, depth: 0))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ElementContainsTargetEntityId(
+        JsonElement element,
+        string targetEntityId,
+        string? snapshotPkColumnName,
+        int depth)
+    {
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in element.EnumerateArray())
+            {
+                if (ElementContainsTargetEntityId(item, targetEntityId, snapshotPkColumnName, depth + 1))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        foreach (JsonProperty prop in element.EnumerateObject())
+        {
+            if (IsEntityIdentityPropertyName(prop.Name, snapshotPkColumnName))
+            {
+                string? scalar = ExtractScalarString(prop.Value);
+                if (!string.IsNullOrWhiteSpace(scalar)
+                    && string.Equals(scalar, targetEntityId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array
+                && ElementContainsTargetEntityId(prop.Value, targetEntityId, snapshotPkColumnName, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ElementsContainIdentityFieldValue(
+        IReadOnlyList<JsonElement> elements,
+        HashSet<string> identityFieldNames,
+        string expectedValue)
+    {
+        if (elements.Count == 0 || string.IsNullOrWhiteSpace(expectedValue))
+        {
+            return false;
+        }
+
+        string trimmedExpected = expectedValue.Trim();
+        foreach (JsonElement element in elements)
+        {
+            if (ElementContainsIdentityFieldValue(element, identityFieldNames, trimmedExpected, depth: 0))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ElementContainsIdentityFieldValue(
+        JsonElement element,
+        HashSet<string> identityFieldNames,
+        string expectedValue,
+        int depth)
+    {
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in element.EnumerateArray())
+            {
+                if (ElementContainsIdentityFieldValue(item, identityFieldNames, expectedValue, depth + 1))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        foreach (JsonProperty prop in element.EnumerateObject())
+        {
+            string normalized = prop.Name.Replace("_", string.Empty, StringComparison.Ordinal).Trim();
+            if (identityFieldNames.Contains(normalized))
+            {
+                string? scalar = ExtractScalarString(prop.Value);
+                if (!string.IsNullOrWhiteSpace(scalar)
+                    && string.Equals(scalar, expectedValue, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array
+                && ElementContainsIdentityFieldValue(prop.Value, identityFieldNames, expectedValue, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ElementsContainAnyIdentityField(
+        IReadOnlyList<JsonElement> elements,
+        string? snapshotPkColumnName)
+    {
+        foreach (JsonElement element in elements)
+        {
+            if (ElementContainsAnyIdentityField(element, snapshotPkColumnName, depth: 0))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ElementContainsAnyIdentityField(
+        JsonElement element,
+        string? snapshotPkColumnName,
+        int depth)
+    {
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in element.EnumerateArray())
+            {
+                if (ElementContainsAnyIdentityField(item, snapshotPkColumnName, depth + 1))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        foreach (JsonProperty prop in element.EnumerateObject())
+        {
+            string normalized = prop.Name.Replace("_", string.Empty, StringComparison.Ordinal).Trim();
+            if (IsEntityIdentityPropertyName(prop.Name, snapshotPkColumnName)
+                || TenantIdentityFieldNames.Contains(normalized)
+                || OwnerUserIdentityFieldNames.Contains(normalized))
+            {
+                string? scalar = ExtractScalarString(prop.Value);
+                if (!string.IsNullOrWhiteSpace(scalar))
+                {
+                    return true;
+                }
+            }
+
+            if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array
+                && ElementContainsAnyIdentityField(prop.Value, snapshotPkColumnName, depth + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsDistinctiveUntrackedValue(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        string trimmed = value.Trim();
+        if (trimmed.Length < 6)
+        {
+            return false;
+        }
+
+        bool hasDigit = false;
+        bool hasSeparator = false;
+        bool hasWhitespace = false;
+        bool hasLetter = false;
+
+        foreach (char c in trimmed)
+        {
+            if (char.IsDigit(c))
+            {
+                hasDigit = true;
+            }
+            else if (c is '-' or '_' or ':' or '/' or '.')
+            {
+                hasSeparator = true;
+            }
+            else if (char.IsWhiteSpace(c))
+            {
+                hasWhitespace = true;
+            }
+            else if (char.IsLetter(c))
+            {
+                hasLetter = true;
+            }
+        }
+
+        if (hasDigit || hasSeparator)
+        {
+            return true;
+        }
+
+        if (hasWhitespace && hasLetter && trimmed.Length >= 14)
+        {
+            int wordCount = trimmed.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
+            if (wordCount >= 2)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static List<string> FindIdentityOnlySnapshotMatchesInElements(
         IReadOnlyList<JsonElement> elements,
         FlowEntityRowSnapshot ownerSnapshot,
+        string? snapshotPkColumnName,
         string? effectiveVictimTenantId,
         string? effectiveVictimUserId,
         string? attackerTenantId,
@@ -2991,9 +3702,8 @@ public static class FlowDataStateOracle
         if (!string.IsNullOrWhiteSpace(ownerSnapshot.KeyValue))
         {
             string trimmedKey = ownerSnapshot.KeyValue.Trim();
-            if (trimmedKey.Length >= 3
-                && !excludedValues.Contains(trimmedKey)
-                && ElementsContainScalarValue(elements, trimmedKey)
+            if (!excludedValues.Contains(trimmedKey)
+                && ElementsContainTargetEntityId(elements, trimmedKey, ownerSnapshot, snapshotPkColumnName)
                 && matchedKeys.Add("Id"))
             {
                 matches.Add("Id");
@@ -3005,7 +3715,7 @@ public static class FlowDataStateOracle
             && !string.Equals(effectiveVictimTenantId, normalizedAttackerTenant, StringComparison.OrdinalIgnoreCase)
             && effectiveVictimTenantId.Length >= 3
             && !excludedValues.Contains(effectiveVictimTenantId)
-            && ElementsContainScalarValue(elements, effectiveVictimTenantId)
+            && ElementsContainIdentityFieldValue(elements, TenantIdentityFieldNames, effectiveVictimTenantId)
             && matchedKeys.Add("TenantId"))
         {
             matches.Add("TenantId");
@@ -3016,7 +3726,7 @@ public static class FlowDataStateOracle
             && !string.Equals(effectiveVictimUserId, normalizedAttackerUser, StringComparison.OrdinalIgnoreCase)
             && effectiveVictimUserId.Length >= 3
             && !excludedValues.Contains(effectiveVictimUserId)
-            && ElementsContainScalarValue(elements, effectiveVictimUserId)
+            && ElementsContainIdentityFieldValue(elements, OwnerUserIdentityFieldNames, effectiveVictimUserId)
             && matchedKeys.Add("OwnerUserId"))
         {
             matches.Add("OwnerUserId");
@@ -3025,10 +3735,17 @@ public static class FlowDataStateOracle
         return matches;
     }
 
-    private static List<string> FindSnapshotMatchesInElements(
+    private static List<string> FindExclusiveSnapshotMatchesInElements(
         IReadOnlyList<JsonElement> elements,
-        IReadOnlyDictionary<string, string?> snapshotColumns,
-        HashSet<string> excludedValues)
+        FlowEntityRowSnapshot ownerSnapshot,
+        string? snapshotPkColumnName,
+        string? targetEntityId,
+        string? effectiveVictimTenantId,
+        string? effectiveVictimUserId,
+        string? attackerTenantId,
+        string? attackerUserId,
+        HashSet<string> excludedValues,
+        IReadOnlySet<string>? victimExclusiveFieldValues)
     {
         if (elements.Count == 0)
         {
@@ -3038,7 +3755,13 @@ public static class FlowDataStateOracle
         List<string> matches = [];
         HashSet<string> matchedKeys = new(StringComparer.OrdinalIgnoreCase);
 
-        foreach ((string colName, string? colVal) in snapshotColumns)
+        string? normalizedAttackerTenant = string.IsNullOrWhiteSpace(attackerTenantId) ? null : attackerTenantId.Trim();
+        string? normalizedAttackerUser = string.IsNullOrWhiteSpace(attackerUserId) ? null : attackerUserId.Trim();
+        string? trimmedTargetId = string.IsNullOrWhiteSpace(targetEntityId) ? null : targetEntityId.Trim();
+        string? trimmedSnapshotKey = string.IsNullOrWhiteSpace(ownerSnapshot.KeyValue) ? null : ownerSnapshot.KeyValue.Trim();
+        bool hasTableUniqueness = ownerSnapshot.TableRowCount >= 2 && ownerSnapshot.TableUniqueColumnNames is not null;
+
+        foreach ((string colName, string? colVal) in ownerSnapshot.ColumnValues)
         {
             if (string.IsNullOrWhiteSpace(colVal) || AuditTimestampColumns.Contains(colName))
             {
@@ -3046,18 +3769,110 @@ public static class FlowDataStateOracle
             }
 
             string trimmedVal = colVal.Trim();
-            if (trimmedVal.Length < 3
-                || excludedValues.Contains(trimmedVal)
+            if (excludedValues.Contains(trimmedVal)
                 || string.Equals(trimmedVal, "true", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(trimmedVal, "false", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
-            if (ElementsContainScalarValue(elements, trimmedVal) && matchedKeys.Add(colName))
+            string normalizedCol = colName.Replace("_", string.Empty, StringComparison.Ordinal).Trim();
+
+            // Entity identity column: ONLY match against ID-shaped JSON fields (never ordinary numeric fields).
+            if (IsEntityIdentityPropertyName(colName, snapshotPkColumnName))
+            {
+                bool isPrimaryKeyMatch = (!string.IsNullOrWhiteSpace(trimmedTargetId)
+                        && string.Equals(trimmedVal, trimmedTargetId, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(trimmedSnapshotKey)
+                        && string.Equals(trimmedVal, trimmedSnapshotKey, StringComparison.OrdinalIgnoreCase));
+                bool isExclusiveId = isPrimaryKeyMatch
+                    || (hasTableUniqueness
+                        && ownerSnapshot.TableUniqueColumnNames is not null
+                        && ownerSnapshot.TableUniqueColumnNames.Contains(colName)
+                        && trimmedVal.Length >= 3);
+
+                if (isExclusiveId
+                    && ElementsContainTargetEntityId(elements, trimmedVal, ownerSnapshot, snapshotPkColumnName)
+                    && matchedKeys.Add(colName))
+                {
+                    matches.Add(colName);
+                }
+
+                continue;
+            }
+
+            // Tenant identity column: ONLY Group A when distinct from caller's tenant AND matched in tenant identity fields.
+            if (TenantIdentityFieldNames.Contains(normalizedCol))
+            {
+                if (trimmedVal.Length >= 3
+                    && (string.IsNullOrWhiteSpace(normalizedAttackerTenant)
+                        || !string.Equals(trimmedVal, normalizedAttackerTenant, StringComparison.OrdinalIgnoreCase))
+                    && ElementsContainIdentityFieldValue(elements, TenantIdentityFieldNames, trimmedVal)
+                    && matchedKeys.Add(colName))
+                {
+                    matches.Add(colName);
+                }
+
+                continue;
+            }
+
+            // Owner/user identity column: ONLY Group A when distinct from caller's user AND matched in owner/user identity fields.
+            if (OwnerUserIdentityFieldNames.Contains(normalizedCol))
+            {
+                if (trimmedVal.Length >= 3
+                    && (string.IsNullOrWhiteSpace(normalizedAttackerUser)
+                        || !string.Equals(trimmedVal, normalizedAttackerUser, StringComparison.OrdinalIgnoreCase))
+                    && ElementsContainIdentityFieldValue(elements, OwnerUserIdentityFieldNames, trimmedVal)
+                    && matchedKeys.Add(colName))
+                {
+                    matches.Add(colName);
+                }
+
+                continue;
+            }
+
+            if (trimmedVal.Length < 3)
+            {
+                continue;
+            }
+
+            // Group A (Exclusive) vs Group B (Shared) classification for non-identity domain columns:
+            // 1. Scanner-sent tagged value recorded for this victim entity -> Group A.
+            // 2. When DB table uniqueness was measured across >= 2 rows -> STRICTLY TableUniqueColumnNames.
+            // 3. Fallback when table uniqueness unavailable or < 2 rows -> high-entropy/distinctive heuristic.
+            bool isGroupA = (victimExclusiveFieldValues is { Count: > 0 } && victimExclusiveFieldValues.Contains(trimmedVal))
+                || (hasTableUniqueness
+                    ? ownerSnapshot.TableUniqueColumnNames is not null
+                        && ownerSnapshot.TableUniqueColumnNames.Contains(colName)
+                    : IsDistinctiveUntrackedValue(trimmedVal));
+
+            if (isGroupA && ElementsContainScalarValue(elements, trimmedVal) && matchedKeys.Add(colName))
             {
                 matches.Add(colName);
             }
+        }
+
+        // Also check distinct victim tenant/user identity parameters when not represented as a snapshot column.
+        if (!string.IsNullOrWhiteSpace(effectiveVictimTenantId)
+            && effectiveVictimTenantId.Length >= 3
+            && !excludedValues.Contains(effectiveVictimTenantId)
+            && (string.IsNullOrWhiteSpace(normalizedAttackerTenant)
+                || !string.Equals(effectiveVictimTenantId, normalizedAttackerTenant, StringComparison.OrdinalIgnoreCase))
+            && ElementsContainIdentityFieldValue(elements, TenantIdentityFieldNames, effectiveVictimTenantId)
+            && matchedKeys.Add("TenantId"))
+        {
+            matches.Add("TenantId");
+        }
+
+        if (!string.IsNullOrWhiteSpace(effectiveVictimUserId)
+            && effectiveVictimUserId.Length >= 3
+            && !excludedValues.Contains(effectiveVictimUserId)
+            && (string.IsNullOrWhiteSpace(normalizedAttackerUser)
+                || !string.Equals(effectiveVictimUserId, normalizedAttackerUser, StringComparison.OrdinalIgnoreCase))
+            && ElementsContainIdentityFieldValue(elements, OwnerUserIdentityFieldNames, effectiveVictimUserId)
+            && matchedKeys.Add("OwnerUserId"))
+        {
+            matches.Add("OwnerUserId");
         }
 
         return matches;

@@ -162,6 +162,9 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 seedIdenticalCrossTenantBanners = profile.SeedIdenticalCrossTenantBanners,
                 downloadResponseAuditUserMode = profile.DownloadResponseAuditUserMode,
                 enforceHiddenProjectNameMaxLength = profile.EnforceHiddenProjectNameMaxLength,
+                seedBothTenantsWithSharedBannerStatus = profile.SeedBothTenantsWithSharedBannerStatus,
+                rejectDashInNoteTitle = profile.RejectDashInNoteTitle,
+                bannersListMode = profile.BannersListMode,
                 deferredNotesPersistence = profile.DeferredNotesPersistence,
                 errorLikeBenignDataContent = profile.ErrorLikeBenignDataContent,
                 probesExecuted = result.ProbesExecuted,
@@ -180,7 +183,7 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
 
         // Emit formatted per-chain recall report (including separate Reachable vs Blocked metrics and C5_Declared vs C5_Undeclared).
         StringBuilder table = new();
-        table.AppendLine($"=== Wave 29h X1-X3 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
+        table.AppendLine($"=== Wave 29i Y1-Y4 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
         table.AppendLine("Chain         | Injected | Detected | Recall  | Blocked | ReachInj | ReachRecall");
         table.AppendLine("--------------+----------+----------+---------+---------+----------+------------");
         foreach (string bucket in AllTrackedBuckets)
@@ -361,6 +364,7 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             $"RoleGate={profile.RequireAdminRoleForWriteOperations}, CrossRole={profile.CrossTenantAttackerRole}, ProfileDb={profile.IncludeDbReadingSelfProfileSummaryEndpoint}, " +
             $"NoRevokeGrant={profile.OmitRoleFeatureRevokeEndpoint}, RateLimit={profile.RateLimitMode}, IdenticalBanners={profile.SeedIdenticalCrossTenantBanners}, " +
             $"AuditUser={profile.DownloadResponseAuditUserMode}, HiddenMax={profile.EnforceHiddenProjectNameMaxLength}, " +
+            $"SharedStatus={profile.SeedBothTenantsWithSharedBannerStatus}, NoDashNote={profile.RejectDashInNoteTitle}, BannersList={profile.BannersListMode}, " +
             $"Probes={result.ProbesExecuted}/{result.MaxSimulationRequests}, BudgetExhausted={result.BudgetExhaustedChainsCount}, " +
             $"Findings={result.Findings.Count}, FalseCritical={eval.FalseCriticals.Count}, FalsePass={eval.FalsePasses.Count}, Manifest={manifestPath}");
 

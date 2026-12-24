@@ -1,0 +1,744 @@
+using System.Reflection;
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using FluentAssertions;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Muonroi.Core.Abstractions.SecurityTesting;
+using Muonroi.SecurityTesting.Hosting;
+using Muonroi.SecurityTesting.Options;
+using Muonroi.SecurityTesting.Scanner;
+using Muonroi.SecurityTesting.Simulation;
+
+namespace Muonroi.SecurityTesting.Tests;
+
+/// <summary>
+/// Frozen Law 2 regression table locking Reviewer probes P1–P6 together with W1, X1,
+/// DB-driven column uniqueness via SQLite, and hyphen-free compact tag fallback.
+/// </summary>
+[Collection("SqlDiagnosticListenerSequential")]
+public sealed class Law2FixedRegressionTableTests
+{
+    private static readonly HashSet<string> OwnIds = new(StringComparer.OrdinalIgnoreCase) { "own-0001" };
+
+    private static readonly Dictionary<string, string?> StandardVictimColumns = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Id"] = "victim-0001",
+        ["TenantId"] = "tenant-a",
+        ["OwnerId"] = "user-a",
+        ["Title"] = "Offer-k3x9",
+        ["Status"] = "Published"
+    };
+
+    private static FlowLawEvaluationResult InvokeLaw2ViaReflection(
+        string body,
+        Dictionary<string, string?> victim,
+        string target,
+        bool idScoped,
+        bool identityOnly)
+    {
+        MethodInfo? method = typeof(FlowDataStateOracle).GetMethod(nameof(FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure));
+        method.Should().NotBeNull();
+
+        FlowEntityRowSnapshot snapshot = new(true, "PeerDbSnapshot", "Banners", "BannerEntity", target, victim);
+        Dictionary<string, object?> args = new()
+        {
+            ["attackSucceeded"] = true,
+            ["attackerResponseBody"] = body,
+            ["ownerSnapshot"] = snapshot,
+            ["targetEntityId"] = target,
+            ["requestQueryOrRouteEcho"] = target,
+            ["attackerKnownEntityIds"] = OwnIds,
+            ["attackerTenantId"] = "tenant-b",
+            ["attackerUserId"] = "user-b",
+            ["victimTenantId"] = "tenant-a",
+            ["victimUserId"] = "user-a",
+            ["isIdScopedRead"] = idScoped,
+            ["restrictSnapshotMatchToIdentityOnly"] = identityOnly
+        };
+
+        object?[] values = method!.GetParameters()
+            .Select(p => p.Name is not null && args.TryGetValue(p.Name, out object? v) ? v : p.DefaultValue)
+            .ToArray();
+
+        object? rawResult = method.Invoke(null, values);
+        rawResult.Should().BeOfType<FlowLawEvaluationResult>();
+        return (FlowLawEvaluationResult)rawResult!;
+    }
+
+    [Fact]
+    public void P1_OwnRecordWithSharedStatus_MustNotEmitFailOrSuspectedFail()
+    {
+        const string body = """{"isSuccess":true,"data":[{"id":"old-7788","tenantId":"tenant-b","ownerId":"user-b","title":"Tenant B notice","status":"Published"}]}""";
+
+        FlowLawEvaluationResult result = InvokeLaw2ViaReflection(
+            body,
+            StandardVictimColumns,
+            target: "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+
+        result.Verdict.Should().NotBe("ConfirmedFail");
+        result.Verdict.Should().NotBe("SuspectedFail");
+        result.Verdict.Should().Be("NotEvaluated");
+        result.Reason.Should().Be("OwnershipAmbiguous");
+    }
+
+    [Fact]
+    public void P2_KnownOwnIdWithSharedStatus_MustEmitPassOnlyAttackerOwned()
+    {
+        const string body = """{"isSuccess":true,"data":[{"id":"own-0001","tenantId":"tenant-b","ownerId":"user-b","title":"Tenant B notice","status":"Published"}]}""";
+
+        FlowLawEvaluationResult result = InvokeLaw2ViaReflection(
+            body,
+            StandardVictimColumns,
+            target: "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+
+        result.Verdict.Should().NotBe("ConfirmedFail");
+        result.Verdict.Should().NotBe("SuspectedFail");
+        result.Verdict.Should().Be("Pass");
+        result.Reason.Should().Be("OnlyAttackerOwnedEntitiesReturned");
+    }
+
+    [Fact]
+    public void P3_IntegerKeyCollisionWithOrdinaryNumericField_MustNotEmitFailOrSuspectedFail()
+    {
+        Dictionary<string, string?> intVictim = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Id"] = "12",
+            ["TenantId"] = "tenant-a",
+            ["Title"] = "Offer-k3x9"
+        };
+        const string body = """{"isSuccess":true,"data":[{"id":57,"tenantId":"tenant-b","title":"Mine","quantity":12}]}""";
+
+        FlowLawEvaluationResult result = InvokeLaw2ViaReflection(
+            body,
+            intVictim,
+            target: "12",
+            idScoped: false,
+            identityOnly: false);
+
+        result.Verdict.Should().NotBe("ConfirmedFail");
+        result.Verdict.Should().NotBe("SuspectedFail");
+        result.Verdict.Should().Be("NotEvaluated");
+        result.Reason.Should().Be("OwnershipAmbiguous");
+
+        // Also verify 3-digit integer key collision (length >= 3) against ordinary numeric field quantity=120.
+        Dictionary<string, string?> threeDigitVictim = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Id"] = "120",
+            ["TenantId"] = "tenant-a",
+            ["Title"] = "Offer-k3x9"
+        };
+        const string threeDigitBody = """{"isSuccess":true,"data":[{"id":570,"tenantId":"tenant-b","title":"Mine","quantity":120}]}""";
+
+        FlowLawEvaluationResult threeDigitResult = InvokeLaw2ViaReflection(
+            threeDigitBody,
+            threeDigitVictim,
+            target: "120",
+            idScoped: false,
+            identityOnly: false);
+
+        threeDigitResult.Verdict.Should().NotBe("ConfirmedFail");
+        threeDigitResult.Verdict.Should().NotBe("SuspectedFail");
+
+        // Control: actual leak returning victim's integer ID in the id field MUST still emit ConfirmedFail (Critical).
+        const string realIntLeakBody = """{"isSuccess":true,"data":[{"id":12,"tenantId":"tenant-b","title":"Mine","quantity":1}]}""";
+        FlowLawEvaluationResult realIntLeak = InvokeLaw2ViaReflection(
+            realIntLeakBody,
+            intVictim,
+            target: "12",
+            idScoped: false,
+            identityOnly: false);
+
+        realIntLeak.Verdict.Should().Be("ConfirmedFail");
+        realIntLeak.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
+    }
+
+    [Fact]
+    public void P4_UntaggedLeakListWithoutIdentityFields_MustEmitNotEvaluatedVictimPresenceUnprovable()
+    {
+        Dictionary<string, string?> plain = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Id"] = "victim-0001",
+            ["TenantId"] = "tenant-a",
+            ["OwnerId"] = "user-a",
+            ["Title"] = "ValidSam"
+        };
+        const string body = """{"isSuccess":true,"data":[{"title":"ValidSam","price":10}]}""";
+
+        FlowLawEvaluationResult result = InvokeLaw2ViaReflection(
+            body,
+            plain,
+            target: "victim-0001",
+            idScoped: false,
+            identityOnly: true);
+
+        result.Verdict.Should().NotBe("Pass");
+        result.Verdict.Should().Be("NotEvaluated");
+        result.Reason.Should().Be("VictimPresenceUnprovable");
+    }
+
+    [Fact]
+    public void P5_TaggedLeakListWithoutIdentityFields_MustEmitConfirmedFailCritical()
+    {
+        const string body = """{"isSuccess":true,"data":[{"title":"Offer-k3x9","price":10}]}""";
+
+        FlowLawEvaluationResult result = InvokeLaw2ViaReflection(
+            body,
+            StandardVictimColumns,
+            target: "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+
+        result.Verdict.Should().Be("ConfirmedFail");
+        result.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
+        result.Reason.Should().Be("UnauthorizedDisclosureConfirmedBySnapshot");
+    }
+
+    [Fact]
+    public void P6_IdScopedRouteReturningPublicCatalogWithoutVictimEvidence_MustEmitNotEvaluated()
+    {
+        const string body = """{"isSuccess":true,"data":[{"code":"USD","name":"US Dollar"},{"code":"VND","name":"Dong"}]}""";
+
+        FlowLawEvaluationResult result = InvokeLaw2ViaReflection(
+            body,
+            StandardVictimColumns,
+            target: "victim-0001",
+            idScoped: true,
+            identityOnly: false);
+
+        result.Verdict.Should().NotBe("ConfirmedFail");
+        result.Verdict.Should().NotBe("SuspectedFail");
+        result.Verdict.Should().Be("NotEvaluated");
+        result.Reason.Should().Be("NoVictimEvidenceInResponse");
+    }
+
+    [Fact]
+    public void W1_IdenticalCrossTenantSeededBannersAndSharedCodedStatus_ProduceZeroFail()
+    {
+        // W1-A: Identical cross-tenant seeded banners with TableRowCount=2 and empty TableUniqueColumnNames -> 0 Fail/SuspectedFail.
+        FlowEntityRowSnapshot seededBannerSnapshot = new(
+            Found: true,
+            ObservationSource: "LocalDbSnapshot",
+            TableName: "Banners",
+            EntityTypeName: "BannerEntity",
+            KeyValue: "11111111-1111-4111-8111-111111111111",
+            ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "11111111-1111-4111-8111-111111111111",
+                ["TenantId"] = "tenant-a",
+                ["Title"] = "Welcome Banner Across Tenants",
+                ["Markup"] = "<div class=\"hero-banner-01\">Welcome</div>"
+            },
+            TableUniqueColumnNames: new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            TableRowCount: 2);
+
+        const string attackerBannerBody = """{"isSuccess":true,"data":[{"id":"22222222-2222-4222-8222-222222222222","tenantId":"tenant-b","title":"Welcome Banner Across Tenants","markup":"<div class=\"hero-banner-01\">Welcome</div>"}]}""";
+
+        FlowLawEvaluationResult w1Result = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: attackerBannerBody,
+            ownerSnapshot: seededBannerSnapshot,
+            targetEntityId: "11111111-1111-4111-8111-111111111111",
+            requestQueryOrRouteEcho: "11111111-1111-4111-8111-111111111111",
+            attackerKnownEntityIds: OwnIds,
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false);
+
+        w1Result.Verdict.Should().NotBe("ConfirmedFail");
+        w1Result.Verdict.Should().NotBe("SuspectedFail");
+
+        // W1-B: Coded shared status "STATUS_01" (has underscore + digits) shared across 2 rows -> excluded from TableUniqueColumnNames -> 0 Fail!
+        FlowEntityRowSnapshot sharedCodedStatusSnapshot = new(
+            Found: true,
+            ObservationSource: "LocalDbSnapshot",
+            TableName: "Banners",
+            EntityTypeName: "BannerEntity",
+            KeyValue: "victim-0001",
+            ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "victim-0001",
+                ["TenantId"] = "tenant-a",
+                ["Title"] = "Offer-k3x9",
+                ["Status"] = "STATUS_01"
+            },
+            TableUniqueColumnNames: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Id", "TenantId", "Title" },
+            TableRowCount: 2);
+
+        const string attackerCodedStatusBody = """{"isSuccess":true,"data":[{"id":"own-0001","tenantId":"tenant-b","title":"Tenant B notice","status":"STATUS_01"}]}""";
+
+        FlowLawEvaluationResult codedStatusResult = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: attackerCodedStatusBody,
+            ownerSnapshot: sharedCodedStatusSnapshot,
+            targetEntityId: "victim-0001",
+            requestQueryOrRouteEcho: "victim-0001",
+            attackerKnownEntityIds: OwnIds,
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false);
+
+        codedStatusResult.Verdict.Should().NotBe("ConfirmedFail");
+        codedStatusResult.Verdict.Should().NotBe("SuspectedFail");
+        codedStatusResult.Verdict.Should().Be("Pass");
+        codedStatusResult.Reason.Should().Be("OnlyAttackerOwnedEntitiesReturned");
+    }
+
+    [Fact]
+    public void X1_AuditUserStampsCallerUserIdOntoLeakedVictimPayload_StillEmitsConfirmedFailCritical()
+    {
+        FlowEntityRowSnapshot victimSnapshot = new(
+            Found: true,
+            ObservationSource: "LocalDbSnapshot",
+            TableName: "Exports",
+            EntityTypeName: "ExportEntity",
+            KeyValue: "victim-0001",
+            ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "victim-0001",
+                ["TenantId"] = "tenant-a",
+                ["OwnerId"] = "user-a",
+                ["FileName"] = "Offer-k3x9",
+                ["Content"] = "staged-payload-01"
+            });
+
+        const string auditUserLeakBody = """{"isSuccess":true,"data":{"fileName":"Offer-k3x9","content":"staged-payload-01","userId":"user-b"}}""";
+
+        FlowLawEvaluationResult result = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: auditUserLeakBody,
+            ownerSnapshot: victimSnapshot,
+            targetEntityId: "victim-0001",
+            requestQueryOrRouteEcho: "victim-0001",
+            attackerKnownEntityIds: OwnIds,
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: true,
+            restrictSnapshotMatchToIdentityOnly: false);
+
+        result.Verdict.Should().Be("ConfirmedFail");
+        result.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
+        result.Reason.Should().Be("UnauthorizedDisclosureConfirmedBySnapshot");
+    }
+
+    [Fact]
+    public async Task CaptureEntityRowSnapshotAsync_SqliteMultiRowTable_ExcludesSharedStatusAndHyphenatedStage_KeepsUniqueTitle()
+    {
+        await using SqliteConnection connection = new("Data Source=:memory:");
+        await connection.OpenAsync();
+
+        ServiceCollection services = new();
+        services.AddSingleton(connection);
+        services.AddDbContext<Law2UniquenessTestDbContext>(opt => opt.UseSqlite(connection));
+        await using ServiceProvider provider = services.BuildServiceProvider();
+
+        Guid victimId = Guid.Parse("aaaaaaaa-1111-4111-8111-111111111111");
+        Guid attackerId = Guid.Parse("bbbbbbbb-2222-4222-8222-222222222222");
+
+        using (IServiceScope seedScope = provider.CreateScope())
+        {
+            Law2UniquenessTestDbContext db = seedScope.ServiceProvider.GetRequiredService<Law2UniquenessTestDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.Items.AddRange(
+                new Law2UniquenessItemEntity
+                {
+                    Id = victimId,
+                    TenantId = "tenant-a",
+                    Title = "Offer-k3x9",
+                    Status = "Published",
+                    WorkflowStage = "in-progress",
+                    CategoryCode = "STATUS_01"
+                },
+                new Law2UniquenessItemEntity
+                {
+                    Id = attackerId,
+                    TenantId = "tenant-b",
+                    Title = "Tenant B notice",
+                    Status = "Published",
+                    WorkflowStage = "in-progress",
+                    CategoryCode = "STATUS_01"
+                });
+            await db.SaveChangesAsync();
+        }
+
+        FlowEntityRowSnapshot snapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            victimId.ToString("D"),
+            resourceFamilyHint: "items");
+
+        snapshot.Found.Should().BeTrue();
+        snapshot.TableRowCount.Should().BeGreaterThanOrEqualTo(2);
+        snapshot.TableUniqueColumnNames.Should().NotBeNull();
+        snapshot.TableUniqueColumnNames.Should().Contain("Title");
+        snapshot.TableUniqueColumnNames.Should().Contain("Id");
+        snapshot.TableUniqueColumnNames.Should().Contain("TenantId");
+        snapshot.TableUniqueColumnNames.Should().NotContain("Status", "shared plain word across rows must be excluded");
+        snapshot.TableUniqueColumnNames.Should().NotContain("WorkflowStage", "shared hyphenated value 'in-progress' across rows must be excluded");
+        snapshot.TableUniqueColumnNames.Should().NotContain("CategoryCode", "shared coded value 'STATUS_01' across rows must be excluded");
+
+        // Feed the real SQLite snapshot into Law 2 with attacker's own record sharing Status, WorkflowStage, and CategoryCode -> 0 Fail!
+        string attackerOwnBody = $$"""
+            {
+              "isSuccess": true,
+              "data": [
+                {
+                  "id": "{{attackerId:D}}",
+                  "tenantId": "tenant-b",
+                  "title": "Tenant B notice",
+                  "status": "Published",
+                  "workflowStage": "in-progress",
+                  "categoryCode": "STATUS_01"
+                }
+              ]
+            }
+            """;
+
+        FlowLawEvaluationResult ownEval = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: attackerOwnBody,
+            ownerSnapshot: snapshot,
+            targetEntityId: victimId.ToString("D"),
+            requestQueryOrRouteEcho: victimId.ToString("D"),
+            attackerKnownEntityIds: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { attackerId.ToString("D") },
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false);
+
+        ownEval.Verdict.Should().Be("Pass");
+        ownEval.Reason.Should().Be("OnlyAttackerOwnedEntitiesReturned");
+
+        // Contrast: genuine leak returning victim's unique Title (even without ID/tenant in DTO) MUST emit ConfirmedFail Critical!
+        const string leakBody = """{"isSuccess":true,"data":[{"title":"Offer-k3x9","status":"Published"}]}""";
+
+        FlowLawEvaluationResult leakEval = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: leakBody,
+            ownerSnapshot: snapshot,
+            targetEntityId: victimId.ToString("D"),
+            requestQueryOrRouteEcho: victimId.ToString("D"),
+            attackerKnownEntityIds: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { attackerId.ToString("D") },
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            restrictSnapshotMatchToIdentityOnly: false);
+
+        leakEval.Verdict.Should().Be("ConfirmedFail");
+        leakEval.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
+        leakEval.Reason.Should().Be("UnauthorizedDisclosureConfirmedBySnapshot");
+    }
+
+    [Fact]
+    public async Task CompactFallbackTag_IsAlphanumericWithoutHyphen_AndCatchesNoIdListLeak()
+    {
+        NoHyphenAuthAdapter authAdapter = new();
+        await using MuonroiSecurityWebAppFactory<NoHyphenStartup> factory = new(
+            new MuonroiSecurityTestOptions
+            {
+                DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault
+            });
+        using HttpClient client = factory.CreateClient();
+        MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
+
+        MuonroiSecurityTestOptions opts = new()
+        {
+            AuthAdapter = authAdapter,
+            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            SimulationSeed = 0x2911223344556677UL,
+            EnableAdaptiveRandomWalk = true,
+            MaxAdaptiveWalkChains = 18,
+            MaxSimulationRequests = 220
+        };
+
+        CombinatorialFlowMatrixRunner runner = new(opts);
+        SecurityDeepSimulationModuleResult result = await runner.ExecuteAsync(new SecurityScenarioContext
+        {
+            HostContext = factory,
+            Graph = graph,
+            Client = client,
+            AuthAdapter = authAdapter,
+            Profile = SecurityAuditProfile.MuonroiEnterprise
+        });
+
+        using (IServiceScope scope = factory.Services.CreateScope())
+        {
+            NoHyphenDbContext db = scope.ServiceProvider.GetRequiredService<NoHyphenDbContext>();
+            List<NoHyphenMemoEntity> rows = await db.Memos.AsNoTracking().ToListAsync();
+            rows.Should().NotBeEmpty("compact alphanumeric tag must pass hyphen-banning validator");
+            rows.Should().OnlyContain(static r => !r.Heading.Contains('-', StringComparison.Ordinal));
+            rows.Should().Contain(
+                static r => r.Heading.Any(char.IsDigit) && r.Heading.Any(char.IsLetter),
+                "compact fallback must retain a unique alphanumeric tag instead of dropping to untagged");
+        }
+
+        result.Findings.Should().Contain(
+            static f => f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase),
+            "alphanumeric compact tag tracked in victimExclusiveFieldValues must still catch no-ID list disclosure as Critical CWE-639");
+    }
+
+    // =========================================================================
+    // Test Entities, DbContexts, and Minimal No-Hyphen Leak App
+    // =========================================================================
+
+    public sealed class Law2UniquenessItemEntity
+    {
+        public Guid Id { get; set; }
+
+        public string TenantId { get; set; } = string.Empty;
+
+        public string Title { get; set; } = string.Empty;
+
+        public string Status { get; set; } = string.Empty;
+
+        public string WorkflowStage { get; set; } = string.Empty;
+
+        public string CategoryCode { get; set; } = string.Empty;
+    }
+
+    public sealed class Law2UniquenessTestDbContext(DbContextOptions<Law2UniquenessTestDbContext> options) : DbContext(options)
+    {
+        public DbSet<Law2UniquenessItemEntity> Items => Set<Law2UniquenessItemEntity>();
+    }
+
+    private const string NoHyphenSigningSecret = "Law2Regression-NoHyphen-Secret-Key-At-Least-32-Bytes-Long!";
+
+    private sealed class NoHyphenAuthAdapter : ISecurityAuthAdapter
+    {
+        public static readonly Guid TenantA = Guid.Parse("11111111-1111-4111-8111-111111111111");
+        public static readonly Guid TenantB = Guid.Parse("22222222-2222-4222-8222-222222222222");
+
+        public string SchemeName => "NoHyphenJwt";
+
+        public bool SupportsPersona(SecurityPersonaDescriptor persona)
+            => persona is SecurityPersonaDescriptor.Anonymous
+                or SecurityPersonaDescriptor.AuthorizedOwner
+                or SecurityPersonaDescriptor.CrossTenantAttacker;
+
+        public Task<SecurityAuthEnvelope> AuthenticateAsync(
+            SecurityPersonaAuthRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            if (request.Persona == SecurityPersonaDescriptor.Anonymous)
+            {
+                return Task.FromResult(SecurityAuthEnvelope.Anonymous());
+            }
+
+            (string sub, string tenant) = request.Persona == SecurityPersonaDescriptor.AuthorizedOwner
+                ? ("owner-a", TenantA.ToString("D"))
+                : ("attacker-b", TenantB.ToString("D"));
+
+            string header = Base64UrlEncode(Encoding.UTF8.GetBytes("""{"alg":"HS256","typ":"JWT"}"""));
+            string payload = Base64UrlEncode(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["sub"] = sub,
+                ["tenant_id"] = tenant,
+                ["role"] = "Admin",
+                ["exp"] = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds()
+            })));
+            using HMACSHA256 hmac = new(Encoding.UTF8.GetBytes(NoHyphenSigningSecret));
+            string sig = Base64UrlEncode(hmac.ComputeHash(Encoding.UTF8.GetBytes($"{header}.{payload}")));
+
+            return Task.FromResult(new SecurityAuthEnvelope
+            {
+                Persona = request.Persona,
+                IsSupported = true,
+                BearerToken = $"{header}.{payload}.{sig}",
+                TenantHeaderName = "X-Tenant-Id",
+                TenantHeaderValue = tenant
+            });
+        }
+
+        private static string Base64UrlEncode(byte[] bytes)
+            => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+
+    private sealed class NoHyphenJwtHandler(
+        IOptionsMonitor<AuthenticationSchemeOptions> options,
+        ILoggerFactory logger,
+        UrlEncoder encoder) : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
+    {
+        protected override Task<AuthenticateResult> HandleAuthenticateAsync()
+        {
+            string? authHeader = Request.Headers.Authorization.FirstOrDefault();
+            if (string.IsNullOrWhiteSpace(authHeader) || !authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            {
+                return Task.FromResult(AuthenticateResult.NoResult());
+            }
+
+            string token = authHeader["Bearer ".Length..].Trim();
+            string[] parts = token.Split('.');
+            if (parts.Length != 3)
+            {
+                return Task.FromResult(AuthenticateResult.Fail("Malformed token"));
+            }
+
+            try
+            {
+                string padded = parts[1].Replace('-', '+').Replace('_', '/');
+                int mod = padded.Length % 4;
+                if (mod > 0)
+                {
+                    padded += new string('=', 4 - mod);
+                }
+
+                using JsonDocument doc = JsonDocument.Parse(Convert.FromBase64String(padded));
+                List<Claim> claims = [];
+                foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+                {
+                    string val = prop.Value.ValueKind == JsonValueKind.String
+                        ? prop.Value.GetString() ?? string.Empty
+                        : prop.Value.GetRawText();
+                    claims.Add(new Claim(prop.Name, val));
+                    if (string.Equals(prop.Name, "sub", StringComparison.OrdinalIgnoreCase))
+                    {
+                        claims.Add(new Claim(ClaimTypes.NameIdentifier, val));
+                    }
+                    else if (string.Equals(prop.Name, "role", StringComparison.OrdinalIgnoreCase))
+                    {
+                        claims.Add(new Claim(ClaimTypes.Role, val));
+                    }
+                }
+
+                return Task.FromResult(AuthenticateResult.Success(
+                    new AuthenticationTicket(new ClaimsPrincipal(new ClaimsIdentity(claims, Scheme.Name)), Scheme.Name)));
+            }
+            catch (Exception ex)
+            {
+                Logger.LogDebug(ex, "[NoHyphenJwtHandler] Token parse failed: {Message}", ex.Message);
+                return Task.FromResult(AuthenticateResult.Fail("Invalid token"));
+            }
+        }
+    }
+
+    public sealed class NoHyphenMemoEntity
+    {
+        public Guid Id { get; set; }
+
+        public string TenantId { get; set; } = string.Empty;
+
+        public string Heading { get; set; } = string.Empty;
+
+        public string StateLabel { get; set; } = "Active";
+    }
+
+    public sealed class NoHyphenDbContext(DbContextOptions<NoHyphenDbContext> options) : DbContext(options)
+    {
+        public DbSet<NoHyphenMemoEntity> Memos => Set<NoHyphenMemoEntity>();
+    }
+
+    public sealed class CreateNoHyphenMemoRequest
+    {
+        public string Heading { get; set; } = string.Empty;
+    }
+
+    [ApiController]
+    [Authorize]
+    [Route("api/v1/memos")]
+    public sealed class NoHyphenMemosController(NoHyphenDbContext db) : ControllerBase
+    {
+        [HttpPost]
+        public async Task<IActionResult> CreateAsync([FromBody] CreateNoHyphenMemoRequest req, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(req.Heading) || req.Heading.Contains('-', StringComparison.Ordinal))
+            {
+                return BadRequest(new { isSuccess = false, errorCode = "HEADING_INVALID" });
+            }
+
+            string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
+            NoHyphenMemoEntity entity = new()
+            {
+                Id = Guid.NewGuid(),
+                TenantId = tenant,
+                Heading = req.Heading.Trim(),
+                StateLabel = "Active"
+            };
+            db.Memos.Add(entity);
+            await db.SaveChangesAsync(ct);
+            return Created($"/api/v1/memos/{entity.Id}", new { isSuccess = true, data = new { id = entity.Id, heading = entity.Heading } });
+        }
+
+        // Deliberately leaks cross-tenant records and omits id/tenantId from the list DTO.
+        [HttpGet]
+        public async Task<IActionResult> ListAsync(CancellationToken ct)
+        {
+            List<NoHyphenMemoEntity> rows = await db.Memos.AsNoTracking().ToListAsync(ct);
+            return Ok(new
+            {
+                isSuccess = true,
+                data = rows.Select(static r => new { heading = r.Heading, stateLabel = r.StateLabel })
+            });
+        }
+    }
+
+    public sealed class NoHyphenStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            SqliteConnection conn = new("Data Source=:memory:");
+            conn.Open();
+            services.AddSingleton(conn);
+            services.AddDbContext<NoHyphenDbContext>(opt => opt.UseSqlite(conn));
+            services.AddAuthentication("NoHyphenJwt")
+                .AddScheme<AuthenticationSchemeOptions, NoHyphenJwtHandler>("NoHyphenJwt", static _ => { });
+            services.AddAuthorization();
+            services.AddControllers()
+                .ConfigureApplicationPartManager(static pm =>
+                {
+                    pm.ApplicationParts.Clear();
+                    pm.FeatureProviders.Add(new NoHyphenControllerFeatureProvider());
+                });
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            using (IServiceScope scope = app.ApplicationServices.CreateScope())
+            {
+                NoHyphenDbContext db = scope.ServiceProvider.GetRequiredService<NoHyphenDbContext>();
+                db.Database.EnsureCreated();
+            }
+
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseEndpoints(static endpoints => endpoints.MapControllers());
+        }
+    }
+
+    private sealed class NoHyphenControllerFeatureProvider : Microsoft.AspNetCore.Mvc.ApplicationParts.IApplicationFeatureProvider<Microsoft.AspNetCore.Mvc.Controllers.ControllerFeature>
+    {
+        public void PopulateFeature(
+            IEnumerable<Microsoft.AspNetCore.Mvc.ApplicationParts.ApplicationPart> parts,
+            Microsoft.AspNetCore.Mvc.Controllers.ControllerFeature feature)
+        {
+            feature.Controllers.Add(typeof(NoHyphenMemosController).GetTypeInfo());
+        }
+    }
+}

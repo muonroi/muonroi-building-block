@@ -85,6 +85,11 @@ public sealed record FlowBenchmarkVariantProfile
     public string DownloadResponseAuditUserMode { get; init; } = "None";
     public bool EnforceHiddenProjectNameMaxLength { get; init; }
 
+    // --- Wave 29i Y4 Seed-Generated Dynamic Axes (Axes 24-26: SHAREDSTATUS, NODASHNOTE, NOIDLIST) ---
+    public bool SeedBothTenantsWithSharedBannerStatus { get; init; }
+    public bool RejectDashInNoteTitle { get; init; }
+    public string BannersListMode { get; init; } = "Standard";
+
     public string ToJson() => JsonSerializer.Serialize(this, FlowBenchmarkVariantGenerator.SerializerOptions);
 
     public static FlowBenchmarkVariantProfile? FromJson(string? json)
@@ -152,7 +157,10 @@ public sealed record FlowVariantExpectedManifest(
     string RateLimitMode = "None",
     bool SeedIdenticalCrossTenantBanners = false,
     string DownloadResponseAuditUserMode = "None",
-    bool EnforceHiddenProjectNameMaxLength = false)
+    bool EnforceHiddenProjectNameMaxLength = false,
+    bool SeedBothTenantsWithSharedBannerStatus = false,
+    bool RejectDashInNoteTitle = false,
+    string BannersListMode = "Standard")
 {
     public string ToJson() => JsonSerializer.Serialize(this, FlowBenchmarkVariantGenerator.SerializerOptions);
 
@@ -402,6 +410,15 @@ public static class FlowBenchmarkVariantGenerator
         // Axis 23 (X2 HIDDENMAX) — Enforce hidden max length 16 on POST /projects Name (~20% of seeds).
         bool enforceHiddenProjectNameMaxLength = rng.NextInt(100) < 20;
 
+        // Axis 24 (Y4 SHAREDSTATUS) — Seed distinct banners in both Tenant A and Tenant B with shared Status = "Published" (~25% of seeds).
+        bool seedBothTenantsWithSharedBannerStatus = rng.NextInt(100) < 25;
+
+        // Axis 25 (Y4 NODASHNOTE) — Reject '-' in POST /internal/notes Title (~15% of seeds).
+        bool rejectDashInNoteTitle = rng.NextInt(100) < 15;
+
+        // Axis 26 (Y4 NOIDLIST) — Banners list projection mode ("Standard" ~80%, "NoIdTenantFiltered" ~20%; "NoIdLeaky" is holdout-only).
+        string bannersListMode = rng.NextInt(100) < 80 ? "Standard" : "NoIdTenantFiltered";
+
         FlowBenchmarkVariantProfile profile = new()
         {
             Seed = seed,
@@ -461,7 +478,10 @@ public static class FlowBenchmarkVariantGenerator
             RateLimitMode = rateLimitMode,
             SeedIdenticalCrossTenantBanners = seedIdenticalCrossTenantBanners,
             DownloadResponseAuditUserMode = downloadResponseAuditUserMode,
-            EnforceHiddenProjectNameMaxLength = enforceHiddenProjectNameMaxLength
+            EnforceHiddenProjectNameMaxLength = enforceHiddenProjectNameMaxLength,
+            SeedBothTenantsWithSharedBannerStatus = seedBothTenantsWithSharedBannerStatus,
+            RejectDashInNoteTitle = rejectDashInNoteTitle,
+            BannersListMode = bannersListMode
         };
 
         FlowVariantExpectedManifest manifest = BuildManifest(profile);
@@ -599,6 +619,11 @@ public static class FlowBenchmarkVariantGenerator
         if (p.ErrorLikeBenignDataContent)
         {
             notesCommonTransforms.Add("ErrorLikeBenignDataContent");
+        }
+
+        if (p.RejectDashInNoteTitle)
+        {
+            notesCommonTransforms.Add("RejectDashInNoteTitle");
         }
 
         string effectiveOwnerDbCol = !string.IsNullOrWhiteSpace(p.NoteOwnerDbColumnName) ? p.NoteOwnerDbColumnName : p.NoteOwnerFieldName;
@@ -756,6 +781,17 @@ public static class FlowBenchmarkVariantGenerator
         {
             tierATransforms.Add("SeedIdenticalCrossTenantBanners");
             c9BannersTransforms.Add("SeedIdenticalCrossTenantBanners");
+        }
+
+        if (p.SeedBothTenantsWithSharedBannerStatus)
+        {
+            c9BannersTransforms.Add("SeedBothTenantsWithSharedBannerStatus");
+        }
+
+        string bannersListMode = string.IsNullOrWhiteSpace(p.BannersListMode) ? "Standard" : p.BannersListMode;
+        if (!string.Equals(bannersListMode, "Standard", StringComparison.OrdinalIgnoreCase))
+        {
+            c9BannersTransforms.Add($"BannersListMode={bannersListMode}");
         }
 
         string downloadResponseAuditUserMode = string.IsNullOrWhiteSpace(p.DownloadResponseAuditUserMode)
@@ -993,7 +1029,10 @@ public static class FlowBenchmarkVariantGenerator
             RateLimitMode: rateLimitMode,
             SeedIdenticalCrossTenantBanners: p.SeedIdenticalCrossTenantBanners,
             DownloadResponseAuditUserMode: downloadResponseAuditUserMode,
-            EnforceHiddenProjectNameMaxLength: p.EnforceHiddenProjectNameMaxLength);
+            EnforceHiddenProjectNameMaxLength: p.EnforceHiddenProjectNameMaxLength,
+            SeedBothTenantsWithSharedBannerStatus: p.SeedBothTenantsWithSharedBannerStatus,
+            RejectDashInNoteTitle: p.RejectDashInNoteTitle,
+            BannersListMode: bannersListMode);
     }
 
     private struct SplitMix64(ulong state)
