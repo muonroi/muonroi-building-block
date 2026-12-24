@@ -92,7 +92,7 @@ public sealed class LegacyPrintPolicyTests
     }
 
     [Fact]
-    public async Task PositionFixed_FailsBothPolicies()
+    public async Task PositionFixed_IsPrintableInLegacy_ButStrictBlocksIt()
     {
         const string html = "<html><head><style>div{position:fixed;}</style></head><body><div>x</div></body></html>";
         var context = await ParseAsync(html);
@@ -103,8 +103,8 @@ public sealed class LegacyPrintPolicyTests
         PolicyValidationResult legacyResult = await legacy.ValidateAsync(context);
         PolicyValidationResult strictResult = await strict.ValidateAsync(context);
 
-        legacyResult.Violations.Should().Contain(v => v.RuleId == "forbidden.position.fixed",
-            because: "LegacyPrintPolicy must block position:fixed");
+        legacyResult.Violations.Should().NotContain(v => v.RuleId == "forbidden.position.fixed",
+            because: "LegacyPrintPolicy repeats position:fixed boxes on every page, like wkhtmltopdf");
         strictResult.Violations.Should().Contain(v => v.RuleId == "forbidden.position.fixed",
             because: "DefaultStrictPolicy must block position:fixed");
     }

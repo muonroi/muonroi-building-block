@@ -328,6 +328,7 @@ internal sealed class LayoutEngine
         float availableWidth = pageWidthPt - leftMarginPt - rightMarginPt;
 
         var rootBox = _boxTreeBuilder.Build(doc.Root, resolvedImages, allowModernLayout);
+        List<BoxNode>? fixedBoxes = DetachFixed(rootBox, null);
 
         var context = new LayoutContext
         {
@@ -348,7 +349,7 @@ internal sealed class LayoutEngine
         var elements = new List<PositionedElement>();
         _blockEngine.Layout(rootBox, context, elements, 0, isRoot: true);
 
-        return _paginationEngine.Paginate(
+        var paginated = _paginationEngine.Paginate(
             elements,
             pageBodyHeight,
             effectiveTopPt,
@@ -361,6 +362,70 @@ internal sealed class LayoutEngine
             context.RepeatRows,
             pageNumberOffset,
             ownsElements: true);
+
+        if (fixedBoxes is not null && paginated is PositionedPageList pageList)
+            StampFixed(pageList, fixedBoxes, context, availableWidth, pageBodyHeight, effectiveTopPt);
+        return paginated;
+    }
+
+    // position:fixed boxes leave the flow; print repeats them on every page (as WebKit does).
+    private static List<BoxNode>? DetachFixed(BoxNode node, List<BoxNode>? found)
+    {
+        List<BoxNode> children = node.Children;
+        for (int i = children.Count - 1; i >= 0; i--)
+        {
+            if (children[i].Position == "fixed")
+            {
+                (found ??= new List<BoxNode>()).Insert(0, children[i]);
+                children.RemoveAt(i);
+            }
+            else
+            {
+                found = DetachFixed(children[i], found);
+            }
+        }
+        return found;
+    }
+
+    // Lay the fixed boxes out once against the page area (the box inside the margins) and paint
+    // them on every page, above the in-flow content like other positioned boxes.
+    private void StampFixed(PositionedPageList pages, List<BoxNode> fixedBoxes, LayoutContext body,
+        float availableWidth, float pageBodyHeight, float effectiveTopPt)
+    {
+        var pageArea = new BlockBox { Position = "relative", Width = availableWidth, Height = pageBodyHeight };
+        foreach (BoxNode box in fixedBoxes)
+        {
+            box.Position = "absolute";
+            pageArea.Children.Add(box);
+        }
+
+        var ctx = new LayoutContext
+        {
+            PageWidth = body.PageWidth,
+            PageHeight = body.PageHeight,
+            AvailableWidth = availableWidth,
+            CurrentY = 0f,
+            TotalPages = body.TotalPages,
+            TextMetrics = body.TextMetrics,
+            PageMargins = body.PageMargins,
+        };
+        var placed = new List<PositionedElement>();
+        _blockEngine.Layout(pageArea, ctx, placed, 0);
+        placed.RemoveAll(e => ReferenceEquals(e.Source, pageArea));
+
+        foreach (PositionedPage page in pages.Pages)
+        {
+            foreach (PositionedElement el in placed)
+            {
+                page.Elements.Add(new PositionedElement
+                {
+                    Source = el.Source,
+                    RenderedText = el.RenderedText,
+                    Position = new Rect(el.Position.X, el.Position.Y + effectiveTopPt, el.Position.Width, el.Position.Height),
+                    PageIndex = page.PageIndex,
+                });
+            }
+        }
     }
 
     // Phase 13: lay out each header/footer column fragment with the SAME text metrics as the body,

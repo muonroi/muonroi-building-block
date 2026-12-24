@@ -108,6 +108,8 @@ internal abstract class BoxNode
     public string? LeftRaw { get => _optional?.LeftRaw; set => Optional.LeftRaw = value; }
     /// <summary>Raw CSS 'right' value for percentage resolution at layout time.</summary>
     public string? RightRaw { get => _optional?.RightRaw; set => Optional.RightRaw = value; }
+    /// <summary>Raw CSS 'bottom' value for percentage resolution at layout time.</summary>
+    public string? BottomRaw { get => _optional?.BottomRaw; set => Optional.BottomRaw = value; }
 
     // Flex-ITEM properties (CSS flexbox). Resolved on EVERY box so a child of any type can be a
     // flex item. All nullable: null = the CSS initial value, and an unset value means zero
@@ -253,6 +255,7 @@ internal abstract class BoxNode
         public string? TopRaw;
         public string? LeftRaw;
         public string? RightRaw;
+        public string? BottomRaw;
         public float? FlexGrow;
         public float? FlexShrink;
         public string? FlexBasisRaw;

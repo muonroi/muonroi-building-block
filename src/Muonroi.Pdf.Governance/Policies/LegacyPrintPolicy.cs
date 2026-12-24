@@ -186,8 +186,7 @@ public sealed class LegacyPrintPolicy : IPdfCssPolicy
                     violations.Add(ViolationFor("forbidden.display.grid", "display", display, selector, "display:table"));
             }
 
-            if (position is "fixed")
-                violations.Add(ViolationFor("forbidden.position.fixed", "position", position, selector, "position:static"));
+            // position:fixed prints like wkhtmltopdf: out of flow, repeated on every page.
             if (position is "sticky")
                 violations.Add(ViolationFor("forbidden.position.sticky", "position", position, selector, "position:static"));
 

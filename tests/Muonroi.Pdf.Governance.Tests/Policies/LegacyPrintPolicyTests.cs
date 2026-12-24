@@ -147,7 +147,8 @@ public sealed class LegacyPrintPolicyTests
         result.Violations.Should().Contain(v => v.RuleId == "forbidden.display.flex" && v.RejectedValue == "inline-flex");
         result.Violations.Should().Contain(v => v.RuleId == "forbidden.display.grid" && v.RejectedValue == "grid");
         result.Violations.Should().Contain(v => v.RuleId == "forbidden.display.grid" && v.RejectedValue == "inline-grid");
-        result.Violations.Should().Contain(v => v.RuleId == "forbidden.position.fixed");
+        // Print repeats position:fixed boxes on every page, as wkhtmltopdf does.
+        result.Violations.Should().NotContain(v => v.RuleId == "forbidden.position.fixed");
         result.Violations.Should().Contain(v => v.RuleId == "forbidden.position.sticky");
     }
 
@@ -184,7 +185,7 @@ public sealed class LegacyPrintPolicyTests
     {
         const string html = """
             <html><head><style>
-              .f { display: flex; position: fixed; }
+              .f { display: flex; position: sticky; }
             </style></head><body><div class="f"></div></body></html>
             """;
 
@@ -194,7 +195,7 @@ public sealed class LegacyPrintPolicyTests
 
         result.Accepted.Should().BeFalse();
         result.Violations.Should().Contain(v => v.RuleId == "soft-degrade.display.flex" && v.Severity == PolicySeverity.Warning);
-        result.Violations.Should().Contain(v => v.RuleId == "forbidden.position.fixed" && v.Severity == PolicySeverity.Error);
+        result.Violations.Should().Contain(v => v.RuleId == "forbidden.position.sticky" && v.Severity == PolicySeverity.Error);
     }
 
     [Fact]

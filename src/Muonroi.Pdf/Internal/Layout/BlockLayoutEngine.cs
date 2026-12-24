@@ -167,19 +167,27 @@ internal sealed class BlockLayoutEngine
             : childY - contentY;
 
         // Post-normal-flow: resolve deferred abs-pos children (CSS 2.1 §9.6).
-        foreach (var (absChild, cb, staticX, absWidth) in deferredAbsPos)
+        foreach (var (absChild, cb, staticX, dispatchWidth) in deferredAbsPos)
         {
             float resolvedLeft = ResolvePositionOffset(absChild.LeftRaw, cb.Width);
             float resolvedRight = ResolvePositionOffset(absChild.RightRaw, cb.Width);
             float resolvedTop = ResolvePositionOffset(absChild.TopRaw, cb.Height);
+            float resolvedBottom = ResolvePositionOffset(absChild.BottomRaw, cb.Height);
+            // CSS 2.1 §10.6.4: with top auto, bottom anchors the box's bottom margin edge.
+            bool fromBottom = float.IsNaN(resolvedTop) && !float.IsNaN(resolvedBottom);
+            float absWidth = AbsoluteWidth(absChild, cb, resolvedLeft, resolvedRight, dispatchWidth, context.TextMetrics);
 
             float absX = !float.IsNaN(resolvedLeft)
                 ? cb.X + resolvedLeft
                 : (!float.IsNaN(resolvedRight) ? cb.X + cb.Width - absWidth - resolvedRight : staticX);
             float absY = !float.IsNaN(resolvedTop) ? cb.Y + resolvedTop : cb.Y;
 
+            // A bottom-anchored box is laid out first, then moved up by its height.
+            List<PositionedElement> absOutput = fromBottom ? new List<PositionedElement>() : output;
+            // The box paints its background before its content (CSS 2.1 Appendix E).
+            int boxIndex = output.Count;
             float absHeight;
-            if (absChild.Height > 0f)
+            if (absChild is ReplacedBox && absChild.Height > 0f)
             {
                 absHeight = absChild.Height;
             }
@@ -189,22 +197,35 @@ internal sealed class BlockLayoutEngine
             }
             else
             {
+                // An explicit height sizes the box but its content is still laid out.
                 var absCtx = new LayoutContext
                 {
                     PageWidth = context.PageWidth,
                     PageHeight = context.PageHeight,
                     AvailableWidth = absWidth,
                     CurrentY = absY,
+                    // The content starts inside the positioned border box, not at the page margin.
+                    ContentOriginX = absX + absChild.BorderLeft + absChild.PaddingLeft,
                     TextMetrics = context.TextMetrics,
                     PageMargins = context.PageMargins
                 };
-                absHeight = Layout(absChild, absCtx, output, pageIndex, widthIsBorderBox: true);
+                absHeight = Layout(absChild, absCtx, absOutput, pageIndex, widthIsBorderBox: true);
             }
 
-            output.Add(new PositionedElement
+            float boxHeight = absHeight > 0f ? absHeight : absChild.Height;
+            if (fromBottom)
+            {
+                float dy = cb.Y + cb.Height - resolvedBottom - boxHeight - absY;
+                foreach (PositionedElement placed in absOutput)
+                    placed.Position = new Rect(placed.Position.X, placed.Position.Y + dy, placed.Position.Width, placed.Position.Height);
+                output.AddRange(absOutput);
+                absY += dy;
+            }
+
+            output.Insert(boxIndex, new PositionedElement
             {
                 Source = absChild,
-                Position = new Rect(absX, absY, absWidth, absHeight > 0f ? absHeight : absChild.Height),
+                Position = new Rect(absX, absY, absWidth, boxHeight),
                 PageIndex = pageIndex
             });
         }
@@ -212,6 +233,25 @@ internal sealed class BlockLayoutEngine
         context.ContainingBlockRect = savedContainingBlock;
 
         return contentHeight + box.PaddingTop + box.PaddingBottom + box.BorderTop + box.BorderBottom;
+    }
+
+    // CSS 2.1 §10.3.7: an auto-width absolute box stretches between left and right when both are
+    // set, and otherwise shrinks to fit its content within the containing block. A percentage
+    // width resolves against the containing block.
+    private static float AbsoluteWidth(BoxNode box, Rect cb, float left, float right, float dispatchWidth, ITextMetrics metrics)
+    {
+        if (box is ReplacedBox || box.Width > 0f) return dispatchWidth;
+        string? raw = box.WidthRaw?.Trim();
+        if (raw is { Length: > 1 } && raw[^1] == '%' &&
+            float.TryParse(raw.AsSpan(0, raw.Length - 1), System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out float pct))
+            return cb.Width * pct / 100f;
+        float available = cb.Width - (float.IsNaN(left) ? 0f : left) - (float.IsNaN(right) ? 0f : right);
+        if (!float.IsNaN(left) && !float.IsNaN(right))
+            return MathF.Max(0f, available - box.MarginLeft - box.MarginRight);
+        var (min, pref) = TableLayoutEngine.IntrinsicWidths(box, metrics);
+        float outer = MathF.Max(min, MathF.Min(pref, available));
+        return MathF.Max(0f, outer - box.MarginLeft - box.MarginRight);
     }
 
     private float DispatchLayout(BoxNode child, LayoutContext ctx, List<PositionedElement> output, int pageIndex,

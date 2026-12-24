@@ -469,14 +469,15 @@ internal sealed class BoxTreeBuilder
 
         // position (CSS 2.1 §9.6)
         var positionVal = style.GetValue("position");
-        if (!string.IsNullOrEmpty(positionVal) && positionVal is "absolute" or "relative")
+        if (!string.IsNullOrEmpty(positionVal) && positionVal is "absolute" or "relative" or "fixed")
             box.Position = positionVal;
 
-        if (box.Position == "absolute")
+        if (box.Position is "absolute" or "fixed")
         {
             box.TopRaw = style.GetValue("top");
             box.LeftRaw = style.GetValue("left");
             box.RightRaw = style.GetValue("right");
+            box.BottomRaw = style.GetValue("bottom");
         }
 
         // overflow — stored for containing-block establishment (CSS 2.1 §10.1).
