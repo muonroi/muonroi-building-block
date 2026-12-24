@@ -25,7 +25,7 @@ public static class MPdf
         ILogger<DefaultFontResolver>? fontLogger = loggerFactory?.CreateLogger<DefaultFontResolver>();
 
         return new MPdfService(
-            new OwnedHtmlParser(),
+            new OwnedHtmlParser(options),
             new OwnedCssCascadeEngine(),
             policy ?? new LegacyPrintPolicy(options),
             new OwnedPdfWriter(),

@@ -2,6 +2,10 @@
 
 Use the final printed document as the acceptance criterion. A reference renderer can reveal missing content or differences in spacing. Its pixel coordinates, private CSS extensions and scale factors are not product requirements. Keep default zoom at 1 and keep customer-specific behavior in templates.
 
+## Batch printing and configurable pagination
+
+The [qualification report](../../benchmarks/Muonroi.Pdf.Benchmarks/QUALIFICATION.md) covers 99,920 independently verified files, the sustained run, and one PDF containing up to 10,000 verified pages. See [application settings](README.md#page-limits-for-large-documents) for separate page, element, byte and duration budgets. Keep peak memory and real production replay open until measured on representative inputs.
+
 ## Current evidence
 
 The first set of changes corrects horizontal metrics for remapped TrueType glyphs. Embedded subsets use the [OpenType post 3.0 header](https://learn.microsoft.com/en-us/typography/opentype/spec/post) and omit stale kerning pairs. PDF positioning and Unicode mappings remain explicit. The [horizontal metrics format](https://learn.microsoft.com/en-us/typography/opentype/spec/hmtx) allows multiple glyphs to share an advance width while retaining distinct bearings.

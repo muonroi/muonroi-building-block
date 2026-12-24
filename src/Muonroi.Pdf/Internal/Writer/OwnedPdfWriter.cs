@@ -60,7 +60,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         PdfRenderOptions options,
         CancellationToken ct)
     {
-        using var ms = new MemoryStream(256 * 1024);
+        using var ms = new MemoryStream(16 * 1024);
         WritePdfInternal(pageList, options, ms, ct);
         byte[] pdfBytes = ms.ToArray();
         if (options.Signature is not null)
@@ -295,7 +295,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 .Select(_ => store.ReserveId())
                 .ToArray();
 
-            byte[] rawContent = BuildContentStream(
+            StringBuilder rawContent = BuildContentStream(
                 page,
                 i,
                 layoutHeightPt,
@@ -306,9 +306,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 radialEllipseCms,
                 extGStateByKey,
                 structTree);
-            if (!PageZoom.IsIdentity(zoom))
-                rawContent = WrapWithPageScale(rawContent, zoom);
-            byte[] compressedContent = CompressFlateDecode(rawContent);
+            byte[] compressedContent = CompressPage(rawContent, zoom);
             byte[] contentPayload = encryptor is not null
                 ? encryptor.EncryptData(compressedContent, contentObjIds[i])
                 : compressedContent;
@@ -1388,7 +1386,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         sb.Append(m.F.ToString("F4", CultureInfo.InvariantCulture)); sb.AppendLine(" cm");
     }
 
-    private static byte[] BuildContentStream(
+    private static StringBuilder BuildContentStream(
         PositionedPage page,
         int pageIndex,
         float pageHeightPt,
@@ -1702,13 +1700,13 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 float right = el.Position.X + el.Position.Width;
                 float top = pageHeightPt - el.Position.Y;
                 float bottom = pageHeightPt - el.Position.Y - el.Position.Height;
-                AppendBorderSide(sb, squareBox, "top", squareBox.BorderTop,
+                AppendBorderSide(sb, squareBox, "border-top-style", "border-top-color", squareBox.BorderTop,
                     left, top - squareBox.BorderTop / 2f, right, top - squareBox.BorderTop / 2f);
-                AppendBorderSide(sb, squareBox, "right", squareBox.BorderRight,
+                AppendBorderSide(sb, squareBox, "border-right-style", "border-right-color", squareBox.BorderRight,
                     right - squareBox.BorderRight / 2f, bottom, right - squareBox.BorderRight / 2f, top);
-                AppendBorderSide(sb, squareBox, "bottom", squareBox.BorderBottom,
+                AppendBorderSide(sb, squareBox, "border-bottom-style", "border-bottom-color", squareBox.BorderBottom,
                     left, bottom + squareBox.BorderBottom / 2f, right, bottom + squareBox.BorderBottom / 2f);
-                AppendBorderSide(sb, squareBox, "left", squareBox.BorderLeft,
+                AppendBorderSide(sb, squareBox, "border-left-style", "border-left-color", squareBox.BorderLeft,
                     left + squareBox.BorderLeft / 2f, bottom, left + squareBox.BorderLeft / 2f, top);
                 sb.AppendLine("Q");
                 sb.AppendLine("BT");
@@ -2010,10 +2008,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 {
                     sb.Append("1 0 0 1 ");
                 }
-                sb.Append(pdfXt.ToString("F4", CultureInfo.InvariantCulture));
-                sb.Append(' ');
-                sb.Append(pdfYt.ToString("F4", CultureInfo.InvariantCulture));
-                sb.AppendLine(" Tm");
+                sb.Append(CultureInfo.InvariantCulture, $"{pdfXt:F4} {pdfYt:F4} Tm").AppendLine();
             }
 
             // Synthetic bold: switch to fill+stroke rendering mode (Tr=2) before Tj.
@@ -2028,7 +2023,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 foreach (char c in visualText)
                 {
                     if (cpMap.TryGetValue((int)c, out ushort newGid))
-                        sb.Append(newGid.ToString("X4"));
+                        sb.Append(CultureInfo.InvariantCulture, $"{newGid:X4}");
                     else
                         sb.Append("0000"); // .notdef for unmapped glyphs
                 }
@@ -2098,7 +2093,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
 
         sb.AppendLine("ET");
 
-        return AsciiBytesLf(sb);
+        return sb;
     }
 
     // ── helper: FlateDecode compression ───────────────────────────────────────
@@ -2260,25 +2255,22 @@ internal sealed class OwnedPdfWriter : IPdfWriter
 
     // Strokes one border side as a line. Skips zero widths and border-style none/hidden. The
     // colour falls back to the element's `color` (CSS initial value currentColor), then black.
-    private static void AppendBorderSide(StringBuilder sb, BoxNode box, string side, float width,
+    private static void AppendBorderSide(StringBuilder sb, BoxNode box, string styleProperty, string colorProperty, float width,
         float x1, float y1, float x2, float y2)
     {
         if (width <= 0f) return;
-        string? style = box.Source?.Style?.GetValue($"border-{side}-style")?.Trim();
+        string? style = box.Source?.Style?.GetValue(styleProperty)?.Trim();
         if (style is "none" or "hidden") return;
 
-        string? color = box.Source?.Style?.GetValue($"border-{side}-color")?.Trim();
+        string? color = box.Source?.Style?.GetValue(colorProperty)?.Trim();
         if (string.IsNullOrEmpty(color) || string.Equals(color, "currentcolor", StringComparison.OrdinalIgnoreCase))
             color = box.Source?.Style?.GetValue("color");
         (float r, float g, float b, _) = ParseColorWithAlpha(string.IsNullOrEmpty(color) ? "black" : color);
 
         CultureInfo inv = CultureInfo.InvariantCulture;
-        sb.Append(r.ToString("F4", inv)).Append(' ')
-          .Append(g.ToString("F4", inv)).Append(' ')
-          .Append(b.ToString("F4", inv)).AppendLine(" RG");
-        sb.Append(width.ToString("F4", inv)).AppendLine(" w");
-        sb.Append(x1.ToString("F4", inv)).Append(' ').Append(y1.ToString("F4", inv)).Append(" m ")
-          .Append(x2.ToString("F4", inv)).Append(' ').Append(y2.ToString("F4", inv)).AppendLine(" l S");
+        sb.Append(inv, $"{r:F4} {g:F4} {b:F4} RG").AppendLine();
+        sb.Append(inv, $"{width:F4} w").AppendLine();
+        sb.Append(inv, $"{x1:F4} {y1:F4} m {x2:F4} {y2:F4} l S").AppendLine();
     }
 
     // ── helper: color ─────────────────────────────────────────────────────────
@@ -2458,16 +2450,34 @@ internal sealed class OwnedPdfWriter : IPdfWriter
     // ── helper: page dimensions ───────────────────────────────────────────────
 
     // Scales a whole page content stream: q zoom 0 0 zoom 0 0 cm ... Q.
-    private static byte[] WrapWithPageScale(byte[] content, float zoom)
+    private static byte[] CompressPage(StringBuilder content, float zoom)
     {
-        string z = zoom.ToString("F4", CultureInfo.InvariantCulture);
-        byte[] prefix = Encoding.ASCII.GetBytes($"q\n{z} 0 0 {z} 0 0 cm\n");
-        byte[] suffix = Encoding.ASCII.GetBytes("\nQ\n");
-        var result = new byte[prefix.Length + content.Length + suffix.Length];
-        prefix.CopyTo(result, 0);
-        content.CopyTo(result, prefix.Length);
-        suffix.CopyTo(result, prefix.Length + content.Length);
-        return result;
+        // Feed the compressor directly, without allocating a full-page string,
+        // ASCII array or scaled copy. Normalize line endings across chunk boundaries.
+        using var output = new MemoryStream(4096);
+        using (var zlib = new ZLibStream(output, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            bool scale = !PageZoom.IsIdentity(zoom);
+            if (scale)
+            {
+                string z = zoom.ToString("F4", CultureInfo.InvariantCulture);
+                zlib.Write(Encoding.ASCII.GetBytes($"q\n{z} 0 0 {z} 0 0 cm\n"));
+            }
+            Span<byte> buffer = stackalloc byte[4096];
+            foreach (var chunk in content.Replace("\r\n", "\n").GetChunks())
+            {
+                var remaining = chunk.Span;
+                while (!remaining.IsEmpty)
+                {
+                    int take = Math.Min(remaining.Length, buffer.Length);
+                    int bytes = Encoding.ASCII.GetBytes(remaining[..take], buffer);
+                    zlib.Write(buffer[..bytes]);
+                    remaining = remaining[take..];
+                }
+            }
+            if (scale) zlib.Write("\nQ\n"u8);
+        }
+        return output.ToArray();
     }
 
     private static (float Width, float Height) GetPageDimensions(PdfRenderOptions options)

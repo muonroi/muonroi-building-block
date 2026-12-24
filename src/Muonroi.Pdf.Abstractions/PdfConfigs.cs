@@ -58,6 +58,13 @@ public sealed class PdfFontResolverConfig
 public sealed class PdfPolicySettings
 {
     /// <summary>
+    /// Use the application's MaxHtmlBytes and MaxElementCount for the built-in parser and
+    /// LegacyPrintPolicy. Enable only for trusted inputs. Defaults to false, preserving
+    /// the separate parser and strict policy ceilings. Does not change CSS or depth rules.
+    /// </summary>
+    public bool UseConfiguredDocumentLimits { get; set; }
+
+    /// <summary>
     /// When <c>false</c> (default): <c>display:flex/grid</c> and related flex/grid CSS
     /// properties are treated as hard errors that abort rendering — fail-loud per charter.
     /// <para>
@@ -118,13 +125,12 @@ public sealed class PdfConfigs
 
     /// <summary>
     /// Resource limits enforced before and during rendering. Bindable from the
-    /// <c>"PdfConfigs:Limits"</c> configuration section and validated at startup. The static
-    /// <see cref="Defaults"/> instance carries the absolute backstop values the engine internals
-    /// enforce regardless of any configured (possibly stricter) instance.
+    /// <c>"PdfConfigs:Limits"</c> configuration section and validated at startup. The page limit applies to the
+    /// complete output PDF. The parser and policy have separate input limits by default.
     /// </summary>
     public sealed class PdfLimits
     {
-        /// <summary>Absolute default/backstop values enforced by engine internals.</summary>
+        /// <summary>Fallback limits for engine components without application configuration.</summary>
         public static readonly PdfLimits Defaults = new();
 
         /// <summary>Maximum allowed size of the raw HTML input in bytes. Default: 8 MiB.</summary>
@@ -139,7 +145,7 @@ public sealed class PdfConfigs
         /// <summary>Maximum total pixel count (width × height) for any single decoded image. Default: 25 000 000.</summary>
         public long MaxImagePixels { get; set; } = 25_000_000;
 
-        /// <summary>Maximum number of pages the renderer may produce in a single run. Default: 1 000.</summary>
+        /// <summary>Maximum physical pages per PDF across all fragments. Can be raised or lowered. Default: 1 000.</summary>
         public int MaxPages { get; set; } = 1_000;
 
         /// <summary>Maximum wall-clock duration in milliseconds allowed for the full render pipeline. Default: 15 000 ms.</summary>

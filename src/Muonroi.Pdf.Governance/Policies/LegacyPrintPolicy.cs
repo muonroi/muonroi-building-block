@@ -36,7 +36,19 @@ public sealed class LegacyPrintPolicy : IPdfCssPolicy
     /// <summary>Initializes a new <see cref="LegacyPrintPolicy"/> bound to <see cref="PdfConfigs"/>.</summary>
     public LegacyPrintPolicy(IOptions<PdfConfigs> options)
         : this(options?.Value?.Policy?.SoftDegradeUnknownDisplay ?? false,
-               options?.Value?.Policy?.AllowModernLayout ?? false) { }
+               options?.Value?.Policy?.AllowModernLayout ?? false)
+    {
+        if (options?.Value is { } config)
+        {
+            var limits = config.Limits;
+            Limits = PdfPolicyLimits.Strict with
+            {
+                MaxPages = limits.MaxPages,
+                MaxHtmlBytes = config.Policy.UseConfiguredDocumentLimits ? limits.MaxHtmlBytes : PdfPolicyLimits.Strict.MaxHtmlBytes,
+                MaxElementCount = config.Policy.UseConfiguredDocumentLimits ? limits.MaxElementCount : PdfPolicyLimits.Strict.MaxElementCount
+            };
+        }
+    }
 
     private LegacyPrintPolicy(bool softDegrade, bool allowModernLayout = false)
     {
@@ -48,7 +60,7 @@ public sealed class LegacyPrintPolicy : IPdfCssPolicy
     public string Id => "legacy-print-v1";
 
     /// <inheritdoc />
-    public PdfPolicyLimits Limits => PdfPolicyLimits.Strict;
+    public PdfPolicyLimits Limits { get; } = PdfPolicyLimits.Strict;
 
     /// <inheritdoc />
     public ValueTask<PolicyValidationResult> ValidateAsync(

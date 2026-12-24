@@ -24,12 +24,19 @@ internal sealed class CascadeResolver
     // -----------------------------------------------------------------------
     private const string Module = "[CascadeResolver]";
 
+    // Attribute-free elements in a tag-only stylesheet differ only by tag and
+    // inherited map. Keep the table local to this document and bounded even
+    // with many distinct parent styles. Published maps are read-only by convention.
+    private readonly Dictionary<(string Tag, IReadOnlyDictionary<string, string>? Parent), Dictionary<string, string>>? _tagStyles;
+    private const int MaxTagStyles = 128;
     private readonly CssRuleSet _ruleSet;
     private readonly ILogger? _logger;
 
     internal CascadeResolver(CssRuleSet ruleSet, ILogger? logger = null)
     {
         _ruleSet = ruleSet;
+        if (ruleSet.Rules.All(rule => rule.SelectorText == "*" || rule.SelectorText.All(char.IsAsciiLetterOrDigit)))
+            _tagStyles = new();
         _logger = logger;
     }
 
@@ -160,6 +167,23 @@ internal sealed class CascadeResolver
     /// A case-insensitive dictionary mapping lowercased CSS property names to resolved values.
     /// </returns>
     internal Dictionary<string, string> Resolve(
+        OwnedElement element,
+        IReadOnlyDictionary<string, string>? parentResolved)
+    {
+        if (_tagStyles is null || element.Attributes.Count != 0)
+            return ResolveCore(element, parentResolved);
+
+        var key = (element.LocalName, parentResolved);
+        lock (_tagStyles)
+        {
+            if (_tagStyles.TryGetValue(key, out var existing)) return existing;
+            var result = ResolveCore(element, parentResolved);
+            if (_tagStyles.Count < MaxTagStyles) _tagStyles.Add(key, result);
+            return result;
+        }
+    }
+
+    private Dictionary<string, string> ResolveCore(
         OwnedElement element,
         IReadOnlyDictionary<string, string>? parentResolved)
     {
@@ -756,6 +780,20 @@ internal sealed class CascadeResolver
     // Step 7 — Unit resolution (em/rem → px string literal; % unchanged)
     // -----------------------------------------------------------------------
 
+    // Properties that accept length values and need em/rem resolved.
+    // % values are left as literal strings for layout to interpret.
+    private static readonly string[] LengthProperties =
+    [
+        "width", "height", "min-width", "max-width",
+        "margin-top", "margin-right", "margin-bottom", "margin-left",
+        "padding-top", "padding-right", "padding-bottom", "padding-left",
+        "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
+        "font-size",
+        "line-height",
+        "top", "left", "right", "bottom",
+        "border-spacing",
+    ];
+
     private static void ResolveUnits(Dictionary<string, string> map)
     {
         // Determine effective font-size in px (for em resolution).
@@ -766,21 +804,7 @@ internal sealed class CascadeResolver
             if (parsed > 0f) fontSizePx = parsed;
         }
 
-        // Properties that accept length values and need em/rem resolved.
-        // % values are left as literal strings for layout to interpret.
-        string[] lengthProperties =
-        [
-            "width", "height", "min-width", "max-width",
-            "margin-top", "margin-right", "margin-bottom", "margin-left",
-            "padding-top", "padding-right", "padding-bottom", "padding-left",
-            "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
-            "font-size",
-            "line-height",
-            "top", "left", "right", "bottom",
-            "border-spacing",
-        ];
-
-        foreach (string prop in lengthProperties)
+        foreach (string prop in LengthProperties)
         {
             if (!map.TryGetValue(prop, out string? raw) || string.IsNullOrEmpty(raw))
                 continue;

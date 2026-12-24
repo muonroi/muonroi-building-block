@@ -26,6 +26,12 @@ internal sealed class LayoutEngine
         _paginationEngine = new PaginationEngine();
     }
 
+    internal static void CheckPageLimit(long pageCount, PdfConfigs.PdfLimits limits)
+    {
+        if (pageCount > limits.MaxPages)
+            throw new PdfInputLimitException("PAGE-MAX-PAGES", "MaxPages", pageCount, limits.MaxPages);
+    }
+
     public IPositionedPageList Layout(
         IStyledDocument doc,
         PdfRenderOptions options,
@@ -34,16 +40,13 @@ internal sealed class LayoutEngine
     {
         var pass1 = RunLayout(doc, options, totalPages: 0);
 
-        if (pass1.PageCount > PdfConfigs.PdfLimits.Defaults.MaxPages)
-            throw new PdfInputLimitException(
-                "PAGE-MAX-PAGES",
-                "MaxPages",
-                pass1.PageCount,
-                PdfConfigs.PdfLimits.Defaults.MaxPages);
-
+        CheckPageLimit(pass1.PageCount, limits);
         ct.ThrowIfCancellationRequested();
 
-        return pass1.HasPageCounters ? RunLayout(doc, options, totalPages: pass1.PageCount) : pass1;
+        if (!pass1.HasPageCounters) return pass1;
+        var pages = RunLayout(doc, options, totalPages: pass1.PageCount);
+        CheckPageLimit(pages.PageCount, limits);
+        return pages;
     }
 
     public async Task<IPositionedPageList> LayoutAsync(
@@ -89,13 +92,7 @@ internal sealed class LayoutEngine
 
         var pass1 = engineToUse.RunLayout(doc, options, totalPages: 0, resolvedImages, running, allowModernLayout, pageNumberOffset);
 
-        if (pass1.PageCount > PdfConfigs.PdfLimits.Defaults.MaxPages)
-            throw new PdfInputLimitException(
-                "PAGE-MAX-PAGES",
-                "MaxPages",
-                pass1.PageCount,
-                PdfConfigs.PdfLimits.Defaults.MaxPages);
-
+        CheckPageLimit(pass1.PageCount, limits);
         ct.ThrowIfCancellationRequested();
 
         // Merged documents (RenderMultiPageAsync) pass the whole document's page count so
@@ -105,6 +102,7 @@ internal sealed class LayoutEngine
             ? engineToUse.RunLayout(doc, options, totalPagesOverride ?? pass1.PageCount,
                 resolvedImages, running, allowModernLayout, pageNumberOffset)
             : pass1;
+        CheckPageLimit(pages.PageCount, limits);
 
         if (options.Watermark is { } watermark && !string.IsNullOrWhiteSpace(watermark.Text))
             engineToUse.StampWatermark(pages, options, watermark);

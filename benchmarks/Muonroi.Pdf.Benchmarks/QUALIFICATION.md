@@ -1,0 +1,103 @@
+# Batch printing and long-document qualification
+
+These are separate tests. A batch produces independent files with distinct identifiers. A long document is one HTML string, one conversion and one PDF. Page count, file count and rows per table are independent.
+
+## One document with application limits
+
+Each section starts a new physical page. It includes a Vietnamese heading, port, a three-row table, a distinct lot number and an approval marker. After timing, `pdfinfo` and `pdftotext` check the physical page count and the markers on **every** page. The timer covers conversion to bytes after three short warmups. Saving the large file and verifying it happen outside this timer. Every measurement uses a fresh worker process.
+
+[Extended results](extended-page-results.csv) report three trials per engine per size. Each cell below is the median elapsed time or median peak process memory. The engines used the same generated HTML and the same four logical CPUs with 1 GiB per container. Order rotated across rounds on a shared host.
+
+| Pages | Muonroi.Pdf | DinkToPdf | Muonroi MiB | Dink MiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | 3.18 ms | 10.64 ms | 61.4 | 58.6 |
+| 30 | 16.50 ms | 24.09 ms | 65.0 | 59.4 |
+| 300 | 214.04 ms | 209.64 ms | 95.7 | 68.0 |
+| 1,000 | 851.51 ms | 760.99 ms | 150.6 | 91.3 |
+| 1,001 | 881.63 ms | 777.90 ms | 151.1 | 91.4 |
+| 3,000 | 1.649 s | 4.237 s | 273.0 | 157.3 |
+| 5,000 | 2.595 s | 8.058 s | 403.3 | 221.9 |
+| 10,000 | 5.207 s | 34.236 s | 726.6 | 380.8 |
+
+At 10,000 pages the native managed engine produced 8,264,800 bytes versus 15,751,285 bytes. Its elapsed time ranged from 3.89 to 8.47 s versus 26.14 to 35.93 s. The reference had lower median latency at 300, 1,000 and 1,001 pages and lower memory at every size. Forced breaks isolate pagination. They do not model a dense, automatically paginated table. The separate 1,000-row table check produced 26 pages per file in Muonroi and 22 in Dink with shrinking.
+
+The [original boundary run](page-results.csv) recorded a page refusal at 1,001 and an element-count refusal at 3,000 and above. The updated engine honors [application limits](../../src/Muonroi.Pdf/README.md#page-limits-for-large-documents). With default settings CI accepts 1,000 and rejects 1,001. The trusted worker opted into a 200,000-element budget, 8 MiB HTML, a 120-second timeout and 10,000 pages. A 10,001-page request gave `PAGE-MAX-PAGES` and no output file. The configurable limit applies to the combined physical page count for merged documents.
+
+[DinkToPdf](https://github.com/rdvojmoc/DinkToPdf) wraps wkhtmltopdf. The [native settings reference](https://wkhtmltopdf.org/libwkhtmltox/pagesettings.html) gives no fixed maximum page count. 10,000 is the largest successful sample tested here for either renderer. Actual capacity depends on content, available memory and time limits.
+
+## Independent PDFs
+
+The runner warms each worker, releases them together, binds the job ID, converts and writes a distinct file on the Linux container filesystem. Timing ends when the last file is closed. It excludes container startup, service initialization, warmups, output validation and transfers to another system. No durable storage flush is requested. Per-job percentiles measure service time including the file write, excluding queue time. The total batch time includes queueing.
+
+| Eight-row forms | Muonroi 1 worker | Dink 1 process | Muonroi 4 workers | Dink 4 processes |
+| ---: | ---: | ---: | ---: | ---: |
+| 30 | 0.121 s | 0.396 s | 0.044 s | 0.112 s |
+| 300 | 1.481 s | 3.465 s | 0.377 s | 1.104 s |
+| 1,000 | 3.254 s | 11.704 s | 1.475 s | 3.874 s |
+| 3,000 | 6.907 s | 42.273 s | 3.601 s | 11.065 s |
+
+The table reports medians over five rounds with rotating runner order on the same four logical CPUs. Poppler verified every job ID, row ID, lot ID and port count. The multi-process runner divides files into contiguous shards. The reported sum of process peaks is an upper bound on the sum of concurrent resident sets, which can also count shared pages more than once.
+
+| Local one-page forms | Muonroi 1 worker | Dink 1 process | Muonroi 4 workers | Dink 4 processes |
+| ---: | ---: | ---: | ---: | ---: |
+| 30 | 0.406 s | 1.156 s | 0.258 s | 0.737 s |
+| 300 | 3.491 s | 13.157 s | 3.487 s | 6.634 s |
+| 3,000 | 21.979 s | 112.604 s | 19.006 s | 58.847 s |
+
+Three adapted A4 landscape forms rotated through a single run per configuration with synthetic long values, a PNG logo, a fixed test barcode and unique lot IDs. Poppler checked each output's ID and page count. The first three files per configuration also had two image draws and the expected Code 128 value at 300 DPI. Decode results are resolution-sensitive. One reference sample gave a different symbology at 180 DPI with unrestricted detection. [Batch measurements](batch-results.csv) include the observed time range, CPU, bytes and memory. Across both tables 99,920 files passed the automated checks.
+
+The local archive contained 268 HTML entries, 262 with double-brace markers, and 40 PDFs. Of the PDFs, 22 reported wkhtmltopdf in metadata. No source was paired to a PDF by matching basename or directory, and text similarity did not establish equivalent data. The offline sweep retained identical 96 DPI rasters and extracted text boxes on 268 documents (308 pages) compared with the preceding Muonroi output. 245 files were byte-identical. The other 23 had identical decompressed streams. Production replay still requires corresponding self-contained HTML with the actual bound values, assets and print settings.
+
+## Performance profile
+
+The benchmark used Linux amd64, .NET 8.0.34, Docker, a four-CPU quota and 1 GiB per container with no extra swap. Both engines used A4 and 10 mm margins. The local runner used DinkToPdf 1.0.8 with libwkhtmltox 0.12.4, one SynchronizedConverter per process, intelligent shrinking enabled, JavaScript disabled and zero JS delay. The comparison library remains outside the product. Runs shared a host with other work. Pinning tests to separate CPU sets does not isolate thermal, storage and memory pressure. Results are specific to these inputs and this host.
+
+A 20-iteration stage probe on 160 rows measured managed allocation per traversal. It forces two additional tree walks for attribution, so stage numbers cannot be added to estimate request totals.
+
+| Stage | Original bytes | Revised bytes |
+| --- | ---: | ---: |
+| Policy | 1,833,480 | 13,936 |
+| First explicit style walk | 2,910,288 | 426,904 |
+| Repeated walk | 2,909,816 | 32,600 |
+| Layout with resources | 9,235,512 | 3,311,680 |
+| Writer | 3,278,316 | 1,854,840 |
+
+The cascade now retains wrappers only for the lifetime of a styled document. For tag-only rules it reuses resolved styles on attribute-free nodes with the same tag and parent map. At 128 entries new keys take the uncached path. Selectors with classes, IDs, pseudo-classes, combinators or attributes disable this optimization. Page compression consumes normalized StringBuilder chunks directly. The buffered writer starts at 16 KiB instead of reserving 256 KiB per document. No global template-data cache or retained customer buffers are required.
+
+[Load results](load-results.csv) use medians across five trials of 1,000 conversions per configuration. They include 100,000 requests in the full matrix plus 20,000 in the focused comparison, all successful. For 160 rows and one caller the focused p50/p95 moved from 20.82/30.83 ms on 8abfdd9c to 13.72/23.82 ms. Managed allocation fell from 14.34 to 5.87 MB per document. The synchronized reference measured 51.57/76.47 ms in this run. Its managed allocation excludes the native engine. Use process memory for cross-engine comparisons.
+
+At four callers the focused run delivered 100.95 documents/s. The full matrix reached 73.4 documents/s at four callers on the same four-CPU quota. The 15/35 ms single-caller latency, 7 MB allocation and 60 documents/s throughput targets passed in the focused run. Median process peaks were 85.78 and 112.30 MiB for one and four callers, above the 70 and 85 MiB targets. Measure large files separately and bound concurrency by observed peak memory. The CI check gates allocation and correctness. Host-dependent timings remain benchmark observations.
+
+One process with four workers rendered 177,664 reports with 160 rows in 347 windows of 512 requests over 1,801.8 seconds with zero errors. The first and last ten windows had median working sets of 105.84 and 108.65 MiB. The peak was 123.21 MiB. This is a bounded observation. The sustained and batch runs preceded the configurable page-budget change. Replaying all 268 local inputs on the updated build produced byte-identical PDFs to the optimized build.
+
+## Reproduction
+
+From the repository root in PowerShell, run the following. The default batch includes 30, 300 and 3,000 independent jobs. A single invocation over the same file count uses one container for all child processes.
+
+```powershell
+$bench = (Resolve-Path "benchmarks/Muonroi.Pdf.Benchmarks").Path
+$out = Join-Path $env:TEMP "pdf-qualification"
+dotnet publish $bench -c Release -o "$out/app"
+docker build -t pdf-batch:8 -f "$bench/Dockerfile.batch" $bench
+$runArgs = @("run", "--rm", "--network", "none", "--cpus", "4", "--memory", "1g", "--memory-swap", "1g",
+    "--mount", "type=bind,source=$out/app,target=/app,readonly",
+    "--mount", "type=bind,source=$bench,target=/tools,readonly")
+$dll = "/app/Muonroi.Pdf.Benchmarks.dll"
+docker @runArgs pdf-batch:8 python3 /tools/check-print.py $dll
+docker @runArgs pdf-batch:8 python3 /tools/batch.py $dll --workers 4 --repeat 5 --counts 30 300 1000 3000
+docker @runArgs pdf-batch:8 python3 /tools/pages.py $dll --expected-limit 1000
+docker @runArgs pdf-batch:8 python3 /tools/pages.py $dll --pages 5 30 300 1000 --repeat 5
+$large = @("-e", "PdfConfigs__Limits__MaxPages=10000", "-e", "PdfConfigs__Limits__MaxElementCount=200000",
+    "-e", "PdfConfigs__Policy__UseConfiguredDocumentLimits=true", "-e", "PdfConfigs__Limits__MaxRenderDurationMs=120000")
+docker @runArgs @large pdf-batch:8 python3 /tools/pages.py $dll --expected-limit 10000 --pages 5 30 300 1000 1001 3000 5000 10000 10001
+docker @runArgs pdf-batch:8 dotnet $dll --print-soak 160 4 1800
+& "$bench/measure.ps1" -PublishDirectory "$out/app" -OutputDirectory "$out/load" -Image pdf-batch:8 -Count 1000 -Repeat 5 -Workers 1,4,8,16,32
+```
+
+For one-page form replay, bind all business values and assets offline. Give each UTF-8 HTML file one visible `{{jobId}}` placeholder. Use a dedicated read-only folder of approved inputs. The runner rotates through the files in name order. Add `--samples /samples` with a fresh writable output mount to retain the first three PDFs of each batch. Keep private fixtures and generated PDFs outside Git.
+
+```powershell
+docker @runArgs --mount "type=bind,source=$forms,target=/forms,readonly" -e PDF_BATCH_FORMS=/forms -e PDF_LANDSCAPE=1 pdf-batch:8 python3 /tools/batch.py $dll --workers 4
+```
+
+For an external comparison runner link [PrintWorkload.cs](PrintWorkload.cs) and pass the same HTML to the other renderer with a byte-returning delegate. Use its DLL in place of the benchmark assembly. Run `batch.py` with `--processes 4 --workers 1` for four independent converters and omit `--expected-limit` from `pages.py`. The matrix measures concurrent callers within one process, so its Dink results include queueing.

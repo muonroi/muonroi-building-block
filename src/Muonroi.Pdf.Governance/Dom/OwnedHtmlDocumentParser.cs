@@ -45,19 +45,20 @@ internal static class OwnedHtmlDocumentParser
         "td", "th",
     };
 
-    internal static OwnedDocument Parse(string html)
+    internal static OwnedDocument Parse(string html, PdfConfigs.PdfLimits? limits = null)
     {
+        limits ??= PdfConfigs.PdfLimits.Defaults;
         long htmlBytes = (long)html.Length * 2;
-        if (htmlBytes > PdfConfigs.PdfLimits.Defaults.MaxHtmlBytes)
+        if (htmlBytes > limits.MaxHtmlBytes)
         {
             throw new PdfInputLimitException(
                 "limit.max-html-bytes",
                 "MaxHtmlBytes",
                 htmlBytes,
-                PdfConfigs.PdfLimits.Defaults.MaxHtmlBytes);
+                limits.MaxHtmlBytes);
         }
 
-        int maxElements = PdfConfigs.PdfLimits.Defaults.MaxElementCount;
+        int maxElements = limits.MaxElementCount;
         int maxDepthLimit = PdfConfigs.PdfLimits.Defaults.MaxDomDepth;
 
         var htmlEl = new OwnedElement("html");

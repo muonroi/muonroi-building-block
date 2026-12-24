@@ -32,13 +32,15 @@ public class PdfRenderBenchmarks
         IConfiguration configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["PdfConfigs:Limits:MaxHtmlBytes"] = "8388608",
+                ["PdfConfigs:Limits:MaxHtmlBytes"] = Environment.GetEnvironmentVariable("PdfConfigs__Limits__MaxHtmlBytes") ?? "8388608",
                 ["PdfConfigs:Limits:MaxDomDepth"] = "256",
-                ["PdfConfigs:Limits:MaxElementCount"] = "100000",
+                ["PdfConfigs:Limits:MaxElementCount"] = Environment.GetEnvironmentVariable("PdfConfigs__Limits__MaxElementCount") ?? "100000",
                 ["PdfConfigs:Limits:MaxImagePixels"] = "25000000",
-                ["PdfConfigs:Limits:MaxPages"] = "1000",
-                ["PdfConfigs:Limits:MaxRenderDurationMs"] = "15000",
+                ["PdfConfigs:Limits:MaxPages"] = Environment.GetEnvironmentVariable("PdfConfigs__Limits__MaxPages") ?? "1000",
+                ["PdfConfigs:Limits:MaxRenderDurationMs"] = Environment.GetEnvironmentVariable("PdfConfigs__Limits__MaxRenderDurationMs") ?? "15000",
                 ["PdfConfigs:Limits:MaxFontFiles"] = "32",
+                ["PdfConfigs:Policy:UseConfiguredDocumentLimits"] =
+                    Environment.GetEnvironmentVariable("PdfConfigs__Policy__UseConfiguredDocumentLimits") ?? "false",
             })
             .Build();
 
@@ -91,6 +93,9 @@ public class PdfRenderBenchmarks
 
     internal async Task<byte[]> RenderPrintAsync(string html)
         => (await _service.RenderToBytesAsync(html, new PdfRenderOptions())).Item1;
+
+    internal async Task<byte[]> RenderLandscapeAsync(string html)
+        => (await _service.RenderToBytesAsync(html, new PdfRenderOptions { Orientation = PdfOrientation.Landscape })).Item1;
 
     [GlobalCleanup]
     public void Cleanup()

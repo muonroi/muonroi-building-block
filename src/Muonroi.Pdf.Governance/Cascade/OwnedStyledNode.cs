@@ -11,6 +11,9 @@ internal sealed class OwnedStyledNode : IStyledNode
     private readonly CascadeResolver _resolver;
     private readonly IReadOnlyDictionary<string, string>? _parentResolved;
 
+    // A styled document is scoped to one cascade. Keep its wrappers and resolved
+    // styles across validation, resource discovery and each layout pass.
+    private IReadOnlyList<IStyledNode>? _children;
     private IComputedStyle? _cachedStyle;
     private Dictionary<string, string>? _resolvedMap;
 
@@ -59,10 +62,11 @@ internal sealed class OwnedStyledNode : IStyledNode
     {
         get
         {
-            _ = Style;
-
-            if (_node is not OwnedElement el)
+            if (_children is not null) return _children;
+            if (_node is not OwnedElement el || el.ChildNodes.Count == 0)
                 return Array.Empty<IStyledNode>();
+
+            _ = Style;
 
             var result = new List<IStyledNode>(el.ChildNodes.Count);
             foreach (OwnedNode child in el.ChildNodes)
@@ -70,7 +74,7 @@ internal sealed class OwnedStyledNode : IStyledNode
                 if (child.IsElement || child.IsText)
                     result.Add(new OwnedStyledNode(child, _resolver, _resolvedMap));
             }
-            return result;
+            return _children = result.AsReadOnly();
         }
     }
 

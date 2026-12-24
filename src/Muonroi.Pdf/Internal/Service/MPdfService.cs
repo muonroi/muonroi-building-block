@@ -283,9 +283,14 @@ internal sealed class MPdfService(
         //    glyphs used only in a later fragment are written as GID 0000 (.notdef).
         IReadOnlySet<int>? formFieldCodepoints = FormFieldCodepoints(options);
         var layouts = new IPositionedPageList[prepared.Count];
+        long pageCount = 0;
         for (int i = 0; i < prepared.Count; i++)
+        {
             layouts[i] = await LayoutFragmentAsync(
                 prepared[i].Styled, prepared[i].Running, options, 0, null, formFieldCodepoints, cts.Token).ConfigureAwait(false);
+            pageCount += PageCountOf(layouts[i]);
+            LayoutEngine.CheckPageLimit(pageCount, _configs.Limits);
+        }
 
         if (prepared.Count > 1)
         {
@@ -300,14 +305,16 @@ internal sealed class MPdfService(
             if (usesCounters || !AllFragmentsCover(layouts))
             {
                 if (formFieldCodepoints is not null) union.UnionWith(formFieldCodepoints);
-                int? globalTotal = usesCounters ? layouts.Sum(PageCountOf) : null;
+                int? globalTotal = usesCounters ? (int)pageCount : null;
                 int offset = 0;
                 for (int i = 0; i < prepared.Count; i++)
                 {
                     layouts[i] = await LayoutFragmentAsync(
                         prepared[i].Styled, prepared[i].Running, options,
                         usesCounters ? offset : 0, globalTotal, union, cts.Token).ConfigureAwait(false);
-                    offset += PageCountOf(layouts[i]);
+                    long nextOffset = (long)offset + PageCountOf(layouts[i]);
+                    LayoutEngine.CheckPageLimit(nextOffset, _configs.Limits);
+                    offset = (int)nextOffset;
                 }
             }
         }

@@ -4,16 +4,36 @@ on:
   push:
     paths:
       - 'src/Muonroi.Pdf*/**'
+      - 'benchmarks/Muonroi.Pdf.Benchmarks/**'
       - 'tools/PdfConformanceRunner/**'
       - '.github/workflows/pdf-conformance.yml'
   pull_request:
     paths:
       - 'src/Muonroi.Pdf*/**'
+      - 'benchmarks/Muonroi.Pdf.Benchmarks/**'
       - 'tools/PdfConformanceRunner/**'
       - '.github/workflows/pdf-conformance.yml'
   workflow_dispatch:
 
 jobs:
+  pdf-batch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Check batch content and managed allocation budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils
+          bench=benchmarks/Muonroi.Pdf.Benchmarks
+          dotnet publish "$bench" -c Release -o "$RUNNER_TEMP/pdf-bench"
+          python3 "$bench/check-print.py" "$RUNNER_TEMP/pdf-bench/Muonroi.Pdf.Benchmarks.dll"
+
   pdf-conformance:
     runs-on: ubuntu-latest
     env:

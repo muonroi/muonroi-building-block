@@ -25,6 +25,32 @@ The library implements a full CSS box-tree layout model via `MPdfService`, handl
 - **Streaming & Object Stream Compression**: Choose `PdfWriterMode.Buffered` (default), `PdfWriterMode.Streaming` (direct incremental stream flush for large documents), or `PdfWriterMode.CompressedObjectStreams` (PDF 1.5 `/ObjStm` + binary `/XRef` streams).
 - **Security, Compliance, Accessibility & Digital Signatures**: Pure-BCL ISO 32000-1 AES-128-CBC (V=4 R=4) & ISO 32000-2 AES-256-CBC (V=5 R=6) encryption, ISO 19005-2 PDF/A-2b archival conformance (XMP + ICC v2.1 sRGB OutputIntent), ISO 14289-1 PDF/UA-1 Tagged PDF (`EnableTaggedPdf = true`: `/StructTreeRoot`, `/ParentTree`, `/MarkInfo`, `BDC`/`EMC`, `pdfuaid:part=1`), and PAdES-B/T/LT (`ETSI.CAdES.detached` + RFC 3161 TSA timestamping + `/DSS` LTV store + visible `/AP` signature stamp) & PKCS#7 RSA/ECDSA signatures.
 
+## Page limits for large documents
+
+Set `PdfConfigs:Limits:MaxPages` in the host that calls `services.AddPdf(configuration)`. The default is 1,000. Any positive Int32 can be configured. Each render checks the actual physical page count after layout, including a pass for page counters. A merged render counts the pages of all fragments together. Exceeding the budget raises `PdfInputLimitException` with rule `PAGE-MAX-PAGES` before the writer starts. The limit is independent of the number of PDFs in a batch.
+
+For a simple document, changing `MaxPages` alone is sufficient. The equivalent direct factory call is `MPdf.Create(c => c.Limits.MaxPages = 10000)`. The setting does not reserve memory or guarantee that every document will fit.
+
+For a trusted worker processing the [10,000-page test form](../../benchmarks/Muonroi.Pdf.Benchmarks/QUALIFICATION.md), use this application configuration.
+
+```json
+{
+  "PdfConfigs": {
+    "Limits": {
+      "MaxPages": 10000,
+      "MaxElementCount": 200000,
+      "MaxHtmlBytes": 8388608,
+      "MaxRenderDurationMs": 120000
+    },
+    "Policy": {
+      "UseConfiguredDocumentLimits": true
+    }
+  }
+}
+```
+
+By default, the built-in print policy retains its separate 50,000-element and 2 MiB limits. With the opt-in, the parser and `LegacyPrintPolicy` use the configured element and byte budgets per HTML input. The service checks UTF-8 bytes and the parser also checks two bytes per UTF-16 code unit. DOM depth and CSS checks remain in effect. Custom policies can impose their own limits. Keep the opt-in off for untrusted templates and measure peak memory before increasing concurrency. The layout step can allocate memory before the page-count check runs.
+
 ## Installation
 
 ```bash

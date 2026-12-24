@@ -37,6 +37,54 @@ public sealed class CascadeResolverAndCssRuleSetTests
     }
 
     [Fact]
+    public async Task TagStyleReuse_KeepsSeparateParentAndInlineValues()
+    {
+        var doc = await ParseAndCascadeAsync("""
+            <html><body>
+              <div id="a" style="color:red"><span>A</span><span>B</span><span style="color:green">C</span></div>
+              <div id="b" style="color:blue"><span>D</span></div>
+            </body></html>
+            """, "span {font-size: 12px}");
+        var a = FindById(doc.Root, "a");
+        var b = FindById(doc.Root, "b");
+        a.Children.Should().BeSameAs(a.Children);
+        a.Children[0].Style.GetValue("color").Should().Be("red");
+        a.Children[1].Style.GetValue("color").Should().Be("red");
+        a.Children[2].Style.GetValue("color").Should().Be("green");
+        b.Children[0].Style.GetValue("color").Should().Be("blue");
+        b.Children[0].Children[0].Style.GetValue("color").Should().Be("blue");
+        a.Children[0].Style.GetValue("font-size").Should().Be("12px");
+    }
+
+    [Fact]
+    public async Task StructuralSelectorsAndUserStyleSheets_StayDocumentLocal()
+    {
+        const string html = "<html><body><div id='t'><span>A</span><span>B</span></div></body></html>";
+        var first = await ParseAndCascadeAsync(html, "span {color:red} span:first-child {color:green}");
+        var second = await ParseAndCascadeAsync(html, "span {color:blue}");
+        var one = FindById(first.Root, "t");
+        var two = FindById(second.Root, "t");
+        one.Children[0].Style.GetValue("color").Should().Be("green");
+        one.Children[1].Style.GetValue("color").Should().Be("red");
+        two.Children[0].Style.GetValue("color").Should().Be("blue");
+        two.Children[1].Style.GetValue("color").Should().Be("blue");
+        one.Children[1].Style.GetValue("color").Should().Be("red");
+    }
+
+    [Fact]
+    public async Task TagStyleLimit_FallsBackWithoutReusingAnotherParent()
+    {
+        string html = "<html><body>" + string.Concat(System.Linq.Enumerable.Range(1, 150).Select(i =>
+            $"<div id='row{i}' style='font-size:{i}px'><span>value</span></div>")) + "</body></html>";
+        var doc = await ParseAndCascadeAsync(html);
+        for (int i = 1; i <= 150; i++)
+        {
+            var span = FindById(doc.Root, $"row{i}").Children[0];
+            span.Style.GetValue("font-size").Should().Be($"{i}px");
+        }
+    }
+
+    [Fact]
     public async Task Cascade_SpecificitySourceOrderAndImportantPrecedence()
     {
         const string css = """
