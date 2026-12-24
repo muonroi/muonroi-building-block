@@ -4,7 +4,7 @@ Use the final printed document as the acceptance criterion. A reference renderer
 
 ## Batch printing and configurable pagination
 
-The [qualification report](../../benchmarks/Muonroi.Pdf.Benchmarks/QUALIFICATION.md) covers 99,920 independently verified files, the sustained run and single documents of up to 15,000 verified pages. In the [latest comparison](../../benchmarks/Muonroi.Pdf.Benchmarks/peak-results.csv), median peak memory at 5,000 pages fell from 235.42 to 199.25 MiB. DinkToPdf used 221.72 MiB. Remaining gaps include peak memory at 300 and 1,000 pages and [automatically paginated tables](../../benchmarks/Muonroi.Pdf.Benchmarks/flow-table-results.csv). Track table p95 and replay representative production inputs. See [application settings](README.md#page-limits-for-large-documents) for separate page, element, byte and duration budgets.
+The [qualification report](../../benchmarks/Muonroi.Pdf.Benchmarks/QUALIFICATION.md) covers 99,920 independently verified files, the sustained run and single documents of up to 15,000 verified pages. In the [6e8870d2 comparison](../../benchmarks/Muonroi.Pdf.Benchmarks/peak-results.csv), median peak memory at 5,000 pages fell from 235.42 to 199.25 MiB. DinkToPdf used 221.72 MiB. The [1,000-row batch retest](../../benchmarks/Muonroi.Pdf.Benchmarks/table-batch-results.csv) reduced median p95 from 157.47 to 144.92 ms. Default single-worker peak memory rose from 104.85 to 109.85 MiB. Keep peak memory at 300 and 1,000 pages, single-worker table memory and representative production replay open. See [application settings](README.md#page-limits-for-large-documents) for separate page, element, byte and duration budgets.
 
 ## Current evidence
 

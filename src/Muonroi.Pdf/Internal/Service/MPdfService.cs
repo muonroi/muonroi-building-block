@@ -216,7 +216,13 @@ internal sealed class MPdfService(
     {
         using var ms = new MemoryStream();
         PdfRenderResult meta = await RenderAsync(html, ms, options, cancellationToken).ConfigureAwait(false);
-        return (ms.ToArray(), meta);
+        // The built-in buffered writer copies once into this private stream.
+        // Transfer its exact-size array. Never expose spare capacity or alias a
+        // buffer that an application-provided writer could retain.
+        byte[] bytes = _writer is OwnedPdfWriter && ms.Length == ms.Capacity
+            ? ms.GetBuffer()
+            : ms.ToArray();
+        return (bytes, meta);
     }
 
     public async Task<PdfRenderResult> RenderMultiPageAsync(

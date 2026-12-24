@@ -41,11 +41,8 @@ internal sealed class PaginationEngine
         }
         else
         {
-            // Repeat bands retain the original positions for subsequent pages.
-            // Otherwise layout can transfer ownership of its temporary elements.
-            bool reuse = ownsElements && tableHeaders is not { Count: > 0 } && repeatRows is not { Count: > 0 };
             PaginateBody(elements, pageBodyHeight, pageTopMarginPt, pageWidth, result,
-                tableHeaders, repeatRows, reuse);
+                tableHeaders, repeatRows, ownsElements);
         }
 
         CollectLinkAnnotations(result);
@@ -63,12 +60,22 @@ internal sealed class PaginationEngine
         PositionedPageList result,
         IReadOnlyList<TableHeaderRepeatGroup>? tableHeaders,
         IReadOnlyList<RepeatRowBand>? repeatRows,
-        bool reuse)
+        bool ownsElements)
     {
         _ = pageWidth;
 
-        // Sort by ascending Y so we scan document order.
-        var sorted = elements.OrderBy(e => e.Position.Y).ThenBy(e => e.Position.X).ToList();
+        // Only the elements that can be stamped again need their original Y.
+        // Body positions are exclusively owned by layout, even in a table with a thead.
+        HashSet<PositionedElement>? retained = null;
+        if (ownsElements)
+        {
+            if (tableHeaders is { Count: > 0 })
+                foreach (var header in tableHeaders)
+                    (retained ??= new()).UnionWith(header.HeaderElements);
+            if (repeatRows is { Count: > 0 })
+                foreach (var band in repeatRows)
+                    (retained ??= new()).UnionWith(band.Elements);
+        }
 
         int pageIndex = 0;
         float pageBodyStart = 0f;  // Y in continuous space where current page's body starts
@@ -160,9 +167,10 @@ internal sealed class PaginationEngine
             }
         }
 
-        for (int i = 0; i < sorted.Count; i++)
+        // OrderBy buffers its keys before yielding. Preserve stable ties without
+        // materializing an additional list of the entire document.
+        foreach (var el in elements.OrderBy(e => e.Position.Y).ThenBy(e => e.Position.X))
         {
-            var el = sorted[i];
             var src = el.Source;
 
             bool forceBreak = string.Equals(src.PageBreakBefore, "always", StringComparison.OrdinalIgnoreCase);
@@ -254,6 +262,7 @@ internal sealed class PaginationEngine
             float localY = el.Position.Y - pageBodyStart + activeHeaderShiftY + pageTopMarginPt;
 
             float continuousY = el.Position.Y;
+            bool reuse = ownsElements && retained?.Contains(el) != true;
             var placedElement = reuse ? el : new PositionedElement { Source = src, RenderedText = el.RenderedText };
             placedElement.Position = new Rect(el.Position.X, localY, el.Position.Width, el.Position.Height);
             placedElement.PageIndex = pageIndex;

@@ -2,7 +2,59 @@
 
 These are separate tests. A batch produces independent files with distinct identifiers. A long document is one HTML string, one conversion and one PDF. Page count, file count and rows per table are independent.
 
-## Peak memory across document sizes
+## Automatic pagination of long tables
+
+Each [batch trial](table-batch-results.csv) prints 30 distinct PDFs on one worker. Each report contains 1,000 data rows with a repeating table header. Timing begins after five warmups and includes file writes. Poppler checked all 810 files for job and row content after timing. Both Muonroi builds produced 26 pages per report. DinkToPdf with one SynchronizedConverter and shrinking enabled produced 22. All reports use generated data.
+
+Medians below come from six trials per engine under default settings. Runner order covers all six permutations on the same four logical CPUs. Docker limited each container to 4 CPUs and 1 GiB. The host was shared with other jobs. The p95 column is the median of the per-trial p95 values. Keep the ranges in the CSV in mind when comparing latency.
+
+| Renderer | Batch seconds | p50 ms | p95 ms | Peak process MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Muonroi.Pdf 6e8870d2 | 2.685 | 81.78 | 157.47 | 104.85 |
+| Muonroi.Pdf updated | 2.462 | 68.90 | 144.92 | 109.85 |
+| DinkToPdf | 8.084 | 258.60 | 333.71 | 82.75 |
+
+Median batch time fell 8.3% and median p95 fell 8.0% compared with 6e8870d2. Median peak memory **rose 5.00 MiB**. The slowest updated trial took 5.59 seconds and its p95 was 284.56 ms. We retained all trials, including the slowest DinkToPdf trial of 13.62 seconds. These results do not establish a latency guarantee.
+
+### Separate heap limit experiment
+
+Three more trials per engine ran on a separate set of four logical CPUs with the same container limits and a 24 MiB .NET heap limit for all three workers. [Microsoft's GC configuration reference](https://learn.microsoft.com/en-us/dotnet/core/runtime-config/garbage-collector#heap-limit) defines this limit for managed heap and GC bookkeeping. Native memory and other process costs still contribute to peak RSS.
+
+| Renderer | Batch seconds | p95 ms | Peak process MiB |
+| --- | ---: | ---: | ---: |
+| Muonroi.Pdf 6e8870d2 | 2.539 | 123.37 | 83.86 |
+| Muonroi.Pdf updated | 2.196 | 126.32 | 83.27 |
+| DinkToPdf | 7.406 | 290.37 | 82.48 |
+
+This setting belongs to the isolated worker experiment. The library leaves the application's GC settings unchanged. The 24 MiB budget was tested only with this single-worker table workload. A larger document or a shared application can exhaust that heap. Do not apply the test budget to a general PDF service.
+
+### Render-to-bytes allocation checks
+
+The [in-memory load test](table-load-results.csv) ran four alternating trials per Muonroi build. It renders the same input to bytes, checks the PDF envelope, and excludes file I/O. Each trial uses 30 reports per worker. Cumulative managed allocations per report and process peak memory measure different costs.
+
+| Workers | Version | MB allocated per report | Peak MiB | p95 ms |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Muonroi.Pdf 6e8870d2 | 20.48 | 103.75 | 158.62 |
+| 1 | Muonroi.Pdf | 9.09 | 108.67 | 184.35 |
+| 4 | Muonroi.Pdf 6e8870d2 | 20.51 | 149.82 | 244.52 |
+| 4 | Muonroi.Pdf | 8.83 | 139.31 | 265.23 |
+
+Compared with 6e8870d2, the updated worker allocated 55.6% less per report with one worker and 57.0% less with four. The four-worker peak fell 10.51 MiB. The single-worker peak rose 4.92 MiB. In this separate in-memory workload, p95 rose at both concurrency levels, even though the four-worker median duration for 120 reports fell from 4.64 to 4.41 seconds.
+
+Short plain lines are measured before emission. Wrapping, links, fields and counters keep their full layout path. Pagination retains continuous coordinates for repeated headers and group bands while reusing owned body positions. The writer formats border coordinates once per cell and compresses commands incrementally within one page stream. The built-in writer can transfer an exact-size private byte buffer to the caller.
+
+Three saved table samples, all 268 offline renders and the separate 10,000- and 15,000-page exports matched 6e8870d2 byte for byte. The new CI probe allows 12 MB of managed allocations per 1,000-row report. The existing 160-row and 1,000-page gates also passed. Production values, assets and concurrency still require validation.
+
+From the reproduction setup below, run the following commands for the updated worker. Rotate workers between trials for the comparison. Use a separate container for every invocation.
+
+~~~powershell
+docker @runArgs pdf-batch:8 python3 /tools/batch.py $dll --workers 1 --rows 1000 --counts 30
+docker @runArgs -e DOTNET_GCHeapHardLimit=0x1800000 pdf-batch:8 python3 /tools/batch.py $dll --workers 1 --rows 1000 --counts 30
+docker @runArgs pdf-batch:8 dotnet $dll --print-load 1000 1 30
+docker @runArgs pdf-batch:8 dotnet $dll --print-load 1000 4 120
+~~~
+
+## Peak memory across document sizes at 6e8870d2
 
 The [single-document measurements](peak-results.csv) compare the published ebfe048c worker, the updated renderer and DinkToPdf with one SynchronizedConverter. Each process warmed up on three short forms before converting a single HTML document to bytes. Poppler then validated page counts and content markers on every page. The 75 timed files all passed. See Reproduction below for the Docker limits and commands.
 
@@ -22,7 +74,7 @@ The updated renderer used 13.59 MiB less memory at 300 pages and 36.17 MiB less 
 
 Embedded fonts load on demand. Layout reuses positions it owns when no repeated bands or table headers depend on them. Plain single-word cells avoid intermediate line lists. The writer reuses compression buffers and resource maps within each document and releases oversized scratch buffers between pages. Public options and default limits are unchanged.
 
-### Tables with automatic page breaks
+### Tables with automatic page breaks at 6e8870d2
 
 The [table run](flow-table-results.csv) uses one worker and 30 independent reports of 1,000 rows each per trial. The values below are medians of three trials per engine. Batch time includes file writes. All 270 reports passed job and row validation.
 

@@ -31,16 +31,18 @@ def main(assembly):
         for pages in (3000, 3001):
             print(json.dumps(measure(assembly, pages, 3000)), flush=True)
 
-    output = subprocess.check_output(
-        ["dotnet", assembly, "--print-load", "160", "1", "128"], text=True, timeout=180)
-    report = json.loads(output)
-    print(output, flush=True)
-    if report["count"] != 128 or report["errors"] or report["rows"] != 160:
-        raise ValueError("Incomplete allocation probe")
-    if not 0 < report["managedBytesPerRequest"] <= 5_500_000:
-        raise ValueError("160-row render exceeded the 5.5 MB managed allocation budget")
-    if not 0 < report["medianMs"] <= report["p95Ms"] <= report["p99Ms"]:
-        raise ValueError("Invalid response time distribution")
+    # Managed allocations per report, including automatic table pagination.
+    for rows, count, budget in [(160, 128, 5_500_000), (1000, 30, 12_000_000)]:
+        output = subprocess.check_output(
+            ["dotnet", assembly, "--print-load", str(rows), "1", str(count)], text=True, timeout=180)
+        report = json.loads(output)
+        print(output, flush=True)
+        if report["count"] != count or report["errors"] or report["rows"] != rows:
+            raise ValueError(f"Incomplete {rows}-row allocation probe")
+        if not 0 < report["managedBytesPerRequest"] <= budget:
+            raise ValueError(f"{rows}-row render exceeded the {budget:,} byte managed allocation budget")
+        if not 0 < report["medianMs"] <= report["p95Ms"] <= report["p99Ms"]:
+            raise ValueError("Invalid response time distribution")
 
 
 if __name__ == "__main__":

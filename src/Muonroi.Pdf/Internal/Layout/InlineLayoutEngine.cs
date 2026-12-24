@@ -29,16 +29,82 @@ internal sealed class InlineLayoutEngine
     // Separators that mark word boundaries in inline text content.
     private static readonly char[] WordSeparators = { ' ', '\t', '\n', '\r', '​' };
 
-    // A plain, indivisible word always occupies exactly one line, even when wider
-    // than the cell. Leave placeholders, nested runs and wrapping to full layout.
-    internal static bool IsSingleWord(InlineBox run) =>
-        run is { Source.IsText: true, Text: { Length: > 0 } text, FontSize: > 0f,
+    private static bool IsPlainText(InlineBox run) =>
+        run is { Source.IsText: true, Text.Length: > 0, FontSize: > 0f,
                  WordBreak: null, WhiteSpace: null, Position: null, MarginTop: 0f }
-        && string.IsNullOrEmpty(run.Source.GetAttribute("data-mr-field"))
-        && text.AsSpan().IndexOfAny(WordSeparators) < 0;
+        && string.IsNullOrEmpty(run.Source.GetAttribute("data-mr-field"));
+
+    internal static bool IsSingleWord(InlineBox run) =>
+        IsPlainText(run) && run.Text.AsSpan().IndexOfAny(WordSeparators) < 0;
 
     internal static float SingleLineHeight(InlineBox run, ITextMetrics metrics) =>
         MathF.Max(0f, metrics.GetLineHeight(run.FontFamily, run.FontSize)) * run.LineHeightFactor;
+
+    private static float MeasureCharacters(InlineBox box, ITextMetrics metrics, ReadOnlySpan<char> text)
+    {
+        float width = 0f;
+        foreach (char ch in text)
+            width += metrics.GetCharWidth(ch, box.FontFamily, box.FontSize, box.Bold, box.Italic);
+        return width;
+    }
+
+    // Measure and emit short, single-style lines using the same space and width
+    // arithmetic as Fit and CommitLine. Never emit a partial line on fallback.
+    internal static bool TryPlainLine(InlineBox run, LayoutContext context, float available,
+        string? align, float x, float y, List<PositionedElement>? output, int pageIndex, out float height)
+    {
+        height = 0f;
+        if (run.Text is not { } raw || run.VerticalAlign != "baseline" || run.LinkHref != null || !IsPlainText(run))
+            return false;
+
+        string text = run.TextTransform == "uppercase" ? raw.ToUpperInvariant() : raw;
+        if (text.Contains("counter(", StringComparison.Ordinal)) return false;
+
+        const int maxWords = 8;
+        Span<Range> words = stackalloc Range[maxWords + 1];
+        int count = 1;
+        words[0] = Range.All;
+        if (text.AsSpan().IndexOfAny(WordSeparators) >= 0)
+        {
+            count = text.AsSpan().SplitAny(words, WordSeparators, StringSplitOptions.RemoveEmptyEntries);
+            if (count is 0 or > maxWords) return false;
+        }
+
+        var metrics = context.TextMetrics;
+        float space = count == 1 ? 0f : metrics.GetCharWidth(' ', run.FontFamily, run.FontSize, run.Bold, run.Italic);
+        Span<float> widths = stackalloc float[maxWords];
+        float total = 0f;
+        for (int i = 0; i < count; i++)
+        {
+            widths[i] = MeasureCharacters(run, metrics, text.AsSpan(words[i]));
+            if (i != 0 && (total == 0f || total >= available)) return false;
+            if (i != 0) total += space;
+            total += widths[i];
+            if (i != 0 && total > available) return false;
+        }
+
+        float glyphHeight = metrics.GetLineHeight(run.FontFamily, run.FontSize);
+        height = MathF.Max(0f, glyphHeight) * run.LineHeightFactor;
+        if (output == null) return true;
+
+        float offset = align switch
+        {
+            "right" => available - total,
+            "center" => (available - total) / 2f,
+            _ => 0f
+        };
+        if (height == 0f) y -= glyphHeight / 2f;
+        for (int i = 0; i < count; i++)
+        {
+            output.Add(new PositionedElement
+            {
+                Source = run, RenderedText = text[words[i]], PageIndex = pageIndex,
+                Position = new Rect(x + offset, y, widths[i], glyphHeight)
+            });
+            offset += widths[i] + space;
+        }
+        return true;
+    }
 
     public float Layout(IEnumerable<BoxNode> inlineChildren, LayoutContext context, List<PositionedElement> output, int pageIndex, PositionedPage? page = null)
     {
@@ -49,10 +115,7 @@ internal sealed class InlineLayoutEngine
         {
             int pages = Math.Max(1, context.TotalPages);
             string printed = PaginationEngine.SubstituteCounters(word, pages, pages) ?? word;
-            float width = 0f;
-            foreach (char ch in printed)
-                width += metrics.GetCharWidth(ch, box.FontFamily, box.FontSize, box.Bold, box.Italic);
-            return width;
+            return MeasureCharacters(box, metrics, printed);
         }
 
         // CSS 2.1 §9.5: inline content must be narrowed by any active floats in the same BFC.
@@ -80,29 +143,9 @@ internal sealed class InlineLayoutEngine
         float lineY = context.CurrentY;
         float totalHeight = 0f;
 
-        // A single baseline word needs neither a pending line nor an iterator.
-        // It has no break opportunity even if it overflows the available width.
-        if (inlineChildren is IReadOnlyList<BoxNode> runs && runs is [InlineBox { Text: { } value, VerticalAlign: "baseline", LinkHref: null } single]
-            && IsSingleWord(single))
-        {
-            string word = single.TextTransform == "uppercase" ? value.ToUpperInvariant() : value;
-            float width = MeasureWord(single, word);
-            float offset = context.TextAlign switch
-            {
-                "right" => availWidth - width,
-                "center" => (availWidth - width) / 2f,
-                _ => 0f
-            };
-            float height = SingleLineHeight(single, metrics);
-            float glyphHeight = metrics.GetLineHeight(single.FontFamily, single.FontSize);
-            float y = height == 0f ? lineY - glyphHeight / 2f : lineY;
-            output.Add(new PositionedElement
-            {
-                Source = single, RenderedText = word, PageIndex = pageIndex,
-                Position = new Rect(startX + offset, y, width, glyphHeight)
-            });
+        if (inlineChildren is IReadOnlyList<BoxNode> runs && runs is [InlineBox single]
+            && TryPlainLine(single, context, availWidth, context.TextAlign, startX, lineY, output, pageIndex, out float height))
             return height;
-        }
 
         // A word token: the text to render, its measured width, and the box it belongs to.
         // Height > 0 marks a sized token (data-mr-field placeholder): it takes

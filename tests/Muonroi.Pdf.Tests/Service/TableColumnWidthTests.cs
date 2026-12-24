@@ -29,6 +29,18 @@ public sealed class TableColumnWidthTests
         return InflateStreams(bytes);
     }
 
+    [Fact]
+    public async Task DenseBorderedPagePreservesEveryStrokeAcrossCompressedChunks()
+    {
+        const int rows = 20, columns = 12;
+        var cells = string.Concat(Enumerable.Repeat("<td style='border:1px solid #ff0000'>A</td>", columns));
+        var pdf = await RenderAsync(string.Concat(Enumerable.Repeat($"<tr>{cells}</tr>", rows)), 600);
+        pdf.Length.Should().BeGreaterThan(32768);
+        Regex.Matches(pdf, Red + " RG").Count.Should().Be(rows * columns);
+        Regex.Matches(pdf, " l S").Count.Should().Be(rows * columns * 4);
+        Regex.Matches(pdf, "> Tj").Count.Should().Be(rows * columns);
+    }
+
     [Theory]
     [InlineData("width:80px", 40)]
     [InlineData("", 20)]

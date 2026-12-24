@@ -310,19 +310,19 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             if (compressed.Capacity > 64 * 1024)
                 compressed.Capacity = 4096;
 
-            BuildContentStream(
-                content,
-                page,
-                i,
-                layoutHeightPt,
-                familyToResName,
-                srcToResName,
-                cpToNewGidMap,
-                gradientResNames,
-                radialEllipseCms,
-                extGStateByKey,
-                structTree);
-            byte[] compressedContent = CompressPage(content, zoom, compressed);
+            using (var zlib = new ZLibStream(compressed, CompressionLevel.Optimal, leaveOpen: true))
+            {
+                bool scale = !PageZoom.IsIdentity(zoom);
+                if (scale)
+                {
+                    string z = zoom.ToString("F4", CultureInfo.InvariantCulture);
+                    zlib.Write(Encoding.ASCII.GetBytes($"q\n{z} 0 0 {z} 0 0 cm\n"));
+                }
+                BuildContentStream(content, zlib, page, i, layoutHeightPt, familyToResName,
+                    srcToResName, cpToNewGidMap, gradientResNames, radialEllipseCms, extGStateByKey, structTree);
+                if (scale) zlib.Write("\nQ\n"u8);
+            }
+            byte[] compressedContent = compressed.ToArray();
             byte[] contentPayload = encryptor is not null
                 ? encryptor.EncryptData(compressedContent, contentObjIds[i])
                 : compressedContent;
@@ -1405,8 +1405,36 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         sb.Append(m.F.ToString("F4", CultureInfo.InvariantCulture)); sb.AppendLine(" cm");
     }
 
+    // Each coordinate can occur four times. Format once per cell, preserving the
+    // original F4 rounding and stroke order. Even -float.MaxValue fits in 46 chars.
+    private static void AppendCellEdges(StringBuilder sb, float x1, float x2, float y1, float y2,
+        bool top, bool bottom, bool left, bool right)
+    {
+        static ReadOnlySpan<char> Coordinate(float value, Span<char> buffer)
+        {
+            if (!value.TryFormat(buffer, out int count, "F4", CultureInfo.InvariantCulture))
+                throw new InvalidOperationException("PDF cell coordinate exceeds the formatting buffer.");
+            return buffer[..count];
+        }
+
+        static void Stroke(StringBuilder output, ReadOnlySpan<char> x, ReadOnlySpan<char> y,
+            ReadOnlySpan<char> endX, ReadOnlySpan<char> endY) =>
+            output.Append(x).Append(' ').Append(y).Append(" m ")
+                .Append(endX).Append(' ').Append(endY).AppendLine(" l S");
+
+        var l = Coordinate(x1, stackalloc char[48]);
+        var r = Coordinate(x2, stackalloc char[48]);
+        var t = Coordinate(y1, stackalloc char[48]);
+        var b = Coordinate(y2, stackalloc char[48]);
+        if (top) Stroke(sb, l, t, r, t);
+        if (bottom) Stroke(sb, l, b, r, b);
+        if (left) Stroke(sb, l, b, l, t);
+        if (right) Stroke(sb, r, b, r, t);
+    }
+
     private static void BuildContentStream(
         StringBuilder sb,
+        ZLibStream zlib,
         PositionedPage page,
         int pageIndex,
         float pageHeightPt,
@@ -1489,6 +1517,17 @@ internal sealed class OwnedPdfWriter : IPdfWriter
 
         foreach (PositionedElement el in orderedElements)
         {
+            // Drain at complete element boundaries so CRLF pairs stay together.
+            // Keep a single compression stream and graphics state for the whole page.
+            if (sb.Length >= 16 * 1024)
+            {
+                WriteCommands(sb, zlib);
+                if (sb.Capacity > 32 * 1024)
+                    sb = new StringBuilder(4096);
+                else
+                    sb.Clear();
+            }
+
             // CSS box-shadow (outer shadows drawn behind box background)
             if (el.Source?.BoxShadows is { Count: > 0 } boxShadows)
             {
@@ -1882,39 +1921,10 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                     if (lw <= 0f) lw = 0.75f;
 
                     sb.AppendLine("q");
-                    sb.Append(cellR.ToString("F4", CultureInfo.InvariantCulture)); sb.Append(' ');
-                    sb.Append(cellG.ToString("F4", CultureInfo.InvariantCulture)); sb.Append(' ');
-                    sb.Append(cellB.ToString("F4", CultureInfo.InvariantCulture)); sb.AppendLine(" RG"); // stroke color
-                    sb.Append(lw.ToString("F4", CultureInfo.InvariantCulture)); sb.AppendLine(" w");
-
-                    if (drawTop)
-                    {
-                        sb.Append(cellX.ToString("F4", CultureInfo.InvariantCulture)); sb.Append(' ');
-                        sb.Append(pdfTop.ToString("F4", CultureInfo.InvariantCulture)); sb.Append(" m ");
-                        sb.Append((cellX + cellW).ToString("F4", CultureInfo.InvariantCulture)); sb.Append(' ');
-                        sb.Append(pdfTop.ToString("F4", CultureInfo.InvariantCulture)); sb.AppendLine(" l S");
-                    }
-                    if (drawBottom)
-                    {
-                        sb.Append(cellX.ToString("F4", CultureInfo.InvariantCulture)); sb.Append(' ');
-                        sb.Append(pdfBottom.ToString("F4", CultureInfo.InvariantCulture)); sb.Append(" m ");
-                        sb.Append((cellX + cellW).ToString("F4", CultureInfo.InvariantCulture)); sb.Append(' ');
-                        sb.Append(pdfBottom.ToString("F4", CultureInfo.InvariantCulture)); sb.AppendLine(" l S");
-                    }
-                    if (drawLeft)
-                    {
-                        sb.Append(cellX.ToString("F4", CultureInfo.InvariantCulture)); sb.Append(' ');
-                        sb.Append(pdfBottom.ToString("F4", CultureInfo.InvariantCulture)); sb.Append(" m ");
-                        sb.Append(cellX.ToString("F4", CultureInfo.InvariantCulture)); sb.Append(' ');
-                        sb.Append(pdfTop.ToString("F4", CultureInfo.InvariantCulture)); sb.AppendLine(" l S");
-                    }
-                    if (drawRight)
-                    {
-                        sb.Append((cellX + cellW).ToString("F4", CultureInfo.InvariantCulture)); sb.Append(' ');
-                        sb.Append(pdfBottom.ToString("F4", CultureInfo.InvariantCulture)); sb.Append(" m ");
-                        sb.Append((cellX + cellW).ToString("F4", CultureInfo.InvariantCulture)); sb.Append(' ');
-                        sb.Append(pdfTop.ToString("F4", CultureInfo.InvariantCulture)); sb.AppendLine(" l S");
-                    }
+                    sb.Append(CultureInfo.InvariantCulture, $"{cellR:F4} {cellG:F4} {cellB:F4} RG").AppendLine();
+                    sb.Append(CultureInfo.InvariantCulture, $"{lw:F4} w").AppendLine();
+                    AppendCellEdges(sb, cellX, cellX + cellW, pdfTop, pdfBottom,
+                        drawTop, drawBottom, drawLeft, drawRight);
 
                     sb.AppendLine("Q");
                     sb.AppendLine("BT");
@@ -1953,21 +1963,12 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 currentSize = inline.FontSize;
 
                 string resName = familyToResName.TryGetValue(currentFamily, out string? rn) ? rn : "F0";
-                sb.Append('/');
-                sb.Append(resName);
-                sb.Append(' ');
-                sb.Append(currentSize.ToString("F2", CultureInfo.InvariantCulture));
-                sb.AppendLine(" Tf");
+                sb.Append(CultureInfo.InvariantCulture, $"/{resName} {currentSize:F2} Tf").AppendLine();
             }
 
             // Color
             (float r, float g, float b) = ParseColor(inline.Color);
-            sb.Append(r.ToString("F4", CultureInfo.InvariantCulture));
-            sb.Append(' ');
-            sb.Append(g.ToString("F4", CultureInfo.InvariantCulture));
-            sb.Append(' ');
-            sb.Append(b.ToString("F4", CultureInfo.InvariantCulture));
-            sb.AppendLine(" rg");
+            sb.Append(CultureInfo.InvariantCulture, $"{r:F4} {g:F4} {b:F4} rg").AppendLine();
 
             // Synthetic bold: set stroke color = fill color and stroke width scaled to font size.
             // Only applied when font size >= 8pt to avoid noisy artifacts at tiny sizes.
@@ -2101,6 +2102,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         }
 
         sb.AppendLine("ET");
+        WriteCommands(sb, zlib);
     }
 
     // ── helper: FlateDecode compression ───────────────────────────────────────
@@ -2456,34 +2458,20 @@ internal sealed class OwnedPdfWriter : IPdfWriter
 
     // ── helper: page dimensions ───────────────────────────────────────────────
 
-    // Scales a whole page content stream: q zoom 0 0 zoom 0 0 cm ... Q.
-    private static byte[] CompressPage(StringBuilder content, float zoom, MemoryStream output)
+    private static void WriteCommands(StringBuilder content, ZLibStream zlib)
     {
-        // Feed the compressor directly, without allocating a full-page string,
-        // ASCII array or scaled copy. Normalize line endings across chunk boundaries.
-        using (var zlib = new ZLibStream(output, CompressionLevel.Optimal, leaveOpen: true))
+        Span<byte> buffer = stackalloc byte[4096];
+        foreach (var chunk in content.Replace("\r\n", "\n").GetChunks())
         {
-            bool scale = !PageZoom.IsIdentity(zoom);
-            if (scale)
+            var remaining = chunk.Span;
+            while (!remaining.IsEmpty)
             {
-                string z = zoom.ToString("F4", CultureInfo.InvariantCulture);
-                zlib.Write(Encoding.ASCII.GetBytes($"q\n{z} 0 0 {z} 0 0 cm\n"));
+                int take = Math.Min(remaining.Length, buffer.Length);
+                int bytes = Encoding.ASCII.GetBytes(remaining[..take], buffer);
+                zlib.Write(buffer[..bytes]);
+                remaining = remaining[take..];
             }
-            Span<byte> buffer = stackalloc byte[4096];
-            foreach (var chunk in content.Replace("\r\n", "\n").GetChunks())
-            {
-                var remaining = chunk.Span;
-                while (!remaining.IsEmpty)
-                {
-                    int take = Math.Min(remaining.Length, buffer.Length);
-                    int bytes = Encoding.ASCII.GetBytes(remaining[..take], buffer);
-                    zlib.Write(buffer[..bytes]);
-                    remaining = remaining[take..];
-                }
-            }
-            if (scale) zlib.Write("\nQ\n"u8);
         }
-        return output.ToArray();
     }
 
     private static (float Width, float Height) GetPageDimensions(PdfRenderOptions options)

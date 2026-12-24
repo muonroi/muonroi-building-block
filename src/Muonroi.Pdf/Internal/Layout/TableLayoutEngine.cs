@@ -221,6 +221,16 @@ internal sealed class TableLayoutEngine
             _ => 0f  // "top" is default
         };
         float cellContentOriginX = cellX + cell.PaddingLeft + cell.BorderLeft;
+        output.Add(new PositionedElement
+        {
+            Position = new Rect(cellX, cellY, cellWidth, cellHeight),
+            Source = cell,
+            PageIndex = pageIndex
+        });
+        if (cellContentOriginX > 0f && TryCellLine(cell, cellWidth, context, cellContentOriginX,
+                cellY + vAlignOffset, output, pageIndex, out _))
+            return;
+
         // Block layout applies the cell padding and border to this origin.
         var cellCtx = CellContext(context, cellWidth, cellY + vAlignOffset,
             cell: cell, cellOriginX: cellContentOriginX, cellHeight: cellHeight,
@@ -228,12 +238,6 @@ internal sealed class TableLayoutEngine
         // A static cell does not intercept absolute descendants of a positioned table.
         if (positionedTable.HasValue && cell.Position is not ("relative" or "absolute"))
             cellCtx.ContainingBlockRect = positionedTable;
-        output.Add(new PositionedElement
-        {
-            Position = new Rect(cellX, cellY, cellWidth, cellHeight),
-            Source = cell,
-            PageIndex = pageIndex
-        });
         var savedWidthRaw = cell.WidthRaw;
         float savedWidth = cell.Width;
         cell.Width = cellWidth;
@@ -314,20 +318,42 @@ internal sealed class TableLayoutEngine
         Close(0, tableEndY, inclusive: false);
     }
 
+    // Cells establish their own formatting context. A plain line needs no child
+    // contexts or float lists. Leave width constraints and wrapping to block layout.
+    private static bool TryCellLine(TableCellBox cell, float width, LayoutContext context, float x, float y,
+        List<PositionedElement>? output, int pageIndex, out float height)
+    {
+        height = 0f;
+        if (width <= 0f || cell.MinWidth >= 0f || cell.MaxWidth >= 0f ||
+            cell.Children is not [InlineBox { ClearValue: null } run]) return false;
+
+        float available = width - cell.PaddingLeft - cell.PaddingRight - cell.BorderLeft - cell.BorderRight;
+        // Match AvailableWidthAtY even when a fractional origin changes rounding.
+        float origin = x > 0f ? x : context.PageMarginLeftPt;
+        float bandWidth = (origin + available) - origin;
+        return InlineLayoutEngine.TryPlainLine(run, context, bandWidth > 0f ? bandWidth : available,
+            cell.TextAlign ?? context.TextAlign, origin, y + cell.PaddingTop + cell.BorderTop,
+            output, pageIndex, out height);
+    }
+
     // Measure cell content height without emitting output.
     // cellOriginX is 0 for measurement passes (X doesn't affect height calculation).
     private float MeasureCell(TableCellBox cell, float cellWidth, LayoutContext ctx, bool naturalHeight = false)
     {
+        float line;
         if (cell.Children is [InlineBox run] && InlineLayoutEngine.IsSingleWord(run))
-        {
-            // Match BlockLayoutEngine's continuous-coordinate arithmetic, including
-            // rounding far down the document. Only the measuring pass skips emission.
-            float y = ctx.CurrentY + cell.PaddingTop + cell.BorderTop;
-            float line = InlineLayoutEngine.SingleLineHeight(run, ctx.TextMetrics);
-            float height = !naturalHeight && cell.Height > 0f ? cell.Height : (y + line) - y;
-            return height + cell.PaddingTop + cell.PaddingBottom + cell.BorderTop + cell.BorderBottom;
-        }
+            line = InlineLayoutEngine.SingleLineHeight(run, ctx.TextMetrics);
+        else if (!TryCellLine(cell, cellWidth, ctx, 0f, ctx.CurrentY, null, 0, out line))
+            return MeasureBlock(cell, cellWidth, ctx, naturalHeight);
 
+        // Match block layout rounding even at large continuous Y offsets.
+        float y = ctx.CurrentY + cell.PaddingTop + cell.BorderTop;
+        float height = !naturalHeight && cell.Height > 0f ? cell.Height : (y + line) - y;
+        return height + cell.PaddingTop + cell.PaddingBottom + cell.BorderTop + cell.BorderBottom;
+    }
+
+    private float MeasureBlock(TableCellBox cell, float cellWidth, LayoutContext ctx, bool naturalHeight)
+    {
         var mc = CellContext(ctx, cellWidth, ctx.CurrentY, cell: cell, cellOriginX: 0f);
         // G23b: prevent double-application of WidthRaw % inside BlockLayoutEngine.
         // Column solver has already resolved cell.Width from WidthRaw; clear WidthRaw
