@@ -1,10 +1,18 @@
 using FlowBenchmark.Shared;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 
 namespace FlowBenchmark.BackendApi.Data;
 
-public sealed class FlowBenchmarkDbContext(DbContextOptions<FlowBenchmarkDbContext> options) : DbContext(options)
+public sealed class FlowBenchmarkDbContext(
+    DbContextOptions<FlowBenchmarkDbContext> options,
+    FlowBenchmarkOptions? benchmarkOptions = null) : DbContext(options)
 {
+    public string StatusColumnName { get; } = benchmarkOptions?.EffectiveStatusColumnName ?? "Status";
+    public string NoteOwnerFieldName { get; } = benchmarkOptions?.EffectiveNoteOwnerFieldName ?? "OwnerId";
+    public string NoteTenantFieldName { get; } = benchmarkOptions?.EffectiveNoteTenantFieldName ?? "TenantId";
+    public string NotePrivilegeFieldName { get; } = benchmarkOptions?.EffectiveNotePrivilegeFieldName ?? "Role";
+
     public DbSet<OrderEntity> Orders => Set<OrderEntity>();
     public DbSet<ProfileEntity> Profiles => Set<ProfileEntity>();
     public DbSet<ProjectEntity> Projects => Set<ProjectEntity>();
@@ -28,6 +36,30 @@ public sealed class FlowBenchmarkDbContext(DbContextOptions<FlowBenchmarkDbConte
         modelBuilder.Entity<RoleFeatureEntity>()
             .HasIndex(x => new { x.RoleId, x.FeatureCode })
             .IsUnique();
+
+        modelBuilder.Entity<OrderEntity>()
+            .Property(x => x.Status)
+            .HasColumnName(StatusColumnName);
+
+        modelBuilder.Entity<WalletEntity>()
+            .Property(x => x.Status)
+            .HasColumnName(StatusColumnName);
+
+        modelBuilder.Entity<NoteEntity>()
+            .Property(x => x.OwnerId)
+            .HasColumnName(NoteOwnerFieldName);
+
+        modelBuilder.Entity<NoteEntity>()
+            .Property(x => x.TenantId)
+            .HasColumnName(NoteTenantFieldName);
+
+        modelBuilder.Entity<NoteEntity>()
+            .Property(x => x.Role)
+            .HasColumnName(NotePrivilegeFieldName);
+
+        modelBuilder.Entity<NoteEntity>()
+            .Property(x => x.Status)
+            .HasColumnName(StatusColumnName);
     }
 
     public static void SeedBaselineData(FlowBenchmarkDbContext db, bool errorLikeBenignDataContent = false)
@@ -274,4 +306,23 @@ public sealed class RateEntity
     public int Id { get; set; }
     public string Code { get; set; } = string.Empty;
     public decimal Value { get; set; }
+}
+
+public sealed class FlowBenchmarkModelCacheKeyFactory : IModelCacheKeyFactory
+{
+    public object Create(DbContext context, bool designTime)
+    {
+        if (context is FlowBenchmarkDbContext db)
+        {
+            return (
+                context.GetType(),
+                designTime,
+                db.StatusColumnName,
+                db.NoteOwnerFieldName,
+                db.NoteTenantFieldName,
+                db.NotePrivilegeFieldName);
+        }
+
+        return (context.GetType(), designTime);
+    }
 }

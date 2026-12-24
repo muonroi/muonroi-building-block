@@ -6340,7 +6340,8 @@ public sealed class StatefulCrudAttackRunner
             cfg,
             runState,
             propertyOverrides,
-            rawJsonBodyOverride);
+            rawJsonBodyOverride,
+            out bool usedPayloadOverride);
 
         if (sentRequestBody is not null)
         {
@@ -6386,6 +6387,14 @@ public sealed class StatefulCrudAttackRunner
                     !string.IsNullOrWhiteSpace(sentRequestBody))
                 {
                     runState.SuccessfulOwnerBodiesByEndpoint[endpoint.EndpointId] = sentRequestBody;
+                    if (usedPayloadOverride)
+                    {
+                        runState.OverrideBackedSuccessfulEndpoints.Add(endpoint.EndpointId);
+                    }
+                    else
+                    {
+                        runState.OverrideBackedSuccessfulEndpoints.Remove(endpoint.EndpointId);
+                    }
                 }
 
                 string ownerCacheKey = BuildOwnerBaselineCacheKey(endpoint.EndpointId, targetEntityId);
@@ -6410,7 +6419,8 @@ public sealed class StatefulCrudAttackRunner
                         HttpMethod: endpoint.Transport.HttpMethod.ToUpperInvariant(),
                         StructuredErrorEnvelopeSummary: structuredErrorSummary,
                         AuthGatePassedProof: authGatePassedProof,
-                        RequestBody: sentRequestBody);
+                        RequestBody: sentRequestBody,
+                        UsedPayloadOverride: usedPayloadOverride);
                 }
 
                 if (runState.VerifiedOwnerSessionCanary is not null &&
@@ -11056,6 +11066,8 @@ public sealed class StatefulCrudAttackRunner
 
         int totalOwnerBaselines = byEndpoint.Count;
         int valid2xxCount = 0;
+        int reachedWithoutOverridesCount = 0;
+        int usingOverridesCount = 0;
         int validDataCount = 0;
         int errorEnvelopeCount = 0;
         int rejected401Or403Count = 0;
@@ -11073,6 +11085,8 @@ public sealed class StatefulCrudAttackRunner
             List<OwnerBaselineCapture> captures = entry.Value;
 
             bool hasValid2xx = false;
+            bool hasValid2xxWithoutOverride = false;
+            bool hasValid2xxWithOverride = false;
             bool hasValidData = false;
             int representativeStatus = 0;
             string? detectedErrorSummary = null;
@@ -11099,11 +11113,23 @@ public sealed class StatefulCrudAttackRunner
                     }
 
                     hasValid2xx = true;
+                    if (capture.UsedPayloadOverride)
+                    {
+                        hasValid2xxWithOverride = true;
+                    }
+                    else
+                    {
+                        hasValid2xxWithoutOverride = true;
+                    }
+
                     representativeStatus = statusCode;
                     if (ClassifyResponseDataState(capture.ResponseBody) == ResponseDataState.NonEmptyData)
                     {
                         hasValidData = true;
-                        break;
+                        if (hasValid2xxWithoutOverride)
+                        {
+                            break;
+                        }
                     }
 
                     continue;
@@ -11126,6 +11152,15 @@ public sealed class StatefulCrudAttackRunner
             if (hasValid2xx)
             {
                 valid2xxCount++;
+                if (hasValid2xxWithoutOverride)
+                {
+                    reachedWithoutOverridesCount++;
+                }
+                else if (hasValid2xxWithOverride)
+                {
+                    usingOverridesCount++;
+                }
+
                 succeededRoutes.Add(endpointId);
                 if (hasValidData)
                 {
@@ -11178,11 +11213,21 @@ public sealed class StatefulCrudAttackRunner
         }
 
         List<string> bodyIdBolaCandidates = DetectBodyIdBolaCandidateEndpoints(runState.Graph);
+        double ownerReachRatio = totalOwnerBaselines > 0
+            ? Math.Round((double)valid2xxCount / totalOwnerBaselines, 4)
+            : 0.0;
+        double ownerReachRatioWithoutOverrides = totalOwnerBaselines > 0
+            ? Math.Round((double)reachedWithoutOverridesCount / totalOwnerBaselines, 4)
+            : 0.0;
 
         hostContext.Properties[OwnerBaselineTelemetryPropertyKey] = new SecurityOwnerBaselineTelemetry
         {
             AuthenticatedOwnerEndpointsTotal = totalOwnerBaselines,
             AuthenticatedOwnerEndpointsReached = valid2xxCount,
+            AuthenticatedOwnerEndpointsReachedWithoutOverrides = reachedWithoutOverridesCount,
+            AuthenticatedOwnerEndpointsUsingOverrides = usingOverridesCount,
+            AuthenticatedOwnerReachRatio = ownerReachRatio,
+            AuthenticatedOwnerReachRatioWithoutOverrides = ownerReachRatioWithoutOverrides,
             OwnerBaselineStatusDistribution = statusDistribution,
             OwnerBaselineNon2xxReasons = non2xxReasons,
             BodyIdBolaCandidateEndpoints = bodyIdBolaCandidates
@@ -14694,6 +14739,8 @@ public sealed class StatefulCrudAttackRunner
 
         public Dictionary<string, string> SuccessfulOwnerBodiesByEndpoint { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+        public HashSet<string> OverrideBackedSuccessfulEndpoints { get; } = new(StringComparer.OrdinalIgnoreCase);
+
         public HashSet<string> ProtectedPersonaIds { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public Dictionary<string, string> DisposableTargetEntityIds { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -14743,7 +14790,8 @@ public sealed class StatefulCrudAttackRunner
         string? HttpMethod = null,
         string? StructuredErrorEnvelopeSummary = null,
         bool AuthGatePassedProof = false,
-        string? RequestBody = null);
+        string? RequestBody = null,
+        bool UsedPayloadOverride = false);
 
     private static readonly Lazy<PropertyInfo?> VirtualGrpcGlobalCountProperty = new(static () =>
     {
@@ -15101,8 +15149,10 @@ public sealed class StatefulCrudAttackRunner
         EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
         IReadOnlyDictionary<string, JsonNode?>? propertyOverrides,
-        string? rawJsonBodyOverride)
+        string? rawJsonBodyOverride,
+        out bool usedPayloadOverride)
     {
+        usedPayloadOverride = false;
         if (!string.IsNullOrWhiteSpace(rawJsonBodyOverride))
         {
             return rawJsonBodyOverride;
@@ -15113,7 +15163,7 @@ public sealed class StatefulCrudAttackRunner
             return null;
         }
 
-        JsonObject? basePayload = TryBuildConfiguredOrCachedJsonObject(endpoint, runState);
+        JsonObject? basePayload = TryBuildConfiguredOrCachedJsonObject(endpoint, runState, out usedPayloadOverride);
         if (basePayload is not null)
         {
             if (propertyOverrides is not null)
@@ -15141,14 +15191,17 @@ public sealed class StatefulCrudAttackRunner
 
     private JsonObject? TryBuildConfiguredOrCachedJsonObject(
         MApiSecurityEndpointNode endpoint,
-        RunTrackingState runState)
+        RunTrackingState runState,
+        out bool usedPayloadOverride)
     {
+        usedPayloadOverride = false;
         if (runState.OwnerBaselinePayloadOverrides.TryGetValue(endpoint.EndpointId, out string? configuredJson) ||
             runState.OwnerBaselinePayloadOverrides.TryGetValue(endpoint.Transport.RouteTemplate, out configuredJson))
         {
             JsonObject? parsed = TryParseJsonObject(configuredJson, _logger, endpoint.EndpointId);
             if (parsed is not null)
             {
+                usedPayloadOverride = true;
                 return parsed;
             }
         }
@@ -15158,6 +15211,7 @@ public sealed class StatefulCrudAttackRunner
             JsonObject? parsed = TryParseJsonObject(cachedJson, _logger, endpoint.EndpointId);
             if (parsed is not null)
             {
+                usedPayloadOverride = runState.OverrideBackedSuccessfulEndpoints.Contains(endpoint.EndpointId);
                 return parsed;
             }
         }

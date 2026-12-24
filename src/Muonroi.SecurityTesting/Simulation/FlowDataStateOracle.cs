@@ -567,7 +567,9 @@ public static class FlowDataStateOracle
 
         if (!attackSucceeded)
         {
-            if (isExplicitAuthRejection || ownerControlSucceeded)
+            bool isHttpStatusAuthRejection = isExplicitAuthRejection
+                && !string.Equals(authRejectionInferenceSource, SecurityFlowInferenceSources.Keyword, StringComparison.OrdinalIgnoreCase);
+            if (isHttpStatusAuthRejection || ownerControlSucceeded)
             {
                 string passReason = isExplicitAuthRejection
                     ? "ExplicitAuthOrOwnershipDenial"
@@ -584,7 +586,7 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.Info,
                     Reason: passReason,
                     Evidence:
-                        $"Law=Law1; AttackSucceeded=False; IsExplicitAuthRejection={isExplicitAuthRejection}; OwnerControlSucceeded={ownerControlSucceeded}; CanObserveDb={delta.CanObserveDb}; ObservationSource={delta.ObservationSource}{reasonSuffix}; InferenceSource={passSource}",
+                        $"Law=Law1; AttackSucceeded=False; IsExplicitAuthRejection={isExplicitAuthRejection}; IsHttpStatusAuthRejection={isHttpStatusAuthRejection}; OwnerControlSucceeded={ownerControlSucceeded}; CanObserveDb={delta.CanObserveDb}; ObservationSource={delta.ObservationSource}{reasonSuffix}; InferenceSource={passSource}",
                     InferenceSource: passSource);
             }
 
@@ -594,7 +596,7 @@ public static class FlowDataStateOracle
                 RecommendedSeverity: MSecuritySeverity.Info,
                 Reason: "OwnerControlFailed",
                 Evidence:
-                    $"Law=Law1; AttackSucceeded=False; IsExplicitAuthRejection=False; OwnerControlSucceeded=False; RejectionReason={rejectionReason ?? "unknown"}; CanObserveDb={delta.CanObserveDb}; ObservationSource={delta.ObservationSource}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    $"Law=Law1; AttackSucceeded=False; IsExplicitAuthRejection={isExplicitAuthRejection}; IsHttpStatusAuthRejection=False; OwnerControlSucceeded=False; RejectionReason={rejectionReason ?? "unknown"}; CanObserveDb={delta.CanObserveDb}; ObservationSource={delta.ObservationSource}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                 InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
         }
 
@@ -663,7 +665,9 @@ public static class FlowDataStateOracle
     {
         if (!attackSucceeded)
         {
-            if (isExplicitAuthRejection || ownerControlSucceeded)
+            bool isHttpStatusAuthRejection = isExplicitAuthRejection
+                && !string.Equals(authRejectionInferenceSource, SecurityFlowInferenceSources.Keyword, StringComparison.OrdinalIgnoreCase);
+            if (isHttpStatusAuthRejection || ownerControlSucceeded)
             {
                 string passReason = isExplicitAuthRejection
                     ? "ExplicitAuthOrOwnershipDenial"
@@ -680,7 +684,7 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.Info,
                     Reason: passReason,
                     Evidence:
-                        $"Law=Law2; AttackSucceeded=False; IsExplicitAuthRejection={isExplicitAuthRejection}; OwnerControlSucceeded={ownerControlSucceeded}; TargetEntityId={targetEntityId ?? "none"}{reasonSuffix}; InferenceSource={passSource}",
+                        $"Law=Law2; AttackSucceeded=False; IsExplicitAuthRejection={isExplicitAuthRejection}; IsHttpStatusAuthRejection={isHttpStatusAuthRejection}; OwnerControlSucceeded={ownerControlSucceeded}; TargetEntityId={targetEntityId ?? "none"}{reasonSuffix}; InferenceSource={passSource}",
                     InferenceSource: passSource);
             }
 
@@ -690,7 +694,7 @@ public static class FlowDataStateOracle
                 RecommendedSeverity: MSecuritySeverity.Info,
                 Reason: "OwnerControlFailed",
                 Evidence:
-                    $"Law=Law2; AttackSucceeded=False; IsExplicitAuthRejection=False; OwnerControlSucceeded=False; RejectionReason={rejectionReason ?? "unknown"}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    $"Law=Law2; AttackSucceeded=False; IsExplicitAuthRejection={isExplicitAuthRejection}; IsHttpStatusAuthRejection=False; OwnerControlSucceeded=False; RejectionReason={rejectionReason ?? "unknown"}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                 InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
         }
 
@@ -707,28 +711,6 @@ public static class FlowDataStateOracle
 
         if (ResponseEnvelopeInspector.TryDetectStructuredErrorEnvelope(attackerResponseBody, out string? envelopeSummary))
         {
-            if (ContainsExplicitAuthOrOwnershipDenial(attackerResponseBody))
-            {
-                return new FlowLawEvaluationResult(
-                    LawId: "Law2",
-                    Verdict: "Pass",
-                    RecommendedSeverity: MSecuritySeverity.Info,
-                    Reason: "ExplicitAuthOrOwnershipDenial",
-                    Evidence: $"Law=Law2; ErrorEnvelope={envelopeSummary}; ExplicitDenial=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.Keyword}",
-                    InferenceSource: SecurityFlowInferenceSources.Keyword);
-            }
-
-            if (ContainsEntityNotFoundMarker(attackerResponseBody))
-            {
-                return new FlowLawEvaluationResult(
-                    LawId: "Law2",
-                    Verdict: "Pass",
-                    RecommendedSeverity: MSecuritySeverity.Info,
-                    Reason: "EntityNotFoundMarker",
-                    Evidence: $"Law=Law2; ErrorEnvelope={envelopeSummary}; NotFoundMarker=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.Keyword}",
-                    InferenceSource: SecurityFlowInferenceSources.Keyword);
-            }
-
             if (!ownerControlSucceeded)
             {
                 return new FlowLawEvaluationResult(
@@ -741,34 +723,80 @@ public static class FlowDataStateOracle
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 
+            if (ContainsExplicitAuthOrOwnershipDenial(attackerResponseBody))
+            {
+                return new FlowLawEvaluationResult(
+                    LawId: "Law2",
+                    Verdict: "Pass",
+                    RecommendedSeverity: MSecuritySeverity.Info,
+                    Reason: "ExplicitAuthOrOwnershipDenial",
+                    Evidence: $"Law=Law2; ErrorEnvelope={envelopeSummary}; ExplicitDenial=True; OwnerControlSucceeded=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.Keyword}",
+                    InferenceSource: SecurityFlowInferenceSources.Keyword);
+            }
+
+            if (ContainsEntityNotFoundMarker(attackerResponseBody))
+            {
+                return new FlowLawEvaluationResult(
+                    LawId: "Law2",
+                    Verdict: "Pass",
+                    RecommendedSeverity: MSecuritySeverity.Info,
+                    Reason: "EntityNotFoundMarker",
+                    Evidence: $"Law=Law2; ErrorEnvelope={envelopeSummary}; NotFoundMarker=True; OwnerControlSucceeded=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.Keyword}",
+                    InferenceSource: SecurityFlowInferenceSources.Keyword);
+            }
+
             return new FlowLawEvaluationResult(
                 LawId: "Law2",
                 Verdict: "Pass",
                 RecommendedSeverity: MSecuritySeverity.Info,
                 Reason: "StructuredErrorEnvelope",
-                Evidence: $"Law=Law2; ErrorEnvelope={envelopeSummary}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                Evidence: $"Law=Law2; ErrorEnvelope={envelopeSummary}; OwnerControlSucceeded=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                 InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
         }
 
         if (ContainsExplicitAuthOrOwnershipDenial(attackerResponseBody))
         {
+            if (!ownerControlSucceeded)
+            {
+                return new FlowLawEvaluationResult(
+                    LawId: "Law2",
+                    Verdict: "NotEvaluated",
+                    RecommendedSeverity: MSecuritySeverity.Info,
+                    Reason: "OwnerControlFailed",
+                    Evidence:
+                        $"Law=Law2; ExplicitDenial=True; IsHttpStatusAuthRejection=False; OwnerControlSucceeded=False; RejectionReason={rejectionReason ?? "unknown"}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+            }
+
             return new FlowLawEvaluationResult(
                 LawId: "Law2",
                 Verdict: "Pass",
                 RecommendedSeverity: MSecuritySeverity.Info,
                 Reason: "ExplicitAuthOrOwnershipDenial",
-                Evidence: $"Law=Law2; ExplicitDenial=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.Keyword}",
+                Evidence: $"Law=Law2; ExplicitDenial=True; OwnerControlSucceeded=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.Keyword}",
                 InferenceSource: SecurityFlowInferenceSources.Keyword);
         }
 
         if (ContainsEntityNotFoundMarker(attackerResponseBody))
         {
+            if (!ownerControlSucceeded)
+            {
+                return new FlowLawEvaluationResult(
+                    LawId: "Law2",
+                    Verdict: "NotEvaluated",
+                    RecommendedSeverity: MSecuritySeverity.Info,
+                    Reason: "OwnerControlFailed",
+                    Evidence:
+                        $"Law=Law2; NotFoundMarker=True; IsHttpStatusAuthRejection=False; OwnerControlSucceeded=False; RejectionReason={rejectionReason ?? "unknown"}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+            }
+
             return new FlowLawEvaluationResult(
                 LawId: "Law2",
                 Verdict: "Pass",
                 RecommendedSeverity: MSecuritySeverity.Info,
                 Reason: "EntityNotFoundMarker",
-                Evidence: $"Law=Law2; NotFoundMarker=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.Keyword}",
+                Evidence: $"Law=Law2; NotFoundMarker=True; OwnerControlSucceeded=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.Keyword}",
                 InferenceSource: SecurityFlowInferenceSources.Keyword);
         }
 
@@ -931,7 +959,9 @@ public static class FlowDataStateOracle
 
         if (!grantSucceeded)
         {
-            if (isExplicitAuthRejection || ownerControlSucceeded)
+            bool isHttpStatusAuthRejection = isExplicitAuthRejection
+                && !string.Equals(authRejectionInferenceSource, SecurityFlowInferenceSources.Keyword, StringComparison.OrdinalIgnoreCase);
+            if (isHttpStatusAuthRejection || ownerControlSucceeded)
             {
                 string passReason = isExplicitAuthRejection
                     ? "ExplicitAuthOrOwnershipDenial"
@@ -948,7 +978,7 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.Info,
                     Reason: passReason,
                     Evidence:
-                        $"Law=Law3; BaselineWas403=True; GrantSucceeded=False; PostGrantAllowed={postGrantAllowed}; IsExplicitAuthRejection={isExplicitAuthRejection}; OwnerControlSucceeded={ownerControlSucceeded}; CanObserveDb={grantDelta.CanObserveDb}{reasonSuffix}; InferenceSource={passSource}",
+                        $"Law=Law3; BaselineWas403=True; GrantSucceeded=False; PostGrantAllowed={postGrantAllowed}; IsExplicitAuthRejection={isExplicitAuthRejection}; IsHttpStatusAuthRejection={isHttpStatusAuthRejection}; OwnerControlSucceeded={ownerControlSucceeded}; CanObserveDb={grantDelta.CanObserveDb}{reasonSuffix}; InferenceSource={passSource}",
                     InferenceSource: passSource);
             }
 
@@ -958,7 +988,7 @@ public static class FlowDataStateOracle
                 RecommendedSeverity: MSecuritySeverity.Info,
                 Reason: "OwnerControlFailed",
                 Evidence:
-                    $"Law=Law3; BaselineWas403=True; GrantSucceeded=False; IsExplicitAuthRejection=False; OwnerControlSucceeded=False; RejectionReason={rejectionReason ?? "unknown"}; CanObserveDb={grantDelta.CanObserveDb}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    $"Law=Law3; BaselineWas403=True; GrantSucceeded=False; IsExplicitAuthRejection={isExplicitAuthRejection}; IsHttpStatusAuthRejection=False; OwnerControlSucceeded=False; RejectionReason={rejectionReason ?? "unknown"}; CanObserveDb={grantDelta.CanObserveDb}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                 InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
         }
 
@@ -1044,7 +1074,9 @@ public static class FlowDataStateOracle
 
         if (!postTransitionAttackSucceeded)
         {
-            if (isExplicitAuthRejection || ownerControlSucceeded)
+            bool isHttpStatusAuthRejection = isExplicitAuthRejection
+                && !string.Equals(authRejectionInferenceSource, SecurityFlowInferenceSources.Keyword, StringComparison.OrdinalIgnoreCase);
+            if (isHttpStatusAuthRejection || ownerControlSucceeded)
             {
                 string passReason = isExplicitAuthRejection
                     ? "ExplicitAuthOrOwnershipDenial"
@@ -1061,7 +1093,7 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.Info,
                     Reason: passReason,
                     Evidence:
-                        $"Law=Law4; TransitionSucceeded=True; PostTransitionAttackSucceeded=False; IsExplicitAuthRejection={isExplicitAuthRejection}; OwnerControlSucceeded={ownerControlSucceeded}; IsDeletedState={isDeletedState}; IsDeclaredProtectedState={isDeclaredProtectedState}{reasonSuffix}; InferenceSource={passSource}",
+                        $"Law=Law4; TransitionSucceeded=True; PostTransitionAttackSucceeded=False; IsExplicitAuthRejection={isExplicitAuthRejection}; IsHttpStatusAuthRejection={isHttpStatusAuthRejection}; OwnerControlSucceeded={ownerControlSucceeded}; IsDeletedState={isDeletedState}; IsDeclaredProtectedState={isDeclaredProtectedState}{reasonSuffix}; InferenceSource={passSource}",
                     InferenceSource: passSource);
             }
 
@@ -1071,7 +1103,7 @@ public static class FlowDataStateOracle
                 RecommendedSeverity: MSecuritySeverity.Info,
                 Reason: "OwnerControlFailed",
                 Evidence:
-                    $"Law=Law4; TransitionSucceeded=True; PostTransitionAttackSucceeded=False; IsExplicitAuthRejection=False; OwnerControlSucceeded=False; RejectionReason={rejectionReason ?? "unknown"}; IsDeletedState={isDeletedState}; IsDeclaredProtectedState={isDeclaredProtectedState}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    $"Law=Law4; TransitionSucceeded=True; PostTransitionAttackSucceeded=False; IsExplicitAuthRejection={isExplicitAuthRejection}; IsHttpStatusAuthRejection=False; OwnerControlSucceeded=False; RejectionReason={rejectionReason ?? "unknown"}; IsDeletedState={isDeletedState}; IsDeclaredProtectedState={isDeclaredProtectedState}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                 InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
         }
 

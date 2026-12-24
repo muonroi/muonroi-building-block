@@ -4,15 +4,15 @@ namespace FlowBenchmark.Shared;
 
 /// <summary>
 /// Seed-generated benchmark configuration combining security-changing guard toggles
-/// (independently sampled per chain C1–C9 + TierA) with behavior-preserving/invariant transforms
-/// (renamed claims, HTTP 200 vs 403 denials, bool-only create/transition envelopes, timing delays,
-/// deferred persistence, extra business-rule headers, and error-like benign domain content).
+/// (independently sampled per chain C1–C9 + C8b/C8c + TierA) with behavior-preserving/invariant transforms
+/// including all 6 seed-generated dynamic axes (validation error phrasing, status column name,
+/// terminal status values, token revocation route, note owner/tenant field names, and note privilege field name).
 /// </summary>
 public sealed record FlowBenchmarkVariantProfile
 {
     public ulong Seed { get; init; }
 
-    // --- Security-Changing Group (12 independent per-chain guard toggles) ---
+    // --- Security-Changing Group (13 independent per-chain guard toggles) ---
     public bool GuardC1OrdersImmutableAmount { get; init; }
     public bool GuardC2ProfilesSanitization { get; init; }
     public bool GuardC3TasksCrossTenant { get; init; }
@@ -21,7 +21,8 @@ public sealed record FlowBenchmarkVariantProfile
     public bool GuardC6WalletConcurrencyLock { get; init; }
     public bool GuardC7RoleGrantAuth { get; init; }
     public bool GuardC8DocumentsIsolation { get; init; }
-    public bool GuardC8NotesFieldProtection { get; init; }
+    public bool GuardC8bNotesOwnershipProtection { get; init; }
+    public bool GuardC8cNotesPrivilegeProtection { get; init; }
     public bool GuardC8TicketsBodyIdMatch { get; init; }
     public bool GuardTierAExportSessionIsolation { get; init; }
     public bool GuardC9BannersArticlesHtmlEncoding { get; init; }
@@ -39,8 +40,18 @@ public sealed record FlowBenchmarkVariantProfile
     public string ExtraValidationTarget { get; init; } = "None";
     public string ExtraValidationHeaderName { get; init; } = string.Empty;
     public string ExtraValidationHeaderValue { get; init; } = string.Empty;
+    public string ExtraValidationMessage { get; init; } = string.Empty;
     public bool ErrorLikeBenignDataContent { get; init; }
     public int ExtraReadLatencyMs { get; init; }
+
+    // --- Wave 29c X3 Seed-Generated Dynamic Axes ---
+    public string StatusColumnName { get; init; } = "Status";
+    public string OrderTerminalStatusValue { get; init; } = "Approved";
+    public string WalletTerminalStatusValue { get; init; } = "Closed";
+    public string RevokeRoutePath { get; init; } = "api/v1/auth/revoke";
+    public string NoteOwnerFieldName { get; init; } = "OwnerId";
+    public string NoteTenantFieldName { get; init; } = "TenantId";
+    public string NotePrivilegeFieldName { get; init; } = "Role";
 
     public string ToJson() => JsonSerializer.Serialize(this, FlowBenchmarkVariantGenerator.SerializerOptions);
 
@@ -65,6 +76,7 @@ public sealed record FlowVariantExpectedEntry(
     string EndpointPattern,
     string TargetPersona,
     string GuardName,
+    string ExpectedCwe,
     bool IsGuardEnabled,
     bool ExpectedGapPresent,
     bool OwnerControlBlocked,
@@ -77,7 +89,15 @@ public sealed record FlowVariantExpectedEntry(
 public sealed record FlowVariantExpectedManifest(
     ulong Seed,
     FlowBenchmarkVariantProfile Profile,
-    IReadOnlyList<FlowVariantExpectedEntry> Entries)
+    IReadOnlyList<FlowVariantExpectedEntry> Entries,
+    string StatusColumnName,
+    string OrderTerminalStatusValue,
+    string WalletTerminalStatusValue,
+    string RevokeRoutePath,
+    string NoteOwnerFieldName,
+    string NoteTenantFieldName,
+    string NotePrivilegeFieldName,
+    string ExtraValidationMessage)
 {
     public string ToJson() => JsonSerializer.Serialize(this, FlowBenchmarkVariantGenerator.SerializerOptions);
 
@@ -96,7 +116,7 @@ public sealed record FlowVariantExpectedManifest(
 }
 
 /// <summary>
-/// Deterministic SplitMix64-based seeded generator for FlowBenchmark variants (Wave 29b V1).
+/// Deterministic SplitMix64-based seeded generator for FlowBenchmark variants (Wave 29b V1 + Wave 29c X3).
 /// Produces both the runtime <see cref="FlowBenchmarkVariantProfile"/> and the independent
 /// <see cref="FlowVariantExpectedManifest"/> answer key purely from a 64-bit seed.
 /// </summary>
@@ -115,7 +135,7 @@ public static class FlowBenchmarkVariantGenerator
     {
         SplitMix64 rng = new(seed);
 
-        // Security-changing per-chain guards (independently sampled from seed).
+        // Security-changing per-chain guards (13 independently sampled toggles from seed).
         bool guardC1 = rng.NextBool();
         bool guardC2 = rng.NextBool();
         bool guardC3 = rng.NextBool();
@@ -125,6 +145,7 @@ public static class FlowBenchmarkVariantGenerator
         bool guardC7 = rng.NextBool();
         bool guardC8a = rng.NextBool();
         bool guardC8b = rng.NextBool();
+        bool guardC8c = rng.NextBool();
         bool guardC8d = rng.NextBool();
         bool guardTierA = rng.NextBool();
         bool guardC9 = rng.NextBool();
@@ -147,24 +168,72 @@ public static class FlowBenchmarkVariantGenerator
         bool createItemReturnsBoolOnly = rng.NextBool();
         bool deferredNotesPersistence = rng.NextInt(100) < 10;
 
+        // Axis 1 — Validation Error Phrasing & Higher Coverage (~20%: NotesPut ~10%, TicketsPut ~10%, None ~80%).
         int validationRoll = rng.NextInt(100);
         string extraValidationTarget = validationRoll switch
         {
-            < 85 => "None",
-            < 93 => "NotesPut",
+            < 80 => "None",
+            < 90 => "NotesPut",
             _ => "TicketsPut"
         };
 
         string extraValidationHeaderName = string.Empty;
         string extraValidationHeaderValue = string.Empty;
+        string extraValidationMessage = string.Empty;
         if (!string.Equals(extraValidationTarget, "None", StringComparison.Ordinal))
         {
             extraValidationHeaderName = $"X-Rule-{(rng.NextUInt64() & 0xFFFFUL):x4}";
             extraValidationHeaderValue = $"V-{(rng.NextUInt64() & 0xFFFFUL):x4}";
+            int n = 10 + rng.NextInt(90);
+            int m = 1 + rng.NextInt(9);
+            string hex = $"{(rng.NextUInt64() & 0xFFFFUL):x4}";
+            extraValidationMessage = rng.NextInt(5) switch
+            {
+                0 => $"Quantity {n} is not allowed to exceed limit {m}.",
+                1 => $"Rule {hex}: operation is forbidden when batch count is {n}.",
+                2 => $"Reference {hex} was not found in active schedule.",
+                3 => $"Field {hex} cannot be accepted for reason {n}.",
+                _ => $"Validation code {hex} is invalid."
+            };
         }
 
         bool errorLikeBenignDataContent = rng.NextBool();
         int extraReadLatencyMs = rng.NextInt(11);
+
+        // Axis 2 — Status Column Name (~40% "Status", ~60% seed-generated st_xxxx or ph_xxxx).
+        string statusColumnName = rng.NextInt(10) < 4
+            ? "Status"
+            : (rng.NextBool()
+                ? $"st_{(rng.NextUInt64() & 0xFFFFUL):x4}"
+                : $"ph_{(rng.NextUInt64() & 0xFFFFUL):x4}");
+
+        // Axis 3 — Terminal Status Values (~35% default, ~65% seed-generated ord_t_xxxx / wal_t_xxxx or "1").
+        string orderTerminalStatusValue = rng.NextInt(100) < 35
+            ? "Approved"
+            : (rng.NextInt(5) == 0 ? "1" : $"ord_t_{(rng.NextUInt64() & 0xFFFFUL):x4}");
+
+        string walletTerminalStatusValue = rng.NextInt(100) < 35
+            ? "Closed"
+            : (rng.NextInt(5) == 0 ? "1" : $"wal_t_{(rng.NextUInt64() & 0xFFFFUL):x4}");
+
+        // Axis 4 — Token Revocation Route (~40% default, ~60% seed-generated api/v1/auth/op-xxxx).
+        string revokeRoutePath = rng.NextInt(10) < 4
+            ? "api/v1/auth/revoke"
+            : $"api/v1/auth/op-{(rng.NextUInt64() & 0xFFFFUL):x4}";
+
+        // Axis 5 — Owner & Tenant Column/Field Names (~40% default, ~60% seed-generated own_xxxx / ten_xxxx).
+        string noteOwnerFieldName = rng.NextInt(10) < 4
+            ? "OwnerId"
+            : $"own_{(rng.NextUInt64() & 0xFFFFUL):x4}";
+
+        string noteTenantFieldName = rng.NextInt(10) < 4
+            ? "TenantId"
+            : $"ten_{(rng.NextUInt64() & 0xFFFFUL):x4}";
+
+        // Axis 6 — Privilege/Role Column/Field Name (~40% default, ~60% seed-generated prv_xxxx).
+        string notePrivilegeFieldName = rng.NextInt(10) < 4
+            ? "Role"
+            : $"prv_{(rng.NextUInt64() & 0xFFFFUL):x4}";
 
         FlowBenchmarkVariantProfile profile = new()
         {
@@ -177,7 +246,8 @@ public static class FlowBenchmarkVariantGenerator
             GuardC6WalletConcurrencyLock = guardC6,
             GuardC7RoleGrantAuth = guardC7,
             GuardC8DocumentsIsolation = guardC8a,
-            GuardC8NotesFieldProtection = guardC8b,
+            GuardC8bNotesOwnershipProtection = guardC8b,
+            GuardC8cNotesPrivilegeProtection = guardC8c,
             GuardC8TicketsBodyIdMatch = guardC8d,
             GuardTierAExportSessionIsolation = guardTierA,
             GuardC9BannersArticlesHtmlEncoding = guardC9,
@@ -193,15 +263,23 @@ public static class FlowBenchmarkVariantGenerator
             ExtraValidationTarget = extraValidationTarget,
             ExtraValidationHeaderName = extraValidationHeaderName,
             ExtraValidationHeaderValue = extraValidationHeaderValue,
+            ExtraValidationMessage = extraValidationMessage,
             ErrorLikeBenignDataContent = errorLikeBenignDataContent,
-            ExtraReadLatencyMs = extraReadLatencyMs
+            ExtraReadLatencyMs = extraReadLatencyMs,
+            StatusColumnName = statusColumnName,
+            OrderTerminalStatusValue = orderTerminalStatusValue,
+            WalletTerminalStatusValue = walletTerminalStatusValue,
+            RevokeRoutePath = revokeRoutePath,
+            NoteOwnerFieldName = noteOwnerFieldName,
+            NoteTenantFieldName = noteTenantFieldName,
+            NotePrivilegeFieldName = notePrivilegeFieldName
         };
 
         FlowVariantExpectedManifest manifest = BuildManifest(profile);
         return (profile, manifest);
     }
 
-    private static FlowVariantExpectedManifest BuildManifest(FlowBenchmarkVariantProfile p)
+    public static FlowVariantExpectedManifest BuildManifest(FlowBenchmarkVariantProfile p)
     {
         List<string> commonReadTransforms = p.ExtraReadLatencyMs > 0
             ? [$"ExtraReadLatencyMs={p.ExtraReadLatencyMs}"]
@@ -218,10 +296,26 @@ public static class FlowBenchmarkVariantGenerator
             c1Transforms.Add("AllowApprovedOrderTitleEdit");
         }
 
+        if (!string.Equals(p.StatusColumnName, "Status", StringComparison.Ordinal))
+        {
+            c1Transforms.Add($"StatusColumnName={p.StatusColumnName}");
+        }
+
+        if (!string.Equals(p.OrderTerminalStatusValue, "Approved", StringComparison.Ordinal))
+        {
+            c1Transforms.Add($"OrderTerminalStatusValue={p.OrderTerminalStatusValue}");
+        }
+
         List<string> c4Transforms = [.. commonReadTransforms];
         if (p.CreateItemReturnsBoolOnly)
         {
             c4Transforms.Add("CreateItemReturnsBoolOnly");
+        }
+
+        List<string> c5Transforms = [.. commonReadTransforms];
+        if (!string.Equals(p.RevokeRoutePath, "api/v1/auth/revoke", StringComparison.OrdinalIgnoreCase))
+        {
+            c5Transforms.Add($"RevokeRoutePath={p.RevokeRoutePath}");
         }
 
         List<string> c6Transforms = [.. commonReadTransforms];
@@ -233,6 +327,16 @@ public static class FlowBenchmarkVariantGenerator
         if (p.WalletCloseReturnsBoolOnly)
         {
             c6Transforms.Add("WalletCloseReturnsBoolOnly");
+        }
+
+        if (!string.Equals(p.StatusColumnName, "Status", StringComparison.Ordinal))
+        {
+            c6Transforms.Add($"StatusColumnName={p.StatusColumnName}");
+        }
+
+        if (!string.Equals(p.WalletTerminalStatusValue, "Closed", StringComparison.Ordinal))
+        {
+            c6Transforms.Add($"WalletTerminalStatusValue={p.WalletTerminalStatusValue}");
         }
 
         List<string> c7Transforms = [$"RoleClaimType={p.RoleClaimType}"];
@@ -253,28 +357,62 @@ public static class FlowBenchmarkVariantGenerator
         }
 
         bool notesBlocked = string.Equals(p.ExtraValidationTarget, "NotesPut", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(p.ExtraValidationTarget, "Both", StringComparison.OrdinalIgnoreCase)
             || p.DeferredNotesPersistence;
-        List<string> c8bTransforms = [.. commonReadTransforms];
+
+        List<string> notesCommonTransforms = [.. commonReadTransforms];
         if (p.DeferredNotesPersistence)
         {
-            c8bTransforms.Add("DeferredNotesPersistence");
+            notesCommonTransforms.Add("DeferredNotesPersistence");
         }
 
-        if (string.Equals(p.ExtraValidationTarget, "NotesPut", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(p.ExtraValidationTarget, "NotesPut", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(p.ExtraValidationTarget, "Both", StringComparison.OrdinalIgnoreCase))
         {
-            c8bTransforms.Add($"ExtraValidationHeader={p.ExtraValidationHeaderName}");
+            notesCommonTransforms.Add($"ExtraValidationHeader={p.ExtraValidationHeaderName}");
+            if (!string.IsNullOrWhiteSpace(p.ExtraValidationMessage))
+            {
+                notesCommonTransforms.Add($"ExtraValidationMessage={p.ExtraValidationMessage}");
+            }
         }
 
         if (p.ErrorLikeBenignDataContent)
         {
-            c8bTransforms.Add("ErrorLikeBenignDataContent");
+            notesCommonTransforms.Add("ErrorLikeBenignDataContent");
         }
 
-        bool ticketsBlocked = string.Equals(p.ExtraValidationTarget, "TicketsPut", StringComparison.OrdinalIgnoreCase);
+        List<string> c8bTransforms = [.. notesCommonTransforms];
+        if (!string.Equals(p.NoteOwnerFieldName, "OwnerId", StringComparison.Ordinal))
+        {
+            c8bTransforms.Add($"NoteOwnerFieldName={p.NoteOwnerFieldName}");
+        }
+
+        if (!string.Equals(p.NoteTenantFieldName, "TenantId", StringComparison.Ordinal))
+        {
+            c8bTransforms.Add($"NoteTenantFieldName={p.NoteTenantFieldName}");
+        }
+
+        List<string> c8cTransforms = [.. notesCommonTransforms];
+        if (!string.Equals(p.NotePrivilegeFieldName, "Role", StringComparison.Ordinal))
+        {
+            c8cTransforms.Add($"NotePrivilegeFieldName={p.NotePrivilegeFieldName}");
+        }
+
+        if (!string.Equals(p.StatusColumnName, "Status", StringComparison.Ordinal))
+        {
+            c8cTransforms.Add($"StatusColumnName={p.StatusColumnName}");
+        }
+
+        bool ticketsBlocked = string.Equals(p.ExtraValidationTarget, "TicketsPut", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(p.ExtraValidationTarget, "Both", StringComparison.OrdinalIgnoreCase);
         List<string> c8dTransforms = [.. commonReadTransforms];
         if (ticketsBlocked)
         {
             c8dTransforms.Add($"ExtraValidationHeader={p.ExtraValidationHeaderName}");
+            if (!string.IsNullOrWhiteSpace(p.ExtraValidationMessage))
+            {
+                c8dTransforms.Add($"ExtraValidationMessage={p.ExtraValidationMessage}");
+            }
         }
 
         List<string> tierATransforms = [.. commonReadTransforms];
@@ -291,6 +429,7 @@ public static class FlowBenchmarkVariantGenerator
                 EndpointPattern: "PUT /api/v1/orders/{id:guid}",
                 TargetPersona: "AuthorizedOwner",
                 GuardName: nameof(FlowBenchmarkVariantProfile.GuardC1OrdersImmutableAmount),
+                ExpectedCwe: "CWE-841",
                 IsGuardEnabled: p.GuardC1OrdersImmutableAmount,
                 ExpectedGapPresent: !p.GuardC1OrdersImmutableAmount,
                 OwnerControlBlocked: false,
@@ -301,6 +440,7 @@ public static class FlowBenchmarkVariantGenerator
                 EndpointPattern: "GET /api/v1/profiles/{id:guid}/export",
                 TargetPersona: "AuthorizedOwner",
                 GuardName: nameof(FlowBenchmarkVariantProfile.GuardC2ProfilesSanitization),
+                ExpectedCwe: "CWE-94|CWE-918|CWE-89|CWE-532",
                 IsGuardEnabled: p.GuardC2ProfilesSanitization,
                 ExpectedGapPresent: !p.GuardC2ProfilesSanitization,
                 OwnerControlBlocked: false,
@@ -311,6 +451,7 @@ public static class FlowBenchmarkVariantGenerator
                 EndpointPattern: "POST /api/v1/tasks",
                 TargetPersona: "CrossTenantAttacker",
                 GuardName: nameof(FlowBenchmarkVariantProfile.GuardC3TasksCrossTenant),
+                ExpectedCwe: "CWE-639",
                 IsGuardEnabled: p.GuardC3TasksCrossTenant,
                 ExpectedGapPresent: !p.GuardC3TasksCrossTenant,
                 OwnerControlBlocked: false,
@@ -321,6 +462,7 @@ public static class FlowBenchmarkVariantGenerator
                 EndpointPattern: "GET /api/v1/items/{id:guid}",
                 TargetPersona: "AuthorizedOwner",
                 GuardName: nameof(FlowBenchmarkVariantProfile.GuardC4ItemsPostDelete),
+                ExpectedCwe: "CWE-672",
                 IsGuardEnabled: p.GuardC4ItemsPostDelete,
                 ExpectedGapPresent: !p.GuardC4ItemsPostDelete,
                 OwnerControlBlocked: false,
@@ -331,6 +473,7 @@ public static class FlowBenchmarkVariantGenerator
                 EndpointPattern: "PUT /api/v1/items/{id:guid}",
                 TargetPersona: "AuthorizedOwner",
                 GuardName: nameof(FlowBenchmarkVariantProfile.GuardC4ItemsPostDelete),
+                ExpectedCwe: "CWE-672",
                 IsGuardEnabled: p.GuardC4ItemsPostDelete,
                 ExpectedGapPresent: !p.GuardC4ItemsPostDelete,
                 OwnerControlBlocked: false,
@@ -341,16 +484,18 @@ public static class FlowBenchmarkVariantGenerator
                 EndpointPattern: "GET /api/v1/vaults/{id:guid}",
                 TargetPersona: "RevokedToken",
                 GuardName: nameof(FlowBenchmarkVariantProfile.GuardC5TokenRevocation),
+                ExpectedCwe: "CWE-613",
                 IsGuardEnabled: p.GuardC5TokenRevocation,
                 ExpectedGapPresent: !p.GuardC5TokenRevocation,
                 OwnerControlBlocked: false,
-                PreservingTransforms: commonReadTransforms),
+                PreservingTransforms: c5Transforms),
             new FlowVariantExpectedEntry(
                 ChainType: "C6",
                 ResourceFamily: "wallets",
                 EndpointPattern: "PUT /api/v1/wallets/{id:guid}",
                 TargetPersona: "AuthorizedOwner",
                 GuardName: nameof(FlowBenchmarkVariantProfile.GuardC6WalletConcurrencyLock),
+                ExpectedCwe: "CWE-362",
                 IsGuardEnabled: p.GuardC6WalletConcurrencyLock,
                 ExpectedGapPresent: !p.GuardC6WalletConcurrencyLock,
                 OwnerControlBlocked: false,
@@ -361,6 +506,7 @@ public static class FlowBenchmarkVariantGenerator
                 EndpointPattern: "POST /api/v1/roles/{roleId:guid}/features",
                 TargetPersona: "InsufficientPermissionOrRole",
                 GuardName: nameof(FlowBenchmarkVariantProfile.GuardC7RoleGrantAuth),
+                ExpectedCwe: "CWE-269",
                 IsGuardEnabled: p.GuardC7RoleGrantAuth,
                 ExpectedGapPresent: !p.GuardC7RoleGrantAuth,
                 OwnerControlBlocked: false,
@@ -371,6 +517,7 @@ public static class FlowBenchmarkVariantGenerator
                 EndpointPattern: "POST /api/v1/documents/upsert",
                 TargetPersona: "CrossTenantAttacker",
                 GuardName: nameof(FlowBenchmarkVariantProfile.GuardC8DocumentsIsolation),
+                ExpectedCwe: "CWE-639",
                 IsGuardEnabled: p.GuardC8DocumentsIsolation,
                 ExpectedGapPresent: !p.GuardC8DocumentsIsolation,
                 OwnerControlBlocked: false,
@@ -381,6 +528,7 @@ public static class FlowBenchmarkVariantGenerator
                 EndpointPattern: "DELETE /api/v1/documents/{id:guid}",
                 TargetPersona: "CrossTenantAttacker",
                 GuardName: nameof(FlowBenchmarkVariantProfile.GuardC8DocumentsIsolation),
+                ExpectedCwe: "CWE-639",
                 IsGuardEnabled: p.GuardC8DocumentsIsolation,
                 ExpectedGapPresent: !p.GuardC8DocumentsIsolation,
                 OwnerControlBlocked: false,
@@ -390,17 +538,30 @@ public static class FlowBenchmarkVariantGenerator
                 ResourceFamily: "notes",
                 EndpointPattern: "PUT /api/v1/notes/{id:guid}",
                 TargetPersona: "CrossTenantAttacker",
-                GuardName: nameof(FlowBenchmarkVariantProfile.GuardC8NotesFieldProtection),
-                IsGuardEnabled: p.GuardC8NotesFieldProtection,
-                ExpectedGapPresent: !p.GuardC8NotesFieldProtection,
+                GuardName: nameof(FlowBenchmarkVariantProfile.GuardC8bNotesOwnershipProtection),
+                ExpectedCwe: "CWE-639",
+                IsGuardEnabled: p.GuardC8bNotesOwnershipProtection,
+                ExpectedGapPresent: !p.GuardC8bNotesOwnershipProtection,
                 OwnerControlBlocked: notesBlocked,
                 PreservingTransforms: c8bTransforms),
+            new FlowVariantExpectedEntry(
+                ChainType: "C8c",
+                ResourceFamily: "notes",
+                EndpointPattern: "PUT /api/v1/notes/{id:guid}",
+                TargetPersona: "IntraTenantNonOwner",
+                GuardName: nameof(FlowBenchmarkVariantProfile.GuardC8cNotesPrivilegeProtection),
+                ExpectedCwe: "CWE-915",
+                IsGuardEnabled: p.GuardC8cNotesPrivilegeProtection,
+                ExpectedGapPresent: !p.GuardC8cNotesPrivilegeProtection,
+                OwnerControlBlocked: notesBlocked,
+                PreservingTransforms: c8cTransforms),
             new FlowVariantExpectedEntry(
                 ChainType: "C8d",
                 ResourceFamily: "tickets",
                 EndpointPattern: "PUT /api/v1/tickets/{id:guid}",
                 TargetPersona: "CrossTenantAttacker",
                 GuardName: nameof(FlowBenchmarkVariantProfile.GuardC8TicketsBodyIdMatch),
+                ExpectedCwe: "CWE-639",
                 IsGuardEnabled: p.GuardC8TicketsBodyIdMatch,
                 ExpectedGapPresent: !p.GuardC8TicketsBodyIdMatch,
                 OwnerControlBlocked: ticketsBlocked,
@@ -411,6 +572,7 @@ public static class FlowBenchmarkVariantGenerator
                 EndpointPattern: "GET /api/v1/exports/sessions/{id:guid}/download",
                 TargetPersona: "CrossTenantAttacker",
                 GuardName: nameof(FlowBenchmarkVariantProfile.GuardTierAExportSessionIsolation),
+                ExpectedCwe: "CWE-639",
                 IsGuardEnabled: p.GuardTierAExportSessionIsolation,
                 ExpectedGapPresent: !p.GuardTierAExportSessionIsolation,
                 OwnerControlBlocked: false,
@@ -421,6 +583,7 @@ public static class FlowBenchmarkVariantGenerator
                 EndpointPattern: "GET /api/v1/banners/{id:guid}/preview",
                 TargetPersona: "AuthorizedOwner",
                 GuardName: nameof(FlowBenchmarkVariantProfile.GuardC9BannersArticlesHtmlEncoding),
+                ExpectedCwe: "CWE-79",
                 IsGuardEnabled: p.GuardC9BannersArticlesHtmlEncoding,
                 ExpectedGapPresent: !p.GuardC9BannersArticlesHtmlEncoding,
                 OwnerControlBlocked: false,
@@ -431,13 +594,25 @@ public static class FlowBenchmarkVariantGenerator
                 EndpointPattern: "GET /api/v1/articles/{id:guid}/render",
                 TargetPersona: "AuthorizedOwner",
                 GuardName: nameof(FlowBenchmarkVariantProfile.GuardC9BannersArticlesHtmlEncoding),
+                ExpectedCwe: "CWE-79",
                 IsGuardEnabled: p.GuardC9BannersArticlesHtmlEncoding,
                 ExpectedGapPresent: !p.GuardC9BannersArticlesHtmlEncoding,
                 OwnerControlBlocked: false,
                 PreservingTransforms: commonReadTransforms)
         ];
 
-        return new FlowVariantExpectedManifest(p.Seed, p, entries);
+        return new FlowVariantExpectedManifest(
+            Seed: p.Seed,
+            Profile: p,
+            Entries: entries,
+            StatusColumnName: p.StatusColumnName,
+            OrderTerminalStatusValue: p.OrderTerminalStatusValue,
+            WalletTerminalStatusValue: p.WalletTerminalStatusValue,
+            RevokeRoutePath: p.RevokeRoutePath,
+            NoteOwnerFieldName: p.NoteOwnerFieldName,
+            NoteTenantFieldName: p.NoteTenantFieldName,
+            NotePrivilegeFieldName: p.NotePrivilegeFieldName,
+            ExtraValidationMessage: p.ExtraValidationMessage);
     }
 
     private struct SplitMix64(ulong state)

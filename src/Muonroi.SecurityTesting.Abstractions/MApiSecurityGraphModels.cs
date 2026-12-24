@@ -669,6 +669,12 @@ public sealed class MSecurityCoverageAxisReport
     /// <summary>Gets or sets the number of authenticated endpoints where the owner baseline returned HTTP 2xx without a structured error envelope.</summary>
     public int AuthenticatedOwnerEndpointsReached { get; set; }
 
+    /// <summary>Gets or sets the number of authenticated endpoints where the owner baseline returned HTTP 2xx without using <c>OwnerBaselinePayloadOverrides</c>.</summary>
+    public int AuthenticatedOwnerEndpointsReachedWithoutOverrides { get; set; }
+
+    /// <summary>Gets or sets the number of authenticated endpoints where the owner baseline returned HTTP 2xx using an explicit entry from <c>OwnerBaselinePayloadOverrides</c>.</summary>
+    public int AuthenticatedOwnerEndpointsUsingOverrides { get; set; }
+
     /// <summary>Gets or sets the HTTP status code distribution across evaluated owner baselines (for example <c>"200" -&gt; 12</c>, <c>"400" -&gt; 3</c>).</summary>
     public Dictionary<string, int> OwnerBaselineStatusDistribution { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -691,6 +697,9 @@ public sealed class MSecurityCoverageAxisReport
 
     /// <summary>Gets or sets the ratio of authenticated endpoints reached by the owner baseline (0.0 to 1.0; defaults to 1.0 when zero authenticated endpoints exist).</summary>
     public double AuthenticatedOwnerReachRatio { get; set; }
+
+    /// <summary>Gets or sets the ratio of authenticated endpoints reached by the owner baseline without <c>OwnerBaselinePayloadOverrides</c> (0.0 to 1.0).</summary>
+    public double AuthenticatedOwnerReachRatioWithoutOverrides { get; set; }
 
     /// <summary>Gets or sets the flow coverage sufficiency verdict (<c>Sufficient</c> or <c>InsufficientOwnerCoverage</c>).</summary>
     public string FlowCoverageStatus { get; set; } = "Sufficient";
@@ -729,6 +738,12 @@ public sealed class SecurityOwnerBaselineTelemetry
     /// <summary>Gets or sets the number of authenticated endpoints where the owner baseline returned HTTP 2xx without a structured error envelope.</summary>
     public int AuthenticatedOwnerEndpointsReached { get; set; }
 
+    /// <summary>Gets or sets the number of authenticated endpoints where the owner baseline returned HTTP 2xx without using <c>OwnerBaselinePayloadOverrides</c>.</summary>
+    public int AuthenticatedOwnerEndpointsReachedWithoutOverrides { get; set; }
+
+    /// <summary>Gets or sets the number of authenticated endpoints where the owner baseline returned HTTP 2xx using an explicit entry from <c>OwnerBaselinePayloadOverrides</c>.</summary>
+    public int AuthenticatedOwnerEndpointsUsingOverrides { get; set; }
+
     /// <summary>Gets or sets the HTTP status code distribution across evaluated owner baselines.</summary>
     public Dictionary<string, int> OwnerBaselineStatusDistribution { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -751,6 +766,9 @@ public sealed class SecurityOwnerBaselineTelemetry
 
     /// <summary>Gets or sets the ratio of authenticated endpoints reached by the owner baseline (0.0 to 1.0; defaults to 1.0 when zero authenticated endpoints exist).</summary>
     public double AuthenticatedOwnerReachRatio { get; set; }
+
+    /// <summary>Gets or sets the ratio of authenticated endpoints reached by the owner baseline without <c>OwnerBaselinePayloadOverrides</c> (0.0 to 1.0).</summary>
+    public double AuthenticatedOwnerReachRatioWithoutOverrides { get; set; }
 
     /// <summary>Gets or sets the flow coverage sufficiency verdict (<c>Sufficient</c> or <c>InsufficientOwnerCoverage</c>).</summary>
     public string FlowCoverageStatus { get; set; } = "Sufficient";

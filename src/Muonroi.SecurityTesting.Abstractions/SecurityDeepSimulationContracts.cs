@@ -200,6 +200,12 @@ public static class SimulationPropertyKeys
     /// (<see cref="ulong"/>) shared across deep simulation modules in a single audit run.
     /// </summary>
     public const string EffectiveSimulationSeed = "Muonroi.SecurityTesting.EffectiveSimulationSeed";
+
+    /// <summary>
+    /// Host context property key publishing an explicitly declared token revocation or logout endpoint identifier
+    /// (for example <c>POST /api/v1/auth/end-session</c>) for C5 live token revocation verification (<c>DeclaredRequirement</c>).
+    /// </summary>
+    public const string TokenRevocationEndpointId = "Muonroi.SecurityTesting.TokenRevocationEndpointId";
 }
 
 /// <summary>

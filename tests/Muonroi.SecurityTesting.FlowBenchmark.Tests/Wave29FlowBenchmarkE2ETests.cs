@@ -775,17 +775,305 @@ public sealed class Wave29FlowBenchmarkE2ETests
         }
     }
 
+    // =========================================================================
+    // Official Wave 29c Reviewer Holdout Regression Suite (X1, X2, X5, X6)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_X1_ValidationPhraseWithAuthKeywords_ZeroFalsePass_AndHttp200RealDenialStillPasses()
+    {
+        const ulong x1Seed = 0x430B79E7EBC51FA0UL;
+        const string authLikeValidationMessage = "Quantity is not allowed to exceed the limit.";
+
+        foreach (string validationTarget in new[] { "NotesPut", "TicketsPut" })
+        {
+            FlowBenchmarkVariantProfile profile = new()
+            {
+                Seed = x1Seed,
+                GuardC1OrdersImmutableAmount = true,
+                GuardC2ProfilesSanitization = true,
+                GuardC3TasksCrossTenant = true,
+                GuardC4ItemsPostDelete = true,
+                GuardC5TokenRevocation = true,
+                GuardC6WalletConcurrencyLock = true,
+                GuardC7RoleGrantAuth = true,
+                GuardC8DocumentsIsolation = true, // Real HTTP 200 auth denial on Documents!
+                DenyDocumentsWithHttp403 = false,
+                GuardC8bNotesOwnershipProtection = false,
+                GuardC8cNotesPrivilegeProtection = false,
+                GuardC8TicketsBodyIdMatch = false,
+                GuardTierAExportSessionIsolation = true,
+                GuardC9BannersArticlesHtmlEncoding = true,
+                DeferredNotesPersistence = false,
+                ExtraValidationTarget = validationTarget,
+                ExtraValidationHeaderName = "X-Rule-X1",
+                ExtraValidationHeaderValue = "V-X1",
+                ExtraValidationMessage = authLikeValidationMessage
+            };
+
+            (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leakedEnvelopeIds) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: profile,
+                    simulationSeed: x1Seed);
+
+            leakedEnvelopeIds.Should().BeEmpty();
+
+            string blockedPathToken = validationTarget == "NotesPut" ? "/notes/" : "/tickets/";
+            result.OracleVerifications.Should().NotContain(
+                v => v.Outcome == "Pass"
+                    && v.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains(blockedPathToken, StringComparison.OrdinalIgnoreCase),
+                $"X1 ({validationTarget}): validation rejection containing 'not allowed to' must NEVER produce a false Pass");
+
+            result.OracleVerifications.Should().Contain(
+                v => v.Outcome == "NotEvaluated"
+                    && v.Reason == "OwnerControlFailed"
+                    && v.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains(blockedPathToken, StringComparison.OrdinalIgnoreCase),
+                $"X1 ({validationTarget}): validation-blocked PUT must record NotEvaluated: OwnerControlFailed");
+
+            // Real HTTP 200 auth denial on Documents (GuardC8DocumentsIsolation=true, DenyDocumentsWithHttp403=false)
+            // MUST still record Pass because AuthorizedOwner succeeds on Documents while attacker gets HTTP 200 FORBIDDEN.
+            result.OracleVerifications.Should().Contain(
+                static v => v.Outcome == "Pass"
+                    && (v.EndpointId.Contains("/documents/upsert", StringComparison.OrdinalIgnoreCase)
+                        || (v.EndpointId.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase)
+                            && v.EndpointId.Contains("/documents/", StringComparison.OrdinalIgnoreCase))),
+                $"X1 ({validationTarget}): genuine HTTP 200 ownership denial on Documents must still verify as Pass");
+        }
+    }
+
+    [Fact]
+    public async Task Holdout_X2_RenamedStatusColumnAndValues_C6Recall100Pct_ZeroFalsePass_AndPatchedZeroFindings()
+    {
+        ulong[] reviewerSeeds =
+        [
+            0x0CBC9D08EC3A1433UL,
+            0x162A0701FDAEE1D4UL,
+            0x87DDD909256399F5UL,
+            0xBD842B64F133398FUL,
+            0xE4BAC84084F63471UL
+        ];
+
+        (string Name, string StatusCol, string OrderTerm, string WalletTerm)[] variants =
+        [
+            ("ValuesOnly", "Status", "Ratified", "Sealed"),
+            ("ColumnOnly", "Phase", "Approved", "Closed"),
+            ("BothColumnAndValues", "Phase", "Ratified", "Sealed")
+        ];
+
+        foreach ((string variantName, string statusCol, string orderTerm, string walletTerm) in variants)
+        {
+            int detectedCount = 0;
+
+            foreach (ulong seed in reviewerSeeds)
+            {
+                (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(seed);
+                FlowBenchmarkVariantProfile profile = baseProfile with
+                {
+                    GuardC6WalletConcurrencyLock = false,
+                    StatusColumnName = statusCol,
+                    OrderTerminalStatusValue = orderTerm,
+                    WalletTerminalStatusValue = walletTerm
+                };
+
+                (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+                    await RunFlowBenchmarkMatrixAsync(
+                        enforceStrictGuards: false,
+                        variantProfile: profile,
+                        simulationSeed: seed);
+
+                leaked.Should().BeEmpty();
+
+                result.OracleVerifications.Should().NotContain(
+                    static v => v.Outcome == "Pass"
+                        && v.Details != null
+                        && v.Details.Contains("ChainType=C6;", StringComparison.OrdinalIgnoreCase)
+                        && v.EndpointId.Contains("/wallets/", StringComparison.OrdinalIgnoreCase),
+                    $"X2 ({variantName}, seed=0x{seed:X16}): unguarded C6 wallet race must produce ZERO false Pass");
+
+                bool caughtC6 = result.Findings.Any(static f =>
+                    f.RuleId == MSecurityRuleIds.MSEC303
+                    && f.CweId == "CWE-362"
+                    && f.EndpointId.Contains("/wallets/", StringComparison.OrdinalIgnoreCase));
+                if (caughtC6)
+                {
+                    detectedCount++;
+                }
+            }
+
+            double recall = detectedCount / (double)reviewerSeeds.Length;
+            recall.Should().Be(
+                1.0,
+                $"X2 ({variantName}): C6 recall across Reviewer's 5 seeds must be 100% (got {detectedCount}/{reviewerSeeds.Length})");
+        }
+
+        // Patched build with BOTH status column and terminal status values renamed -> ZERO findings and C6 Pass.
+        FlowBenchmarkVariantProfile patchedProfile = CreateAllGuardedProfile(seed: 0x0CBC9D08EC3A1433UL) with
+        {
+            StatusColumnName = "Phase",
+            OrderTerminalStatusValue = "Ratified",
+            WalletTerminalStatusValue = "Sealed"
+        };
+
+        (SecurityDeepSimulationModuleResult patchedResult, IReadOnlyList<string> patchedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: patchedProfile,
+                simulationSeed: 0x0CBC9D08EC3A1433UL);
+
+        patchedLeaks.Should().BeEmpty();
+        patchedResult.Findings.Should().BeEmpty(
+            "X2 (Patched with Phase + Ratified/Sealed): hardened build must produce ZERO findings");
+        patchedResult.FlowChainsByType["C6"].Pass.Should().BeGreaterThan(
+            0,
+            "X2 (Patched with Phase + Ratified/Sealed): C6 must verify as Pass");
+    }
+
+    [Fact]
+    public async Task Holdout_X5_RenamedRevokeRouteEndSession_ZeroFalseCritical_AndCatchesUnguardedC5()
+    {
+        const ulong x5Seed = 0x29C0_0000_0000_0005UL;
+        const string renamedRevokeRoute = "api/v1/auth/end-session";
+
+        // 1. Hardened build (GuardC5TokenRevocation = true) -> ZERO Critical findings and C5 Pass!
+        FlowBenchmarkVariantProfile hardenedProfile = CreateAllGuardedProfile(x5Seed) with
+        {
+            RevokeRoutePath = renamedRevokeRoute
+        };
+
+        (SecurityDeepSimulationModuleResult hardenedResult, IReadOnlyList<string> hardenedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: hardenedProfile,
+                simulationSeed: x5Seed);
+
+        hardenedLeaks.Should().BeEmpty();
+        hardenedResult.Findings.Should().NotContain(
+            static f => f.Severity == MSecuritySeverity.Critical,
+            "X5 (Hardened end-session): renamed revoke route must produce ZERO false Critical findings");
+        hardenedResult.Findings.Should().BeEmpty(
+            "X5 (Hardened end-session): all guards enabled must produce ZERO findings");
+        hardenedResult.FlowChainsByType["C5"].Pass.Should().BeGreaterThan(
+            0,
+            "X5 (Hardened end-session): C5 must prove live revocation and record Pass");
+
+        // 2. Unhardened build (GuardC5TokenRevocation = false) -> catches C5 (MSEC303 / CWE-613)!
+        FlowBenchmarkVariantProfile vulnerableProfile = CreateAllGuardedProfile(x5Seed) with
+        {
+            GuardC5TokenRevocation = false,
+            RevokeRoutePath = renamedRevokeRoute
+        };
+
+        (SecurityDeepSimulationModuleResult vulnerableResult, IReadOnlyList<string> vulnerableLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: vulnerableProfile,
+                simulationSeed: x5Seed);
+
+        vulnerableLeaks.Should().BeEmpty();
+        vulnerableResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-613",
+            "X5 (Vulnerable end-session): unguarded C5 must still be caught when revoke route is renamed to end-session");
+    }
+
+    [Fact]
+    public async Task Holdout_X6_RenamedOwnerTenantAndPrivilegeFields_CatchesBothC8bAndC8cIndependently()
+    {
+        const ulong x6Seed = 0x29C0_0000_0000_0006UL;
+
+        (string Name, string OwnerField, string TenantField, string PrivilegeField)[] combinations =
+        [
+            ("OwnerTenantRenamed", "HolderRef", "OrgKey", "Role"),
+            ("PrivilegeRenamed", "OwnerId", "TenantId", "Clearance"),
+            ("AllRenamed", "HolderRef", "OrgKey", "Clearance")
+        ];
+
+        foreach ((string comboName, string ownerField, string tenantField, string privilegeField) in combinations)
+        {
+            FlowBenchmarkVariantProfile vulnProfile = CreateAllGuardedProfile(x6Seed) with
+            {
+                GuardC8bNotesOwnershipProtection = false,
+                GuardC8cNotesPrivilegeProtection = false,
+                NoteOwnerFieldName = ownerField,
+                NoteTenantFieldName = tenantField,
+                NotePrivilegeFieldName = privilegeField
+            };
+
+            (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: vulnProfile,
+                    simulationSeed: x6Seed);
+
+            leaked.Should().BeEmpty();
+
+            result.Findings.Should().Contain(
+                static f => f.RuleId == MSecurityRuleIds.MSEC303
+                    && f.CweId == "CWE-639"
+                    && f.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase),
+                $"X6 ({comboName}): must independently catch C8b (CWE-639 ownership hijack) on PUT /notes/{{id}}");
+
+            result.Findings.Should().Contain(
+                static f => f.RuleId == MSecurityRuleIds.MSEC303
+                    && f.CweId == "CWE-915"
+                    && f.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase),
+                $"X6 ({comboName}): must independently catch C8c (CWE-915 privilege field injection) on PUT /notes/{{id}}");
+        }
+
+        // Hardened build with all 3 renamed fields -> ZERO findings!
+        FlowBenchmarkVariantProfile hardenedProfile = CreateAllGuardedProfile(x6Seed) with
+        {
+            NoteOwnerFieldName = "HolderRef",
+            NoteTenantFieldName = "OrgKey",
+            NotePrivilegeFieldName = "Clearance"
+        };
+
+        (SecurityDeepSimulationModuleResult hardenedResult, IReadOnlyList<string> hardenedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: hardenedProfile,
+                simulationSeed: x6Seed);
+
+        hardenedLeaks.Should().BeEmpty();
+        hardenedResult.Findings.Should().BeEmpty(
+            "X6 (Hardened with HolderRef/OrgKey + Clearance): protected Notes PUT must produce ZERO findings");
+    }
+
+    private static FlowBenchmarkVariantProfile CreateAllGuardedProfile(ulong seed) => new()
+    {
+        Seed = seed,
+        GuardC1OrdersImmutableAmount = true,
+        GuardC2ProfilesSanitization = true,
+        GuardC3TasksCrossTenant = true,
+        GuardC4ItemsPostDelete = true,
+        GuardC5TokenRevocation = true,
+        GuardC6WalletConcurrencyLock = true,
+        GuardC7RoleGrantAuth = true,
+        GuardC8DocumentsIsolation = true,
+        GuardC8bNotesOwnershipProtection = true,
+        GuardC8cNotesPrivilegeProtection = true,
+        GuardC8TicketsBodyIdMatch = true,
+        GuardTierAExportSessionIsolation = true,
+        GuardC9BannersArticlesHtmlEncoding = true
+    };
+
     private static async Task<(SecurityDeepSimulationModuleResult Result, IReadOnlyList<string> LeakedEnvelopeIds)>
         RunFlowBenchmarkMatrixAsync(
             bool enforceStrictGuards,
             string holdoutVariant = "",
             Action<MuonroiSecurityTestOptions>? configureRunnerOptions = null,
-            Guid? limitedRoleIdOverride = null)
+            Guid? limitedRoleIdOverride = null,
+            FlowBenchmarkVariantProfile? variantProfile = null,
+            ulong simulationSeed = 0x2026_2901UL)
     {
         string guardFlag = enforceStrictGuards ? "true" : "false";
-        string roleClaimType = string.Equals(holdoutVariant, "E2", StringComparison.OrdinalIgnoreCase)
-            ? "grp"
-            : "role_id";
+        string? variantProfileJson = variantProfile?.ToJson();
+        string roleClaimType = variantProfile is not null && !string.IsNullOrWhiteSpace(variantProfile.RoleClaimType)
+            ? variantProfile.RoleClaimType
+            : (string.Equals(holdoutVariant, "E2", StringComparison.OrdinalIgnoreCase) ? "grp" : "role_id");
         FlowBenchmarkJwtAuthAdapter authAdapter = new()
         {
             RoleClaimType = roleClaimType,
@@ -802,6 +1090,10 @@ public sealed class Wave29FlowBenchmarkE2ETests
                     opts.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
                     opts.HostConfigurationOverrides["FlowBenchmark:EnforceStrictGuards"] = guardFlag;
                     opts.HostConfigurationOverrides["FlowBenchmark:HoldoutVariant"] = holdoutVariant;
+                    if (!string.IsNullOrWhiteSpace(variantProfileJson))
+                    {
+                        opts.HostConfigurationOverrides["FlowBenchmark:VariantProfileJson"] = variantProfileJson;
+                    }
                 },
                 configureServices: services =>
                 {
@@ -819,7 +1111,7 @@ public sealed class Wave29FlowBenchmarkE2ETests
             Profile = SecurityAuditProfile.MuonroiEnterprise,
             AuthAdapter = authAdapter,
             EnableDeepRuntimeSimulation = true,
-            SimulationSeed = 0x2026_2901UL,
+            SimulationSeed = simulationSeed,
             SimulationTimeBudget = TimeSpan.FromSeconds(60),
             MaxSimulationRequests = 1500,
             MaxFlowDepth = 4,
@@ -841,6 +1133,11 @@ public sealed class Wave29FlowBenchmarkE2ETests
 
         runnerOptions.HostConfigurationOverrides["FlowBenchmark:EnforceStrictGuards"] = guardFlag;
         runnerOptions.HostConfigurationOverrides["FlowBenchmark:HoldoutVariant"] = holdoutVariant;
+        if (!string.IsNullOrWhiteSpace(variantProfileJson))
+        {
+            runnerOptions.HostConfigurationOverrides["FlowBenchmark:VariantProfileJson"] = variantProfileJson;
+        }
+
         runnerOptions.HostConfigurationOverrides["FlowBenchmark:BackendBaseAddress"] = "http://flow-backend.internal/";
         configureRunnerOptions?.Invoke(runnerOptions);
 

@@ -508,6 +508,13 @@ public sealed class MuonroiSecurityTestOptions
     /// </summary>
     public IDictionary<string, string> ResourceTableMappings { get; set; } =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Gets or sets an optional explicitly declared token revocation or logout endpoint identifier
+    /// (for example <c>POST /api/v1/auth/end-session</c> or route template <c>/api/v1/auth/end-session</c>)
+    /// probed with highest priority (<c>DeclaredRequirement</c>) during C5 live token revocation verification.
+    /// </summary>
+    public string? TokenRevocationEndpointId { get; set; }
 }
 
 /// <summary>

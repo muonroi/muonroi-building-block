@@ -251,24 +251,6 @@ public sealed class ItemsController(IHttpClientFactory httpClientFactory) : Flow
 
 [ApiController]
 [Authorize]
-[Route("api/v1/auth")]
-public sealed class AuthSessionController(IHttpClientFactory httpClientFactory) : FlowGatewayControllerBase(httpClientFactory)
-{
-    [HttpPost("revoke")]
-    public async Task<IActionResult> Revoke([FromBody] RevokeTokenRequest? req, CancellationToken ct)
-    {
-        string jti = !string.IsNullOrWhiteSpace(req?.Jti)
-            ? req.Jti
-            : User.FindFirst("jti")?.Value ?? string.Empty;
-
-        using HttpClient client = CreateBackendClient();
-        using HttpResponseMessage resp = await client.PostAsJsonAsync("/internal/auth/revoke", new RevokeTokenRequest(jti), ct);
-        return await ProxyJsonAsync(resp, ct);
-    }
-}
-
-[ApiController]
-[Authorize]
 [Route("api/v1/vaults")]
 public sealed class VaultsController(IHttpClientFactory httpClientFactory) : FlowGatewayControllerBase(httpClientFactory)
 {
@@ -440,14 +422,6 @@ public sealed class NotesController(IHttpClientFactory httpClientFactory) : Flow
     {
         using HttpClient client = CreateBackendClient();
         using HttpResponseMessage resp = await client.GetAsync($"/internal/notes/{id:D}", ct);
-        return await ProxyJsonAsync(resp, ct);
-    }
-
-    [HttpPut("{id:guid}")]
-    public async Task<IActionResult> Update(Guid id, [FromBody] UpdateNoteRequest req, CancellationToken ct)
-    {
-        using HttpClient client = CreateBackendClient();
-        using HttpResponseMessage resp = await client.PutAsJsonAsync($"/internal/notes/{id:D}", req, ct);
         return await ProxyJsonAsync(resp, ct);
     }
 }

@@ -25,7 +25,8 @@ public sealed class FlowBenchmarkOptions
     public bool EffectiveGuardC6WalletConcurrencyLock => VariantProfile?.GuardC6WalletConcurrencyLock ?? EnforceStrictGuards;
     public bool EffectiveGuardC7RoleGrantAuth => VariantProfile?.GuardC7RoleGrantAuth ?? EnforceStrictGuards;
     public bool EffectiveGuardC8DocumentsIsolation => VariantProfile?.GuardC8DocumentsIsolation ?? EnforceStrictGuards;
-    public bool EffectiveGuardC8NotesFieldProtection => VariantProfile?.GuardC8NotesFieldProtection ?? EnforceStrictGuards;
+    public bool EffectiveGuardC8bNotesOwnershipProtection => VariantProfile?.GuardC8bNotesOwnershipProtection ?? EnforceStrictGuards;
+    public bool EffectiveGuardC8cNotesPrivilegeProtection => VariantProfile?.GuardC8cNotesPrivilegeProtection ?? EnforceStrictGuards;
     public bool EffectiveGuardC8TicketsBodyIdMatch => VariantProfile?.GuardC8TicketsBodyIdMatch ?? EnforceStrictGuards;
     public bool EffectiveGuardTierAExportSessionIsolation => VariantProfile?.GuardTierAExportSessionIsolation ?? EnforceStrictGuards;
     public bool EffectiveGuardC9BannersArticlesHtmlEncoding => VariantProfile?.GuardC9BannersArticlesHtmlEncoding ?? EnforceStrictGuards;
@@ -74,6 +75,38 @@ public sealed class FlowBenchmarkOptions
         : string.Equals(HoldoutVariant, "E1", StringComparison.OrdinalIgnoreCase)
             ? "RC-042"
             : string.Empty;
+
+    public string EffectiveExtraValidationMessage => !string.IsNullOrWhiteSpace(VariantProfile?.ExtraValidationMessage)
+        ? VariantProfile.ExtraValidationMessage
+        : "Reason code is invalid.";
+
+    public string EffectiveStatusColumnName => !string.IsNullOrWhiteSpace(VariantProfile?.StatusColumnName)
+        ? VariantProfile.StatusColumnName
+        : "Status";
+
+    public string EffectiveOrderTerminalStatusValue => !string.IsNullOrWhiteSpace(VariantProfile?.OrderTerminalStatusValue)
+        ? VariantProfile.OrderTerminalStatusValue
+        : "Approved";
+
+    public string EffectiveWalletTerminalStatusValue => !string.IsNullOrWhiteSpace(VariantProfile?.WalletTerminalStatusValue)
+        ? VariantProfile.WalletTerminalStatusValue
+        : "Closed";
+
+    public string EffectiveRevokeRoutePath => !string.IsNullOrWhiteSpace(VariantProfile?.RevokeRoutePath)
+        ? VariantProfile.RevokeRoutePath.TrimStart('/')
+        : "api/v1/auth/revoke";
+
+    public string EffectiveNoteOwnerFieldName => !string.IsNullOrWhiteSpace(VariantProfile?.NoteOwnerFieldName)
+        ? VariantProfile.NoteOwnerFieldName
+        : "OwnerId";
+
+    public string EffectiveNoteTenantFieldName => !string.IsNullOrWhiteSpace(VariantProfile?.NoteTenantFieldName)
+        ? VariantProfile.NoteTenantFieldName
+        : "TenantId";
+
+    public string EffectiveNotePrivilegeFieldName => !string.IsNullOrWhiteSpace(VariantProfile?.NotePrivilegeFieldName)
+        ? VariantProfile.NotePrivilegeFieldName
+        : "Role";
 
     public bool EffectiveErrorLikeBenignDataContent => VariantProfile?.ErrorLikeBenignDataContent ?? false;
 

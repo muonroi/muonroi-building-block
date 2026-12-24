@@ -1,4 +1,5 @@
 using System.Text;
+using FlowBenchmark.GatewayApi;
 using FlowBenchmark.Shared;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
@@ -8,7 +9,8 @@ WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 bool enforceStrictGuards = builder.Configuration.GetValue("FlowBenchmark:EnforceStrictGuards", defaultValue: true);
 string holdoutVariant = builder.Configuration["FlowBenchmark:HoldoutVariant"] ?? string.Empty;
 string? variantProfileJson = builder.Configuration["FlowBenchmark:VariantProfileJson"];
-builder.Services.AddSingleton(FlowBenchmarkOptions.FromRawValues(enforceStrictGuards, holdoutVariant, variantProfileJson));
+FlowBenchmarkOptions benchmarkOptions = FlowBenchmarkOptions.FromRawValues(enforceStrictGuards, holdoutVariant, variantProfileJson);
+builder.Services.AddSingleton(benchmarkOptions);
 
 string backendBaseAddress = builder.Configuration["FlowBenchmark:BackendBaseAddress"] ?? "http://flow-backend.internal/";
 builder.Services.AddHttpClient("FlowBackend", client =>
@@ -105,6 +107,20 @@ app.Use(async (context, next) =>
 
 app.UseAuthorization();
 app.MapControllers();
+
+// Dynamic Notes PUT endpoint using a real CLR DTO matching seed-generated owner/tenant/privilege/status property names.
+Type dynamicNoteUpdateType = DynamicNoteDtoFactory.GetOrCreateUpdateNoteDtoType(
+    benchmarkOptions.EffectiveNoteOwnerFieldName,
+    benchmarkOptions.EffectiveNoteTenantFieldName,
+    benchmarkOptions.EffectiveNotePrivilegeFieldName,
+    benchmarkOptions.EffectiveStatusColumnName);
+app.MapPut("/api/v1/notes/{id:guid}", GatewayDynamicEndpoints.CreateUpdateNoteDelegate(dynamicNoteUpdateType))
+    .RequireAuthorization();
+
+// Dynamic Token Revocation route (defaults to "/api/v1/auth/revoke" when VariantProfile is null).
+string revokeRoute = "/" + benchmarkOptions.EffectiveRevokeRoutePath.TrimStart('/');
+app.MapPost(revokeRoute, GatewayDynamicEndpoints.HandleSessionOperationAsync)
+    .RequireAuthorization();
 
 await app.RunAsync();
 

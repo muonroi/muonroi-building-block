@@ -193,6 +193,13 @@ public sealed class SecurityAuditOrchestrator
                     StringComparer.OrdinalIgnoreCase);
         }
 
+        if (!string.IsNullOrWhiteSpace(effectiveOptions.TokenRevocationEndpointId)
+            && !hostContext.Properties.ContainsKey(SimulationPropertyKeys.TokenRevocationEndpointId))
+        {
+            hostContext.Properties[SimulationPropertyKeys.TokenRevocationEndpointId] =
+                effectiveOptions.TokenRevocationEndpointId.Trim();
+        }
+
         // A8: Propagate resolved audit output directory to hostContext.Properties before Enterprise plugin or evidence sealing.
         if (!hostContext.Properties.TryGetValue(AuditOutputDirectoryPropertyKey, out object? existingAuditDir)
             || existingAuditDir is not string existingDirStr
@@ -1860,6 +1867,16 @@ public sealed class SecurityAuditOrchestrator
 
         int ownerTotal = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsTotal ?? 0;
         int ownerReached = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsReached ?? 0;
+        int ownerUsingOverrides = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsUsingOverrides ?? 0;
+        int ownerReachedWithoutOverrides = ownerBaselineTelemetry is not null
+            && (ownerBaselineTelemetry.AuthenticatedOwnerEndpointsReachedWithoutOverrides > 0
+                || ownerBaselineTelemetry.AuthenticatedOwnerEndpointsUsingOverrides > 0
+                || ownerReached == 0)
+            ? ownerBaselineTelemetry.AuthenticatedOwnerEndpointsReachedWithoutOverrides
+            : Math.Max(0, ownerReached - ownerUsingOverrides);
+        double ownerReachRatioWithoutOverrides = ownerTotal > 0
+            ? Math.Round((double)ownerReachedWithoutOverrides / ownerTotal, 4)
+            : 0.0;
         double ownerReachRatio;
         string flowCoverageStatus;
         string? flowCoverageInsufficientReason;
@@ -1940,7 +1957,10 @@ public sealed class SecurityAuditOrchestrator
                 .ToList(),
             AuthenticatedOwnerEndpointsTotal = ownerTotal,
             AuthenticatedOwnerEndpointsReached = ownerReached,
+            AuthenticatedOwnerEndpointsReachedWithoutOverrides = ownerReachedWithoutOverrides,
+            AuthenticatedOwnerEndpointsUsingOverrides = ownerUsingOverrides,
             AuthenticatedOwnerReachRatio = ownerReachRatio,
+            AuthenticatedOwnerReachRatioWithoutOverrides = ownerReachRatioWithoutOverrides,
             FlowCoverageStatus = flowCoverageStatus,
             FlowCoverageInsufficientReason = flowCoverageInsufficientReason,
             SimulationSeed = simulationSeed,

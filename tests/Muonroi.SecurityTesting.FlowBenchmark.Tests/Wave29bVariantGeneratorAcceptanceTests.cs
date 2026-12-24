@@ -44,7 +44,7 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
     ];
 
     private static readonly string[] RequiredChainBuckets = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9"];
-    private static readonly string[] AllTrackedBuckets = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C8a", "C8b", "C8d", "C9", "TierA"];
+    private static readonly string[] AllTrackedBuckets = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C8a", "C8b", "C8c", "C8d", "C9", "TierA"];
 
     private static readonly JsonSerializerOptions SummaryJsonOptions = new()
     {
@@ -104,6 +104,14 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 seed = $"0x{seed:X16}",
                 roleClaimType = profile.RoleClaimType,
                 extraValidationTarget = profile.ExtraValidationTarget,
+                extraValidationMessage = profile.ExtraValidationMessage,
+                statusColumnName = profile.StatusColumnName,
+                orderTerminalStatusValue = profile.OrderTerminalStatusValue,
+                walletTerminalStatusValue = profile.WalletTerminalStatusValue,
+                revokeRoutePath = profile.RevokeRoutePath,
+                noteOwnerFieldName = profile.NoteOwnerFieldName,
+                noteTenantFieldName = profile.NoteTenantFieldName,
+                notePrivilegeFieldName = profile.NotePrivilegeFieldName,
                 deferredNotesPersistence = profile.DeferredNotesPersistence,
                 errorLikeBenignDataContent = profile.ErrorLikeBenignDataContent,
                 findingsCount = result.Findings.Count,
@@ -115,16 +123,17 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
 
         sw.Stop();
 
-        // Emit formatted per-chain recall report.
+        // Emit formatted per-chain recall report (including separate Reachable vs OwnerControlBlocked metrics).
         StringBuilder table = new();
-        table.AppendLine($"=== Wave 29b V1 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
-        table.AppendLine("Chain | Injected | Detected | Recall  | Blocked(OwnerCtrl)");
-        table.AppendLine("------+----------+----------+---------+-------------------");
+        table.AppendLine($"=== Wave 29c V1+X3 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
+        table.AppendLine("Chain | Injected | Detected | Recall  | Blocked | ReachInj | ReachRecall");
+        table.AppendLine("------+----------+----------+---------+---------+----------+------------");
         foreach (string bucket in AllTrackedBuckets)
         {
             RecallCounter c = recallByChain[bucket];
             double pct = c.Injected > 0 ? (c.Detected * 100.0 / c.Injected) : 0.0;
-            table.AppendLine($"{bucket,-5} | {c.Injected,8} | {c.Detected,8} | {pct,6:F1}% | {c.OwnerControlBlocked,17}");
+            double reachPct = c.ReachableInjected > 0 ? (c.ReachableDetected * 100.0 / c.ReachableInjected) : 0.0;
+            table.AppendLine($"{bucket,-5} | {c.Injected,8} | {c.Detected,8} | {pct,6:F1}% | {c.OwnerControlBlocked,7} | {c.ReachableInjected,8} | {reachPct,10:F1}%");
         }
 
         table.AppendLine($"False Criticals: {falseCriticalDetails.Count}");
@@ -154,7 +163,12 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                         recall = recallByChain[k].Injected > 0
                             ? Math.Round(recallByChain[k].Detected / (double)recallByChain[k].Injected, 4)
                             : 0.0,
-                        ownerControlBlocked = recallByChain[k].OwnerControlBlocked
+                        ownerControlBlocked = recallByChain[k].OwnerControlBlocked,
+                        reachableInjected = recallByChain[k].ReachableInjected,
+                        reachableDetected = recallByChain[k].ReachableDetected,
+                        reachableRecall = recallByChain[k].ReachableInjected > 0
+                            ? Math.Round(recallByChain[k].ReachableDetected / (double)recallByChain[k].ReachableInjected, 4)
+                            : 0.0
                     }),
                 falseCriticalDetails,
                 falsePassDetails,
@@ -177,6 +191,27 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             recall.Should().BeGreaterThanOrEqualTo(
                 0.80,
                 $"Gate Criterion 2: chain {chain} must achieve >= 80% recall (got {c.Detected}/{c.Injected} = {recall:P1})");
+        }
+
+        foreach (string subChain in new[] { "C8a", "C8b", "C8c", "C8d", "TierA" })
+        {
+            RecallCounter c = recallByChain[subChain];
+            c.Injected.Should().BeGreaterThan(0, $"Gate Criterion 2 (X6): chain {subChain} must have at least 1 injected gap across {seeds.Count} seeds");
+            if (c.OwnerControlBlocked == 0)
+            {
+                double recall = c.Detected / (double)c.Injected;
+                recall.Should().BeGreaterThanOrEqualTo(
+                    0.80,
+                    $"Gate Criterion 2 (X6): chain {subChain} must achieve >= 80% recall (got {c.Detected}/{c.Injected} = {recall:P1})");
+            }
+            else
+            {
+                c.ReachableInjected.Should().BeGreaterThan(0, $"Gate Criterion 2 (X6): chain {subChain} must have at least 1 reachable injected gap");
+                double reachableRecall = c.ReachableDetected / (double)c.ReachableInjected;
+                reachableRecall.Should().BeGreaterThanOrEqualTo(
+                    0.90,
+                    $"Gate Criterion 2 (X6): chain {subChain} must achieve >= 90% reachable recall (got {c.ReachableDetected}/{c.ReachableInjected} = {reachableRecall:P1}, blocked={c.OwnerControlBlocked})");
+            }
         }
     }
 
@@ -493,9 +528,13 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 {
                     topCounter.OwnerControlBlocked++;
                 }
+                else if (detected)
+                {
+                    topCounter.ReachableDetected++;
+                }
             }
 
-            // Track C8a/C8b/C8d sub-buckets in addition to overall C8.
+            // Track C8a/C8b/C8c/C8d sub-buckets in addition to overall C8.
             if (!string.Equals(topBucket, entry.ChainType, StringComparison.OrdinalIgnoreCase)
                 && recallByChain.TryGetValue(entry.ChainType, out RecallCounter? subCounter))
             {
@@ -508,6 +547,10 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 if (entry.OwnerControlBlocked)
                 {
                     subCounter.OwnerControlBlocked++;
+                }
+                else if (detected)
+                {
+                    subCounter.ReachableDetected++;
                 }
             }
         }
@@ -567,8 +610,11 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
 
             "C8b" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
-                && (string.Equals(finding.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(finding.CweId, "CWE-915", StringComparison.OrdinalIgnoreCase))
+                && string.Equals(finding.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
+
+            "C8c" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(finding.CweId, "CWE-915", StringComparison.OrdinalIgnoreCase)
                 && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
 
             "C8d" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
@@ -617,8 +663,10 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             "C8a" => details.Contains("ChainType=C8a;", StringComparison.OrdinalIgnoreCase)
                 && EndpointMatches(rec.EndpointId, entry.EndpointPattern),
 
-            "C8b" => (details.Contains("ChainType=C8b;", StringComparison.OrdinalIgnoreCase)
-                    || details.Contains("ChainType=C8c;", StringComparison.OrdinalIgnoreCase))
+            "C8b" => details.Contains("ChainType=C8b;", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(rec.EndpointId, entry.EndpointPattern),
+
+            "C8c" => details.Contains("ChainType=C8c;", StringComparison.OrdinalIgnoreCase)
                 && EndpointMatches(rec.EndpointId, entry.EndpointPattern),
 
             "C8d" => details.Contains("ChainType=C8d;", StringComparison.OrdinalIgnoreCase)
@@ -640,6 +688,8 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
         public int Injected { get; set; }
         public int Detected { get; set; }
         public int OwnerControlBlocked { get; set; }
+        public int ReachableDetected { get; set; }
+        public int ReachableInjected => Math.Max(0, Injected - OwnerControlBlocked);
     }
 
     private sealed record SeedEvaluationOutcome(

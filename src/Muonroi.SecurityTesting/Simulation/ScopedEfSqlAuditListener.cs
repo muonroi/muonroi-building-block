@@ -74,6 +74,10 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         @"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
         RegexOptions.Compiled);
 
+    private static readonly Regex InlineCompactGuidRegex = new(
+        @"'(?<guid>[0-9a-fA-F]{32})'",
+        RegexOptions.Compiled);
+
     private static readonly Regex LeadingNoiseRegex = new(
         @"^(?:\s*(?:--[^\r\n]*|/\*[\s\S]*?\*/|SET\s+[^;]+;|DECLARE\s+[^;]+;)\s*)+",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -892,6 +896,23 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
                     }
                 }
             }
+
+            foreach (Match match in InlineCompactGuidRegex.Matches(sql))
+            {
+                if (values.Count >= MaxReferencedIdsPerCommand)
+                {
+                    break;
+                }
+
+                if (Guid.TryParse(match.Groups["guid"].Value, out Guid compactGuid) && compactGuid != Guid.Empty)
+                {
+                    string formatted = compactGuid.ToString("D");
+                    if (seen.Add(formatted))
+                    {
+                        values.Add(formatted);
+                    }
+                }
+            }
         }
 
         return values.Count > 0 ? values : null;
@@ -969,6 +990,18 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         return numericOnly;
     }
 
+    private static bool IsJtiParameterName(string? paramName)
+    {
+        if (string.IsNullOrWhiteSpace(paramName))
+        {
+            return false;
+        }
+
+        string cleaned = paramName.Trim().TrimStart('@', ':', '$', '?');
+        return string.Equals(cleaned, "jti", StringComparison.OrdinalIgnoreCase)
+            || cleaned.EndsWith("jti", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static string? TryExtractScalarIdValue(string paramName, object rawVal)
     {
         switch (rawVal)
@@ -987,6 +1020,14 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
                 if (Guid.TryParse(trimmed, out Guid parsedGuid) && parsedGuid != Guid.Empty)
                 {
                     return parsedGuid.ToString("D");
+                }
+
+                if (IsJtiParameterName(paramName)
+                    && trimmed.Length is >= 6 and <= 64
+                    && !trimmed.Contains('.', StringComparison.Ordinal)
+                    && !trimmed.Any(char.IsWhiteSpace))
+                {
+                    return trimmed;
                 }
 
                 if (trimmed.Length <= 20

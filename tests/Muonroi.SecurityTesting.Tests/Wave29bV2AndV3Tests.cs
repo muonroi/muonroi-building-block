@@ -305,7 +305,7 @@ public sealed class Wave29bV2AndV3Tests
             readBackConfirmedMutation: false,
             targetEntityId: "ord-1",
             isExplicitAuthRejection: true,
-            ownerControlSucceeded: false,
+            ownerControlSucceeded: true,
             rejectionReason: "Access denied",
             authRejectionInferenceSource: SecurityFlowInferenceSources.Keyword);
         law1PhraseReject.Verdict.Should().Be("Pass");

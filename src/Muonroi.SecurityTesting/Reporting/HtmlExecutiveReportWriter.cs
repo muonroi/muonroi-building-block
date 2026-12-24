@@ -337,6 +337,21 @@ public sealed class HtmlExecutiveReportWriter
                     ? "kpi-danger"
                     : "kpi-success",
                 ownerReachLabel);
+            string noOverrideLabel = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0}/{1} ({2:0.0}%) without overrides · {3} using overrides",
+                coverage.AuthenticatedOwnerEndpointsReachedWithoutOverrides,
+                coverage.AuthenticatedOwnerEndpointsTotal,
+                coverage.AuthenticatedOwnerReachRatioWithoutOverrides * 100.0,
+                coverage.AuthenticatedOwnerEndpointsUsingOverrides);
+            AppendKpiCard(
+                sb,
+                "Owner Reach (No Overrides) %",
+                (int)Math.Round(coverage.AuthenticatedOwnerReachRatioWithoutOverrides * 100.0, MidpointRounding.AwayFromZero),
+                coverage.AuthenticatedOwnerReachRatioWithoutOverrides < 0.80
+                    ? "kpi-accent-amber"
+                    : "kpi-success",
+                noOverrideLabel);
         }
         else if (string.Equals(coverage.FlowCoverageStatus, "NotMeasured", StringComparison.OrdinalIgnoreCase))
         {
