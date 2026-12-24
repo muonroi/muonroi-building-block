@@ -337,4 +337,72 @@ public class AuthorizeInternalTests
     }
 
     #endregion
+
+    #region ResolveTokenFromHttpContext - JWT validation failure logging
+
+    [Theory]
+    // Valid base64url characters, but the payload was truncated so it no longer decodes to JSON (IDX12723).
+    [InlineData(true, "IDX12723")]
+    // Well-formed token signed with a different secret and no kid (IDX10517).
+    [InlineData(false, "IDX10517")]
+    public async Task ResolveTokenFromHttpContext_InvalidJwt_LogsExceptionThroughLogger_NotConsole(
+        bool truncatePayload, string expectedErrorCode)
+    {
+        MTokenInfo tokenInfo = new()
+        {
+            UseRsa = false,
+            SymmetricSecretKey = "unit-test-secret-key-0123456789-abcdef",
+            Issuer = "https://unit.test",
+            Audience = "https://unit.test"
+        };
+        string signingSecret = truncatePayload ? tokenInfo.SymmetricSecretKey : "a-different-secret-key-9876543210-zyxw";
+        string token = new System.IdentityModel.Tokens.Jwt.JwtSecurityTokenHandler().WriteToken(
+            new System.IdentityModel.Tokens.Jwt.JwtSecurityToken(
+                tokenInfo.Issuer,
+                tokenInfo.Audience,
+                [new System.Security.Claims.Claim("user_identifier", Guid.NewGuid().ToString())],
+                expires: DateTime.UtcNow.AddHours(1),
+                signingCredentials: new Microsoft.IdentityModel.Tokens.SigningCredentials(
+                    new Microsoft.IdentityModel.Tokens.SymmetricSecurityKey(System.Text.Encoding.UTF8.GetBytes(signingSecret)),
+                    "HS256")));
+        if (truncatePayload)
+        {
+            string[] parts = token.Split('.');
+            token = $"{parts[0]}.{parts[1][..^3]}.{parts[2]}";
+        }
+
+        Microsoft.AspNetCore.Http.DefaultHttpContext context = new();
+        context.Request.Method = "GET";
+        context.Request.Path = "/api/v1/orders";
+        context.Request.Headers.Authorization = $"Bearer {token}";
+        IMLog<MDbContext> logger = Substitute.For<IMLog<MDbContext>>();
+        using AuthTestDbContext db = new(new DbContextOptionsBuilder<AuthTestDbContext>().UseSqlite("DataSource=:memory:").Options);
+
+        TextWriter originalError = Console.Error;
+        using StringWriter capturedError = new();
+        Console.SetError(capturedError);
+        MRefreshToken? result;
+        try
+        {
+            result = await db.ResolveTokenFromHttpContext(
+                context, Substitute.For<Muonroi.Caching.Memory.MultiLevel.IMultiLevelCacheService>(), logger, tokenInfo: tokenInfo);
+        }
+        finally
+        {
+            Console.SetError(originalError);
+        }
+
+        result.Should().BeNull();
+        context.Response.StatusCode.Should().Be(401);
+        capturedError.ToString().Should().NotContain("JWT validation failed");
+
+        object?[] logCall = logger.ReceivedCalls()
+            .Where(c => c.GetMethodInfo().Name == nameof(ILogger.Log))
+            .Should().ContainSingle().Subject.GetArguments();
+        logCall[0].Should().Be(LogLevel.Warning);
+        logCall[2]!.ToString().Should().Contain("GET").And.Contain("/api/v1/orders").And.NotContain(token);
+        logCall[3].Should().BeAssignableTo<Exception>().Which.Message.Should().Contain(expectedErrorCode);
+    }
+
+    #endregion
 }

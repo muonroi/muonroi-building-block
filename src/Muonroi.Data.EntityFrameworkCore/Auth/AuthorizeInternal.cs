@@ -5,7 +5,6 @@ namespace Muonroi.Data.EntityFrameworkCore.Auth;
 /// Internal helpers for authentication and token validation using EF Core.
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0002", Justification = "Auth helper methods use null-forgiving on token fields validated by JWT library contracts; unconstrained generics prevent MGuard.NotNull.")]
-[SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Static JWT helper class has no DI logger; JWT validation failures are surfaced via Debug/Console.Error to satisfy the No-Silent-Catch rule.")]
 public static class AuthorizeInternal
 {
     private const string BearerPrefix = "Bearer ";
@@ -48,10 +47,13 @@ public static class AuthorizeInternal
         MTokenInfo? tokenInfo = null)
         where TDbContext : MDbContext
     {
-        if (!TryGetValidatedClaims(authorizationHeader, context, tokenInfo, out List<Claim>? claims))
+        if (!TryGetValidatedClaims(authorizationHeader, context, tokenInfo, out List<Claim>? claims, out Exception? validationError))
         {
             context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-            logger?.Warn("JWT validation failed while resolving token validity context");
+            // Correlation id is left to the ambient log scope: the request header is client-controlled.
+            logger?.LogWarning(validationError,
+                "JWT validation failed while resolving token validity context. Method={Method}, Path={Path}",
+                context.Request.Method, context.Request.Path.Value);
             return null;
         }
 
@@ -144,9 +146,11 @@ public static class AuthorizeInternal
         string authorizationHeader,
         HttpContext context,
         MTokenInfo? tokenInfo,
-        out List<Claim> claims)
+        out List<Claim> claims,
+        out Exception? validationError)
     {
         claims = [];
+        validationError = null;
 
         if (string.IsNullOrWhiteSpace(authorizationHeader))
         {
@@ -187,10 +191,8 @@ public static class AuthorizeInternal
         }
         catch (Exception ex)
         {
-            // Surface JWT validation failures so they are visible in dev logs.
-            // Re-silence after diagnosis is complete.
-            System.Diagnostics.Debug.WriteLine($"[TryGetValidatedClaims] JWT validation failed: {ex.GetType().Name}: {ex.Message}");
-            Console.Error.WriteLine($"[TryGetValidatedClaims] JWT validation failed: {ex.GetType().Name}: {ex.Message}");
+            // Logged by the caller, which owns the logger and the request context.
+            validationError = ex;
             return false;
         }
     }
