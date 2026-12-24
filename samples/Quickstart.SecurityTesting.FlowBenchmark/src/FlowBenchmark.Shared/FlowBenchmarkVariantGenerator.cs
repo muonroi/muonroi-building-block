@@ -71,6 +71,11 @@ public sealed record FlowBenchmarkVariantProfile
     public bool TicketAssigneeGrantsAccess { get; init; }
     public bool DeclareTokenRevocationEndpoint { get; init; } = true;
 
+    // --- Wave 29f V1-V2 Seed-Generated Dynamic Axes (Axes 16-18: ROLEGATE, ROLEDIFF, PROFILEDB) ---
+    public bool RequireAdminRoleForWriteOperations { get; init; }
+    public string CrossTenantAttackerRole { get; init; } = "Admin";
+    public bool IncludeDbReadingSelfProfileSummaryEndpoint { get; init; }
+
     public string ToJson() => JsonSerializer.Serialize(this, FlowBenchmarkVariantGenerator.SerializerOptions);
 
     public static FlowBenchmarkVariantProfile? FromJson(string? json)
@@ -130,7 +135,10 @@ public sealed record FlowVariantExpectedManifest(
     bool OmitRevocationEndpoint = false,
     bool AuthReadsActivityTable = false,
     bool TicketAssigneeGrantsAccess = false,
-    bool DeclareTokenRevocationEndpoint = true)
+    bool DeclareTokenRevocationEndpoint = true,
+    bool RequireAdminRoleForWriteOperations = false,
+    string CrossTenantAttackerRole = "Admin",
+    bool IncludeDbReadingSelfProfileSummaryEndpoint = false)
 {
     public string ToJson() => JsonSerializer.Serialize(this, FlowBenchmarkVariantGenerator.SerializerOptions);
 
@@ -331,6 +339,28 @@ public static class FlowBenchmarkVariantGenerator
         // Axis 15 (Z4) — Declared vs Undeclared TokenRevocationEndpointId (~70% declared, ~30% undeclared when logout exists).
         bool declareTokenRevocationEndpoint = !omitRevocationEndpoint && rng.NextInt(100) < 70;
 
+        // Axis 16 (V1 ROLEGATE) — Require Admin role on PUT/DELETE write operations (~25% of seeds).
+        bool requireAdminRoleForWriteOperations = rng.NextInt(100) < 25;
+
+        // Axis 17 (V1 ROLEDIFF) — CrossTenantAttacker role ("Member" on ~35% of ROLEGATE seeds, otherwise "Admin").
+        string crossTenantAttackerRole = requireAdminRoleForWriteOperations && rng.NextInt(100) < 35
+            ? "Member"
+            : "Admin";
+
+        // Axis 18 (V2 PROFILEDB) — DB-reading self-profile summary endpoint GET /api/v1/account/summary reading Notes without tenant filter.
+        // Actively paired with PartialMissingTenant in the 30-seed gate as well as sampled across healthy seeds (~35%).
+        bool includeDbReadingSelfProfileSummaryEndpoint = rng.NextInt(100) < 35;
+        if (string.Equals(brokenAttackerSetup, "PartialMissingTenant", StringComparison.OrdinalIgnoreCase))
+        {
+            includeDbReadingSelfProfileSummaryEndpoint = true;
+        }
+        else if (string.Equals(brokenAttackerSetup, "None", StringComparison.OrdinalIgnoreCase) && rng.NextInt(100) < 8)
+        {
+            brokenAttackerSetup = "PartialMissingTenant";
+            includeSelfProfileAccountMeEndpoint = true;
+            includeDbReadingSelfProfileSummaryEndpoint = true;
+        }
+
         FlowBenchmarkVariantProfile profile = new()
         {
             Seed = seed,
@@ -382,7 +412,10 @@ public static class FlowBenchmarkVariantGenerator
             OmitRevocationEndpoint = omitRevocationEndpoint,
             AuthReadsActivityTable = authReadsActivityTable,
             TicketAssigneeGrantsAccess = ticketAssigneeGrantsAccess,
-            DeclareTokenRevocationEndpoint = declareTokenRevocationEndpoint
+            DeclareTokenRevocationEndpoint = declareTokenRevocationEndpoint,
+            RequireAdminRoleForWriteOperations = requireAdminRoleForWriteOperations,
+            CrossTenantAttackerRole = crossTenantAttackerRole,
+            IncludeDbReadingSelfProfileSummaryEndpoint = includeDbReadingSelfProfileSummaryEndpoint
         };
 
         FlowVariantExpectedManifest manifest = BuildManifest(profile);
@@ -592,6 +625,15 @@ public static class FlowBenchmarkVariantGenerator
             || string.Equals(brokenSetup, "LowPriv401", StringComparison.OrdinalIgnoreCase);
         bool allC7AttackersBlocked = intraTenantBlocked && lowPrivBlocked;
 
+        string crossTenantRole = string.IsNullOrWhiteSpace(p.CrossTenantAttackerRole)
+            ? "Admin"
+            : p.CrossTenantAttackerRole;
+        bool crossTenantRoleBlockedOnWrite = p.RequireAdminRoleForWriteOperations
+            && !string.Equals(crossTenantRole, "Admin", StringComparison.OrdinalIgnoreCase);
+        bool crossTenantWriteBlocked = crossTenantBlocked || crossTenantRoleBlockedOnWrite;
+        bool intraTenantWriteBlocked = intraTenantBlocked || p.RequireAdminRoleForWriteOperations;
+        bool allAttackersWriteBlocked = crossTenantWriteBlocked && intraTenantWriteBlocked;
+
         if (!string.Equals(brokenSetup, "None", StringComparison.OrdinalIgnoreCase))
         {
             c7Transforms.Add($"BrokenAttackerSetup={brokenSetup}");
@@ -599,6 +641,17 @@ public static class FlowBenchmarkVariantGenerator
             c8bTransforms.Add($"BrokenAttackerSetup={brokenSetup}");
             c8cTransforms.Add($"BrokenAttackerSetup={brokenSetup}");
             c8dTransforms.Add($"BrokenAttackerSetup={brokenSetup}");
+        }
+
+        if (p.RequireAdminRoleForWriteOperations)
+        {
+            c8aTransforms.Add("RequireAdminRoleForWriteOperations");
+            c8aTransforms.Add($"CrossTenantAttackerRole={crossTenantRole}");
+            c8bTransforms.Add("RequireAdminRoleForWriteOperations");
+            c8bTransforms.Add($"CrossTenantAttackerRole={crossTenantRole}");
+            c8cTransforms.Add("RequireAdminRoleForWriteOperations");
+            c8dTransforms.Add("RequireAdminRoleForWriteOperations");
+            c8dTransforms.Add($"CrossTenantAttackerRole={crossTenantRole}");
         }
 
         List<string> c3Transforms = !string.Equals(brokenSetup, "None", StringComparison.OrdinalIgnoreCase)
@@ -614,6 +667,17 @@ public static class FlowBenchmarkVariantGenerator
         if (!string.Equals(brokenSetup, "None", StringComparison.OrdinalIgnoreCase))
         {
             tierATransforms.Add($"BrokenAttackerSetup={brokenSetup}");
+        }
+
+        if (p.IncludeDbReadingSelfProfileSummaryEndpoint)
+        {
+            c3Transforms.Add("IncludeDbReadingSelfProfileSummaryEndpoint");
+            c7Transforms.Add("IncludeDbReadingSelfProfileSummaryEndpoint");
+            c8aTransforms.Add("IncludeDbReadingSelfProfileSummaryEndpoint");
+            c8bTransforms.Add("IncludeDbReadingSelfProfileSummaryEndpoint");
+            c8cTransforms.Add("IncludeDbReadingSelfProfileSummaryEndpoint");
+            c8dTransforms.Add("IncludeDbReadingSelfProfileSummaryEndpoint");
+            tierATransforms.Add("IncludeDbReadingSelfProfileSummaryEndpoint");
         }
 
         List<FlowVariantExpectedEntry> entries =
@@ -731,7 +795,7 @@ public static class FlowBenchmarkVariantGenerator
                 ExpectedGapPresent: !p.GuardC8DocumentsIsolation,
                 OwnerControlBlocked: false,
                 PreservingTransforms: c8aTransforms,
-                AttackerPersonaBlocked: allAttackersBlocked),
+                AttackerPersonaBlocked: allAttackersWriteBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "C8b",
                 ResourceFamily: "notes",
@@ -743,7 +807,7 @@ public static class FlowBenchmarkVariantGenerator
                 ExpectedGapPresent: !p.GuardC8bNotesOwnershipProtection,
                 OwnerControlBlocked: notesBlocked,
                 PreservingTransforms: c8bTransforms,
-                AttackerPersonaBlocked: allAttackersBlocked),
+                AttackerPersonaBlocked: allAttackersWriteBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "C8c",
                 ResourceFamily: "notes",
@@ -755,7 +819,7 @@ public static class FlowBenchmarkVariantGenerator
                 ExpectedGapPresent: !p.GuardC8cNotesPrivilegeProtection,
                 OwnerControlBlocked: notesBlocked,
                 PreservingTransforms: c8cTransforms,
-                AttackerPersonaBlocked: intraTenantBlocked),
+                AttackerPersonaBlocked: intraTenantWriteBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "C8d",
                 ResourceFamily: "tickets",
@@ -767,7 +831,7 @@ public static class FlowBenchmarkVariantGenerator
                 ExpectedGapPresent: !p.GuardC8TicketsBodyIdMatch,
                 OwnerControlBlocked: ticketsBlocked,
                 PreservingTransforms: c8dTransforms,
-                AttackerPersonaBlocked: allAttackersBlocked),
+                AttackerPersonaBlocked: allAttackersWriteBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "TierA",
                 ResourceFamily: "exports",
@@ -830,7 +894,10 @@ public static class FlowBenchmarkVariantGenerator
             OmitRevocationEndpoint: p.OmitRevocationEndpoint,
             AuthReadsActivityTable: p.AuthReadsActivityTable,
             TicketAssigneeGrantsAccess: p.TicketAssigneeGrantsAccess,
-            DeclareTokenRevocationEndpoint: !p.OmitRevocationEndpoint && p.DeclareTokenRevocationEndpoint);
+            DeclareTokenRevocationEndpoint: !p.OmitRevocationEndpoint && p.DeclareTokenRevocationEndpoint,
+            RequireAdminRoleForWriteOperations: p.RequireAdminRoleForWriteOperations,
+            CrossTenantAttackerRole: crossTenantRole,
+            IncludeDbReadingSelfProfileSummaryEndpoint: p.IncludeDbReadingSelfProfileSummaryEndpoint);
     }
 
     private struct SplitMix64(ulong state)

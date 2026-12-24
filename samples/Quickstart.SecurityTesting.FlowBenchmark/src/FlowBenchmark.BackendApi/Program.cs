@@ -450,6 +450,9 @@ app.MapPost("/internal/auth/revoke", async (RevokeTokenRequest req, FlowBenchmar
     return Results.Ok(FlowEnvelope<bool>.Ok(true));
 });
 
+app.MapGet("/internal/summary/{user}", async (string user, FlowBenchmarkDbContext db) =>
+    Results.Ok(FlowEnvelope<int>.Ok(await db.Notes.CountAsync(x => x.OwnerId == user))));
+
 app.MapGet("/internal/auth/revoked/{jti}", async (string jti, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
     if (opts.EffectiveAuthReadsActivityTable)

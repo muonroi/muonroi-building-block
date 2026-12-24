@@ -34,7 +34,10 @@ namespace Muonroi.SecurityTesting.Mesh;
 /// <param name="PeerSqlInsertReferencedIds">Optional distinct sanitized entity identifier values referenced specifically in substantive <c>INSERT</c>/<c>REPLACE</c> statements, or <see langword="null"/> when SQL capture was unavailable.</param>
 /// <param name="PeerSqlWriteEvents">Optional chronologically ordered substantive SQL write events (with global monotonic sequence numbers, UTC ticks, table names, operations, updated columns, and referenced IDs) executed by the target peer service during this hop.</param>
 /// <param name="PeerSqlReadTables">Optional distinct ordered list of substantive table names read via SQL <c>SELECT</c> commands by the target peer service during this hop, or <see langword="null"/> when no substantive reads occurred.</param>
-/// <param name="PeerSqlHasTenantPredicate">Whether at least one substantive SQL command executed by the target peer service during this hop carried a tenant predicate in its <c>WHERE</c> clause.</param>
+/// <param name="PeerSqlHasTenantPredicate">Whether at least one substantive SQL command executed by the target peer service during this hop carried a non-empty tenant predicate in its <c>WHERE</c> clause.</param>
+/// <param name="PeerSqlHasTenantInsert">Whether at least one substantive SQL <c>INSERT</c> command executed by the target peer service during this hop bound a non-empty tenant column value.</param>
+/// <param name="PeerSqlWhereParameterValues">Optional distinct non-empty scalar parameter values referenced in substantive <c>WHERE</c> clauses on the target peer service during this hop.</param>
+/// <param name="PeerSqlInsertParameterValues">Optional distinct non-empty scalar parameter values referenced in substantive <c>INSERT</c> commands on the target peer service during this hop.</param>
 public sealed record MeshHttpCallRecord(
     string SourceService,
     string TargetService,
@@ -60,7 +63,10 @@ public sealed record MeshHttpCallRecord(
     IReadOnlyList<string>? PeerSqlInsertReferencedIds = null,
     IReadOnlyList<PeerSqlWriteEventRecord>? PeerSqlWriteEvents = null,
     IReadOnlyList<string>? PeerSqlReadTables = null,
-    bool PeerSqlHasTenantPredicate = false);
+    bool PeerSqlHasTenantPredicate = false,
+    bool PeerSqlHasTenantInsert = false,
+    IReadOnlyList<string>? PeerSqlWhereParameterValues = null,
+    IReadOnlyList<string>? PeerSqlInsertParameterValues = null);
 
 /// <summary>
 /// Represents an integration or domain event envelope routed through <see cref="InMemoryMeshEventBridge"/>.
@@ -1058,7 +1064,10 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 PeerSqlInsertReferencedIds: peerSqlSummary.InsertReferencedIds,
                 PeerSqlWriteEvents: peerSqlSummary.WriteEvents,
                 PeerSqlReadTables: peerSqlSummary.ReadTables,
-                PeerSqlHasTenantPredicate: peerSqlSummary.HasTenantPredicate);
+                PeerSqlHasTenantPredicate: peerSqlSummary.HasTenantPredicate,
+                PeerSqlHasTenantInsert: peerSqlSummary.HasTenantInsert,
+                PeerSqlWhereParameterValues: peerSqlSummary.WhereParameterValues,
+                PeerSqlInsertParameterValues: peerSqlSummary.InsertParameterValues);
 
             lock (_sync)
             {
@@ -1109,7 +1118,10 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 PeerSqlInsertReferencedIds: peerSqlSummary.InsertReferencedIds,
                 PeerSqlWriteEvents: peerSqlSummary.WriteEvents,
                 PeerSqlReadTables: peerSqlSummary.ReadTables,
-                PeerSqlHasTenantPredicate: peerSqlSummary.HasTenantPredicate);
+                PeerSqlHasTenantPredicate: peerSqlSummary.HasTenantPredicate,
+                PeerSqlHasTenantInsert: peerSqlSummary.HasTenantInsert,
+                PeerSqlWhereParameterValues: peerSqlSummary.WhereParameterValues,
+                PeerSqlInsertParameterValues: peerSqlSummary.InsertParameterValues);
 
             lock (_sync)
             {

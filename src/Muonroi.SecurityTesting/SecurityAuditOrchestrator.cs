@@ -384,6 +384,7 @@ public sealed class SecurityAuditOrchestrator
         IReadOnlyList<EndpointArchetypeSummaryRecord> endpointArchetypeSummary = [];
         IReadOnlyList<SecurityPersonaOperationalStatusRecord> personaOperationalStatuses = [];
         IReadOnlyList<SecurityPersonaResourceCapabilityRecord> personaResourceCapabilities = [];
+        IReadOnlyList<string> ownershipUnverifiedEndpoints = [];
         bool tokenRevocationEndpointDeclared = !string.IsNullOrWhiteSpace(effectiveOptions.TokenRevocationEndpointId)
             || (hostContext.Properties.TryGetValue(SimulationPropertyKeys.TokenRevocationEndpointId, out object? rawTokenRevokeId)
                 && rawTokenRevokeId is string rawTokenRevokeStr
@@ -405,6 +406,7 @@ public sealed class SecurityAuditOrchestrator
                 IReadOnlyList<EndpointArchetypeSummaryRecord> mergedEndpointArchetypeSummary,
                 IReadOnlyList<SecurityPersonaOperationalStatusRecord> mergedPersonaOperationalStatuses,
                 IReadOnlyList<SecurityPersonaResourceCapabilityRecord> mergedPersonaResourceCapabilities,
+                IReadOnlyList<string> mergedOwnershipUnverifiedEndpoints,
                 bool mergedTokenRevocationDeclared,
                 string? mergedTokenRevocationWarning
             ) = await ExecuteDeepSimulationAsync(
@@ -427,6 +429,7 @@ public sealed class SecurityAuditOrchestrator
             endpointArchetypeSummary = mergedEndpointArchetypeSummary;
             personaOperationalStatuses = mergedPersonaOperationalStatuses;
             personaResourceCapabilities = mergedPersonaResourceCapabilities;
+            ownershipUnverifiedEndpoints = mergedOwnershipUnverifiedEndpoints;
             tokenRevocationEndpointDeclared = tokenRevocationEndpointDeclared || mergedTokenRevocationDeclared;
             tokenRevocationCoverageWarning = tokenRevocationEndpointDeclared ? null : mergedTokenRevocationWarning;
             if (simulationSurfaces.Count > 0)
@@ -517,6 +520,7 @@ public sealed class SecurityAuditOrchestrator
             effectiveSeed,
             personaOperationalStatuses,
             personaResourceCapabilities,
+            ownershipUnverifiedEndpoints,
             tokenRevocationEndpointDeclared,
             tokenRevocationCoverageWarning);
 
@@ -1021,6 +1025,7 @@ public sealed class SecurityAuditOrchestrator
         IReadOnlyList<EndpointArchetypeSummaryRecord> EndpointArchetypeSummary,
         IReadOnlyList<SecurityPersonaOperationalStatusRecord> PersonaOperationalStatuses,
         IReadOnlyList<SecurityPersonaResourceCapabilityRecord> PersonaResourceCapabilities,
+        IReadOnlyList<string> OwnershipUnverifiedEndpoints,
         bool TokenRevocationEndpointDeclared,
         string? TokenRevocationCoverageWarning
     )> ExecuteDeepSimulationAsync(
@@ -1116,7 +1121,8 @@ public sealed class SecurityAuditOrchestrator
         Dictionary<string, int> mergedFlowGraphEdgesBySource = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, EndpointArchetypeSummaryRecord> mergedArchetypesByEndpoint = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, SecurityPersonaOperationalStatusRecord> mergedPersonaStatuses = new(StringComparer.OrdinalIgnoreCase);
-        Dictionary<(string Persona, string ResourceFamily), SecurityPersonaResourceCapabilityRecord> mergedPersonaCapabilities = [];
+        Dictionary<(string Persona, string EndpointOrFamily), SecurityPersonaResourceCapabilityRecord> mergedPersonaCapabilities = [];
+        HashSet<string> mergedOwnershipUnverifiedEndpoints = new(StringComparer.OrdinalIgnoreCase);
         bool anyModuleTokenRevocationDeclared = false;
         string? mergedTokenRevocationCoverageWarning = null;
 
@@ -1240,22 +1246,45 @@ public sealed class SecurityAuditOrchestrator
                         }
                     }
 
-                    if (result.PersonaResourceCapabilities is { Count: > 0 })
+                    IReadOnlyList<SecurityPersonaResourceCapabilityRecord>? moduleCaps =
+                        result.PersonaEndpointCapabilities is { Count: > 0 }
+                            ? result.PersonaEndpointCapabilities
+                            : result.PersonaResourceCapabilities;
+                    if (moduleCaps is { Count: > 0 })
                     {
-                        foreach (SecurityPersonaResourceCapabilityRecord cap in result.PersonaResourceCapabilities)
+                        foreach (SecurityPersonaResourceCapabilityRecord cap in moduleCaps)
                         {
-                            if (string.IsNullOrWhiteSpace(cap.Persona) || string.IsNullOrWhiteSpace(cap.ResourceFamily))
+                            if (string.IsNullOrWhiteSpace(cap.Persona))
                             {
                                 continue;
                             }
 
-                            (string Persona, string ResourceFamily) capKey = (
+                            string targetKey = !string.IsNullOrWhiteSpace(cap.EndpointId)
+                                ? cap.EndpointId.Trim()
+                                : cap.ResourceFamily.Trim();
+                            if (string.IsNullOrWhiteSpace(targetKey))
+                            {
+                                continue;
+                            }
+
+                            (string Persona, string EndpointOrFamily) capKey = (
                                 cap.Persona.ToUpperInvariant(),
-                                cap.ResourceFamily.ToUpperInvariant());
+                                targetKey.ToUpperInvariant());
                             if (!mergedPersonaCapabilities.TryGetValue(capKey, out SecurityPersonaResourceCapabilityRecord? existingCap)
                                 || (!existingCap.IsCapable && cap.IsCapable))
                             {
                                 mergedPersonaCapabilities[capKey] = cap;
+                            }
+                        }
+                    }
+
+                    if (result.OwnershipUnverifiedEndpoints is { Count: > 0 })
+                    {
+                        foreach (string unverifiedEp in result.OwnershipUnverifiedEndpoints)
+                        {
+                            if (!string.IsNullOrWhiteSpace(unverifiedEp))
+                            {
+                                mergedOwnershipUnverifiedEndpoints.Add(unverifiedEp.Trim());
                             }
                         }
                     }
@@ -1347,7 +1376,11 @@ public sealed class SecurityAuditOrchestrator
                 .ToList(),
             mergedPersonaCapabilities.Values
                 .OrderBy(static c => c.Persona, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(static c => c.EndpointId, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(static c => c.ResourceFamily, StringComparer.OrdinalIgnoreCase)
+                .ToList(),
+            mergedOwnershipUnverifiedEndpoints
+                .OrderBy(static e => e, StringComparer.OrdinalIgnoreCase)
                 .ToList(),
             anyModuleTokenRevocationDeclared,
             mergedTokenRevocationCoverageWarning);
@@ -1787,6 +1820,7 @@ public sealed class SecurityAuditOrchestrator
         ulong simulationSeed = 0UL,
         IReadOnlyList<SecurityPersonaOperationalStatusRecord>? personaOperationalStatuses = null,
         IReadOnlyList<SecurityPersonaResourceCapabilityRecord>? personaResourceCapabilities = null,
+        IReadOnlyList<string>? ownershipUnverifiedEndpoints = null,
         bool tokenRevocationEndpointDeclared = false,
         string? tokenRevocationCoverageWarning = null)
     {
@@ -2097,6 +2131,12 @@ public sealed class SecurityAuditOrchestrator
                 : [],
             PersonaResourceCapabilities = personaResourceCapabilities is not null
                 ? [.. personaResourceCapabilities]
+                : [],
+            PersonaEndpointCapabilities = personaResourceCapabilities is not null
+                ? [.. personaResourceCapabilities]
+                : [],
+            OwnershipUnverifiedEndpoints = ownershipUnverifiedEndpoints is not null
+                ? [.. ownershipUnverifiedEndpoints]
                 : [],
             TokenRevocationEndpointDeclared = tokenRevocationEndpointDeclared,
             TokenRevocationCoverageWarning = tokenRevocationEndpointDeclared ? null : tokenRevocationCoverageWarning,

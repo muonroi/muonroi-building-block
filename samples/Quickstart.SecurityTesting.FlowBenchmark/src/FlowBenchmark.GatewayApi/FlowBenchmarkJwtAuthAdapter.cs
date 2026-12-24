@@ -25,6 +25,8 @@ public sealed class FlowBenchmarkJwtAuthAdapter : ISecurityAuthAdapter
 
     public string BrokenAttackerSetup { get; init; } = "None";
 
+    public string CrossTenantAttackerRole { get; init; } = "Admin";
+
     public bool AssignAdminRoleToLowPriv { get; init; }
 
     public string ActiveOwnerJti => _activeOwnerJti;
@@ -101,7 +103,7 @@ public sealed class FlowBenchmarkJwtAuthAdapter : ISecurityAuthAdapter
             SecurityPersonaDescriptor.CrossTenantAttacker => (
                 FlowBenchmarkSeedIds.AttackerUserB,
                 FlowBenchmarkSeedIds.TenantB,
-                "Admin",
+                string.IsNullOrWhiteSpace(CrossTenantAttackerRole) ? "Admin" : CrossTenantAttackerRole,
                 FlowBenchmarkSeedIds.AdminRoleB,
                 "attacker-b-jti",
                 DateTime.UtcNow.AddHours(1),

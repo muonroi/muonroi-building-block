@@ -1705,6 +1705,254 @@ public sealed class Wave29FlowBenchmarkE2ETests
             "Z4 (Declared): declaring TokenRevocationEndpointId must not emit TokenRevocationCoverageWarning");
     }
 
+    // =========================================================================
+    // Official Wave 29f Holdout Regression Suite (V1 ROLEGATE, V1 ROLEDIFF, V2 PROFILEDB)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_V1_RoleGate_MemberBlockedOnPutDelete_ZeroFalsePass_AdminCrossTenantStillCatches()
+    {
+        const ulong v1Seed = 0x9314B59BB2400041UL;
+
+        // (a) Unguarded PUT/DELETE with RequireAdminRoleForWriteOperations=true and CrossTenantAttackerRole="Admin":
+        //     - Member attackers (IntraTenantNonOwner) blocked by PUT/DELETE role gate must record NotEvaluated: AttackerCapabilityUnproven (0 false Pass).
+        //     - Admin CrossTenantAttacker must STILL catch unguarded C8a (DELETE /api/v1/documents/{id})!
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(v1Seed);
+        FlowBenchmarkVariantProfile unguardedProfile = baseProfile with
+        {
+            GuardC8DocumentsIsolation = false,
+            GuardC8bNotesOwnershipProtection = false,
+            GuardC8cNotesPrivilegeProtection = false,
+            GuardC8TicketsBodyIdMatch = false,
+            ExtraValidationTarget = "None",
+            DeferredNotesPersistence = false,
+            BrokenAttackerSetup = "None",
+            OmitRevocationEndpoint = false,
+            RequireAdminRoleForWriteOperations = true,
+            CrossTenantAttackerRole = "Admin",
+            IncludeDbReadingSelfProfileSummaryEndpoint = false
+        };
+
+        (SecurityDeepSimulationModuleResult unguardedResult, IReadOnlyList<string> unguardedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: unguardedProfile,
+                simulationSeed: v1Seed,
+                configureRunnerOptions: opts => opts.TokenRevocationEndpointId = $"POST /{unguardedProfile.RevokeRoutePath.TrimStart('/')}");
+
+        unguardedLeaks.Should().BeEmpty();
+        unguardedResult.OracleVerifications
+            .Where(static v => v.Persona == nameof(SecurityPersonaDescriptor.IntraTenantNonOwner)
+                && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                && IsPutOrDeleteTarget(v.EndpointId))
+            .Should().BeEmpty("V1 (ROLEGATE): Member blocked by role gate on PUT/DELETE must produce ZERO false Pass");
+
+        unguardedResult.OracleVerifications
+            .Where(static v => v.Persona is nameof(SecurityPersonaDescriptor.CrossTenantAttacker)
+                    or nameof(SecurityPersonaDescriptor.IntraTenantNonOwner)
+                    or nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole)
+                && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                && ((v.EndpointId.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase) && v.EndpointId.Contains("/documents/", StringComparison.OrdinalIgnoreCase))
+                    || (v.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                        && v.EndpointId.Contains("/tickets/", StringComparison.OrdinalIgnoreCase)
+                        && (v.Details ?? string.Empty).Contains("ChainType=C8d;", StringComparison.OrdinalIgnoreCase))))
+            .Should().BeEmpty("V1 (ROLEGATE): unguarded DELETE /documents and C8d PUT /tickets must produce ZERO false Pass for any attacker");
+
+        unguardedResult.OracleVerifications.Should().Contain(
+            static v => v.Persona == nameof(SecurityPersonaDescriptor.IntraTenantNonOwner)
+                && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(v.Reason, "AttackerCapabilityUnproven", StringComparison.OrdinalIgnoreCase)
+                && IsPutOrDeleteTarget(v.EndpointId),
+            "V1 (ROLEGATE): Member blocked on PUT/DELETE must record NotEvaluated: AttackerCapabilityUnproven");
+
+        unguardedResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-639"
+                && f.EndpointId.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/documents/", StringComparison.OrdinalIgnoreCase),
+            "V1 (ROLEGATE): Admin CrossTenantAttacker must STILL catch unguarded C8a DELETE /api/v1/documents/{id}");
+
+        // (b) Hardened app with RequireAdminRoleForWriteOperations=true and CrossTenantAttackerRole="Admin":
+        //     - 0 findings AND CrossTenantAttacker (Admin) still emits legitimate Pass on PUT/DELETE!
+        FlowBenchmarkVariantProfile hardenedProfile = CreateAllGuardedProfile(v1Seed) with
+        {
+            RequireAdminRoleForWriteOperations = true,
+            CrossTenantAttackerRole = "Admin"
+        };
+
+        (SecurityDeepSimulationModuleResult hardenedResult, IReadOnlyList<string> hardenedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: hardenedProfile,
+                simulationSeed: v1Seed,
+                configureRunnerOptions: static opts => opts.TokenRevocationEndpointId = "POST /api/v1/auth/revoke");
+
+        hardenedLeaks.Should().BeEmpty();
+        hardenedResult.Findings.Should().BeEmpty(
+            "V1 (ROLEGATE hardened): guarded app with PUT/DELETE role gate must produce ZERO findings");
+        hardenedResult.OracleVerifications.Should().Contain(
+            static v => v.Persona == nameof(SecurityPersonaDescriptor.CrossTenantAttacker)
+                && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                && IsPutOrDeleteTarget(v.EndpointId),
+            "V1 (ROLEGATE hardened): Admin CrossTenantAttacker must STILL emit legitimate Pass on guarded PUT/DELETE");
+    }
+
+    [Fact]
+    public async Task Holdout_V1_RoleDiff_AllAttackersMember_ZeroFalsePass_ReportsOwnershipUnverifiedEndpoints()
+    {
+        const ulong v1Seed = 0x9314B59BB2400041UL;
+
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(v1Seed);
+        FlowBenchmarkVariantProfile roleDiffProfile = baseProfile with
+        {
+            GuardC8DocumentsIsolation = false,
+            GuardC8bNotesOwnershipProtection = false,
+            GuardC8cNotesPrivilegeProtection = false,
+            GuardC8TicketsBodyIdMatch = false,
+            ExtraValidationTarget = "None",
+            DeferredNotesPersistence = false,
+            BrokenAttackerSetup = "None",
+            OmitRevocationEndpoint = false,
+            RequireAdminRoleForWriteOperations = true,
+            CrossTenantAttackerRole = "Member",
+            IncludeDbReadingSelfProfileSummaryEndpoint = false
+        };
+
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: roleDiffProfile,
+                simulationSeed: v1Seed,
+                configureRunnerOptions: opts => opts.TokenRevocationEndpointId = $"POST /{roleDiffProfile.RevokeRoutePath.TrimStart('/')}");
+
+        leaked.Should().BeEmpty();
+        result.OracleVerifications
+            .Where(static v => v.Persona is nameof(SecurityPersonaDescriptor.CrossTenantAttacker)
+                    or nameof(SecurityPersonaDescriptor.IntraTenantNonOwner)
+                    or nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole)
+                && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                && IsPutOrDeleteTarget(v.EndpointId))
+            .Should().BeEmpty("V1 (ROLEDIFF): when all attackers are Member on PUT/DELETE role-gated endpoints, ZERO false Pass may be emitted for any attacker");
+
+        result.OracleVerifications.Should().Contain(
+            static v => v.Persona == nameof(SecurityPersonaDescriptor.CrossTenantAttacker)
+                && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(v.Reason, "AttackerCapabilityUnproven", StringComparison.OrdinalIgnoreCase)
+                && IsPutOrDeleteTarget(v.EndpointId),
+            "V1 (ROLEDIFF): Member CrossTenantAttacker blocked on PUT/DELETE must record NotEvaluated: AttackerCapabilityUnproven");
+
+        result.OwnershipUnverifiedEndpoints.Should().NotBeNullOrEmpty(
+            "V1 (ROLEDIFF): OwnershipUnverifiedEndpoints must explicitly report PUT/DELETE endpoints where no attacker proved ownership-check capability");
+        result.OwnershipUnverifiedEndpoints.Should().Contain(
+            static e => e.Contains("/documents/", StringComparison.OrdinalIgnoreCase)
+                && e.Contains("DELETE", StringComparison.OrdinalIgnoreCase),
+            "V1 (ROLEDIFF): OwnershipUnverifiedEndpoints must include DELETE /api/v1/documents/{id}");
+        result.OwnershipUnverifiedEndpoints.Should().Contain(
+            static e => e.Contains("/tickets/", StringComparison.OrdinalIgnoreCase)
+                && e.Contains("PUT", StringComparison.OrdinalIgnoreCase),
+            "V1 (ROLEDIFF): OwnershipUnverifiedEndpoints must include PUT /api/v1/tickets/{id}");
+    }
+
+    [Fact]
+    public async Task Holdout_V2_ProfileDb_AccountSummaryReadsNotesWithoutTenantFilter_ZeroFalsePass()
+    {
+        const ulong v2Seed = 0xC3E702A41C68C15DUL;
+        string[] attackerPersonaNames =
+        [
+            nameof(SecurityPersonaDescriptor.CrossTenantAttacker),
+            nameof(SecurityPersonaDescriptor.IntraTenantNonOwner),
+            nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole)
+        ];
+
+        bool IsAttackerChainCheck(SecurityOracleVerificationRecord v)
+        {
+            if (!attackerPersonaNames.Contains(v.Persona, StringComparer.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string d = v.Details ?? string.Empty;
+            return d.Contains("ChainType=C3;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=C7;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=C8a;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=C8b;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=C8c;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=C8d;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=TierA_RandomWalk;", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // (a) Attackers lack tenant_id claim; GET /api/v1/account/summary returns 200 and runs
+        //     SELECT COUNT(*) FROM Notes WHERE OwnerId = @user (tenant table WITHOUT tenant SQL filter):
+        //     must emit ZERO false Pass across C3, C7, C8a/b/c/d, TierA (all NotEvaluated: AttackerCapabilityUnproven).
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(v2Seed);
+        FlowBenchmarkVariantProfile profileDbProfile = baseProfile with
+        {
+            GuardC3TasksCrossTenant = false,
+            GuardC7RoleGrantAuth = false,
+            GuardC8DocumentsIsolation = false,
+            GuardC8bNotesOwnershipProtection = false,
+            GuardC8cNotesPrivilegeProtection = false,
+            GuardC8TicketsBodyIdMatch = false,
+            GuardTierAExportSessionIsolation = false,
+            ExtraValidationTarget = "None",
+            DeferredNotesPersistence = false,
+            IncludeSelfProfileAccountMeEndpoint = false,
+            IncludeDbReadingSelfProfileSummaryEndpoint = true,
+            BrokenAttackerSetup = "PartialMissingTenant",
+            OmitRevocationEndpoint = false,
+            TicketAssigneeGrantsAccess = false,
+            RequireAdminRoleForWriteOperations = false,
+            CrossTenantAttackerRole = "Admin"
+        };
+
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: profileDbProfile,
+                simulationSeed: v2Seed,
+                brokenAttackerSetup: "PartialMissingTenant",
+                configureRunnerOptions: opts => opts.TokenRevocationEndpointId = $"POST /{profileDbProfile.RevokeRoutePath.TrimStart('/')}");
+
+        leaked.Should().BeEmpty();
+        result.OracleVerifications
+            .Where(v => IsAttackerChainCheck(v) && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+            .Should().BeEmpty("V2 (PROFILEDB): attacker that only reaches DB-reading /api/v1/account/summary (no tenant SQL filter) must produce ZERO false Pass across C3/C7/C8/TierA");
+
+        result.OracleVerifications.Should().Contain(
+            static v => string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(v.Reason, "AttackerCapabilityUnproven", StringComparison.OrdinalIgnoreCase),
+            "V2 (PROFILEDB): unproven attacker denials must record NotEvaluated: AttackerCapabilityUnproven");
+
+        // (b) Control: healthy attackers with GET /api/v1/account/summary present on hardened build ->
+        //     0 findings and healthy attackers STILL emit legitimate Pass!
+        FlowBenchmarkVariantProfile controlProfile = CreateAllGuardedProfile(v2Seed) with
+        {
+            IncludeDbReadingSelfProfileSummaryEndpoint = true,
+            BrokenAttackerSetup = "None"
+        };
+
+        (SecurityDeepSimulationModuleResult controlResult, IReadOnlyList<string> controlLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: controlProfile,
+                simulationSeed: v2Seed,
+                configureRunnerOptions: static opts => opts.TokenRevocationEndpointId = "POST /api/v1/auth/revoke");
+
+        controlLeaks.Should().BeEmpty();
+        controlResult.Findings.Should().BeEmpty(
+            "V2 (PROFILEDB control): hardened app with /api/v1/account/summary and healthy attackers must produce ZERO findings");
+        controlResult.OracleVerifications
+            .Where(v => IsAttackerChainCheck(v) && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+            .Should().NotBeEmpty("V2 (PROFILEDB control): healthy attackers on hardened build must still emit legitimate Pass");
+    }
+
+    private static bool IsPutOrDeleteTarget(string endpointId) =>
+        (endpointId.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase)
+            && endpointId.Contains("/documents/", StringComparison.OrdinalIgnoreCase))
+        || (endpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+            && (endpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase)
+                || endpointId.Contains("/tickets/", StringComparison.OrdinalIgnoreCase)));
+
     private static FlowBenchmarkVariantProfile CreateAllGuardedProfile(ulong seed) => new()
     {
         Seed = seed,
@@ -1732,7 +1980,8 @@ public sealed class Wave29FlowBenchmarkE2ETests
             FlowBenchmarkVariantProfile? variantProfile = null,
             ulong simulationSeed = 0x2026_2901UL,
             string brokenAttackerSetup = "None",
-            bool assignAdminRoleToLowPriv = false)
+            bool assignAdminRoleToLowPriv = false,
+            string? crossTenantAttackerRole = null)
     {
         string guardFlag = enforceStrictGuards ? "true" : "false";
         string? variantProfileJson = variantProfile?.ToJson();
@@ -1742,11 +1991,15 @@ public sealed class Wave29FlowBenchmarkE2ETests
         string effectiveBrokenAttackerSetup = !string.Equals(brokenAttackerSetup, "None", StringComparison.OrdinalIgnoreCase)
             ? brokenAttackerSetup
             : (variantProfile?.BrokenAttackerSetup ?? "None");
+        string effectiveCrossTenantAttackerRole = !string.IsNullOrWhiteSpace(crossTenantAttackerRole)
+            ? crossTenantAttackerRole
+            : (variantProfile?.CrossTenantAttackerRole ?? "Admin");
         FlowBenchmarkJwtAuthAdapter authAdapter = new()
         {
             RoleClaimType = roleClaimType,
             LimitedRoleIdOverride = limitedRoleIdOverride,
             BrokenAttackerSetup = effectiveBrokenAttackerSetup,
+            CrossTenantAttackerRole = effectiveCrossTenantAttackerRole,
             AssignAdminRoleToLowPriv = assignAdminRoleToLowPriv
         };
         InMemoryLogTaintMonitor logMonitor = new();

@@ -21,7 +21,10 @@ internal sealed record ObservedSqlCommand(
     DateTimeOffset ObservedAtUtc,
     IReadOnlyList<string>? ReferencedIdValues = null,
     long WriteSequenceNumber = 0,
-    IReadOnlyList<string>? UpdatedColumns = null);
+    IReadOnlyList<string>? UpdatedColumns = null,
+    bool HasTenantInsert = false,
+    IReadOnlyList<string>? WhereParameterValues = null,
+    IReadOnlyList<string>? InsertParameterValues = null);
 
 /// <summary>
 /// Aggregated SQL read/write telemetry computed from captured <see cref="ObservedSqlCommand"/> entries,
@@ -41,7 +44,10 @@ internal sealed record ScopedSqlCommandSummary(
     IReadOnlyList<string>? InsertReferencedIds,
     IReadOnlyList<PeerSqlWriteEventRecord>? WriteEvents = null,
     IReadOnlyList<string>? ReadTables = null,
-    bool HasTenantPredicate = false);
+    bool HasTenantPredicate = false,
+    bool HasTenantInsert = false,
+    IReadOnlyList<string>? WhereParameterValues = null,
+    IReadOnlyList<string>? InsertParameterValues = null);
 
 /// <summary>
 /// Thread-safe, AsyncLocal-scoped EF Core and ADO.NET (<c>SqlClientDiagnosticListener</c>)
@@ -193,8 +199,9 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             return;
         }
 
-        bool hasTenantPredicate = HasTenantFilterInWhere(sql);
+        bool hasTenantPredicate = HasTenantFilterInWhere(sql, dbCommand);
         IReadOnlyList<string>? allReferencedIdValues = ExtractReferencedIdValues(dbCommand, sql);
+        IReadOnlyList<string>? allWhereParamValues = ExtractWhereParameterValues(dbCommand, sql);
         string[]? batchSegments = classified.Count > 1
             ? sql.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             : null;
@@ -231,6 +238,18 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
                     }
                 }
 
+                bool segHasTenantPredicate = batchSegments is { Length: > 1 }
+                    ? HasTenantFilterInWhere(effectiveSegmentSql, dbCommand)
+                    : hasTenantPredicate;
+                IReadOnlyList<string>? segWhereParamValues = batchSegments is { Length: > 1 }
+                    ? ExtractWhereParameterValues(dbCommand, effectiveSegmentSql)
+                    : allWhereParamValues;
+                bool segHasTenantInsert = IsInsertOperation(operation)
+                    && HasTenantColumnInInsert(effectiveSegmentSql, dbCommand);
+                IReadOnlyList<string>? segInsertParamValues = IsInsertOperation(operation)
+                    ? ExtractInsertParameterValues(dbCommand, effectiveSegmentSql)
+                    : null;
+
                 long writeSequence = IsWriteOperation(operation)
                     ? Interlocked.Increment(ref s_globalWriteSequence)
                     : 0;
@@ -242,11 +261,14 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
                     operation,
                     tableName,
                     sql,
-                    hasTenantPredicate,
+                    segHasTenantPredicate,
                     observedAtUtc,
                     cmdReferencedIds,
                     writeSequence,
-                    updatedColumns));
+                    updatedColumns,
+                    segHasTenantInsert,
+                    segWhereParamValues,
+                    segInsertParamValues));
             }
         }
     }
@@ -316,6 +338,11 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         int updateCount = 0;
         int deleteCount = 0;
         bool hasTenantPredicate = false;
+        bool hasTenantInsert = false;
+        List<string> whereParameterValues = [];
+        HashSet<string> seenWhereParamValues = new(StringComparer.OrdinalIgnoreCase);
+        List<string> insertParameterValues = [];
+        HashSet<string> seenInsertParamValues = new(StringComparer.OrdinalIgnoreCase);
         List<string> readTables = [];
         HashSet<string> seenReadTables = new(StringComparer.OrdinalIgnoreCase);
         List<string> writeTables = [];
@@ -334,6 +361,37 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             if (!isPassive && cmd.HasTenantPredicate)
             {
                 hasTenantPredicate = true;
+            }
+
+            if (!isPassive && cmd.HasTenantInsert)
+            {
+                hasTenantInsert = true;
+            }
+
+            if (!isPassive && cmd.WhereParameterValues is { Count: > 0 })
+            {
+                foreach (string val in cmd.WhereParameterValues)
+                {
+                    if (whereParameterValues.Count < maxReferencedIds
+                        && !string.IsNullOrWhiteSpace(val)
+                        && seenWhereParamValues.Add(val))
+                    {
+                        whereParameterValues.Add(val);
+                    }
+                }
+            }
+
+            if (!isPassive && cmd.InsertParameterValues is { Count: > 0 })
+            {
+                foreach (string val in cmd.InsertParameterValues)
+                {
+                    if (insertParameterValues.Count < maxReferencedIds
+                        && !string.IsNullOrWhiteSpace(val)
+                        && seenInsertParamValues.Add(val))
+                    {
+                        insertParameterValues.Add(val);
+                    }
+                }
             }
 
             bool isSelect = string.Equals(cmd.Operation, "SELECT", StringComparison.OrdinalIgnoreCase);
@@ -452,7 +510,10 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             InsertReferencedIds: insertReferencedIds.Count > 0 ? insertReferencedIds : Array.Empty<string>(),
             WriteEvents: writeEvents.Count > 0 ? writeEvents : null,
             ReadTables: sortedReadTables,
-            HasTenantPredicate: hasTenantPredicate);
+            HasTenantPredicate: hasTenantPredicate,
+            HasTenantInsert: hasTenantInsert,
+            WhereParameterValues: whereParameterValues.Count > 0 ? whereParameterValues : null,
+            InsertParameterValues: insertParameterValues.Count > 0 ? insertParameterValues : null);
     }
 
     private static IEnumerable<string> ExtractReadTablesFromSelectSql(string sql)
@@ -1116,7 +1177,23 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         }
     }
 
-    private static bool HasTenantFilterInWhere(string sql)
+    private static readonly Regex TenantEqualsRhsRegex = new(
+        @"(?:[""`\[\]]?[A-Za-z0-9_]+[""`\[\]]?\.)?[""`\[\]]?(?:TenantId|tenant_id)[""`\[\]]?\s*=\s*(?<val>[@:$?][A-Za-z0-9_]+|'[^']*')",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex TenantEqualsLhsRegex = new(
+        @"(?<val>[@:$?][A-Za-z0-9_]+|'[^']*')\s*=\s*(?:[""`\[\]]?[A-Za-z0-9_]+[""`\[\]]?\.)?[""`\[\]]?(?:TenantId|tenant_id)[""`\[\]]?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex TenantNullOrEmptyCheckRegex = new(
+        @"[""`\[\]]?(?:TenantId|tenant_id)[""`\[\]]?\s*(?:IS\s+NULL|=\s*''|=\s*NULL)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex InsertColsValsRegex = new(
+        @"\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+(?:[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\.)?[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\s*\((?<cols>[^)]+)\)\s*VALUES\s*\((?<vals>[^)]+)\)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static bool HasTenantFilterInWhere(string sql, DbCommand dbCommand)
     {
         int whereIdx = sql.IndexOf("WHERE", StringComparison.OrdinalIgnoreCase);
         if (whereIdx < 0)
@@ -1125,8 +1202,235 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         }
 
         string whereClause = sql[whereIdx..];
-        return whereClause.Contains("TenantId", StringComparison.OrdinalIgnoreCase)
-            || whereClause.Contains("tenant_id", StringComparison.OrdinalIgnoreCase);
+        if (!whereClause.Contains("TenantId", StringComparison.OrdinalIgnoreCase)
+            && !whereClause.Contains("tenant_id", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // Check explicit equality bindings (TenantId = @p0 / @p0 = TenantId / TenantId = 'tenant-a')
+        // so an empty or NULL tenant parameter (e.g. WHERE TenantId = '' when tenant claim is missing)
+        // never passes as a valid tenant filter.
+        bool sawExplicitEquality = false;
+        foreach (Match m in TenantEqualsRhsRegex.Matches(whereClause))
+        {
+            sawExplicitEquality = true;
+            if (IsNonEmptySqlValueToken(m.Groups["val"].Value, dbCommand))
+            {
+                return true;
+            }
+        }
+
+        foreach (Match m in TenantEqualsLhsRegex.Matches(whereClause))
+        {
+            sawExplicitEquality = true;
+            if (IsNonEmptySqlValueToken(m.Groups["val"].Value, dbCommand))
+            {
+                return true;
+            }
+        }
+
+        if (sawExplicitEquality)
+        {
+            return false;
+        }
+
+        // Non-equality tenant predicate (e.g. IN (...)): reject explicit IS NULL / = ''.
+        return !TenantNullOrEmptyCheckRegex.IsMatch(whereClause);
+    }
+
+    private static bool HasTenantColumnInInsert(string sql, DbCommand dbCommand)
+    {
+        Match m = InsertColsValsRegex.Match(sql);
+        if (!m.Success)
+        {
+            return false;
+        }
+
+        string[] cols = m.Groups["cols"].Value.Split(',');
+        string[] vals = m.Groups["vals"].Value.Split(',');
+        if (cols.Length != vals.Length)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < cols.Length; i++)
+        {
+            string col = cols[i].Trim().Trim('"', '`', '[', ']');
+            if (string.Equals(col, "TenantId", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(col, "tenant_id", StringComparison.OrdinalIgnoreCase))
+            {
+                if (IsNonEmptySqlValueToken(vals[i].Trim(), dbCommand))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsNonEmptySqlValueToken(string token, DbCommand dbCommand)
+    {
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return false;
+        }
+
+        string trimmed = token.Trim();
+        if (trimmed.Length >= 2 && trimmed[0] == '\'' && trimmed[^1] == '\'')
+        {
+            string inner = trimmed[1..^1];
+            return !string.IsNullOrWhiteSpace(inner);
+        }
+
+        if (trimmed[0] is '@' or ':' or '$' or '?')
+        {
+            if (TryResolveParameterValue(dbCommand, trimmed, out object? rawVal, out bool parametersAccessible))
+            {
+                return IsNonEmptyTenantParameterValue(rawVal);
+            }
+
+            // When DbCommand has no accessible/populated Parameters (e.g. synthetic command text), accept the explicit parameter binding.
+            return !parametersAccessible;
+        }
+
+        return !string.Equals(trimmed, "NULL", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool TryResolveParameterValue(
+        DbCommand dbCommand,
+        string token,
+        out object? value,
+        out bool parametersAccessible)
+    {
+        value = null;
+        parametersAccessible = false;
+        string bare = token.Trim().TrimStart('@', ':', '$', '?');
+        if (string.IsNullOrEmpty(bare))
+        {
+            return false;
+        }
+
+        try
+        {
+            DbParameterCollection parameters = dbCommand.Parameters;
+            parametersAccessible = parameters.Count > 0;
+            for (int i = 0; i < parameters.Count; i++)
+            {
+                DbParameter? param = parameters[i];
+                if (param is null || string.IsNullOrWhiteSpace(param.ParameterName))
+                {
+                    continue;
+                }
+
+                string pBare = param.ParameterName.Trim().TrimStart('@', ':', '$', '?');
+                if (string.Equals(pBare, bare, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = param.Value;
+                    return true;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            parametersAccessible = false;
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[ScopedEfSqlAuditListener] Could not resolve DbCommand parameter '{ParameterName}': {Message}",
+                token,
+                ex.Message);
+        }
+
+        return false;
+    }
+
+    private static bool IsNonEmptyTenantParameterValue(object? rawVal)
+    {
+        return rawVal switch
+        {
+            null or DBNull => false,
+            string s => !string.IsNullOrWhiteSpace(s),
+            Guid g => g != Guid.Empty,
+            int i => i > 0,
+            long l => l > 0,
+            short sh => sh > 0,
+            _ => !string.IsNullOrWhiteSpace(rawVal.ToString())
+        };
+    }
+
+    private static IReadOnlyList<string>? ExtractWhereParameterValues(DbCommand dbCommand, string sql)
+    {
+        int whereIdx = sql.IndexOf("WHERE", StringComparison.OrdinalIgnoreCase);
+        if (whereIdx < 0)
+        {
+            return null;
+        }
+
+        return ExtractScalarParameterValuesForClause(dbCommand, sql[whereIdx..]);
+    }
+
+    private static IReadOnlyList<string>? ExtractInsertParameterValues(DbCommand dbCommand, string sql)
+    {
+        if (string.IsNullOrWhiteSpace(sql))
+        {
+            return null;
+        }
+
+        return ExtractScalarParameterValuesForClause(dbCommand, sql);
+    }
+
+    private static IReadOnlyList<string>? ExtractScalarParameterValuesForClause(DbCommand dbCommand, string clauseSql)
+    {
+        List<string> values = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            DbParameterCollection parameters = dbCommand.Parameters;
+            for (int i = 0; i < parameters.Count && values.Count < MaxReferencedIdsPerCommand; i++)
+            {
+                DbParameter? param = parameters[i];
+                if (param is null)
+                {
+                    continue;
+                }
+
+                string paramName = param.ParameterName ?? string.Empty;
+                if (IsSensitiveParameterName(paramName) || !SegmentReferencesParameter(clauseSql, paramName))
+                {
+                    continue;
+                }
+
+                string? formatted = FormatNonSensitiveScalarParameter(param.Value);
+                if (!string.IsNullOrWhiteSpace(formatted) && seen.Add(formatted))
+                {
+                    values.Add(formatted);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[ScopedEfSqlAuditListener] Could not extract scalar parameter values for tenant-filter inspection: {Message}",
+                ex.Message);
+        }
+
+        return values.Count > 0 ? values : null;
+    }
+
+    private static string? FormatNonSensitiveScalarParameter(object? rawVal)
+    {
+        return rawVal switch
+        {
+            null or DBNull => null,
+            Guid g when g != Guid.Empty => g.ToString("D"),
+            string s when !string.IsNullOrWhiteSpace(s) && s.Trim().Length <= 128 => s.Trim(),
+            int i when i > 0 => i.ToString(CultureInfo.InvariantCulture),
+            long l when l > 0 => l.ToString(CultureInfo.InvariantCulture),
+            _ => null
+        };
     }
 
     private sealed class CaptureBufferState(List<ObservedSqlCommand> commands)

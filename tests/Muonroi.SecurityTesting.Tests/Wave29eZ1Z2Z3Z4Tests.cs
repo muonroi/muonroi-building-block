@@ -101,9 +101,9 @@ public sealed class Wave29eZ1Z2Z3Z4Tests
         capsProp.ValueKind.Should().Be(JsonValueKind.Array);
         capsProp.GetArrayLength().Should().BeGreaterThan(0);
 
-        // HTML includes "Persona × Resource Capability Matrix" right after Persona Operational Health
+        // HTML includes "Persona × Endpoint Capability Matrix" right after Persona Operational Health
         string html = new HtmlExecutiveReportWriter().BuildHtml(report);
-        html.Should().Contain("Persona &times; Resource Capability Matrix");
+        html.Should().Contain("Persona &times; Endpoint Capability Matrix");
         html.Should().Contain("persona-resource-capability-table");
         html.Should().Contain("AttackerCapabilityUnproven");
 

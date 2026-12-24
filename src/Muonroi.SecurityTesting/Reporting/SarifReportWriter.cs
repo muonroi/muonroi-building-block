@@ -88,6 +88,8 @@ public sealed class SarifReportWriter
                         ["simulationSeedHex"] = report.Coverage.SimulationSeedHex ?? $"0x{report.Coverage.SimulationSeed:X16}",
                         ["personaOperationalStatuses"] = report.Coverage.PersonaOperationalStatuses,
                         ["personaResourceCapabilities"] = report.Coverage.PersonaResourceCapabilities ?? [],
+                        ["personaEndpointCapabilities"] = report.Coverage.PersonaEndpointCapabilities ?? report.Coverage.PersonaResourceCapabilities ?? [],
+                        ["ownershipUnverifiedEndpoints"] = report.Coverage.OwnershipUnverifiedEndpoints ?? [],
                         ["tokenRevocationEndpointDeclared"] = report.Coverage.TokenRevocationEndpointDeclared,
                         ["tokenRevocationCoverageWarning"] = report.Coverage.TokenRevocationCoverageWarning
                     }

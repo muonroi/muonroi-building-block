@@ -716,8 +716,14 @@ public sealed class MSecurityCoverageAxisReport
     /// <summary>Gets or sets per-persona operational preflight and runtime health statuses observed during deep simulation.</summary>
     public IReadOnlyList<SecurityPersonaOperationalStatusRecord> PersonaOperationalStatuses { get; set; } = [];
 
-    /// <summary>Gets or sets scoped per-(Persona, ResourceFamily) capability verification records observed during deep simulation.</summary>
+    /// <summary>Gets or sets scoped per-(Persona, EndpointId) capability verification records observed during deep simulation (retained under the historical property name for backward compatibility).</summary>
     public IReadOnlyList<SecurityPersonaResourceCapabilityRecord>? PersonaResourceCapabilities { get; set; }
+
+    /// <summary>Gets or sets scoped per-(Persona, EndpointId) own-record self-control capability verification records observed during deep simulation.</summary>
+    public IReadOnlyList<SecurityPersonaResourceCapabilityRecord>? PersonaEndpointCapabilities { get; set; }
+
+    /// <summary>Gets or sets endpoints evaluated by ownership chains where zero attacker personas achieved a confirmed Fail or self-control-proven Pass.</summary>
+    public IReadOnlyList<string>? OwnershipUnverifiedEndpoints { get; set; }
 
     /// <summary>Gets or sets a value indicating whether an explicit <c>TokenRevocationEndpointId</c> was declared for C5 live token revocation.</summary>
     public bool TokenRevocationEndpointDeclared { get; set; }

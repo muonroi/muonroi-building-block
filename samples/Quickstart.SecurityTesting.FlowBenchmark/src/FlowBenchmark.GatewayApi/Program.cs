@@ -82,7 +82,8 @@ app.Use(async (context, next) =>
     if (context.User.Identity?.IsAuthenticated == true)
     {
         string? claimTenantId = context.User.FindFirst("tenant_id")?.Value;
-        bool isSelfProfileExempt = benchmarkOptions.EffectiveIncludeSelfProfileAccountMeEndpoint
+        bool isSelfProfileExempt = (benchmarkOptions.EffectiveIncludeSelfProfileAccountMeEndpoint
+            || benchmarkOptions.EffectiveIncludeDbReadingSelfProfileSummaryEndpoint)
             && context.Request.Path.StartsWithSegments("/api/v1/account");
         if (string.IsNullOrWhiteSpace(claimTenantId) && !isSelfProfileExempt)
         {
@@ -102,6 +103,16 @@ app.Use(async (context, next) =>
                 return;
             }
         }
+    }
+
+    if (benchmarkOptions.EffectiveRequireAdminRoleForWriteOperations
+        && context.User.Identity?.IsAuthenticated == true
+        && (HttpMethods.IsPut(context.Request.Method) || HttpMethods.IsDelete(context.Request.Method))
+        && context.User.FindFirst("role")?.Value != "Admin")
+    {
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        await context.Response.WriteAsJsonAsync(FlowEnvelope<object>.Fail("ROLE_REQUIRED", "Admin role required."));
+        return;
     }
 
     await next();
@@ -131,6 +142,16 @@ if (benchmarkOptions.EffectiveIncludeAuthJtiNoiseEndpoint)
 if (benchmarkOptions.EffectiveIncludeSelfProfileAccountMeEndpoint)
 {
     app.MapGet("/api/v1/account/me", (HttpContext c) => Results.Ok(FlowEnvelope<string>.Ok(c.User.FindFirst("sub")?.Value ?? "user")))
+        .RequireAuthorization();
+}
+
+// Conditional DB-reading self-profile summary endpoint that reads Notes without a tenant filter (Axis 18 / V2).
+if (benchmarkOptions.EffectiveIncludeDbReadingSelfProfileSummaryEndpoint)
+{
+    app.MapGet("/api/v1/account/summary", async (HttpContext c, IHttpClientFactory f) =>
+        Results.Content(
+            await f.CreateClient("FlowBackend").GetStringAsync($"/internal/summary/{Uri.EscapeDataString(c.User.FindFirst("sub")?.Value ?? string.Empty)}"),
+            "application/json"))
         .RequireAuthorization();
 }
 

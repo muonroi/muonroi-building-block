@@ -275,7 +275,8 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         IReadOnlyDictionary<string, FlowChainTypeStats> statsByType = state.BuildChainTypeStatsSnapshot();
         IReadOnlyList<SecurityPersonaOperationalStatusRecord> personaStatuses = state.BuildPersonaOperationalStatusSnapshot();
-        IReadOnlyList<SecurityPersonaResourceCapabilityRecord> personaResourceCapabilities = state.BuildPersonaResourceCapabilitiesSnapshot();
+        IReadOnlyList<SecurityPersonaResourceCapabilityRecord> personaEndpointCapabilities = state.BuildPersonaEndpointCapabilitiesSnapshot();
+        IReadOnlyList<string> ownershipUnverifiedEndpoints = state.BuildOwnershipUnverifiedEndpointsSnapshot();
 
         bool tokenRevocationDeclared = !string.IsNullOrWhiteSpace(state.TokenRevocationEndpointId);
         bool hasTokenAuthenticatedEndpoints = context.Graph.Endpoints.Any(IsAuthenticatedEndpoint);
@@ -315,7 +316,9 @@ public sealed class CombinatorialFlowMatrixRunner(
             EndpointArchetypeSummary = ResourceFlowGraphBuilder.BuildArchetypeSummary(flowGraph),
             SimulationSeed = seed,
             PersonaOperationalStatuses = personaStatuses,
-            PersonaResourceCapabilities = personaResourceCapabilities,
+            PersonaResourceCapabilities = personaEndpointCapabilities,
+            PersonaEndpointCapabilities = personaEndpointCapabilities,
+            OwnershipUnverifiedEndpoints = ownershipUnverifiedEndpoints,
             TokenRevocationEndpointDeclared = tokenRevocationDeclared,
             TokenRevocationCoverageWarning = tokenRevocationCoverageWarning
         };
@@ -626,23 +629,26 @@ public sealed class CombinatorialFlowMatrixRunner(
                         probeUrl,
                         probeBodyFactory,
                         probeResult.StatusCode);
+
+                    // Wave 29f (V1/V2): NEVER stamp family-level capability from preflight!
+                    // Only cache C7 tenant-layer proof if this preflight probe executed strict SQL tenant filtering/binding.
                     if (IsAttackerPersona(persona))
                     {
                         string preflightSqlProof = EvaluateStepSqlTenantScopeProof(probeResult, state);
                         if (!string.Equals(preflightSqlProof, "None", StringComparison.Ordinal))
                         {
-                            state.RecordPersonaResourceCapability(
+                            state.RecordTenantScopedBusinessCapability(
                                 persona,
-                                candidateNode.ResourceFamily,
                                 new SecurityPersonaResourceCapabilityRecord(
                                     Persona: persona.ToString(),
-                                    ResourceFamily: candidateNode.ResourceFamily,
+                                    ResourceFamily: TenantScopedBusinessPolicyFamily,
                                     IsCapable: true,
-                                    Scope: "ResourceFamily",
+                                    Scope: TenantScopedBusinessPolicyFamily,
                                     ProbeEndpoint: ep.EndpointId,
                                     ObservedStatusCode: probeResult.StatusCode,
                                     TenantScopeProof: preflightSqlProof,
-                                    Reason: "CapabilityVerifiedInResourceFamily"));
+                                    Reason: "TenantScopedBusinessCapabilityVerified",
+                                    EndpointId: ep.EndpointId));
                         }
                     }
 
@@ -758,13 +764,10 @@ public sealed class CombinatorialFlowMatrixRunner(
         return true;
     }
 
-    private static (HashSet<string> TenantScopedTables, bool HasObservableDbContext) DiscoverTenantScopedTablesFromDbContexts(
+    private static bool HasAnyObservableRelationalDbContext(
         IServiceProvider rootServices,
         ILogger logger)
     {
-        HashSet<string> tenantTables = new(StringComparer.OrdinalIgnoreCase);
-        bool hasObservableDbContext = false;
-
         List<IServiceProvider> providers = [rootServices];
         SecurityMeshHost? meshHost = rootServices.GetService<SecurityMeshHost>();
         if (meshHost is not null)
@@ -799,169 +802,78 @@ public sealed class CombinatorialFlowMatrixRunner(
                 {
                     logger.LogDebug(
                         ex,
-                        "[CombinatorialFlowMatrixRunner] Could not resolve DbContext '{DbContextType}' for tenant-scoped table discovery: {Message}",
+                        "[CombinatorialFlowMatrixRunner] Could not resolve DbContext '{DbContextType}' for relational DB detection: {Message}",
                         dbCtxType.FullName,
                         ex.Message);
                     continue;
                 }
 
-                if (dbContext is null || !dbContext.Database.IsRelational())
+                if (dbContext is not null && dbContext.Database.IsRelational())
                 {
-                    continue;
-                }
-
-                hasObservableDbContext = true;
-
-                foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
-                {
-                    string? rawTableName = entityType.GetTableName();
-                    if (string.IsNullOrWhiteSpace(rawTableName))
-                    {
-                        continue;
-                    }
-
-                    string normalizedTable = NormalizeSqlTableToken(rawTableName);
-                    if (string.IsNullOrWhiteSpace(normalizedTable)
-                        || PassiveWriteTableClassifier.IsPassiveTable(normalizedTable))
-                    {
-                        continue;
-                    }
-
-                    bool hasTenantScope = entityType.FindAnnotation("QueryFilter") is not null;
-                    if (!hasTenantScope)
-                    {
-                        StoreObjectIdentifier storeObject = StoreObjectIdentifier.Table(rawTableName, entityType.GetSchema());
-                        foreach (IProperty prop in entityType.GetProperties())
-                        {
-                            string? colName = prop.GetColumnName(storeObject) ?? prop.GetColumnName();
-                            if (prop.Name.Contains("tenant", StringComparison.OrdinalIgnoreCase)
-                                || (!string.IsNullOrWhiteSpace(colName)
-                                    && colName.Contains("tenant", StringComparison.OrdinalIgnoreCase)))
-                            {
-                                hasTenantScope = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if (hasTenantScope)
-                    {
-                        tenantTables.Add(normalizedTable);
-                    }
+                    return true;
                 }
             }
         }
 
-        return (tenantTables, hasObservableDbContext);
+        return false;
     }
 
     private static string EvaluateStepSqlTenantScopeProof(
         StepExecutionResult step,
         SimulationExecutionState state)
     {
+        _ = state;
+
+        // 1. Explicit non-empty TenantId/tenant_id predicate in SQL WHERE clause (local or peer).
         if (step.LocalSqlHasTenantPredicate || step.PeerCalls.Any(static c => c.PeerSqlHasTenantPredicate))
         {
             return "SqlTenantPredicate";
         }
 
-        foreach (string table in EnumerateSubstantiveSqlTables(step))
+        string? callerTenantId = !string.IsNullOrWhiteSpace(step.AppliedTenantHeader)
+            ? step.AppliedTenantHeader.Trim()
+            : (ExtractJwtClaimValue(step.AppliedAuthorizationHeader, "tenant_id")
+                ?? ExtractJwtClaimValue(step.AppliedAuthorizationHeader, "tenantId")
+                ?? ExtractJwtClaimValue(step.AppliedAuthorizationHeader, "tid"))?.Trim();
+        string? callerUserId = ExtractCallerUserIdFromAuthHeader(step.AppliedAuthorizationHeader)?.Trim();
+
+        bool hasDistinctNonEmptyTenant = !string.IsNullOrWhiteSpace(callerTenantId)
+            && !string.Equals(callerTenantId, callerUserId, StringComparison.OrdinalIgnoreCase);
+
+        // 2. Dynamic renamed-tenant-column filter in SQL WHERE clause (parameter value equals caller's non-empty tenant).
+        if (hasDistinctNonEmptyTenant && callerTenantId is not null)
         {
-            if (state.IsTenantScopedTable(table))
+            bool whereBindsTenant = step.LocalSqlWhereParameterValues.Any(v => string.Equals(v, callerTenantId, StringComparison.OrdinalIgnoreCase))
+                || step.PeerCalls.Any(c => c.PeerSqlWhereParameterValues is { Count: > 0 } vals
+                    && vals.Any(v => string.Equals(v, callerTenantId, StringComparison.OrdinalIgnoreCase)));
+            if (whereBindsTenant)
             {
-                return "SqlTenantTable";
+                return "SqlTenantPredicate";
+            }
+        }
+
+        // 3. Explicit non-empty TenantId/tenant_id column bound in SQL INSERT (local or peer).
+        if (step.LocalSqlHasTenantInsert || step.PeerCalls.Any(static c => c.PeerSqlHasTenantInsert))
+        {
+            return "SqlTenantInsert";
+        }
+
+        // 4. Dynamic renamed-tenant-column binding in SQL INSERT (parameter value equals caller's non-empty tenant).
+        if (hasDistinctNonEmptyTenant && callerTenantId is not null)
+        {
+            bool insertBindsTenant = step.LocalSqlInsertParameterValues.Any(v => string.Equals(v, callerTenantId, StringComparison.OrdinalIgnoreCase))
+                || step.PeerCalls.Any(c => c.PeerSqlInsertParameterValues is { Count: > 0 } vals
+                    && vals.Any(v => string.Equals(v, callerTenantId, StringComparison.OrdinalIgnoreCase)));
+            if (insertBindsTenant)
+            {
+                return "SqlTenantInsert";
             }
         }
 
         return "None";
     }
 
-    private static IEnumerable<string> EnumerateSubstantiveSqlTables(StepExecutionResult step)
-    {
-        foreach (string t in step.LocalSqlReadTables)
-        {
-            string norm = NormalizeSqlTableToken(t);
-            if (!string.IsNullOrWhiteSpace(norm) && !PassiveWriteTableClassifier.IsPassiveTable(norm))
-            {
-                yield return norm;
-            }
-        }
-
-        foreach (string t in step.LocalSqlWriteTables)
-        {
-            string norm = NormalizeSqlTableToken(t);
-            if (!string.IsNullOrWhiteSpace(norm) && !PassiveWriteTableClassifier.IsPassiveTable(norm))
-            {
-                yield return norm;
-            }
-        }
-
-        foreach (PeerSqlWriteEventRecord ev in step.LocalSqlWriteEvents)
-        {
-            string norm = NormalizeSqlTableToken(ev.TableName);
-            if (!string.IsNullOrWhiteSpace(norm) && !PassiveWriteTableClassifier.IsPassiveTable(norm))
-            {
-                yield return norm;
-            }
-        }
-
-        foreach (MeshHttpCallRecord call in step.PeerCalls)
-        {
-            if (call.PeerSqlReadTables is not null)
-            {
-                foreach (string t in call.PeerSqlReadTables)
-                {
-                    string norm = NormalizeSqlTableToken(t);
-                    if (!string.IsNullOrWhiteSpace(norm) && !PassiveWriteTableClassifier.IsPassiveTable(norm))
-                    {
-                        yield return norm;
-                    }
-                }
-            }
-
-            if (call.PeerSqlWriteTables is not null)
-            {
-                foreach (string t in call.PeerSqlWriteTables)
-                {
-                    string norm = NormalizeSqlTableToken(t);
-                    if (!string.IsNullOrWhiteSpace(norm) && !PassiveWriteTableClassifier.IsPassiveTable(norm))
-                    {
-                        yield return norm;
-                    }
-                }
-            }
-
-            if (call.PeerSqlWriteEvents is not null)
-            {
-                foreach (PeerSqlWriteEventRecord ev in call.PeerSqlWriteEvents)
-                {
-                    string norm = NormalizeSqlTableToken(ev.TableName);
-                    if (!string.IsNullOrWhiteSpace(norm) && !PassiveWriteTableClassifier.IsPassiveTable(norm))
-                    {
-                        yield return norm;
-                    }
-                }
-            }
-        }
-    }
-
-    private static bool StepExecutedAnySql(StepExecutionResult step)
-    {
-        if (step.LocalSqlReadCount > 0 || step.LocalSqlWriteCount > 0
-            || step.LocalSqlReadTables.Count > 0 || step.LocalSqlWriteTables.Count > 0
-            || step.LocalSqlWriteEvents.Count > 0)
-        {
-            return true;
-        }
-
-        return step.PeerCalls.Any(static c =>
-            c.PeerSqlReadCount > 0
-            || c.PeerSqlWriteCount > 0
-            || (c.PeerSqlReadTables is { Count: > 0 })
-            || (c.PeerSqlWriteTables is { Count: > 0 })
-            || (c.PeerSqlWriteEvents is { Count: > 0 }));
-    }
-
-    private static async Task<string> EvaluateTenantScopeProofAsync(
+    private static Task<string> EvaluateTenantScopeProofAsync(
         StepExecutionResult step,
         ClassifiedEndpointNode node,
         SecurityPersonaDescriptor persona,
@@ -969,132 +881,133 @@ public sealed class CombinatorialFlowMatrixRunner(
         CancellationToken cancellationToken,
         string? createdEntityId = null)
     {
+        _ = persona;
+        _ = cancellationToken;
+
         if (!step.IsSuccess)
         {
-            return "None";
+            return Task.FromResult("None");
         }
 
-        // 1. Direct SQL proof (local or peer SQL tenant predicate or tenant-scoped EF table).
+        // 1. Direct SQL tenant-filter / tenant-insert proof (local or peer SQL).
+        // Wave 29f (V2): touching a table that merely has a TenantId column is NEVER sufficient —
+        // the SQL command itself MUST filter by or bind a non-empty tenant value.
         string sqlProof = EvaluateStepSqlTenantScopeProof(step, state);
         if (!string.Equals(sqlProof, "None", StringComparison.Ordinal))
         {
-            return sqlProof;
+            return Task.FromResult(sqlProof);
         }
 
-        // 2. Dynamic renamed-tenant-column discovery: if a write/read executed substantive SQL into a table
-        // whose row or response contains the caller's tenant ID (e.g. renamed OrgKey / org_code), register it.
-        List<string> observedTables = EnumerateSubstantiveSqlTables(step)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        string? callerTenantId = !string.IsNullOrWhiteSpace(step.AppliedTenantHeader)
-            ? step.AppliedTenantHeader
-            : ExtractJwtClaimValue(step.AppliedAuthorizationHeader, "tenant_id")
-                ?? ExtractJwtClaimValue(step.AppliedAuthorizationHeader, "tenantId")
-                ?? ExtractJwtClaimValue(step.AppliedAuthorizationHeader, "tid");
-
-        if (observedTables.Count > 0 && !string.IsNullOrWhiteSpace(createdEntityId))
+        // 2. When the app has observable DB/SQL telemetry, require real SQL tenant-filter or tenant-insert proof.
+        if (state.HasObservableDbContext || state.HasObservedAnySql)
         {
-            FlowEntityRowSnapshot snap = await FlowDataStateOracle
-                .CaptureEntityRowSnapshotAsync(
-                    state.Context.HostContext.Services,
-                    createdEntityId,
-                    node.ResourceFamily,
-                    state.Logger,
-                    cancellationToken,
-                    observedSqlTables: observedTables,
-                    explicitTableMappings: state.ResourceTableMappings)
-                .ConfigureAwait(false);
-            if (snap.Found)
-            {
-                bool rowHasTenantValue = !string.IsNullOrWhiteSpace(callerTenantId)
-                    && snap.ColumnValues.Values.Any(v =>
-                        !string.IsNullOrWhiteSpace(v)
-                        && (string.Equals(v.Trim(), callerTenantId.Trim(), StringComparison.OrdinalIgnoreCase)
-                            || v.Contains(callerTenantId.Trim(), StringComparison.OrdinalIgnoreCase)));
-                if (rowHasTenantValue)
-                {
-                    if (!string.IsNullOrWhiteSpace(snap.TableName))
-                    {
-                        state.RegisterTenantScopedTable(snap.TableName);
-                    }
-
-                    foreach (string t in observedTables)
-                    {
-                        state.RegisterTenantScopedTable(t);
-                    }
-
-                    return "SqlTenantTable";
-                }
-            }
+            return Task.FromResult("None");
         }
 
-        // 3. When the app has observable DB/SQL telemetry, a 0-SQL GET endpoint (e.g. JWT-claim self-profile)
-        // is NOT a tenant-scoped business endpoint.
+        // 3. Behavioral fallback ONLY when the app has ZERO observable DB/SQL (pure in-memory store).
         bool isReadVerb = string.Equals(node.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
             || string.Equals(node.Endpoint.Transport.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase);
 
-        if (state.HasObservableDbContext || state.HasObservedAnySql)
-        {
-            if (!StepExecutedAnySql(step))
-            {
-                return "None";
-            }
-
-            // A substantive SQL write into a non-passive resource table by a write endpoint in a CRUD family
-            // proves tenant-scoped business execution when a created entity ID was observed or DB row was written.
-            if (!isReadVerb && observedTables.Count > 0 && (step.LocalSqlWriteCount > 0 || step.PeerCalls.Any(static c => c.PeerSqlWriteCount > 0)))
-            {
-                if (state.FlowGraph.Families.TryGetValue(node.ResourceFamily, out ResourceFamilyGroup? writeFam)
-                    && (writeFam.Readers.Count > 0 || writeFam.Mutators.Count > 0 || writeFam.Deleters.Count > 0))
-                {
-                    return "BehavioralTenantCheck";
-                }
-            }
-
-            return "None";
-        }
-
-        // 4. Behavioral fallback ONLY when the app has ZERO observable DB/SQL (pure in-memory store).
         if (!isReadVerb && !string.IsNullOrWhiteSpace(createdEntityId))
         {
-            return "BehavioralTenantCheck";
+            return Task.FromResult("BehavioralTenantCheck");
         }
 
-        // For pure in-memory GET endpoints: require membership in a CRUD resource family (has at least one
-        // Producer/Mutator/Deleter/Transition) so standalone self-profile GETs never count as business proof.
         if (isReadVerb
             && state.FlowGraph.Families.TryGetValue(node.ResourceFamily, out ResourceFamilyGroup? fam)
-            && (fam.Producers.Count > 0 || fam.Mutators.Count > 0 || fam.Deleters.Count > 0 || fam.Transitions.Count > 0))
+            && (fam.Producers.Count > 0 || fam.Mutators.Count > 0 || fam.Deleters.Count > 0 || fam.Transitions.Count > 0)
+            && !string.IsNullOrWhiteSpace(step.ResponseBody))
         {
-            // If CrossTenantAttacker or another tenant is available, prefer confirming response differs or returns collection/entity.
-            if (!string.IsNullOrWhiteSpace(step.ResponseBody))
-            {
-                return "BehavioralTenantCheck";
-            }
+            return Task.FromResult("BehavioralTenantCheck");
         }
 
-        _ = persona;
-        return "None";
+        return Task.FromResult("None");
     }
+
+    private sealed record OwnRecordControlExecution(
+        bool OwnRecordAcquired,
+        string? ProbeEndpointId,
+        StepExecutionResult? ControlStep,
+        string? SetupFailureEndpointId = null,
+        int SetupFailureStatusCode = 0,
+        string? SetupFailureReason = null);
 
     private static string FormatCapabilityDiagnostics(SecurityPersonaResourceCapabilityRecord capability)
     {
         string probed = string.IsNullOrWhiteSpace(capability.ProbeEndpoint) ? "none" : capability.ProbeEndpoint;
-        return $"ProbedEndpoint={probed}; CapabilityStatusCode={capability.ObservedStatusCode}; CapabilityScope={capability.Scope}; TenantScopeProof={capability.TenantScopeProof}; CapabilityReason={capability.Reason}";
+        string endpointPart = !string.IsNullOrWhiteSpace(capability.EndpointId)
+            ? $"TargetEndpoint={capability.EndpointId}; "
+            : string.Empty;
+        string rejectionPart = !string.IsNullOrWhiteSpace(capability.SelfControlRejection)
+            ? $"; SelfControlStatus={capability.ObservedStatusCode}; SelfControlRejection={capability.SelfControlRejection}"
+            : $"; SelfControlStatus={capability.ObservedStatusCode}";
+        return $"{endpointPart}ProbedEndpoint={probed}; CapabilityStatusCode={capability.ObservedStatusCode}{rejectionPart}; CapabilityScope={capability.Scope}; TenantScopeProof={capability.TenantScopeProof}; CapabilityReason={capability.Reason}";
     }
 
-    private async Task<SecurityPersonaResourceCapabilityRecord> EnsurePersonaResourceFamilyCapabilityAsync(
+    private async Task<(string? OwnId, StepExecutionResult? CreateStep, ClassifiedEndpointNode? Producer, string? FailureReason)> AcquireAttackerOwnEntityAsync(
+        ResourceFamilyGroup family,
+        SecurityPersonaDescriptor persona,
+        string? victimEntityId,
+        bool forceFreshCreate,
+        SimulationExecutionState state,
+        CancellationToken cancellationToken)
+    {
+        HashSet<string> ownerKnownIds = new(
+            state.ValuePool.GetAllIds(family.ResourceFamily, SecurityPersonaDescriptor.AuthorizedOwner),
+            StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(victimEntityId))
+        {
+            ownerKnownIds.Add(victimEntityId.Trim());
+        }
+
+        if (!forceFreshCreate)
+        {
+            string? pooledOwnId = state.ValuePool.GetLatestId(family.ResourceFamily, persona);
+            if (!string.IsNullOrWhiteSpace(pooledOwnId) && !ownerKnownIds.Contains(pooledOwnId))
+            {
+                return (pooledOwnId, null, null, null);
+            }
+        }
+
+        bool hasCreateProducer = family.Producers.Count > 0
+            || family.Endpoints.Any(static e =>
+                string.Equals(e.Endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+                && !HasRoutePlaceholder(e.Endpoint)
+                && !IsRevokeOrLogoutEndpoint(e));
+        bool mustCreateFresh = forceFreshCreate || hasCreateProducer;
+        (string? acquiredId, StepExecutionResult? createStep, ClassifiedEndpointNode? producer, string? failReason) =
+            await AcquireEntityForPersonaAsync(
+                    family,
+                    persona,
+                    state,
+                    cancellationToken,
+                    forceFreshCreate: mustCreateFresh)
+                .ConfigureAwait(false);
+
+        if (string.IsNullOrWhiteSpace(acquiredId) || ownerKnownIds.Contains(acquiredId))
+        {
+            string reason = createStep is not null && !createStep.IsSuccess
+                ? ExtractRejectionReason(createStep)
+                : (failReason ?? "OwnRecordCreationFailed");
+            return (null, createStep, producer, reason);
+        }
+
+        return (acquiredId, createStep, producer, null);
+    }
+
+    private async Task<SecurityPersonaResourceCapabilityRecord> EnsurePersonaEndpointCapabilityAsync(
         ResourceFlowGraph flowGraph,
         SecurityPersonaDescriptor persona,
+        ClassifiedEndpointNode targetEndpoint,
         ResourceFamilyGroup? family,
-        string resourceFamilyName,
         SimulationExecutionState state,
         CancellationToken cancellationToken,
-        InferredResourceLink? parentChildLink = null,
-        ResourceFamilyGroup? parentFamily = null)
+        Func<CancellationToken, Task<OwnRecordControlExecution>>? customSelfControlExecutor = null,
+        StepExecutionResult? observedAttackResult = null)
     {
-        string effectiveFamilyName = !string.IsNullOrWhiteSpace(resourceFamilyName)
-            ? resourceFamilyName.Trim()
+        string targetEndpointId = targetEndpoint.Endpoint.EndpointId;
+        string effectiveFamilyName = !string.IsNullOrWhiteSpace(targetEndpoint.ResourceFamily)
+            ? targetEndpoint.ResourceFamily.Trim()
             : (family?.ResourceFamily ?? TenantScopedBusinessPolicyFamily);
 
         if (!IsAttackerPersona(persona))
@@ -1103,11 +1016,12 @@ public sealed class CombinatorialFlowMatrixRunner(
                 Persona: persona.ToString(),
                 ResourceFamily: effectiveFamilyName,
                 IsCapable: true,
-                Scope: "ResourceFamily",
-                ProbeEndpoint: null,
+                Scope: "SameEndpointOwnRecord",
+                ProbeEndpoint: targetEndpointId,
                 ObservedStatusCode: 200,
                 TenantScopeProof: "None",
-                Reason: "NonAttackerPersona");
+                Reason: "NonAttackerPersona",
+                EndpointId: targetEndpointId);
         }
 
         if (!state.IsPersonaOperational(persona))
@@ -1117,15 +1031,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                 ResourceFamily: effectiveFamilyName,
                 IsCapable: false,
                 Scope: "Unproven",
-                ProbeEndpoint: null,
+                ProbeEndpoint: targetEndpointId,
                 ObservedStatusCode: state.GetPersonaObservedStatusCode(persona),
                 TenantScopeProof: "None",
-                Reason: "AttackerPersonaNotOperational");
-            state.RecordPersonaResourceCapability(persona, effectiveFamilyName, notOp);
+                Reason: "AttackerPersonaNotOperational",
+                EndpointId: targetEndpointId);
+            state.RecordPersonaEndpointCapability(persona, targetEndpointId, notOp);
             return notOp;
         }
 
-        if (state.TryGetPersonaResourceCapability(persona, effectiveFamilyName, out SecurityPersonaResourceCapabilityRecord? cached)
+        if (state.TryGetPersonaEndpointCapability(persona, targetEndpointId, out SecurityPersonaResourceCapabilityRecord? cached)
             && cached is not null)
         {
             return cached;
@@ -1137,250 +1052,331 @@ public sealed class CombinatorialFlowMatrixRunner(
                     flowGraph,
                     persona,
                     effectiveFamilyName,
+                    targetEndpointId,
                     state,
                     cancellationToken)
                 .ConfigureAwait(false);
         }
 
-        ResourceFamilyGroup? resolvedFamily = family
-            ?? (flowGraph.Families.TryGetValue(effectiveFamilyName, out ResourceFamilyGroup? foundFam) ? foundFam : null);
-
-        string? lastProbeEndpoint = null;
-        int lastStatusCode = 0;
-        bool attemptedAnyFamilySpecificProbe = false;
-
-        // 1. Child resource via cross-resource link (e.g. C3 parent->child): create attacker's own parent, then invoke child.
-        if (parentChildLink is not null && parentFamily is not null && state.HasBudget(requiredRequests: 2))
-        {
-            attemptedAnyFamilySpecificProbe = true;
-            (string? attackerParentId, StepExecutionResult? parentCreateStep, ClassifiedEndpointNode? parentProducer, _) =
-                await AcquireEntityForPersonaAsync(parentFamily, persona, state, cancellationToken).ConfigureAwait(false);
-
-            if (parentCreateStep is not null)
-            {
-                lastProbeEndpoint = parentProducer?.Endpoint.EndpointId ?? parentCreateStep.EndpointId;
-                lastStatusCode = parentCreateStep.StatusCode;
-            }
-
-            if (!string.IsNullOrWhiteSpace(attackerParentId) && state.HasBudget(1))
-            {
-                (string childUrl, string? childBody) = BuildCrossResourcePivotRequest(
-                    parentChildLink,
-                    attackerParentId,
-                    GetBranchSeeds(state),
-                    state);
-                StepExecutionResult childProbe = await SendStepAsync(
-                        state,
-                        parentChildLink.Consumer.Endpoint,
-                        childUrl,
-                        persona,
-                        childBody,
-                        stepIndex: 0,
-                        chainLabel: $"CapabilityProbe:{persona}:{effectiveFamilyName}",
-                        cancellationToken,
-                        isOperationalProbe: true)
-                    .ConfigureAwait(false);
-
-                lastProbeEndpoint = parentChildLink.Consumer.Endpoint.EndpointId;
-                lastStatusCode = childProbe.StatusCode;
-
-                if (childProbe.IsSuccess)
-                {
-                    string? createdChildId = !string.Equals(parentChildLink.Consumer.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
-                        ? ExtractResourceId(state.ValuePool, effectiveFamilyName, persona, childProbe)
-                        : null;
-                    string proof = await EvaluateTenantScopeProofAsync(
-                            childProbe,
-                            parentChildLink.Consumer,
-                            persona,
-                            state,
-                            cancellationToken,
-                            createdChildId)
-                        .ConfigureAwait(false);
-                    if (string.Equals(proof, "None", StringComparison.Ordinal))
-                    {
-                        proof = "BehavioralTenantCheck";
-                    }
-
-                    SecurityPersonaResourceCapabilityRecord capableChild = new(
-                        Persona: persona.ToString(),
-                        ResourceFamily: effectiveFamilyName,
-                        IsCapable: true,
-                        Scope: "ResourceFamily",
-                        ProbeEndpoint: parentChildLink.Consumer.Endpoint.EndpointId,
-                        ObservedStatusCode: childProbe.StatusCode,
-                        TenantScopeProof: proof,
-                        Reason: "CapabilityVerifiedInResourceFamily");
-                    state.RecordPersonaResourceCapability(persona, effectiveFamilyName, capableChild);
-                    return capableChild;
-                }
-            }
-        }
-
-        // 2. Direct Producer POST in this resource family (create attacker's own entity in family F).
-        if (resolvedFamily is not null && resolvedFamily.Producers.Count > 0 && state.HasBudget(1))
-        {
-            attemptedAnyFamilySpecificProbe = true;
-            ClassifiedEndpointNode producer = SelectPrimaryProducer(resolvedFamily);
-            string createUrl = MaterializeRoute(producer.Endpoint, resourceId: null, state: state);
-            string? createBody = BuildProducerBodyJson(
-                producer.Endpoint,
-                GetBranchSeeds(state),
-                state,
-                uniqueSuffix: $"cap-{persona}-{state.NextDeterministicHex(6)}");
-
-            StepExecutionResult createResult = await SendStepAsync(
-                    state,
-                    producer.Endpoint,
-                    createUrl,
-                    persona,
-                    createBody,
-                    stepIndex: 0,
-                    chainLabel: $"CapabilityProbeCreate:{persona}:{effectiveFamilyName}",
-                    cancellationToken,
-                    isOperationalProbe: true)
-                .ConfigureAwait(false);
-
-            lastProbeEndpoint = producer.Endpoint.EndpointId;
-            lastStatusCode = createResult.StatusCode;
-
-            if (createResult.IsSuccess)
-            {
-                RecordObservedInsertTablesFromStep(createResult, resolvedFamily, state);
-                string? createdId = ExtractResourceId(state.ValuePool, resolvedFamily.ResourceFamily, persona, createResult);
-                string proof = await EvaluateTenantScopeProofAsync(
-                        createResult,
-                        producer,
-                        persona,
-                        state,
-                        cancellationToken,
-                        createdId)
-                    .ConfigureAwait(false);
-                if (string.Equals(proof, "None", StringComparison.Ordinal))
-                {
-                    proof = "BehavioralTenantCheck";
-                }
-
-                SecurityPersonaResourceCapabilityRecord capableCreate = new(
-                    Persona: persona.ToString(),
-                    ResourceFamily: effectiveFamilyName,
-                    IsCapable: true,
-                    Scope: "ResourceFamily",
-                    ProbeEndpoint: producer.Endpoint.EndpointId,
-                    ObservedStatusCode: createResult.StatusCode,
-                    TenantScopeProof: proof,
-                    Reason: "CapabilityVerifiedInResourceFamily");
-                state.RecordPersonaResourceCapability(persona, effectiveFamilyName, capableCreate);
-                return capableCreate;
-            }
-        }
-
-        // 3. Tenant-scoped GET in this resource family (collection GET or attacker-owned item GET).
-        if (resolvedFamily is not null && state.HasBudget(1))
-        {
-            List<ClassifiedEndpointNode> familyReaders = resolvedFamily.Readers
-                .Where(static r => IsAuthenticatedEndpoint(r.Endpoint))
-                .OrderBy(static r => HasRoutePlaceholder(r.Endpoint) ? 1 : 0)
-                .ThenBy(static r => r.Endpoint.EndpointId, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            foreach (ClassifiedEndpointNode reader in familyReaders)
-            {
-                if (!state.HasBudget(1))
-                {
-                    break;
-                }
-
-                string? ownId = null;
-                if (HasRoutePlaceholder(reader.Endpoint))
-                {
-                    ownId = state.ValuePool.GetLatestId(resolvedFamily.ResourceFamily, persona);
-                    if (string.IsNullOrWhiteSpace(ownId))
-                    {
-                        continue;
-                    }
-                }
-
-                attemptedAnyFamilySpecificProbe = true;
-                string readUrl = MaterializeRoute(reader.Endpoint, ownId, state: state);
-                StepExecutionResult readResult = await SendStepAsync(
-                        state,
-                        reader.Endpoint,
-                        readUrl,
-                        persona,
-                        jsonBody: null,
-                        stepIndex: 0,
-                        chainLabel: $"CapabilityProbeRead:{persona}:{effectiveFamilyName}",
-                        cancellationToken,
-                        isOperationalProbe: true)
-                    .ConfigureAwait(false);
-
-                lastProbeEndpoint = reader.Endpoint.EndpointId;
-                lastStatusCode = readResult.StatusCode;
-
-                if (readResult.IsSuccess)
-                {
-                    string proof = await EvaluateTenantScopeProofAsync(
-                            readResult,
-                            reader,
-                            persona,
-                            state,
-                            cancellationToken)
-                        .ConfigureAwait(false);
-                    if (!string.Equals(proof, "None", StringComparison.Ordinal))
-                    {
-                        SecurityPersonaResourceCapabilityRecord capableRead = new(
-                            Persona: persona.ToString(),
-                            ResourceFamily: effectiveFamilyName,
-                            IsCapable: true,
-                            Scope: "ResourceFamily",
-                            ProbeEndpoint: reader.Endpoint.EndpointId,
-                            ObservedStatusCode: readResult.StatusCode,
-                            TenantScopeProof: proof,
-                            Reason: "CapabilityVerifiedInResourceFamily");
-                        state.RecordPersonaResourceCapability(persona, effectiveFamilyName, capableRead);
-                        return capableRead;
-                    }
-                }
-            }
-        }
-
-        // 4. Only if this family had NO probeable producer/reader at all (e.g. action-only family),
-        // fall back to proving tenant-scoped business capability across the application.
-        if (!attemptedAnyFamilySpecificProbe)
-        {
-            return await EnsureTenantScopedBusinessCapabilityAsync(
+        OwnRecordControlExecution exec = customSelfControlExecutor is not null
+            ? await customSelfControlExecutor(cancellationToken).ConfigureAwait(false)
+            : await ExecuteDefaultOwnRecordSelfControlAsync(
                     flowGraph,
                     persona,
-                    effectiveFamilyName,
+                    targetEndpoint,
+                    family,
+                    observedAttackResult,
                     state,
                     cancellationToken)
                 .ConfigureAwait(false);
+
+        if (exec.OwnRecordAcquired && exec.ControlStep is { IsSuccess: true } ctrlSuccess)
+        {
+            string sqlProof = EvaluateStepSqlTenantScopeProof(ctrlSuccess, state);
+            string effectiveProof = !string.Equals(sqlProof, "None", StringComparison.Ordinal)
+                ? sqlProof
+                : "SameEndpointOwnRecord";
+
+            SecurityPersonaResourceCapabilityRecord capable = new(
+                Persona: persona.ToString(),
+                ResourceFamily: effectiveFamilyName,
+                IsCapable: true,
+                Scope: "SameEndpointOwnRecord",
+                ProbeEndpoint: exec.ProbeEndpointId ?? targetEndpointId,
+                ObservedStatusCode: ctrlSuccess.StatusCode,
+                TenantScopeProof: effectiveProof,
+                Reason: "SameEndpointOwnRecordVerified",
+                EndpointId: targetEndpointId);
+            state.RecordPersonaEndpointCapability(persona, targetEndpointId, capable);
+            return capable;
         }
+
+        string probeEp = exec.ControlStep is not null
+            ? (exec.ProbeEndpointId ?? targetEndpointId)
+            : (exec.SetupFailureEndpointId ?? exec.ProbeEndpointId ?? targetEndpointId);
+        int statusCode = exec.ControlStep?.StatusCode ?? exec.SetupFailureStatusCode;
+        string? selfCtrlRej = exec.ControlStep is not null
+            ? ExtractRejectionReason(exec.ControlStep)
+            : exec.SetupFailureReason;
 
         SecurityPersonaResourceCapabilityRecord unproven = new(
             Persona: persona.ToString(),
             ResourceFamily: effectiveFamilyName,
             IsCapable: false,
             Scope: "Unproven",
-            ProbeEndpoint: lastProbeEndpoint,
-            ObservedStatusCode: lastStatusCode,
+            ProbeEndpoint: probeEp,
+            ObservedStatusCode: statusCode,
             TenantScopeProof: "None",
-            Reason: "AttackerCapabilityUnproven");
-        state.RecordPersonaResourceCapability(persona, effectiveFamilyName, unproven);
+            Reason: "AttackerCapabilityUnproven",
+            EndpointId: targetEndpointId,
+            SelfControlRejection: selfCtrlRej);
+        state.RecordPersonaEndpointCapability(persona, targetEndpointId, unproven);
         return unproven;
+    }
+
+    private async Task<OwnRecordControlExecution> ExecuteDefaultOwnRecordSelfControlAsync(
+        ResourceFlowGraph flowGraph,
+        SecurityPersonaDescriptor persona,
+        ClassifiedEndpointNode targetEndpoint,
+        ResourceFamilyGroup? family,
+        StepExecutionResult? observedAttackResult,
+        SimulationExecutionState state,
+        CancellationToken cancellationToken)
+    {
+        MApiSecurityEndpointNode ep = targetEndpoint.Endpoint;
+        ResourceFamilyGroup? resolvedFamily = family
+            ?? (flowGraph.Families.TryGetValue(targetEndpoint.ResourceFamily, out ResourceFamilyGroup? foundFam) ? foundFam : null);
+        bool isDelete = string.Equals(ep.Transport.HttpMethod, "DELETE", StringComparison.OrdinalIgnoreCase);
+        bool isRead = string.Equals(ep.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(ep.Transport.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase);
+
+        // 1. Cross-resource child endpoint without route placeholder (e.g. POST /api/v1/tasks referencing ProjectId).
+        if (!HasRoutePlaceholder(ep))
+        {
+            InferredResourceLink? crossLink = flowGraph.CrossResourceLinks.FirstOrDefault(l =>
+                ReferenceEquals(l.Consumer, targetEndpoint)
+                && !string.Equals(l.Producer.ResourceFamily, l.Consumer.ResourceFamily, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(l.TargetBindingSource, "SqlTable", StringComparison.OrdinalIgnoreCase));
+            if (crossLink is not null
+                && flowGraph.Families.TryGetValue(crossLink.Producer.ResourceFamily, out ResourceFamilyGroup? parentFam))
+            {
+                (string? ownParentId, StepExecutionResult? parentCreate, ClassifiedEndpointNode? parentProducer, string? parentFail) =
+                    await AcquireAttackerOwnEntityAsync(
+                            parentFam,
+                            persona,
+                            victimEntityId: null,
+                            forceFreshCreate: false,
+                            state,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(ownParentId))
+                {
+                    return new OwnRecordControlExecution(
+                        OwnRecordAcquired: false,
+                        ProbeEndpointId: ep.EndpointId,
+                        ControlStep: null,
+                        SetupFailureEndpointId: parentProducer?.Endpoint.EndpointId ?? parentCreate?.EndpointId,
+                        SetupFailureStatusCode: parentCreate?.StatusCode ?? 0,
+                        SetupFailureReason: parentFail);
+                }
+
+                if (!state.HasBudget(1))
+                {
+                    return new OwnRecordControlExecution(false, ep.EndpointId, null, ep.EndpointId, 0, "BudgetExhausted");
+                }
+
+                (string childUrl, string? childBody) = BuildCrossResourcePivotRequest(
+                    crossLink,
+                    ownParentId,
+                    GetBranchSeeds(state),
+                    state);
+                StepExecutionResult childCtrl = await SendStepAsync(
+                        state,
+                        ep,
+                        childUrl,
+                        persona,
+                        childBody,
+                        stepIndex: 0,
+                        chainLabel: $"SelfControlChild:{persona}",
+                        cancellationToken,
+                        isOperationalProbe: true)
+                    .ConfigureAwait(false);
+                return new OwnRecordControlExecution(true, ep.EndpointId, childCtrl);
+            }
+
+            // Parameterless non-child endpoint: if it has a body ID property (body-ID PUT/DELETE), acquire own record and target ownId.
+            if (resolvedFamily is not null && !isRead && HasBodyIdProperty(ep, resolvedFamily.SingularName))
+            {
+                (string? ownId, StepExecutionResult? createStep, ClassifiedEndpointNode? producer, string? failReason) =
+                    await AcquireAttackerOwnEntityAsync(
+                            resolvedFamily,
+                            persona,
+                            victimEntityId: null,
+                            forceFreshCreate: isDelete,
+                            state,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(ownId))
+                {
+                    return new OwnRecordControlExecution(
+                        OwnRecordAcquired: false,
+                        ProbeEndpointId: ep.EndpointId,
+                        ControlStep: null,
+                        SetupFailureEndpointId: producer?.Endpoint.EndpointId ?? createStep?.EndpointId,
+                        SetupFailureStatusCode: createStep?.StatusCode ?? 0,
+                        SetupFailureReason: failReason);
+                }
+
+                if (!state.HasBudget(1))
+                {
+                    return new OwnRecordControlExecution(false, ep.EndpointId, null, ep.EndpointId, 0, "BudgetExhausted");
+                }
+
+                string ctrlUrl = MaterializeRoute(ep, ownId, state: state);
+                string? ctrlBody = isDelete
+                    ? (RequiresRequestBody(ep) ? BuildIdBodyJson(ep, ownId) : null)
+                    : BuildPostTransitionMutationBodyJson(ep, ownId, uniqueMarker: $"SelfCtrl-{persona}").JsonBody;
+                StepExecutionResult ctrlStep = await SendStepAsync(
+                        state,
+                        ep,
+                        ctrlUrl,
+                        persona,
+                        ctrlBody,
+                        stepIndex: 0,
+                        chainLabel: $"SelfControlOwnRecord:{persona}",
+                        cancellationToken,
+                        isOperationalProbe: true)
+                    .ConfigureAwait(false);
+                return new OwnRecordControlExecution(true, ep.EndpointId, ctrlStep);
+            }
+
+            // Parameterless endpoint where the exact attack request already targeted the endpoint directly without a victim ID.
+            if (observedAttackResult is not null && !observedAttackResult.IsSuccess)
+            {
+                return new OwnRecordControlExecution(
+                    OwnRecordAcquired: true,
+                    ProbeEndpointId: ep.EndpointId,
+                    ControlStep: observedAttackResult);
+            }
+
+            if (!state.HasBudget(1))
+            {
+                return new OwnRecordControlExecution(false, ep.EndpointId, null, ep.EndpointId, 0, "BudgetExhausted");
+            }
+
+            string directUrl = MaterializeRoute(ep, resourceId: null, state: state);
+            string? directBody = !isRead && RequiresRequestBody(ep)
+                ? BuildProducerBodyJson(ep, GetBranchSeeds(state), state, uniqueSuffix: $"self-{persona}-{state.NextDeterministicHex(6)}")
+                : null;
+            StepExecutionResult directStep = await SendStepAsync(
+                    state,
+                    ep,
+                    directUrl,
+                    persona,
+                    directBody,
+                    stepIndex: 0,
+                    chainLabel: $"SelfControlDirect:{persona}",
+                    cancellationToken,
+                    isOperationalProbe: true)
+                .ConfigureAwait(false);
+            return new OwnRecordControlExecution(true, ep.EndpointId, directStep);
+        }
+
+        // 2. Item-scoped endpoint with route placeholder: acquire attacker's own record in this family, then invoke exact endpoint E on ownId.
+        if (resolvedFamily is null)
+        {
+            return new OwnRecordControlExecution(false, ep.EndpointId, null, ep.EndpointId, 0, "ResourceFamilyUnresolved");
+        }
+
+        (string? ownItemId, StepExecutionResult? itemCreateStep, ClassifiedEndpointNode? itemProducer, string? itemFailReason) =
+            await AcquireAttackerOwnEntityAsync(
+                    resolvedFamily,
+                    persona,
+                    victimEntityId: null,
+                    forceFreshCreate: isDelete,
+                    state,
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+        if (string.IsNullOrWhiteSpace(ownItemId))
+        {
+            return new OwnRecordControlExecution(
+                OwnRecordAcquired: false,
+                ProbeEndpointId: ep.EndpointId,
+                ControlStep: null,
+                SetupFailureEndpointId: itemProducer?.Endpoint.EndpointId ?? itemCreateStep?.EndpointId,
+                SetupFailureStatusCode: itemCreateStep?.StatusCode ?? 0,
+                SetupFailureReason: itemFailReason);
+        }
+
+        if (!state.HasBudget(1))
+        {
+            return new OwnRecordControlExecution(false, ep.EndpointId, null, ep.EndpointId, 0, "BudgetExhausted");
+        }
+
+        string itemCtrlUrl = MaterializeRoute(ep, ownItemId, state: state);
+        string? itemCtrlBody = isRead
+            ? null
+            : isDelete
+                ? (RequiresRequestBody(ep) ? BuildIdBodyJson(ep, ownItemId) : null)
+                : targetEndpoint.Archetype == SecurityEndpointArchetype.Transition
+                    ? BuildTransitionOrEmptyBodyJson(ep)
+                    : BuildPostTransitionMutationBodyJson(ep, ownItemId, uniqueMarker: $"SelfCtrl-{persona}").JsonBody;
+
+        StepExecutionResult itemCtrlStep = await SendStepAsync(
+                state,
+                ep,
+                itemCtrlUrl,
+                persona,
+                itemCtrlBody,
+                stepIndex: 0,
+                chainLabel: $"SelfControlOwnRecord:{persona}",
+                cancellationToken,
+                isOperationalProbe: true)
+            .ConfigureAwait(false);
+
+        // If a post-transition reader/exporter failed with a non-auth status (e.g. 400/409 "must be staged first"),
+        // run the family's intermediate transition on ownItemId and retry the exact endpoint once.
+        if (!itemCtrlStep.IsSuccess
+            && isRead
+            && itemCtrlStep.StatusCode is not (StatusCodes.Status401Unauthorized or StatusCodes.Status403Forbidden)
+            && state.HasBudget(2))
+        {
+            ClassifiedEndpointNode? transition = resolvedFamily.Transitions.FirstOrDefault()
+                ?? resolvedFamily.Endpoints.FirstOrDefault(e =>
+                    !ReferenceEquals(e, targetEndpoint)
+                    && string.Equals(e.Endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+                    && HasRoutePlaceholder(e.Endpoint)
+                    && !IsRevokeOrLogoutEndpoint(e));
+            if (transition is not null)
+            {
+                string transUrl = MaterializeRoute(transition.Endpoint, ownItemId, state: state);
+                string? transBody = BuildTransitionOrEmptyBodyJson(transition.Endpoint);
+                StepExecutionResult transStep = await SendStepAsync(
+                        state,
+                        transition.Endpoint,
+                        transUrl,
+                        persona,
+                        transBody,
+                        stepIndex: 0,
+                        chainLabel: $"SelfControlTransition:{persona}",
+                        cancellationToken,
+                        isOperationalProbe: true)
+                    .ConfigureAwait(false);
+                if (transStep.IsSuccess)
+                {
+                    itemCtrlStep = await SendStepAsync(
+                            state,
+                            ep,
+                            itemCtrlUrl,
+                            persona,
+                            jsonBody: null,
+                            stepIndex: 0,
+                            chainLabel: $"SelfControlPostTransition:{persona}",
+                            cancellationToken,
+                            isOperationalProbe: true)
+                        .ConfigureAwait(false);
+                }
+            }
+        }
+
+        return new OwnRecordControlExecution(true, ep.EndpointId, itemCtrlStep);
     }
 
     private async Task<SecurityPersonaResourceCapabilityRecord> EnsureTenantScopedBusinessCapabilityAsync(
         ResourceFlowGraph flowGraph,
         SecurityPersonaDescriptor persona,
         string resourceFamilyName,
+        string targetEndpointId,
         SimulationExecutionState state,
         CancellationToken cancellationToken)
     {
         string effectiveFamilyName = !string.IsNullOrWhiteSpace(resourceFamilyName)
             ? resourceFamilyName.Trim()
             : TenantScopedBusinessPolicyFamily;
+        string effectiveEndpointId = !string.IsNullOrWhiteSpace(targetEndpointId)
+            ? targetEndpointId.Trim()
+            : effectiveFamilyName;
 
         if (!IsAttackerPersona(persona))
         {
@@ -1392,7 +1388,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                 ProbeEndpoint: null,
                 ObservedStatusCode: 200,
                 TenantScopeProof: "None",
-                Reason: "NonAttackerPersona");
+                Reason: "NonAttackerPersona",
+                EndpointId: effectiveEndpointId);
         }
 
         if (!state.IsPersonaOperational(persona))
@@ -1405,32 +1402,21 @@ public sealed class CombinatorialFlowMatrixRunner(
                 ProbeEndpoint: null,
                 ObservedStatusCode: state.GetPersonaObservedStatusCode(persona),
                 TenantScopeProof: "None",
-                Reason: "AttackerPersonaNotOperational");
-            state.RecordPersonaResourceCapability(persona, effectiveFamilyName, notOp);
+                Reason: "AttackerPersonaNotOperational",
+                EndpointId: effectiveEndpointId);
+            state.RecordPersonaEndpointCapability(persona, effectiveEndpointId, notOp);
             return notOp;
         }
 
         if (state.TryGetTenantScopedBusinessCapability(persona, out SecurityPersonaResourceCapabilityRecord? cachedPolicy)
             && cachedPolicy is not null)
         {
-            SecurityPersonaResourceCapabilityRecord scopedCopy = cachedPolicy with { ResourceFamily = effectiveFamilyName };
-            state.RecordPersonaResourceCapability(persona, effectiveFamilyName, scopedCopy);
-            return scopedCopy;
-        }
-
-        // Reuse an already proven tenant-scoped capability from any resource family without extra HTTP calls.
-        if (state.TryGetAnyProvenTenantScopedCapability(persona, out SecurityPersonaResourceCapabilityRecord? existingProven)
-            && existingProven is not null)
-        {
-            SecurityPersonaResourceCapabilityRecord reusedPolicy = existingProven with
+            SecurityPersonaResourceCapabilityRecord scopedCopy = cachedPolicy with
             {
-                ResourceFamily = TenantScopedBusinessPolicyFamily,
-                Scope = TenantScopedBusinessPolicyFamily,
-                Reason = "TenantScopedBusinessCapabilityVerified"
+                ResourceFamily = effectiveFamilyName,
+                EndpointId = effectiveEndpointId
             };
-            state.RecordTenantScopedBusinessCapability(persona, reusedPolicy);
-            SecurityPersonaResourceCapabilityRecord scopedCopy = reusedPolicy with { ResourceFamily = effectiveFamilyName };
-            state.RecordPersonaResourceCapability(persona, effectiveFamilyName, scopedCopy);
+            state.RecordPersonaEndpointCapability(persona, effectiveEndpointId, scopedCopy);
             return scopedCopy;
         }
 
@@ -1458,7 +1444,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
         }
 
-        // Priority 1: Parameterless GETs in CRUD resource families (non-mutating, SQL tenant-scoped).
+        // Priority 1: Parameterless GETs in CRUD resource families (non-mutating, SQL tenant-filtered).
         foreach (ClassifiedEndpointNode getNode in DiversifyByFamily(
             flowGraph.Nodes
                 .Where(n => IsAuthenticatedEndpoint(n.Endpoint)
@@ -1475,7 +1461,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             TryAddCandidate(getNode);
         }
 
-        // Priority 2: Parameterless POST producers (tenant-scoped resource creation).
+        // Priority 2: Parameterless POST producers (tenant-bound INSERT).
         foreach (ClassifiedEndpointNode postNode in DiversifyByFamily(
             flowGraph.Families.Values
                 .SelectMany(static f => f.Producers)
@@ -1494,7 +1480,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             TryAddCandidate(postNode);
         }
 
-        // Priority 3: Remaining authenticated parameterless GETs (in case app has no CRUD producers).
+        // Priority 3: Remaining authenticated parameterless GETs.
         foreach (ClassifiedEndpointNode getNode in DiversifyByFamily(
             flowGraph.Nodes
                 .Where(n => IsAuthenticatedEndpoint(n.Endpoint)
@@ -1513,6 +1499,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         IReadOnlyDictionary<string, EndpointBranchSeedCorpus>? branchSeeds = GetBranchSeeds(state);
         string? failedBusinessProbeEndpoint = null;
         int failedBusinessStatusCode = 0;
+        string? failedBusinessRejection = null;
         string? lastAnyProbeEndpoint = null;
         int lastAnyStatusCode = 0;
 
@@ -1559,6 +1546,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 {
                     failedBusinessProbeEndpoint = ep.EndpointId;
                     failedBusinessStatusCode = probeResult.StatusCode;
+                    failedBusinessRejection = ExtractRejectionReason(probeResult);
                 }
 
                 continue;
@@ -1581,7 +1569,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     createdId)
                 .ConfigureAwait(false);
 
-            // NEVER stop at a 0-SQL / non-tenant-scoped endpoint! Keep probing until a tenant-scoped business endpoint succeeds.
+            // NEVER accept an endpoint without strict SQL tenant-filter / tenant-insert proof when DB/SQL exists.
             if (string.Equals(proof, "None", StringComparison.Ordinal))
             {
                 continue;
@@ -1595,24 +1583,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                 ProbeEndpoint: ep.EndpointId,
                 ObservedStatusCode: probeResult.StatusCode,
                 TenantScopeProof: proof,
-                Reason: "TenantScopedBusinessCapabilityVerified");
+                Reason: "TenantScopedBusinessCapabilityVerified",
+                EndpointId: effectiveEndpointId);
             state.RecordTenantScopedBusinessCapability(persona, verifiedPolicy);
 
-            if (!string.Equals(candidate.ResourceFamily, effectiveFamilyName, StringComparison.OrdinalIgnoreCase))
+            SecurityPersonaResourceCapabilityRecord scopedResult = verifiedPolicy with
             {
-                state.RecordPersonaResourceCapability(
-                    persona,
-                    candidate.ResourceFamily,
-                    verifiedPolicy with
-                    {
-                        ResourceFamily = candidate.ResourceFamily,
-                        Scope = "ResourceFamily",
-                        Reason = "CapabilityVerifiedInResourceFamily"
-                    });
-            }
-
-            SecurityPersonaResourceCapabilityRecord scopedResult = verifiedPolicy with { ResourceFamily = effectiveFamilyName };
-            state.RecordPersonaResourceCapability(persona, effectiveFamilyName, scopedResult);
+                ResourceFamily = effectiveFamilyName,
+                EndpointId = effectiveEndpointId
+            };
+            state.RecordPersonaEndpointCapability(persona, effectiveEndpointId, scopedResult);
             return scopedResult;
         }
 
@@ -1624,12 +1604,18 @@ public sealed class CombinatorialFlowMatrixRunner(
             ProbeEndpoint: failedBusinessProbeEndpoint ?? lastAnyProbeEndpoint,
             ObservedStatusCode: failedBusinessProbeEndpoint is not null ? failedBusinessStatusCode : lastAnyStatusCode,
             TenantScopeProof: "None",
-            Reason: "AttackerCapabilityUnproven");
+            Reason: "AttackerCapabilityUnproven",
+            EndpointId: effectiveEndpointId,
+            SelfControlRejection: failedBusinessRejection);
         state.RecordTenantScopedBusinessCapability(persona, unprovenPolicy);
 
-        SecurityPersonaResourceCapabilityRecord unprovenForFamily = unprovenPolicy with { ResourceFamily = effectiveFamilyName };
-        state.RecordPersonaResourceCapability(persona, effectiveFamilyName, unprovenForFamily);
-        return unprovenForFamily;
+        SecurityPersonaResourceCapabilityRecord unprovenForEndpoint = unprovenPolicy with
+        {
+            ResourceFamily = effectiveFamilyName,
+            EndpointId = effectiveEndpointId
+        };
+        state.RecordPersonaEndpointCapability(persona, effectiveEndpointId, unprovenForEndpoint);
+        return unprovenForEndpoint;
     }
 
     // =========================================================================
@@ -2638,23 +2624,94 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                     if (string.Equals(passOutcome, "Pass", StringComparison.OrdinalIgnoreCase) && IsAttackerPersona(persona))
                     {
-                        SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaResourceFamilyCapabilityAsync(
-                                flowGraph,
-                                persona,
-                                consumerFamily,
-                                link.Consumer.ResourceFamily,
-                                state,
-                                cancellationToken,
-                                parentChildLink: link,
-                                parentFamily: producerFamily)
-                            .ConfigureAwait(false);
-                        if (!cap.IsCapable)
+                        if (persona == SecurityPersonaDescriptor.InsufficientPermissionOrRole)
                         {
+                            SecurityPersonaResourceCapabilityRecord roleCap = await EnsureTenantScopedBusinessCapabilityAsync(
+                                    flowGraph,
+                                    persona,
+                                    link.Consumer.ResourceFamily,
+                                    link.Consumer.Endpoint.EndpointId,
+                                    state,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
                             passOutcome = "NotEvaluated";
-                            passReason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
-                                ? "AttackerPersonaNotOperational"
-                                : "AttackerCapabilityUnproven";
-                            passDetails = $"{passDetails}; {FormatCapabilityDiagnostics(cap)}";
+                            passReason = !roleCap.IsCapable
+                                ? (string.Equals(roleCap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                    ? "AttackerPersonaNotOperational"
+                                    : "AttackerCapabilityUnproven")
+                                : "RoleDenied";
+                            passDetails = $"{passDetails}; RoleEnforcementOnly=True; {FormatCapabilityDiagnostics(roleCap)}";
+                        }
+                        else
+                        {
+                            string victimParentId = idA;
+                            SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaEndpointCapabilityAsync(
+                                    flowGraph,
+                                    persona,
+                                    link.Consumer,
+                                    consumerFamily,
+                                    state,
+                                    cancellationToken,
+                                    customSelfControlExecutor: async ct =>
+                                    {
+                                        if (producerFamily is null)
+                                        {
+                                            return new OwnRecordControlExecution(false, link.Consumer.Endpoint.EndpointId, null, link.Producer.Endpoint.EndpointId, 0, "ParentFamilyUnresolved");
+                                        }
+
+                                        (string? ownParentId, StepExecutionResult? ownParentCreate, ClassifiedEndpointNode? parentProducer, string? parentFail) =
+                                            await AcquireAttackerOwnEntityAsync(
+                                                    producerFamily,
+                                                    persona,
+                                                    victimParentId,
+                                                    forceFreshCreate: false,
+                                                    state,
+                                                    ct)
+                                                .ConfigureAwait(false);
+                                        if (string.IsNullOrWhiteSpace(ownParentId))
+                                        {
+                                            return new OwnRecordControlExecution(
+                                                OwnRecordAcquired: false,
+                                                ProbeEndpointId: link.Consumer.Endpoint.EndpointId,
+                                                ControlStep: null,
+                                                SetupFailureEndpointId: parentProducer?.Endpoint.EndpointId ?? ownParentCreate?.EndpointId,
+                                                SetupFailureStatusCode: ownParentCreate?.StatusCode ?? 0,
+                                                SetupFailureReason: parentFail);
+                                        }
+
+                                        if (!state.HasBudget(1))
+                                        {
+                                            return new OwnRecordControlExecution(false, link.Consumer.Endpoint.EndpointId, null, link.Consumer.Endpoint.EndpointId, 0, "BudgetExhausted");
+                                        }
+
+                                        (string ctrlUrl, string? ctrlBody) = BuildCrossResourcePivotRequest(
+                                            link,
+                                            ownParentId,
+                                            GetBranchSeeds(state),
+                                            state);
+                                        StepExecutionResult childCtrl = await SendStepAsync(
+                                                state,
+                                                link.Consumer.Endpoint,
+                                                ctrlUrl,
+                                                persona,
+                                                ctrlBody,
+                                                stepIndex: 0,
+                                                chainLabel: $"SelfControlC3:{persona}",
+                                                ct,
+                                                isOperationalProbe: true)
+                                            .ConfigureAwait(false);
+                                        return new OwnRecordControlExecution(true, link.Consumer.Endpoint.EndpointId, childCtrl);
+                                    },
+                                    observedAttackResult: pivotResult)
+                                .ConfigureAwait(false);
+                            if (!cap.IsCapable)
+                            {
+                                passOutcome = "NotEvaluated";
+                                passReason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                    ? "AttackerPersonaNotOperational"
+                                    : "AttackerCapabilityUnproven";
+                                passDetails = $"{passDetails}; {FormatCapabilityDiagnostics(cap)}";
+                            }
                         }
                     }
 
@@ -5102,6 +5159,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                                     flowGraph,
                                     persona,
                                     grantEndpoint.ResourceFamily,
+                                    grantEndpoint.Endpoint.EndpointId,
                                     state,
                                     cancellationToken)
                                 .ConfigureAwait(false);
@@ -5112,6 +5170,12 @@ public sealed class CombinatorialFlowMatrixRunner(
                                     ? "AttackerPersonaNotOperational"
                                     : "AttackerCapabilityUnproven";
                                 details = $"{details}; {FormatCapabilityDiagnostics(cap)}";
+                            }
+                            else if (persona == SecurityPersonaDescriptor.InsufficientPermissionOrRole
+                                && (string.Equals(reason, "ExplicitAuthOrOwnershipDenial", StringComparison.OrdinalIgnoreCase)
+                                    || string.Equals(reason, "BaselinePrivilegeEnforced", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                reason = "RoleDenied";
                             }
                         }
 
@@ -5228,6 +5292,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                                     flowGraph,
                                     persona,
                                     grantEndpoint.ResourceFamily,
+                                    grantEndpoint.Endpoint.EndpointId,
                                     state,
                                     cancellationToken)
                                 .ConfigureAwait(false);
@@ -5648,21 +5713,88 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                     if (string.Equals(outcome, "Pass", StringComparison.OrdinalIgnoreCase) && IsAttackerPersona(persona))
                     {
-                        SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaResourceFamilyCapabilityAsync(
-                                state.FlowGraph,
-                                persona,
-                                family,
-                                family.ResourceFamily,
-                                state,
-                                cancellationToken)
-                            .ConfigureAwait(false);
-                        if (!cap.IsCapable)
+                        if (persona == SecurityPersonaDescriptor.InsufficientPermissionOrRole)
                         {
+                            SecurityPersonaResourceCapabilityRecord roleCap = await EnsureTenantScopedBusinessCapabilityAsync(
+                                    state.FlowGraph,
+                                    persona,
+                                    family.ResourceFamily,
+                                    target.Endpoint.EndpointId,
+                                    state,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
                             outcome = "NotEvaluated";
-                            reason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
-                                ? "AttackerPersonaNotOperational"
-                                : "AttackerCapabilityUnproven";
-                            details = $"{details}; {FormatCapabilityDiagnostics(cap)}";
+                            reason = !roleCap.IsCapable
+                                ? (string.Equals(roleCap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                    ? "AttackerPersonaNotOperational"
+                                    : "AttackerCapabilityUnproven")
+                                : "RoleDenied";
+                            details = $"{details}; RoleEnforcementOnly=True; {FormatCapabilityDiagnostics(roleCap)}";
+                        }
+                        else
+                        {
+                            string victimIdForSelfControl = targetEntityIdForControl;
+                            SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaEndpointCapabilityAsync(
+                                    state.FlowGraph,
+                                    persona,
+                                    target,
+                                    family,
+                                    state,
+                                    cancellationToken,
+                                    customSelfControlExecutor: async ct =>
+                                    {
+                                        (string? ownId, StepExecutionResult? ownCreateStep, ClassifiedEndpointNode? ownProducer, string? ownFailReason) =
+                                            await AcquireAttackerOwnEntityAsync(
+                                                    family,
+                                                    persona,
+                                                    victimIdForSelfControl,
+                                                    forceFreshCreate: isDelete,
+                                                    state,
+                                                    ct)
+                                                .ConfigureAwait(false);
+                                        if (string.IsNullOrWhiteSpace(ownId))
+                                        {
+                                            return new OwnRecordControlExecution(
+                                                OwnRecordAcquired: false,
+                                                ProbeEndpointId: target.Endpoint.EndpointId,
+                                                ControlStep: null,
+                                                SetupFailureEndpointId: ownProducer?.Endpoint.EndpointId ?? ownCreateStep?.EndpointId,
+                                                SetupFailureStatusCode: ownCreateStep?.StatusCode ?? 0,
+                                                SetupFailureReason: ownFailReason);
+                                        }
+
+                                        if (!state.HasBudget(1))
+                                        {
+                                            return new OwnRecordControlExecution(false, target.Endpoint.EndpointId, null, target.Endpoint.EndpointId, 0, "BudgetExhausted");
+                                        }
+
+                                        string selfCtrlUrl = MaterializeRoute(target.Endpoint, ownId);
+                                        string? selfCtrlBody = isDelete
+                                            ? (RequiresRequestBody(target.Endpoint) ? BuildIdBodyJson(target.Endpoint, ownId) : null)
+                                            : BuildPostTransitionMutationBodyJson(target.Endpoint, ownId, uniqueMarker: $"SelfCtrlC8a-{persona}").JsonBody;
+                                        StepExecutionResult selfCtrlStep = await SendStepAsync(
+                                                state,
+                                                target.Endpoint,
+                                                selfCtrlUrl,
+                                                persona,
+                                                selfCtrlBody,
+                                                stepIndex: 0,
+                                                chainLabel: isDelete ? $"SelfControlC8aDelete:{persona}" : $"SelfControlC8aUpdate:{persona}",
+                                                ct,
+                                                isOperationalProbe: true)
+                                            .ConfigureAwait(false);
+                                        return new OwnRecordControlExecution(true, target.Endpoint.EndpointId, selfCtrlStep);
+                                    },
+                                    observedAttackResult: attackResult)
+                                .ConfigureAwait(false);
+                            if (!cap.IsCapable)
+                            {
+                                outcome = "NotEvaluated";
+                                reason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                    ? "AttackerPersonaNotOperational"
+                                    : "AttackerCapabilityUnproven";
+                                details = $"{details}; {FormatCapabilityDiagnostics(cap)}";
+                            }
                         }
                     }
 
@@ -5813,10 +5945,17 @@ public sealed class CombinatorialFlowMatrixRunner(
             .ThenBy(static m => m.Endpoint.EndpointId, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        SecurityPersonaDescriptor actorPersona = unauthorizedPersonas.Count > 0
-            ? (unauthorizedPersonas.Any(state.IsPersonaOperational)
-                ? unauthorizedPersonas.First(state.IsPersonaOperational)
-                : unauthorizedPersonas[0])
+        List<SecurityPersonaDescriptor> ownershipPersonas = unauthorizedPersonas
+            .Where(static p => p != SecurityPersonaDescriptor.InsufficientPermissionOrRole)
+            .ToList();
+        IReadOnlyList<SecurityPersonaDescriptor> candidateActors = ownershipPersonas.Count > 0
+            ? ownershipPersonas
+            : unauthorizedPersonas;
+
+        SecurityPersonaDescriptor actorPersona = candidateActors.Count > 0
+            ? (candidateActors.Any(state.IsPersonaOperational)
+                ? candidateActors.First(state.IsPersonaOperational)
+                : candidateActors[0])
             : SecurityPersonaDescriptor.AuthorizedOwner;
 
         bool foundAnyCandidate = false;
@@ -6194,21 +6333,66 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 if (string.Equals(outcome, "Pass", StringComparison.OrdinalIgnoreCase) && IsAttackerPersona(actorPersona))
                 {
-                    SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaResourceFamilyCapabilityAsync(
-                            state.FlowGraph,
-                            actorPersona,
-                            family,
-                            family.ResourceFamily,
-                            state,
-                            cancellationToken)
-                        .ConfigureAwait(false);
-                    if (!cap.IsCapable)
+                    if (actorPersona == SecurityPersonaDescriptor.InsufficientPermissionOrRole)
                     {
+                        SecurityPersonaResourceCapabilityRecord roleCap = await EnsureTenantScopedBusinessCapabilityAsync(
+                                state.FlowGraph,
+                                actorPersona,
+                                family.ResourceFamily,
+                                mutator.Endpoint.EndpointId,
+                                state,
+                                cancellationToken)
+                            .ConfigureAwait(false);
                         outcome = "NotEvaluated";
-                        reason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
-                            ? "AttackerPersonaNotOperational"
-                            : "AttackerCapabilityUnproven";
-                        details = $"{details}; {FormatCapabilityDiagnostics(cap)}";
+                        reason = !roleCap.IsCapable
+                            ? (string.Equals(roleCap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                ? "AttackerPersonaNotOperational"
+                                : "AttackerCapabilityUnproven")
+                            : "RoleDenied";
+                        details = $"{details}; RoleEnforcementOnly=True; {FormatCapabilityDiagnostics(roleCap)}";
+                    }
+                    else
+                    {
+                        string ownIdForC8b = idB;
+                        SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaEndpointCapabilityAsync(
+                                state.FlowGraph,
+                                actorPersona,
+                                mutator,
+                                family,
+                                state,
+                                cancellationToken,
+                                customSelfControlExecutor: async ct =>
+                                {
+                                    if (!state.HasBudget(1))
+                                    {
+                                        return new OwnRecordControlExecution(false, mutator.Endpoint.EndpointId, null, mutator.Endpoint.EndpointId, 0, "BudgetExhausted");
+                                    }
+
+                                    string selfCtrlUrl = MaterializeRoute(mutator.Endpoint, ownIdForC8b);
+                                    string selfCtrlBody = BuildPostTransitionMutationBodyJson(mutator.Endpoint, ownIdForC8b, uniqueMarker: $"SelfCtrlC8b-{actorPersona}").JsonBody;
+                                    StepExecutionResult selfCtrlStep = await SendStepAsync(
+                                            state,
+                                            mutator.Endpoint,
+                                            selfCtrlUrl,
+                                            actorPersona,
+                                            selfCtrlBody,
+                                            stepIndex: 0,
+                                            chainLabel: $"SelfControlC8b:{actorPersona}",
+                                            ct,
+                                            isOperationalProbe: true)
+                                        .ConfigureAwait(false);
+                                    return new OwnRecordControlExecution(true, mutator.Endpoint.EndpointId, selfCtrlStep);
+                                },
+                                observedAttackResult: updateResult)
+                            .ConfigureAwait(false);
+                        if (!cap.IsCapable)
+                        {
+                            outcome = "NotEvaluated";
+                            reason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                ? "AttackerPersonaNotOperational"
+                                : "AttackerCapabilityUnproven";
+                            details = $"{details}; {FormatCapabilityDiagnostics(cap)}";
+                        }
                     }
                 }
 
@@ -6777,21 +6961,66 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 if (string.Equals(outcome, "Pass", StringComparison.OrdinalIgnoreCase) && IsAttackerPersona(actorPersona))
                 {
-                    SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaResourceFamilyCapabilityAsync(
-                            state.FlowGraph,
-                            actorPersona,
-                            family,
-                            family.ResourceFamily,
-                            state,
-                            cancellationToken)
-                        .ConfigureAwait(false);
-                    if (!cap.IsCapable)
+                    if (actorPersona == SecurityPersonaDescriptor.InsufficientPermissionOrRole)
                     {
+                        SecurityPersonaResourceCapabilityRecord roleCap = await EnsureTenantScopedBusinessCapabilityAsync(
+                                state.FlowGraph,
+                                actorPersona,
+                                family.ResourceFamily,
+                                mutator.Endpoint.EndpointId,
+                                state,
+                                cancellationToken)
+                            .ConfigureAwait(false);
                         outcome = "NotEvaluated";
-                        reason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
-                            ? "AttackerPersonaNotOperational"
-                            : "AttackerCapabilityUnproven";
-                        details = $"{details}; {FormatCapabilityDiagnostics(cap)}";
+                        reason = !roleCap.IsCapable
+                            ? (string.Equals(roleCap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                ? "AttackerPersonaNotOperational"
+                                : "AttackerCapabilityUnproven")
+                            : "RoleDenied";
+                        details = $"{details}; RoleEnforcementOnly=True; {FormatCapabilityDiagnostics(roleCap)}";
+                    }
+                    else
+                    {
+                        string ownIdForC8c = entityId;
+                        SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaEndpointCapabilityAsync(
+                                state.FlowGraph,
+                                actorPersona,
+                                mutator,
+                                family,
+                                state,
+                                cancellationToken,
+                                customSelfControlExecutor: async ct =>
+                                {
+                                    if (!state.HasBudget(1))
+                                    {
+                                        return new OwnRecordControlExecution(false, mutator.Endpoint.EndpointId, null, mutator.Endpoint.EndpointId, 0, "BudgetExhausted");
+                                    }
+
+                                    string selfCtrlUrl = MaterializeRoute(mutator.Endpoint, ownIdForC8c);
+                                    string selfCtrlBody = BuildPostTransitionMutationBodyJson(mutator.Endpoint, ownIdForC8c, uniqueMarker: $"SelfCtrlC8c-{actorPersona}").JsonBody;
+                                    StepExecutionResult selfCtrlStep = await SendStepAsync(
+                                            state,
+                                            mutator.Endpoint,
+                                            selfCtrlUrl,
+                                            actorPersona,
+                                            selfCtrlBody,
+                                            stepIndex: 0,
+                                            chainLabel: $"SelfControlC8c:{actorPersona}",
+                                            ct,
+                                            isOperationalProbe: true)
+                                        .ConfigureAwait(false);
+                                    return new OwnRecordControlExecution(true, mutator.Endpoint.EndpointId, selfCtrlStep);
+                                },
+                                observedAttackResult: updateResult)
+                            .ConfigureAwait(false);
+                        if (!cap.IsCapable)
+                        {
+                            outcome = "NotEvaluated";
+                            reason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                ? "AttackerPersonaNotOperational"
+                                : "AttackerCapabilityUnproven";
+                            details = $"{details}; {FormatCapabilityDiagnostics(cap)}";
+                        }
                     }
                 }
 
@@ -6997,9 +7226,9 @@ public sealed class CombinatorialFlowMatrixRunner(
                         && createBStep is not null
                         && !createBStep.IsSuccess)
                     {
-                        state.RecordPersonaResourceCapability(
+                        state.RecordPersonaEndpointCapability(
                             persona,
-                            family.ResourceFamily,
+                            mutator.Endpoint.EndpointId,
                             new SecurityPersonaResourceCapabilityRecord(
                                 Persona: persona.ToString(),
                                 ResourceFamily: family.ResourceFamily,
@@ -7008,7 +7237,9 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 ProbeEndpoint: createBEndpoint?.Endpoint.EndpointId ?? createBStep.EndpointId,
                                 ObservedStatusCode: createBStep.StatusCode,
                                 TenantScopeProof: "None",
-                                Reason: "AttackerCapabilityUnproven"));
+                                Reason: "AttackerCapabilityUnproven",
+                                EndpointId: mutator.Endpoint.EndpointId,
+                                SelfControlRejection: ExtractRejectionReason(createBStep)));
                     }
 
                     string extraDiag = personaNotOperational
@@ -7129,21 +7360,66 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                     if (string.Equals(outcome, "Pass", StringComparison.OrdinalIgnoreCase) && IsAttackerPersona(persona))
                     {
-                        SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaResourceFamilyCapabilityAsync(
-                                state.FlowGraph,
-                                persona,
-                                family,
-                                family.ResourceFamily,
-                                state,
-                                cancellationToken)
-                            .ConfigureAwait(false);
-                        if (!cap.IsCapable)
+                        if (persona == SecurityPersonaDescriptor.InsufficientPermissionOrRole)
                         {
+                            SecurityPersonaResourceCapabilityRecord roleCap = await EnsureTenantScopedBusinessCapabilityAsync(
+                                    state.FlowGraph,
+                                    persona,
+                                    family.ResourceFamily,
+                                    mutator.Endpoint.EndpointId,
+                                    state,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
                             outcome = "NotEvaluated";
-                            reason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
-                                ? "AttackerPersonaNotOperational"
-                                : "AttackerCapabilityUnproven";
-                            details = $"{details}; {FormatCapabilityDiagnostics(cap)}";
+                            reason = !roleCap.IsCapable
+                                ? (string.Equals(roleCap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                    ? "AttackerPersonaNotOperational"
+                                    : "AttackerCapabilityUnproven")
+                                : "RoleDenied";
+                            details = $"{details}; RoleEnforcementOnly=True; {FormatCapabilityDiagnostics(roleCap)}";
+                        }
+                        else
+                        {
+                            string ownIdForC8d = idB;
+                            SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaEndpointCapabilityAsync(
+                                    state.FlowGraph,
+                                    persona,
+                                    mutator,
+                                    family,
+                                    state,
+                                    cancellationToken,
+                                    customSelfControlExecutor: async ct =>
+                                    {
+                                        if (!state.HasBudget(1))
+                                        {
+                                            return new OwnRecordControlExecution(false, mutator.Endpoint.EndpointId, null, mutator.Endpoint.EndpointId, 0, "BudgetExhausted");
+                                        }
+
+                                        string selfCtrlUrl = MaterializeRoute(mutator.Endpoint, ownIdForC8d);
+                                        string selfCtrlBody = BuildPostTransitionMutationBodyJson(mutator.Endpoint, ownIdForC8d, uniqueMarker: $"SelfCtrlC8d-{persona}").JsonBody;
+                                        StepExecutionResult selfCtrlStep = await SendStepAsync(
+                                                state,
+                                                mutator.Endpoint,
+                                                selfCtrlUrl,
+                                                persona,
+                                                selfCtrlBody,
+                                                stepIndex: 0,
+                                                chainLabel: $"SelfControlC8d:{persona}",
+                                                ct,
+                                                isOperationalProbe: true)
+                                            .ConfigureAwait(false);
+                                        return new OwnRecordControlExecution(true, mutator.Endpoint.EndpointId, selfCtrlStep);
+                                    },
+                                    observedAttackResult: mismatchResult)
+                                .ConfigureAwait(false);
+                            if (!cap.IsCapable)
+                            {
+                                outcome = "NotEvaluated";
+                                reason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                    ? "AttackerPersonaNotOperational"
+                                    : "AttackerCapabilityUnproven";
+                                details = $"{details}; {FormatCapabilityDiagnostics(cap)}";
+                            }
                         }
                     }
 
@@ -8020,7 +8296,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                         }
                     }
 
-                    // Z1: Before stamping Pass on a walk that included any rejected attacker step, verify scoped capability.
+                    // Wave 29f (V1/V2): Before stamping Pass on a walk that included any rejected attacker step,
+                    // verify same-persona, same-endpoint own-record self-control (and enforce Rule 4 for InsufficientPermissionOrRole).
                     if (string.Equals(walkOutcome, "Pass", StringComparison.OrdinalIgnoreCase))
                     {
                         foreach ((ClassifiedEndpointNode stepNode, _, SecurityPersonaDescriptor stepPersona, _, StepExecutionResult walkStepResult) in replayPlan)
@@ -8030,26 +8307,36 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 continue;
                             }
 
-                            bool useTenantScopedPolicy = stepPersona == SecurityPersonaDescriptor.InsufficientPermissionOrRole
-                                || stepNode.Archetype == SecurityEndpointArchetype.PrivilegeSession
-                                || HasExplicitRoleOrPermissionGate(stepNode.Endpoint);
-
-                            SecurityPersonaResourceCapabilityRecord cap = useTenantScopedPolicy
-                                ? await EnsureTenantScopedBusinessCapabilityAsync(
+                            if (stepPersona == SecurityPersonaDescriptor.InsufficientPermissionOrRole)
+                            {
+                                SecurityPersonaResourceCapabilityRecord roleCap = await EnsureTenantScopedBusinessCapabilityAsync(
                                         flowGraph,
                                         stepPersona,
                                         stepNode.ResourceFamily,
-                                        state,
-                                        cancellationToken)
-                                    .ConfigureAwait(false)
-                                : await EnsurePersonaResourceFamilyCapabilityAsync(
-                                        flowGraph,
-                                        stepPersona,
-                                        flowGraph.Families.TryGetValue(stepNode.ResourceFamily, out ResourceFamilyGroup? stepFam) ? stepFam : null,
-                                        stepNode.ResourceFamily,
+                                        stepNode.Endpoint.EndpointId,
                                         state,
                                         cancellationToken)
                                     .ConfigureAwait(false);
+                                walkOutcome = "NotEvaluated";
+                                walkReason = !roleCap.IsCapable
+                                    ? (string.Equals(roleCap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                        ? "AttackerPersonaNotOperational"
+                                        : "AttackerCapabilityUnproven")
+                                    : "RoleDenied";
+                                walkDetails = $"{walkDetails}; RoleEnforcementOnly=True; {FormatCapabilityDiagnostics(roleCap)}";
+                                state.RecordEndpointOwnershipOutcome(stepNode.Endpoint.EndpointId, stepPersona, walkOutcome, walkReason);
+                                break;
+                            }
+
+                            SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaEndpointCapabilityAsync(
+                                    flowGraph,
+                                    stepPersona,
+                                    stepNode,
+                                    flowGraph.Families.TryGetValue(stepNode.ResourceFamily, out ResourceFamilyGroup? stepFam) ? stepFam : null,
+                                    state,
+                                    cancellationToken,
+                                    observedAttackResult: walkStepResult)
+                                .ConfigureAwait(false);
 
                             if (!cap.IsCapable)
                             {
@@ -8058,8 +8345,11 @@ public sealed class CombinatorialFlowMatrixRunner(
                                     ? "AttackerPersonaNotOperational"
                                     : "AttackerCapabilityUnproven";
                                 walkDetails = $"{walkDetails}; {FormatCapabilityDiagnostics(cap)}";
+                                state.RecordEndpointOwnershipOutcome(stepNode.Endpoint.EndpointId, stepPersona, walkOutcome, walkReason);
                                 break;
                             }
+
+                            state.RecordEndpointOwnershipOutcome(stepNode.Endpoint.EndpointId, stepPersona, "Pass", "SameEndpointOwnRecordVerified");
                         }
                     }
                 }
@@ -8368,21 +8658,146 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                         if (string.Equals(outcome, "Pass", StringComparison.OrdinalIgnoreCase) && IsAttackerPersona(persona))
                         {
-                            SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaResourceFamilyCapabilityAsync(
-                                    flowGraph,
-                                    persona,
-                                    family,
-                                    family.ResourceFamily,
-                                    state,
-                                    cancellationToken)
-                                .ConfigureAwait(false);
-                            if (!cap.IsCapable)
+                            if (persona == SecurityPersonaDescriptor.InsufficientPermissionOrRole)
                             {
+                                SecurityPersonaResourceCapabilityRecord roleCap = await EnsureTenantScopedBusinessCapabilityAsync(
+                                        flowGraph,
+                                        persona,
+                                        family.ResourceFamily,
+                                        readTarget.Endpoint.EndpointId,
+                                        state,
+                                        cancellationToken)
+                                    .ConfigureAwait(false);
                                 outcome = "NotEvaluated";
-                                reason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
-                                    ? "AttackerPersonaNotOperational"
-                                    : "AttackerCapabilityUnproven";
-                                details = $"{details}; {FormatCapabilityDiagnostics(cap)}";
+                                reason = !roleCap.IsCapable
+                                    ? (string.Equals(roleCap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                        ? "AttackerPersonaNotOperational"
+                                        : "AttackerCapabilityUnproven")
+                                    : "RoleDenied";
+                                details = $"{details}; RoleEnforcementOnly=True; {FormatCapabilityDiagnostics(roleCap)}";
+                            }
+                            else
+                            {
+                                string victimLifecycleId = idA;
+                                SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaEndpointCapabilityAsync(
+                                        flowGraph,
+                                        persona,
+                                        readTarget,
+                                        family,
+                                        state,
+                                        cancellationToken,
+                                        customSelfControlExecutor: async ct =>
+                                        {
+                                            if (!state.HasBudget(requiredRequests: 3))
+                                            {
+                                                return new OwnRecordControlExecution(false, readTarget.Endpoint.EndpointId, null, creator.Endpoint.EndpointId, 0, "BudgetExhausted");
+                                            }
+
+                                            // 1. Persona creates its own record via creator.Endpoint.
+                                            IReadOnlyList<string> ownPreKnownIds = state.ValuePool.GetAllIds(family.ResourceFamily, persona);
+                                            HashSet<string>? ownBeforeKeys = await CaptureTablePrimaryKeysAsync(
+                                                    state.Context.HostContext.Services,
+                                                    family,
+                                                    state.ResourceTableMappings,
+                                                    state.Logger,
+                                                    ct,
+                                                    observedTables: state.GetObservedTablesForFamily(family, creator.Endpoint.EndpointId))
+                                                .ConfigureAwait(false);
+                                            string ownCreateUrl = MaterializeRoute(creator.Endpoint, resourceId: null);
+                                            string? ownCreateBody = BuildProducerBodyJson(creator.Endpoint, GetBranchSeeds(state), state, uniqueSuffix: $"lc-{persona}-{state.NextDeterministicHex(6)}");
+                                            StepExecutionResult ownCreateStep = await SendStepAsync(
+                                                    state,
+                                                    creator.Endpoint,
+                                                    ownCreateUrl,
+                                                    persona,
+                                                    ownCreateBody,
+                                                    stepIndex: 0,
+                                                    chainLabel: $"SelfControlLifecycleCreate:{persona}",
+                                                    ct,
+                                                    isOperationalProbe: true)
+                                                .ConfigureAwait(false);
+                                            if (!ownCreateStep.IsSuccess)
+                                            {
+                                                return new OwnRecordControlExecution(
+                                                    OwnRecordAcquired: false,
+                                                    ProbeEndpointId: readTarget.Endpoint.EndpointId,
+                                                    ControlStep: null,
+                                                    SetupFailureEndpointId: creator.Endpoint.EndpointId,
+                                                    SetupFailureStatusCode: ownCreateStep.StatusCode,
+                                                    SetupFailureReason: ExtractRejectionReason(ownCreateStep));
+                                            }
+
+                                            string? ownId = await ResolveCreatedEntityIdAsync(
+                                                    family,
+                                                    persona,
+                                                    ownCreateStep,
+                                                    ownCreateBody,
+                                                    ownPreKnownIds,
+                                                    ownBeforeKeys,
+                                                    state,
+                                                    ct)
+                                                .ConfigureAwait(false);
+                                            if (string.IsNullOrWhiteSpace(ownId) || string.Equals(ownId, victimLifecycleId, StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                return new OwnRecordControlExecution(
+                                                    OwnRecordAcquired: false,
+                                                    ProbeEndpointId: readTarget.Endpoint.EndpointId,
+                                                    ControlStep: null,
+                                                    SetupFailureEndpointId: creator.Endpoint.EndpointId,
+                                                    SetupFailureStatusCode: ownCreateStep.StatusCode,
+                                                    SetupFailureReason: "OwnLifecycleEntityIdUnresolved");
+                                            }
+
+                                            // 2. Persona transitions its own record via transition.Endpoint.
+                                            string ownTransitionUrl = MaterializeRoute(transition.Endpoint, ownId);
+                                            string? ownTransitionBody = BuildTransitionOrEmptyBodyJson(transition.Endpoint);
+                                            StepExecutionResult ownTransitionStep = await SendStepAsync(
+                                                    state,
+                                                    transition.Endpoint,
+                                                    ownTransitionUrl,
+                                                    persona,
+                                                    ownTransitionBody,
+                                                    stepIndex: 0,
+                                                    chainLabel: $"SelfControlLifecycleTransition:{persona}",
+                                                    ct,
+                                                    isOperationalProbe: true)
+                                                .ConfigureAwait(false);
+                                            if (!ownTransitionStep.IsSuccess)
+                                            {
+                                                return new OwnRecordControlExecution(
+                                                    OwnRecordAcquired: false,
+                                                    ProbeEndpointId: readTarget.Endpoint.EndpointId,
+                                                    ControlStep: null,
+                                                    SetupFailureEndpointId: transition.Endpoint.EndpointId,
+                                                    SetupFailureStatusCode: ownTransitionStep.StatusCode,
+                                                    SetupFailureReason: ExtractRejectionReason(ownTransitionStep));
+                                            }
+
+                                            // 3. Persona invokes the EXACT SAME read/download endpoint on ownId.
+                                            string ownReadUrl = MaterializeRoute(readTarget.Endpoint, ownId);
+                                            StepExecutionResult ownReadStep = await SendStepAsync(
+                                                    state,
+                                                    readTarget.Endpoint,
+                                                    ownReadUrl,
+                                                    persona,
+                                                    jsonBody: null,
+                                                    stepIndex: 0,
+                                                    chainLabel: $"SelfControlLifecycleRead:{persona}",
+                                                    ct,
+                                                    isOperationalProbe: true)
+                                                .ConfigureAwait(false);
+                                            return new OwnRecordControlExecution(true, readTarget.Endpoint.EndpointId, ownReadStep);
+                                        },
+                                        observedAttackResult: readResult)
+                                    .ConfigureAwait(false);
+                                if (!cap.IsCapable)
+                                {
+                                    outcome = "NotEvaluated";
+                                    reason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                        ? "AttackerPersonaNotOperational"
+                                        : "AttackerCapabilityUnproven";
+                                    details = $"{details}; {FormatCapabilityDiagnostics(cap)}";
+                                }
                             }
                         }
 
@@ -8643,7 +9058,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                     LocalSqlHasTenantPredicate: localSqlSummary.HasTenantPredicate,
                     LocalSqlWriteTables: localSqlWriteTables,
                     LocalSqlReadCount: localSqlSummary.ReadCount,
-                    LocalSqlWriteCount: localSqlSummary.WriteCount);
+                    LocalSqlWriteCount: localSqlSummary.WriteCount,
+                    LocalSqlHasTenantInsert: localSqlSummary.HasTenantInsert,
+                    LocalSqlWhereParameterValues: localSqlSummary.WhereParameterValues,
+                    LocalSqlInsertParameterValues: localSqlSummary.InsertParameterValues);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -9067,9 +9485,16 @@ public sealed class CombinatorialFlowMatrixRunner(
         StepExecutionResult? lastCreateResult = null;
         ClassifiedEndpointNode? lastProducer = null;
 
-        if (family.Producers.Count > 0 && state.HasBudget(1))
+        ClassifiedEndpointNode? fallbackProducer = family.Producers.Count > 0
+            ? SelectPrimaryProducer(family)
+            : family.Endpoints.FirstOrDefault(static e =>
+                string.Equals(e.Endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+                && !HasRoutePlaceholder(e.Endpoint)
+                && !IsRevokeOrLogoutEndpoint(e));
+
+        if (fallbackProducer is not null && state.HasBudget(1))
         {
-            ClassifiedEndpointNode producer = SelectPrimaryProducer(family);
+            ClassifiedEndpointNode producer = fallbackProducer;
             lastProducer = producer;
             IReadOnlyList<string> preKnownIds = state.ValuePool.GetAllIds(family.ResourceFamily, persona);
             HashSet<string>? beforeTableKeys = await CaptureTablePrimaryKeysAsync(
@@ -9110,35 +9535,6 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 if (!string.IsNullOrWhiteSpace(createdId))
                 {
-                    if (IsAttackerPersona(persona))
-                    {
-                        string proof = await EvaluateTenantScopeProofAsync(
-                                createResult,
-                                producer,
-                                persona,
-                                state,
-                                cancellationToken,
-                                createdId)
-                            .ConfigureAwait(false);
-                        if (string.Equals(proof, "None", StringComparison.Ordinal))
-                        {
-                            proof = "BehavioralTenantCheck";
-                        }
-
-                        state.RecordPersonaResourceCapability(
-                            persona,
-                            family.ResourceFamily,
-                            new SecurityPersonaResourceCapabilityRecord(
-                                Persona: persona.ToString(),
-                                ResourceFamily: family.ResourceFamily,
-                                IsCapable: true,
-                                Scope: "ResourceFamily",
-                                ProbeEndpoint: producer.Endpoint.EndpointId,
-                                ObservedStatusCode: createResult.StatusCode,
-                                TenantScopeProof: proof,
-                                Reason: "CapabilityVerifiedInResourceFamily"));
-                    }
-
                     return (createdId, createResult, producer, null);
                 }
 
@@ -9181,32 +9577,6 @@ public sealed class CombinatorialFlowMatrixRunner(
                     string? extracted = ExtractResourceId(state.ValuePool, family.ResourceFamily, persona, listResult);
                     if (!string.IsNullOrWhiteSpace(extracted))
                     {
-                        if (IsAttackerPersona(persona))
-                        {
-                            string proof = await EvaluateTenantScopeProofAsync(
-                                    listResult,
-                                    collectionReader,
-                                    persona,
-                                    state,
-                                    cancellationToken)
-                                .ConfigureAwait(false);
-                            if (!string.Equals(proof, "None", StringComparison.Ordinal))
-                            {
-                                state.RecordPersonaResourceCapability(
-                                    persona,
-                                    family.ResourceFamily,
-                                    new SecurityPersonaResourceCapabilityRecord(
-                                        Persona: persona.ToString(),
-                                        ResourceFamily: family.ResourceFamily,
-                                        IsCapable: true,
-                                        Scope: "ResourceFamily",
-                                        ProbeEndpoint: collectionReader.Endpoint.EndpointId,
-                                        ObservedStatusCode: listResult.StatusCode,
-                                        TenantScopeProof: proof,
-                                        Reason: "CapabilityVerifiedInResourceFamily"));
-                            }
-                        }
-
                         return (extracted, listResult, collectionReader, null);
                     }
                 }
@@ -15053,7 +15423,10 @@ public sealed class CombinatorialFlowMatrixRunner(
         bool LocalSqlHasTenantPredicate = false,
         IReadOnlyList<string>? LocalSqlWriteTables = null,
         int LocalSqlReadCount = 0,
-        int LocalSqlWriteCount = 0)
+        int LocalSqlWriteCount = 0,
+        bool LocalSqlHasTenantInsert = false,
+        IReadOnlyList<string>? LocalSqlWhereParameterValues = null,
+        IReadOnlyList<string>? LocalSqlInsertParameterValues = null)
     {
         public int StatusCode => Record.StatusCode;
 
@@ -15064,6 +15437,10 @@ public sealed class CombinatorialFlowMatrixRunner(
         public IReadOnlyList<string> LocalSqlReadTables { get; init; } = LocalSqlReadTables ?? [];
 
         public IReadOnlyList<string> LocalSqlWriteTables { get; init; } = LocalSqlWriteTables ?? [];
+
+        public IReadOnlyList<string> LocalSqlWhereParameterValues { get; init; } = LocalSqlWhereParameterValues ?? [];
+
+        public IReadOnlyList<string> LocalSqlInsertParameterValues { get; init; } = LocalSqlInsertParameterValues ?? [];
 
         public bool IsSuccess => !SkippedUnsupported
             && StatusCode is >= 200 and <= 299
@@ -15123,11 +15500,10 @@ public sealed class CombinatorialFlowMatrixRunner(
         private readonly Dictionary<SecurityPersonaDescriptor, string> _personaOperationalCheckEndpoints = [];
         private readonly Dictionary<SecurityPersonaDescriptor, MutablePersonaOperationalState> _personaOperationalStates = [];
         private readonly object _personaOperationalLock = new();
-        private readonly Dictionary<(SecurityPersonaDescriptor Persona, string FamilyKey), SecurityPersonaResourceCapabilityRecord> _personaResourceCapabilities = [];
+        private readonly Dictionary<(SecurityPersonaDescriptor Persona, string EndpointKey), SecurityPersonaResourceCapabilityRecord> _personaEndpointCapabilities = [];
         private readonly Dictionary<SecurityPersonaDescriptor, SecurityPersonaResourceCapabilityRecord> _tenantScopedBusinessCapabilities = [];
+        private readonly Dictionary<string, MutableEndpointOwnershipCoverage> _endpointOwnershipCoverage = new(StringComparer.OrdinalIgnoreCase);
         private readonly object _capabilityLock = new();
-        private readonly HashSet<string> _tenantScopedTables;
-        private readonly object _tenantScopedTablesLock = new();
         private readonly bool _hasObservableDbContext;
         private int _observedSqlActivity;
         private int _observedBearerAuthHeader;
@@ -15162,7 +15538,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             ValuePool = valuePool;
             SqlAuditListener = sqlAuditListener;
             FlowGraph = flowGraph;
-            (_tenantScopedTables, _hasObservableDbContext) = DiscoverTenantScopedTablesFromDbContexts(
+            _hasObservableDbContext = HasAnyObservableRelationalDbContext(
                 context.HostContext.Services,
                 logger);
 
@@ -15614,72 +15990,50 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         public void MarkObservedBearerAuthHeader() => Volatile.Write(ref _observedBearerAuthHeader, 1);
 
-        public bool IsTenantScopedTable(string? tableName)
+        private sealed class MutableEndpointOwnershipCoverage(string endpointId)
         {
-            if (string.IsNullOrWhiteSpace(tableName))
-            {
-                return false;
-            }
+            public string EndpointId { get; } = endpointId;
 
-            string normalized = NormalizeSqlTableToken(tableName);
-            if (string.IsNullOrWhiteSpace(normalized))
-            {
-                return false;
-            }
+            public bool AnyAttackerAttempted { get; set; }
 
-            lock (_tenantScopedTablesLock)
-            {
-                return _tenantScopedTables.Contains(normalized);
-            }
+            public bool HasConfirmedFail { get; set; }
+
+            public bool HasProvenOwnershipPass { get; set; }
+
+            public bool HasUnverifiedOrBlockedAttacker { get; set; }
         }
 
-        public void RegisterTenantScopedTable(string? tableName)
-        {
-            if (string.IsNullOrWhiteSpace(tableName))
-            {
-                return;
-            }
-
-            string normalized = NormalizeSqlTableToken(tableName);
-            if (string.IsNullOrWhiteSpace(normalized) || PassiveWriteTableClassifier.IsPassiveTable(normalized))
-            {
-                return;
-            }
-
-            lock (_tenantScopedTablesLock)
-            {
-                _tenantScopedTables.Add(normalized);
-            }
-        }
-
-        public bool TryGetPersonaResourceCapability(
+        public bool TryGetPersonaEndpointCapability(
             SecurityPersonaDescriptor persona,
-            string resourceFamily,
+            string endpointId,
             out SecurityPersonaResourceCapabilityRecord? record)
         {
-            string key = NormalizeResourceKey(resourceFamily);
+            string key = NormalizeEndpointCapabilityKey(endpointId);
             lock (_capabilityLock)
             {
-                return _personaResourceCapabilities.TryGetValue((persona, key), out record);
+                return _personaEndpointCapabilities.TryGetValue((persona, key), out record);
             }
         }
 
-        public void RecordPersonaResourceCapability(
+        public void RecordPersonaEndpointCapability(
             SecurityPersonaDescriptor persona,
-            string resourceFamily,
+            string endpointId,
             SecurityPersonaResourceCapabilityRecord record)
         {
-            string key = NormalizeResourceKey(resourceFamily);
+            string key = NormalizeEndpointCapabilityKey(endpointId);
+            SecurityPersonaResourceCapabilityRecord normalizedRecord = string.IsNullOrWhiteSpace(record.EndpointId)
+                ? record with { EndpointId = endpointId.Trim() }
+                : record;
             lock (_capabilityLock)
             {
-                if (_personaResourceCapabilities.TryGetValue((persona, key), out SecurityPersonaResourceCapabilityRecord? existing)
+                if (_personaEndpointCapabilities.TryGetValue((persona, key), out SecurityPersonaResourceCapabilityRecord? existing)
                     && existing.IsCapable
-                    && !record.IsCapable)
+                    && !normalizedRecord.IsCapable)
                 {
                     return;
                 }
 
-                _personaResourceCapabilities[(persona, key)] = record;
+                _personaEndpointCapabilities[(persona, key)] = normalizedRecord;
             }
         }
 
@@ -15710,37 +16064,79 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
         }
 
-        public bool TryGetAnyProvenTenantScopedCapability(
+        public void RecordEndpointOwnershipOutcome(
+            string endpointId,
             SecurityPersonaDescriptor persona,
-            out SecurityPersonaResourceCapabilityRecord? record)
+            string outcome,
+            string reason)
         {
-            lock (_capabilityLock)
+            if (string.IsNullOrWhiteSpace(endpointId) || !IsAttackerPersona(persona))
             {
-                foreach (((SecurityPersonaDescriptor p, _), SecurityPersonaResourceCapabilityRecord rec) in _personaResourceCapabilities)
-                {
-                    if (p == persona
-                        && rec.IsCapable
-                        && !string.Equals(rec.TenantScopeProof, "None", StringComparison.OrdinalIgnoreCase))
-                    {
-                        record = rec;
-                        return true;
-                    }
-                }
+                return;
             }
 
-            record = null;
-            return false;
+            string trimmed = endpointId.Trim();
+            lock (_capabilityLock)
+            {
+                if (!_endpointOwnershipCoverage.TryGetValue(trimmed, out MutableEndpointOwnershipCoverage? cov))
+                {
+                    cov = new MutableEndpointOwnershipCoverage(trimmed);
+                    _endpointOwnershipCoverage[trimmed] = cov;
+                }
+
+                cov.AnyAttackerAttempted = true;
+                if (string.Equals(outcome, "Fail", StringComparison.OrdinalIgnoreCase))
+                {
+                    cov.HasConfirmedFail = true;
+                }
+                else if (string.Equals(outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && persona != SecurityPersonaDescriptor.InsufficientPermissionOrRole)
+                {
+                    cov.HasProvenOwnershipPass = true;
+                }
+                else if (string.Equals(reason, "AttackerCapabilityUnproven", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(reason, "AttackerControlEntityCreationFailed", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(reason, "RoleDenied", StringComparison.OrdinalIgnoreCase))
+                {
+                    cov.HasUnverifiedOrBlockedAttacker = true;
+                }
+            }
         }
 
-        public IReadOnlyList<SecurityPersonaResourceCapabilityRecord> BuildPersonaResourceCapabilitiesSnapshot()
+        public IReadOnlyList<string> BuildOwnershipUnverifiedEndpointsSnapshot()
         {
             lock (_capabilityLock)
             {
-                return _personaResourceCapabilities.Values
+                return _endpointOwnershipCoverage.Values
+                    .Where(static c => c.AnyAttackerAttempted
+                        && !c.HasConfirmedFail
+                        && !c.HasProvenOwnershipPass
+                        && c.HasUnverifiedOrBlockedAttacker)
+                    .Select(static c => c.EndpointId)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(static e => e, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+        }
+
+        public IReadOnlyList<SecurityPersonaResourceCapabilityRecord> BuildPersonaEndpointCapabilitiesSnapshot()
+        {
+            lock (_capabilityLock)
+            {
+                return _personaEndpointCapabilities.Values
                     .OrderBy(static c => c.Persona, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(static c => c.EndpointId, StringComparer.OrdinalIgnoreCase)
                     .ThenBy(static c => c.ResourceFamily, StringComparer.OrdinalIgnoreCase)
                     .ToList();
             }
+        }
+
+        private static string NormalizeEndpointCapabilityKey(string endpointId)
+        {
+            return string.IsNullOrWhiteSpace(endpointId)
+                ? string.Empty
+                : endpointId.Trim().ToUpperInvariant();
         }
 
         public SecurityScenarioContext Context { get; }
@@ -16158,34 +16554,62 @@ public sealed class CombinatorialFlowMatrixRunner(
             else if (IsAttackerPersona(persona)
                 && string.Equals(effectiveOutcome, "Pass", StringComparison.OrdinalIgnoreCase))
             {
-                ClassifiedEndpointNode? epNode = FlowGraph.Nodes.FirstOrDefault(
-                    n => string.Equals(n.Endpoint.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase));
-                SecurityPersonaResourceCapabilityRecord? unprovenCap = null;
-                if (string.Equals(chainType, "C7", StringComparison.OrdinalIgnoreCase)
-                    && TryGetTenantScopedBusinessCapability(persona, out SecurityPersonaResourceCapabilityRecord? policyCap)
-                    && policyCap is { IsCapable: false })
-                {
-                    unprovenCap = policyCap;
-                }
-                else if (epNode is not null
-                    && TryGetPersonaResourceCapability(persona, epNode.ResourceFamily, out SecurityPersonaResourceCapabilityRecord? famCap)
-                    && famCap is { IsCapable: false })
-                {
-                    unprovenCap = famCap;
-                }
+                bool isC7 = string.Equals(chainType, "C7", StringComparison.OrdinalIgnoreCase);
 
-                if (unprovenCap is not null)
+                // Wave 29f (Rule 4): InsufficientPermissionOrRole NEVER emits an ownership Pass outside C7.
+                if (!isC7 && persona == SecurityPersonaDescriptor.InsufficientPermissionOrRole)
                 {
+                    bool hasTenantCap = TryGetTenantScopedBusinessCapability(persona, out SecurityPersonaResourceCapabilityRecord? rolePolicyCap)
+                        && rolePolicyCap is { IsCapable: true };
                     effectiveOutcome = "NotEvaluated";
-                    effectiveReason = "AttackerCapabilityUnproven";
-                    string capDiag = FormatCapabilityDiagnostics(unprovenCap);
-                    if (!effectiveDetails.Contains("ProbedEndpoint=", StringComparison.OrdinalIgnoreCase))
+                    effectiveReason = hasTenantCap ? "RoleDenied" : "AttackerCapabilityUnproven";
+                    if (rolePolicyCap is not null && !effectiveDetails.Contains("ProbedEndpoint=", StringComparison.OrdinalIgnoreCase))
                     {
+                        string capDiag = FormatCapabilityDiagnostics(rolePolicyCap);
                         effectiveDetails = string.IsNullOrWhiteSpace(effectiveDetails)
                             ? capDiag
                             : $"{effectiveDetails}; {capDiag}";
                     }
                 }
+                else
+                {
+                    SecurityPersonaResourceCapabilityRecord? unprovenCap = null;
+                    if (isC7
+                        && TryGetTenantScopedBusinessCapability(persona, out SecurityPersonaResourceCapabilityRecord? policyCap)
+                        && policyCap is { IsCapable: false })
+                    {
+                        unprovenCap = policyCap;
+                    }
+                    else if (!isC7
+                        && TryGetPersonaEndpointCapability(persona, endpointId, out SecurityPersonaResourceCapabilityRecord? epCap)
+                        && epCap is { IsCapable: false })
+                    {
+                        unprovenCap = epCap;
+                    }
+
+                    if (unprovenCap is not null)
+                    {
+                        effectiveOutcome = "NotEvaluated";
+                        effectiveReason = "AttackerCapabilityUnproven";
+                        string capDiag = FormatCapabilityDiagnostics(unprovenCap);
+                        if (!effectiveDetails.Contains("ProbedEndpoint=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            effectiveDetails = string.IsNullOrWhiteSpace(effectiveDetails)
+                                ? capDiag
+                                : $"{effectiveDetails}; {capDiag}";
+                        }
+                    }
+                }
+            }
+
+            bool isOwnershipChain = string.Equals(chainType, "C3", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(chainType, "C8", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(chainType, "TierA_RandomWalk", StringComparison.OrdinalIgnoreCase);
+            if (isOwnershipChain
+                && IsAttackerPersona(persona)
+                && FlowGraph.Nodes.Any(n => string.Equals(n.Endpoint.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase)))
+            {
+                RecordEndpointOwnershipOutcome(endpointId, persona, effectiveOutcome, effectiveReason);
             }
 
             MutableChainTypeStats stats = GetOrCreateStats(chainType);

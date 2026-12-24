@@ -461,15 +461,19 @@ public sealed class HtmlExecutiveReportWriter
             sb.AppendLine("    </section>");
         }
 
-        // Persona × Resource Capability Matrix (Scoped per-(Persona, ResourceFamily) verification)
-        if (coverage.PersonaResourceCapabilities is { Count: > 0 })
+        // Persona × Endpoint Capability Matrix (Scoped per-(Persona, EndpointId) own-record self-control verification)
+        IReadOnlyList<SecurityPersonaResourceCapabilityRecord>? endpointCapabilities =
+            coverage.PersonaEndpointCapabilities is { Count: > 0 }
+                ? coverage.PersonaEndpointCapabilities
+                : coverage.PersonaResourceCapabilities;
+        if (endpointCapabilities is { Count: > 0 })
         {
-            int capableCount = coverage.PersonaResourceCapabilities.Count(static c => c.IsCapable);
-            int unprovenCount = coverage.PersonaResourceCapabilities.Count - capableCount;
+            int capableCount = endpointCapabilities.Count(static c => c.IsCapable);
+            int unprovenCount = endpointCapabilities.Count - capableCount;
 
-            sb.AppendLine("    <section class=\"section\" id=\"sec-persona-capabilities\" aria-label=\"Persona Resource Capability Matrix\">");
+            sb.AppendLine("    <section class=\"section\" id=\"sec-persona-capabilities\" aria-label=\"Persona Endpoint Capability Matrix\">");
             sb.AppendLine("      <div class=\"section-head\">");
-            sb.AppendLine("        <h2>Persona &times; Resource Capability Matrix</h2>");
+            sb.AppendLine("        <h2>Persona &times; Endpoint Capability Matrix</h2>");
             sb.Append("        <span class=\"section-sub\">")
                 .Append(capableCount.ToString(CultureInfo.InvariantCulture))
                 .Append(" capable &middot; ")
@@ -481,6 +485,7 @@ public sealed class HtmlExecutiveReportWriter
             sb.AppendLine("          <thead>");
             sb.AppendLine("            <tr>");
             sb.AppendLine("              <th>Persona</th>");
+            sb.AppendLine("              <th>Endpoint</th>");
             sb.AppendLine("              <th>Resource Family</th>");
             sb.AppendLine("              <th>Capability</th>");
             sb.AppendLine("              <th>Scope</th>");
@@ -491,10 +496,13 @@ public sealed class HtmlExecutiveReportWriter
             sb.AppendLine("            </tr>");
             sb.AppendLine("          </thead>");
             sb.AppendLine("          <tbody>");
-            foreach (SecurityPersonaResourceCapabilityRecord cap in coverage.PersonaResourceCapabilities)
+            foreach (SecurityPersonaResourceCapabilityRecord cap in endpointCapabilities)
             {
                 string capBadgeCss = cap.IsCapable ? "pill-pass" : "sev-critical";
                 string capBadgeText = cap.IsCapable ? "Capable" : "UNPROVEN";
+                string endpointText = !string.IsNullOrWhiteSpace(cap.EndpointId)
+                    ? cap.EndpointId
+                    : (!string.IsNullOrWhiteSpace(cap.ProbeEndpoint) ? cap.ProbeEndpoint : "-");
                 string probeEndpointText = !string.IsNullOrWhiteSpace(cap.ProbeEndpoint)
                     ? cap.ProbeEndpoint
                     : "-";
@@ -505,17 +513,22 @@ public sealed class HtmlExecutiveReportWriter
                     ? cap.TenantScopeProof
                     : "None";
                 string reasonText = !string.IsNullOrWhiteSpace(cap.Reason)
-                    ? cap.Reason
+                    ? (!string.IsNullOrWhiteSpace(cap.SelfControlRejection)
+                        ? $"{cap.Reason} ({cap.SelfControlRejection})"
+                        : cap.Reason)
                     : "-";
 
                 sb.Append("            <tr data-persona=\"")
                     .Append(Encode(cap.Persona))
+                    .Append("\" data-endpoint-id=\"")
+                    .Append(Encode(cap.EndpointId))
                     .Append("\" data-resource-family=\"")
                     .Append(Encode(cap.ResourceFamily))
                     .Append("\" data-capable=\"")
                     .Append(cap.IsCapable ? "true" : "false")
                     .AppendLine("\">");
                 sb.Append("              <td><strong>").Append(Encode(cap.Persona)).AppendLine("</strong></td>");
+                sb.Append("              <td><code class=\"route-code\">").Append(Encode(endpointText)).AppendLine("</code></td>");
                 sb.Append("              <td><code>").Append(Encode(cap.ResourceFamily)).AppendLine("</code></td>");
                 sb.Append("              <td><span class=\"pill ").Append(capBadgeCss).Append("\">")
                     .Append(Encode(capBadgeText)).AppendLine("</span></td>");
@@ -524,6 +537,43 @@ public sealed class HtmlExecutiveReportWriter
                 sb.Append("              <td><code>").Append(Encode(httpStatusText)).AppendLine("</code></td>");
                 sb.Append("              <td><code>").Append(Encode(tenantProofText)).AppendLine("</code></td>");
                 sb.Append("              <td>").Append(Encode(reasonText)).AppendLine("</td>");
+                sb.AppendLine("            </tr>");
+            }
+
+            sb.AppendLine("          </tbody>");
+            sb.AppendLine("        </table>");
+            sb.AppendLine("      </div>");
+            sb.AppendLine("    </section>");
+        }
+
+        // Endpoints Not Verified for Ownership (Rule 7: all attempted attacker personas failed self-control or were non-operational)
+        if (coverage.OwnershipUnverifiedEndpoints is { Count: > 0 })
+        {
+            sb.AppendLine("    <section class=\"section\" id=\"sec-ownership-unverified\" aria-label=\"Endpoints Not Verified for Ownership\">");
+            sb.AppendLine("      <div class=\"section-head\">");
+            sb.AppendLine("        <h2>Endpoints Not Verified for Ownership</h2>");
+            sb.Append("        <span class=\"section-sub\">")
+                .Append(coverage.OwnershipUnverifiedEndpoints.Count.ToString(CultureInfo.InvariantCulture))
+                .AppendLine(" endpoint(s) had zero attacker personas prove capability on the endpoint</span>");
+            sb.AppendLine("      </div>");
+            sb.AppendLine("      <div class=\"table-wrap\">");
+            sb.AppendLine("        <table id=\"ownership-unverified-endpoints-table\">");
+            sb.AppendLine("          <thead>");
+            sb.AppendLine("            <tr>");
+            sb.AppendLine("              <th>Endpoint</th>");
+            sb.AppendLine("              <th>Status</th>");
+            sb.AppendLine("              <th>Detail</th>");
+            sb.AppendLine("            </tr>");
+            sb.AppendLine("          </thead>");
+            sb.AppendLine("          <tbody>");
+            foreach (string unverifiedEndpoint in coverage.OwnershipUnverifiedEndpoints)
+            {
+                sb.Append("            <tr data-ownership-unverified-endpoint=\"")
+                    .Append(Encode(unverifiedEndpoint))
+                    .AppendLine("\">");
+                sb.Append("              <td><code class=\"route-code\">").Append(Encode(unverifiedEndpoint)).AppendLine("</code></td>");
+                sb.AppendLine("              <td><span class=\"pill sev-high\">NOT VERIFIED</span></td>");
+                sb.AppendLine("              <td>No attacker persona proved same-endpoint own-record capability or triggered a confirmed violation; ownership enforcement remains unverified.</td>");
                 sb.AppendLine("            </tr>");
             }
 

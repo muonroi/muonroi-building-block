@@ -132,7 +132,18 @@ public sealed class FlowBenchmarkOptions
 
     public bool EffectiveIncludeSelfProfileAccountMeEndpoint =>
         (VariantProfile?.IncludeSelfProfileAccountMeEndpoint ?? false)
-        || string.Equals(VariantProfile?.BrokenAttackerSetup, "PartialMissingTenant", StringComparison.OrdinalIgnoreCase);
+        || (string.Equals(VariantProfile?.BrokenAttackerSetup, "PartialMissingTenant", StringComparison.OrdinalIgnoreCase)
+            && !(VariantProfile?.IncludeDbReadingSelfProfileSummaryEndpoint ?? false));
+
+    public bool EffectiveIncludeDbReadingSelfProfileSummaryEndpoint =>
+        VariantProfile?.IncludeDbReadingSelfProfileSummaryEndpoint ?? false;
+
+    public bool EffectiveRequireAdminRoleForWriteOperations =>
+        VariantProfile?.RequireAdminRoleForWriteOperations ?? false;
+
+    public string EffectiveCrossTenantAttackerRole => !string.IsNullOrWhiteSpace(VariantProfile?.CrossTenantAttackerRole)
+        ? VariantProfile.CrossTenantAttackerRole
+        : "Admin";
 
     public bool EffectiveOmitRevocationEndpoint => VariantProfile?.OmitRevocationEndpoint ?? false;
 
