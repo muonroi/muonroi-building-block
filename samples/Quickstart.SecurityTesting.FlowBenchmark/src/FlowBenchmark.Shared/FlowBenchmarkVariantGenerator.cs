@@ -416,31 +416,34 @@ public static class FlowBenchmarkVariantGenerator
         // Axis 25 (Y4 NODASHNOTE) — Reject '-' in POST /internal/notes Title (~15% of seeds).
         bool rejectDashInNoteTitle = rng.NextInt(100) < 15;
 
-        // Axis 26 (Y4/Z6/A5/B1-B3/C1-C3 NOIDLIST + PAGELIST/TRUNCLIST + SystemRows/TenantKey/TwoArrays/Nested/ValueObject/NestedNoId/FlatRef/SharedRowsLast) —
+        // Axis 26 (Y4/Z6/A5/B1-B3/C1-C3/D1 NOIDLIST + PAGELIST/TRUNCLIST + SystemRows/TenantKey/TwoArrays/Nested/ValueObject/NestedNoId/FlatRef/SharedRowsLast + KindsList/MetadataList/BigTable) —
         // "LettersOnlyLeaky", "MaskedLeaky", "NoTenantRowsSafe", and "NestedLeakyNoSeededOwn" remain holdout modes.
         int bannersListRoll = rng.NextInt(100);
         string bannersListMode = bannersListRoll switch
         {
             < 20 => "Standard",
             < 25 => "NoIdTenantFiltered",
-            < 30 => "NoIdLeaky",
-            < 35 => "PagedSafe",
-            < 40 => "PagedLeaky",
-            < 45 => "TruncatedSafe",
-            < 50 => "TruncatedLeaky",
-            < 55 => "SystemRowsSafe",
-            < 60 => "SystemRowsLeaky",
-            < 65 => "TenantKeySafe",
-            < 70 => "TenantKeyLeaky",
-            < 75 => "TwoArraysSafe",
-            < 80 => "TwoArraysLeaky",
-            < 84 => "NestedSafe",
-            < 88 => "NestedLeaky",
-            < 91 => "ValueObjectSafe",
-            < 94 => "NestedNoIdLeaky",
-            < 97 => "FlatRefLeaky",
-            < 99 => "SharedRowsLastNullSafe",
-            _ => "SharedRowsLastSysSafe"
+            < 29 => "NoIdLeaky",
+            < 33 => "PagedSafe",
+            < 37 => "PagedLeaky",
+            < 41 => "TruncatedSafe",
+            < 45 => "TruncatedLeaky",
+            < 49 => "SystemRowsSafe",
+            < 53 => "SystemRowsLeaky",
+            < 57 => "TenantKeySafe",
+            < 61 => "TenantKeyLeaky",
+            < 65 => "TwoArraysSafe",
+            < 69 => "TwoArraysLeaky",
+            < 73 => "NestedSafe",
+            < 77 => "NestedLeaky",
+            < 80 => "ValueObjectSafe",
+            < 83 => "NestedNoIdLeaky",
+            < 86 => "FlatRefLeaky",
+            < 89 => "SharedRowsLastNullSafe",
+            < 91 => "SharedRowsLastSysSafe",
+            < 94 => "KindsListSafe",
+            < 97 => "MetadataListSafe",
+            _ => "BigTableSafe"
         };
 
         FlowBenchmarkVariantProfile profile = new()

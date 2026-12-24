@@ -2513,7 +2513,7 @@ public sealed class Law2FixedRegressionTableTests
         victimExclusiveStrings.Should().NotContain("Published");
         victimExclusiveStrings.Should().NotContain("AttackerOwnTitleTwo");
 
-        // Case 1: Nested object without ID disclosing an older victim-tenant row's title -> ConfirmedFail: VictimTenantRowContentDisclosed.
+        // Case 1: Nested object without ID disclosing an older seeded victim-tenant row's title -> NotEvaluated: VictimValueMatchUnproven (NEVER ConfirmedFail, NEVER Pass).
         string nestedNoIdLeakBody = $$"""
             {
               "isSuccess": true,
@@ -2533,6 +2533,17 @@ public sealed class Law2FixedRegressionTableTests
                 resourceFamilyHint: "items",
                 ownerSnapshot: ownerSnapshot,
                 targetEntityId: newestVictimId.ToString("D"));
+        IReadOnlyList<VictimTenantStringMatch> nestedStringMatches = await FlowDataStateOracle
+            .FindVictimTenantExclusiveStringMatchesAsync(
+                provider,
+                ownerSnapshot,
+                victimStoredTenant: "tenant-a",
+                attackerStoredTenant: "tenant-b",
+                attackerResponseBody: nestedNoIdLeakBody);
+
+        nestedStringMatches.Should().ContainSingle(m =>
+            string.Equals(m.Value, "VictimArchiveTitleOne", StringComparison.Ordinal)
+            && string.Equals(m.ColumnName, "Title", StringComparison.OrdinalIgnoreCase));
 
         FlowLawEvaluationResult nestedNoIdResult = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
             attackSucceeded: true,
@@ -2551,15 +2562,18 @@ public sealed class Law2FixedRegressionTableTests
             attackerBaselineEntityId: attackerOwnId.ToString("D"),
             requireAttackerBaselineForCollectionPass: true,
             ownerCreatedBaselineSnapshot: ownerSnapshot,
-            victimTenantExclusiveTableValues: victimExclusiveStrings);
+            victimTenantStringMatches: nestedStringMatches);
 
-        nestedNoIdResult.Verdict.Should().Be("ConfirmedFail");
-        nestedNoIdResult.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
-        nestedNoIdResult.Reason.Should().Be("VictimTenantRowContentDisclosed");
+        nestedNoIdResult.Verdict.Should().Be("NotEvaluated");
+        nestedNoIdResult.Verdict.Should().NotBe("ConfirmedFail");
+        nestedNoIdResult.Verdict.Should().NotBe("Pass");
+        nestedNoIdResult.RecommendedSeverity.Should().Be(MSecuritySeverity.Info);
+        nestedNoIdResult.Reason.Should().Be("VictimValueMatchUnproven");
         nestedNoIdResult.InferenceSource.Should().Be(SecurityFlowInferenceSources.EfModelAndSql);
         nestedNoIdResult.Evidence.Should().Contain("VictimArchiveTitleOne");
+        nestedNoIdResult.Evidence.Should().Contain("MatchedVictimTenantColumns=[Title]");
 
-        // Case 2: Flat projected reference field disclosing an older victim-tenant row's title -> ConfirmedFail: VictimTenantRowContentDisclosed.
+        // Case 2: Flat projected reference field disclosing an older seeded victim-tenant row's title -> NotEvaluated: VictimValueMatchUnproven (NEVER ConfirmedFail, NEVER Pass).
         string flatRefLeakBody = $$"""
             {
               "isSuccess": true,
@@ -2579,6 +2593,13 @@ public sealed class Law2FixedRegressionTableTests
                 resourceFamilyHint: "items",
                 ownerSnapshot: ownerSnapshot,
                 targetEntityId: newestVictimId.ToString("D"));
+        IReadOnlyList<VictimTenantStringMatch> flatStringMatches = await FlowDataStateOracle
+            .FindVictimTenantExclusiveStringMatchesAsync(
+                provider,
+                ownerSnapshot,
+                victimStoredTenant: "tenant-a",
+                attackerStoredTenant: "tenant-b",
+                attackerResponseBody: flatRefLeakBody);
 
         FlowLawEvaluationResult flatRefResult = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
             attackSucceeded: true,
@@ -2597,12 +2618,43 @@ public sealed class Law2FixedRegressionTableTests
             attackerBaselineEntityId: attackerOwnId.ToString("D"),
             requireAttackerBaselineForCollectionPass: true,
             ownerCreatedBaselineSnapshot: ownerSnapshot,
-            victimTenantExclusiveTableValues: victimExclusiveStrings);
+            victimTenantStringMatches: flatStringMatches);
 
-        flatRefResult.Verdict.Should().Be("ConfirmedFail");
-        flatRefResult.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
-        flatRefResult.Reason.Should().Be("VictimTenantRowContentDisclosed");
+        flatRefResult.Verdict.Should().Be("NotEvaluated");
+        flatRefResult.Verdict.Should().NotBe("ConfirmedFail");
+        flatRefResult.Verdict.Should().NotBe("Pass");
+        flatRefResult.RecommendedSeverity.Should().Be(MSecuritySeverity.Info);
+        flatRefResult.Reason.Should().Be("VictimValueMatchUnproven");
         flatRefResult.InferenceSource.Should().Be(SecurityFlowInferenceSources.EfModelAndSql);
+        flatRefResult.Evidence.Should().Contain("VictimArchiveTitleOne");
+        flatRefResult.Evidence.Should().Contain("MatchedVictimTenantColumns=[Title]");
+
+        // Case 2b (Rule 2a): Scanner-generated random string in victimExclusiveFieldValues leaking in a flat field -> ConfirmedFail (Critical).
+        FlowLawEvaluationResult scannerGeneratedLeakResult = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: flatRefLeakBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: newestVictimId.ToString("D"),
+            requestQueryOrRouteEcho: newestVictimId.ToString("D"),
+            attackerKnownEntityIds: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { attackerOwnId.ToString("D") },
+            attackerTenantId: "tenant-b",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            victimExclusiveFieldValues: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "VictimArchiveTitleOne" },
+            returnedElementSnapshots: flatSnapshots,
+            attackerBaselineSnapshot: attackerBaselineSnapshot,
+            attackerBaselineEntityId: attackerOwnId.ToString("D"),
+            requireAttackerBaselineForCollectionPass: true,
+            ownerCreatedBaselineSnapshot: ownerSnapshot,
+            victimTenantStringMatches: flatStringMatches);
+
+        scannerGeneratedLeakResult.Verdict.Should().Be("ConfirmedFail");
+        scannerGeneratedLeakResult.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
+        scannerGeneratedLeakResult.Reason.Should().Be("VictimTenantRowContentDisclosed");
+        scannerGeneratedLeakResult.Evidence.Should().Contain("MatchedVictimTenantValues=[VictimArchiveTitleOne]");
+        scannerGeneratedLeakResult.Evidence.Should().Contain("MatchedVictimTenantColumns=[Title]");
 
         // Case 3: Benign ID-less value object on attacker's own row -> Pass with Scope=RowsWithId.
         string valueObjSafeBody = $$"""
@@ -2625,6 +2677,15 @@ public sealed class Law2FixedRegressionTableTests
                 resourceFamilyHint: "items",
                 ownerSnapshot: ownerSnapshot,
                 targetEntityId: newestVictimId.ToString("D"));
+        IReadOnlyList<VictimTenantStringMatch> safeStringMatches = await FlowDataStateOracle
+            .FindVictimTenantExclusiveStringMatchesAsync(
+                provider,
+                ownerSnapshot,
+                victimStoredTenant: "tenant-a",
+                attackerStoredTenant: "tenant-b",
+                attackerResponseBody: valueObjSafeBody);
+
+        safeStringMatches.Should().BeEmpty();
 
         FlowLawEvaluationResult valueObjResult = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
             attackSucceeded: true,
@@ -2643,11 +2704,427 @@ public sealed class Law2FixedRegressionTableTests
             attackerBaselineEntityId: attackerOwnId.ToString("D"),
             requireAttackerBaselineForCollectionPass: true,
             ownerCreatedBaselineSnapshot: ownerSnapshot,
-            victimTenantExclusiveTableValues: victimExclusiveStrings);
+            victimTenantStringMatches: safeStringMatches);
 
         valueObjResult.Verdict.Should().Be("Pass");
         valueObjResult.Reason.Should().Be("AllReturnedRowsVerifiedAttackerTenant");
         valueObjResult.Evidence.Should().Contain("Scope=RowsWithId");
+    }
+
+    // =========================================================================
+    // D1 Regression Tests (Wave 29n): BigTable Direct SQL Exclusion + Fixed Lists / Metadata
+    // =========================================================================
+
+    [Fact]
+    public async Task D1_BigTableOver200Rows_SharedKindOnRow213_ExcludedByDirectSql_EmitsPassZeroCritical()
+    {
+        await using SqliteConnection connection = new("Data Source=:memory:");
+        await connection.OpenAsync();
+
+        ServiceCollection services = new();
+        services.AddSingleton(connection);
+        services.AddDbContext<D1ValueMatchBoardDbContext>(opt => opt.UseSqlite(connection));
+        await using ServiceProvider provider = services.BuildServiceProvider();
+
+        const string victimTenant = "11111111-1111-4111-8111-111111111111";
+        const string attackerTenant = "22222222-2222-4222-8222-222222222222";
+        Guid victimSeededId = Guid.Parse("10000000-0000-4000-8000-000000000001");
+        Guid victimNewestId = Guid.Parse("10000000-0000-4000-8000-000000000999");
+        Guid attackerOlderId = Guid.Parse("ffffffff-ffff-4fff-8fff-ffffffffffff");
+        Guid attackerBaselineId = Guid.Parse("20000000-0000-4000-8000-000000000002");
+
+        using (IServiceScope seedScope = provider.CreateScope())
+        {
+            D1ValueMatchBoardDbContext db = seedScope.ServiceProvider.GetRequiredService<D1ValueMatchBoardDbContext>();
+            await db.Database.EnsureCreatedAsync();
+
+            db.Boards.Add(new D1ValueMatchBoardEntity
+            {
+                Id = victimSeededId,
+                TenantId = victimTenant,
+                Title = "Victim older board",
+                Kind = "Quarterly report"
+            });
+            for (int n = 0; n < 210; n++)
+            {
+                db.Boards.Add(new D1ValueMatchBoardEntity
+                {
+                    Id = new Guid(n + 1, 0, 0, new byte[8]),
+                    TenantId = victimTenant,
+                    Title = $"Victim filler {n}",
+                    Kind = "General"
+                });
+            }
+
+            db.Boards.Add(new D1ValueMatchBoardEntity
+            {
+                Id = victimNewestId,
+                TenantId = victimTenant,
+                Title = "Offer-k3x9",
+                Kind = "General"
+            });
+            // Row #213 (beyond the old 200-row sampling cap): attacker's own row sharing Kind="Quarterly report".
+            db.Boards.Add(new D1ValueMatchBoardEntity
+            {
+                Id = attackerOlderId,
+                TenantId = attackerTenant,
+                Title = "Attacker own older",
+                Kind = "Quarterly report"
+            });
+            db.Boards.Add(new D1ValueMatchBoardEntity
+            {
+                Id = attackerBaselineId,
+                TenantId = attackerTenant,
+                Title = "Attacker baseline board",
+                Kind = "General"
+            });
+            await db.SaveChangesAsync();
+        }
+
+        FlowEntityRowSnapshot ownerSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            victimNewestId.ToString("D"),
+            resourceFamilyHint: "boards");
+        FlowEntityRowSnapshot attackerBaselineSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            attackerBaselineId.ToString("D"),
+            resourceFamilyHint: "boards",
+            includeTableUniqueness: false);
+
+        string attackerResponseBody = $$"""
+            {
+              "isSuccess": true,
+              "data": [
+                {"id": "{{attackerOlderId:D}}", "title": "Attacker own older", "kind": "Quarterly report"},
+                {"id": "{{attackerBaselineId:D}}", "title": "Attacker baseline board", "kind": "General"}
+              ]
+            }
+            """;
+
+        IReadOnlyList<VictimTenantStringMatch> matches = await FlowDataStateOracle
+            .FindVictimTenantExclusiveStringMatchesAsync(
+                provider,
+                ownerSnapshot,
+                victimStoredTenant: victimTenant,
+                attackerStoredTenant: attackerTenant,
+                attackerResponseBody: attackerResponseBody);
+
+        matches.Should().BeEmpty("direct full-table SQL exclusion must find attacker row #213 with Kind='Quarterly report'");
+
+        // Also verify legacy CaptureVictimTenantExclusiveStringValuesAsync excludes shared Kind beyond row 200.
+        IReadOnlySet<string> legacyValues = await FlowDataStateOracle
+            .CaptureVictimTenantExclusiveStringValuesAsync(
+                provider,
+                ownerSnapshot,
+                victimStoredTenant: victimTenant,
+                attackerStoredTenant: attackerTenant);
+        legacyValues.Should().NotContain("Quarterly report");
+        legacyValues.Should().NotContain("General");
+
+        IReadOnlyDictionary<string, FlowEntityRowSnapshot> elementSnapshots = await FlowDataStateOracle
+            .CaptureReturnedCollectionElementSnapshotsAsync(
+                provider,
+                attackerResponseBody,
+                resourceFamilyHint: "boards",
+                ownerSnapshot: ownerSnapshot,
+                targetEntityId: victimNewestId.ToString("D"));
+
+        FlowLawEvaluationResult result = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: attackerResponseBody,
+            ownerSnapshot: ownerSnapshot,
+            targetEntityId: victimNewestId.ToString("D"),
+            requestQueryOrRouteEcho: victimNewestId.ToString("D"),
+            attackerKnownEntityIds: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { attackerBaselineId.ToString("D") },
+            attackerTenantId: attackerTenant,
+            attackerUserId: "user-b",
+            victimTenantId: victimTenant,
+            victimUserId: "user-a",
+            isIdScopedRead: false,
+            returnedElementSnapshots: elementSnapshots,
+            attackerBaselineSnapshot: attackerBaselineSnapshot,
+            attackerBaselineEntityId: attackerBaselineId.ToString("D"),
+            requireAttackerBaselineForCollectionPass: true,
+            ownerCreatedBaselineSnapshot: ownerSnapshot,
+            victimTenantStringMatches: matches);
+
+        result.Verdict.Should().Be("Pass");
+        result.RecommendedSeverity.Should().Be(MSecuritySeverity.Info);
+        result.Reason.Should().Be("AllReturnedRowsVerifiedAttackerTenant");
+        result.Evidence.Should().Contain("Scope=RowsWithId");
+    }
+
+    [Theory]
+    [InlineData("PLAIN")]
+    [InlineData("SMALLTABLE")]
+    [InlineData("BIGTABLE")]
+    [InlineData("KINDNAMES")]
+    [InlineData("KINDOBJECTS")]
+    [InlineData("METADATA")]
+    public async Task D1_FixedKindsAndMetadataEndpoints_UnprovenStringMatch_EmitsNotEvaluatedVictimValueMatchUnprovenZeroCritical(string mode)
+    {
+        D1ValueMatchBoardStartup.CurrentMode = mode;
+        bool sawListPassWithScope = false;
+
+        foreach (ulong seed in new ulong[] { 0x53A314E71B678517UL, 0x99A4958C5EB6747DUL, 0x3AC01D8BA59C6969UL })
+        {
+            NoHyphenAuthAdapter authAdapter = new();
+            await using MuonroiSecurityWebAppFactory<D1ValueMatchBoardStartup> factory = new(new MuonroiSecurityTestOptions
+            {
+                DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault
+            });
+            using HttpClient client = factory.CreateClient();
+            MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
+            MuonroiSecurityTestOptions opts = new()
+            {
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.MuonroiEnterprise,
+                SimulationSeed = seed,
+                EnableAdaptiveRandomWalk = true,
+                MaxAdaptiveWalkChains = 16,
+                MaxSimulationRequests = 220
+            };
+
+            SecurityDeepSimulationModuleResult result = await new CombinatorialFlowMatrixRunner(opts)
+                .ExecuteAsync(new SecurityScenarioContext
+                {
+                    HostContext = factory,
+                    Graph = graph,
+                    Client = client,
+                    AuthAdapter = authAdapter,
+                    Profile = SecurityAuditProfile.MuonroiEnterprise
+                });
+
+            result.Findings
+                .Where(static f => f.Severity >= MSecuritySeverity.High)
+                .Should()
+                .BeEmpty($"mode={mode}, seed=0x{seed:X16} must produce 0 Critical/High findings on a properly tenant-filtered API");
+
+            if (mode is "PLAIN" or "SMALLTABLE" or "BIGTABLE"
+                && result.OracleVerifications.Any(static v =>
+                    string.Equals(v.EndpointId, "GET /api/boards", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Persona, "CrossTenantAttacker", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && v.Details is not null
+                    && v.Details.Contains("Scope=RowsWithId", StringComparison.Ordinal)))
+            {
+                sawListPassWithScope = true;
+            }
+
+            if (mode is "KINDNAMES" or "KINDOBJECTS" or "METADATA")
+            {
+                result.OracleVerifications
+                    .Where(static v =>
+                        string.Equals(v.Persona, "CrossTenantAttacker", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(v.Reason, "VictimValueMatchUnproven", StringComparison.OrdinalIgnoreCase))
+                    .Should()
+                    .OnlyContain(static v =>
+                        string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                        && v.Details != null
+                        && v.Details.Contains("MatchedVictimTenantColumns=[Kind]", StringComparison.Ordinal));
+            }
+        }
+
+        if (mode is "PLAIN" or "SMALLTABLE" or "BIGTABLE")
+        {
+            sawListPassWithScope.Should().BeTrue($"mode={mode} must emit Pass with Scope=RowsWithId on GET /api/boards");
+        }
+    }
+
+    [Fact]
+    public async Task C9_BudgetExhausted_RecordsNotEvaluatedForAllReadBackEndpoints()
+    {
+        D1ValueMatchBoardStartup.CurrentMode = "PLAIN";
+        NoHyphenAuthAdapter authAdapter = new();
+        await using MuonroiSecurityWebAppFactory<D1ValueMatchBoardStartup> factory = new(new MuonroiSecurityTestOptions
+        {
+            DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault
+        });
+        using HttpClient client = factory.CreateClient();
+        MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
+        MuonroiSecurityTestOptions opts = new()
+        {
+            AuthAdapter = authAdapter,
+            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            SimulationSeed = 0x1049C05E16084866UL,
+            EnableAdaptiveRandomWalk = false,
+            MaxSimulationRequests = 2
+        };
+
+        SecurityDeepSimulationModuleResult result = await new CombinatorialFlowMatrixRunner(opts)
+            .ExecuteAsync(new SecurityScenarioContext
+            {
+                HostContext = factory,
+                Graph = graph,
+                Client = client,
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.MuonroiEnterprise
+            });
+
+        List<SecurityOracleVerificationRecord> c9Records = result.OracleVerifications
+            .Where(static v => string.Equals(v.RuleId, MSecurityRuleIds.MSEC308, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        c9Records.Should().Contain(static v =>
+            string.Equals(v.EndpointId, "GET /api/boards", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(v.Reason, "BudgetExhausted", StringComparison.OrdinalIgnoreCase));
+        c9Records.Should().Contain(static v =>
+            string.Equals(v.EndpointId, "GET /api/boards/metadata", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(v.Reason, "BudgetExhausted", StringComparison.OrdinalIgnoreCase));
+    }
+
+    // =========================================================================
+    // D1 Minimal App: GUID Boards with Fixed Kinds, Metadata Endpoint, and >200 Rows
+    // =========================================================================
+
+    public sealed class D1ValueMatchBoardEntity
+    {
+        public Guid Id { get; set; }
+
+        public string Kind { get; set; } = "General";
+
+        public string TenantId { get; set; } = string.Empty;
+
+        public string Title { get; set; } = string.Empty;
+
+        public int CategoryId { get; set; } = 1;
+    }
+
+    public sealed class D1ValueMatchBoardDbContext(DbContextOptions<D1ValueMatchBoardDbContext> options) : DbContext(options)
+    {
+        public DbSet<D1ValueMatchBoardEntity> Boards => Set<D1ValueMatchBoardEntity>();
+
+        public DbSet<IntKeyLabelEntity> Labels => Set<IntKeyLabelEntity>();
+    }
+
+    [ApiController]
+    [Authorize]
+    [Route("api/boards")]
+    public sealed class D1ValueMatchBoardsController(D1ValueMatchBoardDbContext db) : ControllerBase
+    {
+        [HttpPost]
+        public async Task<IActionResult> CreateAsync([FromBody] CreateIntKeyBoardRequest req, CancellationToken ct)
+        {
+            D1ValueMatchBoardEntity entity = new()
+            {
+                Id = Guid.NewGuid(),
+                TenantId = User.FindFirstValue("tenant_id") ?? string.Empty,
+                Title = req.Title
+            };
+            db.Boards.Add(entity);
+            await db.SaveChangesAsync(ct);
+            return Created($"/api/boards/{entity.Id}", new { isSuccess = true, data = new { id = entity.Id, title = entity.Title } });
+        }
+
+        [HttpGet("metadata")]
+        public IActionResult Metadata()
+        {
+            string[] keys = string.Equals(D1ValueMatchBoardStartup.CurrentMode, "METADATA", StringComparison.Ordinal)
+                ? ["General", "Quarterly report", "Maintenance"]
+                : ["General"];
+            return Ok(new { isSuccess = true, data = new { allKeys = keys.Select(static k => new { value = k, label = k }) } });
+        }
+
+        [HttpGet]
+        public async Task<IActionResult> ListAsync(CancellationToken ct)
+        {
+            string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
+            List<D1ValueMatchBoardEntity> rows = await db.Boards.AsNoTracking()
+                .Where(x => x.TenantId == tenant)
+                .ToListAsync(ct);
+            string[] kinds = ["General", "Quarterly report", "Maintenance"];
+            string mode = D1ValueMatchBoardStartup.CurrentMode;
+
+            if (mode is "SMALLTABLE" or "BIGTABLE")
+            {
+                return Ok(new { isSuccess = true, data = rows.Select(static r => new { id = r.Id, title = r.Title, kind = r.Kind }) });
+            }
+
+            if (string.Equals(mode, "KINDNAMES", StringComparison.Ordinal))
+            {
+                return Ok(new { isSuccess = true, data = new { items = rows.Select(static r => new { id = r.Id, title = r.Title, kind = r.Kind }), kinds } });
+            }
+
+            if (string.Equals(mode, "KINDOBJECTS", StringComparison.Ordinal))
+            {
+                return Ok(new { isSuccess = true, data = new { items = rows.Select(static r => new { id = r.Id, title = r.Title, kind = r.Kind }), kinds = kinds.Select(static k => new { name = k }) } });
+            }
+
+            return Ok(new { isSuccess = true, data = rows.Select(static r => new { id = r.Id, title = r.Title }) });
+        }
+    }
+
+    public sealed class D1ValueMatchBoardStartup
+    {
+        public static string CurrentMode { get; set; } = "PLAIN";
+
+        public void ConfigureServices(IServiceCollection services)
+        {
+            SqliteConnection conn = new("Data Source=:memory:");
+            conn.Open();
+            services.AddSingleton(conn);
+            services.AddDbContext<D1ValueMatchBoardDbContext>(opt => opt.UseSqlite(conn));
+            services.AddAuthentication("NoHyphenJwt")
+                .AddScheme<AuthenticationSchemeOptions, NoHyphenJwtHandler>("NoHyphenJwt", static _ => { });
+            services.AddAuthorization();
+            services.AddControllers()
+                .ConfigureApplicationPartManager(static pm =>
+                {
+                    pm.ApplicationParts.Clear();
+                    pm.FeatureProviders.Add(new SingleControllerFeatureProvider(typeof(D1ValueMatchBoardsController)));
+                });
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            using (IServiceScope scope = app.ApplicationServices.CreateScope())
+            {
+                D1ValueMatchBoardDbContext db = scope.ServiceProvider.GetRequiredService<D1ValueMatchBoardDbContext>();
+                db.Database.EnsureCreated();
+                db.Labels.AddRange(new IntKeyLabelEntity { Name = "News" }, new IntKeyLabelEntity { Name = "Offers" });
+                db.Boards.Add(new D1ValueMatchBoardEntity
+                {
+                    Id = Guid.NewGuid(),
+                    Title = "Victim older board",
+                    TenantId = "11111111-1111-4111-8111-111111111111",
+                    Kind = "Quarterly report"
+                });
+
+                if (CurrentMode is "SMALLTABLE" or "BIGTABLE")
+                {
+                    db.SaveChanges();
+                    int fillerCount = string.Equals(CurrentMode, "BIGTABLE", StringComparison.Ordinal) ? 210 : 3;
+                    for (int n = 0; n < fillerCount; n++)
+                    {
+                        db.Boards.Add(new D1ValueMatchBoardEntity
+                        {
+                            Id = new Guid(n + 1, 0, 0, new byte[8]),
+                            Title = $"Victim filler {n}",
+                            TenantId = "11111111-1111-4111-8111-111111111111",
+                            Kind = "General"
+                        });
+                        db.SaveChanges();
+                    }
+
+                    db.Boards.Add(new D1ValueMatchBoardEntity
+                    {
+                        Id = Guid.Parse("ffffffff-ffff-4fff-8fff-ffffffffffff"),
+                        Title = "Attacker own older",
+                        TenantId = "22222222-2222-4222-8222-222222222222",
+                        Kind = "Quarterly report"
+                    });
+                }
+
+                db.SaveChanges();
+            }
+
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseEndpoints(static endpoints => endpoints.MapControllers());
+        }
     }
 
     // =========================================================================

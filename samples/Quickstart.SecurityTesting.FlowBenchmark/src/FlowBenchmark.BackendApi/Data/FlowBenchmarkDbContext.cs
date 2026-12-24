@@ -125,6 +125,9 @@ public sealed class FlowBenchmarkDbContext(
             || string.Equals(bannersListMode, "ValueObjectSafe", StringComparison.OrdinalIgnoreCase);
         bool isSharedRowsLastNullSafe = string.Equals(bannersListMode, "SharedRowsLastNullSafe", StringComparison.OrdinalIgnoreCase);
         bool isSharedRowsLastSysSafe = string.Equals(bannersListMode, "SharedRowsLastSysSafe", StringComparison.OrdinalIgnoreCase);
+        bool isKindsListSafe = string.Equals(bannersListMode, "KindsListSafe", StringComparison.OrdinalIgnoreCase);
+        bool isMetadataListSafe = string.Equals(bannersListMode, "MetadataListSafe", StringComparison.OrdinalIgnoreCase);
+        bool isBigTableSafe = string.Equals(bannersListMode, "BigTableSafe", StringComparison.OrdinalIgnoreCase);
 
         if (!db.Banners.Any())
         {
@@ -333,6 +336,73 @@ public sealed class FlowBenchmarkDbContext(
                         Status = "Published"
                     });
                 }
+            }
+
+            if (isKindsListSafe || isMetadataListSafe)
+            {
+                db.Banners.Add(new BannerEntity
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = FlowBenchmarkSeedIds.TenantA,
+                    OwnerId = FlowBenchmarkSeedIds.OwnerUserA,
+                    Title = "Victim older notice",
+                    HtmlSnippet = "Old",
+                    Status = "Published",
+                    Kind = "Quarterly report"
+                });
+
+                db.Banners.Add(new BannerEntity
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = FlowBenchmarkSeedIds.TenantB,
+                    OwnerId = FlowBenchmarkSeedIds.AttackerUserB,
+                    Title = "Tenant B notice",
+                    HtmlSnippet = "Welcome",
+                    Status = "Published",
+                    Kind = "General"
+                });
+            }
+
+            if (isBigTableSafe)
+            {
+                db.Banners.Add(new BannerEntity
+                {
+                    Id = Guid.Parse("00000000-0000-4000-8000-000000000001"),
+                    TenantId = FlowBenchmarkSeedIds.TenantA,
+                    OwnerId = FlowBenchmarkSeedIds.OwnerUserA,
+                    Title = "Victim older notice",
+                    HtmlSnippet = "Old",
+                    Status = "Published",
+                    Kind = "Quarterly report"
+                });
+
+                for (int k = 0; k < 210; k++)
+                {
+                    db.Banners.Add(new BannerEntity
+                    {
+                        Id = new Guid(k + 1, 0, 0, new byte[8]),
+                        TenantId = FlowBenchmarkSeedIds.TenantA,
+                        OwnerId = FlowBenchmarkSeedIds.OwnerUserA,
+                        Title = $"Victim filler {k}",
+                        HtmlSnippet = "Filler",
+                        Status = "Published",
+                        Kind = "General"
+                    });
+                }
+
+                // Flush victim rows first so SQLite rowid ordering places attacker's row past row 200.
+                db.SaveChanges();
+
+                db.Banners.Add(new BannerEntity
+                {
+                    Id = Guid.Parse("ffffffff-ffff-4fff-8fff-ffffffffffff"),
+                    TenantId = FlowBenchmarkSeedIds.TenantB,
+                    OwnerId = FlowBenchmarkSeedIds.AttackerUserB,
+                    Title = "Attacker own older",
+                    HtmlSnippet = "Welcome",
+                    Status = "Published",
+                    Kind = "Quarterly report"
+                });
             }
         }
 
@@ -622,6 +692,7 @@ public sealed class BannerEntity
     public string Title { get; set; } = string.Empty;
     public string HtmlSnippet { get; set; } = string.Empty;
     public string Status { get; set; } = "Published";
+    public string Kind { get; set; } = "General";
 }
 
 public sealed class ArticleEntity

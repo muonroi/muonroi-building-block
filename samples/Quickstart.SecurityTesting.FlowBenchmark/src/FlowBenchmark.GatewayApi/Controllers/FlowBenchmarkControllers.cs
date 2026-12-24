@@ -515,6 +515,14 @@ public sealed class BannersController(
         return await ProxyJsonAsync(resp, ct);
     }
 
+    [HttpGet("metadata")]
+    public async Task<IActionResult> Metadata(CancellationToken ct)
+    {
+        using HttpClient client = CreateBackendClient();
+        using HttpResponseMessage resp = await client.GetAsync("/internal/banners/metadata", ct);
+        return await ProxyJsonAsync(resp, ct);
+    }
+
     [HttpGet("{id:guid}")]
     public async Task<IActionResult> GetById(Guid id, CancellationToken ct)
     {

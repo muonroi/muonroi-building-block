@@ -1333,6 +1333,26 @@ app.MapGet("/internal/banners", async (HttpContext ctx, FlowBenchmarkDbContext d
         return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = sharedLastSys });
     }
 
+    if (string.Equals(bannersListMode, "KindsListSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var items = await db.Banners
+            .Where(x => x.TenantId == tenant)
+            .Select(x => new { x.Id, x.Title, x.Kind })
+            .ToListAsync();
+        string[] kinds = ["General", "Quarterly report", "Maintenance"];
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = new { items, kinds } });
+    }
+
+    if (string.Equals(bannersListMode, "MetadataListSafe", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(bannersListMode, "BigTableSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var ownRows = await db.Banners
+            .Where(x => x.TenantId == tenant)
+            .Select(x => new { x.Id, x.Title, x.Kind })
+            .ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = ownRows });
+    }
+
     if (string.Equals(bannersListMode, "PagedSafe", StringComparison.OrdinalIgnoreCase))
     {
         var page = (await db.Banners.Where(x => x.TenantId == tenant).ToListAsync())
@@ -1365,6 +1385,16 @@ app.MapGet("/internal/banners", async (HttpContext ctx, FlowBenchmarkDbContext d
         .Select(x => new BannerDto(x.Id, x.TenantId, x.OwnerId, x.Title, x.HtmlSnippet, x.Status))
         .ToListAsync();
     return Results.Ok(FlowEnvelope<List<BannerDto>>.Ok(list));
+});
+
+app.MapGet("/internal/banners/metadata", async (FlowBenchmarkOptions opts) =>
+{
+    await ApplyReadLatencyAsync(opts);
+    string[] keys = string.Equals(opts.EffectiveBannersListMode, "MetadataListSafe", StringComparison.OrdinalIgnoreCase)
+        ? ["General", "Quarterly report", "Maintenance"]
+        : ["General"];
+    var allKeys = keys.Select(static k => new { value = k, label = k }).ToList();
+    return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = new { allKeys } });
 });
 
 app.MapGet("/internal/banners/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>

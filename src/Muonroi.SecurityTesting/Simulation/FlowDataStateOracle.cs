@@ -67,6 +67,14 @@ public sealed record FlowLawEvaluationResult(
     string InferenceSource = SecurityFlowInferenceSources.ObservedRuntime);
 
 /// <summary>
+/// Represents a response string value matched against a column on a victim-tenant database row
+/// with zero non-victim rows containing that value in the same column across the full table.
+/// </summary>
+/// <param name="Value">Matched trimmed string value observed in the attacker response.</param>
+/// <param name="ColumnName">Database column or entity property name where the victim-tenant value was matched.</param>
+public sealed record VictimTenantStringMatch(string Value, string ColumnName);
+
+/// <summary>
 /// Data-driven state-snapshot oracle implementing the four formal security invariant laws (<c>R10</c>)
 /// and shared authentication/ownership denial classifiers (<c>S2</c>) for both OSS and Enterprise simulation engines.
 /// </summary>
@@ -958,6 +966,232 @@ public static class FlowDataStateOracle
         return empty;
     }
 
+    /// <summary>
+    /// Directly queries the database table represented by <paramref name="ownerSnapshot"/> to find response string
+    /// scalars that appear in at least one row belonging to <paramref name="victimStoredTenant"/> and in zero
+    /// non-victim rows across the entire table (with no row-sampling cap).
+    /// </summary>
+    /// <param name="hostServices">Host service provider used to resolve local and peer <see cref="DbContext"/> registrations.</param>
+    /// <param name="ownerSnapshot">Found database row snapshot identifying the target table and tenant column.</param>
+    /// <param name="victimStoredTenant">Stored tenant column value for the victim tenant.</param>
+    /// <param name="attackerStoredTenant">Optional stored tenant column value for the attacker tenant (must differ from <paramref name="victimStoredTenant"/> when non-empty).</param>
+    /// <param name="attackerResponseBody">Raw HTTP JSON response body returned to the attacker.</param>
+    /// <param name="excludedValues">Optional set of attacker-known or echoed string values to exclude from candidate queries.</param>
+    /// <param name="logger">Optional structured logger for diagnostic telemetry.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>An ordered list of <see cref="VictimTenantStringMatch"/> entries exclusive to victim-tenant rows.</returns>
+    public static async Task<IReadOnlyList<VictimTenantStringMatch>> FindVictimTenantExclusiveStringMatchesAsync(
+        IServiceProvider hostServices,
+        FlowEntityRowSnapshot? ownerSnapshot,
+        string? victimStoredTenant,
+        string? attackerStoredTenant,
+        string? attackerResponseBody,
+        IReadOnlySet<string>? excludedValues = null,
+        ILogger? logger = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(hostServices);
+
+        if (ownerSnapshot is not { Found: true }
+            || string.IsNullOrWhiteSpace(victimStoredTenant)
+            || string.IsNullOrWhiteSpace(attackerResponseBody))
+        {
+            return [];
+        }
+
+        string trimmedVictimTenant = victimStoredTenant.Trim();
+        string? trimmedAttackerTenant = string.IsNullOrWhiteSpace(attackerStoredTenant) ? null : attackerStoredTenant.Trim();
+        if (!string.IsNullOrWhiteSpace(trimmedAttackerTenant)
+            && string.Equals(trimmedVictimTenant, trimmedAttackerTenant, StringComparison.OrdinalIgnoreCase))
+        {
+            return [];
+        }
+
+        string trimmedBody = attackerResponseBody.Trim();
+        if (!trimmedBody.StartsWith('{') && !trimmedBody.StartsWith('['))
+        {
+            return [];
+        }
+
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        HashSet<string> candidateStrings = new(StringComparer.OrdinalIgnoreCase);
+        const int maxCandidateStrings = 250;
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmedBody);
+            JsonElement? unwrapped = ResponseEnvelopeInspector.UnwrapEnvelopePayload(doc.RootElement);
+            if (!unwrapped.HasValue)
+            {
+                return [];
+            }
+
+            HashSet<string> rawResponseStrings = new(StringComparer.OrdinalIgnoreCase);
+            CollectAllResponseStrings(unwrapped.Value, rawResponseStrings, depth: 0);
+
+            foreach (string candidate in rawResponseStrings)
+            {
+                if (candidateStrings.Count >= maxCandidateStrings)
+                {
+                    break;
+                }
+
+                if (candidate.Length < 6
+                    || !IsEligibleVictimExclusiveStringValue(candidate)
+                    || (excludedValues is not null && excludedValues.Contains(candidate)))
+                {
+                    continue;
+                }
+
+                candidateStrings.Add(candidate);
+            }
+        }
+        catch (JsonException ex)
+        {
+            effectiveLogger.LogDebug(
+                ex,
+                "[FlowDataStateOracle] Skipping victim-tenant string match lookup due to non-JSON or malformed payload: {Message}",
+                ex.Message);
+            return [];
+        }
+
+        if (candidateStrings.Count == 0)
+        {
+            return [];
+        }
+
+        string? snapshotPkColumnName = ResolveSnapshotPrimaryKeyColumnName(ownerSnapshot, ownerSnapshot.KeyValue);
+        string? tableTenantColumnName = ResolveSnapshotTenantColumnName(
+            ownerSnapshot,
+            snapshotPkColumnName,
+            trimmedVictimTenant,
+            victimUserId: null);
+        if (string.IsNullOrWhiteSpace(tableTenantColumnName))
+        {
+            return [];
+        }
+
+        string? tableOwnerColumnName = ResolveSnapshotOwnerColumnName(
+            ownerSnapshot,
+            snapshotPkColumnName,
+            tableTenantColumnName,
+            victimUserId: null,
+            victimTenantId: trimmedVictimTenant);
+
+        List<IServiceProvider> providers = [hostServices];
+        try
+        {
+            SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
+            if (meshHost is not null)
+            {
+                foreach ((_, IServiceProvider peerProvider) in meshHost.PeerServiceProviders)
+                {
+                    if (!ReferenceEquals(peerProvider, hostServices))
+                    {
+                        providers.Add(peerProvider);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            effectiveLogger.LogDebug(
+                ex,
+                "[FlowDataStateOracle] Unable to resolve SecurityMeshHost while finding victim-tenant string matches for table '{Table}': {Message}",
+                ownerSnapshot.TableName,
+                ex.Message);
+        }
+
+        string? targetTableNorm = NormalizeEntityToken(ownerSnapshot.TableName);
+        string? targetEntityName = string.IsNullOrWhiteSpace(ownerSnapshot.EntityTypeName)
+            ? null
+            : ownerSnapshot.EntityTypeName.Trim();
+
+        foreach (IServiceProvider provider in providers)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            IServiceScopeFactory? scopeFactory = provider.GetService<IServiceScopeFactory>();
+            if (scopeFactory is null)
+            {
+                continue;
+            }
+
+            using IServiceScope scope = scopeFactory.CreateScope();
+            List<DbContext> contexts = ResolveActiveDbContexts(scope.ServiceProvider, effectiveLogger);
+            if (contexts.Count == 0)
+            {
+                continue;
+            }
+
+            (DbContext Context, IEntityType EntityType, int Score)? bestMatch = null;
+            foreach (DbContext dbContext in contexts)
+            {
+                IEnumerable<IEntityType> entityTypes;
+                try
+                {
+                    entityTypes = dbContext.Model.GetEntityTypes();
+                }
+                catch (Exception ex)
+                {
+                    effectiveLogger.LogDebug(
+                        ex,
+                        "[FlowDataStateOracle] Unable to read EF model from '{DbContextType}' during victim-tenant string match lookup: {Message}",
+                        dbContext.GetType().FullName,
+                        ex.Message);
+                    continue;
+                }
+
+                foreach (IEntityType et in entityTypes)
+                {
+                    int score = 0;
+                    string? etTableNorm = NormalizeEntityToken(et.GetTableName());
+                    if (!string.IsNullOrWhiteSpace(targetTableNorm)
+                        && !string.IsNullOrWhiteSpace(etTableNorm)
+                        && string.Equals(etTableNorm, targetTableNorm, StringComparison.OrdinalIgnoreCase))
+                    {
+                        score += 2;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(targetEntityName)
+                        && string.Equals(et.ClrType.Name, targetEntityName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        score += 1;
+                    }
+
+                    if (score > 0 && (bestMatch is null || score > bestMatch.Value.Score))
+                    {
+                        bestMatch = (dbContext, et, score);
+                    }
+                }
+            }
+
+            if (bestMatch is null)
+            {
+                continue;
+            }
+
+            IReadOnlyList<VictimTenantStringMatch>? matched = await FindVictimTenantExclusiveStringMatchesFromEntityAsync(
+                    bestMatch.Value.Context,
+                    bestMatch.Value.EntityType,
+                    snapshotPkColumnName,
+                    tableTenantColumnName,
+                    tableOwnerColumnName,
+                    trimmedVictimTenant,
+                    candidateStrings,
+                    effectiveLogger,
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            if (matched is not null)
+            {
+                return matched;
+            }
+        }
+
+        return [];
+    }
+
     internal static (string? VictimStoredTenant, string? AttackerStoredTenant) ResolveStoredTenantsForComparison(
         FlowEntityRowSnapshot? ownerSnapshot,
         FlowEntityRowSnapshot? ownerCreatedBaselineSnapshot,
@@ -1281,7 +1515,8 @@ public static class FlowDataStateOracle
         bool requireAttackerBaselineForCollectionPass = false,
         int maxElementLookups = 50,
         FlowEntityRowSnapshot? ownerCreatedBaselineSnapshot = null,
-        IReadOnlySet<string>? victimTenantExclusiveTableValues = null)
+        IReadOnlySet<string>? victimTenantExclusiveTableValues = null,
+        IReadOnlyList<VictimTenantStringMatch>? victimTenantStringMatches = null)
     {
         if (!attackSucceeded)
         {
@@ -1995,38 +2230,110 @@ public static class FlowDataStateOracle
                     InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
             }
 
-            // Priority 1b (C3 Rule 1): Check ALL response string scalars (including ID-less nested objects and flat projected fields)
-            // against string values exclusive to ALL victim-tenant rows in the table when no PK-backed foreign row already triggered Priority 1.
-            if (!isDeclaredSharedTenantResource
-                && victimTenantExclusiveTableValues is { Count: > 0 })
+            // Priority 1b (D1 Rules 1 & 2a): Check victim-tenant exclusive string matches (including ID-less nested objects
+            // and flat projected fields) when no PK-backed foreign row already triggered Priority 1.
+            // Rule 2a: Raise ConfirmedFail (Critical) ONLY when a matched value was scanner-generated for the victim row.
+            // Rule 1: Any unproven string-only match MUST return NotEvaluated (VictimValueMatchUnproven) — never Fail and never Pass.
+            if (!isDeclaredSharedTenantResource)
             {
-                HashSet<string> responseStrings = new(StringComparer.OrdinalIgnoreCase);
-                CollectAllResponseStrings(payload, responseStrings, depth: 0);
+                List<VictimTenantStringMatch> filteredMatches = [];
+                HashSet<string> seenMatchKeys = new(StringComparer.OrdinalIgnoreCase);
 
-                List<string> matchedVictimTenantValues = [];
-                foreach (string candidate in responseStrings)
+                if (victimTenantStringMatches is { Count: > 0 })
                 {
-                    if (candidate.Length < 6 || excludedSnapshotValues.Contains(candidate))
+                    foreach (VictimTenantStringMatch match in victimTenantStringMatches)
                     {
-                        continue;
-                    }
+                        if (string.IsNullOrWhiteSpace(match.Value))
+                        {
+                            continue;
+                        }
 
-                    if (victimTenantExclusiveTableValues.Contains(candidate))
+                        string trimmedVal = match.Value.Trim();
+                        if (trimmedVal.Length < 6 || excludedSnapshotValues.Contains(trimmedVal))
+                        {
+                            continue;
+                        }
+
+                        string colName = string.IsNullOrWhiteSpace(match.ColumnName) ? "unknown" : match.ColumnName.Trim();
+                        if (seenMatchKeys.Add($"{colName}\u001F{trimmedVal}"))
+                        {
+                            filteredMatches.Add(new VictimTenantStringMatch(trimmedVal, colName));
+                        }
+                    }
+                }
+                else if (victimTenantExclusiveTableValues is { Count: > 0 })
+                {
+                    HashSet<string> responseStrings = new(StringComparer.OrdinalIgnoreCase);
+                    CollectAllResponseStrings(payload, responseStrings, depth: 0);
+
+                    foreach (string candidate in responseStrings)
                     {
-                        matchedVictimTenantValues.Add(candidate);
+                        if (candidate.Length < 6 || excludedSnapshotValues.Contains(candidate))
+                        {
+                            continue;
+                        }
+
+                        if (victimTenantExclusiveTableValues.Contains(candidate)
+                            && seenMatchKeys.Add($"unknown\u001F{candidate}"))
+                        {
+                            filteredMatches.Add(new VictimTenantStringMatch(candidate, "unknown"));
+                        }
                     }
                 }
 
-                if (matchedVictimTenantValues.Count > 0)
+                if (filteredMatches.Count > 0)
                 {
-                    matchedVictimTenantValues.Sort(StringComparer.OrdinalIgnoreCase);
+                    List<VictimTenantStringMatch> scannerProvenMatches = [];
+                    if (victimExclusiveFieldValues is { Count: > 0 })
+                    {
+                        foreach (VictimTenantStringMatch match in filteredMatches)
+                        {
+                            if (victimExclusiveFieldValues.Contains(match.Value))
+                            {
+                                scannerProvenMatches.Add(match);
+                            }
+                        }
+                    }
+
+                    if (scannerProvenMatches.Count > 0)
+                    {
+                        List<string> provenValues = scannerProvenMatches
+                            .Select(static m => m.Value)
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .OrderBy(static v => v, StringComparer.OrdinalIgnoreCase)
+                            .ToList();
+                        List<string> provenColumns = scannerProvenMatches
+                            .Select(static m => m.ColumnName)
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .OrderBy(static c => c, StringComparer.OrdinalIgnoreCase)
+                            .ToList();
+                        return new FlowLawEvaluationResult(
+                            LawId: "Law2",
+                            Verdict: "ConfirmedFail",
+                            RecommendedSeverity: MSecuritySeverity.Critical,
+                            Reason: "VictimTenantRowContentDisclosed",
+                            Evidence:
+                                $"Law=Law2; SnapshotSource={ownerSnapshot?.ObservationSource ?? "EfModelAndSql"}; Table={ownerSnapshot?.TableName ?? "unknown"}; MatchedVictimTenantValues=[{string.Join(",", provenValues.Take(10))}]; MatchedVictimTenantColumns=[{string.Join(",", provenColumns.Take(10))}]; ElementsFound={elementsFound}; ElementsProven={elementsProven}; IsIdScopedRead={isIdScopedRead}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
+                            InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
+                    }
+
+                    List<string> matchedValues = filteredMatches
+                        .Select(static m => m.Value)
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .OrderBy(static v => v, StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                    List<string> matchedColumns = filteredMatches
+                        .Select(static m => m.ColumnName)
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .OrderBy(static c => c, StringComparer.OrdinalIgnoreCase)
+                        .ToList();
                     return new FlowLawEvaluationResult(
                         LawId: "Law2",
-                        Verdict: "ConfirmedFail",
-                        RecommendedSeverity: MSecuritySeverity.Critical,
-                        Reason: "VictimTenantRowContentDisclosed",
+                        Verdict: "NotEvaluated",
+                        RecommendedSeverity: MSecuritySeverity.Info,
+                        Reason: "VictimValueMatchUnproven",
                         Evidence:
-                            $"Law=Law2; SnapshotSource={ownerSnapshot?.ObservationSource ?? "EfModelAndSql"}; Table={ownerSnapshot?.TableName ?? "unknown"}; MatchedVictimTenantValues=[{string.Join(",", matchedVictimTenantValues.Take(10))}]; ElementsFound={elementsFound}; ElementsProven={elementsProven}; IsIdScopedRead={isIdScopedRead}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
+                            $"Law=Law2; SnapshotSource={ownerSnapshot?.ObservationSource ?? "EfModelAndSql"}; Table={ownerSnapshot?.TableName ?? "unknown"}; MatchedVictimTenantValues=[{string.Join(",", matchedValues.Take(10))}]; MatchedVictimTenantColumns=[{string.Join(",", matchedColumns.Take(10))}]; ElementsFound={elementsFound}; ElementsProven={elementsProven}; IsIdScopedRead={isIdScopedRead}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
                         InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
                 }
             }
@@ -5141,6 +5448,436 @@ public static class FlowDataStateOracle
             || SoftDeleteColumnNames.Contains(normalizedCol);
     }
 
+    private static (object ParamValue, string EqualsExpr, string NotEqualsExpr) BuildRelationalTenantPredicates(
+        string providerName,
+        string quotedTenantCol,
+        IProperty? tenantProp,
+        string victimStoredTenant)
+    {
+        bool isSqlite = providerName.Contains("Sqlite", StringComparison.OrdinalIgnoreCase);
+        object convertedTenant = victimStoredTenant;
+        if (tenantProp is not null
+            && TryConvertPrimaryKey(victimStoredTenant, tenantProp.ClrType, out object? parsedTenant)
+            && parsedTenant is not null)
+        {
+            convertedTenant = parsedTenant;
+        }
+
+        if (isSqlite && convertedTenant is Guid guidTenant)
+        {
+            return (
+                guidTenant.ToString("D"),
+                $"UPPER({quotedTenantCol}) = UPPER(@pTenant)",
+                $"({quotedTenantCol} IS NULL OR UPPER({quotedTenantCol}) <> UPPER(@pTenant))");
+        }
+
+        return (
+            convertedTenant,
+            $"{quotedTenantCol} = @pTenant",
+            $"({quotedTenantCol} IS NULL OR {quotedTenantCol} <> @pTenant)");
+    }
+
+    private static bool IsSqlLimitProvider(string providerName)
+        => providerName.Contains("Sqlite", StringComparison.OrdinalIgnoreCase)
+            || providerName.Contains("Npgsql", StringComparison.OrdinalIgnoreCase)
+            || providerName.Contains("Postgres", StringComparison.OrdinalIgnoreCase)
+            || providerName.Contains("MySql", StringComparison.OrdinalIgnoreCase)
+            || providerName.Contains("Pomelo", StringComparison.OrdinalIgnoreCase)
+            || providerName.Contains("MariaDb", StringComparison.OrdinalIgnoreCase);
+
+    private static async Task<bool> HasNonVictimRowWithColumnValueAsync(
+        DbConnection connection,
+        string providerName,
+        string quotedTable,
+        string tenantNotEqualsExpr,
+        object tenantParamValue,
+        string quotedCol,
+        string columnValue,
+        CancellationToken cancellationToken)
+    {
+        bool isSqlServer = providerName.Contains("SqlServer", StringComparison.OrdinalIgnoreCase);
+        bool isLimitProvider = IsSqlLimitProvider(providerName);
+        string sql = isSqlServer
+            ? $"SELECT TOP 1 1 FROM {quotedTable} WHERE {tenantNotEqualsExpr} AND {quotedCol} = @pVal"
+            : isLimitProvider
+                ? $"SELECT 1 FROM {quotedTable} WHERE {tenantNotEqualsExpr} AND {quotedCol} = @pVal LIMIT 1"
+                : $"SELECT 1 FROM {quotedTable} WHERE {tenantNotEqualsExpr} AND {quotedCol} = @pVal";
+
+        await using DbCommand cmd = connection.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.CommandType = CommandType.Text;
+
+        DbParameter pTenant = cmd.CreateParameter();
+        pTenant.ParameterName = "@pTenant";
+        pTenant.Value = tenantParamValue;
+        cmd.Parameters.Add(pTenant);
+
+        DbParameter pVal = cmd.CreateParameter();
+        pVal.ParameterName = "@pVal";
+        pVal.Value = columnValue;
+        cmd.Parameters.Add(pVal);
+
+        object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return scalar is not null && scalar is not DBNull;
+    }
+
+    private static async Task<bool> HasAnyNonVictimRowAsync(
+        DbConnection connection,
+        string providerName,
+        string quotedTable,
+        string tenantNotEqualsExpr,
+        object tenantParamValue,
+        CancellationToken cancellationToken)
+    {
+        bool isSqlServer = providerName.Contains("SqlServer", StringComparison.OrdinalIgnoreCase);
+        bool isLimitProvider = IsSqlLimitProvider(providerName);
+        string sql = isSqlServer
+            ? $"SELECT TOP 1 1 FROM {quotedTable} WHERE {tenantNotEqualsExpr}"
+            : isLimitProvider
+                ? $"SELECT 1 FROM {quotedTable} WHERE {tenantNotEqualsExpr} LIMIT 1"
+                : $"SELECT 1 FROM {quotedTable} WHERE {tenantNotEqualsExpr}";
+
+        await using DbCommand cmd = connection.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.CommandType = CommandType.Text;
+
+        DbParameter pTenant = cmd.CreateParameter();
+        pTenant.ParameterName = "@pTenant";
+        pTenant.Value = tenantParamValue;
+        cmd.Parameters.Add(pTenant);
+
+        object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return scalar is not null && scalar is not DBNull;
+    }
+
+    private static async Task<IReadOnlyList<VictimTenantStringMatch>?> FindVictimTenantExclusiveStringMatchesFromEntityAsync(
+        DbContext dbContext,
+        IEntityType entityType,
+        string? snapshotPkColumnName,
+        string tableTenantColumnName,
+        string? tableOwnerColumnName,
+        string victimStoredTenant,
+        HashSet<string> candidateStrings,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        string? tableName = entityType.GetTableName();
+        string? schema = entityType.GetSchema();
+        StoreObjectIdentifier? storeObject = !string.IsNullOrWhiteSpace(tableName)
+            ? StoreObjectIdentifier.Table(tableName, schema)
+            : null;
+        string normalizedTenantCol = NormalizeColumnIdentifier(tableTenantColumnName);
+
+        IProperty? tenantProp = null;
+        string? tenantDbColumnName = null;
+        List<(IProperty Property, string DbColumnName, string DisplayColumnName)> eligibleStringCols = [];
+
+        foreach (IProperty prop in entityType.GetProperties())
+        {
+            string dbColName = (storeObject.HasValue
+                ? prop.GetColumnName(storeObject.Value) ?? prop.GetColumnName()
+                : prop.GetColumnName()) ?? prop.Name;
+
+            if (tenantProp is null
+                && (string.Equals(dbColName, tableTenantColumnName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, tableTenantColumnName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(NormalizeColumnIdentifier(dbColName), normalizedTenantCol, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(NormalizeColumnIdentifier(prop.Name), normalizedTenantCol, StringComparison.OrdinalIgnoreCase)))
+            {
+                tenantProp = prop;
+                tenantDbColumnName = dbColName;
+                continue;
+            }
+
+            if (prop.ClrType != typeof(string) || prop.IsPrimaryKey())
+            {
+                continue;
+            }
+
+            if (IsExcludedVictimExclusiveColumn(dbColName, snapshotPkColumnName, tableTenantColumnName, tableOwnerColumnName)
+                || IsExcludedVictimExclusiveColumn(prop.Name, snapshotPkColumnName, tableTenantColumnName, tableOwnerColumnName))
+            {
+                continue;
+            }
+
+            eligibleStringCols.Add((prop, dbColName, dbColName));
+        }
+
+        if (tenantProp is null || string.IsNullOrWhiteSpace(tenantDbColumnName))
+        {
+            return null;
+        }
+
+        if (eligibleStringCols.Count == 0)
+        {
+            return [];
+        }
+
+        if (dbContext.Database.IsRelational() && !string.IsNullOrWhiteSpace(tableName))
+        {
+            try
+            {
+                DbConnection connection = dbContext.Database.GetDbConnection();
+                bool openedHere = false;
+                if (connection.State != ConnectionState.Open)
+                {
+                    await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+                    openedHere = true;
+                }
+
+                try
+                {
+                    string providerName = dbContext.Database.ProviderName ?? string.Empty;
+                    string quotedTable = FormatQualifiedTableName(providerName, schema, tableName);
+                    string quotedTenantCol = QuoteIdentifier(providerName, tenantDbColumnName);
+                    (object tenantParamValue, string tenantEqualsExpr, string tenantNotEqualsExpr) =
+                        BuildRelationalTenantPredicates(providerName, quotedTenantCol, tenantProp, victimStoredTenant);
+
+                    List<string> candidateList = candidateStrings.ToList();
+                    const int chunkSize = 40;
+                    List<VictimTenantStringMatch> matches = [];
+                    HashSet<string> seenMatchKeys = new(StringComparer.OrdinalIgnoreCase);
+
+                    foreach ((_, string dbColName, string displayColName) in eligibleStringCols)
+                    {
+                        string quotedCol = QuoteIdentifier(providerName, dbColName);
+                        HashSet<string> matchedInVictim = new(StringComparer.Ordinal);
+
+                        for (int offset = 0; offset < candidateList.Count; offset += chunkSize)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            int batchCount = Math.Min(chunkSize, candidateList.Count - offset);
+                            string[] paramNames = new string[batchCount];
+                            for (int i = 0; i < batchCount; i++)
+                            {
+                                paramNames[i] = $"@p{i}";
+                            }
+
+                            string query1Sql =
+                                $"SELECT DISTINCT {quotedCol} FROM {quotedTable} WHERE {tenantEqualsExpr} AND {quotedCol} IN ({string.Join(", ", paramNames)})";
+
+                            await using DbCommand q1Cmd = connection.CreateCommand();
+                            q1Cmd.CommandText = query1Sql;
+                            q1Cmd.CommandType = CommandType.Text;
+
+                            DbParameter pTenant = q1Cmd.CreateParameter();
+                            pTenant.ParameterName = "@pTenant";
+                            pTenant.Value = tenantParamValue;
+                            q1Cmd.Parameters.Add(pTenant);
+
+                            for (int i = 0; i < batchCount; i++)
+                            {
+                                DbParameter pVal = q1Cmd.CreateParameter();
+                                pVal.ParameterName = paramNames[i];
+                                pVal.Value = candidateList[offset + i];
+                                q1Cmd.Parameters.Add(pVal);
+                            }
+
+                            await using DbDataReader reader = await q1Cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                            {
+                                if (reader.IsDBNull(0))
+                                {
+                                    continue;
+                                }
+
+                                string? rawVal = NormalizeColumnValue(reader.GetValue(0));
+                                if (!string.IsNullOrWhiteSpace(rawVal))
+                                {
+                                    matchedInVictim.Add(rawVal);
+                                }
+                            }
+                        }
+
+                        // Rule 3: Direct full-table non-victim exclusion check (NO LIMIT 200 cap!).
+                        foreach (string rawVal in matchedInVictim)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            string trimmedVal = rawVal.Trim();
+                            if (!IsEligibleVictimExclusiveStringValue(trimmedVal))
+                            {
+                                continue;
+                            }
+
+                            bool existsInNonVictim = await HasNonVictimRowWithColumnValueAsync(
+                                    connection,
+                                    providerName,
+                                    quotedTable,
+                                    tenantNotEqualsExpr,
+                                    tenantParamValue,
+                                    quotedCol,
+                                    rawVal,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+
+                            if (!existsInNonVictim
+                                && seenMatchKeys.Add($"{displayColName}\u001F{trimmedVal}"))
+                            {
+                                matches.Add(new VictimTenantStringMatch(trimmedVal, displayColName));
+                            }
+                        }
+                    }
+
+                    matches.Sort(static (a, b) =>
+                    {
+                        int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.Value, b.Value);
+                        return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.ColumnName, b.ColumnName);
+                    });
+                    return matches;
+                }
+                finally
+                {
+                    if (openedHere && connection.State == ConnectionState.Open)
+                    {
+                        await connection.CloseAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(
+                    ex,
+                    "[FlowDataStateOracle] Relational direct victim-tenant string match query failed for table '{Table}': {Message}",
+                    tableName,
+                    ex.Message);
+            }
+        }
+
+        try
+        {
+            MethodInfo? genericMethod = typeof(FlowDataStateOracle).GetMethod(
+                nameof(FindInMemoryVictimTenantExclusiveStringMatchesCoreAsync),
+                BindingFlags.NonPublic | BindingFlags.Static);
+            if (genericMethod is null)
+            {
+                return null;
+            }
+
+            MethodInfo closedMethod = genericMethod.MakeGenericMethod(entityType.ClrType);
+            object? taskObj = closedMethod.Invoke(
+                null,
+                [dbContext, entityType, snapshotPkColumnName, tableTenantColumnName, tableOwnerColumnName, victimStoredTenant, candidateStrings, cancellationToken]);
+            if (taskObj is Task<IReadOnlyList<VictimTenantStringMatch>?> task)
+            {
+                return await task.ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[FlowDataStateOracle] In-memory victim-tenant string match scan failed for '{EntityType}': {Message}",
+                entityType.ClrType.Name,
+                ex.Message);
+        }
+
+        return null;
+    }
+
+    private static async Task<IReadOnlyList<VictimTenantStringMatch>?> FindInMemoryVictimTenantExclusiveStringMatchesCoreAsync<TEntity>(
+        DbContext dbContext,
+        IEntityType entityType,
+        string? snapshotPkColumnName,
+        string tableTenantColumnName,
+        string? tableOwnerColumnName,
+        string victimStoredTenant,
+        HashSet<string> candidateStrings,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
+        // Scan ALL rows without any .Take(200) cap so shared non-victim values beyond row 200 are always excluded.
+        List<TEntity> allRows = await dbContext.Set<TEntity>()
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        string normalizedTenantCol = NormalizeColumnIdentifier(tableTenantColumnName);
+        PropertyInfo? tenantPropInfo = null;
+        List<(string ColumnName, PropertyInfo PropInfo)> eligibleProps = [];
+
+        foreach (IProperty prop in entityType.GetProperties())
+        {
+            PropertyInfo? propInfo = prop.PropertyInfo;
+            if (propInfo is null)
+            {
+                continue;
+            }
+
+            if (tenantPropInfo is null
+                && (string.Equals(prop.Name, tableTenantColumnName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(NormalizeColumnIdentifier(prop.Name), normalizedTenantCol, StringComparison.OrdinalIgnoreCase)))
+            {
+                tenantPropInfo = propInfo;
+                continue;
+            }
+
+            if (prop.ClrType != typeof(string) || prop.IsPrimaryKey())
+            {
+                continue;
+            }
+
+            if (!IsExcludedVictimExclusiveColumn(prop.Name, snapshotPkColumnName, tableTenantColumnName, tableOwnerColumnName))
+            {
+                eligibleProps.Add((prop.Name, propInfo));
+            }
+        }
+
+        if (tenantPropInfo is null)
+        {
+            return null;
+        }
+
+        Dictionary<string, HashSet<string>> victimValuesByCol = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, HashSet<string>> nonVictimValuesByCol = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (TEntity row in allRows)
+        {
+            string? rowTenant = NormalizeColumnValue(tenantPropInfo.GetValue(row))?.Trim();
+            bool isVictimRow = !string.IsNullOrWhiteSpace(rowTenant)
+                && string.Equals(rowTenant, victimStoredTenant, StringComparison.OrdinalIgnoreCase);
+
+            foreach ((string colName, PropertyInfo propInfo) in eligibleProps)
+            {
+                string? val = NormalizeColumnValue(propInfo.GetValue(row))?.Trim();
+                if (val is null || !candidateStrings.Contains(val) || !IsEligibleVictimExclusiveStringValue(val))
+                {
+                    continue;
+                }
+
+                Dictionary<string, HashSet<string>> targetMap = isVictimRow ? victimValuesByCol : nonVictimValuesByCol;
+                if (!targetMap.TryGetValue(colName, out HashSet<string>? colSet))
+                {
+                    colSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    targetMap[colName] = colSet;
+                }
+
+                colSet.Add(val);
+            }
+        }
+
+        List<VictimTenantStringMatch> matches = [];
+        foreach ((string colName, HashSet<string> victimVals) in victimValuesByCol)
+        {
+            if (nonVictimValuesByCol.TryGetValue(colName, out HashSet<string>? nonVictimVals))
+            {
+                victimVals.ExceptWith(nonVictimVals);
+            }
+
+            foreach (string val in victimVals)
+            {
+                matches.Add(new VictimTenantStringMatch(val, colName));
+            }
+        }
+
+        matches.Sort(static (a, b) =>
+        {
+            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.Value, b.Value);
+            return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.ColumnName, b.ColumnName);
+        });
+        return matches;
+    }
+
     private static async Task<IReadOnlySet<string>?> SampleVictimTenantExclusiveStringsFromEntityAsync(
         DbContext dbContext,
         IEntityType entityType,
@@ -5153,6 +5890,26 @@ public static class FlowDataStateOracle
     {
         string? tableName = entityType.GetTableName();
         string? schema = entityType.GetSchema();
+        StoreObjectIdentifier? storeObject = !string.IsNullOrWhiteSpace(tableName)
+            ? StoreObjectIdentifier.Table(tableName, schema)
+            : null;
+        string normalizedTenantCol = NormalizeColumnIdentifier(tableTenantColumnName);
+        IProperty? tenantProp = null;
+
+        foreach (IProperty prop in entityType.GetProperties())
+        {
+            string dbColName = (storeObject.HasValue
+                ? prop.GetColumnName(storeObject.Value) ?? prop.GetColumnName()
+                : prop.GetColumnName()) ?? prop.Name;
+            if (string.Equals(dbColName, tableTenantColumnName, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(prop.Name, tableTenantColumnName, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(NormalizeColumnIdentifier(dbColName), normalizedTenantCol, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(NormalizeColumnIdentifier(prop.Name), normalizedTenantCol, StringComparison.OrdinalIgnoreCase))
+            {
+                tenantProp = prop;
+                break;
+            }
+        }
 
         if (dbContext.Database.IsRelational() && !string.IsNullOrWhiteSpace(tableName))
         {
@@ -5171,12 +5928,7 @@ public static class FlowDataStateOracle
                     string providerName = dbContext.Database.ProviderName ?? string.Empty;
                     string quotedTable = FormatQualifiedTableName(providerName, schema, tableName);
                     bool isSqlServer = providerName.Contains("SqlServer", StringComparison.OrdinalIgnoreCase);
-                    bool isLimitProvider = providerName.Contains("Sqlite", StringComparison.OrdinalIgnoreCase)
-                        || providerName.Contains("Npgsql", StringComparison.OrdinalIgnoreCase)
-                        || providerName.Contains("Postgres", StringComparison.OrdinalIgnoreCase)
-                        || providerName.Contains("MySql", StringComparison.OrdinalIgnoreCase)
-                        || providerName.Contains("Pomelo", StringComparison.OrdinalIgnoreCase)
-                        || providerName.Contains("MariaDb", StringComparison.OrdinalIgnoreCase);
+                    bool isLimitProvider = IsSqlLimitProvider(providerName);
 
                     string sql = isSqlServer
                         ? $"SELECT TOP {MaxTableUniquenessSampleRows} * FROM {quotedTable}"
@@ -5184,90 +5936,145 @@ public static class FlowDataStateOracle
                             ? $"SELECT * FROM {quotedTable} LIMIT {MaxTableUniquenessSampleRows}"
                             : $"SELECT * FROM {quotedTable}";
 
-                    await using DbCommand cmd = connection.CreateCommand();
-                    cmd.CommandText = sql;
-                    cmd.CommandType = CommandType.Text;
-
-                    await using DbDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-                    int fieldCount = reader.FieldCount;
-                    string[] colNames = new string[fieldCount];
-                    bool[] eligibleCols = new bool[fieldCount];
-                    int tenantOrdinal = -1;
-                    string normalizedTenantCol = NormalizeColumnIdentifier(tableTenantColumnName);
-
-                    for (int i = 0; i < fieldCount; i++)
-                    {
-                        colNames[i] = reader.GetName(i);
-                        if (tenantOrdinal < 0
-                            && (string.Equals(colNames[i], tableTenantColumnName, StringComparison.OrdinalIgnoreCase)
-                                || string.Equals(NormalizeColumnIdentifier(colNames[i]), normalizedTenantCol, StringComparison.OrdinalIgnoreCase)))
-                        {
-                            tenantOrdinal = i;
-                        }
-
-                        eligibleCols[i] = !IsExcludedVictimExclusiveColumn(
-                            colNames[i],
-                            snapshotPkColumnName,
-                            tableTenantColumnName,
-                            tableOwnerColumnName);
-                    }
-
-                    if (tenantOrdinal < 0)
-                    {
-                        return null;
-                    }
-
-                    HashSet<string> victimValues = new(StringComparer.OrdinalIgnoreCase);
-                    HashSet<string> nonVictimValues = new(StringComparer.OrdinalIgnoreCase);
-                    int sampledRows = 0;
+                    string? resolvedTenantColName = null;
+                    Dictionary<string, HashSet<string>> victimValuesByCol = new(StringComparer.OrdinalIgnoreCase);
+                    HashSet<string> sampledNonVictimValues = new(StringComparer.OrdinalIgnoreCase);
                     int nonVictimRowCount = 0;
 
-                    while (sampledRows < MaxTableUniquenessSampleRows
-                        && await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    await using (DbCommand cmd = connection.CreateCommand())
                     {
-                        sampledRows++;
-                        string? rowTenant = reader.IsDBNull(tenantOrdinal)
-                            ? null
-                            : NormalizeColumnValue(reader.GetValue(tenantOrdinal))?.Trim();
-                        bool isVictimRow = !string.IsNullOrWhiteSpace(rowTenant)
-                            && string.Equals(rowTenant, victimStoredTenant, StringComparison.OrdinalIgnoreCase);
+                        cmd.CommandText = sql;
+                        cmd.CommandType = CommandType.Text;
 
-                        if (!isVictimRow)
-                        {
-                            nonVictimRowCount++;
-                        }
+                        await using DbDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                        int fieldCount = reader.FieldCount;
+                        string[] colNames = new string[fieldCount];
+                        bool[] eligibleCols = new bool[fieldCount];
+                        int tenantOrdinal = -1;
 
                         for (int i = 0; i < fieldCount; i++)
                         {
-                            if (!eligibleCols[i] || i == tenantOrdinal || reader.IsDBNull(i))
+                            colNames[i] = reader.GetName(i);
+                            if (tenantOrdinal < 0
+                                && (string.Equals(colNames[i], tableTenantColumnName, StringComparison.OrdinalIgnoreCase)
+                                    || string.Equals(NormalizeColumnIdentifier(colNames[i]), normalizedTenantCol, StringComparison.OrdinalIgnoreCase)))
                             {
-                                continue;
+                                tenantOrdinal = i;
                             }
 
-                            string? val = NormalizeColumnValue(reader.GetValue(i))?.Trim();
-                            if (!IsEligibleVictimExclusiveStringValue(val) || val is null)
+                            eligibleCols[i] = !IsExcludedVictimExclusiveColumn(
+                                colNames[i],
+                                snapshotPkColumnName,
+                                tableTenantColumnName,
+                                tableOwnerColumnName);
+                        }
+
+                        if (tenantOrdinal < 0)
+                        {
+                            return null;
+                        }
+
+                        resolvedTenantColName = colNames[tenantOrdinal];
+                        int sampledRows = 0;
+
+                        while (sampledRows < MaxTableUniquenessSampleRows
+                            && await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                        {
+                            sampledRows++;
+                            string? rowTenant = reader.IsDBNull(tenantOrdinal)
+                                ? null
+                                : NormalizeColumnValue(reader.GetValue(tenantOrdinal))?.Trim();
+                            bool isVictimRow = !string.IsNullOrWhiteSpace(rowTenant)
+                                && string.Equals(rowTenant, victimStoredTenant, StringComparison.OrdinalIgnoreCase);
+
+                            if (!isVictimRow)
                             {
-                                continue;
+                                nonVictimRowCount++;
                             }
 
-                            if (isVictimRow)
+                            for (int i = 0; i < fieldCount; i++)
                             {
-                                victimValues.Add(val);
-                            }
-                            else
-                            {
-                                nonVictimValues.Add(val);
+                                if (!eligibleCols[i] || i == tenantOrdinal || reader.IsDBNull(i))
+                                {
+                                    continue;
+                                }
+
+                                string? rawVal = NormalizeColumnValue(reader.GetValue(i));
+                                string? trimmedVal = rawVal?.Trim();
+                                if (!IsEligibleVictimExclusiveStringValue(trimmedVal) || rawVal is null || trimmedVal is null)
+                                {
+                                    continue;
+                                }
+
+                                if (isVictimRow)
+                                {
+                                    if (!victimValuesByCol.TryGetValue(colNames[i], out HashSet<string>? colSet))
+                                    {
+                                        colSet = new HashSet<string>(StringComparer.Ordinal);
+                                        victimValuesByCol[colNames[i]] = colSet;
+                                    }
+
+                                    colSet.Add(rawVal);
+                                }
+                                else
+                                {
+                                    sampledNonVictimValues.Add(trimmedVal);
+                                }
                             }
                         }
                     }
 
-                    victimValues.ExceptWith(nonVictimValues);
-                    if (nonVictimRowCount == 0)
+                    // Direct full-table non-victim exclusion check (removes the 200-row exclusion bug).
+                    string quotedTenantCol = QuoteIdentifier(providerName, resolvedTenantColName);
+                    (object tenantParamValue, _, string tenantNotEqualsExpr) =
+                        BuildRelationalTenantPredicates(providerName, quotedTenantCol, tenantProp, victimStoredTenant);
+
+                    HashSet<string> confirmedExclusive = new(StringComparer.OrdinalIgnoreCase);
+                    foreach ((string colName, HashSet<string> candidateRawVals) in victimValuesByCol)
                     {
-                        victimValues.RemoveWhere(static v => !IsDistinctiveUntrackedValue(v));
+                        string quotedCol = QuoteIdentifier(providerName, colName);
+                        foreach (string rawVal in candidateRawVals)
+                        {
+                            string trimmedVal = rawVal.Trim();
+                            if (sampledNonVictimValues.Contains(trimmedVal))
+                            {
+                                continue;
+                            }
+
+                            bool existsInNonVictim = await HasNonVictimRowWithColumnValueAsync(
+                                    connection,
+                                    providerName,
+                                    quotedTable,
+                                    tenantNotEqualsExpr,
+                                    tenantParamValue,
+                                    quotedCol,
+                                    rawVal,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+
+                            if (!existsInNonVictim)
+                            {
+                                confirmedExclusive.Add(trimmedVal);
+                            }
+                        }
                     }
 
-                    return victimValues;
+                    bool hasAnyNonVictimRow = nonVictimRowCount > 0
+                        || await HasAnyNonVictimRowAsync(
+                                connection,
+                                providerName,
+                                quotedTable,
+                                tenantNotEqualsExpr,
+                                tenantParamValue,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+
+                    if (!hasAnyNonVictimRow)
+                    {
+                        confirmedExclusive.RemoveWhere(static v => !IsDistinctiveUntrackedValue(v));
+                    }
+
+                    return confirmedExclusive;
                 }
                 finally
                 {
@@ -5331,7 +6138,6 @@ public static class FlowDataStateOracle
         List<TEntity> sampled = await dbContext.Set<TEntity>()
             .IgnoreQueryFilters()
             .AsNoTracking()
-            .Take(MaxTableUniquenessSampleRows)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
