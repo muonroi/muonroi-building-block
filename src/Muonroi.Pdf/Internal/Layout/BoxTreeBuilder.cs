@@ -1167,20 +1167,52 @@ internal sealed class BoxTreeBuilder
         foreach (var child in node.Children)
             if (!child.IsText) { hasElementChild = true; break; }
 
+        IStyledNode? prevNode = null;
+        BoxNode? prevBox = null;
+        bool whitespaceSincePrev = false;
         foreach (var child in node.Children)
         {
             // G7b: drop whitespace-only text nodes when mixed with element children (CSS inter-
             // element whitespace). Keep all non-empty text nodes; whitespace-only text between
-            // block siblings is insignificant per CSS spec.
+            // block siblings is insignificant per CSS spec. Between inline siblings it still
+            // separates their words, which is remembered for the glue check below.
             if (child.IsText && hasElementChild &&
                 string.IsNullOrWhiteSpace(child.TextContent))
+            {
+                whitespaceSincePrev = true;
                 continue;
+            }
 
             var boxNode = BuildNode(child);
             if (boxNode != null)
+            {
+                if (prevNode != null && prevBox != null && !whitespaceSincePrev
+                    && prevBox.IsInlineLevel && boxNode.IsInlineLevel
+                    && EndsWithText(prevNode.TextContent) && StartsWithText(child.TextContent))
+                    MarkGlued(boxNode);
                 result.Add(boxNode);
+                prevNode = child;
+                prevBox = boxNode;
+                whitespaceSincePrev = false;
+            }
         }
         return result;
+    }
+
+    // CSS white space (CSS 2.1 §16.6): U+00A0 is not white space and does glue words.
+    private static bool IsCssWhitespace(char c) => c is ' ' or '\t' or '\n' or '\r' or '\f';
+
+    private static bool EndsWithText(string? text) => !string.IsNullOrEmpty(text) && !IsCssWhitespace(text[^1]);
+
+    private static bool StartsWithText(string? text) => !string.IsNullOrEmpty(text) && !IsCssWhitespace(text[0]);
+
+    // The glue belongs to the first word of the box: for an inline element with children, that
+    // word lives in its first descendant run.
+    private static void MarkGlued(BoxNode box)
+    {
+        box.GlueBefore = true;
+        if (box is InlineBox { Text: null, Children.Count: > 0 } container)
+            MarkGlued(container.Children[0]);
     }
 
     // Phase 15: copy the transform group onto every descendant so the writer transforms the block

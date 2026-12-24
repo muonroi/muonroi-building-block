@@ -645,7 +645,7 @@ internal sealed class TableLayoutEngine
                 // Inline siblings share a line in the max-content layout, separated by the
                 // inter-word space the inline layout puts between them.
                 InlineBox? font = child as InlineBox ?? (child as BlockBox)?.InlineStrut;
-                if (lineStarted && cPref > 0f && (lineFont ?? font) is { } spaceFont)
+                if (lineStarted && cPref > 0f && !child.GlueBefore && (lineFont ?? font) is { } spaceFont)
                     line += metrics.GetCharWidth(' ', spaceFont.FontFamily, spaceFont.FontSize, spaceFont.Bold, spaceFont.Italic);
                 if (cPref > 0f)
                 {

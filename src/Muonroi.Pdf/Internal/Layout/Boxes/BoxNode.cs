@@ -9,6 +9,14 @@ internal abstract class BoxNode
     /// inline elements, forced line breaks and atomic inline-blocks (CSS 2.1 §9.2.2).
     /// </summary>
     public bool IsInlineLevel => this is InlineBox or LineBreakBox or BlockBox { IsInlineBlock: true };
+
+    /// <summary>
+    /// True when no source whitespace separates this inline-level box from the previous one
+    /// (<c>&lt;b&gt;A&lt;/b&gt;,</c>): the inline layout puts no space between them and does not
+    /// break the line there (CSS 2.1 §16.6.1). Set only by the box-tree builder, which sees the
+    /// source text; boxes made elsewhere keep the default word spacing.
+    /// </summary>
+    public bool GlueBefore { get; set; }
     public string? PageBreakBefore { get; set; }
     public string? PageBreakAfter { get; set; }
     public string? PageBreakInside { get; set; }

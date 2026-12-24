@@ -59,7 +59,8 @@ internal sealed class InlineLayoutEngine
         // Height > 0 marks a sized token (data-mr-field placeholder): it takes
         // part in line layout like a replaced element instead of a text word.
         // Atomic != null marks an inline-block; Box is then its strut (font for spaces).
-        var pendingWords = new List<(InlineBox Box, string Word, float Width, float Height, AtomicInline? Atomic)>();
+        // Space is false when the token is glued to the previous one (no source whitespace).
+        var pendingWords = new List<(InlineBox Box, string Word, float Width, float Height, AtomicInline? Atomic, bool Space)>();
         float lineX = 0f;
 
         // CSS 2.1 §16.6: white-space:nowrap suppresses the break opportunity between two
@@ -67,6 +68,41 @@ internal sealed class InlineLayoutEngine
         // a nowrap inline-block).
         bool NoWrapJoin(InlineBox next) =>
             next.WhiteSpace == "nowrap" && pendingWords.Count > 0 && pendingWords[^1].Box.WhiteSpace == "nowrap";
+
+        // Line width once a token of 'width' is placed. When it does not fit, the line is
+        // committed first; a token glued to the previous one takes its whole glued run to the
+        // next line, because there is no break opportunity inside it (CSS 2.1 §16.6.1). A line
+        // that is one glued run overflows instead.
+        float Fit(float width, float spaceWidth, bool space, bool canBreak)
+        {
+            float needed = lineX == 0f ? width : lineX + (space ? spaceWidth : 0f) + width;
+            if (needed <= availWidth || lineX == 0f || !canBreak)
+                return needed;
+            if (space)
+            {
+                CommitLine(isLastLine: false);
+                return width;
+            }
+            int runStart = pendingWords.Count - 1;
+            while (runStart > 0 && !pendingWords[runStart].Space)
+                runStart--;
+            if (runStart == 0)
+                return needed;
+            var carried = pendingWords.GetRange(runStart, pendingWords.Count - runStart);
+            pendingWords.RemoveRange(runStart, carried.Count);
+            CommitLine(isLastLine: false);
+            float carriedWidth = 0f;
+            for (int ci = 0; ci < carried.Count; ci++)
+            {
+                var token = carried[ci];
+                if (ci > 0 && token.Space)
+                    carriedWidth += metrics.GetCharWidth(' ', token.Box.FontFamily, token.Box.FontSize, token.Box.Bold, token.Box.Italic);
+                carriedWidth += token.Width;
+                pendingWords.Add(token);
+            }
+            lineX = carriedWidth;
+            return carriedWidth + width;
+        }
 
         void CommitLine(bool isLastLine)
         {
@@ -77,7 +113,7 @@ internal sealed class InlineLayoutEngine
             InlineBox? dominantBox = null;
             float dominantFontSize = 0f;
             bool hasAtomic = false;
-            foreach (var (box, _, _, tokenHeight, atomic) in pendingWords)
+            foreach (var (box, _, _, tokenHeight, atomic, _) in pendingWords)
             {
                 float asc = metrics.GetAscender(box.FontFamily, box.FontSize);
                 if (atomic != null)
@@ -109,7 +145,7 @@ internal sealed class InlineLayoutEngine
             if (hasAtomic)
             {
                 float requiredHeight = lineHeight;
-                foreach (var (box, _, _, tokenHeight, atomic) in pendingWords)
+                foreach (var (box, _, _, tokenHeight, atomic, _) in pendingWords)
                 {
                     float bottom = atomic != null
                         ? AtomicTop(atomic, box, tokenHeight, lineAscender, lineHeight) + tokenHeight
@@ -125,9 +161,9 @@ internal sealed class InlineLayoutEngine
             int wordCount = pendingWords.Count;
             for (int wi = 0; wi < wordCount; wi++)
             {
-                var (box, _, wordWidth, _, _) = pendingWords[wi];
+                var (box, _, wordWidth, _, _, _) = pendingWords[wi];
                 totalLineWidth += wordWidth;
-                if (wi < wordCount - 1)
+                if (wi < wordCount - 1 && pendingWords[wi + 1].Space)
                 {
                     float sw = metrics.GetCharWidth(' ', box.FontFamily, box.FontSize, box.Bold, box.Italic);
                     totalLineWidth += sw;
@@ -145,29 +181,29 @@ internal sealed class InlineLayoutEngine
             };
 
             // For justify: compute gap bonus per inter-word space
+            // Only real spaces stretch; glued tokens stay together.
             float gapBonus = 0f;
-            if (textAlign == "justify" && !isLastLine && wordCount > 1)
+            int spaceCount = 0;
+            for (int wi = 1; wi < wordCount; wi++)
+                if (pendingWords[wi].Space) spaceCount++;
+            if (textAlign == "justify" && !isLastLine && spaceCount > 0)
             {
-                // Total space width between words
-                float totalSpaceWidth = 0f;
-                for (int wi = 0; wi < wordCount - 1; wi++)
-                {
-                    var (box, _, _, _, _) = pendingWords[wi];
-                    totalSpaceWidth += metrics.GetCharWidth(' ', box.FontFamily, box.FontSize, box.Bold, box.Italic);
-                }
                 float extraSpace = availWidth - totalLineWidth;
-                gapBonus = extraSpace / (wordCount - 1);
+                gapBonus = extraSpace / spaceCount;
             }
 
             float currentX = wordOffsetX;
             for (int wi = 0; wi < wordCount; wi++)
             {
-                var (box, word, wordWidth, tokenHeight, atomic) = pendingWords[wi];
+                var (box, word, wordWidth, tokenHeight, atomic, _) = pendingWords[wi];
+                bool spaceAfter = wi + 1 < wordCount && pendingWords[wi + 1].Space;
                 if (atomic != null)
                 {
                     float atomicY = lineY + AtomicTop(atomic, box, tokenHeight, lineAscender, lineHeight);
                     PlaceAtomic(atomic, startX + currentX, atomicY, pageIndex, output);
-                    currentX += wordWidth + metrics.GetCharWidth(' ', box.FontFamily, box.FontSize, box.Bold, box.Italic) + gapBonus;
+                    currentX += spaceAfter
+                        ? wordWidth + metrics.GetCharWidth(' ', box.FontFamily, box.FontSize, box.Bold, box.Italic) + gapBonus
+                        : wordWidth;
                     continue;
                 }
                 float boxHeight = tokenHeight > 0f
@@ -204,7 +240,7 @@ internal sealed class InlineLayoutEngine
                 }
 
                 float spaceWidth = metrics.GetCharWidth(' ', box.FontFamily, box.FontSize, box.Bold, box.Italic);
-                currentX += wordWidth + spaceWidth + gapBonus;
+                currentX += spaceAfter ? wordWidth + spaceWidth + gapBonus : wordWidth;
             }
 
             lineY += lineHeight;
@@ -229,15 +265,11 @@ internal sealed class InlineLayoutEngine
                 {
                     InlineBox strut = inlineBlock.InlineStrut ?? firstInlineBox ?? new InlineBox();
                     var (atomic, atomicWidth, atomicHeight) = LayoutAtomic(inlineBlock, context, availWidth, pageIndex);
-                    float atomicNeeded = lineX == 0f
-                        ? atomicWidth
-                        : lineX + metrics.GetCharWidth(' ', strut.FontFamily, strut.FontSize, strut.Bold, strut.Italic) + atomicWidth;
-                    if (atomicNeeded > availWidth && lineX > 0f && !NoWrapJoin(strut))
-                    {
-                        CommitLine(isLastLine: false);
-                        atomicNeeded = atomicWidth;
-                    }
-                    pendingWords.Add((strut, string.Empty, atomicWidth, atomicHeight, atomic));
+                    bool atomicSpace = !inlineBlock.GlueBefore;
+                    float atomicNeeded = Fit(atomicWidth,
+                        metrics.GetCharWidth(' ', strut.FontFamily, strut.FontSize, strut.Bold, strut.Italic),
+                        atomicSpace, !NoWrapJoin(strut));
+                    pendingWords.Add((strut, string.Empty, atomicWidth, atomicHeight, atomic, atomicSpace));
                     lineX = atomicNeeded;
                     continue;
                 }
@@ -261,15 +293,10 @@ internal sealed class InlineLayoutEngine
                     float tokenHeight = box.Height > 0f
                         ? box.Height
                         : metrics.GetLineHeight(box.FontFamily, box.FontSize);
-                    float needed = lineX == 0f
-                        ? tokenWidth
-                        : lineX + metrics.GetCharWidth(' ', box.FontFamily, box.FontSize, box.Bold, box.Italic) + tokenWidth;
-                    if (needed > availWidth && lineX > 0f)
-                    {
-                        CommitLine(isLastLine: false);
-                        needed = tokenWidth;
-                    }
-                    pendingWords.Add((box, string.Empty, tokenWidth, tokenHeight, null));
+                    float needed = Fit(tokenWidth,
+                        metrics.GetCharWidth(' ', box.FontFamily, box.FontSize, box.Bold, box.Italic),
+                        !box.GlueBefore, canBreak: true);
+                    pendingWords.Add((box, string.Empty, tokenWidth, tokenHeight, null, !box.GlueBefore));
                     lineX = needed;
                     continue;
                 }
@@ -290,18 +317,18 @@ internal sealed class InlineLayoutEngine
                     foreach (char ch in text)
                         nobrWidth += metrics.GetCharWidth(ch, box.FontFamily, box.FontSize, box.Bold, box.Italic);
                     // Place as a single token; if it overflows, it overflows (corpus use-case)
-                    float nobrNeeded = lineX == 0f ? nobrWidth : lineX + metrics.GetCharWidth(' ', box.FontFamily, box.FontSize, box.Bold, box.Italic) + nobrWidth;
-                    if (nobrNeeded > availWidth && lineX > 0f && !NoWrapJoin(box))
-                    {
-                        CommitLine(isLastLine: false);
-                        nobrNeeded = nobrWidth;
-                    }
-                    pendingWords.Add((box, text, nobrWidth, 0f, null));
+                    float nobrNeeded = Fit(nobrWidth,
+                        metrics.GetCharWidth(' ', box.FontFamily, box.FontSize, box.Bold, box.Italic),
+                        !box.GlueBefore, !NoWrapJoin(box));
+                    pendingWords.Add((box, text, nobrWidth, 0f, null, !box.GlueBefore));
                     lineX = nobrNeeded;
                     continue;
                 }
 
                 // white-space:pre-wrap/pre-line — split on '\n' to get logical lines
+                // Only the box's first word can be glued to the previous box.
+                bool firstSpace = !box.GlueBefore;
+
                 if (box.WhiteSpace is "pre-wrap" or "pre-line")
                 {
                     string[] logicalLines = text.Split('\n');
@@ -320,13 +347,9 @@ internal sealed class InlineLayoutEngine
                             float lwWidth = 0f;
                             foreach (char ch in lw)
                                 lwWidth += metrics.GetCharWidth(ch, box.FontFamily, box.FontSize, box.Bold, box.Italic);
-                            float lwNeeded = lineX == 0f ? lwWidth : lineX + swPre + lwWidth;
-                            if (lwNeeded > availWidth && lineX > 0f)
-                            {
-                                CommitLine(isLastLine: false);
-                                lwNeeded = lwWidth;
-                            }
-                            pendingWords.Add((box, lw, lwWidth, 0f, null));
+                            float lwNeeded = Fit(lwWidth, swPre, firstSpace, canBreak: true);
+                            pendingWords.Add((box, lw, lwWidth, 0f, null, firstSpace));
+                            firstSpace = true;
                             lineX = lwNeeded;
                         }
                         // Each '\n' in the source forces a CommitLine (except after the last segment)
@@ -347,15 +370,12 @@ internal sealed class InlineLayoutEngine
                     foreach (char ch in word)
                         wordWidth += metrics.GetCharWidth(ch, box.FontFamily, box.FontSize, box.Bold, box.Italic);
 
-                    // Would adding this word (plus an inter-word space if not first on line) exceed the line width?
-                    float neededWidth = lineX == 0f ? wordWidth : lineX + spaceWidth + wordWidth;
-
-                    if (neededWidth > availWidth && lineX > 0f)
-                    {
-                        // Commit current line, start fresh
-                        CommitLine(isLastLine: false);
-                        neededWidth = wordWidth;
-                    }
+                    // Would adding this word (plus an inter-word space if not first on line) exceed
+                    // the line width? Fit commits the line (with any glued run) when it would.
+                    bool space = firstSpace;
+                    firstSpace = true;
+                    float neededWidth = Fit(wordWidth, spaceWidth, space, canBreak: true);
+                    float gap = space ? spaceWidth : 0f;
 
                     // Phase 12.4: word-break / overflow-wrap support.
                     // If the word alone is still wider than availWidth and the box requests
@@ -376,13 +396,13 @@ internal sealed class InlineLayoutEngine
                             float chW = metrics.GetCharWidth(ch, box.FontFamily, box.FontSize, box.Bold, box.Italic);
                             float trial = lineX == 0f
                                 ? chunkWidth + chW
-                                : (chunkChars.Length == 0 ? lineX + spaceWidth + chW : lineX + chW);
+                                : (chunkChars.Length == 0 ? lineX + gap + chW : lineX + chW);
                             if (trial > availWidth && (chunkChars.Length > 0 || lineX > 0f))
                             {
                                 if (chunkChars.Length > 0)
                                 {
-                                    pendingWords.Add((box, chunkChars.ToString(), chunkWidth, 0f, null));
-                                    lineX = lineX == 0f ? chunkWidth : lineX + spaceWidth + chunkWidth;
+                                    pendingWords.Add((box, chunkChars.ToString(), chunkWidth, 0f, null, space));
+                                    lineX = lineX == 0f ? chunkWidth : lineX + gap + chunkWidth;
                                     chunkChars.Clear();
                                     chunkWidth = 0f;
                                 }
@@ -393,14 +413,14 @@ internal sealed class InlineLayoutEngine
                         }
                         if (chunkChars.Length > 0)
                         {
-                            pendingWords.Add((box, chunkChars.ToString(), chunkWidth, 0f, null));
-                            lineX = lineX == 0f ? chunkWidth : lineX + spaceWidth + chunkWidth;
+                            pendingWords.Add((box, chunkChars.ToString(), chunkWidth, 0f, null, space));
+                            lineX = lineX == 0f ? chunkWidth : lineX + gap + chunkWidth;
                         }
                         continue;
                     }
 
                     // Force-break after a word that is wider than the full line (prevents infinite loop)
-                    pendingWords.Add((box, word, wordWidth, 0f, null));
+                    pendingWords.Add((box, word, wordWidth, 0f, null, space));
                     lineX = neededWidth;
 
                     if (lineX >= availWidth && pendingWords.Count > 0)

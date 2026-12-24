@@ -211,6 +211,67 @@ public sealed class InlineFormattingTests
         value.X.Should().BeGreaterThan(label.X);
     }
 
+    private const string Magenta = "1.0000 0.0000 1.0000";
+
+    [Fact]
+    public async Task AdjacentRuns_AreSeparatedOnlyBySourceWhitespace()
+    {
+        string content = await RenderAsync(
+            "<p><span style=\"color:#ff0000\">AB</span><span style=\"color:#0000ff\">CD</span></p>" +
+            "<p><span style=\"color:#00ff00\">AB</span> <span style=\"color:#ff00ff\">CD</span></p>");
+
+        float glued = Run(content, Blue).X - Run(content, Red).X;
+        float spaced = Run(content, Magenta).X - Run(content, Green).X;
+
+        glued.Should().BeGreaterThan(0f);
+        (spaced - glued).Should().BeGreaterThan(1f,
+            "only the source whitespace between the spans renders as a space");
+    }
+
+    [Fact]
+    public async Task TextGluedToAnElement_HasNoSpace()
+    {
+        string content = await RenderAsync(
+            "<p><b style=\"color:#ff0000\">AB</b><span style=\"color:#0000ff\">, CD</span></p>" +
+            "<p><span style=\"color:#00ff00\">AB</span><span style=\"color:#ff00ff\"> , CD</span></p>");
+
+        float glued = Run(content, Blue).X - Run(content, Red).X;
+        float spaced = Run(content, Magenta).X - Run(content, Green).X;
+
+        (spaced - glued).Should().BeGreaterThan(1f,
+            "a run starting without whitespace joins the previous element's last word");
+    }
+
+    [Fact]
+    public async Task GluedRun_WrapsAsOneWord()
+    {
+        // Measure one "AAAA" and the space in a wide container.
+        string wide = await RenderAsync(
+            "<div><span style=\"color:#00ff00\">AAAA</span> <span style=\"color:#ff0000\">AAAA</span>" +
+            "<span style=\"color:#0000ff\">AAAA</span></div>");
+        float first = Run(wide, Green).X;
+        float second = Run(wide, Red).X;
+        float third = Run(wide, Blue).X;
+        float word = third - second;
+        float wordAndSpace = second - first;
+        word.Should().BeLessThan(wordAndSpace, "the glued pair has no space between its halves");
+
+        // Room for "AAAA AAAA" plus half a word: the glued "AAAAAAAA" cannot be split.
+        float widthPx = (wordAndSpace + word * 1.5f) / Px;
+        string narrow = await RenderAsync(
+            "<div style=\"width:" + widthPx.ToString("F2", CultureInfo.InvariantCulture) + "px\">" +
+            "<span style=\"color:#00ff00\">AAAA</span> <span style=\"color:#ff0000\">AAAA</span>" +
+            "<span style=\"color:#0000ff\">AAAA</span></div>");
+
+        var line1 = Run(narrow, Green);
+        var red = Run(narrow, Red);
+        var blue = Run(narrow, Blue);
+
+        red.Y.Should().BeLessThan(line1.Y - 5f, "the whole glued word moves to the next line");
+        red.X.Should().BeApproximately(line1.X, 0.1f);
+        blue.Y.Should().BeApproximately(red.Y, 0.1f, "its two halves stay together");
+    }
+
     // Inflate every FlateDecode stream and concatenate as Latin1 text. Streams that are not
     // valid zlib (raw image/font data) are not content streams and are skipped.
     private static string InflateStreams(byte[] pdf)
