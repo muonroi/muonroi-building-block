@@ -9,7 +9,10 @@ namespace Muonroi.Pdf.Benchmarks;
 /// <c>Muonroi.Pdf.Benchmarks.Generated</c> namespace, with <c>invoice-bench.html</c> inlined as a
 /// compile-time interpolated string (no runtime template load / token substitution).
 /// </summary>
+// The generator also supplies the attribute for standalone consumers.
+#pragma warning disable CS0436
 [PdfTemplate("invoice-bench", "invoice-bench.html")]
+#pragma warning restore CS0436
 public sealed partial class InvoiceBenchModel
 {
     public string CompanyName { get; set; } = "Muonroi Technology Solutions Co., Ltd.";

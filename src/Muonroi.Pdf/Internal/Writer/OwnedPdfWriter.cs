@@ -1799,6 +1799,8 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                         sb.Append(PdfStructureTreeBuilder.BeginMarkedContent("Figure", imgMcid));
                     }
                     sb.AppendLine("q");
+                    if (GsFor(replaced.Opacity) is { } imageGs)
+                        sb.AppendLine($"/{imageGs} gs");
                     sb.AppendLine($"{w.ToString("F4", CultureInfo.InvariantCulture)} 0 0 {h.ToString("F4", CultureInfo.InvariantCulture)} {pdfX.ToString("F4", CultureInfo.InvariantCulture)} {pdfY.ToString("F4", CultureInfo.InvariantCulture)} cm");
                     sb.AppendLine($"/{imgRes} Do");
                     sb.AppendLine("Q");

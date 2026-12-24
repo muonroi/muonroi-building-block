@@ -13,4 +13,8 @@ public sealed record PdfHeaderFooter(
     string? CenterHtml = null,
     string? RightHtml = null,
     double HeightMm = 12,
-    bool ShowLine = false);
+    bool ShowLine = false)
+{
+    /// <summary>One HTML fragment across the printable width, mutually exclusive with the three columns.</summary>
+    public string? FullWidthHtml { get; init; }
+}

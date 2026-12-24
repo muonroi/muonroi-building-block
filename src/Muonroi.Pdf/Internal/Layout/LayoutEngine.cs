@@ -43,7 +43,7 @@ internal sealed class LayoutEngine
 
         ct.ThrowIfCancellationRequested();
 
-        return RunLayout(doc, options, totalPages: pass1.PageCount);
+        return pass1.HasPageCounters ? RunLayout(doc, options, totalPages: pass1.PageCount) : pass1;
     }
 
     public async Task<IPositionedPageList> LayoutAsync(
@@ -76,7 +76,7 @@ internal sealed class LayoutEngine
             var imagePipeline = new ImagePipeline();
             // Phase 13: also resolve images referenced by running header/footer fragments.
             IReadOnlyList<IStyledDocument>? runningDocs = CollectRunningDocs(running);
-            resolvedImages = await imagePipeline.ResolveAsync(doc, runningDocs, imageResolver, imageDecoder, limits, ct).ConfigureAwait(false);
+            resolvedImages = await imagePipeline.ResolveAsync(doc, runningDocs, imageResolver, imageDecoder, limits, ct, options.ImageWatermark?.Source).ConfigureAwait(false);
         }
         else
         {
@@ -100,13 +100,24 @@ internal sealed class LayoutEngine
 
         // Merged documents (RenderMultiPageAsync) pass the whole document's page count so
         // counter(pages) is global; a standalone document uses its own pass-1 count.
-        var pass2 = engineToUse.RunLayout(doc, options, totalPages: totalPagesOverride ?? pass1.PageCount, resolvedImages, running, allowModernLayout, pageNumberOffset);
+        // Without counter tokens the total cannot change any measured width.
+        var pages = pass1.HasPageCounters
+            ? engineToUse.RunLayout(doc, options, totalPagesOverride ?? pass1.PageCount,
+                resolvedImages, running, allowModernLayout, pageNumberOffset)
+            : pass1;
+
+        if (options.Watermark is { } watermark && !string.IsNullOrWhiteSpace(watermark.Text))
+            engineToUse.StampWatermark(pages, options, watermark);
+
+        if (options.ImageWatermark is { } image)
+            StampImageWatermark(pages, options, image, resolvedImages);
 
         var embeddedFonts = new List<EmbeddedFontInfo>();
         if (fontResolver != null && fontBytesMap.Count > 0 && fontCollection != null)
         {
+            var nativeFaces = options.PreferNativeFontStyles ? NativeFontBinding.Bind(pages, fontCollection) : null;
             var collector = new GlyphCollector();
-            IReadOnlyDictionary<string, IReadOnlySet<int>> usedCodepoints = collector.Collect(pass2, fontCollection);
+            IReadOnlyDictionary<string, IReadOnlySet<int>> usedCodepoints = collector.Collect(pages, fontCollection);
 
             // AcroForm appearance text (field default values / drop-down options) is
             // not part of the laid-out document, so its glyphs would be missing from
@@ -124,101 +135,165 @@ internal sealed class LayoutEngine
                 usedCodepoints = merged;
             }
 
-            foreach (KeyValuePair<string, ReadOnlyMemory<byte>> kvp in fontBytesMap)
+            if (nativeFaces is not null)
             {
-                string family = kvp.Key;
-
-                FontFaceDeclaration? decl = doc.FontFaces.FirstOrDefault(f => f.Family == family);
-
-                if (decl != null)
+                var subsetter = new TrueTypeFontSubsetter();
+                foreach (var (family, face) in nativeFaces)
                 {
-                    // @font-face path: family name is the CSS @font-face name. GlyphCollector
-                    // collects under this same name since InlineBox.FontFamily = CSS family.
-                    IReadOnlySet<int> codepoints = usedCodepoints.TryGetValue(family, out IReadOnlySet<int>? cp) ? cp : new HashSet<int>();
-                    var subsetter = new TrueTypeFontSubsetter();
-                    FontSubsetResult subsetResult = subsetter.Subset(kvp.Value, codepoints);
+                    if (!usedCodepoints.TryGetValue(family, out var codepoints)) continue;
+                    var subset = subsetter.Subset(face.Bytes, codepoints);
+                    embeddedFonts.Add(new EmbeddedFontInfo(family,
+                        face.IsBold ? FontWeight.Bold : FontWeight.Normal,
+                        face.IsItalic ? Muonroi.Pdf.Abstractions.FontStyle.Italic : Muonroi.Pdf.Abstractions.FontStyle.Normal,
+                        subset.SubsetBytes, codepoints, subset.OldToNewGid, subset.SortedGids, subset.CpToNewGid));
+                }
+            }
+            else
+            {
+                foreach (KeyValuePair<string, ReadOnlyMemory<byte>> kvp in fontBytesMap)
+                {
+                    string family = kvp.Key;
 
-                    embeddedFonts.Add(new EmbeddedFontInfo(
-                        decl.Family, decl.Weight, decl.Style,
-                        subsetResult.SubsetBytes, codepoints,
-                        subsetResult.OldToNewGid, subsetResult.SortedGids,
-                        subsetResult.CpToNewGid));
+                    FontFaceDeclaration? decl = doc.FontFaces.FirstOrDefault(f => f.Family == family);
 
-                    // FONT-ALIAS-01: When a consumer @font-face matches a bundled canonical family
-                    // (e.g. "Times New Roman" → Liberation Serif), elements lacking an explicit
-                    // font-family still default to the canonical's CSS aliases ("serif"). Without
-                    // alias EmbeddedFontInfo entries, cpToNewGidMap["serif"] is empty and the writer
-                    // throws "Font GID map missing or empty for family 'serif'". Generate alias
-                    // EmbeddedFontInfo entries that share the same bytes but subset against the
-                    // codepoints collected under each alias.
-                    if (BundledFonts.TryGetFallback(decl.Family, decl.Weight, decl.Style, out _, out string canonical))
+                    if (decl != null)
                     {
-                        foreach (string alias in BundledFonts.GetAliasesForCanonical(canonical))
+                        // @font-face path: family name is the CSS @font-face name. GlyphCollector
+                        // collects under this same name since InlineBox.FontFamily = CSS family.
+                        IReadOnlySet<int> codepoints = usedCodepoints.TryGetValue(family, out IReadOnlySet<int>? cp) ? cp : new HashSet<int>();
+                        var subsetter = new TrueTypeFontSubsetter();
+                        FontSubsetResult subsetResult = subsetter.Subset(kvp.Value, codepoints);
+
+                        embeddedFonts.Add(new EmbeddedFontInfo(
+                            decl.Family, decl.Weight, decl.Style,
+                            subsetResult.SubsetBytes, codepoints,
+                            subsetResult.OldToNewGid, subsetResult.SortedGids,
+                            subsetResult.CpToNewGid));
+
+                        // FONT-ALIAS-01: When a consumer @font-face matches a bundled canonical family
+                        // (e.g. "Times New Roman" → Liberation Serif), elements lacking an explicit
+                        // font-family still default to the canonical's CSS aliases ("serif"). Without
+                        // alias EmbeddedFontInfo entries, cpToNewGidMap["serif"] is empty and the writer
+                        // throws "Font GID map missing or empty for family 'serif'". Generate alias
+                        // EmbeddedFontInfo entries that share the same bytes but subset against the
+                        // codepoints collected under each alias.
+                        if (BundledFonts.TryGetFallback(decl.Family, decl.Weight, decl.Style, out _, out string canonical))
                         {
-                            if (string.Equals(alias, decl.Family, StringComparison.OrdinalIgnoreCase))
-                                continue; // already handled above
+                            foreach (string alias in BundledFonts.GetAliasesForCanonical(canonical))
+                            {
+                                if (string.Equals(alias, decl.Family, StringComparison.OrdinalIgnoreCase))
+                                    continue; // already handled above
 
-                            if (!usedCodepoints.TryGetValue(alias, out IReadOnlySet<int>? aliasCp) || aliasCp.Count == 0)
-                                continue; // alias not referenced by any inline box
+                                if (!usedCodepoints.TryGetValue(alias, out IReadOnlySet<int>? aliasCp) || aliasCp.Count == 0)
+                                    continue; // alias not referenced by any inline box
 
-                            var aliasSubsetter = new TrueTypeFontSubsetter();
-                            FontSubsetResult aliasSubset = aliasSubsetter.Subset(kvp.Value, aliasCp);
+                                var aliasSubsetter = new TrueTypeFontSubsetter();
+                                FontSubsetResult aliasSubset = aliasSubsetter.Subset(kvp.Value, aliasCp);
 
-                            embeddedFonts.Add(new EmbeddedFontInfo(
-                                alias, decl.Weight, decl.Style,
-                                aliasSubset.SubsetBytes, aliasCp,
-                                aliasSubset.OldToNewGid, aliasSubset.SortedGids,
-                                aliasSubset.CpToNewGid));
+                                embeddedFonts.Add(new EmbeddedFontInfo(
+                                    alias, decl.Weight, decl.Style,
+                                    aliasSubset.SubsetBytes, aliasCp,
+                                    aliasSubset.OldToNewGid, aliasSubset.SortedGids,
+                                    aliasSubset.CpToNewGid));
+                            }
                         }
                     }
-                }
-                else
-                {
-                    // No @font-face declaration. The family may be a canonical bundled font name
-                    // (e.g. "Liberation Serif") registered by FontPipeline as a fallback.
-                    // GlyphCollector collects under the CSS alias names that InlineBox uses
-                    // (e.g. "Times New Roman", "serif"), NOT under the canonical name.
-                    // For each CSS alias that was actually used (has collected codepoints), produce
-                    // a separate EmbeddedFontInfo keyed by the alias so OwnedPdfWriter's
-                    // cpToNewGidMap lookup by inline.FontFamily resolves correctly.
-                    // Bundled fonts are always embeddable — @font-face is NOT a precondition.
-                    string[] aliases = BundledFonts.GetAliasesForCanonical(family);
-                    if (aliases.Length == 0)
+                    else
                     {
-                        // Not a bundled font and no @font-face — skip (font bytes came from
-                        // fontResolver but no declaration exists to describe it; should not occur
-                        // in practice but guard defensively).
-                        continue;
-                    }
-
-                    foreach (string alias in aliases)
-                    {
-                        if (!usedCodepoints.TryGetValue(alias, out IReadOnlySet<int>? aliasCodepoints)
-                            || aliasCodepoints.Count == 0)
+                        // No @font-face declaration. The family may be a canonical bundled font name
+                        // (e.g. "Liberation Serif") registered by FontPipeline as a fallback.
+                        // GlyphCollector collects under the CSS alias names that InlineBox uses
+                        // (e.g. "Times New Roman", "serif"), NOT under the canonical name.
+                        // For each CSS alias that was actually used (has collected codepoints), produce
+                        // a separate EmbeddedFontInfo keyed by the alias so OwnedPdfWriter's
+                        // cpToNewGidMap lookup by inline.FontFamily resolves correctly.
+                        // Bundled fonts are always embeddable — @font-face is NOT a precondition.
+                        string[] aliases = BundledFonts.GetAliasesForCanonical(family);
+                        if (aliases.Length == 0)
                         {
-                            // This alias was not referenced by any inline box; skip.
+                            // Not a bundled font and no @font-face — skip (font bytes came from
+                            // fontResolver but no declaration exists to describe it; should not occur
+                            // in practice but guard defensively).
                             continue;
                         }
 
-                        var subsetter = new TrueTypeFontSubsetter();
-                        FontSubsetResult subsetResult = subsetter.Subset(kvp.Value, aliasCodepoints);
+                        foreach (string alias in aliases)
+                        {
+                            if (!usedCodepoints.TryGetValue(alias, out IReadOnlySet<int>? aliasCodepoints)
+                                || aliasCodepoints.Count == 0)
+                            {
+                                // This alias was not referenced by any inline box; skip.
+                                continue;
+                            }
 
-                        embeddedFonts.Add(new EmbeddedFontInfo(
-                            alias,
-                            Muonroi.Pdf.Abstractions.FontWeight.Normal,
-                            Muonroi.Pdf.Abstractions.FontStyle.Normal,
-                            subsetResult.SubsetBytes, aliasCodepoints,
-                            subsetResult.OldToNewGid, subsetResult.SortedGids,
-                            subsetResult.CpToNewGid));
+                            var subsetter = new TrueTypeFontSubsetter();
+                            FontSubsetResult subsetResult = subsetter.Subset(kvp.Value, aliasCodepoints);
+
+                            embeddedFonts.Add(new EmbeddedFontInfo(
+                                alias,
+                                Muonroi.Pdf.Abstractions.FontWeight.Normal,
+                                Muonroi.Pdf.Abstractions.FontStyle.Normal,
+                                subsetResult.SubsetBytes, aliasCodepoints,
+                                subsetResult.OldToNewGid, subsetResult.SortedGids,
+                                subsetResult.CpToNewGid));
+                        }
                     }
                 }
             }
         }
 
-        pass2.EmbeddedFonts = embeddedFonts;
-        pass2.Images = resolvedImages;
+        pages.EmbeddedFonts = embeddedFonts;
+        pages.Images = resolvedImages;
 
-        return pass2;
+        return pages;
+    }
+
+    private static void StampImageWatermark(PositionedPageList pages, PdfRenderOptions options,
+        PdfImageWatermark mark, IReadOnlyDictionary<string, DecodedImage> images)
+    {
+        if (!float.IsFinite(mark.WidthMm) || mark.WidthMm <= 0 || !float.IsFinite(mark.Opacity)
+            || mark.Opacity is < 0 or > 1 || string.IsNullOrWhiteSpace(mark.Source))
+            throw new PdfFormatException("WATERMARK-IMAGE", "An image source, positive width and opacity in [0,1] are required.");
+        if (!images.TryGetValue(mark.Source, out var image))
+            throw new PdfFormatException("WATERMARK-IMAGE", "The watermark image could not be resolved.");
+
+        var (width, height) = GetPageDimensions(options);
+        float zoom = PageZoom.Of(options);
+        float ratio = (float)image.Height / image.Width;
+        float w = Math.Min((float)(mark.WidthMm * Units.MmToPt), 0.9f * Math.Min(width, height / ratio));
+        float h = w * ratio;
+        var rect = new Rect((width - w) / (2 * zoom), (height - h) / (2 * zoom), w / zoom, h / zoom);
+        var box = new ReplacedBox { Src = mark.Source, Opacity = mark.Opacity };
+        foreach (var page in pages.Pages)
+            page.Elements.Insert(0, new PositionedElement { Source = box, PageIndex = page.PageIndex, Position = rect });
+    }
+
+    private void StampWatermark(PositionedPageList pages, PdfRenderOptions options, PdfWatermark mark)
+    {
+        if (!float.IsFinite(mark.FontSizePt) || mark.FontSizePt <= 0 || !float.IsFinite(mark.AngleDegrees))
+            throw new PdfFormatException("WATERMARK-FORMAT", "Use a positive font size and a finite rotation.");
+        string text = mark.Text.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        var (width, height) = GetPageDimensions(options);
+        float zoom = PageZoom.Of(options);
+        width /= zoom;
+        height /= zoom;
+        const string family = "serif";
+        float emWidth = text.Sum(c => _textMetrics.GetCharWidth(c, family, 1f, false, false));
+        double radians = mark.AngleDegrees * Math.PI / 180;
+        double cos = Math.Cos(radians), sin = Math.Sin(radians);
+        double maxSize = Math.Min(width / (Math.Abs(cos) * emWidth + Math.Abs(sin)),
+            height / (Math.Abs(sin) * emWidth + Math.Abs(cos)));
+        float size = Math.Min(mark.FontSizePt / zoom, (float)(0.9 * maxSize));
+        var label = new InlineBox
+        {
+            Text = text, FontFamily = family, FontSize = size, Color = mark.Color,
+            HasTransform = true, TransformGroup = new TransformGroup { Matrix = [cos, sin, -sin, cos, 0, 0] }
+        };
+        float lineWidth = size * emWidth;
+        var rect = new Rect((width - lineWidth) / 2, (height - size) / 2, lineWidth, size);
+        foreach (var page in pages.Pages)
+            page.Elements.Insert(0, new PositionedElement { Source = label, RenderedText = text,
+                PageIndex = page.PageIndex, Position = rect });
     }
 
     private PositionedPageList RunLayout(IStyledDocument doc, PdfRenderOptions options, int totalPages, IReadOnlyDictionary<string, DecodedImage>? resolvedImages = null, RunningContentSpec? running = null, bool allowModernLayout = false, int pageNumberOffset = 0)
@@ -311,9 +386,8 @@ internal sealed class LayoutEngine
         float rightMarginPt,
         int totalPages,
         IReadOnlyDictionary<string, DecodedImage>? resolvedImages,
-        float zoom = 1f)
+        float zoom = 1f, int pageNumber = 0)
     {
-        _ = pageHeightPt;
         if (spec is null || (!spec.HasHeader && !spec.HasFooter)) return null;
 
         float contentWidth = pageWidthPt - leftMarginPt - rightMarginPt;
@@ -334,18 +408,27 @@ internal sealed class LayoutEngine
         float xRight = leftMarginPt + 2f * colWidth;
 
         float hMax = 0f;
-        hMax = Math.Max(hMax, RenderColumnInto(rc.HeaderElements, spec.HeaderLeft, xLeft, colWidth, pageWidthPt, totalPages, resolvedImages));
-        hMax = Math.Max(hMax, RenderColumnInto(rc.HeaderElements, spec.HeaderCenter, xCenter, colWidth, pageWidthPt, totalPages, resolvedImages));
-        hMax = Math.Max(hMax, RenderColumnInto(rc.HeaderElements, spec.HeaderRight, xRight, colWidth, pageWidthPt, totalPages, resolvedImages));
+        hMax = Math.Max(hMax, RenderColumnInto(rc.HeaderElements, spec.HeaderLeft, xLeft, spec.HeaderFullWidth ? contentWidth : colWidth, pageWidthPt, totalPages, resolvedImages, pageNumber));
+        hMax = Math.Max(hMax, RenderColumnInto(rc.HeaderElements, spec.HeaderCenter, xCenter, colWidth, pageWidthPt, totalPages, resolvedImages, pageNumber));
+        hMax = Math.Max(hMax, RenderColumnInto(rc.HeaderElements, spec.HeaderRight, xRight, colWidth, pageWidthPt, totalPages, resolvedImages, pageNumber));
         // HeightMm is a physical reservation; layout runs in the zoomed virtual space.
         rc.HeaderBandPt = Math.Max(spec.HeaderHeightPt / zoom, hMax);
 
         float fMax = 0f;
-        fMax = Math.Max(fMax, RenderColumnInto(rc.FooterElements, spec.FooterLeft, xLeft, colWidth, pageWidthPt, totalPages, resolvedImages));
-        fMax = Math.Max(fMax, RenderColumnInto(rc.FooterElements, spec.FooterCenter, xCenter, colWidth, pageWidthPt, totalPages, resolvedImages));
-        fMax = Math.Max(fMax, RenderColumnInto(rc.FooterElements, spec.FooterRight, xRight, colWidth, pageWidthPt, totalPages, resolvedImages));
+        fMax = Math.Max(fMax, RenderColumnInto(rc.FooterElements, spec.FooterLeft, xLeft, spec.FooterFullWidth ? contentWidth : colWidth, pageWidthPt, totalPages, resolvedImages, pageNumber));
+        fMax = Math.Max(fMax, RenderColumnInto(rc.FooterElements, spec.FooterCenter, xCenter, colWidth, pageWidthPt, totalPages, resolvedImages, pageNumber));
+        fMax = Math.Max(fMax, RenderColumnInto(rc.FooterElements, spec.FooterRight, xRight, colWidth, pageWidthPt, totalPages, resolvedImages, pageNumber));
         rc.FooterBandPt = Math.Max(spec.FooterHeightPt / zoom, fMax);
 
+        // Reserve the maximum band for pagination. Lay out the printed value
+        // before aligning the line when page digits change across the document.
+        if (pageNumber == 0 && totalPages > 1 &&
+            rc.HeaderElements.Concat(rc.FooterElements).Any(e =>
+                e.RenderedText?.Contains("counter(page)", StringComparison.Ordinal) == true))
+        {
+            rc.ForPage = number => BuildRunningContent(spec, pageWidthPt, pageHeightPt, leftMarginPt,
+                rightMarginPt, totalPages, resolvedImages, zoom, number) ?? rc;
+        }
         return rc;
     }
 
@@ -356,7 +439,7 @@ internal sealed class LayoutEngine
         float colWidth,
         float pageWidthPt,
         int totalPages,
-        IReadOnlyDictionary<string, DecodedImage>? resolvedImages)
+        IReadOnlyDictionary<string, DecodedImage>? resolvedImages, int pageNumber)
     {
         if (colDoc is null) return 0f;
 
@@ -364,6 +447,8 @@ internal sealed class LayoutEngine
         // Flex inside @page running content degrades to block (allowModernLayout: false). Running
         // content has no flex use-case today; documented in 18-02-SUMMARY.md.
         var rootBox = _boxTreeBuilder.Build(colDoc.Root, resolvedImages, allowModernLayout: false);
+        if (pageNumber > 0)
+            ResolvePageTokens(rootBox, pageNumber, totalPages);
         var ctx = new LayoutContext
         {
             PageWidth = pageWidthPt,
@@ -390,7 +475,15 @@ internal sealed class LayoutEngine
         return height;
     }
 
-    private static (float Width, float Height) GetPageDimensions(PdfRenderOptions options)
+    private static void ResolvePageTokens(BoxNode node, int page, int total)
+    {
+        if (node is InlineBox inline)
+            inline.Text = PaginationEngine.SubstituteCounters(inline.Text, page, total);
+        foreach (var child in node.Children)
+            ResolvePageTokens(child, page, total);
+    }
+
+    internal static (float Width, float Height) GetPageDimensions(PdfRenderOptions options)
     {
         var (w, h) = PdfPageSizeDimensions.Get(options.PageSize);
         return options.Orientation == PdfOrientation.Landscape ? (h, w) : (w, h);

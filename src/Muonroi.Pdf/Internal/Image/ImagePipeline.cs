@@ -22,7 +22,8 @@ internal sealed class ImagePipeline
         IResourceResolver resolver,
         IImageDecoder decoder,
         PdfConfigs.PdfLimits limits,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? watermarkSource = null)
     {
         _ = limits; // all PdfLimits members are compile-time constants; referenced by type below
 
@@ -34,6 +35,8 @@ internal sealed class ImagePipeline
             foreach (IStyledDocument extra in extraDocs)
                 allSrcs = allSrcs.Concat(CollectImageSrcs(extra.Root));
         }
+        if (!string.IsNullOrWhiteSpace(watermarkSource))
+            allSrcs = allSrcs.Append(watermarkSource);
         IEnumerable<string> srcs = allSrcs.Distinct(StringComparer.Ordinal);
 
         foreach (string src in srcs)

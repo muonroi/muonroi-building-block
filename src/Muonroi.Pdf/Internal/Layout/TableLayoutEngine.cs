@@ -211,8 +211,9 @@ internal sealed class TableLayoutEngine
     {
         // Row sizing includes the cell's declared height. Alignment needs the
         // natural height of the content inside that row.
-        float contentHeight = MeasureCell(cell, cellWidth, context,
-            naturalHeight: rowHeight.HasValue && cell.VerticalAlign is "middle" or "bottom");
+        float contentHeight = rowHeight.HasValue && cell.VerticalAlign is not ("middle" or "bottom")
+            ? rowHeight.Value
+            : MeasureCell(cell, cellWidth, context, naturalHeight: rowHeight.HasValue);
         float cellHeight = rowHeight ?? contentHeight;
         float vAlignOffset = cell.VerticalAlign switch
         {

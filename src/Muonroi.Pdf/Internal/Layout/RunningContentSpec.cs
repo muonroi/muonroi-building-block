@@ -10,6 +10,8 @@ namespace Muonroi.Pdf.Internal.Layout;
 /// </summary>
 internal sealed class RunningContentSpec
 {
+    public bool HeaderFullWidth { get; init; }
+    public bool FooterFullWidth { get; init; }
     public IStyledDocument? HeaderLeft { get; init; }
     public IStyledDocument? HeaderCenter { get; init; }
     public IStyledDocument? HeaderRight { get; init; }
@@ -45,6 +47,7 @@ internal sealed class RunningContentSpec
 /// </summary>
 internal sealed class RenderedRunningContent
 {
+    public Func<int, RenderedRunningContent>? ForPage { get; set; }
     public List<PositionedElement> HeaderElements { get; } = new();
     public List<PositionedElement> FooterElements { get; } = new();
 

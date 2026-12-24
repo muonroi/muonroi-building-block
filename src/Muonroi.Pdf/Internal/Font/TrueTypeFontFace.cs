@@ -13,6 +13,7 @@ internal sealed class TrueTypeFontFace
     private readonly CmapFormat4? _cmap4;
     private readonly CmapFormat12? _cmap12;
 
+    internal ReadOnlyMemory<byte> Bytes => _fontBytes;
     internal string FamilyName { get; }
     internal bool IsBold { get; }
     internal bool IsItalic { get; }

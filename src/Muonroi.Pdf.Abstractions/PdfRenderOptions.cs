@@ -33,6 +33,18 @@ public sealed record PdfRenderOptions
     /// <summary>Optional running footer.</summary>
     public PdfHeaderFooter? Footer { get; init; }
 
+    /// <summary>Optional plain-text watermark behind the content on every printed page.</summary>
+    public PdfWatermark? Watermark { get; init; }
+
+    /// <summary>Optional centered image behind the content, resolved through the normal image pipeline.</summary>
+    public PdfImageWatermark? ImageWatermark { get; init; }
+
+    /// <summary>Include page and element warnings in the render result. No field values are recorded.</summary>
+    public bool EnablePrintDiagnostics { get; init; }
+
+    /// <summary>Embed distinct available font variants before falling back to synthetic styling.</summary>
+    public bool PreferNativeFontStyles { get; init; }
+
     /// <summary>Source HTML encoding. Default UTF-8.</summary>
     public string DefaultEncoding { get; init; } = "utf-8";
 
@@ -99,3 +111,16 @@ public sealed record PdfRenderOptions
     /// </summary>
     public IReadOnlyList<PdfFormField>? FormFields { get; init; }
 }
+
+/// <summary>A single centered line of plain text on every page, scaled down to fit.</summary>
+/// <param name="Text">The watermark label.</param>
+/// <param name="FontSizePt">Maximum physical type size in points.</param>
+/// <param name="AngleDegrees">Clockwise rotation in degrees.</param>
+/// <param name="Color">CSS color for the watermark text.</param>
+public sealed record PdfWatermark(string Text, float FontSizePt = 54f, float AngleDegrees = -35f, string Color = "#d5d9de");
+
+/// <summary>A centered image with preserved aspect ratio on each page.</summary>
+/// <param name="Source">Image data URI or a resource URI accepted by the configured resolver.</param>
+/// <param name="WidthMm">Maximum printed width in millimetres.</param>
+/// <param name="Opacity">Opacity from zero (transparent) to one (opaque).</param>
+public sealed record PdfImageWatermark(string Source, float WidthMm = 70f, float Opacity = 0.15f);

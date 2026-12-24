@@ -17,15 +17,62 @@ On the revised forms the current engine averaged 36,905 bytes, compared with 41,
 
 The offline sweep substituted test values for template variables, valid PNGs for image slots and local placeholders for external resources. The paired size comparison predates a correction to the link placeholder. No private templates or filled examples belong in the repository.
 
-## Next milestones
+## Delivered print capabilities
 
-| Priority | Capability | Acceptance evidence |
-| --- | --- | --- |
-| 1 | Repeated content and watermarks | Use the existing running footer for counters. Support a page-relative watermark independently of body flow. Verify one occurrence per intended page on portrait and landscape, including pages with repeated table headers. Preserve default CSS policy. |
-| 2 | Print diagnostics | Report clipped content, missing images, unavailable glyphs and overlapping labels with page and element location. Check against deliberately broken and clean synthetic fixtures. Avoid including field values in logs. |
-| 3 | Long business documents | Exercise multi-page rows, row spans, repeated group headers, long unbroken values and signature blocks. Check row order, totals, counter alignment at pages 9 and 10, and no duplicate or missing rows. |
-| 4 | Typography | Select available native weight and style variants before synthetic styling. Check Vietnamese marks, missing glyph fallback, width measurement and small labels with both embedded and caller-provided fonts. |
-| 5 | Throughput and resource use | Extend the existing BenchmarkDotNet fixtures with representative short forms and long reports. Record cold start, warm median and p95 latency, allocations, peak working set, throughput and errors at 1, 4 and 8 concurrent callers. Compare equivalent workloads on the same host. |
+| Capability | Verification |
+| --- | --- |
+| Repeated content | Full-width HTML headers and footers, page counters measured using the printed digits, and independent text and image watermarks. Single and merged 10-page documents align page 9 to the same edge as the literal 9/10. |
+| Diagnostics | Opt-in warnings identify missing images and glyphs, page overflow and overlapping text by page and element. Tests exercise clean documents and deliberate defects. |
+| Long reports | Tests check 105 ordered rows with a repeated header and final signatures, 84 grouped rows with row spans, and a 2,940-character wrapped value on A5. |
+| Typography | Opt-in native face embedding for available weights and styles. Tests cover four bundled faces, a missing bold face, and regular and bold Vietnamese text with a per-call resolver in single and merged documents. |
+| Performance | Documents without page counters reuse their first layout. Top-aligned cells reuse known row heights. The 160-row, four-caller workload went from 22,380,499 to 14,344,428 managed bytes per request and 196.3 to 117.3 ms p95. |
+
+See [integration tests](../../tests/Muonroi.Pdf.Tests/Service/PrintQualityTests.cs). The explicit image resolver fixture previously embedded zero images. It now embeds the exact 4×4 RGB pixels returned by the resolver and matches the intrinsic data URI fixture byte for byte. This changes the output for callers who previously supplied an ignored resolver. Default CSS policy still rejects fixed positioning.
+
+```csharp
+var options = new PdfRenderOptions
+{
+    Footer = new PdfHeaderFooter(HeightMm: 12)
+    {
+        FullWidthHtml = "<div style='text-align:right'>Page counter(page)/counter(pages)</div>"
+    },
+    Watermark = new PdfWatermark("DRAFT"),
+    EnablePrintDiagnostics = true,
+    PreferNativeFontStyles = true
+};
+var result = await service.RenderAsync(html, output, options);
+var warnings = result.Diagnostics.Where(d => d.RuleId.StartsWith("print.", StringComparison.Ordinal));
+```
+
+For a logo, set `ImageWatermark = new PdfImageWatermark(logoDataUri, WidthMm: 70, Opacity: 0.15f)`. The image keeps its aspect ratio. An unresolved watermark fails the render. Ordinary missing images can be reported through `print.missing-image`. Choose either a full-width fragment or the three columns per band. Native styles can enlarge PDFs by embedding more subsets. Print checks use element rectangles, skip transformed text for overlap and bounds checks, and cannot establish visual fidelity, reading order or contrast. A missing-glyph warning calls for appropriate font coverage.
+
+### Offline template verification
+
+With modern layout enabled, two forms were moved from fixed CSS to page bands and a centered logo. An initial sweep then produced 268 PDFs and flagged 63 inputs. Template revisions included replacing floated headers with fixed-layout tables, grouping labels with values, removing duplicate body padding, supplying local logo slots and using printable alternatives for unavailable symbols. The final 268 synthetic renders retained all 308 pages with zero warnings in the four print categories. Poppler found no extracted word outside the paper by more than 0.5pt. The sweep used A4 landscape except for one portrait form. Template loops, remote asset availability, production data lengths and visual approval remain separate checks.
+
+## Docker measurements
+
+Both runs used identical synthetic Vietnamese HTML and A4 portrait with 10 mm margins. Each configuration ran in a fresh Linux amd64 container with four CPUs, 1 GiB memory, no swap beyond that limit and no network. The .NET 8 runtime image included fontconfig, Liberation fonts, libXrender and libXext for the reference engine. The reference used DinkToPdf 1.0.8 with one synchronized converter, intelligent shrinking enabled, JavaScript disabled and zero JS delay. Concurrent calls queue for that converter. Multiple native processes were outside this comparison.
+
+| Rows | Callers | Muonroi docs/s | Dink docs/s | Muonroi p95 ms | Dink p95 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 1 | 248.7 | 117.2 | 5.8 | 10.3 |
+| 8 | 4 | 867.8 | 116.5 | 7.3 | 39.0 |
+| 8 | 8 | 974.6 | 116.6 | 11.8 | 73.3 |
+| 160 | 1 | 35.6 | 26.0 | 59.5 | 45.8 |
+| 160 | 4 | 47.6 | 25.2 | 117.3 | 187.5 |
+| 160 | 8 | 44.1 | 29.1 | 219.3 | 294.7 |
+
+Each run timed the first render after setup, warmed up five more times, then measured 80 requests. All 960 measured calls succeeded. Poppler verified ordered item and lot IDs and Vietnamese port names in the 12 first-render samples. Both short samples occupy one page. The long samples occupy five and four pages respectively. Muonroi recorded higher throughput in all six configurations. The single-caller long-report p95 favored Dink. Peak process memory was higher for Muonroi in all six configurations. At four callers on long reports it was 118.4 MiB versus 74.5 MiB. Managed allocation excludes native allocations. Results represent one run per configuration on this host.
+
+[Raw results](../../benchmarks/Muonroi.Pdf.Benchmarks/print-results.csv) include first render, median, p95, CPU time, managed allocations, peak working set and sample sizes. To repeat the Muonroi workload from the repository root in PowerShell with Docker running, use the following commands. The default runtime image is sufficient for Muonroi. Pass `-Image` for a prebuilt shared comparison image. An external reference runner can reuse [PrintWorkload.cs](../../benchmarks/Muonroi.Pdf.Benchmarks/PrintWorkload.cs) with its own render delegate and `-Assembly`.
+
+```powershell
+$bench = "benchmarks/Muonroi.Pdf.Benchmarks"
+$out = Join-Path $env:TEMP "muonroi-print"
+dotnet publish $bench -c Release -o "$out/app"
+& "$bench/measure.ps1" -PublishDirectory "$out/app" -OutputDirectory "$out/results"
+```
 
 ## Release checks
 

@@ -84,7 +84,7 @@ internal sealed class MPdfService(
             var layout = new LayoutEngine();
             IPositionedPageList pages = await layout.LayoutAsync(
                 styled, options, _configs.Limits, _configs.Policy.AllowModernLayout,
-                _fontResolver, _resourceResolver, _imageDecoder, cts.Token, running,
+                options.FontResolver ?? _fontResolver, options.ResourceResolver ?? _resourceResolver, _imageDecoder, cts.Token, running,
                 FormFieldCodepoints(options))
                 .ConfigureAwait(false);
 
@@ -106,7 +106,7 @@ internal sealed class MPdfService(
             activity?.SetStatus(ActivityStatusCode.Ok);
 
             return new PdfRenderResult(
-                pageCount, byteCount, sw.Elapsed, string.Empty, _cssPolicy.Id, policy.Violations);
+                pageCount, byteCount, sw.Elapsed, string.Empty, _cssPolicy.Id, PrintDiagnostics.Collect(options, pages, policy.Violations));
         }
         catch (OperationCanceledException)
         {
@@ -137,6 +137,13 @@ internal sealed class MPdfService(
         PdfHeaderFooter? header = options.Header;
         PdfHeaderFooter? footer = options.Footer;
 
+        foreach (var band in new[] { header, footer })
+        {
+            if (band?.FullWidthHtml is not null &&
+                (band.LeftHtml is not null || band.CenterHtml is not null || band.RightHtml is not null))
+                throw new PdfFormatException("BAND-COLUMNS", "Full-width content cannot be combined with individual columns.");
+        }
+
         // API wins per band: CSS margin boxes only fill a band the API left null.
         bool topFromCss = header is null && (pageRule?.HasTopMarginBoxes ?? false);
         bool bottomFromCss = footer is null && (pageRule?.HasBottomMarginBoxes ?? false);
@@ -159,15 +166,17 @@ internal sealed class MPdfService(
             return await _cascadeEngine.CascadeAsync(parsed, null, ct).ConfigureAwait(false);
         }
 
-        string? headerLeft = header?.LeftHtml ?? (topFromCss ? pageRule?.TopLeftHtml : null);
+        string? headerLeft = header?.FullWidthHtml ?? header?.LeftHtml ?? (topFromCss ? pageRule?.TopLeftHtml : null);
         string? headerCenter = header?.CenterHtml ?? (topFromCss ? pageRule?.TopCenterHtml : null);
         string? headerRight = header?.RightHtml ?? (topFromCss ? pageRule?.TopRightHtml : null);
-        string? footerLeft = footer?.LeftHtml ?? (bottomFromCss ? pageRule?.BottomLeftHtml : null);
+        string? footerLeft = footer?.FullWidthHtml ?? footer?.LeftHtml ?? (bottomFromCss ? pageRule?.BottomLeftHtml : null);
         string? footerCenter = footer?.CenterHtml ?? (bottomFromCss ? pageRule?.BottomCenterHtml : null);
         string? footerRight = footer?.RightHtml ?? (bottomFromCss ? pageRule?.BottomRightHtml : null);
 
         return new RunningContentSpec
         {
+            HeaderFullWidth = header?.FullWidthHtml is not null,
+            FooterFullWidth = footer?.FullWidthHtml is not null,
             HeaderLeft = hasHeader ? await ColumnAsync(headerLeft, "left").ConfigureAwait(false) : null,
             HeaderCenter = hasHeader ? await ColumnAsync(headerCenter, "center").ConfigureAwait(false) : null,
             HeaderRight = hasHeader ? await ColumnAsync(headerRight, "right").ConfigureAwait(false) : null,
@@ -355,7 +364,7 @@ internal sealed class MPdfService(
         activity?.SetStatus(ActivityStatusCode.Ok);
 
         return new PdfRenderResult(
-            allPages.PageCount, byteCount, totalElapsed, string.Empty, _cssPolicy.Id, diagnostics);
+            allPages.PageCount, byteCount, totalElapsed, string.Empty, _cssPolicy.Id, PrintDiagnostics.Collect(options, allPages, diagnostics));
     }
 
     private Task<IPositionedPageList> LayoutFragmentAsync(
@@ -368,7 +377,7 @@ internal sealed class MPdfService(
         CancellationToken ct) =>
         new LayoutEngine().LayoutAsync(
             styled, options, _configs.Limits, _configs.Policy.AllowModernLayout,
-            _fontResolver, _resourceResolver, _imageDecoder, ct, running,
+            options.FontResolver ?? _fontResolver, options.ResourceResolver ?? _resourceResolver, _imageDecoder, ct, running,
             additionalCodepoints, pageNumberOffset, totalPagesOverride);
 
     private static HashSet<int> UnionCodepoints(IEnumerable<IPositionedPageList> layouts)
@@ -409,7 +418,7 @@ internal sealed class MPdfService(
     {
         static bool Has(string? s) => s is not null && s.Contains("counter(", StringComparison.Ordinal);
         static bool BandHas(PdfHeaderFooter? hf) =>
-            hf is not null && (Has(hf.LeftHtml) || Has(hf.CenterHtml) || Has(hf.RightHtml));
+            hf is not null && (Has(hf.FullWidthHtml) || Has(hf.LeftHtml) || Has(hf.CenterHtml) || Has(hf.RightHtml));
 
         return BandHas(options.Header) || BandHas(options.Footer) || htmlPages.Any(Has);
     }

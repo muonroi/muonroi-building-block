@@ -357,6 +357,7 @@ internal sealed class PaginationEngine
                 if (string.IsNullOrEmpty(inlineBox.Text)) continue;
                 if (!inlineBox.Text.Contains("counter(", StringComparison.Ordinal)) continue;
 
+                result.HasPageCounters = true;
                 inlineBox.Text = SubstituteCounters(inlineBox.Text, oneBased, totalPages) ?? inlineBox.Text;
                 if (el.RenderedText is not null)
                     el.RenderedText = SubstituteCounters(el.RenderedText, oneBased, totalPages);
@@ -376,6 +377,8 @@ internal sealed class PaginationEngine
     {
         if (running is null || (!running.HasHeader && !running.HasFooter)) return;
 
+        result.HasPageCounters |= running.HeaderElements.Concat(running.FooterElements).Any(el =>
+            el.Source is InlineBox box && box.Text?.Contains("counter(", StringComparison.Ordinal) == true);
         float lineX = running.ContentLeftPt;
         float lineW = running.ContentWidthPt > 0f ? running.ContentWidthPt : pageWidth;
 
@@ -384,8 +387,10 @@ internal sealed class PaginationEngine
             var page = result.Pages[p];
             int oneBased = pageNumberOffset + p + 1;
 
+            var band = running.ForPage?.Invoke(oneBased) ?? running;
+
             // Header band at top: Y stays band-local (band starts at page top, Y=0).
-            foreach (var el in running.HeaderElements)
+            foreach (var el in band.HeaderElements)
                 page.Elements.Add(CloneStamped(el, el.Position.Y, oneBased, totalPages, p));
 
             if (running.HeaderShowLine && running.HeaderBandPt > 0f)
@@ -393,7 +398,7 @@ internal sealed class PaginationEngine
 
             // Footer band at bottom: translate band-local Y into [pageHeight − footerBandPt, pageHeight].
             float footerTop = pageHeight - running.FooterBandPt;
-            foreach (var el in running.FooterElements)
+            foreach (var el in band.FooterElements)
                 page.Elements.Add(CloneStamped(el, footerTop + el.Position.Y, oneBased, totalPages, p));
 
             if (running.FooterShowLine && running.FooterBandPt > 0f)
