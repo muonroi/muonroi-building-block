@@ -805,7 +805,27 @@ public sealed class SecurityOwnerBaselineTelemetry
 
     /// <summary>Gets or sets the diagnostic explanation when <see cref="FlowCoverageStatus"/> is <c>InsufficientOwnerCoverage</c>.</summary>
     public string? FlowCoverageInsufficientReason { get; set; }
+
+    /// <summary>Gets or sets proven successful <c>AuthorizedOwner</c> baseline request samples keyed by <c>EndpointId</c>.</summary>
+    public Dictionary<string, SecuritySuccessfulOwnerBaselineSample> SuccessfulOwnerBaselines { get; set; } =
+        new(StringComparer.OrdinalIgnoreCase);
 }
+
+/// <summary>
+/// Captures a proven successful <c>AuthorizedOwner</c> baseline HTTP probe (resolved URI, entity identifier,
+/// request JSON payload, and 2xx status code) so downstream simulation chains can reuse valid payloads and IDs.
+/// </summary>
+/// <param name="EndpointId">Canonical endpoint identifier (for example <c>PUT /api/v1/mdm/ports/{code}</c>).</param>
+/// <param name="ResolvedUri">Materialized relative URI that succeeded during owner baseline probing.</param>
+/// <param name="EntityId">Optional entity identifier resolved or targeted during the successful owner baseline probe.</param>
+/// <param name="RequestBodyJson">Optional JSON request payload that succeeded during the owner baseline probe.</param>
+/// <param name="StatusCode">Observed HTTP 2xx status code returned to <c>AuthorizedOwner</c>.</param>
+public sealed record SecuritySuccessfulOwnerBaselineSample(
+    string EndpointId,
+    string ResolvedUri,
+    string? EntityId,
+    string? RequestBodyJson,
+    int StatusCode);
 
 /// <summary>
 /// Structured execution and observability record for a non-HTTP surface (gRPC method, Kafka/Event consumer,

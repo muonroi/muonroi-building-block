@@ -416,7 +416,7 @@ public static class FlowBenchmarkVariantGenerator
         // Axis 25 (Y4 NODASHNOTE) — Reject '-' in POST /internal/notes Title (~15% of seeds).
         bool rejectDashInNoteTitle = rng.NextInt(100) < 15;
 
-        // Axis 26 (Y4/Z6/A5/B1-B3/C1-C3/D1 NOIDLIST + PAGELIST/TRUNCLIST + SystemRows/TenantKey/TwoArrays/Nested/ValueObject/NestedNoId/FlatRef/SharedRowsLast + KindsList/MetadataList/BigTable) —
+        // Axis 26 (Y4/Z6/A5/B1-B3/C1-C3/D1/H1/H9 NOIDLIST + PAGELIST/TRUNCLIST + SystemRows/TenantKey/TwoArrays/Nested/ValueObject/NestedNoId/FlatRef/SharedRowsLast + KindsList/MetadataList/BigTable + CatalogSafe/ChildTableLeaky/ChildTableSafe) —
         // "LettersOnlyLeaky", "MaskedLeaky", "NoTenantRowsSafe", and "NestedLeakyNoSeededOwn" remain holdout modes.
         int bannersListRoll = rng.NextInt(100);
         string bannersListMode = bannersListRoll switch
@@ -426,24 +426,27 @@ public static class FlowBenchmarkVariantGenerator
             < 29 => "NoIdLeaky",
             < 33 => "PagedSafe",
             < 37 => "PagedLeaky",
-            < 41 => "TruncatedSafe",
-            < 45 => "TruncatedLeaky",
-            < 49 => "SystemRowsSafe",
-            < 53 => "SystemRowsLeaky",
-            < 57 => "TenantKeySafe",
-            < 61 => "TenantKeyLeaky",
-            < 65 => "TwoArraysSafe",
-            < 69 => "TwoArraysLeaky",
-            < 73 => "NestedSafe",
-            < 77 => "NestedLeaky",
-            < 80 => "ValueObjectSafe",
-            < 83 => "NestedNoIdLeaky",
-            < 86 => "FlatRefLeaky",
-            < 89 => "SharedRowsLastNullSafe",
-            < 91 => "SharedRowsLastSysSafe",
-            < 94 => "KindsListSafe",
-            < 97 => "MetadataListSafe",
-            _ => "BigTableSafe"
+            < 40 => "TruncatedSafe",
+            < 43 => "TruncatedLeaky",
+            < 46 => "SystemRowsSafe",
+            < 49 => "SystemRowsLeaky",
+            < 52 => "TenantKeySafe",
+            < 55 => "TenantKeyLeaky",
+            < 58 => "TwoArraysSafe",
+            < 61 => "TwoArraysLeaky",
+            < 64 => "NestedSafe",
+            < 67 => "NestedLeaky",
+            < 70 => "ValueObjectSafe",
+            < 73 => "NestedNoIdLeaky",
+            < 76 => "FlatRefLeaky",
+            < 79 => "SharedRowsLastNullSafe",
+            < 82 => "SharedRowsLastSysSafe",
+            < 85 => "KindsListSafe",
+            < 88 => "MetadataListSafe",
+            < 91 => "BigTableSafe",
+            < 94 => "CatalogSafe",
+            < 97 => "ChildTableLeaky",
+            _ => "ChildTableSafe"
         };
 
         FlowBenchmarkVariantProfile profile = new()
@@ -832,7 +835,8 @@ public static class FlowBenchmarkVariantGenerator
             || string.Equals(bannersListMode, "NestedLeaky", StringComparison.OrdinalIgnoreCase)
             || string.Equals(bannersListMode, "NestedLeakyNoSeededOwn", StringComparison.OrdinalIgnoreCase)
             || string.Equals(bannersListMode, "NestedNoIdLeaky", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(bannersListMode, "FlatRefLeaky", StringComparison.OrdinalIgnoreCase);
+            || string.Equals(bannersListMode, "FlatRefLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "ChildTableLeaky", StringComparison.OrdinalIgnoreCase);
 
         List<string> tierAListTransforms = [.. commonReadTransforms, $"BannersListMode={bannersListMode}"];
         if (p.SeedIdenticalCrossTenantBanners)

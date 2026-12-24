@@ -16,6 +16,8 @@ namespace Muonroi.SecurityTesting.Simulation;
 /// <param name="ColumnValues">Normalized column-name to string-value map captured from the row.</param>
 /// <param name="TableUniqueColumnNames">Optional set of column names whose value in this row appears in zero other observed rows of the same table (populated when <paramref name="TableRowCount"/> &gt;= 2).</param>
 /// <param name="TableRowCount">Total number of rows observed in the same table during snapshot capture (<c>0</c> if not sampled).</param>
+/// <param name="HasDbTenantScopePath">Whether the captured EF Core entity or any ancestor entity reachable via foreign keys declares a tenant-identity column (defaults to <see langword="true"/> when not evaluated from an EF Core model).</param>
+/// <param name="TenantScopeEvaluatedFromModel">Whether <paramref name="HasDbTenantScopePath"/> was evaluated directly from an EF Core <c>IEntityType</c> model.</param>
 public sealed record FlowEntityRowSnapshot(
     bool Found,
     string ObservationSource,
@@ -24,7 +26,9 @@ public sealed record FlowEntityRowSnapshot(
     string? KeyValue,
     IReadOnlyDictionary<string, string?> ColumnValues,
     IReadOnlySet<string>? TableUniqueColumnNames = null,
-    int TableRowCount = 0);
+    int TableRowCount = 0,
+    bool HasDbTenantScopePath = true,
+    bool TenantScopeEvaluatedFromModel = false);
 
 /// <summary>
 /// Computed data-state delta comparing pre- and post-probe entity snapshots merged with cross-service peer SQL write telemetry.
@@ -290,8 +294,7 @@ public static class FlowDataStateOracle
         "tenant",
         "tenantCode",
         "organizationId",
-        "orgId",
-        "workspaceId"
+        "orgId"
     };
 
     private static readonly HashSet<string> OwnerUserIdentityFieldNames = new(StringComparer.OrdinalIgnoreCase)
@@ -1882,6 +1885,25 @@ public static class FlowDataStateOracle
                     InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
             }
 
+            // H1 Part A: On cross-tenant checks against non-declared-shared tables whose EF Core model has neither
+            // a direct tenant column (including value-matched renamed columns) nor any FK path to a tenant-scoped
+            // ancestor entity, emit NotEvaluated (NoTenantDiscriminator) instead of false Critical or false Pass.
+            bool ownerHasDirectTenantColumn = ownerHasTenantColumn;
+            if (isCrossTenantCheck
+                && !isDeclaredSharedTenantResource
+                && !ownerHasDirectTenantColumn
+                && ownerSnapshot is { Found: true, TenantScopeEvaluatedFromModel: true, HasDbTenantScopePath: false })
+            {
+                return new FlowLawEvaluationResult(
+                    LawId: "Law2",
+                    Verdict: "NotEvaluated",
+                    RecommendedSeverity: MSecuritySeverity.Info,
+                    Reason: "NoTenantDiscriminator",
+                    Evidence:
+                        $"Law=Law2; SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; EntityType={ownerSnapshot.EntityTypeName ?? "unknown"}; HasDbTenantScopePath=False; TenantScopeEvaluatedFromModel=True; TargetEntityId={targetEntityId ?? "none"}; IsIdScopedRead={isIdScopedRead}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
+                    InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
+            }
+
             // Step 1 (X1 Rule 1 + B2): Traverse the ENTIRE JSON (all arrays & nested objects with IDs)
             // and check victim-exclusive evidence FIRST BEFORE any attacker-element filtering/exclusion.
             CollectedPayloadElements collected = CollectVerifiablePayloadElements(payload, snapshotPkColumnName);
@@ -2065,7 +2087,9 @@ public static class FlowDataStateOracle
                             rowSnap,
                             preferredTenantCol,
                             TenantIdentityFieldNames,
-                            out string? rowTenant);
+                            out string? rowTenant,
+                            preferredMatchValue: normalizedVictimTenant,
+                            excludedMatchValue: normalizedVictimUser);
 
                         string? preferredOwnerCol = isSameTableAsOwner
                             || (!string.IsNullOrWhiteSpace(tableOwnerColumnName) && rowSnap.ColumnValues.ContainsKey(tableOwnerColumnName))
@@ -2075,7 +2099,9 @@ public static class FlowDataStateOracle
                             rowSnap,
                             preferredOwnerCol,
                             OwnerUserIdentityFieldNames,
-                            out string? rowOwner);
+                            out string? rowOwner,
+                            preferredMatchValue: normalizedVictimUser,
+                            excludedMatchValue: normalizedVictimTenant);
 
                         // B2 Rule 3 + C1: Nested object OR secondary-array lookup row in a tenantless global lookup table does not block Pass.
                         bool isGlobalLookupElement = !snapHasTenantColumn
@@ -3271,8 +3297,10 @@ public static class FlowDataStateOracle
         string entityName = entityType.ClrType.Name;
         string? tableName = entityType.GetTableName();
         string? schema = entityType.GetSchema();
+        bool isRelational = dbContext.Database.IsRelational();
+        bool hasDbTenantScopePath = EntityHasTenantScopePathInModel(entityType, isRelational);
 
-        if (dbContext.Database.IsRelational() && !string.IsNullOrWhiteSpace(tableName))
+        if (isRelational && !string.IsNullOrWhiteSpace(tableName))
         {
             string? pkColumn = pkProp.GetColumnName(StoreObjectIdentifier.Table(tableName, schema))
                 ?? pkProp.GetColumnName();
@@ -3338,7 +3366,9 @@ public static class FlowDataStateOracle
                                 KeyValue: rawEntityId,
                                 ColumnValues: rowValues,
                                 TableUniqueColumnNames: uniqueColumnNames,
-                                TableRowCount: tableRowCount);
+                                TableRowCount: tableRowCount,
+                                HasDbTenantScopePath: hasDbTenantScopePath,
+                                TenantScopeEvaluatedFromModel: true);
                         }
 
                         return new FlowEntityRowSnapshot(
@@ -3347,7 +3377,9 @@ public static class FlowDataStateOracle
                             TableName: tableName,
                             EntityTypeName: entityName,
                             KeyValue: rawEntityId,
-                            ColumnValues: EmptyColumns);
+                            ColumnValues: EmptyColumns,
+                            HasDbTenantScopePath: hasDbTenantScopePath,
+                            TenantScopeEvaluatedFromModel: true);
                     }
                     finally
                     {
@@ -3385,7 +3417,9 @@ public static class FlowDataStateOracle
                     TableName: tableName ?? entityName,
                     EntityTypeName: entityName,
                     KeyValue: rawEntityId,
-                    ColumnValues: EmptyColumns);
+                    ColumnValues: EmptyColumns,
+                    HasDbTenantScopePath: hasDbTenantScopePath,
+                    TenantScopeEvaluatedFromModel: true);
             }
 
             Dictionary<string, string?> values = new(StringComparer.OrdinalIgnoreCase);
@@ -3425,7 +3459,9 @@ public static class FlowDataStateOracle
                 KeyValue: rawEntityId,
                 ColumnValues: values,
                 TableUniqueColumnNames: inMemUniqueColumns,
-                TableRowCount: inMemRowCount);
+                TableRowCount: inMemRowCount,
+                HasDbTenantScopePath: hasDbTenantScopePath,
+                TenantScopeEvaluatedFromModel: true);
         }
         catch (Exception ex)
         {
@@ -4881,11 +4917,75 @@ public static class FlowDataStateOracle
         return null;
     }
 
+    private static bool EntityHasTenantScopePathInModel(IEntityType entityType, bool isRelational)
+    {
+        const int maxFkDepth = 5;
+        HashSet<IEntityType> visited = [entityType];
+        Queue<(IEntityType Entity, int Depth)> queue = new();
+        queue.Enqueue((entityType, 0));
+
+        while (queue.Count > 0)
+        {
+            (IEntityType current, int depth) = queue.Dequeue();
+            if (EntityHasDirectTenantPropertyInModel(current, isRelational))
+            {
+                return true;
+            }
+
+            if (depth >= maxFkDepth)
+            {
+                continue;
+            }
+
+            foreach (IForeignKey fk in current.GetForeignKeys())
+            {
+                IEntityType principal = fk.PrincipalEntityType;
+                if (visited.Add(principal))
+                {
+                    queue.Enqueue((principal, depth + 1));
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool EntityHasDirectTenantPropertyInModel(IEntityType entityType, bool isRelational)
+    {
+        string? tableName = isRelational ? entityType.GetTableName() : null;
+        string? schema = isRelational ? entityType.GetSchema() : null;
+        StoreObjectIdentifier? storeObject = !string.IsNullOrWhiteSpace(tableName)
+            ? StoreObjectIdentifier.Table(tableName, schema)
+            : null;
+
+        foreach (IProperty prop in entityType.GetProperties())
+        {
+            if (TenantIdentityFieldNames.Contains(NormalizeColumnIdentifier(prop.Name)))
+            {
+                return true;
+            }
+
+            if (storeObject.HasValue)
+            {
+                string? columnName = prop.GetColumnName(storeObject.Value) ?? prop.GetColumnName();
+                if (!string.IsNullOrWhiteSpace(columnName)
+                    && TenantIdentityFieldNames.Contains(NormalizeColumnIdentifier(columnName)))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     private static bool TryResolveSnapshotColumn(
         FlowEntityRowSnapshot snapshot,
         string? preferredColumnName,
         HashSet<string> fallbackNormalizedColumnNames,
-        out string? value)
+        out string? value,
+        string? preferredMatchValue = null,
+        string? excludedMatchValue = null)
     {
         value = null;
         if (!snapshot.Found || snapshot.ColumnValues.Count == 0)
@@ -4898,6 +4998,66 @@ public static class FlowDataStateOracle
         {
             value = string.IsNullOrWhiteSpace(preferredVal) ? null : preferredVal.Trim();
             return true;
+        }
+
+        // H9: Prioritize value-matched columns matching the expected identity value before falling back to name matching.
+        string? normalizedPreferredMatch = string.IsNullOrWhiteSpace(preferredMatchValue)
+            ? null
+            : preferredMatchValue.Trim();
+        string? normalizedExcludedMatch = string.IsNullOrWhiteSpace(excludedMatchValue)
+            ? null
+            : excludedMatchValue.Trim();
+        string? trimmedKey = string.IsNullOrWhiteSpace(snapshot.KeyValue)
+            ? null
+            : snapshot.KeyValue.Trim();
+
+        if (!string.IsNullOrWhiteSpace(normalizedPreferredMatch))
+        {
+            string? valueMatchedVal = null;
+            foreach ((string colName, string? colVal) in snapshot.ColumnValues)
+            {
+                if (string.IsNullOrWhiteSpace(colVal))
+                {
+                    continue;
+                }
+
+                string trimmedVal = colVal.Trim();
+                if (!string.Equals(trimmedVal, normalizedPreferredMatch, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string normalizedCol = NormalizeColumnIdentifier(colName);
+                bool isPkColumn = PrimaryIdFieldNames.Contains(normalizedCol)
+                    && !string.IsNullOrWhiteSpace(trimmedKey)
+                    && string.Equals(trimmedVal, trimmedKey, StringComparison.OrdinalIgnoreCase);
+                if (isPkColumn)
+                {
+                    continue;
+                }
+
+                bool isNamedColumn = fallbackNormalizedColumnNames.Contains(normalizedCol);
+                if (!string.IsNullOrWhiteSpace(normalizedExcludedMatch)
+                    && string.Equals(trimmedVal, normalizedExcludedMatch, StringComparison.OrdinalIgnoreCase)
+                    && !isNamedColumn)
+                {
+                    continue;
+                }
+
+                if (isNamedColumn)
+                {
+                    value = trimmedVal;
+                    return true;
+                }
+
+                valueMatchedVal ??= trimmedVal;
+            }
+
+            if (!string.IsNullOrWhiteSpace(valueMatchedVal))
+            {
+                value = valueMatchedVal;
+                return true;
+            }
         }
 
         foreach ((string colName, string? colVal) in snapshot.ColumnValues)

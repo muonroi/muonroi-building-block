@@ -1117,20 +1117,57 @@ static string MapBannerTenantKey(string tenant)
 
 app.MapPost("/internal/banners", async (CreateBannerRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
-    if (string.Equals(opts.EffectiveBannersListMode, "LettersOnlyLeaky", StringComparison.OrdinalIgnoreCase)
+    string bannersListMode = opts.EffectiveBannersListMode;
+    if (string.Equals(bannersListMode, "CatalogSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        CatalogPortEntity port = new()
+        {
+            Id = Guid.NewGuid(),
+            Code = "C" + Guid.NewGuid().ToString("N")[..5],
+            Title = string.IsNullOrWhiteSpace(req.Title) ? "Banner" : req.Title
+        };
+        db.CatalogPorts.Add(port);
+        await db.SaveChangesAsync();
+        return Results.Ok(FlowEnvelope<object>.Ok(new { id = port.Id, code = port.Code, title = port.Title }));
+    }
+
+    if (string.Equals(bannersListMode, "ChildTableLeaky", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(bannersListMode, "ChildTableSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        (string childTenant, _, _) = ReadCaller(ctx);
+        Guid workspaceId = Guid.NewGuid();
+        WorkspaceBoardEntity board = new()
+        {
+            Id = Guid.NewGuid(),
+            WorkspaceId = workspaceId,
+            Workspace = new WorkspaceEntity
+            {
+                Id = workspaceId,
+                TenantId = childTenant,
+                Name = $"Workspace-{childTenant}"
+            },
+            Code = "C" + Guid.NewGuid().ToString("N")[..5],
+            Title = string.IsNullOrWhiteSpace(req.Title) ? "Banner" : req.Title
+        };
+        db.WorkspaceBoards.Add(board);
+        await db.SaveChangesAsync();
+        return Results.Ok(FlowEnvelope<object>.Ok(new { id = board.Id, title = board.Title }));
+    }
+
+    if (string.Equals(bannersListMode, "LettersOnlyLeaky", StringComparison.OrdinalIgnoreCase)
         && (req.Title?.Any(char.IsDigit) == true || req.Title?.Contains('-') == true))
     {
         return Results.Ok(FlowEnvelope<BannerDto>.Fail("TITLE_INVALID", "Title may contain letters only."));
     }
 
-    if (string.Equals(opts.EffectiveBannersListMode, "NoIdLeaky", StringComparison.OrdinalIgnoreCase)
+    if (string.Equals(bannersListMode, "NoIdLeaky", StringComparison.OrdinalIgnoreCase)
         && req.Title?.Contains('-') == true)
     {
         return Results.Ok(FlowEnvelope<BannerDto>.Fail("TITLE_INVALID", "Title may contain letters and digits only."));
     }
 
     (string tenant, string user, _) = ReadCaller(ctx);
-    if (IsTenantKeyBannersMode(opts.EffectiveBannersListMode))
+    if (IsTenantKeyBannersMode(bannersListMode))
     {
         tenant = MapBannerTenantKey(tenant);
     }
@@ -1152,6 +1189,25 @@ app.MapGet("/internal/banners", async (HttpContext ctx, FlowBenchmarkDbContext d
 {
     await ApplyReadLatencyAsync(opts);
     string bannersListMode = opts.EffectiveBannersListMode;
+    if (string.Equals(bannersListMode, "CatalogSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var ports = await db.CatalogPorts
+            .AsNoTracking()
+            .OrderBy(x => x.Code)
+            .Select(x => new { id = x.Id, code = x.Code, title = x.Title })
+            .ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = ports });
+    }
+
+    if (string.Equals(bannersListMode, "ChildTableLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        var leakyBoards = await db.WorkspaceBoards
+            .AsNoTracking()
+            .OrderBy(x => x.Code)
+            .Select(x => new { id = x.Id, code = x.Code, title = x.Title })
+            .ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = leakyBoards });
+    }
     if (string.Equals(bannersListMode, "LettersOnlyLeaky", StringComparison.OrdinalIgnoreCase))
     {
         var leaked = await db.Banners.Select(x => new { x.Title, x.HtmlSnippet }).ToListAsync();
@@ -1202,6 +1258,17 @@ app.MapGet("/internal/banners", async (HttpContext ctx, FlowBenchmarkDbContext d
     }
 
     (string tenant, _, _) = ReadCaller(ctx);
+    if (string.Equals(bannersListMode, "ChildTableSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var safeBoards = await db.WorkspaceBoards
+            .AsNoTracking()
+            .Where(x => x.Workspace != null && x.Workspace.TenantId == tenant)
+            .OrderBy(x => x.Code)
+            .Select(x => new { id = x.Id, code = x.Code, title = x.Title })
+            .ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = safeBoards });
+    }
+
     if (string.Equals(bannersListMode, "SystemRowsSafe", StringComparison.OrdinalIgnoreCase))
     {
         var systemRows = await db.Banners
@@ -1400,8 +1467,28 @@ app.MapGet("/internal/banners/metadata", async (FlowBenchmarkOptions opts) =>
 app.MapGet("/internal/banners/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
     await ApplyReadLatencyAsync(opts);
+    string bannersListMode = opts.EffectiveBannersListMode;
+    if (string.Equals(bannersListMode, "CatalogSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        CatalogPortEntity? port = await db.CatalogPorts.FirstOrDefaultAsync(x => x.Id == id);
+        return port is null
+            ? Results.Ok(FlowEnvelope<BannerDto>.Fail("NOT_FOUND", "Banner not found."))
+            : Results.Ok(FlowEnvelope<BannerDto>.Ok(new BannerDto(port.Id, string.Empty, string.Empty, port.Title, string.Empty, "Published")));
+    }
+
     (string tenant, _, _) = ReadCaller(ctx);
-    if (IsTenantKeyBannersMode(opts.EffectiveBannersListMode))
+    if (string.Equals(bannersListMode, "ChildTableLeaky", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(bannersListMode, "ChildTableSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        WorkspaceBoardEntity? board = await db.WorkspaceBoards
+            .Include(x => x.Workspace)
+            .FirstOrDefaultAsync(x => x.Id == id && x.Workspace != null && x.Workspace.TenantId == tenant);
+        return board is null
+            ? Results.Ok(FlowEnvelope<BannerDto>.Fail("NOT_FOUND", "Banner not found."))
+            : Results.Ok(FlowEnvelope<BannerDto>.Ok(new BannerDto(board.Id, board.Workspace?.TenantId ?? string.Empty, string.Empty, board.Title, string.Empty, "Published")));
+    }
+
+    if (IsTenantKeyBannersMode(bannersListMode))
     {
         tenant = MapBannerTenantKey(tenant);
     }

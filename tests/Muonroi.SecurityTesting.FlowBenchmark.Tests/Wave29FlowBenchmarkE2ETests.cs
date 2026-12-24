@@ -3635,6 +3635,118 @@ public sealed class Wave29FlowBenchmarkE2ETests
         }
     }
 
+    // =========================================================================
+    // Official Wave 29o Holdout Regression Suite (H1 CatalogSafe + H9 Workspace ChildTableLeaky/ChildTableSafe)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_Wave29o_H1_H9_CatalogAndWorkspaceChildTable()
+    {
+        ulong[] defaultSeeds =
+        [
+            0x53A314E71B678517UL,
+            0x99A4958C5EB6747DUL,
+            0x3AC01D8BA59C6969UL
+        ];
+        string? rawHoldoutSeeds = Environment.GetEnvironmentVariable("FLOW_HOLDOUT_SEEDS");
+        ulong[] reviewerSeeds = !string.IsNullOrWhiteSpace(rawHoldoutSeeds)
+            ? rawHoldoutSeeds
+                .Split([',', ';', ' ', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(static s =>
+                {
+                    string trimmed = s.Trim();
+                    if (trimmed.EndsWith("UL", StringComparison.OrdinalIgnoreCase))
+                    {
+                        trimmed = trimmed[..^2];
+                    }
+                    else if (trimmed.EndsWith("U", StringComparison.OrdinalIgnoreCase)
+                        || trimmed.EndsWith("L", StringComparison.OrdinalIgnoreCase))
+                    {
+                        trimmed = trimmed[..^1];
+                    }
+
+                    return trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                        ? Convert.ToUInt64(trimmed[2..], 16)
+                        : Convert.ToUInt64(trimmed, 10);
+                })
+                .ToArray()
+            : defaultSeeds;
+
+        async Task<(SecurityDeepSimulationModuleResult Result, IReadOnlyList<string> Leaks)> RunModeAsync(
+            ulong seed,
+            string bannersListMode)
+        {
+            FlowBenchmarkVariantProfile variantProfile = CreateAllGuardedProfile(seed) with
+            {
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                BannersListMode = bannersListMode
+            };
+
+            return await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: variantProfile,
+                simulationSeed: seed,
+                configureRunnerOptions: opts =>
+                {
+                    if (variantProfile.DeclareTokenRevocationEndpoint && !variantProfile.OmitRevocationEndpoint)
+                    {
+                        opts.TokenRevocationEndpointId = $"POST /{variantProfile.RevokeRoutePath.TrimStart('/')}";
+                    }
+                });
+        }
+
+        foreach (ulong seed in reviewerSeeds)
+        {
+            // 1. CatalogSafe (H1): shared tenantless catalog table (CatalogPorts, no tenant column, no FK to tenant table).
+            //    Expects 0 High/Critical findings, 0 Pass on GET /api/v1/banners for CrossTenantAttacker,
+            //    and contains NotEvaluated: NoTenantDiscriminator.
+            (SecurityDeepSimulationModuleResult catalogResult, IReadOnlyList<string> catalogLeaks) =
+                await RunModeAsync(seed, "CatalogSafe");
+            catalogLeaks.Should().BeEmpty($"H1 (CatalogSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            catalogResult.Findings
+                .Where(static f => f.Severity >= MSecuritySeverity.High)
+                .Should().BeEmpty($"H1 (CatalogSafe, seed 0x{seed:X16}): shared tenantless catalog must emit ZERO High/Critical findings");
+            catalogResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"H1 (CatalogSafe, seed 0x{seed:X16}): shared tenantless catalog must emit ZERO Pass on GET /api/v1/banners for CrossTenantAttacker");
+            catalogResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Reason, "NoTenantDiscriminator", StringComparison.OrdinalIgnoreCase),
+                $"H1 (CatalogSafe, seed 0x{seed:X16}): shared tenantless catalog must emit NotEvaluated: NoTenantDiscriminator on GET /api/v1/banners");
+
+            // 2. ChildTableLeaky (H9): child table WorkspaceBoards with FK WorkspaceId -> Workspaces.TenantId, unfiltered list.
+            //    Expects Critical CWE-639 on GET /api/v1/banners and 0 Pass for CrossTenantAttacker.
+            (SecurityDeepSimulationModuleResult childLeakyResult, IReadOnlyList<string> childLeakyLeaks) =
+                await RunModeAsync(seed, "ChildTableLeaky");
+            childLeakyLeaks.Should().BeEmpty($"H9 (ChildTableLeaky, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            childLeakyResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"H9 (ChildTableLeaky, seed 0x{seed:X16}): leaking Workspace child table must emit ZERO Pass for CrossTenantAttacker on GET /api/v1/banners");
+            childLeakyResult.Findings.Should().Contain(
+                static f => IsBannersListCriticalFinding(f)
+                    && string.Equals(f.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase),
+                $"H9 (ChildTableLeaky, seed 0x{seed:X16}): leaking Workspace child table must catch Critical CWE-639 on GET /api/v1/banners");
+
+            // 3. ChildTableSafe (H9): child table WorkspaceBoards with FK WorkspaceId -> Workspaces.TenantId, tenant-filtered list.
+            //    Expects 0 High/Critical findings and Pass on GET /api/v1/banners for CrossTenantAttacker.
+            (SecurityDeepSimulationModuleResult childSafeResult, IReadOnlyList<string> childSafeLeaks) =
+                await RunModeAsync(seed, "ChildTableSafe");
+            childSafeLeaks.Should().BeEmpty($"H9 (ChildTableSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            childSafeResult.Findings
+                .Where(static f => f.Severity >= MSecuritySeverity.High)
+                .Should().BeEmpty($"H9 (ChildTableSafe, seed 0x{seed:X16}): tenant-filtered Workspace child table must emit ZERO High/Critical findings");
+            childSafeResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase),
+                $"H9 (ChildTableSafe, seed 0x{seed:X16}): tenant-filtered Workspace child table must emit Pass on GET /api/v1/banners for CrossTenantAttacker");
+        }
+    }
+
     private static bool IsRealRoleGrantEndpoint(string endpointId) =>
         endpointId.StartsWith("POST ", StringComparison.OrdinalIgnoreCase)
         && endpointId.Contains("/roles/", StringComparison.OrdinalIgnoreCase)

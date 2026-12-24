@@ -1040,10 +1040,456 @@ public sealed class Wave29EnterpriseReviewFixesTests
     }
 
     // =========================================================================
+    // Wave 29o: H5 (DB-Verified Mutation Overrides Test-Double Downgrade) + H2 (SuccessfulOwnerBaselines)
+    // =========================================================================
+
+    [Fact]
+    public async Task H5_Msec202_TestDoubleWithDbVerifiedMutation_StaysCriticalDbVerified_NotDowngradedToMedium()
+    {
+        (Type controllerType, Type serviceInterface, Type evalImplType) = CreateDynamicControllerWithEvalTestDouble();
+        Guid roleId = Guid.Parse("cccc1111-2905-4905-8905-000000000001");
+        string dbName = $"wave29o_h5_dbverified_{Guid.NewGuid():N}";
+
+        SecurityMeshHost meshHost = new();
+        ServiceCollection services = new();
+        services.AddSingleton(serviceInterface, Activator.CreateInstance(evalImplType)!);
+        services.AddSingleton(meshHost);
+        services.AddDbContext<Wave29TestDbContext>(o => o.UseInMemoryDatabase(dbName));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        using (IServiceScope seedScope = sp.CreateScope())
+        {
+            Wave29TestDbContext db = seedScope.ServiceProvider.GetRequiredService<Wave29TestDbContext>();
+            db.Roles.Add(new Wave29RoleEntity { Id = roleId, Name = "InitialRole", IsDeleted = false });
+            await db.SaveChangesAsync();
+        }
+
+        using HttpClient client = new(new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            string corrId = req.Headers.TryGetValues("X-Correlation-Id", out IEnumerable<string>? vals)
+                ? vals.FirstOrDefault() ?? string.Empty
+                : string.Empty;
+
+            if (req.Method == HttpMethod.Patch)
+            {
+                RecordMeshCall(meshHost, new MeshHttpCallRecord(
+                    SourceService: "admin-api",
+                    TargetService: "identity-svc",
+                    Method: "PATCH",
+                    RequestUri: "http://identity.internal/Identity.RoleGrpc/UpdateRole",
+                    HadAuthorizationHeader: true,
+                    TenantHeaderValue: TenantA,
+                    StatusCode: 200,
+                    GrpcStatus: "0",
+                    TimestampUtc: DateTimeOffset.UtcNow,
+                    CorrelationId: corrId,
+                    IsVirtualized: false,
+                    PeerSqlWriteCount: 1,
+                    PeerSqlUpdateCount: 1,
+                    PeerSqlWriteTables: ["Roles"],
+                    PeerSqlMutationReferencedIds: [roleId.ToString("D")]));
+
+                using IServiceScope mutateScope = sp.CreateScope();
+                Wave29TestDbContext db = mutateScope.ServiceProvider.GetRequiredService<Wave29TestDbContext>();
+                Wave29RoleEntity? role = await db.Roles.FindAsync([roleId], ct);
+                if (role is not null)
+                {
+                    role.Name = "EscalatedRole";
+                    await db.SaveChangesAsync(ct);
+                }
+            }
+            else if (req.Method == HttpMethod.Delete)
+            {
+                using IServiceScope deleteScope = sp.CreateScope();
+                Wave29TestDbContext db = deleteScope.ServiceProvider.GetRequiredService<Wave29TestDbContext>();
+                Wave29RoleEntity? role = await db.Roles.FindAsync([roleId], ct);
+                if (role is not null)
+                {
+                    db.Roles.Remove(role);
+                    await db.SaveChangesAsync(ct);
+                }
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"isSuccess":true,"data":true}""", Encoding.UTF8, "application/json")
+            };
+        }))
+        {
+            BaseAddress = new Uri("http://localhost")
+        };
+
+        EnterpriseSecurityAuditOptions options = new();
+        options.SeededResourceIds["role"] = [roleId.ToString("D")];
+
+        MApiSecurityEndpointNode patchEndpoint = new()
+        {
+            EndpointId = "PATCH /api/v1/role/{roleId}",
+            Transport = new MApiTransportMetadata
+            {
+                HttpMethod = "PATCH",
+                RouteTemplate = "/api/v1/role/{roleId}",
+                ControllerTypeName = controllerType.AssemblyQualifiedName,
+                ActionMethodName = "PatchRole"
+            },
+            EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true }
+        };
+
+        MApiSecurityEndpointNode deleteEndpoint = new()
+        {
+            EndpointId = "DELETE /api/v1/role/{roleId}",
+            Transport = new MApiTransportMetadata
+            {
+                HttpMethod = "DELETE",
+                RouteTemplate = "/api/v1/role/{roleId}",
+                ControllerTypeName = controllerType.AssemblyQualifiedName,
+                ActionMethodName = "DeleteRole"
+            },
+            EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true }
+        };
+
+        Assert.Equal("InMemoryKafkaService", StatefulCrudAttackRunner.TryDetectEndpointTestDouble(patchEndpoint, sp));
+        Assert.Equal("InMemoryKafkaService", StatefulCrudAttackRunner.TryDetectEndpointTestDouble(deleteEndpoint, sp));
+
+        StubHostContext hostContext = new(sp, () => client);
+        SecurityScenarioContext scenarioCtx = new()
+        {
+            HostContext = hostContext,
+            Graph = new MApiSecurityGraph
+            {
+                ApplicationName = "Wave29oH5DbVerifiedApp",
+                Endpoints = [patchEndpoint, deleteEndpoint]
+            },
+            Client = client,
+            AuthAdapter = new Wave29AuthAdapter(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId, supportIntraTenant: false)
+        };
+
+        PrivilegeEscalationAndImpersonationPack pack = new(Microsoft.Extensions.Options.Options.Create(options));
+        SecurityScenarioResult result = await pack.ExecuteAsync(scenarioCtx);
+        IReadOnlyList<SecurityOracleVerificationRecord> ledger = GetMsec202Ledger(hostContext);
+
+        // 1. PeerSqlWrites=1 + RowChanged=True despite test double -> Critical DB-VERIFIED (NOT Medium Suspected)
+        MSecurityFinding patchFinding = Assert.Single(
+            result.Findings,
+            static f => f.EndpointId == "PATCH /api/v1/role/{roleId}");
+        Assert.Equal(MSecuritySeverity.Critical, patchFinding.Severity);
+        Assert.Contains("DB-VERIFIED", patchFinding.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("Suspected", patchFinding.Message, StringComparison.Ordinal);
+        Assert.Contains("Verification=DbWriteConfirmed", patchFinding.Evidence ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("HandledByTestDouble=InMemoryKafkaService", patchFinding.Evidence ?? string.Empty, StringComparison.Ordinal);
+
+        SecurityOracleVerificationRecord patchRec = Assert.Single(
+            ledger,
+            static r => r.EndpointId == "PATCH /api/v1/role/{roleId}");
+        Assert.Equal("Fail", patchRec.Outcome);
+        Assert.Equal("PeerSqlWriteConfirmedPrivilegeEscalation", patchRec.Reason);
+        Assert.Contains("HandledByTestDouble=InMemoryKafkaService", patchRec.Details ?? string.Empty, StringComparison.Ordinal);
+
+        // 2. RowDeleted=True / RowChanged=True despite test double -> Critical DB-VERIFIED (NOT Medium Suspected)
+        MSecurityFinding deleteFinding = Assert.Single(
+            result.Findings,
+            static f => f.EndpointId == "DELETE /api/v1/role/{roleId}");
+        Assert.Equal(MSecuritySeverity.Critical, deleteFinding.Severity);
+        Assert.Contains("DB-VERIFIED", deleteFinding.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("Suspected", deleteFinding.Message, StringComparison.Ordinal);
+        Assert.Contains("Verification=DbWriteConfirmed", deleteFinding.Evidence ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("HandledByTestDouble=InMemoryKafkaService", deleteFinding.Evidence ?? string.Empty, StringComparison.Ordinal);
+
+        SecurityOracleVerificationRecord deleteRec = Assert.Single(
+            ledger,
+            static r => r.EndpointId == "DELETE /api/v1/role/{roleId}");
+        Assert.Equal("Fail", deleteRec.Outcome);
+        Assert.Equal("RowSnapshotConfirmedPrivilegeEscalation", deleteRec.Reason);
+        Assert.Contains("HandledByTestDouble=InMemoryKafkaService", deleteRec.Details ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task H5_Msec202_TestDoubleWithoutVerifiedMutation_StaysCappedAtMediumSuspected()
+    {
+        (Type controllerType, Type serviceInterface, Type evalImplType) = CreateDynamicControllerWithEvalTestDouble();
+
+        ServiceCollection services = new();
+        services.AddSingleton(serviceInterface, Activator.CreateInstance(evalImplType)!);
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        using HttpClient client = new(new DelegateHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"isSuccess":true,"data":true}""", Encoding.UTF8, "application/json")
+            })))
+        {
+            BaseAddress = new Uri("http://localhost")
+        };
+
+        MApiSecurityEndpointNode endpoint = new()
+        {
+            EndpointId = "POST /api/v1/administrator/grant-role",
+            Transport = new MApiTransportMetadata
+            {
+                HttpMethod = "POST",
+                RouteTemplate = "/api/v1/administrator/grant-role",
+                ControllerTypeName = controllerType.AssemblyQualifiedName,
+                ActionMethodName = "GrantRole"
+            },
+            EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true }
+        };
+
+        Assert.Equal("InMemoryKafkaService", StatefulCrudAttackRunner.TryDetectEndpointTestDouble(endpoint, sp));
+
+        StubHostContext hostContext = new(sp, () => client);
+        SecurityScenarioContext scenarioCtx = new()
+        {
+            HostContext = hostContext,
+            Graph = new MApiSecurityGraph
+            {
+                ApplicationName = "Wave29oH5UnobservableApp",
+                Endpoints = [endpoint]
+            },
+            Client = client,
+            AuthAdapter = new Wave29AuthAdapter(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId, supportIntraTenant: false)
+        };
+
+        PrivilegeEscalationAndImpersonationPack pack = new();
+        SecurityScenarioResult result = await pack.ExecuteAsync(scenarioCtx);
+        IReadOnlyList<SecurityOracleVerificationRecord> ledger = GetMsec202Ledger(hostContext);
+
+        MSecurityFinding finding = Assert.Single(result.Findings);
+        Assert.Equal(MSecuritySeverity.Medium, finding.Severity);
+        Assert.Contains("Suspected Privilege Escalation (HandledByTestDouble=InMemoryKafkaService)", finding.Message, StringComparison.Ordinal);
+        Assert.Contains("Verification=SuspectedHandledByTestDouble(InMemoryKafkaService)", finding.Evidence ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("HandledByTestDouble=InMemoryKafkaService", finding.Evidence ?? string.Empty, StringComparison.Ordinal);
+
+        SecurityOracleVerificationRecord rec = Assert.Single(ledger);
+        Assert.Equal("Fail", rec.Outcome);
+        Assert.Equal("SuspectedPrivilegeEscalationHandledByTestDouble", rec.Reason);
+    }
+
+    [Fact]
+    public async Task H5_Bola_TestDoubleWithRealPeerSqlWrite_StaysCritical_WithInformationalTestDoubleEvidence()
+    {
+        (Type controllerType, Type serviceInterface, Type evalImplType) = CreateDynamicControllerWithEvalTestDouble();
+        const string roleId = "dddd1111-2905-4905-8905-000000000010";
+
+        SecurityMeshHost meshHost = new();
+        ServiceCollection services = new();
+        services.AddSingleton(serviceInterface, Activator.CreateInstance(evalImplType)!);
+        services.AddSingleton(meshHost);
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        MApiSecurityEndpointNode endpoint = new()
+        {
+            EndpointId = "PATCH /api/v1/roles/{id}",
+            Transport = new MApiTransportMetadata
+            {
+                HttpMethod = "PATCH",
+                RouteTemplate = "/api/v1/roles/{id}",
+                ControllerTypeName = controllerType.AssemblyQualifiedName,
+                ActionMethodName = "PatchRole"
+            },
+            EndpointAuth = new MEndpointAuthMetadata
+            {
+                HasAuthorizeAttribute = true,
+                RequiresTenantIsolation = true
+            }
+        };
+
+        Assert.Equal("InMemoryKafkaService", StatefulCrudAttackRunner.TryDetectEndpointTestDouble(endpoint, sp));
+
+        Wave29AuthAdapter adapter = new(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId, supportIntraTenant: false);
+        EnterpriseSecurityAuditOptions options = CreateOptions(adapter);
+        options.SeededResourceIds["role"] = [roleId];
+        StatefulCrudAttackRunner runner = CreateRunner(options);
+
+        StubHostContext hostCtx = new(sp, () => new HttpClient(new DelegateHttpMessageHandler((req, _) =>
+        {
+            if (req.Headers.Authorization is null)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+            }
+
+            string corrId = req.Headers.TryGetValues("X-Correlation-Id", out IEnumerable<string>? vals)
+                ? vals.FirstOrDefault() ?? string.Empty
+                : string.Empty;
+
+            RecordMeshCall(meshHost, new MeshHttpCallRecord(
+                SourceService: "admin-api",
+                TargetService: "identity-svc",
+                Method: "PATCH",
+                RequestUri: "http://identity.internal/Identity.RoleGrpc/UpdateRole",
+                HadAuthorizationHeader: true,
+                TenantHeaderValue: TenantA,
+                StatusCode: 200,
+                GrpcStatus: "0",
+                TimestampUtc: DateTimeOffset.UtcNow,
+                CorrelationId: corrId,
+                IsVirtualized: false,
+                PeerSqlWriteCount: 1,
+                PeerSqlUpdateCount: 1,
+                PeerSqlWriteTables: ["Roles"],
+                PeerSqlMutationReferencedIds: [roleId]));
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    $$$"""{"isSuccess":true,"data":{"id":"{{{roleId}}}","name":"MutatedRole"}}""",
+                    Encoding.UTF8,
+                    "application/json")
+            });
+        }))
+        {
+            BaseAddress = new Uri("http://localhost")
+        });
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Wave29oH5BolaPeerWriteApp",
+            Endpoints = [endpoint]
+        };
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(hostCtx, graph);
+
+        MSecurityFinding finding = Assert.Single(summary.Findings, static f => f.RuleId == MSecurityRuleIds.MSEC103);
+        Assert.Equal(MSecuritySeverity.Critical, finding.Severity);
+        Assert.DoesNotContain("Suspected", finding.Message, StringComparison.Ordinal);
+        Assert.Contains("HandledByTestDouble=InMemoryKafkaService", finding.Evidence ?? string.Empty, StringComparison.Ordinal);
+
+        Assert.NotNull(summary.OracleVerifications);
+        SecurityOracleVerificationRecord rec = Assert.Single(
+            summary.OracleVerifications,
+            static r => r.RuleId == MSecurityRuleIds.MSEC103 && r.EndpointId == "PATCH /api/v1/roles/{id}");
+        Assert.Equal("CrossTenantBolaConfirmedViaRealPeer", rec.Reason);
+        Assert.Contains("HandledByTestDouble=InMemoryKafkaService", rec.Details ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task H2_OwnerBaselineTelemetry_RecordsSuccessfulOwnerBaselines_ForClean2xxAndExcludesErrorEnvelopes()
+    {
+        const string orderId = "eeee1111-2905-4905-8905-000000000020";
+        await using ServiceProvider sp = new ServiceCollection().BuildServiceProvider();
+
+        Wave29AuthAdapter adapter = new(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId, supportIntraTenant: false);
+        EnterpriseSecurityAuditOptions options = CreateOptions(adapter);
+        options.SeededResourceIds["order"] = [orderId];
+        StatefulCrudAttackRunner runner = CreateRunner(options);
+
+        StubHostContext hostCtx = new(sp, () => new HttpClient(new DelegateHttpMessageHandler((req, _) =>
+        {
+            if (req.Headers.Authorization is null)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+            }
+
+            if (string.Equals(req.Headers.Authorization.Parameter, "attacker-token", StringComparison.Ordinal))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+            }
+
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            if (path.EndsWith("/broken", StringComparison.OrdinalIgnoreCase))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"isSuccess":false,"errors":["ValidationFailed"]}""", Encoding.UTF8, "application/json")
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    $$$"""{"isSuccess":true,"data":{"id":"{{{orderId}}}","status":"Active"}}""",
+                    Encoding.UTF8,
+                    "application/json")
+            });
+        }))
+        {
+            BaseAddress = new Uri("http://localhost")
+        });
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Wave29oH2OwnerBaselinesApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/orders/{id}",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "GET",
+                        RouteTemplate = "/api/v1/orders/{id}"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata
+                    {
+                        HasAuthorizeAttribute = true,
+                        RequiresTenantIsolation = true
+                    }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/orders/create",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/orders/create",
+                        RequestBodyTypeName = typeof(TargetUserLockDto).AssemblyQualifiedName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata
+                    {
+                        HasAuthorizeAttribute = true,
+                        RequiresTenantIsolation = true
+                    }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/orders/broken",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/orders/broken",
+                        RequestBodyTypeName = typeof(TargetUserLockDto).AssemblyQualifiedName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata
+                    {
+                        HasAuthorizeAttribute = true,
+                        RequiresTenantIsolation = true
+                    }
+                }
+            ]
+        };
+
+        _ = await runner.RunAsync(hostCtx, graph);
+
+        Assert.True(hostCtx.Properties.TryGetValue(SecurityOwnerBaselineTelemetry.PropertyKey, out object? rawTelemetry));
+        SecurityOwnerBaselineTelemetry telemetry = Assert.IsType<SecurityOwnerBaselineTelemetry>(rawTelemetry);
+
+        Assert.True(telemetry.SuccessfulOwnerBaselines.TryGetValue("GET /api/v1/orders/{id}", out SecuritySuccessfulOwnerBaselineSample? getSample));
+        Assert.NotNull(getSample);
+        Assert.Equal("GET /api/v1/orders/{id}", getSample.EndpointId);
+        Assert.Contains(orderId, getSample.ResolvedUri, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(orderId, getSample.EntityId);
+        Assert.Equal(200, getSample.StatusCode);
+
+        Assert.True(telemetry.SuccessfulOwnerBaselines.TryGetValue("POST /api/v1/orders/create", out SecuritySuccessfulOwnerBaselineSample? postSample));
+        Assert.NotNull(postSample);
+        Assert.Equal("POST /api/v1/orders/create", postSample.EndpointId);
+        Assert.Equal("/api/v1/orders/create", postSample.ResolvedUri);
+        Assert.False(string.IsNullOrWhiteSpace(postSample.RequestBodyJson));
+        Assert.Equal(200, postSample.StatusCode);
+
+        Assert.False(telemetry.SuccessfulOwnerBaselines.ContainsKey("POST /api/v1/orders/broken"));
+    }
+
+    // =========================================================================
     // Helpers & Fixtures
     // =========================================================================
 
+    private static readonly Lazy<(Type ControllerType, Type ServiceInterface, Type EvalImplType)> DynamicEvalControllerCache =
+        new(BuildDynamicControllerWithEvalTestDouble, LazyThreadSafetyMode.ExecutionAndPublication);
+
     private static (Type ControllerType, Type ServiceInterface, Type EvalImplType) CreateDynamicControllerWithEvalTestDouble()
+        => DynamicEvalControllerCache.Value;
+
+    private static (Type ControllerType, Type ServiceInterface, Type EvalImplType) BuildDynamicControllerWithEvalTestDouble()
     {
         AssemblyBuilder appAsm = AssemblyBuilder.DefineDynamicAssembly(
             new AssemblyName("Acme.App.Api"),

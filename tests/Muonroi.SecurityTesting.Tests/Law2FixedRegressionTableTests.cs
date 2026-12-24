@@ -723,7 +723,7 @@ public sealed class Law2FixedRegressionTableTests
         result.Verdict.Should().NotBe("SuspectedFail");
         result.Verdict.Should().NotBe("Pass");
         result.Verdict.Should().Be("NotEvaluated");
-        result.Reason.Should().Be("VictimPresenceUnprovable");
+        result.Reason.Should().Be("NoTenantDiscriminator");
     }
 
     [Fact]
@@ -3329,6 +3329,850 @@ public sealed class Law2FixedRegressionTableTests
                 db.SaveChanges();
             }
 
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseEndpoints(static endpoints => endpoints.MapControllers());
+        }
+    }
+
+    // =========================================================================
+    // Wave 29o Core Engine Permanent Regression Tests (H1, H2, H3, H4, H9)
+    // =========================================================================
+
+    [Theory]
+    [InlineData("CATALOG")]
+    [InlineData("CATALOGPOST")]
+    public async Task H1_TenantlessCatalog_NoFkToTenantTable_EmitsNotEvaluatedNoTenantDiscriminator_ZeroCriticalZeroPass(string mode)
+    {
+        TenantlessCatalogStartup.CurrentMode = mode;
+        NoHyphenAuthAdapter authAdapter = new();
+        await using MuonroiSecurityWebAppFactory<TenantlessCatalogStartup> factory = new(new MuonroiSecurityTestOptions
+        {
+            DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault
+        });
+        using HttpClient client = factory.CreateClient();
+
+        MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
+        MuonroiSecurityTestOptions opts = new()
+        {
+            AuthAdapter = authAdapter,
+            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            SimulationSeed = 0x53A314E71B678517UL,
+            EnableAdaptiveRandomWalk = true,
+            MaxAdaptiveWalkChains = 12,
+            MaxSimulationRequests = 160
+        };
+
+        SecurityDeepSimulationModuleResult result = await new CombinatorialFlowMatrixRunner(opts)
+            .ExecuteAsync(new SecurityScenarioContext
+            {
+                HostContext = factory,
+                Graph = graph,
+                Client = client,
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.MuonroiEnterprise
+            });
+
+        result.Findings
+            .Where(static f => f.Severity >= MSecuritySeverity.High)
+            .Should().BeEmpty($"H1 ({mode}): tenantless catalog with no FK to a tenant table must emit 0 Critical/High findings");
+
+        List<SecurityOracleVerificationRecord> crossTenantGetRows = result.OracleVerifications
+            .Where(static r => r.EndpointId.StartsWith("GET ", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(r.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.Ordinal))
+            .ToList();
+
+        crossTenantGetRows
+            .Where(static r => string.Equals(r.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+            .Should().BeEmpty($"H1 ({mode}): tenantless catalog without declared shared scope must emit 0 false Pass verdicts");
+
+        if (string.Equals(mode, "CATALOGPOST", StringComparison.Ordinal))
+        {
+            crossTenantGetRows.Should().Contain(
+                static r => string.Equals(r.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(r.Reason, "NoTenantDiscriminator", StringComparison.Ordinal),
+                "H1 (CATALOGPOST): tenantless catalog must be explicitly recorded as NotEvaluated: NoTenantDiscriminator");
+        }
+    }
+
+    [Fact]
+    public async Task H1_SingleTenantProfile_SkipsCrossTenantChecks_ZeroCrossTenantFindings()
+    {
+        TenantlessCatalogStartup.CurrentMode = "CATALOGPOST";
+        NoHyphenAuthAdapter authAdapter = new();
+        await using MuonroiSecurityWebAppFactory<TenantlessCatalogStartup> factory = new(new MuonroiSecurityTestOptions
+        {
+            DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault
+        });
+        using HttpClient client = factory.CreateClient();
+
+        MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
+        MuonroiSecurityTestOptions opts = new()
+        {
+            AuthAdapter = authAdapter,
+            Profile = SecurityAuditProfile.SingleTenant,
+            SimulationSeed = 0x53A314E71B678517UL,
+            EnableAdaptiveRandomWalk = true,
+            MaxAdaptiveWalkChains = 12,
+            MaxSimulationRequests = 160
+        };
+
+        SecurityDeepSimulationModuleResult result = await new CombinatorialFlowMatrixRunner(opts)
+            .ExecuteAsync(new SecurityScenarioContext
+            {
+                HostContext = factory,
+                Graph = graph,
+                Client = client,
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.SingleTenant
+            });
+
+        result.OracleVerifications
+            .Where(static r => string.Equals(r.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.Ordinal))
+            .Should().BeEmpty("H1 Part B: SingleTenant profile must skip all CrossTenantAttacker checks");
+
+        result.PersonaOperationalStatuses
+            .Where(static p => string.Equals(p.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.Ordinal))
+            .Should().BeEmpty("H1 Part B: SingleTenant profile must exclude CrossTenantAttacker from operational preflight");
+
+        result.Findings
+            .Where(static f => f.Severity >= MSecuritySeverity.High)
+            .Should().BeEmpty("H1 Part B: SingleTenant profile must produce zero cross-tenant findings");
+    }
+
+    [Theory]
+    [InlineData("Folder", "CHILDLEAK")]
+    [InlineData("Folder", "CHILDOK")]
+    [InlineData("Workspace", "CHILDLEAK")]
+    [InlineData("Workspace", "CHILDOK")]
+    public async Task H1_H9_ChildTableWithWorkspaceParent_CatchesLeakAndPassesFiltered(string parentKind, string mode)
+    {
+        ChildParentTenantStartup.CurrentMode = mode;
+        NoHyphenAuthAdapter authAdapter = new();
+        SecurityDeepSimulationModuleResult result;
+
+        if (string.Equals(parentKind, "Folder", StringComparison.Ordinal))
+        {
+            await using MuonroiSecurityWebAppFactory<FolderChildTenantStartup> factory = new(new MuonroiSecurityTestOptions
+            {
+                DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault
+            });
+            using HttpClient client = factory.CreateClient();
+            MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
+            MuonroiSecurityTestOptions opts = new()
+            {
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.MuonroiEnterprise,
+                SimulationSeed = 0x53A314E71B678517UL,
+                EnableAdaptiveRandomWalk = true,
+                MaxAdaptiveWalkChains = 12,
+                MaxSimulationRequests = 180
+            };
+            result = await new CombinatorialFlowMatrixRunner(opts)
+                .ExecuteAsync(new SecurityScenarioContext
+                {
+                    HostContext = factory,
+                    Graph = graph,
+                    Client = client,
+                    AuthAdapter = authAdapter,
+                    Profile = SecurityAuditProfile.MuonroiEnterprise
+                });
+        }
+        else
+        {
+            await using MuonroiSecurityWebAppFactory<WorkspaceChildTenantStartup> factory = new(new MuonroiSecurityTestOptions
+            {
+                DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault
+            });
+            using HttpClient client = factory.CreateClient();
+            MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
+            MuonroiSecurityTestOptions opts = new()
+            {
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.MuonroiEnterprise,
+                SimulationSeed = 0x53A314E71B678517UL,
+                EnableAdaptiveRandomWalk = true,
+                MaxAdaptiveWalkChains = 12,
+                MaxSimulationRequests = 180
+            };
+            result = await new CombinatorialFlowMatrixRunner(opts)
+                .ExecuteAsync(new SecurityScenarioContext
+                {
+                    HostContext = factory,
+                    Graph = graph,
+                    Client = client,
+                    AuthAdapter = authAdapter,
+                    Profile = SecurityAuditProfile.MuonroiEnterprise
+                });
+        }
+
+        if (string.Equals(mode, "CHILDLEAK", StringComparison.Ordinal))
+        {
+            result.Findings.Should().Contain(
+                static f => f.RuleId == MSecurityRuleIds.MSEC303 && f.Severity == MSecuritySeverity.Critical,
+                $"H1+H9 ({parentKind}/{mode}): child table linked via FK to tenant-scoped parent must still catch Critical cross-tenant leak");
+
+            result.OracleVerifications
+                .Where(static r => string.Equals(r.Reason, "VictimRowNotTenantOwned", StringComparison.Ordinal)
+                    || string.Equals(r.Reason, "NoTenantDiscriminator", StringComparison.Ordinal))
+                .Should().BeEmpty($"H1+H9 ({parentKind}/{mode}): child table with FK to tenant parent must not be skipped");
+        }
+        else
+        {
+            result.Findings
+                .Where(static f => f.Severity >= MSecuritySeverity.High)
+                .Should().BeEmpty($"H1+H9 ({parentKind}/{mode}): properly tenant-filtered child table must emit 0 Critical/High findings");
+
+            result.OracleVerifications.Should().Contain(
+                static r => r.EndpointId.StartsWith("GET ", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(r.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.Ordinal)
+                    && string.Equals(r.Outcome, "Pass", StringComparison.OrdinalIgnoreCase),
+                $"H1+H9 ({parentKind}/{mode}): properly filtered child table must pass cross-tenant verification");
+        }
+    }
+
+    [Fact]
+    public void H2_GraphDrivenResourceFamily_SeparatesNamespaceSubResources_WithoutHardcodedPrefixes()
+    {
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "GraphDrivenFamilyTestApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/administrator/role",
+                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/api/v1/administrator/role" }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PATCH /api/v1/administrator/role",
+                    Transport = new MApiTransportMetadata { HttpMethod = "PATCH", RouteTemplate = "/api/v1/administrator/role" }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "DELETE /api/v1/administrator/admin-feature/{featureId}",
+                    Transport = new MApiTransportMetadata { HttpMethod = "DELETE", RouteTemplate = "/api/v1/administrator/admin-feature/{featureId}" }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/administrator/eport-roles/create-or-update-eport-role",
+                    Transport = new MApiTransportMetadata { HttpMethod = "POST", RouteTemplate = "/api/v1/administrator/eport-roles/create-or-update-eport-role" }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/administrator/sync-eport-account/status/{jobId}",
+                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/api/v1/administrator/sync-eport-account/status/{jobId}" }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/mdm/ports",
+                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/api/v1/mdm/ports" }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PUT /api/v1/mdm/ports/{code}",
+                    Transport = new MApiTransportMetadata { HttpMethod = "PUT", RouteTemplate = "/api/v1/mdm/ports/{code}" }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/mdm/vessels",
+                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/api/v1/mdm/vessels" }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PUT /api/v1/mdm/vessels/{code}",
+                    Transport = new MApiTransportMetadata { HttpMethod = "PUT", RouteTemplate = "/api/v1/mdm/vessels/{code}" }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/boards",
+                    Transport = new MApiTransportMetadata { HttpMethod = "POST", RouteTemplate = "/api/boards" }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/boards",
+                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/api/boards" }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/boards/metadata",
+                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/api/boards/metadata" }
+                }
+            ]
+        };
+
+        ResourceFlowGraph flowGraph = new ResourceFlowGraphBuilder().Build(graph);
+
+        flowGraph.Families.Should().ContainKey("administrator/role");
+        flowGraph.Families.Should().ContainKey("administrator/admin-feature");
+        flowGraph.Families.Should().ContainKey("administrator/eport-roles");
+        flowGraph.Families.Should().ContainKey("administrator/sync-eport-account");
+        flowGraph.Families.Should().NotContainKey("administrator");
+
+        flowGraph.Families.Should().ContainKey("mdm/ports");
+        flowGraph.Families.Should().ContainKey("mdm/vessels");
+        flowGraph.Families.Should().NotContainKey("mdm");
+        flowGraph.Families["mdm/ports"].SingularName.Should().Be("port");
+        flowGraph.Families["mdm/vessels"].SingularName.Should().Be("vessel");
+
+        flowGraph.Families.Should().ContainKey("boards");
+        flowGraph.Families["boards"].Endpoints
+            .Select(static n => n.Endpoint.EndpointId)
+            .Should().Contain(["POST /api/boards", "GET /api/boards", "GET /api/boards/metadata"]);
+        flowGraph.Families.Should().NotContainKey("boards/metadata");
+    }
+
+    [Fact]
+    public async Task H3_CreateAuthenticatedRequestAsync_PopulatesRequiredRolesAndPermissions()
+    {
+        CapturingRolePermissionAuthAdapter capturingAdapter = new();
+        MApiSecurityEndpointNode endpoint = new()
+        {
+            EndpointId = "PUT /api/v1/mdm/ports/{code}",
+            Transport = new MApiTransportMetadata
+            {
+                HttpMethod = "PUT",
+                RouteTemplate = "/api/v1/mdm/ports/{code}"
+            },
+            EndpointAuth = new MEndpointAuthMetadata
+            {
+                HasAuthorizeAttribute = true,
+                Roles = ["mdm.manage"],
+                Permissions =
+                [
+                    new MPermissionRequirementDescriptor
+                    {
+                        PermissionName = "Ports.Write",
+                        SourceAttribute = "AuthorizePermissionAttribute"
+                    }
+                ]
+            }
+        };
+
+        ServiceProvider sp = new ServiceCollection().BuildServiceProvider();
+        using HttpClient client = new();
+        SecurityScenarioContext context = new()
+        {
+            HostContext = new MinimalTestHostContext(sp, client),
+            Graph = new MApiSecurityGraph { Endpoints = [endpoint] },
+            Client = client,
+            AuthAdapter = capturingAdapter
+        };
+
+        using HttpRequestMessage? request = await context.CreateAuthenticatedRequestAsync(
+            HttpMethod.Put,
+            "/api/v1/mdm/ports/VNCTL",
+            SecurityPersonaDescriptor.AuthorizedOwner,
+            endpoint,
+            jsonBody: """{"name":"Cat Lai"}""");
+
+        request.Should().NotBeNull();
+        capturingAdapter.LastRequest.Should().NotBeNull();
+        capturingAdapter.LastRequest!.RequiredRoles.Should().ContainSingle().Which.Should().Be("mdm.manage");
+        capturingAdapter.LastRequest.RequiredPermissions.Should().ContainSingle().Which.Should().Be("Ports.Write");
+    }
+
+    [Fact]
+    public async Task H4_OperationalPreflight_AllowsAuthScopedGetAndPromotesLive2xxPersona()
+    {
+        // Part 1: Auth-scoped parameterless GET (classified as PrivilegeSession) must be eligible for Priority 1 preflight.
+        H4AuthGetStartup.DenyFirstNonOwnerCall = false;
+        H4MultiPersonaAuthAdapter authAdapter = new();
+        await using (MuonroiSecurityWebAppFactory<H4AuthGetStartup> factory = new(new MuonroiSecurityTestOptions
+        {
+            DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault
+        }))
+        {
+            using HttpClient client = factory.CreateClient();
+            MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
+            MuonroiSecurityTestOptions opts = new()
+            {
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.SingleTenant,
+                SimulationSeed = 0x53A314E71B678517UL,
+                EnableAdaptiveRandomWalk = false,
+                MaxSimulationRequests = 80
+            };
+
+            SecurityDeepSimulationModuleResult result = await new CombinatorialFlowMatrixRunner(opts)
+                .ExecuteAsync(new SecurityScenarioContext
+                {
+                    HostContext = factory,
+                    Graph = graph,
+                    Client = client,
+                    AuthAdapter = authAdapter,
+                    Profile = SecurityAuditProfile.SingleTenant
+                });
+
+            result.PersonaOperationalStatuses.Should().Contain(
+                static p => string.Equals(p.Persona, nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole), StringComparison.Ordinal)
+                    && p.IsOperational
+                    && string.Equals(p.ProbeEndpointId, "GET /api/v1/auth/user-configs", StringComparison.OrdinalIgnoreCase),
+                "H4: parameterless GET under /auth/* must verify InsufficientPermissionOrRole as operational");
+
+            result.PersonaOperationalStatuses.Should().Contain(
+                static p => string.Equals(p.Persona, nameof(SecurityPersonaDescriptor.IntraTenantNonOwner), StringComparison.Ordinal)
+                    && p.IsOperational
+                    && string.Equals(p.ProbeEndpointId, "GET /api/v1/auth/user-configs", StringComparison.OrdinalIgnoreCase),
+                "H4: parameterless GET under /auth/* must verify IntraTenantNonOwner as operational");
+        }
+
+        // Part 2: If preflight gets 403 first and a subsequent live authenticated request returns clean 200,
+        // SendStepAsync must promote the persona to operational live.
+        H4AuthGetStartup.DenyFirstNonOwnerCall = true;
+        H4AuthGetStartup.ResetCounters();
+        H4MultiPersonaAuthAdapter singleNonOwnerAdapter = new(includeInsufficientRole: false);
+        await using (MuonroiSecurityWebAppFactory<H4AuthGetStartup> factory2 = new(new MuonroiSecurityTestOptions
+        {
+            DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault
+        }))
+        {
+            using HttpClient client2 = factory2.CreateClient();
+            MApiSecurityGraph graph2 = new ApiAnatomyScanner().Scan(factory2.Services);
+            MuonroiSecurityTestOptions opts2 = new()
+            {
+                AuthAdapter = singleNonOwnerAdapter,
+                Profile = SecurityAuditProfile.SingleTenant,
+                SimulationSeed = 0x53A314E71B678517UL,
+                EnableAdaptiveRandomWalk = true,
+                MaxAdaptiveWalkChains = 16,
+                MaxSimulationRequests = 160
+            };
+
+            SecurityDeepSimulationModuleResult result2 = await new CombinatorialFlowMatrixRunner(opts2)
+                .ExecuteAsync(new SecurityScenarioContext
+                {
+                    HostContext = factory2,
+                    Graph = graph2,
+                    Client = client2,
+                    AuthAdapter = singleNonOwnerAdapter,
+                    Profile = SecurityAuditProfile.SingleTenant
+                });
+
+            result2.PersonaOperationalStatuses.Should().Contain(
+                static p => string.Equals(p.Persona, nameof(SecurityPersonaDescriptor.IntraTenantNonOwner), StringComparison.Ordinal)
+                    && p.IsOperational,
+                "H4: any live authenticated 2xx for a non-owner persona must promote it to operational");
+        }
+    }
+
+    // --- Test fixtures for Wave 29o (H1, H3, H4, H9) ---
+
+    public sealed class TenantlessCatalogBoardEntity
+    {
+        public Guid Id { get; set; }
+
+        public string Code { get; set; } = string.Empty;
+
+        public string Title { get; set; } = string.Empty;
+
+        public int CategoryId { get; set; } = 1;
+    }
+
+    public sealed class TenantlessCatalogDbContext(DbContextOptions<TenantlessCatalogDbContext> options) : DbContext(options)
+    {
+        public DbSet<TenantlessCatalogBoardEntity> Boards => Set<TenantlessCatalogBoardEntity>();
+
+        public DbSet<IntKeyLabelEntity> Labels => Set<IntKeyLabelEntity>();
+    }
+
+    [ApiController]
+    [Authorize]
+    [Route("api/boards")]
+    public sealed class TenantlessCatalogController(TenantlessCatalogDbContext db) : ControllerBase
+    {
+        [HttpPost]
+        public async Task<IActionResult> CreateAsync([FromBody] CreateIntKeyBoardRequest req, CancellationToken ct)
+        {
+            if (string.Equals(TenantlessCatalogStartup.CurrentMode, "CATALOG", StringComparison.Ordinal))
+            {
+                return StatusCode(403, new { isSuccess = false, errorCode = "ROLE_REQUIRED" });
+            }
+
+            TenantlessCatalogBoardEntity entity = new()
+            {
+                Id = Guid.NewGuid(),
+                Code = "C" + Guid.NewGuid().ToString("N")[..5],
+                Title = req.Title
+            };
+            db.Boards.Add(entity);
+            await db.SaveChangesAsync(ct);
+            return Created($"/api/boards/{entity.Id}", new { isSuccess = true, data = new { id = entity.Id, code = entity.Code, title = entity.Title } });
+        }
+
+        [HttpGet]
+        public async Task<IActionResult> ListAsync(CancellationToken ct)
+        {
+            List<TenantlessCatalogBoardEntity> rows = await db.Boards.AsNoTracking().OrderBy(static x => x.Code).ToListAsync(ct);
+            return Ok(new { isSuccess = true, data = rows.Select(static r => new { id = r.Id, code = r.Code, title = r.Title }) });
+        }
+    }
+
+    public sealed class TenantlessCatalogStartup
+    {
+        public static string CurrentMode { get; set; } = "CATALOGPOST";
+
+        public void ConfigureServices(IServiceCollection services)
+        {
+            SqliteConnection conn = new("Data Source=:memory:");
+            conn.Open();
+            services.AddSingleton(conn);
+            services.AddDbContext<TenantlessCatalogDbContext>(opt => opt.UseSqlite(conn));
+            services.AddAuthentication("NoHyphenJwt")
+                .AddScheme<AuthenticationSchemeOptions, NoHyphenJwtHandler>("NoHyphenJwt", static _ => { });
+            services.AddAuthorization();
+            services.AddControllers()
+                .ConfigureApplicationPartManager(static pm =>
+                {
+                    pm.ApplicationParts.Clear();
+                    pm.FeatureProviders.Add(new SingleControllerFeatureProvider(typeof(TenantlessCatalogController)));
+                });
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            using (IServiceScope scope = app.ApplicationServices.CreateScope())
+            {
+                TenantlessCatalogDbContext db = scope.ServiceProvider.GetRequiredService<TenantlessCatalogDbContext>();
+                db.Database.EnsureCreated();
+                db.Labels.AddRange(new IntKeyLabelEntity { Name = "News" }, new IntKeyLabelEntity { Name = "Offers" });
+                db.Boards.AddRange(
+                    new TenantlessCatalogBoardEntity { Id = Guid.NewGuid(), Code = "VNCTL", Title = "Cat Lai Terminal" },
+                    new TenantlessCatalogBoardEntity { Id = Guid.NewGuid(), Code = "SGSIN", Title = "Singapore Port" });
+                db.SaveChanges();
+            }
+
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseEndpoints(static endpoints => endpoints.MapControllers());
+        }
+    }
+
+    public static class ChildParentTenantStartup
+    {
+        public static string CurrentMode { get; set; } = "CHILDLEAK";
+    }
+
+    public sealed class TenantFolderEntity
+    {
+        public Guid Id { get; set; }
+
+        public string TenantId { get; set; } = string.Empty;
+    }
+
+    public sealed class FolderChildBoardEntity
+    {
+        public Guid Id { get; set; }
+
+        public Guid FolderId { get; set; }
+
+        public TenantFolderEntity? Folder { get; set; }
+
+        public string Code { get; set; } = string.Empty;
+
+        public string Title { get; set; } = string.Empty;
+    }
+
+    public sealed class FolderChildDbContext(DbContextOptions<FolderChildDbContext> options) : DbContext(options)
+    {
+        public DbSet<FolderChildBoardEntity> Boards => Set<FolderChildBoardEntity>();
+
+        public DbSet<TenantFolderEntity> Folders => Set<TenantFolderEntity>();
+    }
+
+    [ApiController]
+    [Authorize]
+    [Route("api/boards")]
+    public sealed class FolderChildBoardsController(FolderChildDbContext db) : ControllerBase
+    {
+        [HttpPost]
+        public async Task<IActionResult> CreateAsync([FromBody] CreateIntKeyBoardRequest req, CancellationToken ct)
+        {
+            FolderChildBoardEntity entity = new()
+            {
+                Id = Guid.NewGuid(),
+                Folder = new TenantFolderEntity { Id = Guid.NewGuid(), TenantId = User.FindFirstValue("tenant_id") ?? string.Empty },
+                Code = "F" + Guid.NewGuid().ToString("N")[..5],
+                Title = req.Title
+            };
+            db.Boards.Add(entity);
+            await db.SaveChangesAsync(ct);
+            return Created($"/api/boards/{entity.Id}", new { isSuccess = true, data = new { id = entity.Id, title = entity.Title } });
+        }
+
+        [HttpGet]
+        public async Task<IActionResult> ListAsync(CancellationToken ct)
+        {
+            string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
+            bool leak = string.Equals(ChildParentTenantStartup.CurrentMode, "CHILDLEAK", StringComparison.Ordinal);
+            List<FolderChildBoardEntity> rows = await db.Boards.AsNoTracking()
+                .Where(x => leak || (x.Folder != null && x.Folder.TenantId == tenant))
+                .OrderBy(static x => x.Code)
+                .ToListAsync(ct);
+            return Ok(new { isSuccess = true, data = rows.Select(static r => new { id = r.Id, code = r.Code, title = r.Title }) });
+        }
+    }
+
+    public sealed class FolderChildTenantStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            SqliteConnection conn = new("Data Source=:memory:");
+            conn.Open();
+            services.AddSingleton(conn);
+            services.AddDbContext<FolderChildDbContext>(opt => opt.UseSqlite(conn));
+            services.AddAuthentication("NoHyphenJwt")
+                .AddScheme<AuthenticationSchemeOptions, NoHyphenJwtHandler>("NoHyphenJwt", static _ => { });
+            services.AddAuthorization();
+            services.AddControllers()
+                .ConfigureApplicationPartManager(static pm =>
+                {
+                    pm.ApplicationParts.Clear();
+                    pm.FeatureProviders.Add(new SingleControllerFeatureProvider(typeof(FolderChildBoardsController)));
+                });
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            using (IServiceScope scope = app.ApplicationServices.CreateScope())
+            {
+                FolderChildDbContext db = scope.ServiceProvider.GetRequiredService<FolderChildDbContext>();
+                db.Database.EnsureCreated();
+            }
+
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseEndpoints(static endpoints => endpoints.MapControllers());
+        }
+    }
+
+    public sealed class TenantWorkspaceEntity
+    {
+        public Guid Id { get; set; }
+
+        public string TenantId { get; set; } = string.Empty;
+    }
+
+    public sealed class WorkspaceChildBoardEntity
+    {
+        public Guid Id { get; set; }
+
+        public Guid WorkspaceId { get; set; }
+
+        public TenantWorkspaceEntity? Workspace { get; set; }
+
+        public string Code { get; set; } = string.Empty;
+
+        public string Title { get; set; } = string.Empty;
+    }
+
+    public sealed class WorkspaceChildDbContext(DbContextOptions<WorkspaceChildDbContext> options) : DbContext(options)
+    {
+        public DbSet<WorkspaceChildBoardEntity> Boards => Set<WorkspaceChildBoardEntity>();
+
+        public DbSet<TenantWorkspaceEntity> Workspaces => Set<TenantWorkspaceEntity>();
+    }
+
+    [ApiController]
+    [Authorize]
+    [Route("api/boards")]
+    public sealed class WorkspaceChildBoardsController(WorkspaceChildDbContext db) : ControllerBase
+    {
+        [HttpPost]
+        public async Task<IActionResult> CreateAsync([FromBody] CreateIntKeyBoardRequest req, CancellationToken ct)
+        {
+            WorkspaceChildBoardEntity entity = new()
+            {
+                Id = Guid.NewGuid(),
+                Workspace = new TenantWorkspaceEntity { Id = Guid.NewGuid(), TenantId = User.FindFirstValue("tenant_id") ?? string.Empty },
+                Code = "W" + Guid.NewGuid().ToString("N")[..5],
+                Title = req.Title
+            };
+            db.Boards.Add(entity);
+            await db.SaveChangesAsync(ct);
+            return Created($"/api/boards/{entity.Id}", new { isSuccess = true, data = new { id = entity.Id, title = entity.Title } });
+        }
+
+        [HttpGet]
+        public async Task<IActionResult> ListAsync(CancellationToken ct)
+        {
+            string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
+            bool leak = string.Equals(ChildParentTenantStartup.CurrentMode, "CHILDLEAK", StringComparison.Ordinal);
+            List<WorkspaceChildBoardEntity> rows = await db.Boards.AsNoTracking()
+                .Where(x => leak || (x.Workspace != null && x.Workspace.TenantId == tenant))
+                .OrderBy(static x => x.Code)
+                .ToListAsync(ct);
+            return Ok(new { isSuccess = true, data = rows.Select(static r => new { id = r.Id, code = r.Code, title = r.Title }) });
+        }
+    }
+
+    public sealed class WorkspaceChildTenantStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            SqliteConnection conn = new("Data Source=:memory:");
+            conn.Open();
+            services.AddSingleton(conn);
+            services.AddDbContext<WorkspaceChildDbContext>(opt => opt.UseSqlite(conn));
+            services.AddAuthentication("NoHyphenJwt")
+                .AddScheme<AuthenticationSchemeOptions, NoHyphenJwtHandler>("NoHyphenJwt", static _ => { });
+            services.AddAuthorization();
+            services.AddControllers()
+                .ConfigureApplicationPartManager(static pm =>
+                {
+                    pm.ApplicationParts.Clear();
+                    pm.FeatureProviders.Add(new SingleControllerFeatureProvider(typeof(WorkspaceChildBoardsController)));
+                });
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            using (IServiceScope scope = app.ApplicationServices.CreateScope())
+            {
+                WorkspaceChildDbContext db = scope.ServiceProvider.GetRequiredService<WorkspaceChildDbContext>();
+                db.Database.EnsureCreated();
+            }
+
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseEndpoints(static endpoints => endpoints.MapControllers());
+        }
+    }
+
+    private sealed class CapturingRolePermissionAuthAdapter : ISecurityAuthAdapter
+    {
+        public SecurityPersonaAuthRequest? LastRequest { get; private set; }
+
+        public string SchemeName => "CapturingTestAuth";
+
+        public bool SupportsPersona(SecurityPersonaDescriptor persona) => true;
+
+        public Task<SecurityAuthEnvelope> AuthenticateAsync(
+            SecurityPersonaAuthRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            LastRequest = request;
+            return Task.FromResult(new SecurityAuthEnvelope
+            {
+                Persona = request.Persona,
+                IsSupported = true,
+                BearerToken = "test-token"
+            });
+        }
+    }
+
+    private sealed class MinimalTestHostContext(IServiceProvider services, HttpClient client) : ISecurityTestHostContext
+    {
+        public IServiceProvider Services { get; } = services;
+
+        public IDictionary<string, object?> Properties { get; } = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+
+        public HttpClient CreateClient() => client;
+    }
+
+    private sealed class H4MultiPersonaAuthAdapter(bool includeInsufficientRole = true) : ISecurityAuthAdapter
+    {
+        private const string Secret = "wave29o-h4-test-secret-0123456789";
+
+        public string SchemeName => "H4MultiPersonaJwt";
+
+        public bool SupportsPersona(SecurityPersonaDescriptor persona) => persona switch
+        {
+            SecurityPersonaDescriptor.AuthorizedOwner => true,
+            SecurityPersonaDescriptor.IntraTenantNonOwner => true,
+            SecurityPersonaDescriptor.InsufficientPermissionOrRole => includeInsufficientRole,
+            _ => false
+        };
+
+        public Task<SecurityAuthEnvelope> AuthenticateAsync(
+            SecurityPersonaAuthRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            (string sub, string role) = request.Persona switch
+            {
+                SecurityPersonaDescriptor.AuthorizedOwner => ("owner-a", "Admin"),
+                SecurityPersonaDescriptor.IntraTenantNonOwner => ("nonowner-b", "User"),
+                _ => ("lowpriv-c", "User")
+            };
+
+            string header = Convert.ToBase64String(Encoding.UTF8.GetBytes("""{"alg":"HS256","typ":"JWT"}"""))
+                .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            string payload = Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["sub"] = sub,
+                ["tenant_id"] = "tenant-a",
+                ["role"] = role,
+                ["exp"] = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds()
+            }))).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            using HMACSHA256 hmac = new(Encoding.UTF8.GetBytes(Secret));
+            string sig = Convert.ToBase64String(hmac.ComputeHash(Encoding.UTF8.GetBytes($"{header}.{payload}")))
+                .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+            return Task.FromResult(new SecurityAuthEnvelope
+            {
+                Persona = request.Persona,
+                IsSupported = true,
+                BearerToken = $"{header}.{payload}.{sig}",
+                TenantHeaderName = "X-Tenant-Id",
+                TenantHeaderValue = "tenant-a"
+            });
+        }
+    }
+
+    [ApiController]
+    [Authorize]
+    public sealed class H4AuthGetController : ControllerBase
+    {
+        [HttpGet("api/v1/auth/user-configs")]
+        public IActionResult GetUserConfigs()
+        {
+            string sub = User.FindFirstValue("sub") ?? string.Empty;
+            if (H4AuthGetStartup.DenyFirstNonOwnerCall && string.Equals(sub, "nonowner-b", StringComparison.Ordinal))
+            {
+                int count = Interlocked.Increment(ref H4AuthGetStartup.NonOwnerAuthConfigCalls);
+                if (count == 1)
+                {
+                    return Forbid();
+                }
+            }
+
+            return Ok(new { isSuccess = true, data = new { user = sub, theme = "dark" } });
+        }
+
+        [HttpGet("api/v1/admin-items")]
+        [Authorize(Roles = "Admin")]
+        public IActionResult GetAdminItems()
+            => Ok(new { isSuccess = true, data = new[] { new { id = "item-1", name = "Admin Item" } } });
+    }
+
+    public sealed class H4AuthGetStartup
+    {
+        public static bool DenyFirstNonOwnerCall { get; set; }
+
+        public static int NonOwnerAuthConfigCalls;
+
+        public static void ResetCounters() => Interlocked.Exchange(ref NonOwnerAuthConfigCalls, 0);
+
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddAuthentication("NoHyphenJwt")
+                .AddScheme<AuthenticationSchemeOptions, NoHyphenJwtHandler>("NoHyphenJwt", static _ => { });
+            services.AddAuthorization();
+            services.AddControllers()
+                .ConfigureApplicationPartManager(static pm =>
+                {
+                    pm.ApplicationParts.Clear();
+                    pm.FeatureProviders.Add(new SingleControllerFeatureProvider(typeof(H4AuthGetController)));
+                });
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
             app.UseRouting();
             app.UseAuthentication();
             app.UseAuthorization();

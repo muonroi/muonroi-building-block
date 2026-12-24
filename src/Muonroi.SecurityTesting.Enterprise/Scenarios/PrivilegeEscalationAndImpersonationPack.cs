@@ -549,9 +549,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                                     EndpointId: endpoint.EndpointId,
                                     Outcome: "Fail",
                                     StatusCode: outcome.StatusCode,
-                                    Reason: handledByTestDouble
-                                        ? "SuspectedPrivilegeEscalationHandledByTestDouble"
-                                        : "SideEffectLeakOnRejectedRequest",
+                                    Reason: "SideEffectLeakOnRejectedRequest",
                                     Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites={outcome.SubstantiveWriteCount}{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}"));
                         }
                         else
@@ -617,13 +615,11 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                                 priorResourceFamilyHint = outcome.ResourceFamilyHint;
                             }
 
-                            string confirmedReason = handledByTestDouble
-                                ? "SuspectedPrivilegeEscalationHandledByTestDouble"
-                                : outcome.SubstantiveWriteCount > 0
-                                    ? "DbWriteConfirmedPrivilegeEscalation"
-                                    : outcome.PeerSqlWrites > 0
-                                        ? "PeerSqlWriteConfirmedPrivilegeEscalation"
-                                        : "RowSnapshotConfirmedPrivilegeEscalation";
+                            string confirmedReason = outcome.SubstantiveWriteCount > 0
+                                ? "DbWriteConfirmedPrivilegeEscalation"
+                                : outcome.PeerSqlWrites > 0
+                                    ? "PeerSqlWriteConfirmedPrivilegeEscalation"
+                                    : "RowSnapshotConfirmedPrivilegeEscalation";
 
                             RecordOracleVerification(
                                 context,
@@ -868,15 +864,16 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             {
                 List<string> accepted = [.. dbConfirmedDetails, .. logicalSuccessDetails];
                 bool hasVerifiedMutation = dbConfirmedDetails.Count > 0;
-                string verificationTag = handledByTestDouble
-                    ? $"Suspected Privilege Escalation (HandledByTestDouble={endpointTestDoubleType})"
-                    : hasVerifiedMutation
-                        ? "DB-VERIFIED Privilege Escalation (mutating SQL/row change executed by unprivileged caller)"
+                bool downgradeForTestDouble = handledByTestDouble && !hasVerifiedMutation;
+                string verificationTag = hasVerifiedMutation
+                    ? "DB-VERIFIED Privilege Escalation (mutating SQL/row change executed by unprivileged caller)"
+                    : downgradeForTestDouble
+                        ? $"Suspected Privilege Escalation (HandledByTestDouble={endpointTestDoubleType})"
                         : "Suspected (DB unobservable) Privilege Escalation / Unauthorized Impersonation";
-                string verificationCode = handledByTestDouble
-                    ? $"SuspectedHandledByTestDouble({endpointTestDoubleType})"
-                    : hasVerifiedMutation
-                        ? "DbWriteConfirmed"
+                string verificationCode = hasVerifiedMutation
+                    ? "DbWriteConfirmed"
+                    : downgradeForTestDouble
+                        ? $"SuspectedHandledByTestDouble({endpointTestDoubleType})"
                         : "SuspectedDbUnobservable";
                 string affectedTablesEvidence = confirmedAffectedTables.Count > 0
                     ? $", AffectedTables=[{FormatTableSummary(confirmedAffectedTables)}]"
@@ -894,11 +891,11 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     : string.Empty;
 
                 // S3 / R10 strict calibration: Critical ONLY when actual write/mutation is confirmed.
-                // S1 test-double cap: cap at Medium when endpoint depends on a test double.
+                // H5 / S1 test-double cap: cap at Medium ONLY when no real DB/peer mutation was verified.
                 MSecuritySeverity severity = hasVerifiedMutation
                     ? MSecuritySeverity.Critical
                     : MSecuritySeverity.High;
-                if (handledByTestDouble && severity > MSecuritySeverity.Medium)
+                if (downgradeForTestDouble && severity > MSecuritySeverity.Medium)
                 {
                     severity = MSecuritySeverity.Medium;
                 }

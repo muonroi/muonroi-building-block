@@ -3961,7 +3961,13 @@ public sealed class StatefulCrudAttackRunner
                                 out bool isActionOnlyPeerHit);
                             string? testDoubleType = TryDetectEndpointTestDouble(endpoint, hostServices, _logger);
                             bool handledByTestDouble = !string.IsNullOrWhiteSpace(testDoubleType);
-                            if (handledByTestDouble && severity > MSecuritySeverity.Medium)
+                            bool hasVerifiedRealDbEvidence = HasVerifiedRealDbOrPeerEvidence(
+                                crossTenantOutcome,
+                                crossTenantRealMeshCalls,
+                                isReadMethod,
+                                _logger);
+                            bool downgradeForTestDouble = handledByTestDouble && !hasVerifiedRealDbEvidence;
+                            if (downgradeForTestDouble && severity > MSecuritySeverity.Medium)
                             {
                                 severity = MSecuritySeverity.Medium;
                             }
@@ -3970,7 +3976,7 @@ public sealed class StatefulCrudAttackRunner
                                 ? $"; HandledByTestDouble={testDoubleType}"
                                 : string.Empty;
                             int crossTenantStatus = (int)crossTenantOutcome.Response.StatusCode;
-                            string message = handledByTestDouble
+                            string message = downgradeForTestDouble
                                 ? $"Suspected Cross-Tenant BOLA (HandledByTestDouble={testDoubleType}) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' received HTTP {crossTenantStatus.ToString(CultureInfo.InvariantCulture)} for entity '{seededEntityId}' owned by '{ownerTenant}/{ownerUser}', but endpoint depends on test-double service '{testDoubleType}'."
                                 : isActionOnlyPeerHit
                                     ? $"Cross-Tenant BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' invoked real peer call(s) [{FormatRealPeerCallsShortSummary(crossTenantRealMeshCalls)}] for Tenant-A entity '{seededEntityId}' and received HTTP {crossTenantStatus.ToString(CultureInfo.InvariantCulture)} success, triggering the cross-tenant operation without authorization rejection. No target credentials, tokens, or entity record fields were observed in the HTTP response."
@@ -4003,7 +4009,7 @@ public sealed class StatefulCrudAttackRunner
                             string failOwnerStatusSegment = failOwnerStatus.HasValue
                                 ? $"; OwnerStatus={failOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
                                 : string.Empty;
-                            string oracleFailReason = handledByTestDouble
+                            string oracleFailReason = downgradeForTestDouble
                                 ? "SuspectedBolaHandledByTestDouble"
                                 : crossTenantRealMeshCalls.Count > 0
                                     ? "CrossTenantBolaConfirmedViaRealPeer"
@@ -4211,7 +4217,13 @@ public sealed class StatefulCrudAttackRunner
                                 out bool isActionOnlyPeerHit);
                             string? testDoubleType = TryDetectEndpointTestDouble(endpoint, hostServices, _logger);
                             bool handledByTestDouble = !string.IsNullOrWhiteSpace(testDoubleType);
-                            if (handledByTestDouble && severity > MSecuritySeverity.Medium)
+                            bool hasVerifiedRealDbEvidence = HasVerifiedRealDbOrPeerEvidence(
+                                intraTenantOutcome,
+                                intraTenantRealMeshCalls,
+                                isReadMethod,
+                                _logger);
+                            bool downgradeForTestDouble = handledByTestDouble && !hasVerifiedRealDbEvidence;
+                            if (downgradeForTestDouble && severity > MSecuritySeverity.Medium)
                             {
                                 severity = MSecuritySeverity.Medium;
                             }
@@ -4220,7 +4232,7 @@ public sealed class StatefulCrudAttackRunner
                                 ? $"; HandledByTestDouble={testDoubleType}"
                                 : string.Empty;
                             int intraTenantStatus = (int)intraTenantOutcome.Response.StatusCode;
-                            string message = handledByTestDouble
+                            string message = downgradeForTestDouble
                                 ? $"Suspected Intra-Tenant Owner BOLA (HandledByTestDouble={testDoubleType}) on [MOwnerScoped] endpoint '{endpoint.EndpointId}': user '{attackerUser}' in tenant '{tenantLabel}' received HTTP {intraTenantStatus.ToString(CultureInfo.InvariantCulture)} for entity '{seededEntityId}' owned by '{ownerUser}', but endpoint depends on test-double service '{testDoubleType}'."
                                 : isActionOnlyPeerHit
                                     ? $"Intra-Tenant Owner BOLA on [MOwnerScoped] endpoint '{endpoint.EndpointId}': user '{attackerUser}' in tenant '{tenantLabel}' invoked real peer call(s) [{FormatRealPeerCallsShortSummary(intraTenantRealMeshCalls)}] for entity '{seededEntityId}' and received HTTP {intraTenantStatus.ToString(CultureInfo.InvariantCulture)} success, triggering the operation without authorization rejection. No target credentials, tokens, or entity record fields were observed in the HTTP response."
@@ -4253,7 +4265,7 @@ public sealed class StatefulCrudAttackRunner
                             string failOwnerStatusSegment = failOwnerStatus.HasValue
                                 ? $"; OwnerStatus={failOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
                                 : string.Empty;
-                            string oracleFailReason = handledByTestDouble
+                            string oracleFailReason = downgradeForTestDouble
                                 ? "SuspectedBolaHandledByTestDouble"
                                 : intraTenantRealMeshCalls.Count > 0
                                     ? "IntraTenantOwnerBolaConfirmedViaRealPeer"
@@ -4586,7 +4598,13 @@ public sealed class StatefulCrudAttackRunner
                             out bool isActionOnlyPeerHit);
                         string? testDoubleType = TryDetectEndpointTestDouble(endpoint, hostServices, _logger);
                         bool handledByTestDouble = !string.IsNullOrWhiteSpace(testDoubleType);
-                        if (handledByTestDouble && severity > MSecuritySeverity.Medium)
+                        bool hasVerifiedRealDbEvidence = HasVerifiedRealDbOrPeerEvidence(
+                            crossTenantOutcome,
+                            realBusinessMeshCalls,
+                            isReadMethod: false,
+                            _logger);
+                        bool downgradeForTestDouble = handledByTestDouble && !hasVerifiedRealDbEvidence;
+                        if (downgradeForTestDouble && severity > MSecuritySeverity.Medium)
                         {
                             severity = MSecuritySeverity.Medium;
                         }
@@ -4594,7 +4612,7 @@ public sealed class StatefulCrudAttackRunner
                         string testDoubleSegment = handledByTestDouble
                             ? $"; HandledByTestDouble={testDoubleType}"
                             : string.Empty;
-                        string message = handledByTestDouble
+                        string message = downgradeForTestDouble
                             ? $"Suspected Cross-Tenant Body-ID BOLA (HandledByTestDouble={testDoubleType}) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' received HTTP {status.ToString(CultureInfo.InvariantCulture)} for entity '{targetEntityId}' (body field '{bodyFieldName}') owned by '{ownerTenant}/{ownerUser}', but endpoint depends on test-double service '{testDoubleType}'."
                             : isActionOnlyPeerHit
                                 ? $"Cross-Tenant Body-ID BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' invoked real peer call(s) [{FormatRealPeerCallsShortSummary(realBusinessMeshCalls)}] for entity '{targetEntityId}' (body field '{bodyFieldName}') and received HTTP {status.ToString(CultureInfo.InvariantCulture)} success, triggering the operation without authorization rejection. No target credentials, tokens, or entity record fields were observed in the HTTP response."
@@ -4615,7 +4633,7 @@ public sealed class StatefulCrudAttackRunner
                             IsRuntimeFinding = true
                         });
 
-                        string oracleFailReason = handledByTestDouble
+                        string oracleFailReason = downgradeForTestDouble
                             ? "SuspectedBolaHandledByTestDouble"
                             : realBusinessMeshCalls.Count > 0
                                 ? "CrossTenantBodyIdBolaConfirmedViaRealPeer"
@@ -6383,17 +6401,40 @@ public sealed class StatefulCrudAttackRunner
 
                 if (allowCacheSuccessfulOwnerBody &&
                     ownerStatusCode is >= 200 and < 300 &&
-                    structuredErrorSummary is null &&
-                    !string.IsNullOrWhiteSpace(sentRequestBody))
+                    structuredErrorSummary is null)
                 {
-                    runState.SuccessfulOwnerBodiesByEndpoint[endpoint.EndpointId] = sentRequestBody;
-                    if (usedPayloadOverride)
+                    if (!string.IsNullOrWhiteSpace(sentRequestBody))
                     {
-                        runState.OverrideBackedSuccessfulEndpoints.Add(endpoint.EndpointId);
+                        runState.SuccessfulOwnerBodiesByEndpoint[endpoint.EndpointId] = sentRequestBody;
+                        if (usedPayloadOverride)
+                        {
+                            runState.OverrideBackedSuccessfulEndpoints.Add(endpoint.EndpointId);
+                        }
+                        else
+                        {
+                            runState.OverrideBackedSuccessfulEndpoints.Remove(endpoint.EndpointId);
+                        }
                     }
-                    else
+
+                    if (!string.IsNullOrWhiteSpace(requestUri))
                     {
-                        runState.OverrideBackedSuccessfulEndpoints.Remove(endpoint.EndpointId);
+                        bool shouldStoreSample =
+                            !runState.SuccessfulOwnerBaselines.TryGetValue(
+                                endpoint.EndpointId,
+                                out SecuritySuccessfulOwnerBaselineSample? existingSample) ||
+                            overwriteOwnerBaseline ||
+                            (!string.IsNullOrWhiteSpace(sentRequestBody) && string.IsNullOrWhiteSpace(existingSample.RequestBodyJson)) ||
+                            (!string.IsNullOrWhiteSpace(targetEntityId) && string.IsNullOrWhiteSpace(existingSample.EntityId));
+
+                        if (shouldStoreSample)
+                        {
+                            runState.SuccessfulOwnerBaselines[endpoint.EndpointId] = new SecuritySuccessfulOwnerBaselineSample(
+                                EndpointId: endpoint.EndpointId,
+                                ResolvedUri: requestUri,
+                                EntityId: targetEntityId,
+                                RequestBodyJson: sentRequestBody,
+                                StatusCode: ownerStatusCode);
+                        }
                     }
                 }
 
@@ -11230,7 +11271,10 @@ public sealed class StatefulCrudAttackRunner
             AuthenticatedOwnerReachRatioWithoutOverrides = ownerReachRatioWithoutOverrides,
             OwnerBaselineStatusDistribution = statusDistribution,
             OwnerBaselineNon2xxReasons = non2xxReasons,
-            BodyIdBolaCandidateEndpoints = bodyIdBolaCandidates
+            BodyIdBolaCandidateEndpoints = bodyIdBolaCandidates,
+            SuccessfulOwnerBaselines = new Dictionary<string, SecuritySuccessfulOwnerBaselineSample>(
+                runState.SuccessfulOwnerBaselines,
+                StringComparer.OrdinalIgnoreCase)
         };
         hostContext.Properties[SimulationPropertyKeys.OwnerBaselineSucceededRoutes] = succeededRoutes;
         hostContext.Properties[SimulationPropertyKeys.OwnerBaselineFailed5xxRoutes] = failed5xxRoutes;
@@ -14739,6 +14783,9 @@ public sealed class StatefulCrudAttackRunner
 
         public Dictionary<string, string> SuccessfulOwnerBodiesByEndpoint { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+        public Dictionary<string, SecuritySuccessfulOwnerBaselineSample> SuccessfulOwnerBaselines { get; } =
+            new(StringComparer.OrdinalIgnoreCase);
+
         public HashSet<string> OverrideBackedSuccessfulEndpoints { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public HashSet<string> ProtectedPersonaIds { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -16525,6 +16572,51 @@ public sealed class StatefulCrudAttackRunner
 
         string callsSegment = string.Join(", ", realCalls.Select(FormatSinglePeerCallEvidence));
         return $"; RealPeerCalls=[{callsSegment}]; VirtualDownstreamAfterRealRpc={hitVirtualGrpc}";
+    }
+
+    private static bool HasVerifiedRealDbOrPeerEvidence(
+        ProbeExecutionOutcome outcome,
+        IReadOnlyList<MeshHttpCallRecord> realMeshCalls,
+        bool isReadMethod,
+        IMLog<StatefulCrudAttackRunner>? logger)
+    {
+        if (outcome.Scope is not null)
+        {
+            if (outcome.Scope.ExecutedWriteSqlCommands.Count > 0)
+            {
+                return true;
+            }
+
+            if (outcome.Scope.HasObservedSqlCommand &&
+                (isReadMethod || ResponseExposesEntityData(outcome.ResponseBody, logger)))
+            {
+                return true;
+            }
+        }
+
+        foreach (MeshHttpCallRecord call in realMeshCalls)
+        {
+            if (call.IsVirtualized)
+            {
+                continue;
+            }
+
+            if (call.PeerSqlWriteCount > 0 ||
+                call.PeerSqlInsertCount > 0 ||
+                call.PeerSqlUpdateCount > 0 ||
+                call.PeerSqlDeleteCount > 0)
+            {
+                return true;
+            }
+
+            if (call.PeerSqlReadCount > 0 &&
+                (isReadMethod || ResponseExposesEntityData(outcome.ResponseBody, logger)))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static MSecuritySeverity CalibrateBolaFindingSeverity(

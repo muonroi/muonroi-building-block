@@ -886,50 +886,154 @@ public sealed class ResourceFlowGraphBuilder
     }
 
     /// <summary>
-    /// Extracts the normalized lowercase root resource family name from a route template
-    /// (for example <c>/api/v1/orders/{id}/approve</c> resolves to <c>orders</c>).
-    /// </summary>
-    private static readonly HashSet<string> ModuleAreaPrefixes = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "crm",
-        "llm",
-        "admin",
-        "internal",
-        "public",
-        "external",
-        "management",
-        "portal",
-        "system",
-        "v1",
-        "v2",
-        "v3"
-    };
-
-    /// <summary>
-    /// Extracts the normalized lowercase resource family name from an endpoint route template.
-    /// Skips API-version tokens (including <c>v{version:apiVersion}</c>) and combines area prefixes
-    /// (such as <c>crm</c>/<c>llm</c>) with their domain resource noun so distinct entities never
-    /// collide inside the same <see cref="ResourceFamilyGroup"/>.
+    /// Extracts the normalized lowercase resource family name from a single endpoint route template
+    /// using static literal segments appearing before the first non-version route placeholder.
+    /// For multi-endpoint API graphs, <see cref="Build"/> uses <see cref="ResolveResourceFamilies"/>
+    /// to infer namespace prefixes strictly from graph topology without hardcoded area lists.
     /// </summary>
     /// <param name="routeTemplate">The endpoint route template.</param>
     /// <returns>The normalized lowercase root resource family name.</returns>
     public string ExtractResourceFamily(string? routeTemplate)
     {
-        if (string.IsNullOrWhiteSpace(routeTemplate))
+        (IReadOnlyList<string> prefixSegments, _) = ParseRoutePrefixBeforeFirstParam(routeTemplate);
+        return prefixSegments.Count == 0 ? "root" : prefixSegments[0];
+    }
+
+    /// <summary>
+    /// Resolves granular resource family names across all endpoints in <paramref name="endpoints"/>
+    /// purely from graph structure (with zero hardcoded namespace/module prefix lists).
+    /// </summary>
+    /// <param name="endpoints">The API endpoints discovered in the security graph.</param>
+    /// <returns>A dictionary mapping each <c>EndpointId</c> to its resolved lowercase resource family name.</returns>
+    public static IReadOnlyDictionary<string, string> ResolveResourceFamilies(
+        IReadOnlyList<MApiSecurityEndpointNode> endpoints)
+    {
+        ArgumentNullException.ThrowIfNull(endpoints);
+
+        List<(MApiSecurityEndpointNode Endpoint, IReadOnlyList<string> PrefixBeforeFirstParam, string? FirstParamName, bool IsMutating)> parsed = new(endpoints.Count);
+        HashSet<string> rootsWithSingleSegment = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, HashSet<string>> distinctS1ByS0 = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, HashSet<string>> distinctActiveS1ByS0 = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> rootsWithAnySecondLevelParam = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (MApiSecurityEndpointNode endpoint in endpoints)
         {
-            return "root";
+            (IReadOnlyList<string> prefixSegments, string? firstParamName) =
+                ParseRoutePrefixBeforeFirstParam(endpoint.Transport.RouteTemplate);
+            string verb = (endpoint.Transport.HttpMethod ?? "GET").Trim().ToUpperInvariant();
+            bool isMutating = verb is "POST" or "PUT" or "PATCH" or "DELETE";
+
+            parsed.Add((endpoint, prefixSegments, firstParamName, isMutating));
+
+            if (prefixSegments.Count == 1)
+            {
+                rootsWithSingleSegment.Add(prefixSegments[0]);
+            }
+            else if (prefixSegments.Count >= 2)
+            {
+                string s0 = prefixSegments[0];
+                string s1 = prefixSegments[1];
+
+                if (!distinctS1ByS0.TryGetValue(s0, out HashSet<string>? allS1))
+                {
+                    allS1 = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    distinctS1ByS0[s0] = allS1;
+                }
+
+                allS1.Add(s1);
+
+                if (!string.IsNullOrWhiteSpace(firstParamName))
+                {
+                    rootsWithAnySecondLevelParam.Add(s0);
+                }
+
+                if (!string.IsNullOrWhiteSpace(firstParamName) || isMutating)
+                {
+                    if (!distinctActiveS1ByS0.TryGetValue(s0, out HashSet<string>? activeS1))
+                    {
+                        activeS1 = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        distinctActiveS1ByS0[s0] = activeS1;
+                    }
+
+                    activeS1.Add(s1);
+                }
+            }
         }
 
-        string[] rawSegments = routeTemplate.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        List<string> staticSegments = [];
+        // A first segment s0 is a namespace prefix strictly from graph topology iff:
+        // (a) No endpoint sits directly at s0 (prefixBeforeFirstParam.Count == 1) AND s0 either groups >= 2 distinct
+        //     sub-segments or hosts a parameterized sub-resource (e.g. exports/sessions/{id}); OR
+        // (b) s0 hosts >= 2 distinct 2nd-level segments that each have a route placeholder or mutating HTTP verb.
+        HashSet<string> namespacePrefixes = new(StringComparer.OrdinalIgnoreCase);
+        foreach ((string s0, HashSet<string> allS1) in distinctS1ByS0)
+        {
+            bool noSingleSegmentEndpoint = !rootsWithSingleSegment.Contains(s0);
+            bool hasMultipleSubSegments = allS1.Count >= 2;
+            bool hasParameterizedSubSegment = rootsWithAnySecondLevelParam.Contains(s0);
+            int activeSubSegmentCount = distinctActiveS1ByS0.TryGetValue(s0, out HashSet<string>? activeSet)
+                ? activeSet.Count
+                : 0;
+
+            if ((noSingleSegmentEndpoint && (hasMultipleSubSegments || hasParameterizedSubSegment))
+                || activeSubSegmentCount >= 2)
+            {
+                namespacePrefixes.Add(s0);
+            }
+        }
+
+        Dictionary<string, string> resolved = new(StringComparer.OrdinalIgnoreCase);
+        foreach ((MApiSecurityEndpointNode endpoint, IReadOnlyList<string> prefixSegments, _, _) in parsed)
+        {
+            string family;
+            if (prefixSegments.Count == 0)
+            {
+                family = "root";
+            }
+            else if (prefixSegments.Count >= 2 && namespacePrefixes.Contains(prefixSegments[0]))
+            {
+                family = $"{prefixSegments[0]}/{prefixSegments[1]}";
+            }
+            else
+            {
+                family = prefixSegments[0];
+            }
+
+            resolved[endpoint.EndpointId] = family;
+        }
+
+        return resolved;
+    }
+
+    internal static (IReadOnlyList<string> PrefixBeforeFirstParam, string? FirstParamName) ParseRoutePrefixBeforeFirstParam(
+        string? routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return ([], null);
+        }
+
+        string pathOnly = routeTemplate.Split('?', '#')[0];
+        string[] rawSegments = pathOnly.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        List<string> prefixSegments = [];
+        string? firstParamName = null;
+
         foreach (string raw in rawSegments)
         {
             string segment = raw.Trim();
-            if (segment.Length == 0
-                || segment.StartsWith('{')
-                || segment.Contains('{', StringComparison.Ordinal))
+            if (segment.Length == 0)
             {
                 continue;
+            }
+
+            if (segment.Contains('{', StringComparison.Ordinal))
+            {
+                if (IsApiVersionPlaceholderSegment(segment))
+                {
+                    continue;
+                }
+
+                firstParamName = ExtractNormalizedPlaceholderName(segment);
+                break;
             }
 
             if (SkippedPrefixSegments.Contains(segment) || VersionSegmentRegex.IsMatch(segment))
@@ -937,25 +1041,42 @@ public sealed class ResourceFlowGraphBuilder
                 continue;
             }
 
-            staticSegments.Add(segment.ToLowerInvariant());
+            prefixSegments.Add(segment.ToLowerInvariant());
         }
 
-        if (staticSegments.Count == 0)
+        return (prefixSegments, firstParamName);
+    }
+
+    private static bool IsApiVersionPlaceholderSegment(string segment)
+    {
+        string? normalized = ExtractNormalizedPlaceholderName(segment);
+        return string.Equals(normalized, "version", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "apiversion", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? ExtractNormalizedPlaceholderName(string segment)
+    {
+        int openIdx = segment.IndexOf('{');
+        int closeIdx = segment.IndexOf('}', openIdx + 1);
+        if (openIdx < 0 || closeIdx <= openIdx + 1)
         {
-            return "root";
+            return null;
         }
 
-        if (staticSegments.Count >= 2 && ModuleAreaPrefixes.Contains(staticSegments[0]))
+        string inner = segment[(openIdx + 1)..closeIdx];
+        int sepIdx = inner.IndexOfAny([':', '?', '=']);
+        string rawName = (sepIdx >= 0 ? inner[..sepIdx] : inner).Trim().TrimStart('*');
+        if (string.IsNullOrWhiteSpace(rawName))
         {
-            return $"{staticSegments[0]}/{staticSegments[1]}";
+            return null;
         }
 
-        return staticSegments[0];
+        return rawName.ToLowerInvariant();
     }
 
     /// <summary>
     /// Singularizes a normalized plural resource family name for FK-less cross-resource identifier matching
-    /// (for example <c>orders</c> -&gt; <c>order</c>, <c>companies</c> -&gt; <c>company</c>).
+    /// (for example <c>orders</c> -&gt; <c>order</c>, <c>companies</c> -&gt; <c>company</c>, <c>mdm/ports</c> -&gt; <c>port</c>).
     /// </summary>
     /// <param name="resourceFamily">Normalized resource family name.</param>
     /// <returns>The singularized lowercase resource name.</returns>
@@ -967,6 +1088,12 @@ public sealed class ResourceFlowGraphBuilder
         }
 
         string lower = resourceFamily.Trim().ToLowerInvariant();
+        int slashIdx = lower.LastIndexOf('/');
+        if (slashIdx >= 0 && slashIdx + 1 < lower.Length)
+        {
+            lower = lower[(slashIdx + 1)..];
+        }
+
         if (lower.Length <= 2)
         {
             return lower;
@@ -1106,11 +1233,14 @@ public sealed class ResourceFlowGraphBuilder
     {
         ArgumentNullException.ThrowIfNull(graph);
 
+        IReadOnlyDictionary<string, string> resolvedFamilies = ResolveResourceFamilies(graph.Endpoints);
         List<ClassifiedEndpointNode> classifiedNodes = [];
         foreach (MApiSecurityEndpointNode endpoint in graph.Endpoints)
         {
             SecurityEndpointArchetype archetype = ClassifyArchetype(endpoint);
-            string family = ExtractResourceFamily(endpoint.Transport.RouteTemplate);
+            string family = resolvedFamilies.TryGetValue(endpoint.EndpointId, out string? resolvedFamily)
+                ? resolvedFamily
+                : ExtractResourceFamily(endpoint.Transport.RouteTemplate);
             string singular = SingularizeResourceName(family);
             classifiedNodes.Add(new ClassifiedEndpointNode(endpoint, archetype, family, singular));
         }

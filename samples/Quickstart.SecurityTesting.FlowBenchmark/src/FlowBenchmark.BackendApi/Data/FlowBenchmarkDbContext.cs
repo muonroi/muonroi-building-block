@@ -33,12 +33,20 @@ public sealed class FlowBenchmarkDbContext(
     public DbSet<ActivityEntity> Activities => Set<ActivityEntity>();
     public DbSet<RateEntity> Rates => Set<RateEntity>();
     public DbSet<PublicCategoryEntity> PublicCategories => Set<PublicCategoryEntity>();
+    public DbSet<CatalogPortEntity> CatalogPorts => Set<CatalogPortEntity>();
+    public DbSet<WorkspaceEntity> Workspaces => Set<WorkspaceEntity>();
+    public DbSet<WorkspaceBoardEntity> WorkspaceBoards => Set<WorkspaceBoardEntity>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<RoleFeatureEntity>()
             .HasIndex(x => new { x.RoleId, x.FeatureCode })
             .IsUnique();
+
+        modelBuilder.Entity<WorkspaceBoardEntity>()
+            .HasOne(x => x.Workspace)
+            .WithMany()
+            .HasForeignKey(x => x.WorkspaceId);
 
         modelBuilder.Entity<OrderEntity>()
             .Property(x => x.Status)
@@ -477,6 +485,23 @@ public sealed class FlowBenchmarkDbContext(
             });
         }
 
+        if (!db.CatalogPorts.Any())
+        {
+            db.CatalogPorts.AddRange(
+                new CatalogPortEntity
+                {
+                    Id = Guid.Parse("dddddddd-0000-4000-8000-000000000001"),
+                    Code = "VNCTL",
+                    Title = "Cat Lai Terminal"
+                },
+                new CatalogPortEntity
+                {
+                    Id = Guid.Parse("dddddddd-0000-4000-8000-000000000002"),
+                    Code = "SGSIN",
+                    Title = "Singapore Port"
+                });
+        }
+
         if (!isNestedLeakyNoSeededOwn && seedIdenticalCrossTenantBanners && !db.Banners.Any())
         {
             db.Banners.AddRange(
@@ -730,6 +755,29 @@ public sealed class PublicCategoryEntity
     public Guid Id { get; set; }
     public string Code { get; set; } = string.Empty;
     public string Name { get; set; } = string.Empty;
+}
+
+public sealed class CatalogPortEntity
+{
+    public Guid Id { get; set; }
+    public string Code { get; set; } = string.Empty;
+    public string Title { get; set; } = string.Empty;
+}
+
+public sealed class WorkspaceEntity
+{
+    public Guid Id { get; set; }
+    public string TenantId { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+}
+
+public sealed class WorkspaceBoardEntity
+{
+    public Guid Id { get; set; }
+    public Guid WorkspaceId { get; set; }
+    public WorkspaceEntity? Workspace { get; set; }
+    public string Code { get; set; } = string.Empty;
+    public string Title { get; set; } = string.Empty;
 }
 
 public sealed class FlowBenchmarkModelCacheKeyFactory : IModelCacheKeyFactory

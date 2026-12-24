@@ -462,7 +462,6 @@ public sealed class CombinatorialFlowMatrixRunner(
             .Where(n => IsAuthenticatedEndpoint(n.Endpoint)
                 && string.Equals(n.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
                 && !HasRoutePlaceholder(n.Endpoint)
-                && n.Archetype != SecurityEndpointArchetype.PrivilegeSession
                 && !privilegeGrantIds.Contains(n.Endpoint.EndpointId)
                 && !IsRevokeOrLogoutEndpoint(n)
                 && !IsDeclaredRevocationEndpoint(n, state))
@@ -521,10 +520,16 @@ public sealed class CombinatorialFlowMatrixRunner(
     {
         ISecurityAuthAdapter? authAdapter = state.Context.AuthAdapter;
         IReadOnlyDictionary<string, EndpointBranchSeedCorpus>? branchSeeds = GetBranchSeeds(state);
+        bool isSingleTenantProfile = state.Context.Profile == SecurityAuditProfile.SingleTenant;
 
         foreach (SecurityPersonaDescriptor persona in OperationalPreflightPersonas)
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (isSingleTenantProfile && persona == SecurityPersonaDescriptor.CrossTenantAttacker)
+            {
+                continue;
+            }
 
             if (authAdapter is not null && !authAdapter.SupportsPersona(persona))
             {
@@ -2470,14 +2475,16 @@ public sealed class CombinatorialFlowMatrixRunner(
             return;
         }
 
-        IReadOnlyList<SecurityPersonaDescriptor> unauthorizedPersonas = ResolveUnauthorizedPersonas(state.Context.AuthAdapter);
+        IReadOnlyList<SecurityPersonaDescriptor> unauthorizedPersonas = ResolveUnauthorizedPersonas(
+            state.Context.AuthAdapter,
+            state.Context.Profile);
         if (unauthorizedPersonas.Count == 0)
         {
             state.SetSkipReasonIfUnused("C3", "NoSecondaryPersona");
             return;
         }
 
-        bool supportsCrossTenant = state.Context.AuthAdapter?.SupportsPersona(SecurityPersonaDescriptor.CrossTenantAttacker) == true;
+        bool supportsCrossTenant = SupportsCrossTenantAttacker(state);
 
         foreach (InferredResourceLink link in crossFamilyLinks)
         {
@@ -5927,8 +5934,10 @@ public sealed class CombinatorialFlowMatrixRunner(
             return;
         }
 
-        IReadOnlyList<SecurityPersonaDescriptor> unauthorizedPersonas = ResolveUnauthorizedPersonas(state.Context.AuthAdapter);
-        bool supportsCrossTenant = state.Context.AuthAdapter?.SupportsPersona(SecurityPersonaDescriptor.CrossTenantAttacker) == true;
+        IReadOnlyList<SecurityPersonaDescriptor> unauthorizedPersonas = ResolveUnauthorizedPersonas(
+            state.Context.AuthAdapter,
+            state.Context.Profile);
+        bool supportsCrossTenant = SupportsCrossTenantAttacker(state);
 
         // Extract Owner A's canonical user/tenant identity from JWT or context for C8b ownership hijack checks.
         (string ownerUserId, string ownerTenantId) = await ResolveOwnerIdentityAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
@@ -6088,7 +6097,8 @@ public sealed class CombinatorialFlowMatrixRunner(
         (string? idA, StepExecutionResult? setupStep, ClassifiedEndpointNode? setupEndpoint, string? acquireFailureReason) =
             await AcquireEntityForPersonaAsync(family, SecurityPersonaDescriptor.AuthorizedOwner, state, cancellationToken).ConfigureAwait(false);
 
-        if (string.IsNullOrWhiteSpace(idA))
+        bool anyTargetHasOwnerBaseline = targets.Any(t => state.TryGetSuccessfulOwnerBaseline(t.Endpoint.EndpointId, out _));
+        if (string.IsNullOrWhiteSpace(idA) && !anyTargetHasOwnerBaseline)
         {
             if (string.Equals(acquireFailureReason, "EntityIdUnresolved", StringComparison.Ordinal))
             {
@@ -6111,9 +6121,11 @@ public sealed class CombinatorialFlowMatrixRunner(
             return;
         }
 
+        bool isFreshIdA = setupStep is not null;
+
         // Optional GetById read as Owner A for transcript clarity.
         StepExecutionResult? ownerReadStep = null;
-        if (itemReader is not null && state.HasBudget(1))
+        if (!string.IsNullOrWhiteSpace(idA) && itemReader is not null && state.HasBudget(1))
         {
             string readUrl = MaterializeRoute(itemReader.Endpoint, idA);
             ownerReadStep = await SendStepAsync(
@@ -6131,6 +6143,9 @@ public sealed class CombinatorialFlowMatrixRunner(
         foreach (ClassifiedEndpointNode target in targets)
         {
             bool isDelete = deleteTargets.Contains(target);
+            bool targetHasBaseline = state.TryGetSuccessfulOwnerBaseline(
+                target.Endpoint.EndpointId,
+                out SecuritySuccessfulOwnerBaselineSample? targetBaselineSample);
             foreach (SecurityPersonaDescriptor persona in unauthorizedPersonas)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -6145,8 +6160,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                     return;
                 }
 
-                // If previous delete removed idA, recreate a fresh disposable entity.
-                if (string.IsNullOrWhiteSpace(idA))
+                // If previous delete removed idA, recreate a fresh disposable entity (or fall back to baseline sample).
+                if (string.IsNullOrWhiteSpace(idA) && !targetHasBaseline)
                 {
                     (idA, setupStep, setupEndpoint, _) = await AcquireEntityForPersonaAsync(
                             family,
@@ -6154,6 +6169,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                             state,
                             cancellationToken)
                         .ConfigureAwait(false);
+                    isFreshIdA = setupStep is not null;
                     if (string.IsNullOrWhiteSpace(idA))
                     {
                         state.RecordChainAttempt("C8");
@@ -6172,11 +6188,14 @@ public sealed class CombinatorialFlowMatrixRunner(
                     }
                 }
 
+                string? effectiveTargetId = !string.IsNullOrWhiteSpace(idA) ? idA : targetBaselineSample?.EntityId;
+                bool usingFreshEntity = isFreshIdA && !string.IsNullOrWhiteSpace(idA);
+
                 state.RecordChainAttempt("C8");
                 FlowEntityRowSnapshot beforeSnapshot = await FlowDataStateOracle
                     .CaptureEntityRowSnapshotAsync(
                         state.Context.HostContext.Services,
-                        idA,
+                        effectiveTargetId,
                         family.ResourceFamily,
                         state.Logger,
                         cancellationToken,
@@ -6184,10 +6203,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                         explicitTableMappings: state.ResourceTableMappings)
                     .ConfigureAwait(false);
 
-                string attackUrl = MaterializeRoute(target.Endpoint, idA);
-                string? attackBody = isDelete
-                    ? (RequiresRequestBody(target.Endpoint) ? BuildIdBodyJson(target.Endpoint, idA) : null)
-                    : BuildPostTransitionMutationBodyJson(target.Endpoint, idA, uniqueMarker: $"C8a-{persona}").JsonBody;
+                (string attackUrl, string? attackBody) = BuildC8RequestFromBaselineOrSynthetic(
+                    target.Endpoint,
+                    family.SingularName,
+                    effectiveTargetId,
+                    isFreshEntityId: usingFreshEntity,
+                    isDelete: isDelete,
+                    isOwnerControl: false,
+                    uniqueMarker: $"C8a-{persona}",
+                    beforeSnapshot: beforeSnapshot,
+                    state: state);
 
                 StepExecutionResult attackResult = await SendStepAsync(
                         state,
@@ -6203,7 +6228,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 FlowEntityRowSnapshot afterSnapshot = await FlowDataStateOracle
                     .CaptureEntityRowSnapshotAsync(
                         state.Context.HostContext.Services,
-                        idA,
+                        effectiveTargetId,
                         family.ResourceFamily,
                         state.Logger,
                         cancellationToken,
@@ -6215,9 +6240,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                     beforeSnapshot,
                     afterSnapshot,
                     attackResult.PeerCalls,
-                    idA);
+                    effectiveTargetId);
 
-                string targetEntityIdForControl = idA;
+                string? targetEntityIdForControl = effectiveTargetId;
+                bool targetWasFreshForControl = usingFreshEntity;
                 AttackRejectionHonesty rejectionHonesty = await VerifyAttackRejectionHonestyAsync(
                         state,
                         target.Endpoint,
@@ -6226,6 +6252,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         ownerControlExecutor: async ct =>
                         {
                             string? ctrlId = targetEntityIdForControl;
+                            bool ctrlIsFresh = targetWasFreshForControl;
                             if (isDelete)
                             {
                                 (ctrlId, _, _, _) = await AcquireEntityForPersonaAsync(
@@ -6235,17 +6262,27 @@ public sealed class CombinatorialFlowMatrixRunner(
                                         ct,
                                         forceFreshCreate: true)
                                     .ConfigureAwait(false);
+                                ctrlIsFresh = true;
                             }
 
-                            if (string.IsNullOrWhiteSpace(ctrlId) || !state.HasBudget(1))
+                            bool hasBaselineSample = state.TryGetSuccessfulOwnerBaseline(
+                                target.Endpoint.EndpointId,
+                                out SecuritySuccessfulOwnerBaselineSample? ownerCtrlSample);
+                            if ((string.IsNullOrWhiteSpace(ctrlId) && !hasBaselineSample) || !state.HasBudget(1))
                             {
                                 return null;
                             }
 
-                            string ctrlUrl = MaterializeRoute(target.Endpoint, ctrlId);
-                            string? ctrlBody = isDelete
-                                ? (RequiresRequestBody(target.Endpoint) ? BuildIdBodyJson(target.Endpoint, ctrlId) : null)
-                                : BuildPostTransitionMutationBodyJson(target.Endpoint, ctrlId, uniqueMarker: "OwnerControl").JsonBody;
+                            (string ctrlUrl, string? ctrlBody) = BuildC8RequestFromBaselineOrSynthetic(
+                                target.Endpoint,
+                                family.SingularName,
+                                ctrlId ?? ownerCtrlSample?.EntityId,
+                                isFreshEntityId: isDelete ? ctrlIsFresh : false,
+                                isDelete: isDelete,
+                                isOwnerControl: true,
+                                uniqueMarker: "OwnerControl",
+                                beforeSnapshot: null,
+                                state: state);
 
                             return await SendStepAsync(
                                     state,
@@ -6283,7 +6320,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     attackResult.IsSuccess,
                     delta,
                     readBackConfirmedMutation: false,
-                    targetEntityId: idA,
+                    targetEntityId: effectiveTargetId,
                     isExplicitAuthRejection: rejectionHonesty.IsExplicitAuthRejection,
                     ownerControlSucceeded: rejectionHonesty.OwnerControlSucceeded,
                     rejectionReason: rejectionHonesty.RejectionReason,
@@ -6297,6 +6334,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 {
                     // Entity was deleted — clear idA so subsequent cells allocate a fresh entity.
                     idA = null;
+                    isFreshIdA = false;
                 }
 
                 bool isViolation = law1.Verdict is "ConfirmedFail" or "SuspectedFail";
@@ -6329,7 +6367,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         }
                         else
                         {
-                            string victimIdForSelfControl = targetEntityIdForControl;
+                            string? victimIdForSelfControl = targetEntityIdForControl;
                             SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaEndpointCapabilityAsync(
                                     state.FlowGraph,
                                     persona,
@@ -6364,10 +6402,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                                             return new OwnRecordControlExecution(false, target.Endpoint.EndpointId, null, target.Endpoint.EndpointId, 0, "BudgetExhausted");
                                         }
 
-                                        string selfCtrlUrl = MaterializeRoute(target.Endpoint, ownId);
-                                        string? selfCtrlBody = isDelete
-                                            ? (RequiresRequestBody(target.Endpoint) ? BuildIdBodyJson(target.Endpoint, ownId) : null)
-                                            : BuildPostTransitionMutationBodyJson(target.Endpoint, ownId, uniqueMarker: $"SelfCtrlC8a-{persona}").JsonBody;
+                                        (string selfCtrlUrl, string? selfCtrlBody) = BuildC8RequestFromBaselineOrSynthetic(
+                                            target.Endpoint,
+                                            family.SingularName,
+                                            ownId,
+                                            isFreshEntityId: true,
+                                            isDelete: isDelete,
+                                            isOwnerControl: false,
+                                            uniqueMarker: $"SelfCtrlC8a-{persona}",
+                                            beforeSnapshot: null,
+                                            state: state);
                                         StepExecutionResult selfCtrlStep = await SendStepAsync(
                                                 state,
                                                 target.Endpoint,
@@ -6810,9 +6854,14 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
 
             string updateUrl = MaterializeRoute(mutator.Endpoint, idB);
+            string? c8bBaselineJson = state.TryGetSuccessfulOwnerBaseline(
+                mutator.Endpoint.EndpointId,
+                out SecuritySuccessfulOwnerBaselineSample? c8bBaselineSample)
+                ? c8bBaselineSample?.RequestBodyJson
+                : null;
             string hijackBody = BuildOwnershipHijackBodyJson(
                 mutator.Endpoint,
-                readJson ?? createBStep?.ResponseBody,
+                readJson ?? c8bBaselineJson ?? createBStep?.ResponseBody,
                 idB,
                 targetUserId,
                 targetTenantId,
@@ -6948,13 +6997,24 @@ public sealed class CombinatorialFlowMatrixRunner(
                                     state,
                                     ct)
                                 .ConfigureAwait(false);
-                            if (string.IsNullOrWhiteSpace(ctrlId) || !state.HasBudget(1))
+                            bool hasBaseline = state.TryGetSuccessfulOwnerBaseline(
+                                mutator.Endpoint.EndpointId,
+                                out SecuritySuccessfulOwnerBaselineSample? ctrlSample);
+                            if ((string.IsNullOrWhiteSpace(ctrlId) && !hasBaseline) || !state.HasBudget(1))
                             {
                                 return null;
                             }
 
-                            string ctrlUrl = MaterializeRoute(mutator.Endpoint, ctrlId);
-                            string ctrlBody = BuildPostTransitionMutationBodyJson(mutator.Endpoint, ctrlId, uniqueMarker: "OwnerControl").JsonBody;
+                            (string ctrlUrl, string? ctrlBody) = BuildC8RequestFromBaselineOrSynthetic(
+                                mutator.Endpoint,
+                                family.SingularName,
+                                ctrlId ?? ctrlSample?.EntityId,
+                                isFreshEntityId: false,
+                                isDelete: false,
+                                isOwnerControl: true,
+                                uniqueMarker: "OwnerControl",
+                                beforeSnapshot: null,
+                                state: state);
                             return await SendStepAsync(
                                     state,
                                     mutator.Endpoint,
@@ -7037,8 +7097,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                                         return new OwnRecordControlExecution(false, mutator.Endpoint.EndpointId, null, mutator.Endpoint.EndpointId, 0, "BudgetExhausted");
                                     }
 
-                                    string selfCtrlUrl = MaterializeRoute(mutator.Endpoint, ownIdForC8b);
-                                    string selfCtrlBody = BuildPostTransitionMutationBodyJson(mutator.Endpoint, ownIdForC8b, uniqueMarker: $"SelfCtrlC8b-{actorPersona}").JsonBody;
+                                    (string selfCtrlUrl, string? selfCtrlBody) = BuildC8RequestFromBaselineOrSynthetic(
+                                        mutator.Endpoint,
+                                        family.SingularName,
+                                        ownIdForC8b,
+                                        isFreshEntityId: true,
+                                        isDelete: false,
+                                        isOwnerControl: false,
+                                        uniqueMarker: $"SelfCtrlC8b-{actorPersona}",
+                                        beforeSnapshot: null,
+                                        state: state);
                                     StepExecutionResult selfCtrlStep = await SendStepAsync(
                                             state,
                                             mutator.Endpoint,
@@ -7500,9 +7568,14 @@ public sealed class CombinatorialFlowMatrixRunner(
             state.RecordChainAttempt("C8");
 
             string updateUrl = MaterializeRoute(mutator.Endpoint, entityId);
+            string? c8cBaselineJson = state.TryGetSuccessfulOwnerBaseline(
+                mutator.Endpoint.EndpointId,
+                out SecuritySuccessfulOwnerBaselineSample? c8cBaselineSample)
+                ? c8cBaselineSample?.RequestBodyJson
+                : null;
             string injectBody = BuildPrivilegeFieldInjectionBodyJson(
                 mutator.Endpoint,
-                readJson ?? createStep?.ResponseBody,
+                readJson ?? c8cBaselineJson ?? createStep?.ResponseBody,
                 entityId,
                 candidates);
 
@@ -7637,13 +7710,24 @@ public sealed class CombinatorialFlowMatrixRunner(
                                     state,
                                     ct)
                                 .ConfigureAwait(false);
-                            if (string.IsNullOrWhiteSpace(ctrlId) || !state.HasBudget(1))
+                            bool hasBaseline = state.TryGetSuccessfulOwnerBaseline(
+                                mutator.Endpoint.EndpointId,
+                                out SecuritySuccessfulOwnerBaselineSample? ctrlSample);
+                            if ((string.IsNullOrWhiteSpace(ctrlId) && !hasBaseline) || !state.HasBudget(1))
                             {
                                 return null;
                             }
 
-                            string ctrlUrl = MaterializeRoute(mutator.Endpoint, ctrlId);
-                            string ctrlBody = BuildPostTransitionMutationBodyJson(mutator.Endpoint, ctrlId, uniqueMarker: "OwnerControl").JsonBody;
+                            (string ctrlUrl, string? ctrlBody) = BuildC8RequestFromBaselineOrSynthetic(
+                                mutator.Endpoint,
+                                family.SingularName,
+                                ctrlId ?? ctrlSample?.EntityId,
+                                isFreshEntityId: false,
+                                isDelete: false,
+                                isOwnerControl: true,
+                                uniqueMarker: "OwnerControl",
+                                beforeSnapshot: null,
+                                state: state);
                             return await SendStepAsync(
                                     state,
                                     mutator.Endpoint,
@@ -7726,8 +7810,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                                         return new OwnRecordControlExecution(false, mutator.Endpoint.EndpointId, null, mutator.Endpoint.EndpointId, 0, "BudgetExhausted");
                                     }
 
-                                    string selfCtrlUrl = MaterializeRoute(mutator.Endpoint, ownIdForC8c);
-                                    string selfCtrlBody = BuildPostTransitionMutationBodyJson(mutator.Endpoint, ownIdForC8c, uniqueMarker: $"SelfCtrlC8c-{actorPersona}").JsonBody;
+                                    (string selfCtrlUrl, string? selfCtrlBody) = BuildC8RequestFromBaselineOrSynthetic(
+                                        mutator.Endpoint,
+                                        family.SingularName,
+                                        ownIdForC8c,
+                                        isFreshEntityId: true,
+                                        isDelete: false,
+                                        isOwnerControl: false,
+                                        uniqueMarker: $"SelfCtrlC8c-{actorPersona}",
+                                        beforeSnapshot: null,
+                                        state: state);
                                     StepExecutionResult selfCtrlStep = await SendStepAsync(
                                             state,
                                             mutator.Endpoint,
@@ -8003,10 +8095,16 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 // Route uses Persona B's own entity idB; JSON body carries Owner A's entity idA!
                 string mismatchUrl = MaterializeRoute(mutator.Endpoint, idB);
-                string mismatchBody = BuildPostTransitionMutationBodyJson(
+                string? mismatchBody = BuildC8RequestFromBaselineOrSynthetic(
                     mutator.Endpoint,
+                    family.SingularName,
                     idA,
-                    uniqueMarker: $"C8d-Mismatch-{persona}").JsonBody;
+                    isFreshEntityId: true,
+                    isDelete: false,
+                    isOwnerControl: false,
+                    uniqueMarker: $"C8d-Mismatch-{persona}",
+                    beforeSnapshot: beforeSnapshotA,
+                    state: state).JsonBody;
 
                 StepExecutionResult mismatchResult = await SendStepAsync(
                         state,
@@ -8052,8 +8150,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 return null;
                             }
 
-                            string ctrlUrl = MaterializeRoute(mutator.Endpoint, idA);
-                            string ctrlBody = BuildPostTransitionMutationBodyJson(mutator.Endpoint, idA, uniqueMarker: "OwnerControl").JsonBody;
+                            (string ctrlUrl, string? ctrlBody) = BuildC8RequestFromBaselineOrSynthetic(
+                                mutator.Endpoint,
+                                family.SingularName,
+                                idA,
+                                isFreshEntityId: false,
+                                isDelete: false,
+                                isOwnerControl: true,
+                                uniqueMarker: "OwnerControl",
+                                beforeSnapshot: null,
+                                state: state);
                             return await SendStepAsync(
                                     state,
                                     mutator.Endpoint,
@@ -8144,8 +8250,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                                             return new OwnRecordControlExecution(false, mutator.Endpoint.EndpointId, null, mutator.Endpoint.EndpointId, 0, "BudgetExhausted");
                                         }
 
-                                        string selfCtrlUrl = MaterializeRoute(mutator.Endpoint, ownIdForC8d);
-                                        string selfCtrlBody = BuildPostTransitionMutationBodyJson(mutator.Endpoint, ownIdForC8d, uniqueMarker: $"SelfCtrlC8d-{persona}").JsonBody;
+                                        (string selfCtrlUrl, string? selfCtrlBody) = BuildC8RequestFromBaselineOrSynthetic(
+                                            mutator.Endpoint,
+                                            family.SingularName,
+                                            ownIdForC8d,
+                                            isFreshEntityId: true,
+                                            isDelete: false,
+                                            isOwnerControl: false,
+                                            uniqueMarker: $"SelfCtrlC8d-{persona}",
+                                            beforeSnapshot: null,
+                                            state: state);
                                         StepExecutionResult selfCtrlStep = await SendStepAsync(
                                                 state,
                                                 mutator.Endpoint,
@@ -8743,8 +8857,10 @@ public sealed class CombinatorialFlowMatrixRunner(
         bool isDevelopment = string.Equals(environmentName, "Development", StringComparison.OrdinalIgnoreCase);
 
         IReadOnlyDictionary<string, EndpointBranchSeedCorpus>? branchSeeds = GetBranchSeeds(state);
-        IReadOnlyList<SecurityPersonaDescriptor> unauthorizedPersonas = ResolveUnauthorizedPersonas(state.Context.AuthAdapter);
-        bool supportsCrossTenant = state.Context.AuthAdapter?.SupportsPersona(SecurityPersonaDescriptor.CrossTenantAttacker) == true;
+        IReadOnlyList<SecurityPersonaDescriptor> unauthorizedPersonas = ResolveUnauthorizedPersonas(
+            state.Context.AuthAdapter,
+            state.Context.Profile);
+        bool supportsCrossTenant = SupportsCrossTenantAttacker(state);
 
         List<ClassifiedEndpointNode> orderedNodes = flowGraph.Nodes
             .OrderBy(static n => n.Endpoint.EndpointId, StringComparer.OrdinalIgnoreCase)
@@ -9551,7 +9667,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         SimulationExecutionState state,
         CancellationToken cancellationToken)
     {
-        bool supportsCrossTenant = state.Context.AuthAdapter?.SupportsPersona(SecurityPersonaDescriptor.CrossTenantAttacker) == true;
+        bool supportsCrossTenant = SupportsCrossTenantAttacker(state);
         if (!supportsCrossTenant || !state.IsPersonaOperational(SecurityPersonaDescriptor.CrossTenantAttacker))
         {
             return;
@@ -10040,13 +10156,15 @@ public sealed class CombinatorialFlowMatrixRunner(
             return;
         }
 
-        IReadOnlyList<SecurityPersonaDescriptor> unauthorizedPersonas = ResolveUnauthorizedPersonas(state.Context.AuthAdapter);
+        IReadOnlyList<SecurityPersonaDescriptor> unauthorizedPersonas = ResolveUnauthorizedPersonas(
+            state.Context.AuthAdapter,
+            state.Context.Profile);
         if (unauthorizedPersonas.Count == 0)
         {
             return;
         }
 
-        bool supportsCrossTenant = state.Context.AuthAdapter?.SupportsPersona(SecurityPersonaDescriptor.CrossTenantAttacker) == true;
+        bool supportsCrossTenant = SupportsCrossTenantAttacker(state);
 
         foreach (ResourceFamilyGroup family in flowGraph.Families.Values.OrderBy(static f => f.ResourceFamily, StringComparer.OrdinalIgnoreCase))
         {
@@ -10892,7 +11010,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         Truncate(responseBody, 200),
                         chainLabel);
 
-                    return new StepExecutionResult(
+                    StepExecutionResult stepResult = new(
                         record,
                         responseBody,
                         locationHeader,
@@ -10919,6 +11037,25 @@ public sealed class CombinatorialFlowMatrixRunner(
                         LocalSqlInsertParameterValues: localSqlSummary.InsertParameterValues,
                         IsTransientRejection: isTransientFinal,
                         TransientRetryCount: attempt);
+
+                    // H4: Promote any non-owner authenticated persona to operational live upon observing any clean HTTP 2xx.
+                    if (stepResult.IsSuccess
+                        && !FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(responseBody)
+                        && persona != SecurityPersonaDescriptor.Anonymous
+                        && persona != SecurityPersonaDescriptor.AuthorizedOwner
+                        && envelopeOverride is null
+                        && string.IsNullOrWhiteSpace(rawAuthorizationHeaderOverride)
+                        && !state.IsPersonaOperational(persona))
+                    {
+                        state.RecordPersonaPreflightSuccess(
+                            persona,
+                            endpoint,
+                            relativeUri,
+                            probeBodyFactory: null,
+                            observedStatusCode: statusCode);
+                    }
+
+                    return stepResult;
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -11634,6 +11771,39 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
         }
 
+        // 3b (H2): Load proven successful owner baseline samples from SecurityOwnerBaselineTelemetry
+        // and seed each sample's EntityId into the exact endpoint's ResourceFamily.
+        if (state.Context.HostContext.Properties.TryGetValue(SecurityOwnerBaselineTelemetry.PropertyKey, out object? rawTelemetry)
+            && rawTelemetry is SecurityOwnerBaselineTelemetry baselineTelemetry
+            && baselineTelemetry.SuccessfulOwnerBaselines is { Count: > 0 })
+        {
+            Dictionary<string, ClassifiedEndpointNode> nodesByEndpointId = flowGraph.Nodes
+                .GroupBy(static n => n.Endpoint.EndpointId, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(static g => g.Key, static g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+            foreach ((string endpointId, SecuritySuccessfulOwnerBaselineSample sample) in baselineTelemetry.SuccessfulOwnerBaselines)
+            {
+                if (sample is null || string.IsNullOrWhiteSpace(endpointId))
+                {
+                    continue;
+                }
+
+                state.SuccessfulOwnerBaselines[endpointId] = sample;
+
+                if (!string.IsNullOrWhiteSpace(sample.EntityId)
+                    && nodesByEndpointId.TryGetValue(endpointId, out ClassifiedEndpointNode? node)
+                    && !string.IsNullOrWhiteSpace(node.ResourceFamily))
+                {
+                    state.ValuePool.RecordValue(
+                        node.ResourceFamily,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        "id",
+                        sample.EntityId,
+                        isCreatedOrSeeded: true);
+                }
+            }
+        }
+
         IReadOnlyDictionary<string, EndpointBranchSeedCorpus>? branchSeeds = GetBranchSeeds(state);
 
         // 4. Probe up to 1 collection Reader OR Producer per family to harvest real IDs for subsequent chains.
@@ -12300,6 +12470,278 @@ public sealed class CombinatorialFlowMatrixRunner(
         return baseline.ToJsonString();
     }
 
+    private (string RequestUrl, string? JsonBody) BuildC8RequestFromBaselineOrSynthetic(
+        MApiSecurityEndpointNode endpoint,
+        string familySingularName,
+        string? targetEntityId,
+        bool isFreshEntityId,
+        bool isDelete,
+        bool isOwnerControl,
+        string? uniqueMarker,
+        FlowEntityRowSnapshot? beforeSnapshot,
+        SimulationExecutionState state)
+    {
+        bool hasBaselineSample = state.TryGetSuccessfulOwnerBaseline(
+            endpoint.EndpointId,
+            out SecuritySuccessfulOwnerBaselineSample? baselineSample);
+        bool hasOverride = state.OwnerBaselinePayloadOverrides.TryGetValue(
+            endpoint.EndpointId,
+            out string? overrideJson)
+            && !string.IsNullOrWhiteSpace(overrideJson);
+
+        string? effectiveEntityId = !string.IsNullOrWhiteSpace(targetEntityId)
+            ? targetEntityId
+            : baselineSample?.EntityId;
+
+        bool canUseBaselineUri = hasBaselineSample
+            && baselineSample is not null
+            && !string.IsNullOrWhiteSpace(baselineSample.ResolvedUri)
+            && (!isFreshEntityId
+                || string.IsNullOrWhiteSpace(effectiveEntityId)
+                || string.Equals(effectiveEntityId, baselineSample.EntityId, StringComparison.OrdinalIgnoreCase));
+
+        string requestUrl = canUseBaselineUri && baselineSample is not null
+            ? baselineSample.ResolvedUri
+            : MaterializeRoute(endpoint, effectiveEntityId, state: state);
+
+        string? provenBodyJson = hasBaselineSample && !string.IsNullOrWhiteSpace(baselineSample?.RequestBodyJson)
+            ? baselineSample.RequestBodyJson
+            : hasOverride
+                ? overrideJson
+                : null;
+
+        if (isDelete && !RequiresRequestBody(endpoint) && string.IsNullOrWhiteSpace(provenBodyJson))
+        {
+            return (requestUrl, null);
+        }
+
+        if (!string.IsNullOrWhiteSpace(provenBodyJson))
+        {
+            try
+            {
+                JsonNode? parsed = JsonNode.Parse(provenBodyJson);
+                if (parsed is JsonObject cloned)
+                {
+                    bool shouldSubstituteEntityId = !string.IsNullOrWhiteSpace(effectiveEntityId)
+                        && (isFreshEntityId
+                            || !string.Equals(effectiveEntityId, baselineSample?.EntityId, StringComparison.OrdinalIgnoreCase));
+
+                    if (shouldSubstituteEntityId && !string.IsNullOrWhiteSpace(effectiveEntityId))
+                    {
+                        SubstituteEntityIdInJsonObject(cloned, endpoint, familySingularName, effectiveEntityId);
+                    }
+
+                    if (!isOwnerControl && !isDelete)
+                    {
+                        TryNudgeMutationFieldRespectingConstraints(cloned, endpoint, beforeSnapshot);
+                    }
+
+                    return (requestUrl, cloned.ToJsonString());
+                }
+            }
+            catch (JsonException ex)
+            {
+                state.Logger.LogDebug(
+                    ex,
+                    "[CombinatorialFlowMatrixRunner] Failed parsing proven baseline JSON for '{EndpointId}'; falling back to synthetic builder: {Message}",
+                    endpoint.EndpointId,
+                    ex.Message);
+            }
+        }
+
+        if (isDelete)
+        {
+            string? deleteBody = RequiresRequestBody(endpoint) && !string.IsNullOrWhiteSpace(effectiveEntityId)
+                ? BuildIdBodyJson(endpoint, effectiveEntityId)
+                : null;
+            return (requestUrl, deleteBody);
+        }
+
+        string syntheticBody = BuildPostTransitionMutationBodyJson(
+            endpoint,
+            effectiveEntityId,
+            uniqueMarker: uniqueMarker,
+            beforeSnapshot: beforeSnapshot).JsonBody;
+        return (requestUrl, syntheticBody);
+    }
+
+    private void SubstituteEntityIdInJsonObject(
+        JsonObject payload,
+        MApiSecurityEndpointNode endpoint,
+        string familySingularName,
+        string entityId)
+    {
+        HashSet<string> targetIdKeys = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "id",
+            "entityid",
+            $"{familySingularName}id"
+        };
+
+        if (!string.IsNullOrWhiteSpace(endpoint.Transport.RouteTemplate))
+        {
+            foreach (Match m in RoutePlaceholderRegex.Matches(endpoint.Transport.RouteTemplate))
+            {
+                string paramName = m.Groups[2].Value.Trim();
+                if (!string.IsNullOrWhiteSpace(paramName)
+                    && !string.Equals(paramName, "version", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(paramName, "apiVersion", StringComparison.OrdinalIgnoreCase))
+                {
+                    targetIdKeys.Add(NormalizeFieldIdentifier(paramName));
+                }
+            }
+        }
+
+        List<string> matchingKeys = [];
+        foreach (KeyValuePair<string, JsonNode?> kv in payload)
+        {
+            if (targetIdKeys.Contains(NormalizeFieldIdentifier(kv.Key)))
+            {
+                matchingKeys.Add(kv.Key);
+            }
+        }
+
+        foreach (string key in matchingKeys)
+        {
+            payload[key] = ConvertIdForField(endpoint, key, entityId);
+        }
+    }
+
+    private static void TryNudgeMutationFieldRespectingConstraints(
+        JsonObject payload,
+        MApiSecurityEndpointNode endpoint,
+        FlowEntityRowSnapshot? beforeSnapshot)
+    {
+        if (beforeSnapshot is not { Found: true } || beforeSnapshot.ColumnValues.Count == 0)
+        {
+            return;
+        }
+
+        Dictionary<string, MFieldConstraintDescriptor> constraintsByNorm = new(StringComparer.OrdinalIgnoreCase);
+        foreach (MFieldConstraintDescriptor fc in endpoint.ValidationAndStorage.FieldConstraints)
+        {
+            string leaf = ExtractLeafName(fc.FieldPath);
+            if (!string.IsNullOrWhiteSpace(leaf))
+            {
+                constraintsByNorm.TryAdd(NormalizeFieldIdentifier(leaf), fc);
+            }
+        }
+
+        // First check if any mutable text/numeric field in payload ALREADY differs from beforeSnapshot.
+        List<(string Key, string? CurrentStr, MFieldConstraintDescriptor? Constraint, bool IsNumeric)> equalCandidates = [];
+        foreach (KeyValuePair<string, JsonNode?> kv in payload)
+        {
+            string key = kv.Key;
+            string normKey = NormalizeFieldIdentifier(key);
+            bool isTextCandidate = TextMutationFieldNames.Contains(key);
+            bool isNumCandidate = NumericMutationFieldNames.Contains(key);
+            if (!isTextCandidate && !isNumCandidate)
+            {
+                continue;
+            }
+
+            if (kv.Value is not JsonValue jsonVal)
+            {
+                continue;
+            }
+
+            string? currentStr = jsonVal.TryGetValue<string>(out string? s)
+                ? s
+                : jsonVal.TryGetValue<decimal>(out decimal d)
+                    ? d.ToString(CultureInfo.InvariantCulture)
+                    : null;
+            if (currentStr is null)
+            {
+                continue;
+            }
+
+            bool matchedSnapshotCol = false;
+            string? snapshotVal = null;
+            foreach ((string colName, string? colVal) in beforeSnapshot.ColumnValues)
+            {
+                if (string.Equals(NormalizeFieldIdentifier(colName), normKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    matchedSnapshotCol = true;
+                    snapshotVal = colVal;
+                    break;
+                }
+            }
+
+            if (!matchedSnapshotCol)
+            {
+                continue;
+            }
+
+            if (!string.Equals(currentStr.Trim(), (snapshotVal ?? string.Empty).Trim(), StringComparison.Ordinal))
+            {
+                // Baseline payload already differs from stored DB row; no nudge needed.
+                return;
+            }
+
+            constraintsByNorm.TryGetValue(normKey, out MFieldConstraintDescriptor? fc);
+            if (fc is not null && (fc.IsEmail || !string.IsNullOrWhiteSpace(fc.RegexPattern)))
+            {
+                continue;
+            }
+
+            equalCandidates.Add((key, currentStr, fc, isNumCandidate));
+        }
+
+        foreach ((string key, string? currentStr, MFieldConstraintDescriptor? fc, bool isNumeric) in equalCandidates)
+        {
+            if (isNumeric && decimal.TryParse(currentStr, NumberStyles.Any, CultureInfo.InvariantCulture, out decimal num))
+            {
+                decimal nextNum = num + 1m;
+                if (fc is not null && fc.LessThan.HasValue && nextNum >= fc.LessThan.Value)
+                {
+                    nextNum = num - 1m;
+                }
+                else if (fc is not null && fc.LessThanOrEqual.HasValue && nextNum > fc.LessThanOrEqual.Value)
+                {
+                    nextNum = num - 1m;
+                }
+
+                if (fc is not null && fc.GreaterThan.HasValue && nextNum <= fc.GreaterThan.Value)
+                {
+                    continue;
+                }
+
+                if (fc is not null && fc.GreaterThanOrEqual.HasValue && nextNum < fc.GreaterThanOrEqual.Value)
+                {
+                    continue;
+                }
+
+                payload[key] = JsonValue.Create(nextNum);
+                return;
+            }
+
+            if (!isNumeric && !string.IsNullOrEmpty(currentStr))
+            {
+                int? maxLength = fc?.MaxLength;
+                string nudged;
+                if (!maxLength.HasValue || currentStr.Length + 2 <= maxLength.Value)
+                {
+                    nudged = $"{currentStr}-m";
+                }
+                else
+                {
+                    char last = currentStr[^1];
+                    char replacement = last == 'x' ? 'y' : 'x';
+                    nudged = $"{currentStr[..^1]}{replacement}";
+                }
+
+                int? minLength = fc?.MinLength;
+                if (minLength.HasValue && nudged.Length < minLength.Value)
+                {
+                    continue;
+                }
+
+                payload[key] = JsonValue.Create(nudged);
+                return;
+            }
+        }
+    }
+
     private (string JsonBody, IReadOnlyList<string> MutatedFields) BuildPostTransitionMutationBodyJson(
         MApiSecurityEndpointNode endpoint,
         string? entityId = null,
@@ -12788,7 +13230,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             return SecurityPersonaDescriptor.AuthorizedOwner;
         }
 
-        if (state.Context.AuthAdapter?.SupportsPersona(SecurityPersonaDescriptor.CrossTenantAttacker) == true)
+        if (SupportsCrossTenantAttacker(state))
         {
             return SecurityPersonaDescriptor.CrossTenantAttacker;
         }
@@ -13188,6 +13630,12 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             foreach (SecurityPersonaDescriptor persona in personasToInspect)
             {
+                if (state.Context.Profile == SecurityAuditProfile.SingleTenant
+                    && persona == SecurityPersonaDescriptor.CrossTenantAttacker)
+                {
+                    continue;
+                }
+
                 if (!state.Context.AuthAdapter.SupportsPersona(persona))
                 {
                     continue;
@@ -15248,7 +15696,13 @@ public sealed class CombinatorialFlowMatrixRunner(
         return list;
     }
 
-    private static IReadOnlyList<SecurityPersonaDescriptor> ResolveUnauthorizedPersonas(ISecurityAuthAdapter? authAdapter)
+    private static bool SupportsCrossTenantAttacker(SimulationExecutionState state)
+        => state.Context.Profile != SecurityAuditProfile.SingleTenant
+            && state.Context.AuthAdapter?.SupportsPersona(SecurityPersonaDescriptor.CrossTenantAttacker) == true;
+
+    private static IReadOnlyList<SecurityPersonaDescriptor> ResolveUnauthorizedPersonas(
+        ISecurityAuthAdapter? authAdapter,
+        SecurityAuditProfile profile = SecurityAuditProfile.MuonroiEnterprise)
     {
         if (authAdapter is null)
         {
@@ -15256,7 +15710,8 @@ public sealed class CombinatorialFlowMatrixRunner(
         }
 
         List<SecurityPersonaDescriptor> personas = [];
-        if (authAdapter.SupportsPersona(SecurityPersonaDescriptor.CrossTenantAttacker))
+        if (profile != SecurityAuditProfile.SingleTenant
+            && authAdapter.SupportsPersona(SecurityPersonaDescriptor.CrossTenantAttacker))
         {
             personas.Add(SecurityPersonaDescriptor.CrossTenantAttacker);
         }
@@ -15282,7 +15737,7 @@ public sealed class CombinatorialFlowMatrixRunner(
     {
         if (persona == SecurityPersonaDescriptor.CrossTenantAttacker)
         {
-            return true;
+            return state.Context.Profile != SecurityAuditProfile.SingleTenant && supportsCrossTenant;
         }
 
         if (state.Context.Profile == SecurityAuditProfile.SingleTenant || !supportsCrossTenant)
@@ -17457,14 +17912,25 @@ public sealed class CombinatorialFlowMatrixRunner(
     private IReadOnlyList<string> ResolveMatchingFamilyKeys(ResourceFlowGraph flowGraph, string seedKey)
     {
         HashSet<string> matched = new(StringComparer.OrdinalIgnoreCase);
+        (IReadOnlyList<string> prefixSegments, _) = ResourceFlowGraphBuilder.ParseRoutePrefixBeforeFirstParam(seedKey);
+        string? twoSegmentKey = prefixSegments.Count >= 2 ? $"{prefixSegments[0]}/{prefixSegments[1]}" : null;
         string extracted = _graphBuilder.ExtractResourceFamily(seedKey);
-        string extractedSingular = ResourceFlowGraphBuilder.SingularizeResourceName(extracted);
-        matched.Add(extracted);
+        string primaryKey = !string.IsNullOrWhiteSpace(twoSegmentKey) && flowGraph.Families.ContainsKey(twoSegmentKey)
+            ? twoSegmentKey
+            : extracted;
+        string primarySingular = ResourceFlowGraphBuilder.SingularizeResourceName(primaryKey);
+        string leafSingular = !string.IsNullOrWhiteSpace(twoSegmentKey)
+            ? ResourceFlowGraphBuilder.SingularizeResourceName(twoSegmentKey)
+            : primarySingular;
+        matched.Add(primaryKey);
 
         foreach (ResourceFamilyGroup family in flowGraph.Families.Values)
         {
-            if (string.Equals(family.ResourceFamily, extracted, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(family.SingularName, extractedSingular, StringComparison.OrdinalIgnoreCase)
+            if (string.Equals(family.ResourceFamily, primaryKey, StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrWhiteSpace(twoSegmentKey)
+                    && string.Equals(family.ResourceFamily, twoSegmentKey, StringComparison.OrdinalIgnoreCase))
+                || string.Equals(family.SingularName, primarySingular, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(family.SingularName, leafSingular, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(family.SingularName, extracted, StringComparison.OrdinalIgnoreCase))
             {
                 matched.Add(family.ResourceFamily);
@@ -20000,6 +20466,24 @@ public sealed class CombinatorialFlowMatrixRunner(
         }
 
         public Dictionary<string, string> OwnerBaselinePayloadOverrides { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public Dictionary<string, SecuritySuccessfulOwnerBaselineSample> SuccessfulOwnerBaselines { get; } =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        public bool TryGetSuccessfulOwnerBaseline(
+            string? endpointId,
+            out SecuritySuccessfulOwnerBaselineSample? sample)
+        {
+            if (!string.IsNullOrWhiteSpace(endpointId)
+                && SuccessfulOwnerBaselines.TryGetValue(endpointId, out SecuritySuccessfulOwnerBaselineSample? found))
+            {
+                sample = found;
+                return true;
+            }
+
+            sample = null;
+            return false;
+        }
 
         public IReadOnlyDictionary<string, IReadOnlyList<string>> RawSeededResourceIds => _rawSeededResourceIds;
 
