@@ -1,7 +1,10 @@
+using System.Collections.Concurrent;
 using System.Text;
 using FlowBenchmark.GatewayApi;
+using FlowBenchmark.GatewayApi.Controllers;
 using FlowBenchmark.Shared;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Mvc.ApplicationModels;
 using Microsoft.IdentityModel.Tokens;
 
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
@@ -11,6 +14,7 @@ string holdoutVariant = builder.Configuration["FlowBenchmark:HoldoutVariant"] ??
 string? variantProfileJson = builder.Configuration["FlowBenchmark:VariantProfileJson"];
 FlowBenchmarkOptions benchmarkOptions = FlowBenchmarkOptions.FromRawValues(enforceStrictGuards, holdoutVariant, variantProfileJson);
 builder.Services.AddSingleton(benchmarkOptions);
+builder.Services.AddSingleton<GatewayRateLimitState>();
 
 string backendBaseAddress = builder.Configuration["FlowBenchmark:BackendBaseAddress"] ?? "http://flow-backend.internal/";
 builder.Services.AddHttpClient("FlowBackend", client =>
@@ -71,7 +75,10 @@ builder.Services
     });
 
 builder.Services.AddAuthorization();
-builder.Services.AddControllers();
+builder.Services.AddControllers(options =>
+{
+    options.Conventions.Add(new ConditionalRemoveRoleFeatureActionConvention(benchmarkOptions.EffectiveOmitRoleFeatureRevokeEndpoint));
+});
 
 WebApplication app = builder.Build();
 
@@ -113,6 +120,35 @@ app.Use(async (context, next) =>
         context.Response.StatusCode = StatusCodes.Status403Forbidden;
         await context.Response.WriteAsJsonAsync(FlowEnvelope<object>.Fail("ROLE_REQUIRED", "Admin role required."));
         return;
+    }
+
+    if (context.User.Identity?.IsAuthenticated == true
+        && (HttpMethods.IsPut(context.Request.Method) || HttpMethods.IsDelete(context.Request.Method)))
+    {
+        string rateLimitMode = benchmarkOptions.EffectiveRateLimitMode;
+        if (string.Equals(rateLimitMode, "RateWindow", StringComparison.OrdinalIgnoreCase))
+        {
+            GatewayRateLimitState rateLimitState = context.RequestServices.GetRequiredService<GatewayRateLimitState>();
+            string rateKey = $"{context.User.FindFirst("sub")?.Value}|{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}";
+            if (rateLimitState.IncrementAndGet(rateKey) > 2)
+            {
+                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                await context.Response.WriteAsJsonAsync(FlowEnvelope<object>.Fail("RATE_LIMITED", "Too many requests, try again later."));
+                return;
+            }
+        }
+        else if (string.Equals(rateLimitMode, "Alternating429", StringComparison.OrdinalIgnoreCase)
+            && context.User.FindFirst("sub")?.Value is string rateUser
+            && !rateUser.Contains("owner", StringComparison.OrdinalIgnoreCase))
+        {
+            GatewayRateLimitState rateLimitState = context.RequestServices.GetRequiredService<GatewayRateLimitState>();
+            if (rateLimitState.IncrementAndGet(rateUser) % 2 == 1)
+            {
+                context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                await context.Response.WriteAsJsonAsync(FlowEnvelope<object>.Fail("RATE_LIMITED", "Too many requests, try again later."));
+                return;
+            }
+        }
     }
 
     await next();
@@ -175,5 +211,39 @@ else
 }
 
 await app.RunAsync();
+
+public sealed class GatewayRateLimitState
+{
+    private readonly ConcurrentDictionary<string, int> _hits = new(StringComparer.Ordinal);
+
+    public int IncrementAndGet(string key) => _hits.AddOrUpdate(key, 1, static (_, n) => n + 1);
+}
+
+public sealed class ConditionalRemoveRoleFeatureActionConvention(bool omitRoleFeatureRevokeEndpoint) : IApplicationModelConvention
+{
+    public void Apply(ApplicationModel application)
+    {
+        if (!omitRoleFeatureRevokeEndpoint)
+        {
+            return;
+        }
+
+        foreach (ControllerModel controller in application.Controllers)
+        {
+            if (controller.ControllerType.AsType() != typeof(RolesController))
+            {
+                continue;
+            }
+
+            for (int i = controller.Actions.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(controller.Actions[i].ActionMethod.Name, nameof(RolesController.RemoveFeature), StringComparison.Ordinal))
+                {
+                    controller.Actions.RemoveAt(i);
+                }
+            }
+        }
+    }
+}
 
 public partial class GatewayProgram;

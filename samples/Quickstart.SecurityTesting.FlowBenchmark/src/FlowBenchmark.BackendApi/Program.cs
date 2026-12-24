@@ -40,7 +40,10 @@ using (IServiceScope scope = app.Services.CreateScope())
 {
     FlowBenchmarkDbContext db = scope.ServiceProvider.GetRequiredService<FlowBenchmarkDbContext>();
     db.Database.EnsureCreated();
-    FlowBenchmarkDbContext.SeedBaselineData(db, benchmarkOptions.EffectiveErrorLikeBenignDataContent);
+    FlowBenchmarkDbContext.SeedBaselineData(
+        db,
+        benchmarkOptions.EffectiveErrorLikeBenignDataContent,
+        benchmarkOptions.EffectiveSeedIdenticalCrossTenantBanners);
 }
 
 static Task ApplyReadLatencyAsync(FlowBenchmarkOptions opts)

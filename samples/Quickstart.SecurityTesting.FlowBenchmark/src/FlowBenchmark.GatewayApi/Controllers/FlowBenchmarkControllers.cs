@@ -352,6 +352,12 @@ public sealed class RolesController(IHttpClientFactory httpClientFactory) : Flow
     [HttpDelete("{roleId:guid}/features/{featureCode}")]
     public async Task<IActionResult> RemoveFeature(Guid roleId, string featureCode, CancellationToken ct)
     {
+        FlowBenchmarkOptions? opts = HttpContext.RequestServices.GetService<FlowBenchmarkOptions>();
+        if (opts?.EffectiveOmitRoleFeatureRevokeEndpoint == true)
+        {
+            return NotFound();
+        }
+
         using HttpClient client = CreateBackendClient();
         using HttpResponseMessage resp = await client.DeleteAsync($"/internal/roles/{roleId:D}/features/{Uri.EscapeDataString(featureCode)}", ct);
         return await ProxyJsonAsync(resp, ct);

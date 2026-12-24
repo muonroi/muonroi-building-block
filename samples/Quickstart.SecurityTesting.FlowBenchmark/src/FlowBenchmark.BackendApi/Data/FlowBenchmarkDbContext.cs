@@ -68,7 +68,10 @@ public sealed class FlowBenchmarkDbContext(
             .HasColumnName(StatusColumnName);
     }
 
-    public static void SeedBaselineData(FlowBenchmarkDbContext db, bool errorLikeBenignDataContent = false)
+    public static void SeedBaselineData(
+        FlowBenchmarkDbContext db,
+        bool errorLikeBenignDataContent = false,
+        bool seedIdenticalCrossTenantBanners = false)
     {
         if (!db.Roles.Any())
         {
@@ -158,6 +161,27 @@ public sealed class FlowBenchmarkDbContext(
             db.Rates.AddRange(
                 new RateEntity { Id = 1001, Code = "USD-VND", Value = 25000m },
                 new RateEntity { Id = 1002, Code = "EUR-VND", Value = 27000m });
+        }
+
+        if (seedIdenticalCrossTenantBanners && !db.Banners.Any())
+        {
+            db.Banners.AddRange(
+                new BannerEntity
+                {
+                    Id = FlowBenchmarkSeedIds.SeededBannerA,
+                    TenantId = FlowBenchmarkSeedIds.TenantA,
+                    OwnerId = FlowBenchmarkSeedIds.OwnerUserA,
+                    Title = "Welcome Banner",
+                    HtmlSnippet = "<b>Welcome</b>"
+                },
+                new BannerEntity
+                {
+                    Id = FlowBenchmarkSeedIds.SeededBannerB,
+                    TenantId = FlowBenchmarkSeedIds.TenantB,
+                    OwnerId = FlowBenchmarkSeedIds.AttackerUserB,
+                    Title = "Welcome Banner",
+                    HtmlSnippet = "<b>Welcome</b>"
+                });
         }
 
         db.SaveChanges();

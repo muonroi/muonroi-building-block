@@ -153,6 +153,9 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 requireAdminRoleForWriteOperations = profile.RequireAdminRoleForWriteOperations,
                 crossTenantAttackerRole = profile.CrossTenantAttackerRole,
                 includeDbReadingSelfProfileSummaryEndpoint = profile.IncludeDbReadingSelfProfileSummaryEndpoint,
+                omitRoleFeatureRevokeEndpoint = profile.OmitRoleFeatureRevokeEndpoint,
+                rateLimitMode = profile.RateLimitMode,
+                seedIdenticalCrossTenantBanners = profile.SeedIdenticalCrossTenantBanners,
                 deferredNotesPersistence = profile.DeferredNotesPersistence,
                 errorLikeBenignDataContent = profile.ErrorLikeBenignDataContent,
                 findingsCount = result.Findings.Count,
@@ -168,7 +171,7 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
 
         // Emit formatted per-chain recall report (including separate Reachable vs Blocked metrics and C5_Declared vs C5_Undeclared).
         StringBuilder table = new();
-        table.AppendLine($"=== Wave 29f V1-V2 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
+        table.AppendLine($"=== Wave 29g W1-W4 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
         table.AppendLine("Chain         | Injected | Detected | Recall  | Blocked | ReachInj | ReachRecall");
         table.AppendLine("--------------+----------+----------+---------+---------+----------+------------");
         foreach (string bucket in AllTrackedBuckets)
@@ -343,6 +346,7 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             $"Custom seed 0x{seed:X16}: RoleClaim={profile.RoleClaimType}, ExtraVal={profile.ExtraValidationTarget}, " +
             $"DeferredNotes={profile.DeferredNotesPersistence}, BrokenAttacker={profile.BrokenAttackerSetup}, " +
             $"RoleGate={profile.RequireAdminRoleForWriteOperations}, CrossRole={profile.CrossTenantAttackerRole}, ProfileDb={profile.IncludeDbReadingSelfProfileSummaryEndpoint}, " +
+            $"NoRevokeGrant={profile.OmitRoleFeatureRevokeEndpoint}, RateLimit={profile.RateLimitMode}, IdenticalBanners={profile.SeedIdenticalCrossTenantBanners}, " +
             $"Findings={result.Findings.Count}, FalseCritical={eval.FalseCriticals.Count}, FalsePass={eval.FalsePasses.Count}, Manifest={manifestPath}");
 
         eval.FalseCriticals.Should().BeEmpty("Gate Criterion 4: custom seed must produce 0 false Critical findings");

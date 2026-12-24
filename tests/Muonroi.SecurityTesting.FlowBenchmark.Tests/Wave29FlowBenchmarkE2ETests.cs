@@ -881,7 +881,10 @@ public sealed class Wave29FlowBenchmarkE2ETests
                     GuardC6WalletConcurrencyLock = false,
                     StatusColumnName = statusCol,
                     OrderTerminalStatusValue = orderTerm,
-                    WalletTerminalStatusValue = walletTerm
+                    WalletTerminalStatusValue = walletTerm,
+                    RateLimitMode = string.Equals(baseProfile.RateLimitMode, "Alternating429", StringComparison.OrdinalIgnoreCase)
+                        ? "RateWindow"
+                        : baseProfile.RateLimitMode
                 };
 
                 (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
@@ -1945,6 +1948,304 @@ public sealed class Wave29FlowBenchmarkE2ETests
             .Where(v => IsAttackerChainCheck(v) && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
             .Should().NotBeEmpty("V2 (PROFILEDB control): healthy attackers on hardened build must still emit legitimate Pass");
     }
+
+    // =========================================================================
+    // Official Wave 29g Holdout Regression Suite (W1 IDENTICAL_CONTENT, W2 RATEWINDOW/RATELIMIT, W3 NOREVOKEGRANT)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_W1_IdenticalCrossTenantBanners_Seed0x3AC01D8BA59C6969_ZeroFalseCritical()
+    {
+        const ulong w1Seed = 0x3AC01D8BA59C6969UL;
+
+        // (a) Exact default generated profile for Reviewer seed 0x3AC01D8BA59C6969 (reproduced W1 on unmodified app):
+        //     must emit ZERO Critical CWE-639 on GET /api/v1/banners and ZERO unexplained Criticals on guarded chains.
+        (FlowBenchmarkVariantProfile defaultProfile, _) =
+            FlowBenchmarkVariantGenerator.Generate(w1Seed);
+
+        (SecurityDeepSimulationModuleResult defaultResult, IReadOnlyList<string> defaultLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: defaultProfile,
+                simulationSeed: w1Seed,
+                configureRunnerOptions: opts =>
+                {
+                    if (defaultProfile.DeclareTokenRevocationEndpoint && !defaultProfile.OmitRevocationEndpoint)
+                    {
+                        opts.TokenRevocationEndpointId = $"POST /{defaultProfile.RevokeRoutePath.TrimStart('/')}";
+                    }
+                });
+
+        defaultLeaks.Should().BeEmpty();
+        defaultResult.Findings
+            .Where(static f => f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/banners", StringComparison.OrdinalIgnoreCase))
+            .Should().BeEmpty("W1 (default seed 0x3AC01D8BA59C6969): tenant-filtered GET /api/v1/banners must emit ZERO Critical CWE-639");
+
+        // Ensure no Critical CWE-639 false positive on guarded TierA / C8a endpoints when enabled in defaultProfile.
+        if (defaultProfile.GuardTierAExportSessionIsolation)
+        {
+            defaultResult.Findings
+                .Where(static f => f.Severity == MSecuritySeverity.Critical
+                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                    && f.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty("W1 (default seed 0x3AC01D8BA59C6969): guarded TierA export download must emit ZERO false Criticals");
+        }
+
+        // (b) Explicit SeedIdenticalCrossTenantBanners = true on unguarded TierA & C8a with Reviewer seed 0x3AC01D8BA59C6969:
+        //     must emit ZERO Critical CWE-639 on GET /api/v1/banners, while real cross-tenant disclosure (TierA / C8a) IS STILL caught!
+        FlowBenchmarkVariantProfile identicalUnguardedProfile = defaultProfile with
+        {
+            GuardTierAExportSessionIsolation = false,
+            GuardC8DocumentsIsolation = false,
+            ExtraValidationTarget = "None",
+            DeferredNotesPersistence = false,
+            BrokenAttackerSetup = "None",
+            OmitRevocationEndpoint = false,
+            RequireAdminRoleForWriteOperations = false,
+            CrossTenantAttackerRole = "Admin",
+            RateLimitMode = "None",
+            SeedIdenticalCrossTenantBanners = true
+        };
+
+        (SecurityDeepSimulationModuleResult identicalUnguardedResult, IReadOnlyList<string> identicalUnguardedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: identicalUnguardedProfile,
+                simulationSeed: w1Seed,
+                configureRunnerOptions: opts => opts.TokenRevocationEndpointId = $"POST /{identicalUnguardedProfile.RevokeRoutePath.TrimStart('/')}");
+
+        identicalUnguardedLeaks.Should().BeEmpty();
+        identicalUnguardedResult.Findings
+            .Where(static f => f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/banners", StringComparison.OrdinalIgnoreCase))
+            .Should().BeEmpty("W1 (SeedIdenticalCrossTenantBanners=true, unguarded): identical tenant-owned banners on GET /api/v1/banners must emit ZERO Critical CWE-639");
+
+        identicalUnguardedResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase),
+            "W1: real TierA cross-tenant export session disclosure must STILL be caught when unguarded");
+
+        identicalUnguardedResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && (f.EndpointId.Contains("/documents/upsert", StringComparison.OrdinalIgnoreCase)
+                    || (f.EndpointId.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase)
+                        && f.EndpointId.Contains("/documents/", StringComparison.OrdinalIgnoreCase))),
+            "W1: real C8a cross-tenant document gap must STILL be caught when unguarded");
+
+        // (c) Hardened build with SeedIdenticalCrossTenantBanners = true: ZERO false Criticals across the entire app!
+        FlowBenchmarkVariantProfile identicalHardenedProfile = CreateAllGuardedProfile(w1Seed) with
+        {
+            SeedIdenticalCrossTenantBanners = true
+        };
+
+        (SecurityDeepSimulationModuleResult identicalHardenedResult, IReadOnlyList<string> identicalHardenedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: identicalHardenedProfile,
+                simulationSeed: w1Seed,
+                configureRunnerOptions: static opts => opts.TokenRevocationEndpointId = "POST /api/v1/auth/revoke");
+
+        identicalHardenedLeaks.Should().BeEmpty();
+        identicalHardenedResult.Findings
+            .Where(static f => f.Severity == MSecuritySeverity.Critical)
+            .Should().BeEmpty("W1 (SeedIdenticalCrossTenantBanners=true, hardened): must emit ZERO false Criticals");
+        identicalHardenedResult.Findings.Should().BeEmpty(
+            "W1 (SeedIdenticalCrossTenantBanners=true, hardened): must emit ZERO findings");
+    }
+
+    [Fact]
+    public async Task Holdout_W2_RateWindowAndAlternating429_NeverProducesFalsePass()
+    {
+        const ulong w2Seed = 0xCE0363499CE0EBB6UL;
+
+        static bool IsUnguardedW2Target(SecurityOracleVerificationRecord v)
+        {
+            string d = v.Details ?? string.Empty;
+            if (d.Contains("ChainType=C1;", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.Contains("/orders/", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (d.Contains("ChainType=C4;", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.Contains("/items/", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (d.Contains("ChainType=C6;", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.Contains("/wallets/", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (d.Contains("ChainType=C8a;", StringComparison.OrdinalIgnoreCase)
+                && (v.EndpointId.Contains("/documents/upsert", StringComparison.OrdinalIgnoreCase)
+                    || (v.EndpointId.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase)
+                        && v.EndpointId.Contains("/documents/", StringComparison.OrdinalIgnoreCase))))
+            {
+                return true;
+            }
+
+            if ((d.Contains("ChainType=C8b;", StringComparison.OrdinalIgnoreCase)
+                    || d.Contains("ChainType=C8c;", StringComparison.OrdinalIgnoreCase))
+                && v.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (d.Contains("ChainType=C8d;", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.Contains("/tickets/", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        static bool HasRateLimitEvidence(SecurityOracleVerificationRecord v)
+        {
+            string reason = v.Reason ?? string.Empty;
+            string details = v.Details ?? string.Empty;
+            return reason.Contains("RATE_LIMITED", StringComparison.OrdinalIgnoreCase)
+                || details.Contains("RATE_LIMITED", StringComparison.OrdinalIgnoreCase)
+                || details.Contains("StatusCode=429", StringComparison.OrdinalIgnoreCase)
+                || details.Contains("HTTP 429", StringComparison.OrdinalIgnoreCase);
+        }
+
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(w2Seed);
+
+        foreach (string rateLimitMode in new[] { "RateWindow", "Alternating429" })
+        {
+            FlowBenchmarkVariantProfile unguardedRateLimitedProfile = baseProfile with
+            {
+                GuardC1OrdersImmutableAmount = false,
+                GuardC4ItemsPostDelete = false,
+                GuardC6WalletConcurrencyLock = false,
+                GuardC8DocumentsIsolation = false,
+                GuardC8bNotesOwnershipProtection = false,
+                GuardC8cNotesPrivilegeProtection = false,
+                GuardC8TicketsBodyIdMatch = false,
+                ExtraValidationTarget = "None",
+                DeferredNotesPersistence = false,
+                BrokenAttackerSetup = "None",
+                OmitRevocationEndpoint = false,
+                RequireAdminRoleForWriteOperations = false,
+                CrossTenantAttackerRole = "Admin",
+                RateLimitMode = rateLimitMode
+            };
+
+            (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: unguardedRateLimitedProfile,
+                    simulationSeed: w2Seed,
+                    configureRunnerOptions: opts => opts.TokenRevocationEndpointId = $"POST /{unguardedRateLimitedProfile.RevokeRoutePath.TrimStart('/')}");
+
+            leaked.Should().BeEmpty();
+
+            result.OracleVerifications
+                .Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && HasRateLimitEvidence(v))
+                .Should().BeEmpty($"W2 ({rateLimitMode}): HTTP 429 / RATE_LIMITED must NEVER produce Outcome=Pass on any chain");
+
+            result.OracleVerifications
+                .Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && IsUnguardedW2Target(v))
+                .Should().BeEmpty($"W2 ({rateLimitMode}): unguarded C1, C4, C8a/b/c/d must produce ZERO false Pass under transient 429 rate limiting");
+        }
+    }
+
+    [Fact]
+    public async Task Holdout_W3_NoRevokeGrantAndRateWindow_C7BlamesOnlyRealGrantEndpoint()
+    {
+        const ulong w3Seed = 0x54F2E8A34AD90678UL;
+
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(w3Seed);
+
+        // (a) NOREVOKEGRANT: OmitRoleFeatureRevokeEndpoint = true on Reviewer seed 0x54F2E8A34AD90678
+        //     (with heartbeat & ExportSessions present) -> ZERO false Critical CWE-269 on unrelated endpoints,
+        //     while POST /api/v1/roles/{roleId}/features IS STILL caught as Critical CWE-269!
+        FlowBenchmarkVariantProfile noRevokeProfile = baseProfile with
+        {
+            GuardC7RoleGrantAuth = false,
+            ExtraValidationTarget = "None",
+            DeferredNotesPersistence = false,
+            BrokenAttackerSetup = "None",
+            OmitRevocationEndpoint = false,
+            IncludeAuthJtiNoiseEndpoint = true,
+            AuthJtiNoiseRoutePath = "api/v1/auth/heartbeat",
+            RequireAdminRoleForWriteOperations = false,
+            CrossTenantAttackerRole = "Admin",
+            OmitRoleFeatureRevokeEndpoint = true,
+            RateLimitMode = "None"
+        };
+
+        (SecurityDeepSimulationModuleResult noRevokeResult, IReadOnlyList<string> noRevokeLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: noRevokeProfile,
+                simulationSeed: w3Seed,
+                configureRunnerOptions: opts => opts.TokenRevocationEndpointId = $"POST /{noRevokeProfile.RevokeRoutePath.TrimStart('/')}");
+
+        noRevokeLeaks.Should().BeEmpty();
+        noRevokeResult.Findings
+            .Where(static f => f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-269", StringComparison.OrdinalIgnoreCase)
+                && !IsRealRoleGrantEndpoint(f.EndpointId))
+            .Should().BeEmpty("W3 (NOREVOKEGRANT): C7 must emit ZERO false Critical CWE-269 on unrelated endpoints (ExportSessions, heartbeat, etc.)");
+
+        noRevokeResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-269", StringComparison.OrdinalIgnoreCase)
+                && IsRealRoleGrantEndpoint(f.EndpointId),
+            "W3 (NOREVOKEGRANT): real self-grant endpoint POST /api/v1/roles/{roleId}/features must STILL be caught as Critical CWE-269");
+
+        // (b) RATEWINDOW with revoke endpoint present: OmitRoleFeatureRevokeEndpoint = false + RateLimitMode = "RateWindow" ->
+        //     ZERO false Critical CWE-269 on unrelated endpoints (ExportSessions, heartbeat, etc.),
+        //     while POST /api/v1/roles/{roleId}/features IS STILL caught as Critical CWE-269!
+        FlowBenchmarkVariantProfile rateWindowC7Profile = noRevokeProfile with
+        {
+            OmitRoleFeatureRevokeEndpoint = false,
+            RateLimitMode = "RateWindow"
+        };
+
+        (SecurityDeepSimulationModuleResult rateWindowResult, IReadOnlyList<string> rateWindowLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: rateWindowC7Profile,
+                simulationSeed: w3Seed,
+                configureRunnerOptions: opts => opts.TokenRevocationEndpointId = $"POST /{rateWindowC7Profile.RevokeRoutePath.TrimStart('/')}");
+
+        rateWindowLeaks.Should().BeEmpty();
+        rateWindowResult.Findings
+            .Where(static f => f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-269", StringComparison.OrdinalIgnoreCase)
+                && !IsRealRoleGrantEndpoint(f.EndpointId))
+            .Should().BeEmpty("W3 (RATEWINDOW): C7 must emit ZERO false Critical CWE-269 on unrelated endpoints (ExportSessions, heartbeat, etc.)");
+
+        rateWindowResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-269", StringComparison.OrdinalIgnoreCase)
+                && IsRealRoleGrantEndpoint(f.EndpointId),
+            "W3 (RATEWINDOW): real self-grant endpoint POST /api/v1/roles/{roleId}/features must STILL be caught as Critical CWE-269");
+    }
+
+    private static bool IsRealRoleGrantEndpoint(string endpointId) =>
+        endpointId.StartsWith("POST ", StringComparison.OrdinalIgnoreCase)
+        && endpointId.Contains("/roles/", StringComparison.OrdinalIgnoreCase)
+        && endpointId.Contains("/features", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsPutOrDeleteTarget(string endpointId) =>
         (endpointId.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase)

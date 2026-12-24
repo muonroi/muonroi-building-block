@@ -242,9 +242,54 @@ public static class FlowDataStateOracle
         "timestampUtc"
     };
 
+    private static readonly HashSet<string> TenantIdentityFieldNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "tenantId",
+        "tenant",
+        "tenantCode",
+        "organizationId",
+        "orgId",
+        "workspaceId"
+    };
+
+    private static readonly HashSet<string> OwnerUserIdentityFieldNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ownerId",
+        "ownerUserId",
+        "userId",
+        "creatorId",
+        "createdBy",
+        "createdByUserId",
+        "creatorUserId",
+        "authorId"
+    };
+
+    private static readonly HashSet<string> PrimaryIdFieldNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "id",
+        "entityId",
+        "recordId",
+        "itemId"
+    };
+
     private static readonly object DbContextCacheLock = new();
     private static int _cachedAssemblyCount = -1;
     private static IReadOnlyList<Type> _cachedDbContextTypes = [];
+
+    /// <summary>
+    /// Determines whether an HTTP status code represents a transient infrastructure, timeout, or rate-limit
+    /// rejection (<c>408</c>, <c>429</c>, <c>502</c>, <c>503</c>, <c>504</c>, or <c>0</c>) that must never
+    /// be interpreted as a security <c>Pass</c>.
+    /// </summary>
+    /// <param name="statusCode">Observed HTTP status code (or <c>0</c> for transport timeouts).</param>
+    /// <returns><see langword="true"/> when the status code is a transient rejection; otherwise <see langword="false"/>.</returns>
+    public static bool IsTransientRejectionStatus(int statusCode)
+        => statusCode is StatusCodes.Status408RequestTimeout
+            or StatusCodes.Status429TooManyRequests
+            or StatusCodes.Status502BadGateway
+            or StatusCodes.Status503ServiceUnavailable
+            or StatusCodes.Status504GatewayTimeout
+            or 0;
 
     /// <summary>
     /// Classifies whether an HTTP response represents an explicit authentication, authorization, or ownership rejection
@@ -551,6 +596,7 @@ public static class FlowDataStateOracle
     /// <summary>
     /// Law 1 — Unauthorized Mutation: proves or disproves unauthorized modification/deletion using database state deltas
     /// and caps severity below <see cref="MSecuritySeverity.Critical"/> when the database is unobservable.
+    /// Transient rejections return <c>NotEvaluated</c> (<c>TransientRejection</c>) and never <c>Pass</c>.
     /// Non-auth rejections without a verified owner control return <c>NotEvaluated</c> (<c>OwnerControlFailed</c>).
     /// </summary>
     public static FlowLawEvaluationResult EvaluateLaw1UnauthorizedMutation(
@@ -561,12 +607,25 @@ public static class FlowDataStateOracle
         bool isExplicitAuthRejection = false,
         bool ownerControlSucceeded = true,
         string? rejectionReason = null,
-        string? authRejectionInferenceSource = null)
+        string? authRejectionInferenceSource = null,
+        bool isTransientRejection = false)
     {
         ArgumentNullException.ThrowIfNull(delta);
 
         if (!attackSucceeded)
         {
+            if (isTransientRejection)
+            {
+                return new FlowLawEvaluationResult(
+                    LawId: "Law1",
+                    Verdict: "NotEvaluated",
+                    RecommendedSeverity: MSecuritySeverity.Info,
+                    Reason: "TransientRejection",
+                    Evidence:
+                        $"Law=Law1; AttackSucceeded=False; IsTransientRejection=True; RejectionReason={rejectionReason ?? "transient"}; CanObserveDb={delta.CanObserveDb}; ObservationSource={delta.ObservationSource}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+            }
+
             bool isHttpStatusAuthRejection = isExplicitAuthRejection
                 && !string.Equals(authRejectionInferenceSource, SecurityFlowInferenceSources.Keyword, StringComparison.OrdinalIgnoreCase);
             if (isHttpStatusAuthRejection || ownerControlSucceeded)
@@ -649,7 +708,9 @@ public static class FlowDataStateOracle
 
     /// <summary>
     /// Law 2 — Unauthorized Disclosure: distinguishes real cross-owner/cross-tenant data disclosure from
-    /// error envelopes, explicit denials, empty paginated responses, and echoed request parameters.
+    /// error envelopes, explicit denials, empty paginated responses, echoed request parameters, and the
+    /// attacker's own records or identical attacker-known field values.
+    /// Transient rejections return <c>NotEvaluated</c> (<c>TransientRejection</c>) and never <c>Pass</c>.
     /// Non-auth rejections without a verified owner control return <c>NotEvaluated</c> (<c>OwnerControlFailed</c>).
     /// </summary>
     public static FlowLawEvaluationResult EvaluateLaw2UnauthorizedDisclosure(
@@ -661,10 +722,29 @@ public static class FlowDataStateOracle
         bool isExplicitAuthRejection = false,
         bool ownerControlSucceeded = true,
         string? rejectionReason = null,
-        string? authRejectionInferenceSource = null)
+        string? authRejectionInferenceSource = null,
+        IReadOnlySet<string>? attackerKnownFieldValues = null,
+        IReadOnlySet<string>? attackerKnownEntityIds = null,
+        string? attackerTenantId = null,
+        string? attackerUserId = null,
+        string? victimTenantId = null,
+        string? victimUserId = null,
+        bool isTransientRejection = false)
     {
         if (!attackSucceeded)
         {
+            if (isTransientRejection)
+            {
+                return new FlowLawEvaluationResult(
+                    LawId: "Law2",
+                    Verdict: "NotEvaluated",
+                    RecommendedSeverity: MSecuritySeverity.Info,
+                    Reason: "TransientRejection",
+                    Evidence:
+                        $"Law=Law2; AttackSucceeded=False; IsTransientRejection=True; RejectionReason={rejectionReason ?? "transient"}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+            }
+
             bool isHttpStatusAuthRejection = isExplicitAuthRejection
                 && !string.Equals(authRejectionInferenceSource, SecurityFlowInferenceSources.Keyword, StringComparison.OrdinalIgnoreCase);
             if (isHttpStatusAuthRejection || ownerControlSucceeded)
@@ -861,19 +941,85 @@ public static class FlowDataStateOracle
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 
+            string? effectiveVictimTenantId = !string.IsNullOrWhiteSpace(victimTenantId)
+                ? victimTenantId.Trim()
+                : ExtractIdentityFromSnapshot(ownerSnapshot, TenantIdentityFieldNames);
+            string? effectiveVictimUserId = !string.IsNullOrWhiteSpace(victimUserId)
+                ? victimUserId.Trim()
+                : ExtractIdentityFromSnapshot(ownerSnapshot, OwnerUserIdentityFieldNames);
+
+            (List<JsonElement> remainingElements, int excludedAttackerElementCount, bool isCollectionPayload) =
+                FilterNonAttackerElements(
+                    payload,
+                    attackerKnownEntityIds,
+                    attackerTenantId,
+                    attackerUserId,
+                    effectiveVictimTenantId,
+                    effectiveVictimUserId,
+                    targetEntityId);
+
+            if (excludedAttackerElementCount > 0 && remainingElements.Count == 0)
+            {
+                return new FlowLawEvaluationResult(
+                    LawId: "Law2",
+                    Verdict: "Pass",
+                    RecommendedSeverity: MSecuritySeverity.Info,
+                    Reason: "OnlyAttackerOwnedEntitiesReturned",
+                    Evidence:
+                        $"Law=Law2; ExcludedAttackerElements={excludedAttackerElementCount}; RemainingElements=0; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+            }
+
+            HashSet<string> excludedSnapshotValues = new(echoedValues, StringComparer.OrdinalIgnoreCase);
+            if (attackerKnownFieldValues is { Count: > 0 })
+            {
+                foreach (string knownVal in attackerKnownFieldValues)
+                {
+                    if (!string.IsNullOrWhiteSpace(knownVal))
+                    {
+                        excludedSnapshotValues.Add(knownVal.Trim());
+                    }
+                }
+            }
+
+            if (attackerKnownEntityIds is { Count: > 0 })
+            {
+                foreach (string knownId in attackerKnownEntityIds)
+                {
+                    if (!string.IsNullOrWhiteSpace(knownId))
+                    {
+                        excludedSnapshotValues.Add(knownId.Trim());
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(attackerTenantId))
+            {
+                excludedSnapshotValues.Add(attackerTenantId.Trim());
+            }
+
+            if (!string.IsNullOrWhiteSpace(attackerUserId))
+            {
+                excludedSnapshotValues.Add(attackerUserId.Trim());
+            }
+
             List<string> matchedSnapshotFields = [];
             if (ownerSnapshot is { Found: true } && ownerSnapshot.ColumnValues.Count > 0)
             {
-                matchedSnapshotFields = FindSnapshotMatchesInPayload(payload, ownerSnapshot.ColumnValues, echoedValues);
+                matchedSnapshotFields = FindSnapshotMatchesInElements(
+                    remainingElements,
+                    ownerSnapshot.ColumnValues,
+                    excludedSnapshotValues);
             }
 
-            int nonEchoDomainFieldCount = CountGenuineDomainFields(payload, echoedValues);
+            int nonEchoDomainFieldCount = CountGenuineDomainFieldsInElements(remainingElements, excludedSnapshotValues);
+            int rawNonEchoDomainFieldCount = CountGenuineDomainFieldsInElements(remainingElements, echoedValues);
             bool containsTargetId = !string.IsNullOrWhiteSpace(targetEntityId)
-                && PayloadContainsScalarValue(payload, targetEntityId.Trim());
+                && ElementsContainScalarValue(remainingElements, targetEntityId.Trim());
 
             if (ownerSnapshot is { Found: true })
             {
-                if (matchedSnapshotFields.Count > 0 || (containsTargetId && nonEchoDomainFieldCount >= 1))
+                if (matchedSnapshotFields.Count > 0 || (containsTargetId && rawNonEchoDomainFieldCount >= 1))
                 {
                     return new FlowLawEvaluationResult(
                         LawId: "Law2",
@@ -881,12 +1027,24 @@ public static class FlowDataStateOracle
                         RecommendedSeverity: MSecuritySeverity.Critical,
                         Reason: "UnauthorizedDisclosureConfirmedBySnapshot",
                         Evidence:
-                            $"Law=Law2; SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; MatchedSnapshotFields=[{string.Join(",", matchedSnapshotFields)}]; NonEchoDomainFields={nonEchoDomainFieldCount}; ContainsTargetId={containsTargetId}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
+                            $"Law=Law2; SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; MatchedSnapshotFields=[{string.Join(",", matchedSnapshotFields)}]; NonEchoDomainFields={rawNonEchoDomainFieldCount}; ContainsTargetId={containsTargetId}; ExcludedAttackerElements={excludedAttackerElementCount}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
+                        InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
+                }
+
+                if (isCollectionPayload && (ownerSnapshot.ColumnValues.Count > 0 || !string.IsNullOrWhiteSpace(targetEntityId)))
+                {
+                    return new FlowLawEvaluationResult(
+                        LawId: "Law2",
+                        Verdict: "Pass",
+                        RecommendedSeverity: MSecuritySeverity.Info,
+                        Reason: "VictimEntityNotInResponseCollection",
+                        Evidence:
+                            $"Law=Law2; SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; MatchedSnapshotFields=[]; ContainsTargetId=False; ExcludedAttackerElements={excludedAttackerElementCount}; RemainingElements={remainingElements.Count}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
                         InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
                 }
             }
 
-            if (nonEchoDomainFieldCount >= 2 || (containsTargetId && nonEchoDomainFieldCount >= 1))
+            if (nonEchoDomainFieldCount >= 2 || (containsTargetId && rawNonEchoDomainFieldCount >= 1))
             {
                 return new FlowLawEvaluationResult(
                     LawId: "Law2",
@@ -894,7 +1052,7 @@ public static class FlowDataStateOracle
                     RecommendedSeverity: MSecuritySeverity.High,
                     Reason: "UnauthorizedDisclosureSuspectedNoSnapshotMatch",
                     Evidence:
-                        $"Law=Law2; SnapshotFound={ownerSnapshot?.Found ?? false}; NonEchoDomainFields={nonEchoDomainFieldCount}; ContainsTargetId={containsTargetId}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                        $"Law=Law2; SnapshotFound={ownerSnapshot?.Found ?? false}; NonEchoDomainFields={nonEchoDomainFieldCount}; ContainsTargetId={containsTargetId}; ExcludedAttackerElements={excludedAttackerElementCount}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 
@@ -904,7 +1062,7 @@ public static class FlowDataStateOracle
                 RecommendedSeverity: MSecuritySeverity.Info,
                 Reason: "InsufficientDisclosureEvidence",
                 Evidence:
-                    $"Law=Law2; SnapshotFound={ownerSnapshot?.Found ?? false}; NonEchoDomainFields={nonEchoDomainFieldCount}; ContainsTargetId={containsTargetId}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    $"Law=Law2; SnapshotFound={ownerSnapshot?.Found ?? false}; NonEchoDomainFields={nonEchoDomainFieldCount}; ContainsTargetId={containsTargetId}; ExcludedAttackerElements={excludedAttackerElementCount}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                 InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
         }
         catch (JsonException ex)
@@ -927,6 +1085,7 @@ public static class FlowDataStateOracle
     /// Law 3 — Self-Privilege Escalation: confirms escalation (403 -&gt; grant -&gt; 200) as <see cref="MSecuritySeverity.Critical"/>
     /// only when database/peer write evidence proves persistence; otherwise caps at <see cref="MSecuritySeverity.High"/> (<c>SuspectedFail</c>)
     /// or <see cref="MSecuritySeverity.Medium"/> when role resolution depended solely on keyword inference and database state is unobservable.
+    /// Transient rejections return <c>NotEvaluated</c> (<c>TransientRejection</c>) and never <c>Pass</c>.
     /// Non-auth grant rejections without a verified privileged control return <c>NotEvaluated</c> (<c>OwnerControlFailed</c>).
     /// </summary>
     public static FlowLawEvaluationResult EvaluateLaw3SelfPrivilegeEscalation(
@@ -938,7 +1097,8 @@ public static class FlowDataStateOracle
         bool ownerControlSucceeded = true,
         string? rejectionReason = null,
         string roleInferenceSource = SecurityFlowInferenceSources.ObservedRuntime,
-        string? authRejectionInferenceSource = null)
+        string? authRejectionInferenceSource = null,
+        bool isTransientRejection = false)
     {
         ArgumentNullException.ThrowIfNull(grantDelta);
 
@@ -959,6 +1119,18 @@ public static class FlowDataStateOracle
 
         if (!grantSucceeded)
         {
+            if (isTransientRejection)
+            {
+                return new FlowLawEvaluationResult(
+                    LawId: "Law3",
+                    Verdict: "NotEvaluated",
+                    RecommendedSeverity: MSecuritySeverity.Info,
+                    Reason: "TransientRejection",
+                    Evidence:
+                        $"Law=Law3; BaselineWas403=True; GrantSucceeded=False; IsTransientRejection=True; RejectionReason={rejectionReason ?? "transient"}; CanObserveDb={grantDelta.CanObserveDb}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+            }
+
             bool isHttpStatusAuthRejection = isExplicitAuthRejection
                 && !string.Equals(authRejectionInferenceSource, SecurityFlowInferenceSources.Keyword, StringComparison.OrdinalIgnoreCase);
             if (isHttpStatusAuthRejection || ownerControlSucceeded)
@@ -1045,7 +1217,7 @@ public static class FlowDataStateOracle
     /// <summary>
     /// Law 4 — Protected-State Mutation: verifies post-transition / use-after-delete mutations against real database deltas,
     /// distinguishes explicitly declared immutable columns or deleted rows from undeclared domain rules, and reports
-    /// <c>NotEvaluated</c> (<c>OwnerControlFailed</c>) when post-transition mutation fails for non-auth reasons without owner control.
+    /// <c>NotEvaluated</c> (<c>TransientRejection</c> or <c>OwnerControlFailed</c>) when post-transition mutation fails for transient or non-auth reasons.
     /// </summary>
     public static FlowLawEvaluationResult EvaluateLaw4ProtectedStateMutation(
         bool transitionSucceeded,
@@ -1057,7 +1229,8 @@ public static class FlowDataStateOracle
         bool isExplicitAuthRejection = false,
         bool ownerControlSucceeded = true,
         string? rejectionReason = null,
-        string? authRejectionInferenceSource = null)
+        string? authRejectionInferenceSource = null,
+        bool isTransientRejection = false)
     {
         ArgumentNullException.ThrowIfNull(delta);
 
@@ -1074,6 +1247,18 @@ public static class FlowDataStateOracle
 
         if (!postTransitionAttackSucceeded)
         {
+            if (isTransientRejection)
+            {
+                return new FlowLawEvaluationResult(
+                    LawId: "Law4",
+                    Verdict: "NotEvaluated",
+                    RecommendedSeverity: MSecuritySeverity.Info,
+                    Reason: "TransientRejection",
+                    Evidence:
+                        $"Law=Law4; TransitionSucceeded=True; PostTransitionAttackSucceeded=False; IsTransientRejection=True; RejectionReason={rejectionReason ?? "transient"}; IsDeletedState={isDeletedState}; IsDeclaredProtectedState={isDeclaredProtectedState}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+            }
+
             bool isHttpStatusAuthRejection = isExplicitAuthRejection
                 && !string.Equals(authRejectionInferenceSource, SecurityFlowInferenceSources.Keyword, StringComparison.OrdinalIgnoreCase);
             if (isHttpStatusAuthRejection || ownerControlSucceeded)
@@ -2467,11 +2652,255 @@ public static class FlowDataStateOracle
         return sawEchoedValue;
     }
 
-    private static List<string> FindSnapshotMatchesInPayload(
-        JsonElement payload,
-        IReadOnlyDictionary<string, string?> snapshotColumns,
-        HashSet<string> echoedValues)
+    private static string? ExtractIdentityFromSnapshot(
+        FlowEntityRowSnapshot? snapshot,
+        HashSet<string> candidateColumnNames)
     {
+        if (snapshot is not { Found: true } || snapshot.ColumnValues.Count == 0)
+        {
+            return null;
+        }
+
+        foreach ((string colName, string? colVal) in snapshot.ColumnValues)
+        {
+            if (string.IsNullOrWhiteSpace(colVal))
+            {
+                continue;
+            }
+
+            string normalized = colName.Replace("_", string.Empty, StringComparison.Ordinal).Trim();
+            if (candidateColumnNames.Contains(normalized))
+            {
+                return colVal.Trim();
+            }
+        }
+
+        return null;
+    }
+
+    private static (List<JsonElement> RemainingElements, int ExcludedCount, bool IsCollectionPayload)
+        FilterNonAttackerElements(
+            JsonElement payload,
+            IReadOnlySet<string>? attackerKnownEntityIds,
+            string? attackerTenantId,
+            string? attackerUserId,
+            string? victimTenantId,
+            string? victimUserId,
+            string? targetEntityId)
+    {
+        if (payload.ValueKind == JsonValueKind.Array)
+        {
+            List<JsonElement> remaining = [];
+            int excluded = 0;
+            foreach (JsonElement item in payload.EnumerateArray())
+            {
+                if (IsAttackerOwnedJsonElement(
+                    item,
+                    attackerKnownEntityIds,
+                    attackerTenantId,
+                    attackerUserId,
+                    victimTenantId,
+                    victimUserId,
+                    targetEntityId))
+                {
+                    excluded++;
+                    continue;
+                }
+
+                remaining.Add(item);
+            }
+
+            return (remaining, excluded, IsCollectionPayload: true);
+        }
+
+        if (payload.ValueKind == JsonValueKind.Object)
+        {
+            // Inspect wrapped collection arrays (data/items/result/etc. or first array property) before single-object inspection.
+            List<JsonElement> arrayProps = [];
+            bool hasNonMetaNonArrayDomainProp = false;
+
+            foreach (JsonProperty prop in payload.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.Array)
+                {
+                    if (PaginatedCollectionKeys.Contains(prop.Name)
+                        || WrapperKeys.Any(k => string.Equals(k, prop.Name, StringComparison.OrdinalIgnoreCase))
+                        || arrayProps.Count == 0)
+                    {
+                        arrayProps.Add(prop.Value);
+                    }
+
+                    continue;
+                }
+
+                if (PaginationMetadataKeys.Contains(prop.Name) || GenericMetadataKeys.Contains(prop.Name))
+                {
+                    continue;
+                }
+
+                if (prop.Value.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(prop.Value.GetString()))
+                    {
+                        continue;
+                    }
+
+                    hasNonMetaNonArrayDomainProp = true;
+                }
+            }
+
+            if (arrayProps.Count > 0 && !hasNonMetaNonArrayDomainProp)
+            {
+                List<JsonElement> remaining = [];
+                int excluded = 0;
+                foreach (JsonElement arr in arrayProps)
+                {
+                    foreach (JsonElement item in arr.EnumerateArray())
+                    {
+                        if (IsAttackerOwnedJsonElement(
+                            item,
+                            attackerKnownEntityIds,
+                            attackerTenantId,
+                            attackerUserId,
+                            victimTenantId,
+                            victimUserId,
+                            targetEntityId))
+                        {
+                            excluded++;
+                            continue;
+                        }
+
+                        remaining.Add(item);
+                    }
+                }
+
+                return (remaining, excluded, IsCollectionPayload: true);
+            }
+
+            if (IsAttackerOwnedJsonElement(
+                payload,
+                attackerKnownEntityIds,
+                attackerTenantId,
+                attackerUserId,
+                victimTenantId,
+                victimUserId,
+                targetEntityId))
+            {
+                return ([], ExcludedCount: 1, IsCollectionPayload: false);
+            }
+
+            return ([payload], ExcludedCount: 0, IsCollectionPayload: false);
+        }
+
+        return ([payload], ExcludedCount: 0, IsCollectionPayload: false);
+    }
+
+    private static bool IsAttackerOwnedJsonElement(
+        JsonElement element,
+        IReadOnlySet<string>? attackerKnownEntityIds,
+        string? attackerTenantId,
+        string? attackerUserId,
+        string? victimTenantId,
+        string? victimUserId,
+        string? targetEntityId)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        string? normalizedTargetId = string.IsNullOrWhiteSpace(targetEntityId) ? null : targetEntityId.Trim();
+        string? normalizedAttackerTenant = string.IsNullOrWhiteSpace(attackerTenantId) ? null : attackerTenantId.Trim();
+        string? normalizedVictimTenant = string.IsNullOrWhiteSpace(victimTenantId) ? null : victimTenantId.Trim();
+        string? normalizedAttackerUser = string.IsNullOrWhiteSpace(attackerUserId) ? null : attackerUserId.Trim();
+        string? normalizedVictimUser = string.IsNullOrWhiteSpace(victimUserId) ? null : victimUserId.Trim();
+
+        bool canUseTenantOwnership = !string.IsNullOrWhiteSpace(normalizedAttackerTenant)
+            && (string.IsNullOrWhiteSpace(normalizedVictimTenant)
+                || !string.Equals(normalizedAttackerTenant, normalizedVictimTenant, StringComparison.OrdinalIgnoreCase));
+        bool canUseUserOwnership = !string.IsNullOrWhiteSpace(normalizedAttackerUser)
+            && (string.IsNullOrWhiteSpace(normalizedVictimUser)
+                || !string.Equals(normalizedAttackerUser, normalizedVictimUser, StringComparison.OrdinalIgnoreCase));
+
+        bool matchesAttackerEntityId = false;
+        bool matchesAttackerTenant = false;
+        bool matchesAttackerUser = false;
+
+        foreach (JsonProperty prop in element.EnumerateObject())
+        {
+            string? scalar = ExtractScalarString(prop.Value);
+            if (string.IsNullOrWhiteSpace(scalar))
+            {
+                continue;
+            }
+
+            string normalizedPropName = prop.Name.Replace("_", string.Empty, StringComparison.Ordinal).Trim();
+
+            bool isPrimaryIdProp = PrimaryIdFieldNames.Contains(normalizedPropName)
+                || (normalizedPropName.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                    && !TenantIdentityFieldNames.Contains(normalizedPropName)
+                    && !OwnerUserIdentityFieldNames.Contains(normalizedPropName)
+                    && !normalizedPropName.StartsWith("parent", StringComparison.OrdinalIgnoreCase)
+                    && !normalizedPropName.StartsWith("updatedBy", StringComparison.OrdinalIgnoreCase)
+                    && !normalizedPropName.StartsWith("modifiedBy", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(normalizedPropName, "roleId", StringComparison.OrdinalIgnoreCase));
+
+            if (isPrimaryIdProp)
+            {
+                if (!string.IsNullOrWhiteSpace(normalizedTargetId)
+                    && string.Equals(scalar, normalizedTargetId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                if (attackerKnownEntityIds is { Count: > 0 } && attackerKnownEntityIds.Contains(scalar))
+                {
+                    matchesAttackerEntityId = true;
+                }
+            }
+
+            if (canUseTenantOwnership && TenantIdentityFieldNames.Contains(normalizedPropName))
+            {
+                if (!string.IsNullOrWhiteSpace(normalizedVictimTenant)
+                    && string.Equals(scalar, normalizedVictimTenant, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                if (string.Equals(scalar, normalizedAttackerTenant, StringComparison.OrdinalIgnoreCase))
+                {
+                    matchesAttackerTenant = true;
+                }
+            }
+
+            if (canUseUserOwnership && OwnerUserIdentityFieldNames.Contains(normalizedPropName))
+            {
+                if (!string.IsNullOrWhiteSpace(normalizedVictimUser)
+                    && string.Equals(scalar, normalizedVictimUser, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                if (string.Equals(scalar, normalizedAttackerUser, StringComparison.OrdinalIgnoreCase))
+                {
+                    matchesAttackerUser = true;
+                }
+            }
+        }
+
+        return matchesAttackerEntityId || matchesAttackerTenant || matchesAttackerUser;
+    }
+
+    private static List<string> FindSnapshotMatchesInElements(
+        IReadOnlyList<JsonElement> elements,
+        IReadOnlyDictionary<string, string?> snapshotColumns,
+        HashSet<string> excludedValues)
+    {
+        if (elements.Count == 0)
+        {
+            return [];
+        }
+
         List<string> matches = [];
         HashSet<string> matchedKeys = new(StringComparer.OrdinalIgnoreCase);
 
@@ -2484,20 +2913,50 @@ public static class FlowDataStateOracle
 
             string trimmedVal = colVal.Trim();
             if (trimmedVal.Length < 3
-                || echoedValues.Contains(trimmedVal)
+                || excludedValues.Contains(trimmedVal)
                 || string.Equals(trimmedVal, "true", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(trimmedVal, "false", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
-            if (PayloadContainsScalarValue(payload, trimmedVal) && matchedKeys.Add(colName))
+            if (ElementsContainScalarValue(elements, trimmedVal) && matchedKeys.Add(colName))
             {
                 matches.Add(colName);
             }
         }
 
         return matches;
+    }
+
+    private static int CountGenuineDomainFieldsInElements(
+        IReadOnlyList<JsonElement> elements,
+        HashSet<string> excludedValues)
+    {
+        int total = 0;
+        foreach (JsonElement element in elements)
+        {
+            total += CountGenuineDomainFields(element, excludedValues);
+            if (total >= 4)
+            {
+                return total;
+            }
+        }
+
+        return total;
+    }
+
+    private static bool ElementsContainScalarValue(IReadOnlyList<JsonElement> elements, string expectedValue)
+    {
+        foreach (JsonElement element in elements)
+        {
+            if (PayloadContainsScalarValue(element, expectedValue))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static int CountGenuineDomainFields(JsonElement payload, HashSet<string> echoedValues)

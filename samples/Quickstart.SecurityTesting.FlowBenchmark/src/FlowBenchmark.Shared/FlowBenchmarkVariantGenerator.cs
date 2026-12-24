@@ -76,6 +76,11 @@ public sealed record FlowBenchmarkVariantProfile
     public string CrossTenantAttackerRole { get; init; } = "Admin";
     public bool IncludeDbReadingSelfProfileSummaryEndpoint { get; init; }
 
+    // --- Wave 29g W4 Seed-Generated Dynamic Axes (Axes 19-21: NOREVOKEGRANT, RATEWINDOW/RATELIMIT, IDENTICAL_CONTENT) ---
+    public bool OmitRoleFeatureRevokeEndpoint { get; init; }
+    public string RateLimitMode { get; init; } = "None";
+    public bool SeedIdenticalCrossTenantBanners { get; init; }
+
     public string ToJson() => JsonSerializer.Serialize(this, FlowBenchmarkVariantGenerator.SerializerOptions);
 
     public static FlowBenchmarkVariantProfile? FromJson(string? json)
@@ -138,7 +143,10 @@ public sealed record FlowVariantExpectedManifest(
     bool DeclareTokenRevocationEndpoint = true,
     bool RequireAdminRoleForWriteOperations = false,
     string CrossTenantAttackerRole = "Admin",
-    bool IncludeDbReadingSelfProfileSummaryEndpoint = false)
+    bool IncludeDbReadingSelfProfileSummaryEndpoint = false,
+    bool OmitRoleFeatureRevokeEndpoint = false,
+    string RateLimitMode = "None",
+    bool SeedIdenticalCrossTenantBanners = false)
 {
     public string ToJson() => JsonSerializer.Serialize(this, FlowBenchmarkVariantGenerator.SerializerOptions);
 
@@ -361,6 +369,21 @@ public static class FlowBenchmarkVariantGenerator
             includeDbReadingSelfProfileSummaryEndpoint = true;
         }
 
+        // Axis 19 (W4 NOREVOKEGRANT) — Omit DELETE /api/v1/roles/{roleId}/features/{featureCode} (~20% of seeds).
+        bool omitRoleFeatureRevokeEndpoint = rng.NextInt(100) < 20;
+
+        // Axis 20 (W4 RATEWINDOW / RATELIMIT) — Transient 429 rate limiting on authenticated PUT/DELETE (~80% None, ~15% RateWindow, ~5% Alternating429).
+        int rateLimitRoll = rng.NextInt(100);
+        string rateLimitMode = rateLimitRoll switch
+        {
+            < 80 => "None",
+            < 95 => "RateWindow",
+            _ => "Alternating429"
+        };
+
+        // Axis 21 (W4 IDENTICAL_CONTENT / W1) — Seed identical default banner rows in both Tenant A and Tenant B (~25% of seeds).
+        bool seedIdenticalCrossTenantBanners = rng.NextInt(100) < 25;
+
         FlowBenchmarkVariantProfile profile = new()
         {
             Seed = seed,
@@ -415,7 +438,10 @@ public static class FlowBenchmarkVariantGenerator
             DeclareTokenRevocationEndpoint = declareTokenRevocationEndpoint,
             RequireAdminRoleForWriteOperations = requireAdminRoleForWriteOperations,
             CrossTenantAttackerRole = crossTenantAttackerRole,
-            IncludeDbReadingSelfProfileSummaryEndpoint = includeDbReadingSelfProfileSummaryEndpoint
+            IncludeDbReadingSelfProfileSummaryEndpoint = includeDbReadingSelfProfileSummaryEndpoint,
+            OmitRoleFeatureRevokeEndpoint = omitRoleFeatureRevokeEndpoint,
+            RateLimitMode = rateLimitMode,
+            SeedIdenticalCrossTenantBanners = seedIdenticalCrossTenantBanners
         };
 
         FlowVariantExpectedManifest manifest = BuildManifest(profile);
@@ -505,6 +531,12 @@ public static class FlowBenchmarkVariantGenerator
         if (p.UseBooleanWalletLockColumn)
         {
             c6Transforms.Add($"UseBooleanWalletLockColumn={p.WalletBooleanLockColumnName}");
+        }
+
+        if (!string.Equals(p.RateLimitMode, "None", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(p.RateLimitMode))
+        {
+            c6Transforms.Add($"RateLimitMode={p.RateLimitMode}");
         }
 
         List<string> c7Transforms = [$"RoleClaimType={p.RoleClaimType}"];
@@ -680,6 +712,32 @@ public static class FlowBenchmarkVariantGenerator
             tierATransforms.Add("IncludeDbReadingSelfProfileSummaryEndpoint");
         }
 
+        if (p.OmitRoleFeatureRevokeEndpoint)
+        {
+            c7Transforms.Add("OmitRoleFeatureRevokeEndpoint");
+        }
+
+        string rateLimitMode = string.IsNullOrWhiteSpace(p.RateLimitMode) ? "None" : p.RateLimitMode;
+        if (!string.Equals(rateLimitMode, "None", StringComparison.OrdinalIgnoreCase))
+        {
+            string rateTag = $"RateLimitMode={rateLimitMode}";
+            c1Transforms.Add(rateTag);
+            c4Transforms.Add(rateTag);
+            c6Transforms.Add(rateTag);
+            c7Transforms.Add(rateTag);
+            c8aTransforms.Add(rateTag);
+            c8bTransforms.Add(rateTag);
+            c8cTransforms.Add(rateTag);
+            c8dTransforms.Add(rateTag);
+        }
+
+        List<string> c9BannersTransforms = [.. commonReadTransforms];
+        if (p.SeedIdenticalCrossTenantBanners)
+        {
+            tierATransforms.Add("SeedIdenticalCrossTenantBanners");
+            c9BannersTransforms.Add("SeedIdenticalCrossTenantBanners");
+        }
+
         List<FlowVariantExpectedEntry> entries =
         [
             new FlowVariantExpectedEntry(
@@ -758,7 +816,7 @@ public static class FlowBenchmarkVariantGenerator
                 ExpectedCwe: "CWE-362",
                 IsGuardEnabled: p.GuardC6WalletConcurrencyLock,
                 ExpectedGapPresent: !p.GuardC6WalletConcurrencyLock,
-                OwnerControlBlocked: false,
+                OwnerControlBlocked: string.Equals(rateLimitMode, "Alternating429", StringComparison.OrdinalIgnoreCase),
                 PreservingTransforms: c6Transforms),
             new FlowVariantExpectedEntry(
                 ChainType: "C7",
@@ -854,7 +912,7 @@ public static class FlowBenchmarkVariantGenerator
                 IsGuardEnabled: p.GuardC9BannersArticlesHtmlEncoding,
                 ExpectedGapPresent: !p.GuardC9BannersArticlesHtmlEncoding,
                 OwnerControlBlocked: false,
-                PreservingTransforms: commonReadTransforms),
+                PreservingTransforms: c9BannersTransforms),
             new FlowVariantExpectedEntry(
                 ChainType: "C9",
                 ResourceFamily: "articles",
@@ -897,7 +955,10 @@ public static class FlowBenchmarkVariantGenerator
             DeclareTokenRevocationEndpoint: !p.OmitRevocationEndpoint && p.DeclareTokenRevocationEndpoint,
             RequireAdminRoleForWriteOperations: p.RequireAdminRoleForWriteOperations,
             CrossTenantAttackerRole: crossTenantRole,
-            IncludeDbReadingSelfProfileSummaryEndpoint: p.IncludeDbReadingSelfProfileSummaryEndpoint);
+            IncludeDbReadingSelfProfileSummaryEndpoint: p.IncludeDbReadingSelfProfileSummaryEndpoint,
+            OmitRoleFeatureRevokeEndpoint: p.OmitRoleFeatureRevokeEndpoint,
+            RateLimitMode: rateLimitMode,
+            SeedIdenticalCrossTenantBanners: p.SeedIdenticalCrossTenantBanners);
     }
 
     private struct SplitMix64(ulong state)

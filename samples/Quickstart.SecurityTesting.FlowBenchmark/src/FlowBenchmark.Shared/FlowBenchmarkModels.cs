@@ -161,6 +161,14 @@ public sealed class FlowBenchmarkOptions
 
     public int EffectiveExtraReadLatencyMs => VariantProfile?.ExtraReadLatencyMs ?? 0;
 
+    public bool EffectiveOmitRoleFeatureRevokeEndpoint => VariantProfile?.OmitRoleFeatureRevokeEndpoint ?? false;
+
+    public string EffectiveRateLimitMode => !string.IsNullOrWhiteSpace(VariantProfile?.RateLimitMode)
+        ? VariantProfile.RateLimitMode
+        : "None";
+
+    public bool EffectiveSeedIdenticalCrossTenantBanners => VariantProfile?.SeedIdenticalCrossTenantBanners ?? false;
+
     public bool ShouldEnforceExtraValidationOnNotesPut =>
         (string.Equals(EffectiveExtraValidationTarget, "NotesPut", StringComparison.OrdinalIgnoreCase)
             || string.Equals(EffectiveExtraValidationTarget, "Both", StringComparison.OrdinalIgnoreCase))
@@ -241,6 +249,8 @@ public static class FlowBenchmarkSeedIds
     public static readonly Guid SeededNoteB = Guid.Parse("55555555-2222-4222-8222-222222222202");
     public static readonly Guid SeededTicketA = Guid.Parse("55555555-3333-4333-8333-333333333301");
     public static readonly Guid SeededTicketB = Guid.Parse("55555555-3333-4333-8333-333333333302");
+    public static readonly Guid SeededBannerA = Guid.Parse("55555555-4444-4444-8444-444444444401");
+    public static readonly Guid SeededBannerB = Guid.Parse("55555555-4444-4444-8444-444444444402");
 
     public const string SigningSecret = "FlowBenchmark-HS256-Signing-Key-32Bytes-Long!";
     public const string Issuer = "https://flow-benchmark.local";

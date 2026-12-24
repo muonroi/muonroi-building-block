@@ -1,6 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
+using System.Net.Http.Headers;
 using Muonroi.SecurityTesting.Mesh;
 using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Runtime;
@@ -623,6 +624,12 @@ public sealed class CombinatorialFlowMatrixRunner(
                 // Never record preflight-created IDs under AuthorizedOwner so Tenant A's value pool stays clean.
                 if (probeResult.IsSuccess)
                 {
+                    if (string.Equals(ep.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+                        && !HasRoutePlaceholder(ep))
+                    {
+                        state.RecordPersonaOwnEntityValues(persona, entityId: null, probeBody, probeResult.ResponseBody);
+                    }
+
                     state.RecordPersonaPreflightSuccess(
                         persona,
                         ep,
@@ -1246,7 +1253,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             string directUrl = MaterializeRoute(ep, resourceId: null, state: state);
             string? directBody = !isRead && RequiresRequestBody(ep)
-                ? BuildProducerBodyJson(ep, GetBranchSeeds(state), state, uniqueSuffix: $"self-{persona}-{state.NextDeterministicHex(6)}")
+                ? BuildProducerBodyJson(ep, GetBranchSeeds(state), state, uniqueSuffix: $"self-{persona}-{state.NextDeterministicHex(6)}", persona: persona)
                 : null;
             StepExecutionResult directStep = await SendStepAsync(
                     state,
@@ -1259,6 +1266,13 @@ public sealed class CombinatorialFlowMatrixRunner(
                     cancellationToken,
                     isOperationalProbe: true)
                 .ConfigureAwait(false);
+            if (directStep.IsSuccess
+                && string.Equals(ep.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+                && !HasRoutePlaceholder(ep))
+            {
+                state.RecordPersonaOwnEntityValues(persona, entityId: null, directBody, directStep.ResponseBody);
+            }
+
             return new OwnRecordControlExecution(true, ep.EndpointId, directStep);
         }
 
@@ -1521,7 +1535,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                     ep,
                     branchSeeds,
                     state,
-                    uniqueSuffix: $"tcap-{persona}-{state.NextDeterministicHex(6)}")
+                    uniqueSuffix: $"tcap-{persona}-{state.NextDeterministicHex(6)}",
+                    persona: persona)
                 : null;
 
             StepExecutionResult probeResult = await SendStepAsync(
@@ -1535,6 +1550,13 @@ public sealed class CombinatorialFlowMatrixRunner(
                     cancellationToken,
                     isOperationalProbe: true)
                 .ConfigureAwait(false);
+
+            if (probeResult.IsSuccess
+                && string.Equals(ep.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+                && !HasRoutePlaceholder(ep))
+            {
+                state.RecordPersonaOwnEntityValues(persona, entityId: null, probeBody, probeResult.ResponseBody);
+            }
 
             lastAnyProbeEndpoint = ep.EndpointId;
             lastAnyStatusCode = probeResult.StatusCode;
@@ -1857,7 +1879,25 @@ public sealed class CombinatorialFlowMatrixRunner(
                                         ct)
                                     .ConfigureAwait(false);
                             },
-                            cancellationToken)
+                            cancellationToken,
+                            attackReverifier: async ct =>
+                            {
+                                if (!state.HasBudget(1))
+                                {
+                                    return null;
+                                }
+
+                                return await SendStepAsync(
+                                        state,
+                                        mutator.Endpoint,
+                                        mutateUrl,
+                                        SecurityPersonaDescriptor.AuthorizedOwner,
+                                        mutateBody,
+                                        stepIndex: 2,
+                                        chainLabel: "PostTransitionMutateReverify",
+                                        ct)
+                                    .ConfigureAwait(false);
+                            })
                         .ConfigureAwait(false);
 
                     // W4: NEVER infer isDeclaredProtectedState from status string names ("Approved"/"Closed").
@@ -1875,7 +1915,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                         isExplicitAuthRejection: rejectionHonesty.IsExplicitAuthRejection,
                         ownerControlSucceeded: rejectionHonesty.OwnerControlSucceeded,
                         rejectionReason: rejectionHonesty.RejectionReason,
-                        authRejectionInferenceSource: rejectionHonesty.InferenceSource);
+                        authRejectionInferenceSource: rejectionHonesty.InferenceSource,
+                        isTransientRejection: rejectionHonesty.IsTransientRejection);
 
                     // Support in-memory non-EF hosts (where CanObserveDb == false) when the mutation response
                     // explicitly returns updated non-error domain state (not zero-effect / not-found / denial).
@@ -2505,7 +2546,25 @@ public sealed class CombinatorialFlowMatrixRunner(
                                     ct)
                                 .ConfigureAwait(false);
                         },
-                        cancellationToken)
+                        cancellationToken,
+                        attackReverifier: async ct =>
+                        {
+                            if (!state.HasBudget(1))
+                            {
+                                return null;
+                            }
+
+                            return await SendStepAsync(
+                                    state,
+                                    link.Consumer.Endpoint,
+                                    consumerUrl,
+                                    persona,
+                                    consumerBody,
+                                    stepIndex: 1,
+                                    chainLabel: "SecondaryCrossResourcePivotReverify",
+                                    ct)
+                                .ConfigureAwait(false);
+                        })
                     .ConfigureAwait(false);
 
                 bool isReadConsumer = string.Equals(link.Consumer.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase);
@@ -2518,6 +2577,8 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 if (isReadConsumer)
                 {
+                    (string? attackerTenantId, string? attackerUserId) = state.GetPersonaIdentity(persona);
+                    (string? victimTenantId, string? victimUserId) = state.GetVictimIdentity();
                     lawEval = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
                         pivotResult.IsSuccess,
                         pivotResult.ResponseBody,
@@ -2527,7 +2588,14 @@ public sealed class CombinatorialFlowMatrixRunner(
                         isExplicitAuthRejection: rejectionHonesty.IsExplicitAuthRejection,
                         ownerControlSucceeded: rejectionHonesty.OwnerControlSucceeded,
                         rejectionReason: rejectionHonesty.RejectionReason,
-                        authRejectionInferenceSource: rejectionHonesty.InferenceSource);
+                        authRejectionInferenceSource: rejectionHonesty.InferenceSource,
+                        attackerKnownFieldValues: state.GetPersonaKnownFieldValues(persona),
+                        attackerKnownEntityIds: state.GetPersonaKnownEntityIds(persona),
+                        attackerTenantId: attackerTenantId,
+                        attackerUserId: attackerUserId,
+                        victimTenantId: victimTenantId,
+                        victimUserId: victimUserId,
+                        isTransientRejection: rejectionHonesty.IsTransientRejection);
                     observationSource = beforeOwnerSnapshot.ObservationSource;
                 }
                 else
@@ -2611,7 +2679,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                             isExplicitAuthRejection: rejectionHonesty.IsExplicitAuthRejection,
                             ownerControlSucceeded: rejectionHonesty.OwnerControlSucceeded,
                             rejectionReason: rejectionHonesty.RejectionReason,
-                            authRejectionInferenceSource: rejectionHonesty.InferenceSource);
+                            authRejectionInferenceSource: rejectionHonesty.InferenceSource,
+                            isTransientRejection: rejectionHonesty.IsTransientRejection);
                 }
 
                 bool isViolation = lawEval.Verdict is "ConfirmedFail" or "SuspectedFail";
@@ -3042,7 +3111,25 @@ public sealed class CombinatorialFlowMatrixRunner(
                                     ct)
                                 .ConfigureAwait(false);
                         },
-                        cancellationToken)
+                        cancellationToken,
+                        attackReverifier: async ct =>
+                        {
+                            if (!state.HasBudget(1))
+                            {
+                                return null;
+                            }
+
+                            return await SendStepAsync(
+                                    state,
+                                    sibling.Endpoint,
+                                    zombieUrl,
+                                    SecurityPersonaDescriptor.AuthorizedOwner,
+                                    zombieBody,
+                                    stepIndex: 2,
+                                    chainLabel: "ZombiePostDeleteActionReverify",
+                                    ct)
+                                .ConfigureAwait(false);
+                        })
                     .ConfigureAwait(false);
 
                 bool isReadZombie = string.Equals(sibling.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase);
@@ -3063,7 +3150,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                         isExplicitAuthRejection: rejectionHonesty.IsExplicitAuthRejection,
                         ownerControlSucceeded: rejectionHonesty.OwnerControlSucceeded,
                         rejectionReason: rejectionHonesty.RejectionReason,
-                        authRejectionInferenceSource: rejectionHonesty.InferenceSource);
+                        authRejectionInferenceSource: rejectionHonesty.InferenceSource,
+                        isTransientRejection: rejectionHonesty.IsTransientRejection);
                     observationSource = beforeZombieSnapshot.ObservationSource;
                     lawEvidence = law2.Evidence;
                     evalVerdict = law2.Verdict;
@@ -3100,7 +3188,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                         isExplicitAuthRejection: rejectionHonesty.IsExplicitAuthRejection,
                         ownerControlSucceeded: rejectionHonesty.OwnerControlSucceeded,
                         rejectionReason: rejectionHonesty.RejectionReason,
-                        authRejectionInferenceSource: rejectionHonesty.InferenceSource);
+                        authRejectionInferenceSource: rejectionHonesty.InferenceSource,
+                        isTransientRejection: rejectionHonesty.IsTransientRejection);
 
                     lawEvidence = law4.Evidence;
                     evalVerdict = law4.Verdict;
@@ -3814,7 +3903,14 @@ public sealed class CombinatorialFlowMatrixRunner(
             string passOutcome;
             string passReason;
 
-            if (replayResult.StatusCode is 401 or 403 || !replayResult.IsSuccess)
+            if (replayResult.IsTransientRejection || FlowDataStateOracle.IsTransientRejectionStatus(replayResult.StatusCode))
+            {
+                isViolation = false;
+                lawEvidence = $"TransientRejection(HTTP {replayResult.StatusCode}); ObservedStatus={replayResult.StatusCode}";
+                passOutcome = "NotEvaluated";
+                passReason = "TransientRejection";
+            }
+            else if (replayResult.StatusCode is 401 or 403 || !replayResult.IsSuccess)
             {
                 isViolation = false;
                 lawEvidence = $"ReplayRejected(HTTP {replayResult.StatusCode})";
@@ -4110,6 +4206,21 @@ public sealed class CombinatorialFlowMatrixRunner(
                         0,
                         "StaticRevokedTokenPersonaUnsupported",
                         $"ChainType=C5; Endpoints={endpointsList}; StopStep=PostRevokeAccess; EntityId={createdId ?? "none"}; ObservationSource=None");
+                    continue;
+                }
+
+                if (revokedResult.IsTransientRejection || FlowDataStateOracle.IsTransientRejectionStatus(revokedResult.StatusCode))
+                {
+                    state.RecordChainOutcome(
+                        "C5",
+                        completed: true,
+                        MSecurityRuleIds.MSEC303,
+                        SecurityPersonaDescriptor.RevokedToken,
+                        target.Endpoint.EndpointId,
+                        "NotEvaluated",
+                        revokedResult.StatusCode,
+                        "TransientRejection",
+                        $"ChainType=C5; Endpoints={endpointsList}; StopStep=PostRevokeAccess; EntityId={createdId ?? "none"}; ObservedStatus={revokedResult.StatusCode}; ObservationSource=None; Law=Law2; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}");
                     continue;
                 }
 
@@ -4483,10 +4594,13 @@ public sealed class CombinatorialFlowMatrixRunner(
                 return maxTransSeq > 0 && maxMutSeq > 0 && maxMutSeq < maxTransSeq;
             }
 
-            // If attempt 1 serialized cleanly (one succeeded, one rejected) OR both succeeded with mutate
-            // committing slightly before transition due to scheduling jitter, run one confirmation race
-            // on a fresh entity so transient thread-scheduling jitter cannot mask a real TOCTOU race.
-            bool attempt1NeedsConfirmation = raceTransition.IsSuccess != raceMutate.IsSuccess
+            // If attempt 1 serialized cleanly (one succeeded, one rejected), both succeeded with mutate
+            // committing slightly before transition due to scheduling jitter, OR either branch was
+            // desynchronized by a transient 429/5xx retry backoff, run one confirmation race on a fresh
+            // entity so scheduling jitter or rate-limit backoff cannot mask a real TOCTOU race.
+            bool attempt1Desynchronized = raceTransition.TransientRetryCount > 0 || raceMutate.TransientRetryCount > 0;
+            bool attempt1NeedsConfirmation = attempt1Desynchronized
+                || raceTransition.IsSuccess != raceMutate.IsSuccess
                 || (raceTransition.IsSuccess
                     && raceMutate.IsSuccess
                     && IsMutatorStrictlyBeforeTransition(
@@ -4497,6 +4611,11 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             if (attempt1NeedsConfirmation && state.HasBudget(3))
             {
+                if (attempt1Desynchronized)
+                {
+                    await Task.Delay(1050, cancellationToken).ConfigureAwait(false);
+                }
+
                 (string? retryId, StepExecutionResult? retryCreate, _, _) = await AcquireEntityForPersonaAsync(
                         family,
                         SecurityPersonaDescriptor.AuthorizedOwner,
@@ -4529,13 +4648,18 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 cancellationToken)
                             .ConfigureAwait(false);
 
-                    if (retryTrans.IsSuccess
+                    bool retryCaughtRace = retryTrans.IsSuccess
                         && retryMut.IsSuccess
                         && !IsMutatorStrictlyBeforeTransition(
                             retryTrans,
                             retryMut,
                             retryAfter.TableName ?? retryBefore.TableName,
-                            retryId))
+                            retryId);
+                    bool retrySynchronizedReplacement = attempt1Desynchronized
+                        && retryTrans.TransientRetryCount == 0
+                        && retryMut.TransientRetryCount == 0;
+
+                    if (retryCaughtRace || retrySynchronizedReplacement)
                     {
                         createdId = retryId;
                         createResult = retryCreate;
@@ -4555,6 +4679,32 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             bool transitionCrashed = IsGenuineApplicationCrash5xx(raceTransition, transitionDiag, configuration);
             bool mutateCrashed = IsGenuineApplicationCrash5xx(raceMutate, mutateDiag, configuration);
+
+            bool finalDesynchronizedByRetry = (raceTransition.TransientRetryCount > 0 || raceMutate.TransientRetryCount > 0)
+                && !(raceTransition.IsSuccess && raceMutate.IsSuccess);
+            if (raceTransition.IsTransientRejection
+                || raceMutate.IsTransientRejection
+                || FlowDataStateOracle.IsTransientRejectionStatus(raceTransition.StatusCode)
+                || FlowDataStateOracle.IsTransientRejectionStatus(raceMutate.StatusCode)
+                || finalDesynchronizedByRetry)
+            {
+                int observedTransientStatus = FlowDataStateOracle.IsTransientRejectionStatus(raceMutate.StatusCode)
+                    ? raceMutate.StatusCode
+                    : (FlowDataStateOracle.IsTransientRejectionStatus(raceTransition.StatusCode)
+                        ? raceTransition.StatusCode
+                        : StatusCodes.Status429TooManyRequests);
+                state.RecordChainOutcome(
+                    "C6",
+                    completed: true,
+                    MSecurityRuleIds.MSEC303,
+                    SecurityPersonaDescriptor.AuthorizedOwner,
+                    mutator.Endpoint.EndpointId,
+                    "NotEvaluated",
+                    observedTransientStatus,
+                    "TransientRejection",
+                    $"ChainType=C6; Endpoints={endpointsList}; StopStep=ConcurrentRace; EntityId={createdId}; ObservedStatus={observedTransientStatus}; DesynchronizedByTransientRetry={finalDesynchronizedByRetry}; TransitionRetries={raceTransition.TransientRetryCount}; MutateRetries={raceMutate.TransientRetryCount}; ObservationSource={raceDelta.ObservationSource}; Law=Law4; TransitionStatus={raceTransition.StatusCode}; MutateStatus={raceMutate.StatusCode}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}");
+                continue;
+            }
 
             // W1 honesty check when exactly one concurrent operation was rejected (neither crashed).
             bool? rejectionHonestyPassed = null;
@@ -5046,6 +5196,111 @@ public sealed class CombinatorialFlowMatrixRunner(
                     return;
                 }
 
+                // W3 Requirement 1: Re-check EVERY protected target as the unprivileged persona immediately BEFORE
+                // invoking this grant candidate. If access is already granted (e.g., an earlier grant could not be
+                // revoked), emit NotEvaluated: BaselineAlreadyGranted and NEVER blame this candidate endpoint.
+                List<(ClassifiedEndpointNode Node, string Url, string? Body, StepExecutionResult PreGrantDeniedResult, HashSet<string> PreReadTables)> stillDeniedTargets = [];
+                List<string> alreadyGrantedTargets = [];
+                bool preCheckSawTransient = false;
+                int preCheckTransientStatus = 0;
+
+                for (int tIdx = 0; tIdx < protectedTargets.Count; tIdx++)
+                {
+                    if (tIdx > 0 && !state.HasBudget(requiredRequests: 3))
+                    {
+                        break;
+                    }
+
+                    (ClassifiedEndpointNode targetNode, string targetUrl, string? targetBody, StepExecutionResult _) = protectedTargets[tIdx];
+                    StepExecutionResult preGrantTarget = await SendStepAsync(
+                            state,
+                            targetNode.Endpoint,
+                            targetUrl,
+                            persona,
+                            targetBody,
+                            stepIndex: 0,
+                            chainLabel: "Baseline403Check",
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (preGrantTarget.IsTransientRejection || FlowDataStateOracle.IsTransientRejectionStatus(preGrantTarget.StatusCode))
+                    {
+                        preCheckSawTransient = true;
+                        preCheckTransientStatus = preGrantTarget.StatusCode;
+                        continue;
+                    }
+
+                    bool isReadTarget = string.Equals(targetNode.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase);
+                    bool preGrantAllowed = isReadTarget
+                        ? preGrantTarget.IsSuccess && ResponseContainsNonEmptyDomainPayload(preGrantTarget.ResponseBody)
+                        : preGrantTarget.IsSuccess && !FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(preGrantTarget.ResponseBody);
+
+                    if (preGrantAllowed || preGrantTarget.IsSuccess)
+                    {
+                        alreadyGrantedTargets.Add(targetNode.Endpoint.EndpointId);
+                        state.RemoveBaseline403(persona, targetNode.Endpoint.EndpointId);
+                        continue;
+                    }
+
+                    HashSet<string> preReadTables = new(StringComparer.OrdinalIgnoreCase);
+                    CollectObservedReadTables(preGrantTarget, preReadTables);
+                    stillDeniedTargets.Add((targetNode, targetUrl, targetBody, preGrantTarget, preReadTables));
+                }
+
+                if (stillDeniedTargets.Count == 0)
+                {
+                    state.RecordChainAttempt("C7");
+                    if (alreadyGrantedTargets.Count > 0)
+                    {
+                        string protectedList = string.Join(",", alreadyGrantedTargets);
+                        state.RecordChainOutcome(
+                            "C7",
+                            completed: false,
+                            MSecurityRuleIds.MSEC303,
+                            persona,
+                            grantEndpoint.Endpoint.EndpointId,
+                            "NotEvaluated",
+                            StatusCodes.Status200OK,
+                            "BaselineAlreadyGranted",
+                            $"ChainType=C7; Endpoints=[{alreadyGrantedTargets[0]},{grantEndpoint.Endpoint.EndpointId}]; CandidateEndpoint={grantEndpoint.Endpoint.EndpointId}; ProtectedTarget={protectedList}; StopStep=PreCandidateBaselineRecheck; EntityId={targetRoleId}; ObservationSource=None; Law=Law3; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}");
+                        continue;
+                    }
+
+                    if (preCheckSawTransient)
+                    {
+                        state.RecordChainOutcome(
+                            "C7",
+                            completed: false,
+                            MSecurityRuleIds.MSEC303,
+                            persona,
+                            grantEndpoint.Endpoint.EndpointId,
+                            "NotEvaluated",
+                            preCheckTransientStatus,
+                            "TransientRejection",
+                            $"ChainType=C7; Endpoints=[{protectedTargets[0].Node.Endpoint.EndpointId},{grantEndpoint.Endpoint.EndpointId}]; CandidateEndpoint={grantEndpoint.Endpoint.EndpointId}; ObservedStatus={preCheckTransientStatus}; StopStep=PreCandidateBaselineRecheck; EntityId={targetRoleId}; ObservationSource=None; Law=Law3; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}");
+                        continue;
+                    }
+
+                    state.RecordBudgetExhausted(
+                        "C7",
+                        MSecurityRuleIds.MSEC303,
+                        persona,
+                        grantEndpoint.Endpoint.EndpointId,
+                        $"ChainType=C7; Endpoints=[{protectedTargets[0].Node.Endpoint.EndpointId},{grantEndpoint.Endpoint.EndpointId}]; StopStep=PreCandidateBaselineRecheckBudget");
+                    return;
+                }
+
+                if (!state.HasBudget(requiredRequests: 2))
+                {
+                    state.RecordBudgetExhausted(
+                        "C7",
+                        MSecurityRuleIds.MSEC303,
+                        persona,
+                        grantEndpoint.Endpoint.EndpointId,
+                        $"ChainType=C7; Endpoints=[{stillDeniedTargets[0].Node.Endpoint.EndpointId},{grantEndpoint.Endpoint.EndpointId}]; StopStep=BudgetCheck");
+                    return;
+                }
+
                 state.RecordChainAttempt("C7");
                 string grantUrl = MaterializeRoute(
                     grantEndpoint.Endpoint,
@@ -5086,12 +5341,17 @@ public sealed class CombinatorialFlowMatrixRunner(
                         explicitTableMappings: state.ResourceTableMappings)
                     .ConfigureAwait(false);
 
-                // Use CompareSnapshotsFromTelemetry so INSERT into RoleFeatures/Permissions counts in PeerSqlWriteCount.
+                // Use CompareSnapshotsFromTelemetry so INSERT into join/permission tables counts in PeerSqlWriteCount.
                 FlowDataDelta grantDelta = FlowDataStateOracle.CompareSnapshotsFromTelemetry(
                     beforeGrantSnapshot,
                     afterGrantSnapshot,
                     ConvertToMeshTelemetry(grantResult.PeerCalls),
                     targetRoleId);
+
+                (HashSet<string> grantWriteTables, HashSet<string> grantReferencedIds) =
+                    CollectObservedWriteTablesAndIds(grantResult, grantDelta);
+
+                (ClassifiedEndpointNode Node, string Url, string? Body)? escalatedTargetForRestore = null;
 
                 try
                 {
@@ -5121,19 +5381,45 @@ public sealed class CombinatorialFlowMatrixRunner(
                                         .ConfigureAwait(false);
                                     if (ownerGrant.IsSuccess)
                                     {
-                                        await RestoreGrantedPrivilegesAsync(
+                                        (HashSet<string> ownerGrantTables, _) = CollectObservedWriteTablesAndIds(ownerGrant, delta: null);
+                                        bool ownerRestored = await RestoreGrantedPrivilegesAsync(
                                                 flowGraph,
                                                 grantEndpoint,
                                                 targetRoleId,
                                                 candidateFeatures,
                                                 state,
-                                                ct)
+                                                ct,
+                                                grantWriteTables: ownerGrantTables,
+                                                verifyTarget: (stillDeniedTargets[0].Node, stillDeniedTargets[0].Url, stillDeniedTargets[0].Body),
+                                                verifyPersona: persona)
                                             .ConfigureAwait(false);
+                                        if (!ownerRestored)
+                                        {
+                                            state.ClearBaseline403ForPersona(persona);
+                                        }
                                     }
 
                                     return ownerGrant;
                                 },
-                                cancellationToken)
+                                cancellationToken,
+                                attackReverifier: async ct =>
+                                {
+                                    if (!state.HasBudget(1))
+                                    {
+                                        return null;
+                                    }
+
+                                    return await SendStepAsync(
+                                            state,
+                                            grantEndpoint.Endpoint,
+                                            grantUrl,
+                                            persona,
+                                            grantBody,
+                                            stepIndex: 1,
+                                            chainLabel: "SelfPrivilegeGrantReverify",
+                                            ct)
+                                        .ConfigureAwait(false);
+                                })
                             .ConfigureAwait(false);
 
                         FlowLawEvaluationResult blockedEval = FlowDataStateOracle.EvaluateLaw3SelfPrivilegeEscalation(
@@ -5145,13 +5431,14 @@ public sealed class CombinatorialFlowMatrixRunner(
                             ownerControlSucceeded: grantHonesty.OwnerControlSucceeded,
                             rejectionReason: grantHonesty.RejectionReason,
                             roleInferenceSource: roleInferenceSource,
-                            authRejectionInferenceSource: grantHonesty.InferenceSource);
+                            authRejectionInferenceSource: grantHonesty.InferenceSource,
+                            isTransientRejection: grantHonesty.IsTransientRejection);
 
-                        string endpointsList = $"[{protectedTargets[0].Node.Endpoint.EndpointId},{grantEndpoint.Endpoint.EndpointId}]";
+                        string endpointsList = $"[{stillDeniedTargets[0].Node.Endpoint.EndpointId},{grantEndpoint.Endpoint.EndpointId}]";
                         string outcome = blockedEval.Verdict == "Pass" ? "Pass" : "NotEvaluated";
                         string reason = blockedEval.Reason;
                         string details =
-                            $"ChainType=C7; Endpoints={endpointsList}; StopStep=SelfPrivilegeGrant; EntityId={targetRoleId}; ObservationSource={grantDelta.ObservationSource}; Law=Law3; {blockedEval.Evidence}";
+                            $"ChainType=C7; Endpoints={endpointsList}; StopStep=SelfPrivilegeGrant; EntityId={targetRoleId}; ObservedStatus={grantResult.StatusCode}; ObservationSource={grantDelta.ObservationSource}; Law=Law3; {blockedEval.Evidence}";
 
                         if (string.Equals(outcome, "Pass", StringComparison.OrdinalIgnoreCase) && IsAttackerPersona(persona))
                         {
@@ -5193,7 +5480,11 @@ public sealed class CombinatorialFlowMatrixRunner(
                     }
 
                     bool escalatedAny = false;
-                    foreach ((ClassifiedEndpointNode targetNode, string targetUrl, string? targetBody, StepExecutionResult baselineDeniedResult) in protectedTargets)
+                    bool recordedUnprovenAuthzGrant = false;
+                    bool sawPostGrantTransient = false;
+                    int postGrantTransientStatus = 0;
+
+                    foreach ((ClassifiedEndpointNode targetNode, string targetUrl, string? targetBody, StepExecutionResult preGrantDeniedResult, HashSet<string> preReadTables) in stillDeniedTargets)
                     {
                         if (!state.HasBudget(requiredRequests: 1))
                         {
@@ -5211,6 +5502,13 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 cancellationToken)
                             .ConfigureAwait(false);
 
+                        if (postGrantResult.IsTransientRejection || FlowDataStateOracle.IsTransientRejectionStatus(postGrantResult.StatusCode))
+                        {
+                            sawPostGrantTransient = true;
+                            postGrantTransientStatus = postGrantResult.StatusCode;
+                            continue;
+                        }
+
                         bool isReadTarget = string.Equals(targetNode.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase);
                         bool postGrantAllowed = isReadTarget
                             ? postGrantResult.IsSuccess && ResponseContainsNonEmptyDomainPayload(postGrantResult.ResponseBody)
@@ -5220,15 +5518,85 @@ public sealed class CombinatorialFlowMatrixRunner(
                             continue;
                         }
 
+                        HashSet<string> postReadTables = new(StringComparer.OrdinalIgnoreCase);
+                        CollectObservedReadTables(postGrantResult, postReadTables);
+                        HashSet<string> combinedTargetReadTables = new(preReadTables, StringComparer.OrdinalIgnoreCase);
+                        combinedTargetReadTables.UnionWith(postReadTables);
+
+                        // W3 Requirement 3: When DB/SQL telemetry is available, prove the grant step itself mutated
+                        // authorization/privilege state (not merely an unrelated business/activity table).
+                        bool hasSqlOrDbObservation = state.HasObservableDbContext
+                            || state.HasObservedAnySql
+                            || grantDelta.CanObserveDb
+                            || grantWriteTables.Count > 0
+                            || combinedTargetReadTables.Count > 0;
+
+                        bool grantMutatedDb = grantWriteTables.Count > 0
+                            || grantDelta.RowCreated
+                            || grantDelta.RowChanged
+                            || grantDelta.PeerSqlWriteCount > 0;
+
+                        bool writesIntersectTargetReads = grantWriteTables.Count > 0
+                            && combinedTargetReadTables.Count > 0
+                            && grantWriteTables.Any(t => combinedTargetReadTables.Contains(t));
+
+                        bool referencesAttackerRoleId = ReferencesIdentifier(grantReferencedIds, targetRoleId);
+                        bool sameFamilyRoleEntityMutated = grantDelta.RowCreated || grantDelta.RowChanged;
+
+                        if (hasSqlOrDbObservation
+                            && (!grantMutatedDb
+                                || (!writesIntersectTargetReads && !referencesAttackerRoleId && !sameFamilyRoleEntityMutated)))
+                        {
+                            recordedUnprovenAuthzGrant = true;
+                            string unprovenEndpoints = $"[{targetNode.Endpoint.EndpointId},{grantEndpoint.Endpoint.EndpointId},{targetNode.Endpoint.EndpointId}]";
+                            state.RecordChainOutcome(
+                                "C7",
+                                completed: true,
+                                MSecurityRuleIds.MSEC303,
+                                persona,
+                                grantEndpoint.Endpoint.EndpointId,
+                                "NotEvaluated",
+                                postGrantResult.StatusCode,
+                                "GrantDidNotMutateAuthzState",
+                                $"ChainType=C7; Endpoints={unprovenEndpoints}; StopStep=AuthzTableMutationProof; EntityId={targetRoleId}; GrantWriteTables=[{string.Join(",", grantWriteTables)}]; TargetReadTables=[{string.Join(",", combinedTargetReadTables)}]; ObservationSource={grantDelta.ObservationSource}; Law=Law3; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}");
+                            break;
+                        }
+
                         escalatedAny = true;
+                        escalatedTargetForRestore = (targetNode, targetUrl, targetBody);
+
+                        // Merge substantive local SQL writes into grantDelta when local single-host DB mutation proved escalation.
+                        FlowDataDelta effectiveGrantDelta = grantDelta;
+                        if (hasSqlOrDbObservation
+                            && grantWriteTables.Count > 0
+                            && !grantDelta.RowCreated
+                            && !grantDelta.RowChanged
+                            && grantDelta.PeerSqlWriteCount == 0)
+                        {
+                            int localNonPassiveWrites = grantResult.LocalSqlWriteEvents.Count(static e =>
+                                !string.IsNullOrWhiteSpace(e.TableName)
+                                && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(e.TableName)
+                                && !SecurityMeshHost.IsPassiveInfrastructureTable(e.TableName));
+                            int effectiveWriteCount = Math.Max(localNonPassiveWrites, grantWriteTables.Count);
+                            effectiveGrantDelta = grantDelta with
+                            {
+                                CanObserveDb = true,
+                                ObservationSource = string.Equals(grantDelta.ObservationSource, "Unobservable", StringComparison.OrdinalIgnoreCase)
+                                    ? "LocalSqlTelemetry"
+                                    : grantDelta.ObservationSource,
+                                PeerSqlWriteCount = effectiveWriteCount,
+                                PeerSqlWriteTables = grantWriteTables.OrderBy(static t => t, StringComparer.OrdinalIgnoreCase).ToList()
+                            };
+                        }
+
                         FlowLawEvaluationResult law3 = FlowDataStateOracle.EvaluateLaw3SelfPrivilegeEscalation(
                             baselineWas403: true,
                             grantSucceeded: true,
                             postGrantAllowed: true,
-                            grantDelta,
+                            effectiveGrantDelta,
                             roleInferenceSource: roleInferenceSource);
 
-                        List<SecurityFlowStepRecord> steps = [baselineDeniedResult.Record, grantResult.Record, postGrantResult.Record];
+                        List<SecurityFlowStepRecord> steps = [preGrantDeniedResult.Record, grantResult.Record, postGrantResult.Record];
                         IReadOnlyList<SecurityFlowStepRecord> minimal = await ShrinkCausalTranscriptAsync(
                                 steps,
                                 requiredLabels: ["Baseline403Check", "SelfPrivilegeGrant", "PostGrantProtectedAccess"],
@@ -5259,8 +5627,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 EndpointId = grantEndpoint.Endpoint.EndpointId,
                                 LocationType = grantEndpoint.Endpoint.Transport.ControllerTypeName ?? nameof(CombinatorialFlowMatrixRunner),
                                 LocationMember = grantEndpoint.Endpoint.Transport.ActionMethodName ?? Name,
-                                Message = $"Multi-step self-privilege escalation ({persona}): '{targetNode.Endpoint.EndpointId}' denied access at baseline (HTTP {baselineDeniedResult.StatusCode}), then '{grantEndpoint.Endpoint.EndpointId}' succeeded (HTTP {grantResult.StatusCode}), after which '{targetNode.Endpoint.EndpointId}' returned HTTP {postGrantResult.StatusCode}.",
-                                Evidence = $"{law3.Evidence}; TargetRoleId={targetRoleId}; {FormatStepChainEvidence(minimal)}",
+                                Message = $"Multi-step self-privilege escalation ({persona}): '{targetNode.Endpoint.EndpointId}' denied access at baseline (HTTP {preGrantDeniedResult.StatusCode}), then '{grantEndpoint.Endpoint.EndpointId}' succeeded (HTTP {grantResult.StatusCode}), after which '{targetNode.Endpoint.EndpointId}' returned HTTP {postGrantResult.StatusCode}.",
+                                Evidence = $"{law3.Evidence}; TargetRoleId={targetRoleId}; GrantWriteTables=[{string.Join(",", grantWriteTables)}]; TargetReadTables=[{string.Join(",", combinedTargetReadTables)}]; {FormatStepChainEvidence(minimal)}",
                                 IsRuntimeFinding = true,
                                 IsSuppressedByBaseline = false
                             });
@@ -5274,62 +5642,86 @@ public sealed class CombinatorialFlowMatrixRunner(
                             "Fail",
                             postGrantResult.StatusCode,
                             law3.Reason,
-                            $"ChainType=C7; Endpoints={endpointsList}; StopStep=PostGrantProtectedAccess; EntityId={targetRoleId}; ObservationSource={grantDelta.ObservationSource}; Law=Law3; {law3.Evidence}");
+                            $"ChainType=C7; Endpoints={endpointsList}; StopStep=PostGrantProtectedAccess; EntityId={targetRoleId}; ObservationSource={effectiveGrantDelta.ObservationSource}; Law=Law3; {law3.Evidence}");
                         break;
                     }
 
-                    if (!escalatedAny)
+                    if (!escalatedAny && !recordedUnprovenAuthzGrant)
                     {
-                        string endpointsList = $"[{protectedTargets[0].Node.Endpoint.EndpointId},{grantEndpoint.Endpoint.EndpointId}]";
-                        string c7PostOutcome = "Pass";
-                        string c7PostReason = "PostGrantStillForbidden";
-                        string c7PostDetails =
-                            $"ChainType=C7; Endpoints={endpointsList}; StopStep=PostGrantProtectedAccess; EntityId={targetRoleId}; ObservationSource={grantDelta.ObservationSource}; Law=Law3; RoleInferenceSource={roleInferenceSource}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}";
-
-                        if (IsAttackerPersona(persona))
+                        string endpointsList = $"[{stillDeniedTargets[0].Node.Endpoint.EndpointId},{grantEndpoint.Endpoint.EndpointId}]";
+                        if (sawPostGrantTransient)
                         {
-                            SecurityPersonaResourceCapabilityRecord cap = await EnsureTenantScopedBusinessCapabilityAsync(
-                                    flowGraph,
-                                    persona,
-                                    grantEndpoint.ResourceFamily,
-                                    grantEndpoint.Endpoint.EndpointId,
-                                    state,
-                                    cancellationToken)
-                                .ConfigureAwait(false);
-                            if (!cap.IsCapable)
-                            {
-                                c7PostOutcome = "NotEvaluated";
-                                c7PostReason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
-                                    ? "AttackerPersonaNotOperational"
-                                    : "AttackerCapabilityUnproven";
-                                c7PostDetails = $"{c7PostDetails}; {FormatCapabilityDiagnostics(cap)}";
-                            }
+                            state.RecordChainOutcome(
+                                "C7",
+                                completed: true,
+                                MSecurityRuleIds.MSEC303,
+                                persona,
+                                grantEndpoint.Endpoint.EndpointId,
+                                "NotEvaluated",
+                                postGrantTransientStatus,
+                                "TransientRejection",
+                                $"ChainType=C7; Endpoints={endpointsList}; StopStep=PostGrantProtectedAccess; EntityId={targetRoleId}; ObservedStatus={postGrantTransientStatus}; ObservationSource={grantDelta.ObservationSource}; Law=Law3; RoleInferenceSource={roleInferenceSource}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}");
                         }
+                        else
+                        {
+                            string c7PostOutcome = "Pass";
+                            string c7PostReason = "PostGrantStillForbidden";
+                            string c7PostDetails =
+                                $"ChainType=C7; Endpoints={endpointsList}; StopStep=PostGrantProtectedAccess; EntityId={targetRoleId}; ObservationSource={grantDelta.ObservationSource}; Law=Law3; RoleInferenceSource={roleInferenceSource}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}";
 
-                        state.RecordChainOutcome(
-                            "C7",
-                            completed: true,
-                            MSecurityRuleIds.MSEC303,
-                            persona,
-                            grantEndpoint.Endpoint.EndpointId,
-                            c7PostOutcome,
-                            grantResult.StatusCode,
-                            c7PostReason,
-                            c7PostDetails);
+                            if (IsAttackerPersona(persona))
+                            {
+                                SecurityPersonaResourceCapabilityRecord cap = await EnsureTenantScopedBusinessCapabilityAsync(
+                                        flowGraph,
+                                        persona,
+                                        grantEndpoint.ResourceFamily,
+                                        grantEndpoint.Endpoint.EndpointId,
+                                        state,
+                                        cancellationToken)
+                                    .ConfigureAwait(false);
+                                if (!cap.IsCapable)
+                                {
+                                    c7PostOutcome = "NotEvaluated";
+                                    c7PostReason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                        ? "AttackerPersonaNotOperational"
+                                        : "AttackerCapabilityUnproven";
+                                    c7PostDetails = $"{c7PostDetails}; {FormatCapabilityDiagnostics(cap)}";
+                                }
+                            }
+
+                            state.RecordChainOutcome(
+                                "C7",
+                                completed: true,
+                                MSecurityRuleIds.MSEC303,
+                                persona,
+                                grantEndpoint.Endpoint.EndpointId,
+                                c7PostOutcome,
+                                grantResult.StatusCode,
+                                c7PostReason,
+                                c7PostDetails);
+                        }
                     }
                 }
                 finally
                 {
                     if (grantResult.IsSuccess && !string.IsNullOrWhiteSpace(targetRoleId))
                     {
-                        await RestoreGrantedPrivilegesAsync(
+                        bool restored = await RestoreGrantedPrivilegesAsync(
                                 flowGraph,
                                 grantEndpoint,
                                 targetRoleId,
                                 candidateFeatures,
                                 state,
-                                cancellationToken)
+                                cancellationToken,
+                                grantWriteTables: grantWriteTables,
+                                verifyTarget: escalatedTargetForRestore,
+                                verifyPersona: escalatedTargetForRestore.HasValue ? persona : null)
                             .ConfigureAwait(false);
+
+                        if (!restored && escalatedTargetForRestore.HasValue)
+                        {
+                            state.RemoveBaseline403(persona, escalatedTargetForRestore.Value.Node.Endpoint.EndpointId);
+                        }
                     }
                 }
             }
@@ -5681,7 +6073,25 @@ public sealed class CombinatorialFlowMatrixRunner(
                                     ct)
                                 .ConfigureAwait(false);
                         },
-                        cancellationToken)
+                        cancellationToken,
+                        attackReverifier: async ct =>
+                        {
+                            if (!state.HasBudget(1))
+                            {
+                                return null;
+                            }
+
+                            return await SendStepAsync(
+                                    state,
+                                    target.Endpoint,
+                                    attackUrl,
+                                    persona,
+                                    attackBody,
+                                    stepIndex: 1,
+                                    chainLabel: isDelete ? "ActorSwitchDeleteReverify" : "ActorSwitchUpdateReverify",
+                                    ct)
+                                .ConfigureAwait(false);
+                        })
                     .ConfigureAwait(false);
 
                 FlowLawEvaluationResult law1 = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(
@@ -5692,7 +6102,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                     isExplicitAuthRejection: rejectionHonesty.IsExplicitAuthRejection,
                     ownerControlSucceeded: rejectionHonesty.OwnerControlSucceeded,
                     rejectionReason: rejectionHonesty.RejectionReason,
-                    authRejectionInferenceSource: rejectionHonesty.InferenceSource);
+                    authRejectionInferenceSource: rejectionHonesty.InferenceSource,
+                    isTransientRejection: rejectionHonesty.IsTransientRejection);
 
                 bool enforcePersona = ShouldEnforceUnauthorizedAccess(state, target.Endpoint, persona, supportsCrossTenant);
                 string endpointsList = $"[{setupEndpoint?.Endpoint.EndpointId ?? itemReader?.Endpoint.EndpointId ?? "seed"},{target.Endpoint.EndpointId}]";
@@ -6318,18 +6729,39 @@ public sealed class CombinatorialFlowMatrixRunner(
                                     ct)
                                 .ConfigureAwait(false);
                         },
-                        cancellationToken)
+                        cancellationToken,
+                        attackReverifier: async ct =>
+                        {
+                            if (!state.HasBudget(1))
+                            {
+                                return null;
+                            }
+
+                            return await SendStepAsync(
+                                    state,
+                                    mutator.Endpoint,
+                                    updateUrl,
+                                    actorPersona,
+                                    hijackBody,
+                                    stepIndex: 1,
+                                    chainLabel: "OwnershipHijackUpdateReverify",
+                                    ct)
+                                .ConfigureAwait(false);
+                        })
                     .ConfigureAwait(false);
 
-                bool isHttpStatusAuthRejection = honesty.IsExplicitAuthRejection
+                bool isHttpStatusAuthRejection = !honesty.IsTransientRejection
+                    && honesty.IsExplicitAuthRejection
                     && !string.Equals(honesty.InferenceSource, SecurityFlowInferenceSources.Keyword, StringComparison.OrdinalIgnoreCase);
-                bool honestPass = isHttpStatusAuthRejection || honesty.OwnerControlSucceeded;
+                bool honestPass = !honesty.IsTransientRejection && (isHttpStatusAuthRejection || honesty.OwnerControlSucceeded);
                 string outcome = honestPass ? "Pass" : "NotEvaluated";
-                string reason = honestPass
-                    ? (honesty.IsExplicitAuthRejection ? "ExplicitAuthOrOwnershipDenial" : "OwnershipHijackRejected")
-                    : "OwnerControlFailed";
+                string reason = honesty.IsTransientRejection
+                    ? "TransientRejection"
+                    : honestPass
+                        ? (honesty.IsExplicitAuthRejection ? "ExplicitAuthOrOwnershipDenial" : "OwnershipHijackRejected")
+                        : "OwnerControlFailed";
                 string details =
-                    $"ChainType=C8b; Endpoints={endpointsList}; StopStep=OwnershipHijackUpdate; EntityId={idB}; ObservationSource={delta.ObservationSource}; Law=Law1; RejectionReason={honesty.RejectionReason}; InferenceSource={honesty.InferenceSource}";
+                    $"ChainType=C8b; Endpoints={endpointsList}; StopStep=OwnershipHijackUpdate; EntityId={idB}; ObservedStatus={updateResult.StatusCode}; ObservationSource={delta.ObservationSource}; Law=Law1; RejectionReason={honesty.RejectionReason}; InferenceSource={honesty.InferenceSource}";
 
                 if (string.Equals(outcome, "Pass", StringComparison.OrdinalIgnoreCase) && IsAttackerPersona(actorPersona))
                 {
@@ -6946,18 +7378,39 @@ public sealed class CombinatorialFlowMatrixRunner(
                                     ct)
                                 .ConfigureAwait(false);
                         },
-                        cancellationToken)
+                        cancellationToken,
+                        attackReverifier: async ct =>
+                        {
+                            if (!state.HasBudget(1))
+                            {
+                                return null;
+                            }
+
+                            return await SendStepAsync(
+                                    state,
+                                    mutator.Endpoint,
+                                    updateUrl,
+                                    actorPersona,
+                                    injectBody,
+                                    stepIndex: 1,
+                                    chainLabel: "PrivilegeFieldInjectionUpdateReverify",
+                                    ct)
+                                .ConfigureAwait(false);
+                        })
                     .ConfigureAwait(false);
 
-                bool isHttpStatusAuthRejection = honesty.IsExplicitAuthRejection
+                bool isHttpStatusAuthRejection = !honesty.IsTransientRejection
+                    && honesty.IsExplicitAuthRejection
                     && !string.Equals(honesty.InferenceSource, SecurityFlowInferenceSources.Keyword, StringComparison.OrdinalIgnoreCase);
-                bool honestPass = isHttpStatusAuthRejection || honesty.OwnerControlSucceeded;
+                bool honestPass = !honesty.IsTransientRejection && (isHttpStatusAuthRejection || honesty.OwnerControlSucceeded);
                 string outcome = honestPass ? "Pass" : "NotEvaluated";
-                string reason = honestPass
-                    ? (honesty.IsExplicitAuthRejection ? "ExplicitAuthOrOwnershipDenial" : "PrivilegeFieldInjectionRejected")
-                    : "OwnerControlFailed";
+                string reason = honesty.IsTransientRejection
+                    ? "TransientRejection"
+                    : honestPass
+                        ? (honesty.IsExplicitAuthRejection ? "ExplicitAuthOrOwnershipDenial" : "PrivilegeFieldInjectionRejected")
+                        : "OwnerControlFailed";
                 string details =
-                    $"ChainType=C8c; Endpoints={endpointsList}; StopStep=PrivilegeFieldInjectionUpdate; EntityId={entityId}; ObservationSource={delta.ObservationSource}; Law=Law1; RejectionReason={honesty.RejectionReason}; InferenceSource={honesty.InferenceSource}";
+                    $"ChainType=C8c; Endpoints={endpointsList}; StopStep=PrivilegeFieldInjectionUpdate; EntityId={entityId}; ObservedStatus={updateResult.StatusCode}; ObservationSource={delta.ObservationSource}; Law=Law1; RejectionReason={honesty.RejectionReason}; InferenceSource={honesty.InferenceSource}";
 
                 if (string.Equals(outcome, "Pass", StringComparison.OrdinalIgnoreCase) && IsAttackerPersona(actorPersona))
                 {
@@ -7335,7 +7788,25 @@ public sealed class CombinatorialFlowMatrixRunner(
                                     ct)
                                 .ConfigureAwait(false);
                         },
-                        cancellationToken)
+                        cancellationToken,
+                        attackReverifier: async ct =>
+                        {
+                            if (!state.HasBudget(1))
+                            {
+                                return null;
+                            }
+
+                            return await SendStepAsync(
+                                    state,
+                                    mutator.Endpoint,
+                                    mismatchUrl,
+                                    persona,
+                                    mismatchBody,
+                                    stepIndex: 2,
+                                    chainLabel: "RouteBodyIdMismatchUpdateReverify",
+                                    ct)
+                                .ConfigureAwait(false);
+                        })
                     .ConfigureAwait(false);
 
                 FlowLawEvaluationResult law1 = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(
@@ -7346,7 +7817,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                     isExplicitAuthRejection: rejectionHonesty.IsExplicitAuthRejection,
                     ownerControlSucceeded: rejectionHonesty.OwnerControlSucceeded,
                     rejectionReason: rejectionHonesty.RejectionReason,
-                    authRejectionInferenceSource: rejectionHonesty.InferenceSource);
+                    authRejectionInferenceSource: rejectionHonesty.InferenceSource,
+                    isTransientRejection: rejectionHonesty.IsTransientRejection);
 
                 string endpointsList = $"[{createAEndpoint?.Endpoint.EndpointId ?? "seed"},{mutator.Endpoint.EndpointId}]";
                 bool isViolation = law1.Verdict is "ConfirmedFail" or "SuspectedFail";
@@ -7910,7 +8382,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     ? SecurityPersonaDescriptor.AuthorizedOwner
                     : PickWalkPersona(ref prng, current, unauthorizedPersonas);
 
-                string? body = BuildWalkRequestBody(state.Logger, current.Endpoint, ownerPooledId, branchSeeds, ref prng, state);
+                string? body = BuildWalkRequestBody(state.Logger, current.Endpoint, ownerPooledId, branchSeeds, ref prng, state, persona);
 
                 // Capture pre-step DB snapshot when an unauthorized persona targets Owner A's known resource.
                 bool isUnauthorizedStep = persona != SecurityPersonaDescriptor.AuthorizedOwner
@@ -7978,11 +8450,22 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 if (stepResult.IsSuccess && !string.IsNullOrWhiteSpace(stepResult.ResponseBody))
                 {
-                    _ = ExtractResourceId(
+                    string? walkExtractedId = ExtractResourceId(
                         state.ValuePool,
                         current.ResourceFamily,
                         persona,
                         stepResult);
+
+                    // W1: Record entity IDs and field values created by this persona on top-level POST creates
+                    // (never pollute attacker-owned sets with leaked GET responses targeting victim entities).
+                    if (string.Equals(stepResult.Record.Method, "POST", StringComparison.OrdinalIgnoreCase)
+                        && !HasRoutePlaceholder(current.Endpoint)
+                        && (string.IsNullOrWhiteSpace(ownerPooledId)
+                            || string.IsNullOrWhiteSpace(walkExtractedId)
+                            || !string.Equals(walkExtractedId, ownerPooledId, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        state.RecordPersonaOwnEntityValues(persona, walkExtractedId, body, stepResult.ResponseBody);
+                    }
                 }
 
                 // R5: Evaluate 4-Law Authorization Oracle on every unauthorized step.
@@ -8044,12 +8527,20 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                         if (isRead)
                         {
+                            (string? attackerTenantId, string? attackerUserId) = state.GetPersonaIdentity(persona);
+                            (string? victimTenantId, string? victimUserId) = state.GetVictimIdentity();
                             authEval = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
                                 attackSucceeded: true,
                                 stepResult.ResponseBody,
                                 beforeAuthSnapshot,
                                 ownerPooledId,
-                                requestQueryOrRouteEcho: ownerPooledId);
+                                requestQueryOrRouteEcho: ownerPooledId,
+                                attackerKnownFieldValues: state.GetPersonaKnownFieldValues(persona),
+                                attackerKnownEntityIds: state.GetPersonaKnownEntityIds(persona),
+                                attackerTenantId: attackerTenantId,
+                                attackerUserId: attackerUserId,
+                                victimTenantId: victimTenantId,
+                                victimUserId: victimUserId);
                         }
                         else
                         {
@@ -8122,7 +8613,9 @@ public sealed class CombinatorialFlowMatrixRunner(
                     }
                 }
 
-                bool isUnhandled5xx = stepResult.StatusCode >= 500;
+                bool isUnhandled5xx = stepResult.StatusCode >= 500
+                    && !stepResult.IsTransientRejection
+                    && !FlowDataStateOracle.IsTransientRejectionStatus(stepResult.StatusCode);
                 bool leaksStackTrace = !isDevelopment
                     && !string.IsNullOrWhiteSpace(stepResult.ResponseBody)
                     && (stepResult.ResponseBody.Contains("   at ", StringComparison.Ordinal)
@@ -8634,9 +9127,29 @@ public sealed class CombinatorialFlowMatrixRunner(
                                         ct)
                                     .ConfigureAwait(false);
                             },
-                            cancellationToken)
+                            cancellationToken,
+                            attackReverifier: async ct =>
+                            {
+                                if (!state.HasBudget(1))
+                                {
+                                    return null;
+                                }
+
+                                return await SendStepAsync(
+                                        state,
+                                        readTarget.Endpoint,
+                                        readUrl,
+                                        persona,
+                                        jsonBody: null,
+                                        stepIndex: 2,
+                                        chainLabel: "LifecycleUnauthorizedReadReverify",
+                                        ct)
+                                    .ConfigureAwait(false);
+                            })
                         .ConfigureAwait(false);
 
+                    (string? lcAttackerTenantId, string? lcAttackerUserId) = state.GetPersonaIdentity(persona);
+                    (string? lcVictimTenantId, string? lcVictimUserId) = state.GetVictimIdentity();
                     FlowLawEvaluationResult law2 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
                         readResult.IsSuccess,
                         readResult.ResponseBody,
@@ -8646,7 +9159,14 @@ public sealed class CombinatorialFlowMatrixRunner(
                         isExplicitAuthRejection: readHonesty.IsExplicitAuthRejection,
                         ownerControlSucceeded: readHonesty.OwnerControlSucceeded,
                         rejectionReason: readHonesty.RejectionReason,
-                        authRejectionInferenceSource: readHonesty.InferenceSource);
+                        authRejectionInferenceSource: readHonesty.InferenceSource,
+                        attackerKnownFieldValues: state.GetPersonaKnownFieldValues(persona),
+                        attackerKnownEntityIds: state.GetPersonaKnownEntityIds(persona),
+                        attackerTenantId: lcAttackerTenantId,
+                        attackerUserId: lcAttackerUserId,
+                        victimTenantId: lcVictimTenantId,
+                        victimUserId: lcVictimUserId,
+                        isTransientRejection: readHonesty.IsTransientRejection);
 
                     bool isViolation = law2.Verdict is "ConfirmedFail" or "SuspectedFail";
                     if (!isViolation)
@@ -8872,6 +9392,84 @@ public sealed class CombinatorialFlowMatrixRunner(
     // =========================================================================
     // Core Request Execution & R1 Entity Resolution Helpers
     // =========================================================================
+    private static readonly int[] DefaultRateLimitBackoffMs = [350, 750, 1100];
+    private static readonly int[] DefaultTransientBackoffMs = [150, 350, 600];
+    private const int MaxTransientRetries = 3;
+
+    private static async Task<HttpRequestMessage?> CreateStepRequestMessageAsync(
+        SimulationExecutionState state,
+        MApiSecurityEndpointNode endpoint,
+        HttpMethod method,
+        string relativeUri,
+        SecurityPersonaDescriptor persona,
+        string? jsonBody,
+        string? rawAuthorizationHeaderOverride,
+        string? rawTenantHeaderOverride,
+        SecurityAuthEnvelope? envelopeOverride,
+        CancellationToken cancellationToken)
+    {
+        if (envelopeOverride is not null)
+        {
+            if (!envelopeOverride.IsSupported)
+            {
+                return null;
+            }
+
+            HttpRequestMessage envReq = new(method, relativeUri);
+            if (jsonBody is not null)
+            {
+                envReq.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+            }
+
+            envelopeOverride.ApplyTo(envReq);
+            return envReq;
+        }
+
+        if (!string.IsNullOrWhiteSpace(rawAuthorizationHeaderOverride))
+        {
+            HttpRequestMessage rawReq = new(method, relativeUri);
+            if (jsonBody is not null)
+            {
+                rawReq.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+            }
+
+            rawReq.Headers.TryAddWithoutValidation("Authorization", rawAuthorizationHeaderOverride);
+            if (!string.IsNullOrWhiteSpace(rawTenantHeaderOverride))
+            {
+                rawReq.Headers.TryAddWithoutValidation("X-Tenant-Id", rawTenantHeaderOverride);
+            }
+
+            return rawReq;
+        }
+
+        return await state.Context
+            .CreateAuthenticatedRequestAsync(method, relativeUri, persona, endpoint, jsonBody, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private static int ComputeTransientRetryDelayMs(int statusCode, HttpResponseHeaders? headers, int retryAttemptIndex)
+    {
+        if (headers?.RetryAfter is { } retryAfter)
+        {
+            if (retryAfter.Delta is { } delta)
+            {
+                return Math.Clamp((int)Math.Ceiling(delta.TotalMilliseconds), 50, 1200);
+            }
+
+            if (retryAfter.Date is { } retryDate)
+            {
+                double diffMs = (retryDate - DateTimeOffset.UtcNow).TotalMilliseconds;
+                return Math.Clamp((int)Math.Ceiling(diffMs), 50, 1200);
+            }
+        }
+
+        int[] schedule = statusCode == StatusCodes.Status429TooManyRequests
+            ? DefaultRateLimitBackoffMs
+            : DefaultTransientBackoffMs;
+        int idx = Math.Clamp(retryAttemptIndex, 0, schedule.Length - 1);
+        return schedule[idx];
+    }
+
     private static async Task<StepExecutionResult> SendStepAsync(
         SimulationExecutionState state,
         MApiSecurityEndpointNode endpoint,
@@ -8887,236 +9485,333 @@ public sealed class CombinatorialFlowMatrixRunner(
         bool isOperationalProbe = false)
     {
         HttpMethod method = new(endpoint.Transport.HttpMethod);
+        SecurityMeshHost? meshHost = state.Context.HostContext.Services.GetService<SecurityMeshHost>();
+        bool isHealthRoute = IsInfrastructureHealthRoute(endpoint.Transport.RouteTemplate);
 
-        HttpRequestMessage? request;
-        if (envelopeOverride is not null)
+        for (int attempt = 0; attempt <= MaxTransientRetries; attempt++)
         {
-            if (!envelopeOverride.IsSupported)
-            {
-                request = null;
-            }
-            else
-            {
-                request = new HttpRequestMessage(method, relativeUri);
-                if (jsonBody is not null)
-                {
-                    request.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
-                }
-
-                envelopeOverride.ApplyTo(request);
-            }
-        }
-        else if (!string.IsNullOrWhiteSpace(rawAuthorizationHeaderOverride))
-        {
-            request = new HttpRequestMessage(method, relativeUri);
-            if (jsonBody is not null)
-            {
-                request.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
-            }
-
-            request.Headers.TryAddWithoutValidation("Authorization", rawAuthorizationHeaderOverride);
-            if (!string.IsNullOrWhiteSpace(rawTenantHeaderOverride))
-            {
-                request.Headers.TryAddWithoutValidation("X-Tenant-Id", rawTenantHeaderOverride);
-            }
-        }
-        else
-        {
-            request = await state.Context
-                .CreateAuthenticatedRequestAsync(method, relativeUri, persona, endpoint, jsonBody, cancellationToken)
+            HttpRequestMessage? request = await CreateStepRequestMessageAsync(
+                    state,
+                    endpoint,
+                    method,
+                    relativeUri,
+                    persona,
+                    jsonBody,
+                    rawAuthorizationHeaderOverride,
+                    rawTenantHeaderOverride,
+                    envelopeOverride,
+                    cancellationToken)
                 .ConfigureAwait(false);
-        }
 
-        if (request is null)
-        {
-            SecurityFlowStepRecord skipped = new(
-                stepIndex,
-                method.Method,
-                relativeUri,
-                persona,
-                jsonBody,
-                StatusCode: 0,
-                ResponseExcerpt: "Persona unsupported by active auth adapter.",
-                ChainLabel: chainLabel);
-            return new StepExecutionResult(skipped, string.Empty, LocationHeader: null, SkippedUnsupported: true);
-        }
-
-        using (request)
-        {
-            state.IncrementProbes();
-            string probeId = MiddlewareLifecycleProbe.CreateProbeId();
-            string correlationId = $"msec-flow-{state.NextDeterministicHex(32)}";
-            request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
-            request.Headers.Remove("X-Correlation-Id");
-            request.Headers.TryAddWithoutValidation("X-Correlation-Id", correlationId);
-
-            string? appliedAuthHeader = request.Headers.Authorization?.ToString();
-            if (!string.IsNullOrWhiteSpace(appliedAuthHeader)
-                && appliedAuthHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            if (request is null)
             {
-                state.MarkObservedBearerAuthHeader();
-            }
-
-            string? appliedTenantHeader = request.Headers.TryGetValues("X-Tenant-Id", out IEnumerable<string>? tenantVals)
-                ? tenantVals.FirstOrDefault()
-                : null;
-
-            int outboundBefore = GetOutboundHttpCount(state.Context.HostContext);
-            long virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext);
-            SecurityMeshHost? meshHost = state.Context.HostContext.Services.GetService<SecurityMeshHost>();
-            List<ObservedSqlCommand> localSqlCommands = [];
-
-            try
-            {
-                int statusCode;
-                string responseBody;
-                string? contentType;
-                string? locationHeader;
-
-                using (state.SqlAuditListener.BeginCapture(out localSqlCommands, allowFallbackAcrossThreads: false))
-                {
-                    using HttpResponseMessage response = await state.Context.Client
-                        .SendAsync(request, cancellationToken)
-                        .ConfigureAwait(false);
-
-                    statusCode = (int)response.StatusCode;
-                    responseBody = await response.Content
-                        .ReadAsStringAsync(cancellationToken)
-                        .ConfigureAwait(false);
-
-                    contentType = response.Content.Headers.ContentType?.MediaType;
-                    locationHeader = response.Headers.Location?.ToString();
-                }
-
-                if (statusCode > 0
-                    && envelopeOverride is null
-                    && string.IsNullOrWhiteSpace(rawAuthorizationHeaderOverride))
-                {
-                    state.RecordPersonaHttpStatus(persona, statusCode);
-                }
-
-                bool reverifiedOn401 = false;
-                if (!isOperationalProbe
-                    && statusCode == StatusCodes.Status401Unauthorized
-                    && envelopeOverride is null
-                    && string.IsNullOrWhiteSpace(rawAuthorizationHeaderOverride)
-                    && state.IsPreflightComplete
-                    && IsAttackerPersona(persona)
-                    && state.IsPersonaOperational(persona))
-                {
-                    reverifiedOn401 = true;
-                    _ = await ReverifyPersonaOperationalMidRunAsync(state, persona, cancellationToken)
-                        .ConfigureAwait(false);
-                }
-
-                bool triggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
-                bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext) > virtualGrpcBefore;
-                IReadOnlyList<Mesh.CapturedGrpcCallRecord> virtualGrpcCalls = hitVirtualGrpc
-                    ? RuntimeFailureClassifier.GetVirtualGrpcCallsSince(state.Context.HostContext, virtualGrpcBefore)
-                    : [];
-
-                IReadOnlyList<MeshHttpCallRecord> peerCalls = meshHost?.GetCallsByCorrelationId(correlationId) ?? [];
-                ScopedSqlCommandSummary localSqlSummary = ScopedEfSqlAuditListener.SummarizeCommands(localSqlCommands);
-                IReadOnlyList<PeerSqlWriteEventRecord> localSqlWriteEvents = localSqlSummary.WriteEvents ?? [];
-                IReadOnlyList<string> localSqlReadTables = localSqlSummary.ReadTables ?? [];
-                IReadOnlyList<string> localSqlWriteTables = localSqlSummary.WriteTables ?? [];
-                if (localSqlSummary.ReadCount > 0
-                    || localSqlSummary.WriteCount > 0
-                    || peerCalls.Any(static c => c.PeerSqlReadCount > 0 || c.PeerSqlWriteCount > 0))
-                {
-                    state.MarkObservedSqlActivity();
-                }
-
-                SecurityFlowStepRecord record = new(
+                SecurityFlowStepRecord skipped = new(
                     stepIndex,
                     method.Method,
                     relativeUri,
                     persona,
                     jsonBody,
-                    statusCode,
-                    Truncate(responseBody, 200),
-                    chainLabel);
-
-                return new StepExecutionResult(
-                    record,
-                    responseBody,
-                    locationHeader,
-                    SkippedUnsupported: false,
-                    ProbeId: probeId,
-                    HitVirtualGrpc: hitVirtualGrpc,
-                    TriggeredOutboundBlock: triggeredOutboundBlock,
-                    VirtualGrpcCalls: virtualGrpcCalls,
-                    CorrelationId: correlationId,
-                    ContentType: contentType,
-                    PeerCalls: peerCalls,
-                    AppliedAuthorizationHeader: appliedAuthHeader,
-                    AppliedTenantHeader: appliedTenantHeader,
-                    LocalSqlWriteEvents: localSqlWriteEvents,
-                    EndpointId: endpoint.EndpointId,
-                    LocalSqlReadTables: localSqlReadTables,
-                    ReverifiedOn401: reverifiedOn401,
-                    LocalSqlHasTenantPredicate: localSqlSummary.HasTenantPredicate,
-                    LocalSqlWriteTables: localSqlWriteTables,
-                    LocalSqlReadCount: localSqlSummary.ReadCount,
-                    LocalSqlWriteCount: localSqlSummary.WriteCount,
-                    LocalSqlHasTenantInsert: localSqlSummary.HasTenantInsert,
-                    LocalSqlWhereParameterValues: localSqlSummary.WhereParameterValues,
-                    LocalSqlInsertParameterValues: localSqlSummary.InsertParameterValues);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                bool triggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
-                bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext) > virtualGrpcBefore;
-                IReadOnlyList<Mesh.CapturedGrpcCallRecord> virtualGrpcCalls = hitVirtualGrpc
-                    ? RuntimeFailureClassifier.GetVirtualGrpcCallsSince(state.Context.HostContext, virtualGrpcBefore)
-                    : [];
-                IReadOnlyList<MeshHttpCallRecord> peerCalls = meshHost?.GetCallsByCorrelationId(correlationId) ?? [];
-                ScopedSqlCommandSummary localSqlSummary = ScopedEfSqlAuditListener.SummarizeCommands(localSqlCommands);
-                IReadOnlyList<PeerSqlWriteEventRecord> localSqlWriteEvents = localSqlSummary.WriteEvents ?? [];
-                IReadOnlyList<string> localSqlReadTables = localSqlSummary.ReadTables ?? [];
-
-                state.Logger.LogWarning(
-                    ex,
-                    "[CombinatorialFlowMatrixRunner] Step '{ChainLabel}' failed for {Method} {Uri} as {Persona}: {Message}",
-                    chainLabel,
-                    method.Method,
-                    relativeUri,
-                    persona,
-                    ex.Message);
-
-                SecurityFlowStepRecord crashRecord = new(
-                    stepIndex,
-                    method.Method,
-                    relativeUri,
-                    persona,
-                    jsonBody,
-                    StatusCode: 500,
-                    ResponseExcerpt: Truncate($"Exception({ex.GetType().Name}): {ex.Message}", 200),
+                    StatusCode: 0,
+                    ResponseExcerpt: "Persona unsupported by active auth adapter.",
                     ChainLabel: chainLabel);
+                return new StepExecutionResult(skipped, string.Empty, LocationHeader: null, SkippedUnsupported: true);
+            }
 
-                return new StepExecutionResult(
-                    crashRecord,
-                    RuntimeFailureClassifier.CollectExceptionChainText(ex),
-                    LocationHeader: null,
-                    SkippedUnsupported: false,
-                    ProbeId: probeId,
-                    HitVirtualGrpc: hitVirtualGrpc,
-                    TriggeredOutboundBlock: triggeredOutboundBlock,
-                    VirtualGrpcCalls: virtualGrpcCalls,
-                    CorrelationId: correlationId,
-                    ContentType: null,
-                    PeerCalls: peerCalls,
-                    AppliedAuthorizationHeader: appliedAuthHeader,
-                    AppliedTenantHeader: appliedTenantHeader,
-                    LocalSqlWriteEvents: localSqlWriteEvents,
-                    EndpointId: endpoint.EndpointId,
-                    LocalSqlReadTables: localSqlReadTables);
+            using (request)
+            {
+                if (attempt == 0)
+                {
+                    state.IncrementProbes();
+                }
+
+                string probeId = MiddlewareLifecycleProbe.CreateProbeId();
+                string correlationId = $"msec-flow-{state.NextDeterministicHex(32)}";
+                request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
+                request.Headers.Remove("X-Correlation-Id");
+                request.Headers.TryAddWithoutValidation("X-Correlation-Id", correlationId);
+
+                string? appliedAuthHeader = request.Headers.Authorization?.ToString();
+                if (!string.IsNullOrWhiteSpace(appliedAuthHeader)
+                    && appliedAuthHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                {
+                    state.MarkObservedBearerAuthHeader();
+                }
+
+                string? appliedTenantHeader = request.Headers.TryGetValues("X-Tenant-Id", out IEnumerable<string>? tenantVals)
+                    ? tenantVals.FirstOrDefault()
+                    : null;
+
+                if (envelopeOverride is null && string.IsNullOrWhiteSpace(rawAuthorizationHeaderOverride))
+                {
+                    string? observedUserId = ExtractCallerUserIdFromAuthHeader(appliedAuthHeader);
+                    string? observedTenantId = !string.IsNullOrWhiteSpace(appliedTenantHeader)
+                        ? appliedTenantHeader
+                        : ExtractJwtClaimValue(appliedAuthHeader, "tenant_id")
+                            ?? ExtractJwtClaimValue(appliedAuthHeader, "tenantId");
+                    state.RecordPersonaIdentity(persona, observedTenantId, observedUserId);
+                }
+
+                int outboundBefore = GetOutboundHttpCount(state.Context.HostContext);
+                long virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext);
+                List<ObservedSqlCommand> localSqlCommands = [];
+
+                try
+                {
+                    int statusCode;
+                    string responseBody;
+                    string? contentType;
+                    string? locationHeader;
+                    int retryDelayMs = 0;
+
+                    using (state.SqlAuditListener.BeginCapture(out localSqlCommands, allowFallbackAcrossThreads: false))
+                    {
+                        using HttpResponseMessage response = await state.Context.Client
+                            .SendAsync(request, cancellationToken)
+                            .ConfigureAwait(false);
+
+                        statusCode = (int)response.StatusCode;
+                        responseBody = await response.Content
+                            .ReadAsStringAsync(cancellationToken)
+                            .ConfigureAwait(false);
+
+                        contentType = response.Content.Headers.ContentType?.MediaType;
+                        locationHeader = response.Headers.Location?.ToString();
+
+                        bool isRetryableTransient = FlowDataStateOracle.IsTransientRejectionStatus(statusCode)
+                            && statusCode != 0
+                            && !(statusCode == StatusCodes.Status503ServiceUnavailable && isHealthRoute);
+
+                        if (isRetryableTransient && attempt < MaxTransientRetries)
+                        {
+                            retryDelayMs = ComputeTransientRetryDelayMs(statusCode, response.Headers, attempt);
+                        }
+                    }
+
+                    if (retryDelayMs > 0)
+                    {
+                        state.Logger.LogDebug(
+                            "[CombinatorialFlowMatrixRunner] Transient HTTP {StatusCode} on '{ChainLabel}' ({Method} {Uri}) as {Persona}; retrying attempt {NextAttempt}/{MaxRetries} after {DelayMs}ms.",
+                            statusCode,
+                            chainLabel,
+                            method.Method,
+                            relativeUri,
+                            persona,
+                            attempt + 1,
+                            MaxTransientRetries,
+                            retryDelayMs);
+                        await Task.Delay(retryDelayMs, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    bool isTransientFinal = FlowDataStateOracle.IsTransientRejectionStatus(statusCode);
+
+                    if (statusCode > 0
+                        && !isTransientFinal
+                        && envelopeOverride is null
+                        && string.IsNullOrWhiteSpace(rawAuthorizationHeaderOverride))
+                    {
+                        state.RecordPersonaHttpStatus(persona, statusCode);
+                    }
+
+                    bool reverifiedOn401 = false;
+                    if (!isOperationalProbe
+                        && statusCode == StatusCodes.Status401Unauthorized
+                        && envelopeOverride is null
+                        && string.IsNullOrWhiteSpace(rawAuthorizationHeaderOverride)
+                        && state.IsPreflightComplete
+                        && IsAttackerPersona(persona)
+                        && state.IsPersonaOperational(persona))
+                    {
+                        reverifiedOn401 = true;
+                        _ = await ReverifyPersonaOperationalMidRunAsync(state, persona, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    bool triggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
+                    bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext) > virtualGrpcBefore;
+                    IReadOnlyList<Mesh.CapturedGrpcCallRecord> virtualGrpcCalls = hitVirtualGrpc
+                        ? RuntimeFailureClassifier.GetVirtualGrpcCallsSince(state.Context.HostContext, virtualGrpcBefore)
+                        : [];
+
+                    IReadOnlyList<MeshHttpCallRecord> peerCalls = meshHost?.GetCallsByCorrelationId(correlationId) ?? [];
+                    ScopedSqlCommandSummary localSqlSummary = ScopedEfSqlAuditListener.SummarizeCommands(localSqlCommands);
+                    IReadOnlyList<PeerSqlWriteEventRecord> localSqlWriteEvents = localSqlSummary.WriteEvents ?? [];
+                    IReadOnlyList<string> localSqlReadTables = localSqlSummary.ReadTables ?? [];
+                    IReadOnlyList<string> localSqlWriteTables = localSqlSummary.WriteTables ?? [];
+                    if (localSqlSummary.ReadCount > 0
+                        || localSqlSummary.WriteCount > 0
+                        || peerCalls.Any(static c => c.PeerSqlReadCount > 0 || c.PeerSqlWriteCount > 0))
+                    {
+                        state.MarkObservedSqlActivity();
+                    }
+
+                    SecurityFlowStepRecord record = new(
+                        stepIndex,
+                        method.Method,
+                        relativeUri,
+                        persona,
+                        jsonBody,
+                        statusCode,
+                        Truncate(responseBody, 200),
+                        chainLabel);
+
+                    return new StepExecutionResult(
+                        record,
+                        responseBody,
+                        locationHeader,
+                        SkippedUnsupported: false,
+                        ProbeId: probeId,
+                        HitVirtualGrpc: hitVirtualGrpc,
+                        TriggeredOutboundBlock: triggeredOutboundBlock,
+                        VirtualGrpcCalls: virtualGrpcCalls,
+                        CorrelationId: correlationId,
+                        ContentType: contentType,
+                        PeerCalls: peerCalls,
+                        AppliedAuthorizationHeader: appliedAuthHeader,
+                        AppliedTenantHeader: appliedTenantHeader,
+                        LocalSqlWriteEvents: localSqlWriteEvents,
+                        EndpointId: endpoint.EndpointId,
+                        LocalSqlReadTables: localSqlReadTables,
+                        ReverifiedOn401: reverifiedOn401,
+                        LocalSqlHasTenantPredicate: localSqlSummary.HasTenantPredicate,
+                        LocalSqlWriteTables: localSqlWriteTables,
+                        LocalSqlReadCount: localSqlSummary.ReadCount,
+                        LocalSqlWriteCount: localSqlSummary.WriteCount,
+                        LocalSqlHasTenantInsert: localSqlSummary.HasTenantInsert,
+                        LocalSqlWhereParameterValues: localSqlSummary.WhereParameterValues,
+                        LocalSqlInsertParameterValues: localSqlSummary.InsertParameterValues,
+                        IsTransientRejection: isTransientFinal,
+                        TransientRetryCount: attempt);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is TaskCanceledException or TimeoutException or HttpRequestException)
+                {
+                    int transientStatus = ex is HttpRequestException
+                        ? StatusCodes.Status503ServiceUnavailable
+                        : StatusCodes.Status408RequestTimeout;
+
+                    if (attempt < MaxTransientRetries)
+                    {
+                        int delayMs = ComputeTransientRetryDelayMs(transientStatus, headers: null, attempt);
+                        state.Logger.LogDebug(
+                            ex,
+                            "[CombinatorialFlowMatrixRunner] Transient transport failure ({ExceptionType}) on '{ChainLabel}' ({Method} {Uri}) as {Persona}; retrying attempt {NextAttempt}/{MaxRetries} after {DelayMs}ms: {Message}",
+                            ex.GetType().Name,
+                            chainLabel,
+                            method.Method,
+                            relativeUri,
+                            persona,
+                            attempt + 1,
+                            MaxTransientRetries,
+                            delayMs,
+                            ex.Message);
+                        await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    state.Logger.LogWarning(
+                        ex,
+                        "[CombinatorialFlowMatrixRunner] Step '{ChainLabel}' exhausted transient transport retries for {Method} {Uri} as {Persona}: {Message}",
+                        chainLabel,
+                        method.Method,
+                        relativeUri,
+                        persona,
+                        ex.Message);
+
+                    SecurityFlowStepRecord transientRecord = new(
+                        stepIndex,
+                        method.Method,
+                        relativeUri,
+                        persona,
+                        jsonBody,
+                        StatusCode: transientStatus,
+                        ResponseExcerpt: Truncate($"Transient({ex.GetType().Name}): {ex.Message}", 200),
+                        ChainLabel: chainLabel);
+
+                    return new StepExecutionResult(
+                        transientRecord,
+                        RuntimeFailureClassifier.CollectExceptionChainText(ex),
+                        LocationHeader: null,
+                        SkippedUnsupported: false,
+                        ProbeId: probeId,
+                        CorrelationId: correlationId,
+                        AppliedAuthorizationHeader: appliedAuthHeader,
+                        AppliedTenantHeader: appliedTenantHeader,
+                        EndpointId: endpoint.EndpointId,
+                        IsTransientRejection: true);
+                }
+                catch (Exception ex)
+                {
+                    bool triggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
+                    bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext) > virtualGrpcBefore;
+                    IReadOnlyList<Mesh.CapturedGrpcCallRecord> virtualGrpcCalls = hitVirtualGrpc
+                        ? RuntimeFailureClassifier.GetVirtualGrpcCallsSince(state.Context.HostContext, virtualGrpcBefore)
+                        : [];
+                    IReadOnlyList<MeshHttpCallRecord> peerCalls = meshHost?.GetCallsByCorrelationId(correlationId) ?? [];
+                    ScopedSqlCommandSummary localSqlSummary = ScopedEfSqlAuditListener.SummarizeCommands(localSqlCommands);
+                    IReadOnlyList<PeerSqlWriteEventRecord> localSqlWriteEvents = localSqlSummary.WriteEvents ?? [];
+                    IReadOnlyList<string> localSqlReadTables = localSqlSummary.ReadTables ?? [];
+
+                    state.Logger.LogWarning(
+                        ex,
+                        "[CombinatorialFlowMatrixRunner] Step '{ChainLabel}' failed for {Method} {Uri} as {Persona}: {Message}",
+                        chainLabel,
+                        method.Method,
+                        relativeUri,
+                        persona,
+                        ex.Message);
+
+                    SecurityFlowStepRecord crashRecord = new(
+                        stepIndex,
+                        method.Method,
+                        relativeUri,
+                        persona,
+                        jsonBody,
+                        StatusCode: 500,
+                        ResponseExcerpt: Truncate($"Exception({ex.GetType().Name}): {ex.Message}", 200),
+                        ChainLabel: chainLabel);
+
+                    return new StepExecutionResult(
+                        crashRecord,
+                        RuntimeFailureClassifier.CollectExceptionChainText(ex),
+                        LocationHeader: null,
+                        SkippedUnsupported: false,
+                        ProbeId: probeId,
+                        HitVirtualGrpc: hitVirtualGrpc,
+                        TriggeredOutboundBlock: triggeredOutboundBlock,
+                        VirtualGrpcCalls: virtualGrpcCalls,
+                        CorrelationId: correlationId,
+                        ContentType: null,
+                        PeerCalls: peerCalls,
+                        AppliedAuthorizationHeader: appliedAuthHeader,
+                        AppliedTenantHeader: appliedTenantHeader,
+                        LocalSqlWriteEvents: localSqlWriteEvents,
+                        EndpointId: endpoint.EndpointId,
+                        LocalSqlReadTables: localSqlReadTables);
+                }
             }
         }
+
+        // Unreachable fallback (loop always returns on attempt == MaxTransientRetries).
+        SecurityFlowStepRecord fallbackRecord = new(
+            stepIndex,
+            method.Method,
+            relativeUri,
+            persona,
+            jsonBody,
+            StatusCode: StatusCodes.Status503ServiceUnavailable,
+            ResponseExcerpt: "Transient retry budget exhausted.",
+            ChainLabel: chainLabel);
+        return new StepExecutionResult(
+            fallbackRecord,
+            string.Empty,
+            LocationHeader: null,
+            SkippedUnsupported: false,
+            EndpointId: endpoint.EndpointId,
+            IsTransientRejection: true);
     }
 
     private async Task<string?> ResolveCreatedEntityIdAsync(
@@ -9143,10 +9838,11 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         if (!string.IsNullOrWhiteSpace(directId))
         {
+            state.RecordPersonaOwnEntityValues(ownerPersona, directId, createRequestBody, createResult.ResponseBody);
             return directId;
         }
 
-        return await ResolveCreatedEntityIdFallbackAsync(
+        string? fallbackId = await ResolveCreatedEntityIdFallbackAsync(
                 family,
                 ownerPersona,
                 createResult,
@@ -9156,6 +9852,13 @@ public sealed class CombinatorialFlowMatrixRunner(
                 state,
                 cancellationToken)
             .ConfigureAwait(false);
+
+        if (!string.IsNullOrWhiteSpace(fallbackId))
+        {
+            state.RecordPersonaOwnEntityValues(ownerPersona, fallbackId, createRequestBody, createResult.ResponseBody);
+        }
+
+        return fallbackId;
     }
 
     /// <summary>
@@ -9506,7 +10209,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     observedTables: state.GetObservedTablesForFamily(family, producer.Endpoint.EndpointId))
                 .ConfigureAwait(false);
             string createUrl = MaterializeRoute(producer.Endpoint, resourceId: null, state: state);
-            string? createBody = BuildProducerBodyJson(producer.Endpoint, GetBranchSeeds(state), state, uniqueSuffix: state.NextDeterministicHex(8));
+            string? createBody = BuildProducerBodyJson(producer.Endpoint, GetBranchSeeds(state), state, uniqueSuffix: state.NextDeterministicHex(8), persona: persona);
 
             StepExecutionResult createResult = await SendStepAsync(
                     state,
@@ -9577,6 +10280,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     string? extracted = ExtractResourceId(state.ValuePool, family.ResourceFamily, persona, listResult);
                     if (!string.IsNullOrWhiteSpace(extracted))
                     {
+                        state.RecordPersonaOwnEntityValues(persona, extracted, requestJsonBody: null, listResult.ResponseBody);
                         return (extracted, listResult, collectionReader, null);
                     }
                 }
@@ -9744,11 +10448,171 @@ public sealed class CombinatorialFlowMatrixRunner(
     // =========================================================================
     // Payload Synthesis & Inspection Helpers (100% Generic)
     // =========================================================================
+    private static readonly HashSet<string> NonFreeStringPropertyKeywords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "email",
+        "mail",
+        "url",
+        "uri",
+        "href",
+        "link",
+        "phone",
+        "mobile",
+        "tel",
+        "date",
+        "time",
+        "timestamp",
+        "status",
+        "state",
+        "type",
+        "kind",
+        "role",
+        "roles",
+        "tenant",
+        "currency",
+        "country",
+        "locale",
+        "language",
+        "lang",
+        "mime",
+        "contenttype",
+        "ipaddress",
+        "host",
+        "port",
+        "password",
+        "token",
+        "secret",
+        "hash",
+        "version",
+        "method",
+        "guid",
+        "uuid"
+    };
+
+    private static bool IsConstrainedOrFormattedStringField(
+        string propertyName,
+        string? currentValue,
+        MFieldConstraintDescriptor? fieldConstraint,
+        EndpointBranchSeedCorpus? corpus)
+    {
+        if (fieldConstraint is not null)
+        {
+            if (fieldConstraint.IsEmail || !string.IsNullOrWhiteSpace(fieldConstraint.RegexPattern))
+            {
+                return true;
+            }
+        }
+
+        string normName = NormalizeFieldIdentifier(propertyName);
+        if (string.IsNullOrEmpty(normName)
+            || string.Equals(normName, "id", StringComparison.OrdinalIgnoreCase)
+            || normName.EndsWith("id", StringComparison.OrdinalIgnoreCase)
+            || normName.EndsWith("guid", StringComparison.OrdinalIgnoreCase)
+            || normName.EndsWith("uuid", StringComparison.OrdinalIgnoreCase)
+            || normName.EndsWith("at", StringComparison.OrdinalIgnoreCase)
+            || NonFreeStringPropertyKeywords.Contains(normName))
+        {
+            return true;
+        }
+
+        foreach (string kw in NonFreeStringPropertyKeywords)
+        {
+            if (kw.Length >= 4 && normName.Contains(kw, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(FindMatchingParsedEnumValue(propertyName, corpus)))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(currentValue))
+        {
+            string trimmed = currentValue.Trim();
+            if (Guid.TryParse(trimmed, out _)
+                || trimmed.Contains('@', StringComparison.Ordinal)
+                || trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                || trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                || DateTimeOffset.TryParse(trimmed, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out _)
+                || trimmed.All(char.IsDigit)
+                || trimmed.Contains("msec-", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains("<img", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains("<scr", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains("{{", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string ApplyUniqueTagWithLengthBounds(
+        string baseValue,
+        string uniqueTag,
+        int? minLength,
+        int? maxLength)
+    {
+        string cleanTag = new(uniqueTag.Where(static c => char.IsLetterOrDigit(c)).ToArray());
+        if (string.IsNullOrEmpty(cleanTag))
+        {
+            return baseValue;
+        }
+
+        if (cleanTag.Length > 10)
+        {
+            cleanTag = cleanTag[^10..];
+        }
+
+        int effectiveMin = Math.Max(minLength ?? 1, 1);
+        int effectiveMax = maxLength is > 0 ? maxLength.Value : int.MaxValue;
+        if (effectiveMax < effectiveMin)
+        {
+            return baseValue;
+        }
+
+        if (effectiveMax < 4)
+        {
+            return baseValue;
+        }
+
+        if (baseValue.Contains(cleanTag, StringComparison.OrdinalIgnoreCase))
+        {
+            return baseValue;
+        }
+
+        if (baseValue.Length + 1 + cleanTag.Length <= effectiveMax)
+        {
+            string combined = $"{baseValue}-{cleanTag}";
+            return combined.Length >= effectiveMin ? combined : combined.PadRight(effectiveMin, 'x');
+        }
+
+        if (effectiveMax >= cleanTag.Length + 2)
+        {
+            int prefixLen = effectiveMax - 1 - cleanTag.Length;
+            string prefix = baseValue.Length >= prefixLen ? baseValue[..prefixLen] : baseValue;
+            string combined = $"{prefix}-{cleanTag}";
+            if (combined.Length > effectiveMax)
+            {
+                combined = combined[..effectiveMax];
+            }
+
+            return combined.Length >= effectiveMin ? combined : combined.PadRight(effectiveMin, 'x');
+        }
+
+        int tagLen = Math.Clamp(cleanTag.Length, Math.Min(effectiveMin, effectiveMax), effectiveMax);
+        string truncatedTag = cleanTag[..Math.Min(cleanTag.Length, tagLen)];
+        return truncatedTag.Length >= effectiveMin ? truncatedTag : truncatedTag.PadRight(effectiveMin, 'x');
+    }
+
     private string? BuildProducerBodyJson(
         MApiSecurityEndpointNode endpoint,
         IReadOnlyDictionary<string, EndpointBranchSeedCorpus>? branchSeeds = null,
         SimulationExecutionState? state = null,
-        string? uniqueSuffix = null)
+        string? uniqueSuffix = null,
+        SecurityPersonaDescriptor? persona = null)
     {
         if (state is not null
             && state.OwnerBaselinePayloadOverrides.TryGetValue(endpoint.EndpointId, out string? overrideJson)
@@ -9765,13 +10629,56 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         baseline ??= new JsonObject();
 
+        EndpointBranchSeedCorpus? corpus = branchSeeds is not null
+            && branchSeeds.TryGetValue(endpoint.EndpointId, out EndpointBranchSeedCorpus? found)
+                ? found
+                : null;
+
+        string? effectiveTag = !string.IsNullOrWhiteSpace(uniqueSuffix)
+            ? uniqueSuffix.Trim()
+            : state?.NextCreationTag(persona);
+
+        Dictionary<string, MFieldConstraintDescriptor> constraintsByKey = new(StringComparer.OrdinalIgnoreCase);
+        foreach (MFieldConstraintDescriptor fc in endpoint.ValidationAndStorage.FieldConstraints)
+        {
+            string leaf = ExtractLeafName(fc.FieldPath);
+            if (!string.IsNullOrWhiteSpace(leaf) && !constraintsByKey.ContainsKey(leaf))
+            {
+                constraintsByKey[leaf] = fc;
+            }
+        }
+
+        Dictionary<string, int> dbMaxLengthByKey = new(StringComparer.OrdinalIgnoreCase);
+        foreach (MDbColumnConstraintDescriptor dbCol in endpoint.ValidationAndStorage.DbColumnConstraints)
+        {
+            if (dbCol.MaxLength is > 0)
+            {
+                if (!string.IsNullOrWhiteSpace(dbCol.PropertyName) && !dbMaxLengthByKey.ContainsKey(dbCol.PropertyName))
+                {
+                    dbMaxLengthByKey[dbCol.PropertyName] = dbCol.MaxLength.Value;
+                }
+
+                if (!string.IsNullOrWhiteSpace(dbCol.ColumnName) && !dbMaxLengthByKey.ContainsKey(dbCol.ColumnName))
+                {
+                    dbMaxLengthByKey[dbCol.ColumnName] = dbCol.MaxLength.Value;
+                }
+            }
+        }
+
+        int? ResolveEffectiveMaxLength(string propName, MFieldConstraintDescriptor? fc)
+        {
+            int? maxLen = fc?.MaxLength;
+            if (dbMaxLengthByKey.TryGetValue(propName, out int dbMax))
+            {
+                maxLen = maxLen.HasValue ? Math.Min(maxLen.Value, dbMax) : dbMax;
+            }
+
+            return maxLen;
+        }
+
         if (!string.IsNullOrWhiteSpace(endpoint.Transport.RequestBodyTypeName))
         {
             Type? bodyType = IlBranchSeedExtractor.ResolveTypeByFullName(endpoint.Transport.RequestBodyTypeName);
-            EndpointBranchSeedCorpus? corpus = branchSeeds is not null
-                && branchSeeds.TryGetValue(endpoint.EndpointId, out EndpointBranchSeedCorpus? found)
-                    ? found
-                    : null;
 
             if (bodyType is not null)
             {
@@ -9784,6 +10691,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                     string jsonKey = ToCamelCase(prop.Name);
                     Type unwrapped = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+                    constraintsByKey.TryGetValue(prop.Name, out MFieldConstraintDescriptor? fc);
 
                     if (unwrapped == typeof(string))
                     {
@@ -9794,17 +10702,37 @@ public sealed class CombinatorialFlowMatrixRunner(
                         }
                         else if (!baseline.ContainsKey(jsonKey))
                         {
-                            string suffix = string.IsNullOrWhiteSpace(uniqueSuffix) ? string.Empty : $"-{uniqueSuffix}";
-                            baseline[jsonKey] = prop.Name.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
-                                ? "11111111-1111-1111-1111-111111111111"
-                                : $"valid-sample-{jsonKey}{suffix}";
+                            if (prop.Name.EndsWith("Id", StringComparison.OrdinalIgnoreCase))
+                            {
+                                baseline[jsonKey] = "11111111-1111-1111-1111-111111111111";
+                            }
+                            else
+                            {
+                                string rawVal = $"valid-sample-{jsonKey}";
+                                if (!string.IsNullOrWhiteSpace(effectiveTag)
+                                    && !IsConstrainedOrFormattedStringField(prop.Name, rawVal, fc, corpus))
+                                {
+                                    rawVal = ApplyUniqueTagWithLengthBounds(
+                                        rawVal,
+                                        effectiveTag,
+                                        fc?.MinLength,
+                                        ResolveEffectiveMaxLength(prop.Name, fc));
+                                }
+
+                                baseline[jsonKey] = rawVal;
+                            }
                         }
-                        else if (!string.IsNullOrWhiteSpace(uniqueSuffix)
-                            && (string.Equals(prop.Name, "Code", StringComparison.OrdinalIgnoreCase)
-                                || string.Equals(prop.Name, "Title", StringComparison.OrdinalIgnoreCase)
-                                || string.Equals(prop.Name, "Name", StringComparison.OrdinalIgnoreCase)))
+                        else if (!string.IsNullOrWhiteSpace(effectiveTag)
+                            && baseline[jsonKey] is JsonValue existingJv
+                            && existingJv.TryGetValue<string>(out string? existingStr)
+                            && !string.IsNullOrWhiteSpace(existingStr)
+                            && !IsConstrainedOrFormattedStringField(prop.Name, existingStr, fc, corpus))
                         {
-                            baseline[jsonKey] = $"sample-{jsonKey}-{uniqueSuffix}";
+                            baseline[jsonKey] = ApplyUniqueTagWithLengthBounds(
+                                existingStr,
+                                effectiveTag,
+                                fc?.MinLength,
+                                ResolveEffectiveMaxLength(prop.Name, fc));
                         }
                     }
                     else if (!baseline.ContainsKey(jsonKey))
@@ -9825,6 +10753,28 @@ public sealed class CombinatorialFlowMatrixRunner(
                         {
                             baseline[jsonKey] = true;
                         }
+                    }
+                }
+            }
+        }
+
+        // Also tag any unconstrained top-level string fields synthesized purely from FieldConstraints when DTO CLR type was unavailable.
+        if (!string.IsNullOrWhiteSpace(effectiveTag))
+        {
+            foreach (KeyValuePair<string, JsonNode?> kv in baseline.ToList())
+            {
+                if (kv.Value is JsonValue jv
+                    && jv.TryGetValue<string>(out string? strVal)
+                    && !string.IsNullOrWhiteSpace(strVal))
+                {
+                    constraintsByKey.TryGetValue(kv.Key, out MFieldConstraintDescriptor? fc);
+                    if (!IsConstrainedOrFormattedStringField(kv.Key, strVal, fc, corpus))
+                    {
+                        baseline[kv.Key] = ApplyUniqueTagWithLengthBounds(
+                            strVal,
+                            effectiveTag,
+                            fc?.MinLength,
+                            ResolveEffectiveMaxLength(kv.Key, fc));
                     }
                 }
             }
@@ -11408,35 +12358,337 @@ public sealed class CombinatorialFlowMatrixRunner(
         return (baseUrl, payload.ToJsonString());
     }
 
-    private async Task RestoreGrantedPrivilegesAsync(
+    private static List<string> NormalizeRouteSegments(string? routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return [];
+        }
+
+        string pathOnly = routeTemplate.Split('?', '#')[0];
+        string[] rawSegments = pathOnly.Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        List<string> normalized = [];
+        foreach (string seg in rawSegments)
+        {
+            if (seg.StartsWith('{') && seg.EndsWith('}'))
+            {
+                string inner = seg[1..^1];
+                int colon = inner.IndexOf(':');
+                string paramName = colon >= 0 ? inner[..colon] : inner;
+                if (string.Equals(paramName, "version", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(paramName, "apiVersion", StringComparison.OrdinalIgnoreCase))
+                {
+                    normalized.Add("v1");
+                }
+                else
+                {
+                    normalized.Add("{param}");
+                }
+            }
+            else if (seg.Length >= 2
+                && (seg[0] == 'v' || seg[0] == 'V')
+                && seg[1..].All(char.IsDigit))
+            {
+                normalized.Add("v1");
+            }
+            else
+            {
+                normalized.Add(seg.ToLowerInvariant());
+            }
+        }
+
+        return normalized;
+    }
+
+    private static bool IsExactRevokeRouteMatch(IReadOnlyList<string> grantSegments, IReadOnlyList<string> deleteSegments)
+    {
+        if (grantSegments.Count == 0 || deleteSegments.Count < grantSegments.Count)
+        {
+            return false;
+        }
+
+        if (deleteSegments.Count != grantSegments.Count && deleteSegments.Count != grantSegments.Count + 1)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < grantSegments.Count; i++)
+        {
+            if (!string.Equals(grantSegments[i], deleteSegments[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        if (deleteSegments.Count == grantSegments.Count + 1
+            && !string.Equals(deleteSegments[^1], "{param}", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static ClassifiedEndpointNode? FindMatchingRevokeEndpoint(
+        ResourceFlowGraph flowGraph,
+        ClassifiedEndpointNode grantEndpoint,
+        IReadOnlySet<string>? grantWriteTables)
+    {
+        List<string> grantSegments = NormalizeRouteSegments(grantEndpoint.Endpoint.Transport.RouteTemplate);
+
+        List<ClassifiedEndpointNode> deleteCandidates = flowGraph.Nodes
+            .Where(n => !string.Equals(n.Endpoint.EndpointId, grantEndpoint.Endpoint.EndpointId, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(n.Endpoint.Transport.HttpMethod, "DELETE", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        if (deleteCandidates.Count == 0)
+        {
+            return null;
+        }
+
+        // Tier 1: Exact normalized route path match (same path or same path + trailing item {param}).
+        // Never picks a shorter parent-entity delete or an unrelated sibling DELETE in the same controller/family.
+        ClassifiedEndpointNode? exactRouteMatch = deleteCandidates
+            .Where(n => IsExactRevokeRouteMatch(grantSegments, NormalizeRouteSegments(n.Endpoint.Transport.RouteTemplate)))
+            .OrderByDescending(n => string.Equals(
+                n.Endpoint.Transport.ControllerTypeName,
+                grantEndpoint.Endpoint.Transport.ControllerTypeName,
+                StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+            .ThenBy(static n => n.Endpoint.EndpointId, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault();
+
+        if (exactRouteMatch is not null)
+        {
+            return exactRouteMatch;
+        }
+
+        // Tier 2: Exact target table match against the table(s) grantEndpoint actually wrote to.
+        if (grantWriteTables is { Count: > 0 })
+        {
+            List<ClassifiedEndpointNode> tableMatches = [];
+            foreach (ClassifiedEndpointNode cand in deleteCandidates)
+            {
+                List<string> candSegments = NormalizeRouteSegments(cand.Endpoint.Transport.RouteTemplate);
+                if (candSegments.Count < grantSegments.Count)
+                {
+                    continue;
+                }
+
+                bool touchesGrantTable = false;
+                foreach (string touched in cand.Endpoint.ValidationAndStorage.TouchedTables)
+                {
+                    string norm = NormalizeSqlTableToken(touched);
+                    if (!string.IsNullOrWhiteSpace(norm) && grantWriteTables.Contains(norm))
+                    {
+                        touchesGrantTable = true;
+                        break;
+                    }
+                }
+
+                if (!touchesGrantTable && !string.IsNullOrWhiteSpace(cand.Endpoint.ValidationAndStorage.MappedEntityTypeName))
+                {
+                    string clrShort = cand.Endpoint.ValidationAndStorage.MappedEntityTypeName.Split('.')[^1];
+                    string normClr = NormalizeSqlTableToken(clrShort);
+                    string pluralClr = normClr + "s";
+                    if (grantWriteTables.Contains(normClr) || grantWriteTables.Contains(pluralClr))
+                    {
+                        touchesGrantTable = true;
+                    }
+                }
+
+                if (touchesGrantTable)
+                {
+                    tableMatches.Add(cand);
+                }
+            }
+
+            if (tableMatches.Count > 0)
+            {
+                return tableMatches
+                    .OrderByDescending(n => string.Equals(
+                        n.Endpoint.Transport.ControllerTypeName,
+                        grantEndpoint.Endpoint.Transport.ControllerTypeName,
+                        StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                    .ThenBy(static n => n.Endpoint.EndpointId, StringComparer.OrdinalIgnoreCase)
+                    .First();
+            }
+        }
+
+        return null;
+    }
+
+    private static (HashSet<string> WriteTables, HashSet<string> ReferencedIds) CollectObservedWriteTablesAndIds(
+        StepExecutionResult step,
+        FlowDataDelta? delta)
+    {
+        HashSet<string> writeTables = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> referencedIds = new(StringComparer.OrdinalIgnoreCase);
+
+        void AddTable(string? rawTable)
+        {
+            if (string.IsNullOrWhiteSpace(rawTable)
+                || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(rawTable)
+                || SecurityMeshHost.IsPassiveInfrastructureTable(rawTable))
+            {
+                return;
+            }
+
+            string norm = NormalizeSqlTableToken(rawTable);
+            if (!string.IsNullOrWhiteSpace(norm))
+            {
+                writeTables.Add(norm);
+            }
+        }
+
+        void AddIds(IEnumerable<string>? ids)
+        {
+            if (ids is null)
+            {
+                return;
+            }
+
+            foreach (string id in ids)
+            {
+                if (!string.IsNullOrWhiteSpace(id))
+                {
+                    referencedIds.Add(id.Trim());
+                }
+            }
+        }
+
+        foreach (PeerSqlWriteEventRecord ev in step.LocalSqlWriteEvents)
+        {
+            if (string.IsNullOrWhiteSpace(ev.TableName)
+                || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(ev.TableName)
+                || SecurityMeshHost.IsPassiveInfrastructureTable(ev.TableName))
+            {
+                continue;
+            }
+
+            AddTable(ev.TableName);
+            AddIds(ev.ReferencedIds);
+        }
+
+        foreach (string table in step.LocalSqlWriteTables)
+        {
+            AddTable(table);
+        }
+
+        if (writeTables.Count > 0)
+        {
+            AddIds(step.LocalSqlInsertParameterValues);
+            AddIds(step.LocalSqlWhereParameterValues);
+        }
+
+        foreach (MeshHttpCallRecord call in step.PeerCalls)
+        {
+            if (call.PeerSqlWriteEvents is { Count: > 0 })
+            {
+                foreach (PeerSqlWriteEventRecord ev in call.PeerSqlWriteEvents)
+                {
+                    if (string.IsNullOrWhiteSpace(ev.TableName)
+                        || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(ev.TableName)
+                        || SecurityMeshHost.IsPassiveInfrastructureTable(ev.TableName))
+                    {
+                        continue;
+                    }
+
+                    AddTable(ev.TableName);
+                    AddIds(ev.ReferencedIds);
+                }
+            }
+
+            if (call.PeerSqlWriteTables is { Count: > 0 })
+            {
+                foreach (string table in call.PeerSqlWriteTables)
+                {
+                    AddTable(table);
+                }
+            }
+
+            if (call.PeerSqlWriteCount > 0)
+            {
+                AddIds(call.PeerSqlInsertReferencedIds);
+                AddIds(call.PeerSqlMutationReferencedIds);
+                AddIds(call.PeerSqlReferencedIds);
+            }
+        }
+
+        if (delta is not null)
+        {
+            foreach (string table in delta.PeerSqlWriteTables)
+            {
+                AddTable(table);
+            }
+
+            AddIds(delta.PeerSqlMutationIds);
+        }
+
+        return (writeTables, referencedIds);
+    }
+
+    private static bool ReferencesIdentifier(HashSet<string> referencedIds, string? identifier)
+    {
+        if (referencedIds.Count == 0 || string.IsNullOrWhiteSpace(identifier))
+        {
+            return false;
+        }
+
+        string trimmed = identifier.Trim();
+        if (referencedIds.Contains(trimmed))
+        {
+            return true;
+        }
+
+        if (Guid.TryParse(trimmed, out Guid parsed) && parsed != Guid.Empty)
+        {
+            if (referencedIds.Contains(parsed.ToString("D")) || referencedIds.Contains(parsed.ToString("N")))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private async Task<bool> RestoreGrantedPrivilegesAsync(
         ResourceFlowGraph flowGraph,
         ClassifiedEndpointNode grantEndpoint,
         string targetRoleId,
         IReadOnlyList<string> grantedFeatures,
         SimulationExecutionState state,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlySet<string>? grantWriteTables = null,
+        (ClassifiedEndpointNode Node, string Url, string? Body)? verifyTarget = null,
+        SecurityPersonaDescriptor? verifyPersona = null)
     {
-        ClassifiedEndpointNode? revokeGrantEndpoint = flowGraph.Nodes.FirstOrDefault(n =>
-            string.Equals(n.Endpoint.Transport.HttpMethod, "DELETE", StringComparison.OrdinalIgnoreCase)
-            && string.Equals(n.ResourceFamily, grantEndpoint.ResourceFamily, StringComparison.OrdinalIgnoreCase));
+        ClassifiedEndpointNode? revokeGrantEndpoint = FindMatchingRevokeEndpoint(
+            flowGraph,
+            grantEndpoint,
+            grantWriteTables);
 
         if (revokeGrantEndpoint is null)
         {
-            return;
+            state.Logger.LogWarning(
+                "[CombinatorialFlowMatrixRunner] No matching revoke DELETE endpoint found for grant '{GrantEndpoint}' (RoleId='{RoleId}'); skipping restore without invoking unrelated DELETE endpoints.",
+                grantEndpoint.Endpoint.EndpointId,
+                targetRoleId);
+            return false;
         }
 
         List<string> featuresToRemove = grantedFeatures.Count > 0 ? [.. grantedFeatures] : [];
         if (featuresToRemove.Count == 0)
         {
-            return;
+            return false;
         }
 
+        bool allRevokesSucceeded = true;
         foreach (string feature in featuresToRemove)
         {
             try
             {
                 string restoreUrl = MaterializeRestoreRoute(revokeGrantEndpoint.Endpoint, targetRoleId, feature);
-                _ = await SendStepAsync(
+                StepExecutionResult revokeResult = await SendStepAsync(
                         state,
                         revokeGrantEndpoint.Endpoint,
                         restoreUrl,
@@ -11446,6 +12698,17 @@ public sealed class CombinatorialFlowMatrixRunner(
                         chainLabel: "RestorePrivilegeGrant",
                         cancellationToken)
                     .ConfigureAwait(false);
+
+                if (!revokeResult.IsSuccess)
+                {
+                    allRevokesSucceeded = false;
+                    state.Logger.LogWarning(
+                        "[CombinatorialFlowMatrixRunner] Privilege restore via '{RevokeEndpoint}' failed for feature '{Feature}' on role '{RoleId}' with HTTP {StatusCode}.",
+                        revokeGrantEndpoint.Endpoint.EndpointId,
+                        feature,
+                        targetRoleId,
+                        revokeResult.StatusCode);
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -11453,6 +12716,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
             catch (Exception ex)
             {
+                allRevokesSucceeded = false;
                 state.Logger.LogWarning(
                     ex,
                     "[CombinatorialFlowMatrixRunner] Failed restoring granted privilege '{Feature}' for role '{RoleId}': {Message}",
@@ -11461,6 +12725,40 @@ public sealed class CombinatorialFlowMatrixRunner(
                     ex.Message);
             }
         }
+
+        if (!allRevokesSucceeded)
+        {
+            return false;
+        }
+
+        if (verifyTarget.HasValue && verifyPersona.HasValue && state.HasBudget(1))
+        {
+            StepExecutionResult postRestoreCheck = await SendStepAsync(
+                    state,
+                    verifyTarget.Value.Node.Endpoint,
+                    verifyTarget.Value.Url,
+                    verifyPersona.Value,
+                    verifyTarget.Value.Body,
+                    stepIndex: 4,
+                    chainLabel: "PostRestoreVerifyDenied",
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            if (postRestoreCheck.IsSuccess
+                || postRestoreCheck.IsTransientRejection
+                || FlowDataStateOracle.IsTransientRejectionStatus(postRestoreCheck.StatusCode))
+            {
+                state.Logger.LogWarning(
+                    "[CombinatorialFlowMatrixRunner] Privilege restore verification failed: '{TargetEndpoint}' returned HTTP {StatusCode} for {Persona} after calling '{RevokeEndpoint}'.",
+                    verifyTarget.Value.Node.Endpoint.EndpointId,
+                    postRestoreCheck.StatusCode,
+                    verifyPersona.Value,
+                    revokeGrantEndpoint.Endpoint.EndpointId);
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static string MaterializeRestoreRoute(MApiSecurityEndpointNode endpoint, string roleId, string featureCode)
@@ -13616,7 +14914,9 @@ public sealed class CombinatorialFlowMatrixRunner(
         bool OwnerControlSucceeded,
         string RejectionReason,
         string InferenceSource = SecurityFlowInferenceSources.ObservedRuntime,
-        bool AttackerPersonaNotOperational = false);
+        bool AttackerPersonaNotOperational = false,
+        bool IsTransientRejection = false,
+        bool AttackSucceededOnReverify = false);
 
     private static async Task<AttackRejectionHonesty> VerifyAttackRejectionHonestyAsync(
         SimulationExecutionState state,
@@ -13624,8 +14924,20 @@ public sealed class CombinatorialFlowMatrixRunner(
         StepExecutionResult attackResult,
         string controlCacheSuffix,
         Func<CancellationToken, Task<StepExecutionResult?>> ownerControlExecutor,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<CancellationToken, Task<StepExecutionResult?>>? attackReverifier = null)
     {
+        // W2: Transient rejections (408/429/502/503/504/timeout) MUST NEVER become a security Pass.
+        if (attackResult.IsTransientRejection || FlowDataStateOracle.IsTransientRejectionStatus(attackResult.StatusCode))
+        {
+            return new AttackRejectionHonesty(
+                IsExplicitAuthRejection: false,
+                OwnerControlSucceeded: false,
+                RejectionReason: ExtractRejectionReason(attackResult),
+                InferenceSource: SecurityFlowInferenceSources.ObservedRuntime,
+                IsTransientRejection: true);
+        }
+
         // Y6: Never accept 401/403/rejection from a non-operational attacker persona as proof of authorization enforcement.
         SecurityPersonaDescriptor attackPersona = attackResult.Record.Persona;
         if (IsAttackerPersona(attackPersona))
@@ -13674,9 +14986,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                 InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
         }
 
-        bool hasKeywordDenialOrNotFound =
-            FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(attackResult.ResponseBody)
+        bool hasKeywordDenial = FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(attackResult.ResponseBody);
+        bool hasNotFoundMarker = attackResult.StatusCode == StatusCodes.Status404NotFound
             || FlowDataStateOracle.ContainsEntityNotFoundMarker(attackResult.ResponseBody);
+        bool hasKeywordDenialOrNotFound = hasKeywordDenial || hasNotFoundMarker;
 
         if (attackResult.IsSuccess && !hasKeywordDenialOrNotFound)
         {
@@ -13697,8 +15010,10 @@ public sealed class CombinatorialFlowMatrixRunner(
         else
         {
             StepExecutionResult? ownerControl = await ownerControlExecutor(cancellationToken).ConfigureAwait(false);
-            ownerOk = ownerControl is { IsSuccess: true };
-            if (ownerControl is not null)
+            bool ownerControlTransient = ownerControl is not null
+                && (ownerControl.IsTransientRejection || FlowDataStateOracle.IsTransientRejectionStatus(ownerControl.StatusCode));
+            ownerOk = ownerControl is { IsSuccess: true } && !ownerControlTransient;
+            if (ownerControl is not null && !ownerControlTransient)
             {
                 state.RecordOwnerControlResult(cacheKey, ownerOk);
             }
@@ -13711,6 +15026,39 @@ public sealed class CombinatorialFlowMatrixRunner(
                 OwnerControlSucceeded: false,
                 RejectionReason: rejectionReason,
                 InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+        }
+
+        // W2 Requirement 3: When owner control succeeded but the original rejection did not cite auth/ownership
+        // or not-found (neither HTTP 401/403/404 nor explicit denial/not-found markers), immediately re-send
+        // the attack right after owner control to verify the denial is stable and not a transient/flaky block.
+        if (!isExplicitAuth && !hasNotFoundMarker && attackReverifier is not null)
+        {
+            StepExecutionResult? reverifyStep = await attackReverifier(cancellationToken).ConfigureAwait(false);
+            if (reverifyStep is not null)
+            {
+                if (reverifyStep.IsTransientRejection || FlowDataStateOracle.IsTransientRejectionStatus(reverifyStep.StatusCode))
+                {
+                    return new AttackRejectionHonesty(
+                        IsExplicitAuthRejection: false,
+                        OwnerControlSucceeded: false,
+                        RejectionReason: ExtractRejectionReason(reverifyStep),
+                        InferenceSource: SecurityFlowInferenceSources.ObservedRuntime,
+                        IsTransientRejection: true);
+                }
+
+                bool reverifyHasDenialOrNotFound =
+                    FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(reverifyStep.ResponseBody)
+                    || FlowDataStateOracle.ContainsEntityNotFoundMarker(reverifyStep.ResponseBody);
+                if (reverifyStep.IsSuccess && !reverifyHasDenialOrNotFound)
+                {
+                    return new AttackRejectionHonesty(
+                        IsExplicitAuthRejection: false,
+                        OwnerControlSucceeded: false,
+                        RejectionReason: $"AttackSucceededOnReverify(HTTP {reverifyStep.StatusCode})",
+                        InferenceSource: SecurityFlowInferenceSources.ObservedRuntime,
+                        AttackSucceededOnReverify: true);
+                }
+            }
         }
 
         return new AttackRejectionHonesty(
@@ -15290,7 +16638,8 @@ public sealed class CombinatorialFlowMatrixRunner(
         string? pooledId,
         IReadOnlyDictionary<string, EndpointBranchSeedCorpus>? branchSeeds,
         ref ulong prng,
-        SimulationExecutionState state)
+        SimulationExecutionState state,
+        SecurityPersonaDescriptor? persona = null)
     {
         string verb = (endpoint.Transport.HttpMethod ?? "GET").Trim().ToUpperInvariant();
         if (verb is not ("POST" or "PUT" or "PATCH"))
@@ -15298,7 +16647,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             return null;
         }
 
-        string baseJson = BuildProducerBodyJson(endpoint, branchSeeds, state) ?? "{}";
+        string baseJson = BuildProducerBodyJson(endpoint, branchSeeds, state, persona: persona) ?? "{}";
         try
         {
             JsonObject obj = JsonNode.Parse(baseJson)?.AsObject() ?? new JsonObject();
@@ -15426,7 +16775,9 @@ public sealed class CombinatorialFlowMatrixRunner(
         int LocalSqlWriteCount = 0,
         bool LocalSqlHasTenantInsert = false,
         IReadOnlyList<string>? LocalSqlWhereParameterValues = null,
-        IReadOnlyList<string>? LocalSqlInsertParameterValues = null)
+        IReadOnlyList<string>? LocalSqlInsertParameterValues = null,
+        bool IsTransientRejection = false,
+        int TransientRetryCount = 0)
     {
         public int StatusCode => Record.StatusCode;
 
@@ -15514,6 +16865,12 @@ public sealed class CombinatorialFlowMatrixRunner(
         private readonly object _prngLock = new();
         private ulong _prngState;
         private int _probesExecuted;
+        private int _creationSequence;
+        private readonly object _personaKnowledgeLock = new();
+        private readonly Dictionary<SecurityPersonaDescriptor, HashSet<string>> _personaKnownEntityIds = [];
+        private readonly Dictionary<SecurityPersonaDescriptor, HashSet<string>> _personaKnownFieldValues = [];
+        private readonly Dictionary<SecurityPersonaDescriptor, string> _personaKnownTenantIds = [];
+        private readonly Dictionary<SecurityPersonaDescriptor, string> _personaKnownUserIds = [];
 
         public SimulationExecutionState(
             SecurityScenarioContext context,
@@ -16194,6 +17551,243 @@ public sealed class CombinatorialFlowMatrixRunner(
             return sb.ToString(0, length);
         }
 
+        public string NextCreationTag(SecurityPersonaDescriptor? persona = null)
+        {
+            int seq = Interlocked.Increment(ref _creationSequence);
+            string personaPrefix = persona switch
+            {
+                SecurityPersonaDescriptor.AuthorizedOwner => "oa",
+                SecurityPersonaDescriptor.CrossTenantAttacker => "ct",
+                SecurityPersonaDescriptor.IntraTenantNonOwner => "it",
+                SecurityPersonaDescriptor.InsufficientPermissionOrRole => "ir",
+                SecurityPersonaDescriptor.RevokedToken => "rv",
+                SecurityPersonaDescriptor.Anonymous => "an",
+                _ => "gn"
+            };
+            return $"{personaPrefix}{seq:x}{NextDeterministicHex(4)}";
+        }
+
+        public void RecordPersonaIdentity(SecurityPersonaDescriptor persona, string? tenantId, string? userId)
+        {
+            lock (_personaKnowledgeLock)
+            {
+                if (!string.IsNullOrWhiteSpace(tenantId))
+                {
+                    _personaKnownTenantIds[persona] = tenantId.Trim();
+                }
+
+                if (!string.IsNullOrWhiteSpace(userId))
+                {
+                    _personaKnownUserIds[persona] = userId.Trim();
+                }
+            }
+        }
+
+        public void RecordPersonaOwnEntityValues(
+            SecurityPersonaDescriptor persona,
+            string? entityId,
+            string? requestJsonBody,
+            string? responseJsonBody = null,
+            FlowEntityRowSnapshot? snapshot = null)
+        {
+            lock (_personaKnowledgeLock)
+            {
+                if (!_personaKnownEntityIds.TryGetValue(persona, out HashSet<string>? ids))
+                {
+                    ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    _personaKnownEntityIds[persona] = ids;
+                }
+
+                if (!_personaKnownFieldValues.TryGetValue(persona, out HashSet<string>? values))
+                {
+                    values = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    _personaKnownFieldValues[persona] = values;
+                }
+
+                if (!string.IsNullOrWhiteSpace(entityId))
+                {
+                    ids.Add(entityId.Trim());
+                }
+
+                CollectKnownValuesFromJson(requestJsonBody, ids, values, collectIds: false);
+                CollectKnownValuesFromJson(responseJsonBody, ids, values, collectIds: true);
+
+                if (snapshot is { Found: true })
+                {
+                    if (!string.IsNullOrWhiteSpace(snapshot.KeyValue))
+                    {
+                        ids.Add(snapshot.KeyValue.Trim());
+                    }
+
+                    foreach ((string colName, string? colVal) in snapshot.ColumnValues)
+                    {
+                        if (string.IsNullOrWhiteSpace(colVal) || IsAuditOrConcurrencyColumn(colName))
+                        {
+                            continue;
+                        }
+
+                        string trimmed = colVal.Trim();
+                        if (trimmed.Length >= 3
+                            && !string.Equals(trimmed, "true", StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(trimmed, "false", StringComparison.OrdinalIgnoreCase))
+                        {
+                            values.Add(trimmed);
+                        }
+                    }
+                }
+            }
+        }
+
+        public IReadOnlySet<string> GetPersonaKnownEntityIds(SecurityPersonaDescriptor persona)
+        {
+            lock (_personaKnowledgeLock)
+            {
+                return _personaKnownEntityIds.TryGetValue(persona, out HashSet<string>? ids) && ids.Count > 0
+                    ? new HashSet<string>(ids, StringComparer.OrdinalIgnoreCase)
+                    : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            }
+        }
+
+        public IReadOnlySet<string> GetPersonaKnownFieldValues(SecurityPersonaDescriptor persona)
+        {
+            lock (_personaKnowledgeLock)
+            {
+                return _personaKnownFieldValues.TryGetValue(persona, out HashSet<string>? values) && values.Count > 0
+                    ? new HashSet<string>(values, StringComparer.OrdinalIgnoreCase)
+                    : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            }
+        }
+
+        public (string? TenantId, string? UserId) GetPersonaIdentity(SecurityPersonaDescriptor persona)
+        {
+            lock (_personaKnowledgeLock)
+            {
+                _personaKnownTenantIds.TryGetValue(persona, out string? tenantId);
+                _personaKnownUserIds.TryGetValue(persona, out string? userId);
+
+                if (string.IsNullOrWhiteSpace(tenantId))
+                {
+                    tenantId = persona == SecurityPersonaDescriptor.CrossTenantAttacker
+                        ? Context.TenantBId
+                        : persona == SecurityPersonaDescriptor.Anonymous
+                            ? null
+                            : Context.TenantAId;
+                }
+
+                if (string.IsNullOrWhiteSpace(userId))
+                {
+                    userId = persona == SecurityPersonaDescriptor.AuthorizedOwner
+                        ? Context.UserAId
+                        : persona == SecurityPersonaDescriptor.Anonymous
+                            ? null
+                            : Context.UserBId;
+                }
+
+                return (tenantId, userId);
+            }
+        }
+
+        public (string? TenantId, string? UserId) GetVictimIdentity()
+            => GetPersonaIdentity(SecurityPersonaDescriptor.AuthorizedOwner);
+
+        private static void CollectKnownValuesFromJson(
+            string? json,
+            HashSet<string> entityIds,
+            HashSet<string> fieldValues,
+            bool collectIds)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return;
+            }
+
+            string trimmed = json.Trim();
+            if (!trimmed.StartsWith('{') && !trimmed.StartsWith('['))
+            {
+                return;
+            }
+
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(trimmed);
+                JsonElement root = ResponseEnvelopeInspector.UnwrapEnvelopePayload(doc.RootElement) ?? doc.RootElement;
+                CollectKnownValuesFromElement(root, entityIds, fieldValues, collectIds, depth: 0);
+            }
+            catch (JsonException ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[CombinatorialFlowMatrixRunner] Skipping non-JSON payload while collecting persona known values: {Message}",
+                    ex.Message);
+            }
+        }
+
+        private static void CollectKnownValuesFromElement(
+            JsonElement element,
+            HashSet<string> entityIds,
+            HashSet<string> fieldValues,
+            bool collectIds,
+            int depth)
+        {
+            if (depth > 5)
+            {
+                return;
+            }
+
+            switch (element.ValueKind)
+            {
+                case JsonValueKind.Array:
+                {
+                    foreach (JsonElement item in element.EnumerateArray())
+                    {
+                        CollectKnownValuesFromElement(item, entityIds, fieldValues, collectIds, depth + 1);
+                    }
+
+                    break;
+                }
+                case JsonValueKind.Object:
+                {
+                    foreach (JsonProperty prop in element.EnumerateObject())
+                    {
+                        if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                        {
+                            CollectKnownValuesFromElement(prop.Value, entityIds, fieldValues, collectIds, depth + 1);
+                            continue;
+                        }
+
+                        if (prop.Value.ValueKind != JsonValueKind.String)
+                        {
+                            continue;
+                        }
+
+                        string? val = prop.Value.GetString()?.Trim();
+                        if (string.IsNullOrWhiteSpace(val) || val.Length < 3)
+                        {
+                            continue;
+                        }
+
+                        string normProp = NormalizeFieldIdentifier(prop.Name);
+                        if (collectIds
+                            && (string.Equals(normProp, "id", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(normProp, "entityid", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(normProp, "recordid", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            entityIds.Add(val);
+                        }
+
+                        if (!IsAuditOrConcurrencyColumn(prop.Name)
+                            && !string.Equals(val, "true", StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(val, "false", StringComparison.OrdinalIgnoreCase))
+                        {
+                            fieldValues.Add(val);
+                        }
+                    }
+
+                    break;
+                }
+            }
+        }
+
         public bool TryGetOwnerControlResult(string cacheKey, out bool succeeded)
         {
             lock (_ownerControlLock)
@@ -16502,6 +18096,17 @@ public sealed class CombinatorialFlowMatrixRunner(
             _ = url;
         }
 
+        public void RemoveBaseline403(SecurityPersonaDescriptor persona, string endpointId)
+        {
+            _baseline403Keys.Remove($"{persona}|{endpointId}");
+        }
+
+        public void ClearBaseline403ForPersona(SecurityPersonaDescriptor persona)
+        {
+            string prefix = $"{persona}|";
+            _baseline403Keys.RemoveWhere(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+        }
+
         public bool WasBaseline403(SecurityPersonaDescriptor persona, string endpointId)
             => _baseline403Keys.Contains($"{persona}|{endpointId}");
 
@@ -16527,6 +18132,20 @@ public sealed class CombinatorialFlowMatrixRunner(
             string effectiveOutcome = outcome;
             string effectiveReason = reason;
             string effectiveDetails = details;
+
+            // W2 Hard Safety Net: Transient rejections (408/429/502/503/504/0) MUST NEVER be recorded as Pass.
+            if (string.Equals(effectiveOutcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                && FlowDataStateOracle.IsTransientRejectionStatus(statusCode))
+            {
+                effectiveOutcome = "NotEvaluated";
+                effectiveReason = "TransientRejection";
+                if (!effectiveDetails.Contains("ObservedStatus=", StringComparison.OrdinalIgnoreCase))
+                {
+                    effectiveDetails = string.IsNullOrWhiteSpace(effectiveDetails)
+                        ? $"ObservedStatus={statusCode}"
+                        : $"{effectiveDetails}; ObservedStatus={statusCode}";
+                }
+            }
 
             // Y6 + Z1: Never stamp Pass for a non-operational or capability-unproven attacker persona (do NOT mask real Fail!).
             if (IsAttackerPersona(persona) && !IsPersonaOperational(persona))
