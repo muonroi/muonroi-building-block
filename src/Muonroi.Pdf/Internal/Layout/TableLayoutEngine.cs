@@ -13,12 +13,17 @@ internal sealed class TableLayoutEngine
         _inlineEngine = inlineEngine;
     }
 
-    public float Layout(TableBox table, LayoutContext context, List<PositionedElement> output, int pageIndex)
+    public float Layout(TableBox table, LayoutContext context, List<PositionedElement> output, int pageIndex) =>
+        Layout(table, context, output, pageIndex, out _);
+
+    internal float Layout(TableBox table, LayoutContext context, List<PositionedElement> output, int pageIndex,
+        out float usedWidth)
     {
         // CSS 2.1 §10.2: a percentage width resolves against the containing block.
         float tableWidth = TryParsePercent(table.WidthRaw, out float tablePct)
             ? context.AvailableWidth * tablePct / 100f
             : table.Width > 0f ? table.Width : context.AvailableWidth;
+        usedWidth = tableWidth;
         float borderSpacing = table.BorderSpacing;
         if (string.Equals(table.BorderCollapse, "collapse", StringComparison.OrdinalIgnoreCase))
             borderSpacing = 0f;
@@ -28,22 +33,25 @@ internal sealed class TableLayoutEngine
         float tableX = (context.ContentOriginX > 0f ? context.ContentOriginX : context.PageMarginLeftPt)
             + table.MarginLeft;
 
-        var rows = CollectRows(table, out int headerRowCount, out var rowBoxes);
+        var rows = CollectRows(table, out int headerRowCount, out var rowBoxes, out var absoluteCells);
         if (rows.Count == 0) return 0f;
 
         int columnCount = ComputeColumnCount(rows);
-        if (columnCount == 0) return 0f;
 
         // Assign column indices before computing widths (width calc needs ColumnIndex for spanning).
         AssignColumnIndices(rows, columnCount);
 
-        float[] colWidths = string.Equals(table.TableLayout, "fixed", StringComparison.OrdinalIgnoreCase)
+        bool fixedLayout = string.Equals(table.TableLayout, "fixed", StringComparison.OrdinalIgnoreCase);
+        float[] colWidths = fixedLayout
             ? ComputeFixedColumnWidths(rows, columnCount, tableWidth, borderSpacing)
             : ComputeAutoColumnWidths(rows, columnCount, tableWidth, borderSpacing, context.TextMetrics);
 
+        if (!fixedLayout && columnCount > 0)
+            usedWidth = MathF.Max(tableWidth, colWidths.Sum() + borderSpacing * (columnCount + 1));
+
         // Absolute X start of each column.
         float[] colX = new float[columnCount];
-        colX[0] = tableX + borderSpacing;
+        if (columnCount > 0) colX[0] = tableX + borderSpacing;
         for (int c = 1; c < columnCount; c++)
             colX[c] = colX[c - 1] + colWidths[c - 1] + borderSpacing;
 
@@ -104,40 +112,11 @@ internal sealed class TableLayoutEngine
                 float cellWidth = CellWidth(cell.ColumnIndex, cell.Colspan, colWidths, borderSpacing);
                 float cellY = rowY[r];
 
-                float contentHeight = MeasureCell(cell, cellWidth, context);
-                float vAlignOffset = cell.VerticalAlign switch
-                {
-                    "middle" => MathF.Max(0f, (cellHeight - contentHeight) / 2f),
-                    "bottom" => MathF.Max(0f, cellHeight - contentHeight - cell.PaddingBottom),
-                    _ => 0f  // "top" is default
-                };
-                float cellContentOriginX = cellX + cell.PaddingLeft + cell.BorderLeft;
-                var cellCtx = CellContext(context, cellWidth, cellY + cell.PaddingTop + vAlignOffset,
-                    cell: cell, cellOriginX: cellContentOriginX, cellHeight: cellHeight,
-                    shareRepeatLists: true);
-                var cellOut = new List<PositionedElement>();
-                var savedWidthRaw = cell.WidthRaw;
-                float savedWidth = cell.Width;
-                cell.Width = cellWidth;
-                cell.WidthRaw = null;
-                _blockEngine.Layout(cell, cellCtx, cellOut, pageIndex);
-                // Restore the author width: a nested table is laid out again on every measuring
-                // pass of its ancestors and must size its columns from CSS, not the last pass.
-                cell.WidthRaw = savedWidthRaw;
-                cell.Width = savedWidth;
-
-                var cellElement = new PositionedElement
-                {
-                    Position = new Rect(cellX, cellY, cellWidth, cellHeight),
-                    Source = cell,
-                    PageIndex = pageIndex
-                };
-                output.Add(cellElement);
+                var cellOut = LayoutCell(cell, cellX, cellY, cellWidth, cellHeight, context, pageIndex);
                 output.AddRange(cellOut);
 
                 if (headerElements is not null && r < headerRowCount)
                 {
-                    headerElements.Add(cellElement);
                     headerElements.AddRange(cellOut);
                 }
 
@@ -145,7 +124,6 @@ internal sealed class TableLayoutEngine
                 {
                     if (!repeatRowElements.TryGetValue(r, out List<PositionedElement>? rowEls))
                         repeatRowElements[r] = rowEls = new List<PositionedElement>();
-                    rowEls.Add(cellElement);
                     rowEls.AddRange(cellOut);
                 }
             }
@@ -154,6 +132,32 @@ internal sealed class TableLayoutEngine
         float tableHeight = borderSpacing;
         foreach (float h in rowHeights)
             tableHeight += h + borderSpacing;
+
+        // Out-of-flow cells do not reserve slots or influence column/row sizing.
+        // Without a top offset the static position stays at the original row.
+        foreach (var (cell, row) in absoluteCells)
+        {
+            float left = BlockLayoutEngine.ResolvePositionOffset(cell.LeftRaw, usedWidth);
+            float right = BlockLayoutEngine.ResolvePositionOffset(cell.RightRaw, usedWidth);
+            float top = BlockLayoutEngine.ResolvePositionOffset(cell.TopRaw, tableHeight);
+            float available = usedWidth - (float.IsNaN(left) ? 0f : left) - (float.IsNaN(right) ? 0f : right);
+            float width;
+            if (TryParsePercent(cell.WidthRaw, out float pct))
+                width = usedWidth * pct / 100f + HorizontalExtras(cell);
+            else if (cell.Width > 0f)
+                width = cell.Width + HorizontalExtras(cell);
+            else if (!float.IsNaN(left) && !float.IsNaN(right))
+                width = MathF.Max(0f, available);
+            else
+            {
+                var (min, pref) = IntrinsicWidths(cell, context.TextMetrics);
+                width = Math.Clamp(available, min, pref);
+            }
+            float x = !float.IsNaN(left) ? tableX + left
+                : !float.IsNaN(right) ? tableX + usedWidth - right - width : tableX;
+            float y = float.IsNaN(top) ? rowY[row] : startY + top;
+            output.AddRange(LayoutCell(cell, x, y, width, null, context, pageIndex));
+        }
 
         if (headerElements is { Count: > 0 } && headerRowCount < rows.Count)
         {
@@ -178,6 +182,42 @@ internal sealed class TableLayoutEngine
 
         context.CurrentY = startY + tableHeight;
         return tableHeight;
+    }
+
+    private List<PositionedElement> LayoutCell(TableCellBox cell, float cellX, float cellY,
+        float cellWidth, float? rowHeight, LayoutContext context, int pageIndex)
+    {
+        float contentHeight = MeasureCell(cell, cellWidth, context);
+        float cellHeight = rowHeight ?? contentHeight;
+        float vAlignOffset = cell.VerticalAlign switch
+        {
+            "middle" => MathF.Max(0f, (cellHeight - contentHeight) / 2f),
+            "bottom" => MathF.Max(0f, cellHeight - contentHeight - cell.PaddingBottom),
+            _ => 0f  // "top" is default
+        };
+        float cellContentOriginX = cellX + cell.PaddingLeft + cell.BorderLeft;
+        var cellCtx = CellContext(context, cellWidth, cellY + cell.PaddingTop + vAlignOffset,
+            cell: cell, cellOriginX: cellContentOriginX, cellHeight: cellHeight,
+            shareRepeatLists: true);
+        var cellOut = new List<PositionedElement>
+        {
+            new PositionedElement
+            {
+                Position = new Rect(cellX, cellY, cellWidth, cellHeight),
+                Source = cell,
+                PageIndex = pageIndex
+            }
+        };
+        var savedWidthRaw = cell.WidthRaw;
+        float savedWidth = cell.Width;
+        cell.Width = cellWidth;
+        cell.WidthRaw = null;
+        _blockEngine.Layout(cell, cellCtx, cellOut, pageIndex);
+        // Restore the author width: a nested table is laid out again on every measuring
+        // pass of its ancestors and must size its columns from CSS, not the last pass.
+        cell.WidthRaw = savedWidthRaw;
+        cell.Width = savedWidth;
+        return cellOut;
     }
 
     private static string? RowAttr(TableRowBox row, string name) =>
@@ -330,7 +370,8 @@ internal sealed class TableLayoutEngine
 
     // Collect all TableRowBox children from row groups (header → body → footer).
     private static List<List<TableCellBox>> CollectRows(
-        TableBox table, out int headerRowCount, out List<TableRowBox> rowBoxes)
+        TableBox table, out int headerRowCount, out List<TableRowBox> rowBoxes,
+        out List<(TableCellBox Cell, int Row)> absoluteCells)
     {
         var headers = new List<TableRowGroupBox>();
         var bodies = new List<TableRowGroupBox>();
@@ -350,31 +391,23 @@ internal sealed class TableLayoutEngine
         headerRowCount = 0;
         var result = new List<List<TableCellBox>>();
         rowBoxes = new List<TableRowBox>();
-        foreach (var group in headers)
+        absoluteCells = new List<(TableCellBox, int)>();
+        foreach (var group in headers.Concat(bodies).Concat(footers))
         {
             foreach (var child in group.Children)
             {
                 if (child is not TableRowBox row) continue;
-                var cells = row.Children.OfType<TableCellBox>().ToList();
-                if (cells.Count > 0)
+                var cells = new List<TableCellBox>();
+                int absoluteStart = absoluteCells.Count;
+                foreach (var cell in row.Children.OfType<TableCellBox>())
                 {
-                    result.Add(cells);
-                    rowBoxes.Add(row);
-                    headerRowCount++;
+                    if (cell.Position == "absolute") absoluteCells.Add((cell, result.Count));
+                    else cells.Add(cell);
                 }
-            }
-        }
-        foreach (var group in bodies.Concat(footers))
-        {
-            foreach (var child in group.Children)
-            {
-                if (child is not TableRowBox row) continue;
-                var cells = row.Children.OfType<TableCellBox>().ToList();
-                if (cells.Count > 0)
-                {
-                    result.Add(cells);
-                    rowBoxes.Add(row);
-                }
+                if (cells.Count == 0 && absoluteCells.Count == absoluteStart) continue;
+                result.Add(cells);
+                rowBoxes.Add(row);
+                if (group.GroupType == TableRowGroupType.Header) headerRowCount++;
             }
         }
         return result;
@@ -485,6 +518,7 @@ internal sealed class TableLayoutEngine
         float[] minW = new float[columnCount];
         float[] prefW = new float[columnCount];
         bool[] pctCol = new bool[columnCount];
+        bool[] constrained = new bool[columnCount];
 
         // Step A: non-spanning cells.
         foreach (var row in rows)
@@ -502,9 +536,9 @@ internal sealed class TableLayoutEngine
             {
                 float declared = tableWidth * pct / 100f;
                 pf = MathF.Max(pf, declared);
-                mn = MathF.Max(mn, declared);
                 pctCol[c] = true;
             }
+            constrained[c] |= cell.Width > 0f || pctCol[c];
             if (mn > minW[c]) minW[c] = mn;
             if (pf > prefW[c]) prefW[c] = pf;
         }
@@ -523,19 +557,33 @@ internal sealed class TableLayoutEngine
             (float mn, float pf) = ContentWidths(cell, metrics);
 
             float sumMin = 0f, sumPref = 0f;
-            for (int c = s; c <= e; c++) { sumMin += minW[c]; sumPref += prefW[c]; }
-            sumMin += borderSpacing * (e - s);
-            sumPref += borderSpacing * (e - s);
-
-            if (mn > sumMin)
+            int autoCount = 0;
+            float autoWeight = 0f;
+            for (int c = s; c <= e; c++)
             {
-                float each = (mn - sumMin) / (e - s + 1);
-                for (int c = s; c <= e; c++) minW[c] += each;
+                sumMin += minW[c];
+                sumPref += prefW[c];
+                if (constrained[c]) continue;
+                autoCount++;
+                autoWeight += prefW[c];
             }
-            if (pf > sumPref)
+            float spacingInsideSpan = borderSpacing * (e - s);
+            sumMin += spacingInsideSpan;
+            sumPref += spacingInsideSpan;
+            if (mn <= sumMin && pf <= sumPref) continue;
+
+            // First grow minima toward the existing preferred widths. Beyond that
+            // point, distribute the excess to auto columns before declared ones.
+            float fill = sumPref > sumMin ? Math.Clamp((mn - sumMin) / (sumPref - sumMin), 0f, 1f) : 0f;
+            float weight = autoCount > 0 ? autoWeight : sumPref - spacingInsideSpan;
+            int count = autoCount > 0 ? autoCount : e - s + 1;
+            for (int c = s; c <= e; c++)
             {
-                float each = (pf - sumPref) / (e - s + 1);
-                for (int c = s; c <= e; c++) prefW[c] += each;
+                minW[c] += (prefW[c] - minW[c]) * fill;
+                if (autoCount > 0 && constrained[c]) continue;
+                float share = weight > 0f ? prefW[c] / weight : 1f / count;
+                minW[c] += MathF.Max(0f, mn - sumPref) * share;
+                prefW[c] += MathF.Max(0f, pf - sumPref) * share;
             }
         }
 
@@ -543,6 +591,8 @@ internal sealed class TableLayoutEngine
         float spacing = borderSpacing * (columnCount + 1);
         float avail = MathF.Max(0f, tableWidth - spacing);
         float totalMin = minW.Sum();
+        // The auto table expands to fit unbreakable content, even beyond its author width.
+        if (totalMin >= avail) return minW;
         float totalPref = prefW.Sum();
         float[] result = new float[columnCount];
 
@@ -569,18 +619,12 @@ internal sealed class TableLayoutEngine
             for (int c = 0; c < columnCount; c++)
                 result[c] = prefW[c] + bonus;
         }
-        else if (totalMin <= avail)
+        else
         {
             float range = totalPref - totalMin;
             float scale = range > 0f ? (avail - totalMin) / range : 1f;
             for (int c = 0; c < columnCount; c++)
                 result[c] = minW[c] + (prefW[c] - minW[c]) * scale;
-        }
-        else
-        {
-            float scale = totalMin > 0f ? avail / totalMin : 1f;
-            for (int c = 0; c < columnCount; c++)
-                result[c] = minW[c] * scale;
         }
 
         return result;
@@ -621,6 +665,7 @@ internal sealed class TableLayoutEngine
                 float rowMin = 0f, rowPref = 0f;
                 foreach (BoxNode cell in row.Children)
                 {
+                    if (cell.Position == "absolute") continue;
                     (float cMin, float cPref) = IntrinsicWidths(cell, metrics);
                     rowMin += cMin;
                     rowPref += cPref;
@@ -674,11 +719,11 @@ internal sealed class TableLayoutEngine
             if (box.MinWidth > pref) pref = box.MinWidth;
         }
 
-        // An author length width (percentages resolve later, against the table) fixes the
-        // box's contribution; content wider than it still sets the minimum.
+        // A cell's declared width guides the grid but can yield to other columns.
+        // A fixed-size child inside it still contributes its full minimum.
         if (box.Width > 0f)
         {
-            if (box.Width > min) min = box.Width;
+            if (box is not TableCellBox && box.Width > min) min = box.Width;
             pref = box is TableCellBox ? MathF.Max(min, box.Width) : box.Width;
         }
 

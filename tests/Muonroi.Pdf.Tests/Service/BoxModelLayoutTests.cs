@@ -45,7 +45,7 @@ public sealed class BoxModelLayoutTests
     }
 
     /// <summary>X of the first text run painted with fill colour <paramref name="rgb"/>.</summary>
-    private static float TextX(string content, string rgb)
+    internal static float TextX(string content, string rgb)
     {
         Match m = Regex.Match(content, Regex.Escape(rgb) + @" rg\s+1 0 0 1 ([\d.]+) ([\d.]+) Tm");
         m.Success.Should().BeTrue($"a text run filled with {rgb} must be painted");
@@ -53,7 +53,7 @@ public sealed class BoxModelLayoutTests
     }
 
     /// <summary>(x, y, w, h) of the first rectangle filled with colour <paramref name="rgb"/>.</summary>
-    private static (float X, float Y, float W, float H) FillRect(string content, string rgb)
+    internal static (float X, float Y, float W, float H) FillRect(string content, string rgb)
     {
         Match m = Regex.Match(content, Regex.Escape(rgb) + @" rg\s+([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+) re\s+f");
         m.Success.Should().BeTrue($"a rectangle filled with {rgb} must be painted");
@@ -227,7 +227,7 @@ public sealed class BoxModelLayoutTests
 
     // Inflate every FlateDecode stream and concatenate as Latin1 text. Streams that are not
     // valid zlib (raw image/font data) are not content streams and are skipped.
-    private static string InflateStreams(byte[] pdf)
+    internal static string InflateStreams(byte[] pdf)
     {
         var outText = new StringBuilder();
         string ascii = Encoding.Latin1.GetString(pdf);

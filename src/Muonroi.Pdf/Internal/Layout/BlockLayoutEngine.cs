@@ -519,7 +519,7 @@ internal sealed class BlockLayoutEngine
             case TableBox tableChild:
             {
                 float h = TableEngine != null
-                    ? TableEngine.Layout(tableChild, ctx, output, pageIndex)
+                    ? TableEngine.Layout(tableChild, ctx, output, pageIndex, out childWidth)
                     : (tableChild.Height > 0f ? tableChild.Height : 100f);
                 // Fix G2-table (phase 8.8): respect ContentOriginX for tables inside float children.
                 float tableOriginX = ctx.ContentOriginX > 0f ? ctx.ContentOriginX : ctx.PageMarginLeftPt;
@@ -601,7 +601,7 @@ internal sealed class BlockLayoutEngine
     /// Returns <see cref="float.NaN"/> when the value is null/empty (not specified).
     /// Percentage values are resolved against <paramref name="containerDimension"/>.
     /// </summary>
-    private static float ResolvePositionOffset(string? raw, float containerDimension)
+    internal static float ResolvePositionOffset(string? raw, float containerDimension)
     {
         if (string.IsNullOrWhiteSpace(raw) || raw == "auto")
             return float.NaN;
