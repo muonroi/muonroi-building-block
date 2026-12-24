@@ -74,34 +74,78 @@ public sealed class TrueTypeFontSubsetterTests
         numTables.Should().BeGreaterThan(0).And.BeLessThanOrEqualTo(50);
     }
 
+    private static Memory<byte> Table(byte[] font, string tag)
+    {
+        int count = BinaryPrimitives.ReadUInt16BigEndian(font.AsSpan(4));
+        for (int i = 0; i < count; i++)
+        {
+            var record = font.AsSpan(12 + i * 16, 16);
+            if (Encoding.ASCII.GetString(record[..4]) == tag)
+                return font.AsMemory(BinaryPrimitives.ReadInt32BigEndian(record[8..]),
+                    BinaryPrimitives.ReadInt32BigEndian(record[12..]));
+        }
+        return Memory<byte>.Empty;
+    }
+
     [Fact]
     public void MaxpNumGlyphs_UpdatedInSubset()
     {
-        ReadOnlyMemory<byte> original = GetTestFontBytes();
-        var codepoints = new HashSet<int> { (int)'A', (int)'B', (int)'C' };
+        var result = new TrueTypeFontSubsetter().Subset(GetTestFontBytes(), new HashSet<int> { 'A', 'B', 'C' });
+        var maxp = Table(result.SubsetBytes.ToArray(), "maxp");
+        BinaryPrimitives.ReadUInt16BigEndian(maxp.Span[4..]).Should().Be(4);
+    }
 
-        var subsetter = new TrueTypeFontSubsetter();
-        FontSubsetResult subsetResult = subsetter.Subset(original, codepoints);
-        ReadOnlyMemory<byte> subset = subsetResult.SubsetBytes;
+    [Fact]
+    public void Subset_HorizontalMetricsMatchSubsetGlyphCount()
+    {
+        var result = new TrueTypeFontSubsetter().Subset(GetTestFontBytes(), new HashSet<int> { 'A', 'B', 0x1EC7 });
+        byte[] subset = result.SubsetBytes.ToArray();
+        int metrics = BinaryPrimitives.ReadUInt16BigEndian(Table(subset, "hhea").Span[34..]);
+        metrics.Should().Be(result.SortedGids.Count);
+        Table(subset, "hmtx").Length.Should().Be(metrics * 4);
+    }
 
-        // Find maxp table in output
-        ushort numTables = BinaryPrimitives.ReadUInt16BigEndian(subset.Span.Slice(4, 2));
-        int maxpOffset = -1;
-        for (int i = 0; i < numTables; i++)
-        {
-            int recOff = 12 + i * 16;
-            string tag = System.Text.Encoding.ASCII.GetString(subset.Span.Slice(recOff, 4));
-            if (tag == "maxp")
-            {
-                maxpOffset = (int)BinaryPrimitives.ReadUInt32BigEndian(subset.Span.Slice(recOff + 8, 4));
-                break;
-            }
-        }
+    [Theory]
+    [InlineData(0)]
+    [InlineData(65535)]
+    public void Subset_InvalidMetricCountReportsFontFormat(int count)
+    {
+        byte[] font = GetTestFontBytes().ToArray();
+        BinaryPrimitives.WriteUInt16BigEndian(Table(font, "hhea").Span[34..], (ushort)count);
+        Action subset = () => new TrueTypeFontSubsetter().Subset(font, new HashSet<int> { 'A' });
+        subset.Should().Throw<PdfFormatException>().Which.RuleId.Should().Be("FONT-FORMAT");
+    }
 
-        maxpOffset.Should().BeGreaterThan(0, because: "maxp table must exist in subset");
-        ushort numGlyphs = BinaryPrimitives.ReadUInt16BigEndian(subset.Span.Slice(maxpOffset + 4, 2));
-        numGlyphs.Should().BeGreaterThan(0).And.BeLessThan(100,
-            because: "subset has .notdef + ~3 glyphs, far fewer than Noto Sans ~2400+");
+    [Fact]
+    public void Subset_SharedAdvanceRetainsEachGlyphBearing()
+    {
+        byte[] font = GetTestFontBytes().ToArray();
+        // One full metric followed by a signed left-side bearing for each remaining glyph.
+        BinaryPrimitives.WriteUInt16BigEndian(Table(font, "hhea").Span[34..], 1);
+        var metrics = Table(font, "hmtx").Span;
+        BinaryPrimitives.WriteUInt16BigEndian(metrics, 650);
+        BinaryPrimitives.WriteInt16BigEndian(metrics[2..], 6);
+        metrics[4..].Fill(0xff);
+        var result = new TrueTypeFontSubsetter().Subset(font, new HashSet<int> { 'A' });
+        var subset = Table(result.SubsetBytes.ToArray(), "hmtx").Span;
+        BinaryPrimitives.ReadUInt16BigEndian(subset[4..]).Should().Be(650);
+        BinaryPrimitives.ReadInt16BigEndian(subset[6..]).Should().Be(-1);
+    }
+
+    [Fact]
+    public async Task Subset_DropsOriginalGlyphNamesAndKerningPairs()
+    {
+        var resolver = new Muonroi.Pdf.Fonts.Liberation.LiberationFontResolver();
+        var original = await resolver.ResolveAsync(new FontRequest("Arial"));
+        byte[] font = original.GetValueOrDefault().ToArray();
+        Table(font, "kern").Length.Should().BePositive();
+        var result = new TrueTypeFontSubsetter().Subset(font, new HashSet<int> { 'A', 'V' });
+        byte[] subset = result.SubsetBytes.ToArray();
+        var post = Table(subset, "post");
+        post.Length.Should().Be(32);
+        BinaryPrimitives.ReadUInt32BigEndian(post.Span).Should().Be(0x00030000u);
+        post.Span[4..].SequenceEqual(Table(font, "post").Span[4..32]).Should().BeTrue();
+        Table(subset, "kern").IsEmpty.Should().BeTrue();
     }
 
     [Fact]

@@ -41,5 +41,66 @@ internal sealed class LayoutContext
     /// Lifecycle: cleared when entering a BFC root (same reset point as the four old cursor fields).
     /// Per-phase scope: single BFC per RunLayout call — nested BFC stacks deferred to Phase 8.9.
     /// </summary>
-    public List<FloatExclusion> Exclusions { get; set; } = new();
+    private List<FloatExclusion>? _exclusions;
+    public List<FloatExclusion> Exclusions
+    {
+        get => _exclusions ??= new();
+        set => _exclusions = value;
+    }
+
+    /// <summary>
+    /// Multi-page table header groups (<c>&lt;thead&gt;</c>) recorded during table layout so
+    /// <see cref="PaginationEngine"/> can repeat headers at the top of continuation pages.
+    /// </summary>
+    private List<TableHeaderRepeatGroup>? _tableHeaders;
+    public List<TableHeaderRepeatGroup> TableHeaders
+    {
+        get => _tableHeaders ??= new();
+        set => _tableHeaders = value;
+    }
+
+    /// <summary>
+    /// Repeatable group-header row bands (<c>data-mr-repeat-group</c> rows, e.g.
+    /// nested report group headers) recorded during table layout so
+    /// <see cref="PaginationEngine"/> can re-stamp the active headers under the
+    /// column header on continuation pages.
+    /// </summary>
+    private List<RepeatRowBand>? _repeatRows;
+    public List<RepeatRowBand> RepeatRows
+    {
+        get => _repeatRows ??= new();
+        set => _repeatRows = value;
+    }
+}
+
+internal sealed class TableHeaderRepeatGroup
+{
+    public float TableStartY { get; init; }
+    public float TableEndY { get; init; }
+    public float HeaderStartY { get; init; }
+    public float HeaderHeight { get; init; }
+    public required List<PositionedElement> HeaderElements { get; init; }
+}
+
+/// <summary>
+/// One repeatable group-header row: active from its own Y until
+/// <see cref="ActiveUntilY"/> (the subtotal row that closes the group,
+/// inclusive, or the next header of the same/shallower level / table end,
+/// exclusive). While active, a page starting inside the group re-stamps this
+/// row under the repeating column header.
+/// </summary>
+internal sealed class RepeatRowBand
+{
+    public int Level { get; init; }
+    public float StartY { get; init; }
+    public float Height { get; init; }
+    public float ActiveUntilY { get; set; }
+    public bool ActiveUntilInclusive { get; set; }
+    public required List<PositionedElement> Elements { get; init; }
+
+    public bool IsActiveAt(float bodyStartY) =>
+        StartY < bodyStartY - 0.5f &&
+        (ActiveUntilInclusive
+            ? bodyStartY <= ActiveUntilY + 0.5f
+            : bodyStartY < ActiveUntilY - 0.5f);
 }

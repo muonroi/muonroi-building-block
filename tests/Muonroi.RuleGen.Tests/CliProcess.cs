@@ -59,7 +59,13 @@ internal static class CliProcess
         await BuildGate.WaitAsync();
         try
         {
-            string toolDll = Path.Combine(repoRoot, "tools", "Muonroi.RuleGen", "bin", "Debug", "net8.0", "Muonroi.RuleGen.dll");
+            string configuration =
+#if DEBUG
+                "Debug";
+#else
+                "Release";
+#endif
+            string toolDll = Path.Combine(repoRoot, "tools", "Muonroi.RuleGen", "bin", configuration, "net8.0", "Muonroi.RuleGen.dll");
 
             // The outer `dotnet test` build always produces this DLL (the test project has a
             // ProjectReference to the tool), so when it already exists we MUST NOT shell out to

@@ -1,0 +1,17 @@
+engine,pages,trials,status,medianRenderMs,medianCpuMs,peakMiB,pdfBytes,htmlBytes
+Muonroi.Pdf,5,5,ok,3.6377,0.0,61.7188,15469.0,1721.0
+Muonroi.Pdf,30,5,ok,25.7455,20.0,65.0,36698.0,9346.0
+Muonroi.Pdf,300,5,ok,293.946,320.0,95.6914,260332.0,91696.0
+Muonroi.Pdf,1000,5,ok,1142.9439,1660.0,150.8359,836451.0,305196.0
+Muonroi.Pdf,1001,1,PAGE-MAX-PAGES,,,,,
+Muonroi.Pdf,3000,1,limit.max-element-count,,,,,
+Muonroi.Pdf,5000,1,limit.max-element-count,,,,,
+Muonroi.Pdf,10000,1,limit.max-element-count,,,,,
+DinkToPdf,5,5,ok,13.2439,10.0,58.5938,18561.0,1721.0
+DinkToPdf,30,5,ok,38.2598,40.0,59.375,57463.0,9346.0
+DinkToPdf,300,5,ok,307.4068,330.0,68.9062,473914.0,91696.0
+DinkToPdf,1000,5,ok,1079.331,1090.0,91.5625,1560595.0,305196.0
+DinkToPdf,1001,1,ok,1246.227,1270.0,91.0938,1562145.0,305501.0
+DinkToPdf,3000,1,ok,4531.443,4540.0,156.875,4708792.0,915196.0
+DinkToPdf,5000,1,ok,10757.224,10780.0,222.1875,7863186.0,1525196.0
+DinkToPdf,10000,1,ok,46557.287,46590.0,380.9375,15751285.0,3050196.0

@@ -1,39 +1,26 @@
 namespace Muonroi.Tenancy.SiteProfile.Web;
 
 /// <summary>
-/// Marker interface for read-only (read-replica) Dapper operations.
-/// Extends <see cref="IDapper"/> — concrete implementations add this to signal read-only intent.
-///
-/// Usage in site profile registration:
-/// <code>
-/// services.AddKeyedScoped&lt;IDapperRead, MySiteDapperRead&gt;("SITE_CODE");
-/// </code>
-/// </summary>
-public interface IDapperRead : IDapper
-{
-}
-
-/// <summary>
-/// Extension methods for registering per-site Dapper infrastructure.
-/// Mirrors <see cref="SiteProfileDbContextExtensions.AddSiteDbInfrastructure"/> for Dapper consumers.
+/// Extension methods for registering per-site raw SQL / Dapper infrastructure.
+/// Mirrors <see cref="SiteProfileDbContextExtensions.AddSiteDbInfrastructure"/> for SQL executor consumers.
 /// </summary>
 public static class SiteProfileDapperExtensions
 {
     /// <summary>
-    /// One-call setup for per-site Dapper data access infrastructure.
+    /// One-call setup for per-site SQL data access infrastructure.
     ///
     /// Registers:
     /// <list type="bullet">
-    ///   <item>A scoped <see cref="IConnectionStringProvider"/> — resolves write and read connection strings
-    ///     per-request from the current site context, used by <c>BaseDapper&lt;T&gt;</c> implementations.</item>
-    ///   <item>A scoped <see cref="IDapper"/> — resolved per-request via <see cref="ISiteProfileResolver"/>
+    ///   <item>A scoped <see cref="ISiteConnectionStringProvider"/> — resolves write and read connection strings
+    ///     per-request from the current site context, used by site SQL executor implementations.</item>
+    ///   <item>A scoped <see cref="ISiteSqlExecutor"/> — resolved per-request via <see cref="ISiteProfileResolver"/>
     ///     from keyed registrations. Each site profile must register:
-    ///     <c>services.AddKeyedScoped&lt;IDapper, TImpl&gt;("SITE_CODE")</c></item>
-    ///   <item>A scoped <see cref="IDapperRead"/> — resolved per-request via <see cref="ISiteProfileResolver"/>
-    ///     from keyed registrations. Falls back to the write <see cref="IDapper"/> if it implements
-    ///     <see cref="IDapperRead"/> (common pattern: read impl also registers the write key).
+    ///     <c>services.AddKeyedScoped&lt;ISiteSqlExecutor, TImpl&gt;("SITE_CODE")</c></item>
+    ///   <item>A scoped <see cref="ISiteSqlReadExecutor"/> — resolved per-request via <see cref="ISiteProfileResolver"/>
+    ///     from keyed registrations. Falls back to the write <see cref="ISiteSqlExecutor"/> if it implements
+    ///     <see cref="ISiteSqlReadExecutor"/> (common pattern: read impl also registers the write key).
     ///     Each site profile may register:
-    ///     <c>services.AddKeyedScoped&lt;IDapperRead, TReadImpl&gt;("SITE_CODE")</c></item>
+    ///     <c>services.AddKeyedScoped&lt;ISiteSqlReadExecutor, TReadImpl&gt;("SITE_CODE")</c></item>
     /// </list>
     ///
     /// Call this ONCE in Program.cs after <c>AddMultiSiteProfiles()</c>.
@@ -50,11 +37,11 @@ public static class SiteProfileDapperExtensions
     /// });
     ///
     /// // In each ISiteProfile.RegisterServices():
-    /// services.AddKeyedScoped&lt;IDapper, MySiteDapper&gt;("SITE_CODE");
-    /// services.AddKeyedScoped&lt;IDapperRead, MySiteDapperRead&gt;("SITE_CODE");
+    /// services.AddKeyedScoped&lt;ISiteSqlExecutor, MySiteSqlExecutor&gt;("SITE_CODE");
+    /// services.AddKeyedScoped&lt;ISiteSqlReadExecutor, MySiteSqlReadExecutor&gt;("SITE_CODE");
     ///
     /// // Repository constructor — site-aware, no manual SiteId needed:
-    /// public MyRepo(IDapper dapper, IDapperRead dapperRead) { ... }
+    /// public MyRepo(ISiteSqlExecutor sqlExecutor, ISiteSqlReadExecutor sqlReadExecutor) { ... }
     /// </code>
     /// </example>
     /// <seealso cref="AddSiteSqlBuilder"/>
@@ -69,60 +56,57 @@ public static class SiteProfileDapperExtensions
         if (options.WriteConnectionString is null)
             return MGuard.Fail<IServiceCollection>("SiteDapperInfrastructureOptions.WriteConnectionString resolver is required.");
 
-        // Store options as singleton for downstream use by IConnectionStringProvider
+        // Store options as singleton for downstream use by ISiteConnectionStringProvider
         services.AddSingleton(options);
 
-        // Register IConnectionStringProvider as scoped — resolves per-site connection strings.
-        // BaseDapper<T> implementations call sp.GetRequiredService<IConnectionStringProvider>()
-        // to build the IDbConnection. This overrides the singleton DefaultConnectionStringProvider
-        // registered by AddDapper<T>() — call AddSiteDapperInfrastructure() AFTER AddDapper<T>().
-        services.AddScoped<IConnectionStringProvider>(sp =>
+        // Register ISiteConnectionStringProvider as scoped — resolves per-site connection strings.
+        services.AddScoped<ISiteConnectionStringProvider>(sp =>
         {
             var opts = sp.GetRequiredService<SiteDapperInfrastructureOptions>();
-            return new SiteDapperConnectionStringProvider(opts, sp);
+            return new SiteConnectionStringProvider(opts, sp);
         });
 
-        // Register IDapper (write) as scoped — resolved by site key from ISiteProfileResolver.
+        // Register ISiteSqlExecutor (write) as scoped — resolved by site key from ISiteProfileResolver.
         // Each ISiteProfile.RegisterServices() must register:
-        //   services.AddKeyedScoped<IDapper, TImpl>("SITE_CODE")
+        //   services.AddKeyedScoped<ISiteSqlExecutor, TImpl>("SITE_CODE")
         services.AddScoped(sp =>
         {
             string siteId = SiteProfileScope.CurrentProfile?.SiteId
                 ?? sp.GetRequiredService<ISiteProfileResolver>().Current.SiteId;
 
-            return sp.GetKeyedService<IDapper>(siteId)
-                ?? sp.GetKeyedService<IDapper>("default")
-                ?? MGuard.Fail<IDapper>(
-                    $"No keyed IDapper registered for site '{siteId}' or 'default'. " +
+            return sp.GetKeyedService<ISiteSqlExecutor>(siteId)
+                ?? sp.GetKeyedService<ISiteSqlExecutor>("default")
+                ?? MGuard.Fail<ISiteSqlExecutor>(
+                    $"No keyed ISiteSqlExecutor registered for site '{siteId}' or 'default'. " +
                     $"Ensure ISiteProfile.RegisterServices() calls: " +
-                    $"services.AddKeyedScoped<IDapper, TImpl>(\"{siteId}\")");
+                    $"services.AddKeyedScoped<ISiteSqlExecutor, TImpl>(\"{siteId}\")");
         });
 
-        // Register IDapperRead (read replica) as scoped — resolved by site key from ISiteProfileResolver.
-        // Falls back to the write IDapper if it also implements IDapperRead,
-        // or throws if neither keyed IDapperRead nor a compatible IDapper is available.
+        // Register ISiteSqlReadExecutor (read replica) as scoped — resolved by site key from ISiteProfileResolver.
+        // Falls back to the write ISiteSqlExecutor if it also implements ISiteSqlReadExecutor,
+        // or throws if neither keyed ISiteSqlReadExecutor nor a compatible ISiteSqlExecutor is available.
         services.AddScoped(sp =>
         {
             string siteId = SiteProfileScope.CurrentProfile?.SiteId
                 ?? sp.GetRequiredService<ISiteProfileResolver>().Current.SiteId;
 
-            // Try keyed IDapperRead first (dedicated read replica)
-            var dapperRead = sp.GetKeyedService<IDapperRead>(siteId)
-                ?? sp.GetKeyedService<IDapperRead>("default");
+            // Try keyed ISiteSqlReadExecutor first (dedicated read replica)
+            var sqlReadExecutor = sp.GetKeyedService<ISiteSqlReadExecutor>(siteId)
+                ?? sp.GetKeyedService<ISiteSqlReadExecutor>("default");
 
-            if (dapperRead is not null) return dapperRead;
+            if (sqlReadExecutor is not null) return sqlReadExecutor;
 
-            // Fall back: check if the write IDapper also implements IDapperRead
-            var writeDapper = sp.GetKeyedService<IDapper>(siteId)
-                ?? sp.GetKeyedService<IDapper>("default");
+            // Fall back: check if the write ISiteSqlExecutor also implements ISiteSqlReadExecutor
+            var writeExecutor = sp.GetKeyedService<ISiteSqlExecutor>(siteId)
+                ?? sp.GetKeyedService<ISiteSqlExecutor>("default");
 
-            if (writeDapper is IDapperRead readCapable) return readCapable;
+            if (writeExecutor is ISiteSqlReadExecutor readCapable) return readCapable;
 
-            return MGuard.Fail<IDapperRead>(
-                $"No keyed IDapperRead registered for site '{siteId}' or 'default'. " +
+            return MGuard.Fail<ISiteSqlReadExecutor>(
+                $"No keyed ISiteSqlReadExecutor registered for site '{siteId}' or 'default'. " +
                 $"Either register a dedicated read replica: " +
-                $"services.AddKeyedScoped<IDapperRead, TReadImpl>(\"{siteId}\"), " +
-                $"or make your IDapper implementation also implement IDapperRead.");
+                $"services.AddKeyedScoped<ISiteSqlReadExecutor, TReadImpl>(\"{siteId}\"), " +
+                $"or make your ISiteSqlExecutor implementation also implement ISiteSqlReadExecutor.");
         });
 
         // Store optional ConnectionStringTransform as keyed singleton for downstream use
@@ -176,12 +160,12 @@ public static class SiteProfileDapperExtensions
     // -----------------------------------------------------------------------
 
     /// <summary>
-    /// Scoped IConnectionStringProvider that delegates to consumer-provided resolvers.
+    /// Scoped <see cref="ISiteConnectionStringProvider"/> that delegates to consumer-provided resolvers.
     /// Distinguishes write vs read requests via the connectionName and readOnly flag.
     /// </summary>
-    private sealed class SiteDapperConnectionStringProvider(
+    private sealed class SiteConnectionStringProvider(
         SiteDapperInfrastructureOptions options,
-        IServiceProvider sp) : IConnectionStringProvider
+        IServiceProvider sp) : ISiteConnectionStringProvider
     {
         public string GetConnectionString(string connectionName, bool enableMasterSlave = false, bool readOnly = false)
         {

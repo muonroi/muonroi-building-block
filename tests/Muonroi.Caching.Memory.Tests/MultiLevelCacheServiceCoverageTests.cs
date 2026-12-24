@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using Muonroi.Core.Abstractions.Context;
 using Muonroi.Governance.License;
@@ -7,7 +8,7 @@ namespace Muonroi.Caching.Memory.Tests;
 
 public class MultiLevelCacheServiceCoverageTests
 {
-    private static ActivityListener CreateTelemetryListener(List<Activity> captured)
+    private static ActivityListener CreateTelemetryListener(ConcurrentBag<Activity> captured)
     {
         ActivityListener listener = new()
         {
@@ -467,7 +468,7 @@ public class MultiLevelCacheServiceCoverageTests
     public async Task AllOperations_WithActivityListener_AndTenant_RecordTagsAndKeyHash()
     {
         string? originalTenant = TenantContext.CurrentTenantId;
-        List<Activity> activities = [];
+        ConcurrentBag<Activity> activities = [];
         using ActivityListener listener = CreateTelemetryListener(activities);
         try
         {
@@ -499,7 +500,7 @@ public class MultiLevelCacheServiceCoverageTests
     public async Task AllOperations_WithActivityListener_AndNoTenant_RecordEmptyTenantTag()
     {
         string? originalTenant = TenantContext.CurrentTenantId;
-        List<Activity> activities = [];
+        ConcurrentBag<Activity> activities = [];
         using ActivityListener listener = CreateTelemetryListener(activities);
         try
         {
@@ -528,7 +529,7 @@ public class MultiLevelCacheServiceCoverageTests
     public async Task AllOperations_WithActivityListener_OnException_SetErrorActivityStatus()
     {
         string? originalTenant = TenantContext.CurrentTenantId;
-        List<Activity> activities = [];
+        ConcurrentBag<Activity> activities = [];
         using ActivityListener listener = CreateTelemetryListener(activities);
         try
         {

@@ -756,11 +756,12 @@ public class PermissionService<TPermission, TDbContext>(
 
         // Check email uniqueness if email is being changed
         if (!string.IsNullOrWhiteSpace(request.Email) &&
-            !string.Equals(user.EmailAddress, request.Email, StringComparison.OrdinalIgnoreCase))
+            !string.Equals(user.EmailAddress, request.Email.Trim(), StringComparison.OrdinalIgnoreCase))
         {
+            string normalizedEmail = request.Email.Trim().ToUpperInvariant();
             bool emailExists = await dbContext.Set<MUser>()
                 .AsNoTracking()
-                .AnyAsync(x => x.NormalizedEmailAddress.Equals(request.Email, StringComparison.InvariantCultureIgnoreCase)
+                .AnyAsync(x => x.NormalizedEmailAddress == normalizedEmail
                                && x.EntityId != userGuid
                                && !x.IsDeleted, cancellationToken);
 
@@ -771,10 +772,12 @@ public class PermissionService<TPermission, TDbContext>(
             }
         }
 
-        // Update user properties
+        // Update user properties (MUser.EmailAddress setter also updates NormalizedEmailAddress)
         user.Name = request.Name;
         user.Surname = request.Surname;
-        user.EmailAddress = request.Email;
+        user.EmailAddress = !string.IsNullOrWhiteSpace(request.Email)
+            ? request.Email.Trim()
+            : request.Email;
         user.PhoneNumber = request.PhoneNumber;
 
         // Set audit trail

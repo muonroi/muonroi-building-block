@@ -32,6 +32,53 @@ var result = await testContext.ExecuteAsync(new OrderContext { Total = 1500 });
 result.FactBag.ShouldHaveFact<bool>("RequiresManagerApproval").Which.Should().BeTrue();
 ```
 
+## Golden-set regression
+
+Capture a baseline of representative cases once, commit the JSON next to the
+rules, and replay it in CI. Any case whose result or amount changed is
+reported by name with the numeric delta.
+
+```csharp
+using Muonroi.RuleEngine.Testing.Golden;
+
+// 1. Capture the baseline (once, or deliberately after an intended change).
+GoldenSet baseline = await GoldenSetRunner.CaptureAsync(
+    "pricing",
+    [
+        new GoldenCase { Name = "vip-large", Inputs = new() { ["subtotal"] = 2_000_000m, ["tier"] = "VIP" } },
+        new GoldenCase { Name = "regular-small", Inputs = new() { ["subtotal"] = 200_000m, ["tier"] = "REGULAR" } }
+    ],
+    execute: (goldenCase, ct) => RunPricingAsync(goldenCase.Inputs, ct),
+    version: "1");
+await baseline.SaveAsync("golden/pricing.json");
+
+// 2. Replay in tests/CI and gate on the report.
+GoldenSet loaded = await GoldenSet.LoadAsync("golden/pricing.json");
+GoldenRunReport report = await GoldenSetRunner.RunAsync(
+    loaded, (goldenCase, ct) => RunPricingAsync(goldenCase.Inputs, ct));
+report.EnsurePassed(); // throws GoldenRegressionException listing changed cases + amount deltas
+```
+
+Sample baseline file (`golden/pricing.json`):
+
+```json
+{
+  "name": "pricing",
+  "version": "1",
+  "cases": [
+    {
+      "name": "vip-large",
+      "inputs": { "subtotal": 2000000, "tier": "VIP" },
+      "expectedOutputs": { "discount": 300000, "total": 1700000, "tier": "VIP" }
+    }
+  ]
+}
+```
+
+Numeric outputs compare exactly by default; pass
+`new GoldenRunOptions { NumericTolerance = 0.01m }` only when a deliberate
+rounding tolerance is acceptable.
+
 ## Ecosystem Combinations
 
 ### + RuleEngine.Core → Reliable Rule Logic

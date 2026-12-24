@@ -1,4 +1,9 @@
+using System.Reflection.Emit;
+using Microsoft.AspNetCore.Mvc.Filters;
+using Muonroi.SecurityTesting.Hosting;
 using Muonroi.SecurityTesting.Internal;
+using Muonroi.SecurityTesting.Options;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Scanner;
 
@@ -7,8 +12,153 @@ namespace Muonroi.SecurityTesting.Scanner;
 /// Validation &amp; Storage, and RuleFlow &amp; Sinks) plus host runtime security posture from an application
 /// <see cref="IServiceProvider"/>.
 /// </summary>
+[SuppressMessage(
+    "Muonroi.CodeStandards",
+    "MSTD0001",
+    Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
+[SuppressMessage(
+    "Muonroi.CodeStandards",
+    "MSTD0003",
+    Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 {
+    private static readonly Regex FeelComparisonRegex = new(
+        @"input\.(\w+(?:\.\w+)*)\s*(>=|<=|>|<|=)\s*(\d+(?:\.\d+)?)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex FeelBetweenRegex = new(
+        @"input\.(\w+(?:\.\w+)*)\s+between\s+(\d+(?:\.\d+)?)\s+and\s+(\d+(?:\.\d+)?)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ConnectionStringPasswordRegex = new(
+        @"(?:^|;)\s*(?:Password|Pwd)\s*=\s*([^;]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex CommentedJsonKeyValueRegex = new(
+        @"""([^""\\]{1,128})""\s*:\s*""((?:[^""\\]|\\.)*)""",
+        RegexOptions.Compiled);
+
+    private static readonly string[] IgnoredConfigFileNameTokens =
+    [
+        "development",
+        "local",
+        "test",
+        "sample",
+        "example",
+        "template"
+    ];
+
+    private static readonly string[] IgnoredKeyFileNameTokens =
+    [
+        "public",
+        "pub",
+        "cert",
+        "test",
+        "sample",
+        "example"
+    ];
+
+    private static readonly string[] PasswordKeyNamePatterns =
+    [
+        "Password",
+        "Passphrase"
+    ];
+
+    private static readonly string[] SecretKeyNamePatterns =
+    [
+        "SecretKey",
+        "SymmetricSecretKey",
+        "PrivateKey",
+        "ApiKey",
+        "API_KEY",
+        "AdminKey",
+        "ADMIN_API_KEY",
+        "ClientSecret",
+        "SigningKey",
+        "MasterKey",
+        "JwtSecret",
+        "AccessKey",
+        "WebhookSecret"
+    ];
+
+    private static readonly string[] SigningKeyNamePatterns =
+    [
+        "SymmetricSecretKey",
+        "JwtSecret",
+        "SigningKey",
+        "TokenSecret",
+        "JwtKey"
+    ];
+
+    private static readonly string[] BenignSecretKeyNamePatterns =
+    [
+        "PasswordHashAlgorithm",
+        "PasswordMinLength",
+        "PasswordPolicy",
+        "PasswordFormat",
+        "PasswordExpiry",
+        "PasswordExpiration",
+        "PasswordRequiredLength",
+        "ApiKeyHeader",
+        "ApiKeyName",
+        "SecretKeyName",
+        "UseSecret",
+        "EnablePassword",
+        "RequirePassword",
+        "PasswordReset",
+        "PasswordHistory"
+    ];
+
+    private static readonly string[] ExplicitPlaceholderTokens =
+    [
+        "change_me",
+        "changeme",
+        "your_",
+        "your-",
+        "replace_",
+        "replace-",
+        "replace_me",
+        "placeholder",
+        "secret-here",
+        "not-set",
+        "todo",
+        "***",
+        "<your"
+    ];
+
+    private static readonly string[] SoftPlaceholderTokens =
+    [
+        "example",
+        "sample",
+        "dummy",
+        "fake",
+        "none",
+        "null",
+        "test",
+        "eval-",
+        "dev-",
+        "local",
+        "localhost",
+        "xxx",
+        "1234",
+        "0000"
+    ];
+
+    private static readonly string[] AuthResponseTypeSuffixes =
+    [
+        "LoginResponseModel",
+        "LoginResponse",
+        "TokenResponseModel",
+        "TokenResponse",
+        "AuthResponseModel",
+        "AuthResponse",
+        "JwtResponse"
+    ];
+
+    private static readonly (OpCode[] SingleByte, OpCode[] MultiByte) IlOpCodeTables = BuildIlOpCodeTables();
+
+    private static volatile Type? _fluentValidatorOpenGenericType;
+
     private static readonly HashSet<string> PaginationParamNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "pageIndex",
@@ -42,28 +192,39 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         "Vm"
     ];
 
-    private readonly IMLog<ApiAnatomyScanner>? _injectedLogger;
+    private readonly ILogger<ApiAnatomyScanner>? _injectedLogger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ApiAnatomyScanner"/> class.
     /// </summary>
-    /// <param name="logger">Optional Muonroi structured logger.</param>
-    public ApiAnatomyScanner(IMLog<ApiAnatomyScanner>? logger = null)
+    /// <param name="logger">Optional structured logger.</param>
+    public ApiAnatomyScanner(ILogger<ApiAnatomyScanner>? logger = null)
     {
         _injectedLogger = logger;
     }
 
     /// <inheritdoc />
     public MApiSecurityGraph Scan(IServiceProvider serviceProvider)
-    {
-        MGuard.NotNull(serviceProvider);
+        => Scan(serviceProvider, options: null);
 
-        IMLog<ApiAnatomyScanner> logger = _injectedLogger
-            ?? serviceProvider.GetService<IMLog<ApiAnatomyScanner>>()
-            ?? FallbackNullMLog<ApiAnatomyScanner>.Instance;
+    /// <summary>
+    /// Scans endpoint metadata, Mediator handlers, FluentValidation descriptors, EF Core models, and RuleFlows
+    /// using the supplied <paramref name="options"/> (falling back to <see cref="MuonroiSecurityTestOptions"/> in DI when <see langword="null"/>).
+    /// </summary>
+    /// <param name="serviceProvider">The root or scoped service provider of the target application host.</param>
+    /// <param name="options">Optional security test options supplying recognized custom auth attributes, filters, and global middleware flags.</param>
+    /// <returns>The populated <see cref="MApiSecurityGraph"/>.</returns>
+    public MApiSecurityGraph Scan(IServiceProvider serviceProvider, MuonroiSecurityTestOptions? options)
+    {
+        ArgumentNullException.ThrowIfNull(serviceProvider);
+
+        ILogger<ApiAnatomyScanner> logger = _injectedLogger
+            ?? serviceProvider.GetService<ILogger<ApiAnatomyScanner>>()
+            ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<ApiAnatomyScanner>.Instance;
 
         using IServiceScope scope = serviceProvider.CreateScope();
         IServiceProvider scopedProvider = scope.ServiceProvider;
+        MuonroiSecurityTestOptions? effectiveOptions = options ?? scopedProvider.GetService<MuonroiSecurityTestOptions>();
 
         IHostEnvironment? hostEnv = scopedProvider.GetService<IHostEnvironment>();
         string appName = !string.IsNullOrWhiteSpace(hostEnv?.ApplicationName)
@@ -83,7 +244,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             string rawRoute = routeEndpoint.RoutePattern.RawText ?? "/";
             string normalizedRoute = NormalizeRouteTemplate(rawRoute);
 
-            if (IsInfrastructureSwaggerRoute(normalizedRoute))
+            if (IsInfrastructureSwaggerRoute(normalizedRoute) || IsGrpcServerRoute(routeEndpoint, normalizedRoute))
             {
                 continue;
             }
@@ -103,6 +264,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                     normalizedRoute,
                     efEntities,
                     workflows,
+                    effectiveOptions,
                     logger);
                 endpointNodes.Add(node);
             }
@@ -113,7 +275,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             .ThenBy(static e => e.Transport.HttpMethod, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        logger.Info(
+        logger.LogInformation(
             "[ApiAnatomyScanner] Extracted security graph for {ApplicationName} with {EndpointCount} endpoints.",
             appName,
             orderedEndpoints.Count);
@@ -149,7 +311,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         IServiceProvider scopedProvider,
         IHostEnvironment? hostEnv,
         List<RouteEndpoint> routeEndpoints,
-        IMLog<ApiAnatomyScanner> logger)
+        ILogger<ApiAnatomyScanner> logger)
     {
         string environmentName = !string.IsNullOrWhiteSpace(hostEnv?.EnvironmentName)
             ? hostEnv.EnvironmentName
@@ -168,14 +330,576 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         }
 
         bool requireTenantClaim = DetectRequireTenantClaim(scopedProvider, configuration, logger);
+        bool hasMuonroiDiagnostics = DetectHasMuonroiDiagnostics(scopedProvider, logger);
+        (IReadOnlyList<string> exposedConfigSecrets, IReadOnlyList<string> defaultSigningKeys) =
+            DetectExposedConfigSecrets(hostEnv?.ContentRootPath, logger);
 
         return new MApiRuntimePostureMetadata
         {
             EnvironmentName = environmentName,
             SwaggerExposedPublicly = swaggerExposedPublicly,
             DeepTraceHeaderAllowedInNonDevelopment = deepTraceAllowedInNonDev,
-            RequireTenantClaimForAuthenticatedUser = requireTenantClaim
+            RequireTenantClaimForAuthenticatedUser = requireTenantClaim,
+            HasMuonroiDiagnostics = hasMuonroiDiagnostics,
+            ExposedConfigSecretLocations = exposedConfigSecrets,
+            DefaultSigningKeyConfigLocations = defaultSigningKeys
         };
+    }
+
+    private static (IReadOnlyList<string> HardcodedSecrets, IReadOnlyList<string> DefaultSigningKeys) DetectExposedConfigSecrets(
+        string? contentRootPath,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        if (string.IsNullOrWhiteSpace(contentRootPath) || !Directory.Exists(contentRootPath))
+        {
+            return ([], []);
+        }
+
+        HashSet<string> hardcodedSecretLocations = new(StringComparer.Ordinal);
+        HashSet<string> defaultSigningKeyLocations = new(StringComparer.Ordinal);
+
+        try
+        {
+            foreach (string filePath in Directory.EnumerateFiles(contentRootPath, "*.json", SearchOption.TopDirectoryOnly))
+            {
+                string fileName = Path.GetFileName(filePath);
+                if (!fileName.Contains("setting", StringComparison.OrdinalIgnoreCase)
+                    || ContainsAnyToken(fileName, IgnoredConfigFileNameTokens))
+                {
+                    continue;
+                }
+
+                ScanJsonConfigFileForSecrets(
+                    filePath,
+                    fileName,
+                    hardcodedSecretLocations,
+                    defaultSigningKeyLocations,
+                    logger);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Failed enumerating JSON settings files in content root: {Message}",
+                ex.Message);
+        }
+
+        try
+        {
+            foreach (string filePath in Directory.EnumerateFiles(contentRootPath, "*.*", SearchOption.TopDirectoryOnly))
+            {
+                string extension = Path.GetExtension(filePath);
+                if (!string.Equals(extension, ".pem", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(extension, ".key", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string fileName = Path.GetFileName(filePath);
+                if (ContainsAnyToken(fileName, IgnoredKeyFileNameTokens))
+                {
+                    continue;
+                }
+
+                ScanPrivateKeyFileHeader(filePath, fileName, hardcodedSecretLocations, logger);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Failed enumerating PEM/KEY files in content root: {Message}",
+                ex.Message);
+        }
+
+        IReadOnlyList<string> orderedHardcoded = hardcodedSecretLocations.Count == 0
+            ? []
+            : hardcodedSecretLocations
+                .OrderBy(static loc => loc, StringComparer.Ordinal)
+                .ToList();
+
+        IReadOnlyList<string> orderedDefaultSigningKeys = defaultSigningKeyLocations.Count == 0
+            ? []
+            : defaultSigningKeyLocations
+                .OrderBy(static loc => loc, StringComparer.Ordinal)
+                .ToList();
+
+        return (orderedHardcoded, orderedDefaultSigningKeys);
+    }
+
+    private static void ScanJsonConfigFileForSecrets(
+        string filePath,
+        string fileName,
+        HashSet<string> hardcodedSecretLocations,
+        HashSet<string> defaultSigningKeyLocations,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        try
+        {
+            string rawJson = File.ReadAllText(filePath);
+            if (string.IsNullOrWhiteSpace(rawJson))
+            {
+                return;
+            }
+
+            using JsonDocument document = JsonDocument.Parse(
+                rawJson,
+                new JsonDocumentOptions
+                {
+                    CommentHandling = JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true
+                });
+
+            InspectJsonElementForSecrets(
+                document.RootElement,
+                fileName,
+                currentPath: string.Empty,
+                leafPropertyName: null,
+                hardcodedSecretLocations,
+                defaultSigningKeyLocations);
+
+            ScanJsonCommentsForSecrets(rawJson, fileName, hardcodedSecretLocations);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Skipped unreadable or invalid JSON settings file '{FileName}': {Message}",
+                fileName,
+                ex.Message);
+        }
+    }
+
+    private static void ScanJsonCommentsForSecrets(
+        string rawJson,
+        string fileName,
+        HashSet<string> locations)
+    {
+        string[] lines = rawJson.Split('\n');
+        bool inBlockComment = false;
+
+        for (int lineIndex = 0; lineIndex < lines.Length; lineIndex++)
+        {
+            string line = lines[lineIndex].TrimEnd('\r');
+            string commentText = ExtractCommentTextFromJsonLine(line, ref inBlockComment);
+            if (string.IsNullOrWhiteSpace(commentText))
+            {
+                continue;
+            }
+
+            int lineNum = lineIndex + 1;
+            bool recordedConnectionString = false;
+
+            foreach (Match kvMatch in CommentedJsonKeyValueRegex.Matches(commentText))
+            {
+                string keyName = kvMatch.Groups[1].Value.Trim();
+                string rawValue = kvMatch.Groups[2].Value.Trim();
+                if (string.IsNullOrWhiteSpace(keyName) || string.IsNullOrWhiteSpace(rawValue))
+                {
+                    continue;
+                }
+
+                Match valueConnMatch = ConnectionStringPasswordRegex.Match(rawValue);
+                if (valueConnMatch.Success)
+                {
+                    string capturedPassword = valueConnMatch.Groups[1].Value.Trim().TrimEnd(',').Trim().Trim('"', '\'');
+                    if (!string.IsNullOrEmpty(capturedPassword) && !IsLikelyPlaceholderSecret(capturedPassword))
+                    {
+                        locations.Add($"{fileName}:(commented-line-{lineNum}):ConnectionString");
+                        recordedConnectionString = true;
+                        continue;
+                    }
+                }
+
+                if (!ContainsAnyToken(keyName, BenignSecretKeyNamePatterns))
+                {
+                    bool isPasswordKey = ContainsAnyToken(keyName, PasswordKeyNamePatterns);
+                    bool isSecretKey = !isPasswordKey && ContainsAnyToken(keyName, SecretKeyNamePatterns);
+                    if (isPasswordKey || isSecretKey)
+                    {
+                        int minLength = isPasswordKey ? 8 : 12;
+                        if (rawValue.Length >= minLength && !IsLikelyPlaceholderSecret(rawValue))
+                        {
+                            locations.Add($"{fileName}:(commented-line-{lineNum}):{keyName}");
+                        }
+                    }
+                }
+            }
+
+            if (!recordedConnectionString)
+            {
+                Match rawConnMatch = ConnectionStringPasswordRegex.Match(commentText);
+                if (rawConnMatch.Success)
+                {
+                    string capturedPassword = rawConnMatch.Groups[1].Value.Trim().TrimEnd(',').Trim().Trim('"', '\'');
+                    if (!string.IsNullOrEmpty(capturedPassword) && !IsLikelyPlaceholderSecret(capturedPassword))
+                    {
+                        locations.Add($"{fileName}:(commented-line-{lineNum}):ConnectionString");
+                    }
+                }
+            }
+        }
+    }
+
+    private static string ExtractCommentTextFromJsonLine(string line, ref bool inBlockComment)
+    {
+        if (string.IsNullOrEmpty(line))
+        {
+            return string.Empty;
+        }
+
+        StringBuilder? commentBuilder = null;
+        bool inString = false;
+        bool escaped = false;
+        int i = 0;
+
+        while (i < line.Length)
+        {
+            if (inBlockComment)
+            {
+                int closeIndex = line.IndexOf("*/", i, StringComparison.Ordinal);
+                commentBuilder ??= new StringBuilder();
+                if (closeIndex >= 0)
+                {
+                    if (closeIndex > i)
+                    {
+                        commentBuilder.Append(line, i, closeIndex - i).Append(' ');
+                    }
+
+                    inBlockComment = false;
+                    i = closeIndex + 2;
+                    continue;
+                }
+
+                commentBuilder.Append(line, i, line.Length - i);
+                break;
+            }
+
+            char current = line[i];
+            if (inString)
+            {
+                if (escaped)
+                {
+                    escaped = false;
+                }
+                else if (current == '\\')
+                {
+                    escaped = true;
+                }
+                else if (current == '"')
+                {
+                    inString = false;
+                }
+
+                i++;
+                continue;
+            }
+
+            if (current == '"')
+            {
+                inString = true;
+                i++;
+                continue;
+            }
+
+            if (current == '/' && i + 1 < line.Length)
+            {
+                char next = line[i + 1];
+                if (next == '/')
+                {
+                    commentBuilder ??= new StringBuilder();
+                    if (i + 2 < line.Length)
+                    {
+                        commentBuilder.Append(line, i + 2, line.Length - (i + 2));
+                    }
+
+                    break;
+                }
+
+                if (next == '*')
+                {
+                    inBlockComment = true;
+                    i += 2;
+                    continue;
+                }
+            }
+
+            i++;
+        }
+
+        return commentBuilder?.ToString() ?? string.Empty;
+    }
+
+    private static void InspectJsonElementForSecrets(
+        JsonElement element,
+        string fileName,
+        string currentPath,
+        string? leafPropertyName,
+        HashSet<string> hardcodedSecretLocations,
+        HashSet<string> defaultSigningKeyLocations)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (JsonProperty prop in element.EnumerateObject())
+                {
+                    string nextPath = string.IsNullOrEmpty(currentPath)
+                        ? prop.Name
+                        : $"{currentPath}:{prop.Name}";
+                    InspectJsonElementForSecrets(
+                        prop.Value,
+                        fileName,
+                        nextPath,
+                        prop.Name,
+                        hardcodedSecretLocations,
+                        defaultSigningKeyLocations);
+                }
+                break;
+
+            case JsonValueKind.Array:
+                int index = 0;
+                foreach (JsonElement item in element.EnumerateArray())
+                {
+                    string nextPath = string.IsNullOrEmpty(currentPath)
+                        ? $"[{index}]"
+                        : $"{currentPath}[{index}]";
+                    InspectJsonElementForSecrets(
+                        item,
+                        fileName,
+                        nextPath,
+                        leafPropertyName,
+                        hardcodedSecretLocations,
+                        defaultSigningKeyLocations);
+                    index++;
+                }
+                break;
+
+            case JsonValueKind.String:
+                string? rawValue = element.GetString();
+                if (string.IsNullOrWhiteSpace(rawValue))
+                {
+                    return;
+                }
+
+                string trimmedValue = rawValue.Trim();
+                string pathLabel = string.IsNullOrEmpty(currentPath) ? "(root)" : currentPath;
+
+                if (trimmedValue.Contains("-----BEGIN ", StringComparison.OrdinalIgnoreCase)
+                    && trimmedValue.Contains("PRIVATE KEY-----", StringComparison.OrdinalIgnoreCase))
+                {
+                    hardcodedSecretLocations.Add($"{fileName}:{pathLabel}");
+                    return;
+                }
+
+                Match connPasswordMatch = ConnectionStringPasswordRegex.Match(trimmedValue);
+                if (connPasswordMatch.Success)
+                {
+                    string capturedPassword = connPasswordMatch.Groups[1].Value.Trim().Trim('"', '\'');
+                    if (!string.IsNullOrEmpty(capturedPassword) && !IsLikelyPlaceholderSecret(capturedPassword))
+                    {
+                        hardcodedSecretLocations.Add($"{fileName}:{pathLabel}");
+                        return;
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(leafPropertyName)
+                    && !ContainsAnyToken(leafPropertyName, BenignSecretKeyNamePatterns))
+                {
+                    bool isPasswordKey = ContainsAnyToken(leafPropertyName, PasswordKeyNamePatterns);
+                    bool isSecretKey = !isPasswordKey && ContainsAnyToken(leafPropertyName, SecretKeyNamePatterns);
+                    bool isSigningKey = ContainsAnyToken(leafPropertyName, SigningKeyNamePatterns);
+                    if (isPasswordKey || isSecretKey || isSigningKey)
+                    {
+                        int minLength = isPasswordKey ? 8 : 12;
+                        if (trimmedValue.Length >= minLength && !IsLikelyPlaceholderSecret(trimmedValue))
+                        {
+                            hardcodedSecretLocations.Add($"{fileName}:{pathLabel}");
+                        }
+                        else if (isSigningKey
+                            && Encoding.UTF8.GetByteCount(trimmedValue) >= 32
+                            && !HasUnexpandedTemplateSyntax(trimmedValue))
+                        {
+                            defaultSigningKeyLocations.Add($"{fileName}:{pathLabel}");
+                        }
+                    }
+                }
+                break;
+        }
+    }
+
+    private static void ScanPrivateKeyFileHeader(
+        string filePath,
+        string fileName,
+        HashSet<string> locations,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        try
+        {
+            using StreamReader reader = new(filePath, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            char[] buffer = new char[128];
+            int charsRead = reader.Read(buffer, 0, buffer.Length);
+            if (charsRead <= 0)
+            {
+                return;
+            }
+
+            string header = new(buffer, 0, charsRead);
+            if (header.Contains("PRIVATE KEY", StringComparison.OrdinalIgnoreCase))
+            {
+                locations.Add($"{fileName}:PEM_PRIVATE_KEY");
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Skipped unreadable key file '{FileName}': {Message}",
+                fileName,
+                ex.Message);
+        }
+    }
+
+    private static bool HasUnexpandedTemplateSyntax(string value)
+    {
+        return value.Contains("${", StringComparison.Ordinal)
+            || value.Contains("{{", StringComparison.Ordinal)
+            || value.Contains("$(", StringComparison.Ordinal)
+            || value.Contains('<')
+            || value.Contains('>');
+    }
+
+    private static bool IsLikelyPlaceholderSecret(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return true;
+        }
+
+        string trimmed = value.Trim();
+
+        if (HasUnexpandedTemplateSyntax(trimmed))
+        {
+            return true;
+        }
+
+        if (ContainsAnyToken(trimmed, ExplicitPlaceholderTokens))
+        {
+            return true;
+        }
+
+        if (trimmed.Distinct().Count() < 4 || trimmed.All(char.IsDigit))
+        {
+            return true;
+        }
+
+        if (IsHighEntropySecret(trimmed))
+        {
+            return false;
+        }
+
+        return ContainsAnyToken(trimmed, SoftPlaceholderTokens);
+    }
+
+    private static bool IsHighEntropySecret(string value)
+    {
+        if (value.Length < 28 || value.Any(char.IsWhiteSpace))
+        {
+            return false;
+        }
+
+        if (value.Distinct().Count() < 18)
+        {
+            return false;
+        }
+
+        bool hasUpper = false;
+        bool hasLower = false;
+        bool hasDigit = false;
+        bool hasSymbol = false;
+
+        foreach (char c in value)
+        {
+            if (char.IsUpper(c))
+            {
+                hasUpper = true;
+            }
+            else if (char.IsLower(c))
+            {
+                hasLower = true;
+            }
+            else if (char.IsDigit(c))
+            {
+                hasDigit = true;
+            }
+            else if (c is '+' or '/' or '=' or '-' or '_' || !char.IsLetterOrDigit(c))
+            {
+                hasSymbol = true;
+            }
+        }
+
+        int classCount = (hasUpper ? 1 : 0)
+            + (hasLower ? 1 : 0)
+            + (hasDigit ? 1 : 0)
+            + (hasSymbol ? 1 : 0);
+        return classCount >= 3;
+    }
+
+    private static bool ContainsAnyToken(string value, string[] tokens)
+    {
+        foreach (string token in tokens)
+        {
+            if (value.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool DetectHasMuonroiDiagnostics(
+        IServiceProvider scopedProvider,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        RegisteredHostServiceCatalog? catalog = scopedProvider.GetService<RegisteredHostServiceCatalog>();
+        if (catalog is { HasDiagnosticsPipelineBehavior: true } or { HasRealTraceSessionStore: true })
+        {
+            return true;
+        }
+
+        bool? reflectedDiagOption = TryReadReflectedBoolOption(
+            scopedProvider,
+            "MDiagnosticsSecurityOptions",
+            ["AllowDeepTraceHeaderInNonDevelopment", "AllowDeepTraceHeader", "AllowExternalTraceHeader"],
+            logger);
+        if (reflectedDiagOption.HasValue)
+        {
+            return true;
+        }
+
+        if (ResolveServiceByTypeName(scopedProvider, "MDiagnosticsSecurityOptions", logger) is not null)
+        {
+            return true;
+        }
+
+        (Type ServiceType, object Instance)? resolvedTraceStore = ResolveServiceByTypeName(
+            scopedProvider,
+            "ITraceSessionStore",
+            logger);
+        if (resolvedTraceStore is not null)
+        {
+            object? traceStore = UnwrapTraceSessionStore(
+                resolvedTraceStore.Value.Instance,
+                resolvedTraceStore.Value.ServiceType);
+            if (traceStore is not null
+                && !string.Equals(traceStore.GetType().Name, "NoOpTraceSessionStore", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool DetectPublicSwagger(List<RouteEndpoint> routeEndpoints, IConfiguration? configuration)
@@ -211,7 +935,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
     private static bool DetectDeepTraceInNonDevelopment(
         IServiceProvider scopedProvider,
         IConfiguration? configuration,
-        IMLog<ApiAnatomyScanner> logger)
+        ILogger<ApiAnatomyScanner> logger)
     {
         if (configuration is not null)
         {
@@ -239,34 +963,44 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             return true;
         }
 
-        ITraceSessionStore? traceStore = UnwrapTraceSessionStore(scopedProvider.GetService<ITraceSessionStore>());
-        if (traceStore is not null
-            && !string.Equals(traceStore.GetType().Name, "NoOpTraceSessionStore", StringComparison.Ordinal))
+        (Type ServiceType, object Instance)? resolvedTraceStore = ResolveServiceByTypeName(
+            scopedProvider,
+            "ITraceSessionStore",
+            logger);
+        if (resolvedTraceStore is not null)
         {
-            IMediator? mediator = scopedProvider.GetService<IMediator>();
-            if (mediator is not null)
+            object? traceStore = UnwrapTraceSessionStore(
+                resolvedTraceStore.Value.Instance,
+                resolvedTraceStore.Value.ServiceType);
+            if (traceStore is not null
+                && !string.Equals(traceStore.GetType().Name, "NoOpTraceSessionStore", StringComparison.Ordinal))
             {
-                return true;
+                if (ResolveServiceByTypeName(scopedProvider, "IMediator", logger) is not null)
+                {
+                    return true;
+                }
             }
         }
 
         return false;
     }
 
-    private static ITraceSessionStore? UnwrapTraceSessionStore(ITraceSessionStore? store)
+    private static object? UnwrapTraceSessionStore(object? store, Type traceStoreInterfaceType)
     {
-        ITraceSessionStore? current = store;
+        object? current = store;
         for (int depth = 0; depth < 4 && current is not null; depth++)
         {
             PropertyInfo? innerProp = current.GetType().GetProperty(
                 "InnerStore",
                 BindingFlags.Public | BindingFlags.Instance);
-            if (innerProp is null || !typeof(ITraceSessionStore).IsAssignableFrom(innerProp.PropertyType))
+            if (innerProp is null
+                || (!traceStoreInterfaceType.IsAssignableFrom(innerProp.PropertyType)
+                    && !InheritsOrImplementsTypeName(innerProp.PropertyType, "ITraceSessionStore")))
             {
                 break;
             }
 
-            current = innerProp.GetValue(current) as ITraceSessionStore;
+            current = innerProp.GetValue(current);
         }
 
         return current;
@@ -275,7 +1009,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
     private static bool DetectRequireTenantClaim(
         IServiceProvider scopedProvider,
         IConfiguration? configuration,
-        IMLog<ApiAnatomyScanner> logger)
+        ILogger<ApiAnatomyScanner> logger)
     {
         if (configuration is not null)
         {
@@ -287,40 +1021,24 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             }
         }
 
-        IOptions<MultiTenantOptions>? multiTenantOptions = scopedProvider.GetService<IOptions<MultiTenantOptions>>();
-        if (multiTenantOptions?.Value is { RequireTenantClaimForAuthenticatedUser: false })
-        {
-            return false;
-        }
+        string[] optionTypeNames =
+        [
+            "MultiTenantOptions",
+            "MultiTenantConfigs",
+            "TenantResolutionOptions"
+        ];
 
-        MultiTenantOptions? directMultiTenant = scopedProvider.GetService<MultiTenantOptions>();
-        if (directMultiTenant is { RequireTenantClaimForAuthenticatedUser: false })
+        foreach (string optionTypeName in optionTypeNames)
         {
-            return false;
-        }
-
-        IOptions<Muonroi.Tenancy.Core.Legacy.MultiTenantConfigs>? legacyOptions =
-            scopedProvider.GetService<IOptions<Muonroi.Tenancy.Core.Legacy.MultiTenantConfigs>>();
-        if (legacyOptions?.Value is { RequireTenantClaimForAuthenticatedUser: false })
-        {
-            return false;
-        }
-
-        Muonroi.Tenancy.Core.Legacy.MultiTenantConfigs? directLegacy =
-            scopedProvider.GetService<Muonroi.Tenancy.Core.Legacy.MultiTenantConfigs>();
-        if (directLegacy is { RequireTenantClaimForAuthenticatedUser: false })
-        {
-            return false;
-        }
-
-        bool? tenantResolutionFlag = TryReadReflectedBoolOption(
-            scopedProvider,
-            "TenantResolutionOptions",
-            ["RequireTenantClaimForAuthenticatedUser"],
-            logger);
-        if (tenantResolutionFlag == false)
-        {
-            return false;
+            bool? flag = TryReadReflectedBoolOption(
+                scopedProvider,
+                optionTypeName,
+                ["RequireTenantClaimForAuthenticatedUser"],
+                logger);
+            if (flag == false)
+            {
+                return false;
+            }
         }
 
         return true;
@@ -330,75 +1048,61 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         IServiceProvider scopedProvider,
         string optionTypeShortName,
         string[] candidatePropertyNames,
-        IMLog<ApiAnatomyScanner> logger)
+        ILogger<ApiAnatomyScanner> logger)
     {
         try
         {
-            foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+            foreach (Type candidateType in FindLoadedTypesByName(optionTypeShortName, logger))
             {
-                if (asm.IsDynamic)
+                if (candidateType.IsGenericTypeDefinition)
                 {
                     continue;
                 }
 
-                Type[] types;
-                try
+                object? instance = scopedProvider.GetService(candidateType);
+                if (instance is null && !candidateType.IsValueType && !candidateType.IsAbstract)
                 {
-                    types = asm.GetTypes();
-                }
-                catch (ReflectionTypeLoadException ex)
-                {
-                    logger.Debug(
-                        "[ApiAnatomyScanner] Partial type load in assembly {Assembly}: {Message}",
-                        asm.FullName,
-                        ex.Message);
-                    types = ex.Types.OfType<Type>().ToArray();
-                }
-
-                foreach (Type candidateType in types)
-                {
-                    if (!string.Equals(candidateType.Name, optionTypeShortName, StringComparison.Ordinal))
+                    Type iOptionsType = typeof(IOptions<>).MakeGenericType(candidateType);
+                    object? optionsWrapper = scopedProvider.GetService(iOptionsType);
+                    if (optionsWrapper is not null)
                     {
-                        continue;
-                    }
+                        // Only trust IOptions<T> when explicitly wrapped (e.g. Options.Create) or when
+                        // at least one IConfigureOptions<T> / IPostConfigureOptions<T> is registered.
+                        string wrapperTypeName = optionsWrapper.GetType().Name;
+                        bool isExplicitWrapper =
+                            !wrapperTypeName.StartsWith("UnnamedOptionsManager", StringComparison.Ordinal)
+                            && !wrapperTypeName.StartsWith("OptionsManager", StringComparison.Ordinal);
 
-                    object? instance = scopedProvider.GetService(candidateType);
-                    if (instance is null && !candidateType.IsValueType && !candidateType.IsAbstract)
-                    {
-                        Type iOptionsType = typeof(IOptions<>).MakeGenericType(candidateType);
-                        object? optionsWrapper = scopedProvider.GetService(iOptionsType);
-                        if (optionsWrapper is not null)
+                        Type configureType = typeof(IConfigureOptions<>).MakeGenericType(candidateType);
+                        Type postConfigureType = typeof(IPostConfigureOptions<>).MakeGenericType(candidateType);
+                        if (isExplicitWrapper
+                            || scopedProvider.GetServices(configureType).Any()
+                            || scopedProvider.GetServices(postConfigureType).Any())
                         {
-                            // Only trust IOptions<T> if at least one IConfigureOptions<T> or IPostConfigureOptions<T> is registered
-                            Type configureType = typeof(IConfigureOptions<>).MakeGenericType(candidateType);
-                            Type postConfigureType = typeof(IPostConfigureOptions<>).MakeGenericType(candidateType);
-                            if (scopedProvider.GetServices(configureType).Any()
-                                || scopedProvider.GetServices(postConfigureType).Any())
-                            {
-                                instance = iOptionsType.GetProperty("Value")?.GetValue(optionsWrapper);
-                            }
+                            instance = iOptionsType.GetProperty("Value")?.GetValue(optionsWrapper);
                         }
                     }
+                }
 
-                    if (instance is null)
-                    {
-                        continue;
-                    }
+                if (instance is null)
+                {
+                    continue;
+                }
 
-                    foreach (string propName in candidatePropertyNames)
+                foreach (string propName in candidatePropertyNames)
+                {
+                    PropertyInfo? prop = candidateType.GetProperty(propName, BindingFlags.Public | BindingFlags.Instance);
+                    if (prop?.PropertyType == typeof(bool) && prop.GetValue(instance) is bool boolVal)
                     {
-                        PropertyInfo? prop = candidateType.GetProperty(propName, BindingFlags.Public | BindingFlags.Instance);
-                        if (prop?.PropertyType == typeof(bool) && prop.GetValue(instance) is bool boolVal)
-                        {
-                            return boolVal;
-                        }
+                        return boolVal;
                     }
                 }
             }
         }
         catch (Exception ex)
         {
-            logger.Warn(
+            logger.LogWarning(
+                ex,
                 "[ApiAnatomyScanner] Failed inspecting reflected option {OptionName}: {Error}",
                 optionTypeShortName,
                 ex.Message);
@@ -414,7 +1118,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         string normalizedRoute,
         List<EfEntityModelEntry> efEntities,
         IReadOnlyList<RuleWorkflowDescriptor> workflows,
-        IMLog<ApiAnatomyScanner> logger)
+        MuonroiSecurityTestOptions? options,
+        ILogger<ApiAnatomyScanner> logger)
     {
         ControllerActionDescriptor? cad = routeEndpoint.Metadata.GetMetadata<ControllerActionDescriptor>();
         MethodInfo? delegateMethod = cad?.MethodInfo ?? routeEndpoint.Metadata.GetMetadata<MethodInfo>();
@@ -425,18 +1130,20 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             Type? requestBodyType,
             Type? unwrappedResponseType,
             List<(ParameterInfo Param, MApiParameterDescriptor Descriptor)> parameterPairs
-        ) = ExtractLayer1Transport(routeEndpoint, httpMethod, normalizedRoute, cad, delegateMethod, controllerType);
+        ) = ExtractLayer1Transport(routeEndpoint, httpMethod, normalizedRoute, cad, delegateMethod, controllerType, logger);
 
         MEndpointAuthMetadata endpointAuth = ExtractLayer2Auth(
             routeEndpoint,
             httpMethod,
             cad,
             delegateMethod,
-            controllerType);
+            controllerType,
+            options);
 
-        MMediatorAuthMetadata? mediatorMetadata = ExtractLayer3Mediator(
+        (MMediatorAuthMetadata? mediatorMetadata, IReadOnlyList<Type> mediatorRequestTypes) = ExtractLayer3Mediator(
             requestBodyType,
             controllerType,
+            delegateMethod,
             cad?.ActionName ?? delegateMethod?.Name,
             logger);
 
@@ -446,6 +1153,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             unwrappedResponseType,
             controllerType,
             parameterPairs,
+            transport.Parameters,
+            mediatorRequestTypes,
             efEntities,
             logger);
 
@@ -479,7 +1188,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         string normalizedRoute,
         ControllerActionDescriptor? cad,
         MethodInfo? methodInfo,
-        Type? controllerType)
+        Type? controllerType,
+        ILogger<ApiAnatomyScanner> logger)
     {
         List<MApiParameterDescriptor> parameters = [];
         List<(ParameterInfo Param, MApiParameterDescriptor Descriptor)> parameterPairs = [];
@@ -518,7 +1228,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 }
 
                 Type unwrappedParam = UnwrapCollectionAndNullable(paramType);
-                if (typeof(MEntity).IsAssignableFrom(unwrappedParam))
+                if (IsMEntityType(unwrappedParam))
                 {
                     bindsEntityDirectly = true;
                 }
@@ -530,7 +1240,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 bool isPagination = string.Equals(source, "Query", StringComparison.OrdinalIgnoreCase)
                     && PaginationParamNames.Contains(paramDesc.Name);
 
-                bool isSensitive = (paramInfo?.IsDefined(typeof(MTraceSensitiveAttribute), inherit: true) ?? false)
+                bool isSensitive = (paramInfo is not null && HasAttributeByName(paramInfo, "MTraceSensitiveAttribute"))
                     || HasSensitiveMembers(unwrappedParam);
 
                 MApiParameterDescriptor apiParam = new()
@@ -579,7 +1289,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 }
 
                 Type unwrappedParam = UnwrapCollectionAndNullable(paramType);
-                if (typeof(MEntity).IsAssignableFrom(unwrappedParam))
+                if (IsMEntityType(unwrappedParam))
                 {
                     bindsEntityDirectly = true;
                 }
@@ -591,7 +1301,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 bool isPagination = string.Equals(source, "Query", StringComparison.OrdinalIgnoreCase)
                     && PaginationParamNames.Contains(paramName);
 
-                bool isSensitive = paramInfo.IsDefined(typeof(MTraceSensitiveAttribute), inherit: true)
+                bool isSensitive = HasAttributeByName(paramInfo, "MTraceSensitiveAttribute")
                     || HasSensitiveMembers(unwrappedParam);
 
                 MApiParameterDescriptor apiParam = new()
@@ -609,10 +1319,31 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             }
         }
 
-        Type? unwrappedResponseType = ResolveUnwrappedResponseType(routeEndpoint, methodInfo, controllerType);
+        Type? unwrappedResponseType = ResolveUnwrappedResponseType(routeEndpoint, methodInfo, controllerType, logger);
         bool exposesSensitiveEntity = unwrappedResponseType is not null
-            && typeof(MEntity).IsAssignableFrom(unwrappedResponseType)
+            && IsMEntityType(unwrappedResponseType)
             && HasSensitiveMembers(unwrappedResponseType);
+
+        bool hasUncheckedRecordWith = false;
+        string? uncheckedRecordWithParam = null;
+        MethodInfo? effectiveActionMethod = cad?.MethodInfo ?? methodInfo;
+        if (effectiveActionMethod is not null
+            && (string.Equals(httpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(httpMethod, "PUT", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(httpMethod, "PATCH", StringComparison.OrdinalIgnoreCase)))
+        {
+            ParameterInfo[] bodyParamInfos = parameterPairs
+                .Where(static p => string.Equals(p.Descriptor.Source, "Body", StringComparison.OrdinalIgnoreCase))
+                .Select(static p => p.Param)
+                .ToArray();
+            if (bodyParamInfos.Length > 0)
+            {
+                hasUncheckedRecordWith = IlBranchSeedExtractor.TryDetectUncheckedRecordWithOnBodyParameter(
+                    effectiveActionMethod,
+                    bodyParamInfos,
+                    out uncheckedRecordWithParam);
+            }
+        }
 
         MApiTransportMetadata transport = new()
         {
@@ -624,7 +1355,9 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             ResponseTypeName = unwrappedResponseType?.FullName,
             BindsEntityDirectly = bindsEntityDirectly,
             ExposesSensitiveEntityDirectly = exposesSensitiveEntity,
-            Parameters = parameters
+            Parameters = parameters,
+            HasUncheckedRecordWithOnBody = hasUncheckedRecordWith,
+            UncheckedRecordWithBodyParameter = uncheckedRecordWithParam
         };
 
         return (transport, requestBodyType, unwrappedResponseType, parameterPairs);
@@ -651,7 +1384,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 TypeName = prop.PropertyType.FullName ?? prop.PropertyType.Name,
                 IsOptional = true,
                 IsPaginationParameter = true,
-                IsSensitive = prop.IsDefined(typeof(MTraceSensitiveAttribute), inherit: true)
+                IsSensitive = HasAttributeByName(prop, "MTraceSensitiveAttribute")
             });
         }
     }
@@ -661,7 +1394,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         string httpMethod,
         ControllerActionDescriptor? cad,
         MethodInfo? methodInfo,
-        Type? controllerType)
+        Type? controllerType,
+        MuonroiSecurityTestOptions? options)
     {
         bool hasAllowAnonymous = routeEndpoint.Metadata.GetMetadata<IAllowAnonymous>() is not null;
         MPublicEndpointAttribute? publicAttr = routeEndpoint.Metadata.GetMetadata<MPublicEndpointAttribute>()
@@ -704,6 +1438,14 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             controllerType);
 
         bool hasPublicEndpoint = publicAttr is not null;
+        (bool hasRecognizedCustomAuthGate, string? recognizedCustomAuthGateName) = ResolveRecognizedCustomAuthGate(
+            routeEndpoint,
+            cad,
+            methodInfo,
+            controllerType,
+            hasAllowAnonymous,
+            hasPublicEndpoint,
+            options);
 
         return new MEndpointAuthMetadata
         {
@@ -717,8 +1459,210 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             IsOwnerScoped = ownerAttr is not null,
             OwnerPropertyName = ownerAttr?.OwnerPropertyName,
             OwnerRouteParameterName = ownerAttr?.RouteParameterName,
-            RequiresTenantIsolation = !hasPublicEndpoint && !hasAllowAnonymous
+            RequiresTenantIsolation = !hasPublicEndpoint && !hasAllowAnonymous,
+            HasRecognizedCustomAuthGate = hasRecognizedCustomAuthGate,
+            RecognizedCustomAuthGateName = recognizedCustomAuthGateName
         };
+    }
+
+    private static (bool HasGate, string? GateName) ResolveRecognizedCustomAuthGate(
+        RouteEndpoint routeEndpoint,
+        ControllerActionDescriptor? cad,
+        MethodInfo? methodInfo,
+        Type? controllerType,
+        bool hasAllowAnonymous,
+        bool hasPublicEndpoint,
+        MuonroiSecurityTestOptions? options)
+    {
+        if (options is null)
+        {
+            return (false, null);
+        }
+
+        if (options.RecognizedAuthAttributeNames.Count > 0)
+        {
+            List<object> candidateAttributes = CollectCandidateAuthMetadata(routeEndpoint, methodInfo, controllerType);
+            foreach (object item in candidateAttributes)
+            {
+                if (TryMatchRecognizedTypeHierarchy(item.GetType(), options.RecognizedAuthAttributeNames, out string? matchedName))
+                {
+                    return (true, matchedName);
+                }
+            }
+        }
+
+        if (options.RecognizedAuthFilterTypeNames.Count > 0)
+        {
+            List<Type> candidateFilterTypes = CollectCandidateFilterTypes(routeEndpoint, cad, methodInfo, controllerType);
+            foreach (Type filterType in candidateFilterTypes)
+            {
+                if (TryMatchRecognizedTypeHierarchy(filterType, options.RecognizedAuthFilterTypeNames, out string? matchedName))
+                {
+                    return (true, matchedName);
+                }
+            }
+        }
+
+        if (options.GlobalAuthMiddlewareEnabled && !hasAllowAnonymous && !hasPublicEndpoint)
+        {
+            return (true, "GlobalAuthMiddleware");
+        }
+
+        return (false, null);
+    }
+
+    private static List<object> CollectCandidateAuthMetadata(
+        RouteEndpoint routeEndpoint,
+        MethodInfo? methodInfo,
+        Type? controllerType)
+    {
+        List<object> candidates = [.. routeEndpoint.Metadata];
+        if (controllerType is not null)
+        {
+            foreach (object attr in controllerType.GetCustomAttributes(inherit: true))
+            {
+                if (!candidates.Contains(attr))
+                {
+                    candidates.Add(attr);
+                }
+            }
+        }
+
+        if (methodInfo is not null)
+        {
+            foreach (object attr in methodInfo.GetCustomAttributes(inherit: true))
+            {
+                if (!candidates.Contains(attr))
+                {
+                    candidates.Add(attr);
+                }
+            }
+        }
+
+        return candidates;
+    }
+
+    private static List<Type> CollectCandidateFilterTypes(
+        RouteEndpoint routeEndpoint,
+        ControllerActionDescriptor? cad,
+        MethodInfo? methodInfo,
+        Type? controllerType)
+    {
+        List<Type> types = [];
+        HashSet<Type> seen = [];
+
+        void AddObjectAndWrappedFilterType(object? candidate)
+        {
+            if (candidate is null)
+            {
+                return;
+            }
+
+            Type itemType = candidate.GetType();
+            if (seen.Add(itemType))
+            {
+                types.Add(itemType);
+            }
+
+            if (candidate is ServiceFilterAttribute serviceFilter && seen.Add(serviceFilter.ServiceType))
+            {
+                types.Add(serviceFilter.ServiceType);
+            }
+            else if (candidate is TypeFilterAttribute typeFilter && seen.Add(typeFilter.ImplementationType))
+            {
+                types.Add(typeFilter.ImplementationType);
+            }
+        }
+
+        foreach (object metadataItem in CollectCandidateAuthMetadata(routeEndpoint, methodInfo, controllerType))
+        {
+            AddObjectAndWrappedFilterType(metadataItem);
+        }
+
+        if (cad?.FilterDescriptors is not null)
+        {
+            foreach (FilterDescriptor descriptor in cad.FilterDescriptors)
+            {
+                AddObjectAndWrappedFilterType(descriptor.Filter);
+            }
+        }
+
+        return types;
+    }
+
+    private static bool TryMatchRecognizedTypeHierarchy(
+        Type candidateType,
+        ISet<string> recognizedNames,
+        out string? matchedName)
+    {
+        Type? current = candidateType;
+        while (current is not null && current != typeof(object) && current != typeof(Attribute))
+        {
+            if (TryMatchSingleRecognizedType(current, recognizedNames, out matchedName))
+            {
+                return true;
+            }
+
+            current = current.BaseType;
+        }
+
+        foreach (Type iface in candidateType.GetInterfaces())
+        {
+            if (TryMatchSingleRecognizedType(iface, recognizedNames, out matchedName))
+            {
+                return true;
+            }
+        }
+
+        matchedName = null;
+        return false;
+    }
+
+    private static bool TryMatchSingleRecognizedType(
+        Type candidateType,
+        ISet<string> recognizedNames,
+        out string? matchedName)
+    {
+        string shortName = candidateType.Name;
+        int genericTick = shortName.IndexOf('`');
+        if (genericTick > 0)
+        {
+            shortName = shortName[..genericTick];
+        }
+
+        string? fullName = candidateType.FullName;
+        string strippedAttr = StripAttributeSuffix(shortName);
+
+        foreach (string configured in recognizedNames)
+        {
+            if (string.IsNullOrWhiteSpace(configured))
+            {
+                continue;
+            }
+
+            string trimmed = configured.Trim();
+            string configuredStripped = StripAttributeSuffix(trimmed);
+
+            if (string.Equals(shortName, trimmed, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(strippedAttr, trimmed, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(strippedAttr, configuredStripped, StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrEmpty(fullName) && string.Equals(fullName, trimmed, StringComparison.OrdinalIgnoreCase)))
+            {
+                matchedName = shortName;
+                return true;
+            }
+        }
+
+        matchedName = null;
+        return false;
+    }
+
+    private static string StripAttributeSuffix(string name)
+    {
+        const string suffix = "Attribute";
+        return name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) && name.Length > suffix.Length
+            ? name[..^suffix.Length]
+            : name;
     }
 
     private static List<MPermissionRequirementDescriptor> ExtractMuonroiPermissions(
@@ -756,27 +1700,33 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
         foreach (object metadataItem in candidateAttributes)
         {
-            if (metadataItem is AuthorizePermissionAttribute authPerm)
+            Type attrType = metadataItem.GetType();
+
+            if (InheritsOrImplementsTypeName(attrType, "AuthorizePermissionAttribute"))
             {
-                string dedupKey = $"AuthorizePermissionAttribute:{authPerm.PermissionKey}";
-                if (seen.Add(dedupKey))
+                if (GetStringPropertyValue(metadataItem, "PermissionKey") is string permissionKey)
                 {
-                    permissions.Add(new MPermissionRequirementDescriptor
+                    string dedupKey = $"AuthorizePermissionAttribute:{permissionKey}";
+                    if (seen.Add(dedupKey))
                     {
-                        PermissionName = authPerm.PermissionKey,
-                        BitmaskValue = 0,
-                        SourceAttribute = nameof(AuthorizePermissionAttribute)
-                    });
+                        permissions.Add(new MPermissionRequirementDescriptor
+                        {
+                            PermissionName = permissionKey,
+                            BitmaskValue = 0,
+                            SourceAttribute = "AuthorizePermissionAttribute"
+                        });
+                    }
                 }
 
                 continue;
             }
 
-            if (metadataItem is GenericCrudPermissionAttribute crudPerm)
+            if (InheritsOrImplementsTypeName(attrType, "GenericCrudPermissionAttribute"))
             {
-                if (!crudPerm.SkipPermissionCheck)
+                bool skipPermissionCheck = GetBoolPropertyValue(metadataItem, "SkipPermissionCheck") == true;
+                if (!skipPermissionCheck)
                 {
-                    string? resolved = ResolveGenericCrudPermission(crudPerm, httpMethod, cad, controllerType);
+                    string? resolved = ResolveGenericCrudPermission(metadataItem, httpMethod, cad, controllerType);
                     if (!string.IsNullOrWhiteSpace(resolved))
                     {
                         string dedupKey = $"GenericCrudPermissionAttribute:{resolved}";
@@ -786,7 +1736,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                             {
                                 PermissionName = resolved,
                                 BitmaskValue = 0,
-                                SourceAttribute = nameof(GenericCrudPermissionAttribute)
+                                SourceAttribute = "GenericCrudPermissionAttribute"
                             });
                         }
                     }
@@ -795,12 +1745,11 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 continue;
             }
 
-            Type attrType = metadataItem.GetType();
-            Type? genericPermAttrType = FindClosedGenericBaseType(attrType, typeof(PermissionAttribute<>));
+            Type? genericPermAttrType = FindClosedGenericBaseTypeByName(attrType, "PermissionAttribute`1");
             if (genericPermAttrType is not null)
             {
                 PropertyInfo? reqProp = genericPermAttrType.GetProperty(
-                    nameof(PermissionAttribute<StringComparison>.RequiredPermission),
+                    "RequiredPermission",
                     BindingFlags.Public | BindingFlags.Instance);
                 object? enumObj = reqProp?.GetValue(metadataItem);
                 if (enumObj is Enum enumVal)
@@ -825,7 +1774,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
     }
 
     private static string? ResolveGenericCrudPermission(
-        GenericCrudPermissionAttribute crudPerm,
+        object crudPerm,
         string httpMethod,
         ControllerActionDescriptor? cad,
         Type? controllerType)
@@ -841,10 +1790,10 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
         string? explicitPerm = operation switch
         {
-            "View" => crudPerm.ReadPermission,
-            "Create" => crudPerm.CreatePermission,
-            "Update" => crudPerm.UpdatePermission,
-            "Delete" => crudPerm.DeletePermission,
+            "View" => GetStringPropertyValue(crudPerm, "ReadPermission"),
+            "Create" => GetStringPropertyValue(crudPerm, "CreatePermission"),
+            "Update" => GetStringPropertyValue(crudPerm, "UpdatePermission"),
+            "Delete" => GetStringPropertyValue(crudPerm, "DeletePermission"),
             _ => null
         };
 
@@ -854,7 +1803,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         }
 
         string? entityName = FindGenericControllerEntityType(controllerType)?.Name;
-        string rawPrefix = crudPerm.PermissionPrefix
+        string rawPrefix = GetStringPropertyValue(crudPerm, "PermissionPrefix")
             ?? entityName?.Replace("Entity", string.Empty, StringComparison.Ordinal)
             ?? cad?.ControllerName
             ?? "Resource";
@@ -862,48 +1811,82 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         return $"{rawPrefix}.{operation}";
     }
 
-    private static MMediatorAuthMetadata? ExtractLayer3Mediator(
+    private static (MMediatorAuthMetadata? Metadata, IReadOnlyList<Type> DiscoveredRequestTypes) ExtractLayer3Mediator(
         Type? requestBodyType,
         Type? controllerType,
+        MethodInfo? actionMethod,
         string? actionName,
-        IMLog<ApiAnatomyScanner> logger)
+        ILogger<ApiAnatomyScanner> logger)
     {
+        List<Type> discoveredRequestTypes = [];
         Type? mediatorRequestType = null;
 
-        if (requestBodyType is not null && FindClosedGenericInterface(requestBodyType, typeof(IRequest<>)) is not null)
+        if (requestBodyType is not null && IsMediatorRequestType(requestBodyType))
         {
             mediatorRequestType = requestBodyType;
+            discoveredRequestTypes.Add(requestBodyType);
         }
-        else if (controllerType is not null)
+
+        // Inspect action IL (including async MoveNext) for constructed/dispatched IRequest<T> Query/Command types
+        // across assembly boundaries (e.g. Controller in *.Api calling new SearchPortsQuery(...) in *.Application).
+        if (actionMethod is not null)
         {
-            mediatorRequestType = CorrelateMediatorRequestInAssembly(controllerType, requestBodyType, actionName, logger);
+            HashSet<Type> referencedTypes = CollectTypesReferencedByMethod(actionMethod, logger);
+            foreach (Type candidate in referencedTypes)
+            {
+                if (IsConcreteMediatorRequestType(candidate) && !discoveredRequestTypes.Contains(candidate))
+                {
+                    discoveredRequestTypes.Add(candidate);
+                }
+            }
+        }
+
+        if (mediatorRequestType is null && controllerType is not null)
+        {
+            mediatorRequestType = CorrelateMediatorRequestInAssembly(
+                controllerType,
+                actionMethod,
+                requestBodyType,
+                actionName,
+                logger);
+            if (mediatorRequestType is not null && !discoveredRequestTypes.Contains(mediatorRequestType))
+            {
+                discoveredRequestTypes.Insert(0, mediatorRequestType);
+            }
+        }
+
+        if (mediatorRequestType is null && discoveredRequestTypes.Count > 0)
+        {
+            mediatorRequestType = discoveredRequestTypes[0];
         }
 
         if (mediatorRequestType is null)
         {
-            return null;
+            return (null, discoveredRequestTypes);
         }
 
-        Type? requestIface = FindClosedGenericInterface(mediatorRequestType, typeof(IRequest<>));
+        Type? requestIface = FindClosedGenericInterfaceByName(mediatorRequestType, "IRequest`1");
         Type? mediatorResponseType = requestIface?.GetGenericArguments().FirstOrDefault();
         string? responseTypeName = mediatorResponseType is not null
             && !string.Equals(mediatorResponseType.Name, "Unit", StringComparison.Ordinal)
                 ? mediatorResponseType.FullName
                 : null;
 
-        MAuthorizeAttribute[] mAuthAttrs = mediatorRequestType
-            .GetCustomAttributes<MAuthorizeAttribute>(inherit: true)
+        object[] mAuthAttrs = mediatorRequestType
+            .GetCustomAttributes(inherit: true)
+            .Where(static attr => InheritsOrImplementsTypeName(attr.GetType(), "MAuthorizeAttribute"))
             .ToArray();
 
         List<string> roles = [];
         List<string> permissions = [];
         string? policy = null;
 
-        foreach (MAuthorizeAttribute attr in mAuthAttrs)
+        foreach (object attr in mAuthAttrs)
         {
-            if (!string.IsNullOrWhiteSpace(attr.Roles))
+            string? rawRoles = GetStringPropertyValue(attr, "Roles");
+            if (!string.IsNullOrWhiteSpace(rawRoles))
             {
-                foreach (string r in attr.Roles.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                foreach (string r in rawRoles.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 {
                     if (!roles.Contains(r, StringComparer.OrdinalIgnoreCase))
                     {
@@ -912,9 +1895,10 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(attr.Permissions))
+            string? rawPermissions = GetStringPropertyValue(attr, "Permissions");
+            if (!string.IsNullOrWhiteSpace(rawPermissions))
             {
-                foreach (string p in attr.Permissions.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                foreach (string p in rawPermissions.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 {
                     if (!permissions.Contains(p, StringComparer.OrdinalIgnoreCase))
                     {
@@ -924,17 +1908,17 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             }
 
             if (policy is null
-                && attr.GetType().GetProperty("Policy", BindingFlags.Public | BindingFlags.Instance)?.GetValue(attr) is string pol
+                && GetStringPropertyValue(attr, "Policy") is string pol
                 && !string.IsNullOrWhiteSpace(pol))
             {
                 policy = pol;
             }
         }
 
-        bool implementsTenantRequest = FindClosedGenericInterface(mediatorRequestType, typeof(IMTenantRequest<>)) is not null
+        bool implementsTenantRequest = FindClosedGenericInterfaceByName(mediatorRequestType, "IMTenantRequest`1") is not null
             || mediatorRequestType.GetInterfaces().Any(static i => string.Equals(i.Name, "IMTenantRequest", StringComparison.Ordinal));
 
-        return new MMediatorAuthMetadata
+        MMediatorAuthMetadata metadata = new()
         {
             RequestTypeName = mediatorRequestType.FullName ?? mediatorRequestType.Name,
             ResponseTypeName = responseTypeName,
@@ -944,16 +1928,64 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             Policy = policy,
             ImplementsTenantRequest = implementsTenantRequest
         };
+
+        return (metadata, discoveredRequestTypes);
+    }
+
+    private static bool IsMediatorRequestType(Type type)
+    {
+        if (FindClosedGenericInterfaceByName(type, "IRequest`1") is not null)
+        {
+            return true;
+        }
+
+        return type.GetInterfaces().Any(static i =>
+            string.Equals(i.Name, "IRequest", StringComparison.Ordinal)
+            || string.Equals(i.Name, "IBaseRequest", StringComparison.Ordinal)
+            || i.Name.StartsWith("IMCommand", StringComparison.Ordinal)
+            || i.Name.StartsWith("IMQuery", StringComparison.Ordinal));
+    }
+
+    private static bool IsConcreteMediatorRequestType(Type type)
+    {
+        return type.IsClass
+            && !type.IsAbstract
+            && !type.IsInterface
+            && !type.IsGenericTypeDefinition
+            && !type.IsGenericType
+            && IsMediatorRequestType(type);
     }
 
     private static Type? CorrelateMediatorRequestInAssembly(
         Type controllerType,
+        MethodInfo? actionMethod,
         Type? requestBodyType,
         string? actionName,
-        IMLog<ApiAnatomyScanner> logger)
+        ILogger<ApiAnatomyScanner> logger)
     {
         try
         {
+            Assembly searchAssembly = actionMethod?.DeclaringType is Type declaringType
+                && declaringType.Assembly != controllerType.Assembly
+                ? declaringType.Assembly
+                : controllerType.Assembly;
+
+            bool hasSameNameOverloads = false;
+            if (actionMethod is not null)
+            {
+                int matchingPublicMethods = controllerType
+                    .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                    .Count(m => string.Equals(m.Name, actionMethod.Name, StringComparison.OrdinalIgnoreCase)
+                        || (!string.IsNullOrWhiteSpace(actionName)
+                            && string.Equals(m.Name, actionName, StringComparison.OrdinalIgnoreCase)));
+                hasSameNameOverloads = matchingPublicMethods > 1;
+            }
+
+            bool isInheritedMethod = actionMethod?.DeclaringType is Type actionDeclaringType
+                && actionDeclaringType != controllerType;
+            bool requiresReferenceVerification = actionMethod is not null
+                && (hasSameNameOverloads || isInheritedMethod);
+
             HashSet<string> candidateTypeNames = new(StringComparer.OrdinalIgnoreCase);
             string controllerStem = StripSuffix(controllerType.Name, "Controller");
             string singularControllerStem = Singularize(controllerStem);
@@ -993,7 +2025,9 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 return null;
             }
 
-            foreach (TypeInfo definedType in controllerType.Assembly.DefinedTypes)
+            HashSet<Type>? referencedTypes = null;
+
+            foreach (TypeInfo definedType in searchAssembly.DefinedTypes)
             {
                 if (definedType.IsAbstract || definedType.IsInterface)
                 {
@@ -1001,16 +2035,28 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 }
 
                 Type asType = definedType.AsType();
-                if (candidateTypeNames.Contains(asType.Name)
-                    && FindClosedGenericInterface(asType, typeof(IRequest<>)) is not null)
+                if (!candidateTypeNames.Contains(asType.Name)
+                    || FindClosedGenericInterfaceByName(asType, "IRequest`1") is null)
                 {
-                    return asType;
+                    continue;
                 }
+
+                if (requiresReferenceVerification && actionMethod is not null)
+                {
+                    referencedTypes ??= CollectTypesReferencedByMethod(actionMethod, logger);
+                    if (!IsCandidateReferencedByMethod(asType, referencedTypes))
+                    {
+                        continue;
+                    }
+                }
+
+                return asType;
             }
         }
         catch (Exception ex)
         {
-            logger.Debug(
+            logger.LogDebug(
+                ex,
                 "[ApiAnatomyScanner] Failed correlating Mediator request for {Controller}.{Action}: {Message}",
                 controllerType.FullName,
                 actionName,
@@ -1020,17 +2066,400 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         return null;
     }
 
+    private static bool IsCandidateReferencedByMethod(Type candidateType, HashSet<Type> referencedTypes)
+    {
+        if (referencedTypes.Contains(candidateType))
+        {
+            return true;
+        }
+
+        if (candidateType.IsGenericType)
+        {
+            Type genericDef = candidateType.GetGenericTypeDefinition();
+            if (referencedTypes.Contains(genericDef))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static HashSet<Type> CollectTypesReferencedByMethod(
+        MethodInfo actionMethod,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        HashSet<Type> referencedTypes = [];
+
+        AddTypeAndGenericArguments(actionMethod.ReturnType, referencedTypes, depth: 0);
+        foreach (ParameterInfo parameter in actionMethod.GetParameters())
+        {
+            AddTypeAndGenericArguments(parameter.ParameterType, referencedTypes, depth: 0);
+        }
+
+        CollectMethodBodyReferencedTypes(actionMethod, referencedTypes, logger);
+
+        AsyncStateMachineAttribute? asyncAttr = actionMethod.GetCustomAttribute<AsyncStateMachineAttribute>();
+        if (asyncAttr?.StateMachineType is Type stateMachineType)
+        {
+            Type effectiveStateMachineType = stateMachineType;
+            if (stateMachineType.IsGenericTypeDefinition
+                && actionMethod.DeclaringType is { IsGenericType: true } declaringGenericType)
+            {
+                Type[] declaringArgs = declaringGenericType.GetGenericArguments();
+                if (declaringArgs.Length == stateMachineType.GetGenericArguments().Length)
+                {
+                    try
+                    {
+                        effectiveStateMachineType = stateMachineType.MakeGenericType(declaringArgs);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogDebug(
+                            ex,
+                            "[ApiAnatomyScanner] Could not close generic state machine type {StateMachineType}: {Message}",
+                            stateMachineType.FullName,
+                            ex.Message);
+                    }
+                }
+            }
+
+            try
+            {
+                foreach (FieldInfo field in effectiveStateMachineType.GetFields(
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static))
+                {
+                    AddTypeAndGenericArguments(field.FieldType, referencedTypes, depth: 0);
+                }
+
+                MethodInfo? moveNextMethod = effectiveStateMachineType.GetMethod(
+                    "MoveNext",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (moveNextMethod is not null)
+                {
+                    CollectMethodBodyReferencedTypes(moveNextMethod, referencedTypes, logger);
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(
+                    ex,
+                    "[ApiAnatomyScanner] Failed inspecting async state machine {StateMachineType} for {Method}: {Message}",
+                    effectiveStateMachineType.FullName,
+                    actionMethod.Name,
+                    ex.Message);
+            }
+        }
+
+        return referencedTypes;
+    }
+
+    private static void CollectMethodBodyReferencedTypes(
+        MethodBase method,
+        HashSet<Type> referencedTypes,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        MethodBody? body;
+        try
+        {
+            body = method.GetMethodBody();
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Could not read method body for {DeclaringType}.{Method}: {Message}",
+                method.DeclaringType?.FullName,
+                method.Name,
+                ex.Message);
+            return;
+        }
+
+        if (body is null)
+        {
+            return;
+        }
+
+        foreach (LocalVariableInfo localVar in body.LocalVariables)
+        {
+            AddTypeAndGenericArguments(localVar.LocalType, referencedTypes, depth: 0);
+        }
+
+        byte[]? il = body.GetILAsByteArray();
+        if (il is null || il.Length == 0)
+        {
+            return;
+        }
+
+        Module module = method.Module;
+        Type[]? genericTypeArgs = method.DeclaringType is { IsGenericType: true } declaringType
+            ? declaringType.GetGenericArguments()
+            : null;
+        Type[]? genericMethodArgs = method is MethodInfo mi && mi.IsGenericMethod
+            ? mi.GetGenericArguments()
+            : null;
+
+        (OpCode[] singleByte, OpCode[] multiByte) = IlOpCodeTables;
+        int offset = 0;
+
+        while (offset < il.Length)
+        {
+            byte opcodeByte = il[offset++];
+            OpCode opCode;
+            if (opcodeByte == 0xFE)
+            {
+                if (offset >= il.Length)
+                {
+                    break;
+                }
+
+                opCode = multiByte[il[offset++]];
+            }
+            else
+            {
+                opCode = singleByte[opcodeByte];
+            }
+
+            if (opCode.Size == 0)
+            {
+                break;
+            }
+
+            switch (opCode.OperandType)
+            {
+                case OperandType.InlineNone:
+                    break;
+
+                case OperandType.ShortInlineBrTarget:
+                case OperandType.ShortInlineI:
+                case OperandType.ShortInlineVar:
+                    offset += 1;
+                    break;
+
+                case OperandType.InlineVar:
+                    offset += 2;
+                    break;
+
+                case OperandType.InlineBrTarget:
+                case OperandType.InlineI:
+                case OperandType.InlineSig:
+                case OperandType.InlineString:
+                case OperandType.ShortInlineR:
+                    offset += 4;
+                    break;
+
+                case OperandType.InlineI8:
+                case OperandType.InlineR:
+                    offset += 8;
+                    break;
+
+                case OperandType.InlineSwitch:
+                    if (offset + 4 > il.Length)
+                    {
+                        return;
+                    }
+
+                    int switchCount = BitConverter.ToInt32(il, offset);
+                    offset += 4;
+                    if (switchCount < 0 || offset > il.Length - (long)switchCount * 4)
+                    {
+                        return;
+                    }
+
+                    offset += switchCount * 4;
+                    break;
+
+                case OperandType.InlineType:
+                    if (offset + 4 > il.Length)
+                    {
+                        return;
+                    }
+
+                    int typeToken = BitConverter.ToInt32(il, offset);
+                    offset += 4;
+                    TryResolveIlTypeToken(module, typeToken, genericTypeArgs, genericMethodArgs, referencedTypes, logger);
+                    break;
+
+                case OperandType.InlineMethod:
+                case OperandType.InlineField:
+                    if (offset + 4 > il.Length)
+                    {
+                        return;
+                    }
+
+                    int memberToken = BitConverter.ToInt32(il, offset);
+                    offset += 4;
+                    TryResolveIlMemberToken(module, memberToken, genericTypeArgs, genericMethodArgs, referencedTypes, logger);
+                    break;
+
+                case OperandType.InlineTok:
+                    if (offset + 4 > il.Length)
+                    {
+                        return;
+                    }
+
+                    int anyToken = BitConverter.ToInt32(il, offset);
+                    offset += 4;
+                    int tableId = (anyToken >> 24) & 0xFF;
+                    if (tableId is 0x01 or 0x02 or 0x1B)
+                    {
+                        TryResolveIlTypeToken(module, anyToken, genericTypeArgs, genericMethodArgs, referencedTypes, logger);
+                    }
+                    else if (tableId is 0x04 or 0x06 or 0x0A or 0x2B)
+                    {
+                        TryResolveIlMemberToken(module, anyToken, genericTypeArgs, genericMethodArgs, referencedTypes, logger);
+                    }
+                    break;
+
+                default:
+                    return;
+            }
+        }
+    }
+
+    private static void TryResolveIlTypeToken(
+        Module module,
+        int metadataToken,
+        Type[]? genericTypeArgs,
+        Type[]? genericMethodArgs,
+        HashSet<Type> referencedTypes,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        try
+        {
+            Type resolvedType = module.ResolveType(metadataToken, genericTypeArgs, genericMethodArgs);
+            AddTypeAndGenericArguments(resolvedType, referencedTypes, depth: 0);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Could not resolve IL type token 0x{Token:X8}: {Message}",
+                metadataToken,
+                ex.Message);
+        }
+    }
+
+    private static void TryResolveIlMemberToken(
+        Module module,
+        int metadataToken,
+        Type[]? genericTypeArgs,
+        Type[]? genericMethodArgs,
+        HashSet<Type> referencedTypes,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        try
+        {
+            MemberInfo? member = module.ResolveMember(metadataToken, genericTypeArgs, genericMethodArgs);
+            if (member is null)
+            {
+                return;
+            }
+
+            if (member.DeclaringType is Type declaringType)
+            {
+                AddTypeAndGenericArguments(declaringType, referencedTypes, depth: 0);
+            }
+
+            if (member is FieldInfo fieldInfo)
+            {
+                AddTypeAndGenericArguments(fieldInfo.FieldType, referencedTypes, depth: 0);
+            }
+            else if (member is MethodBase methodBase)
+            {
+                foreach (ParameterInfo parameter in methodBase.GetParameters())
+                {
+                    AddTypeAndGenericArguments(parameter.ParameterType, referencedTypes, depth: 0);
+                }
+
+                if (methodBase is MethodInfo methodInfo)
+                {
+                    AddTypeAndGenericArguments(methodInfo.ReturnType, referencedTypes, depth: 0);
+                    if (methodInfo.IsGenericMethod)
+                    {
+                        foreach (Type genericArg in methodInfo.GetGenericArguments())
+                        {
+                            AddTypeAndGenericArguments(genericArg, referencedTypes, depth: 0);
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Could not resolve IL member token 0x{Token:X8}: {Message}",
+                metadataToken,
+                ex.Message);
+        }
+    }
+
+    private static void AddTypeAndGenericArguments(Type? type, HashSet<Type> referencedTypes, int depth)
+    {
+        if (type is null || depth > 4)
+        {
+            return;
+        }
+
+        referencedTypes.Add(type);
+
+        if (type.IsByRef || type.IsArray || type.IsPointer)
+        {
+            AddTypeAndGenericArguments(type.GetElementType(), referencedTypes, depth + 1);
+            return;
+        }
+
+        if (type.IsGenericType)
+        {
+            referencedTypes.Add(type.GetGenericTypeDefinition());
+            foreach (Type genericArg in type.GetGenericArguments())
+            {
+                AddTypeAndGenericArguments(genericArg, referencedTypes, depth + 1);
+            }
+        }
+    }
+
+    private static (OpCode[] SingleByte, OpCode[] MultiByte) BuildIlOpCodeTables()
+    {
+        OpCode[] singleByte = new OpCode[256];
+        OpCode[] multiByte = new OpCode[256];
+
+        foreach (FieldInfo field in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
+        {
+            if (field.GetValue(null) is not OpCode opCode)
+            {
+                continue;
+            }
+
+            ushort value = unchecked((ushort)opCode.Value);
+            if (value < 0x100)
+            {
+                singleByte[value] = opCode;
+            }
+            else if ((value & 0xFF00) == 0xFE00)
+            {
+                multiByte[value & 0xFF] = opCode;
+            }
+        }
+
+        return (singleByte, multiByte);
+    }
+
     private static MValidationAndStorageMetadata ExtractLayer4ValidationAndStorage(
         IServiceProvider scopedProvider,
         Type? requestBodyType,
         Type? unwrappedResponseType,
         Type? controllerType,
         List<(ParameterInfo Param, MApiParameterDescriptor Descriptor)> parameterPairs,
+        IReadOnlyList<MApiParameterDescriptor> allParameters,
+        IReadOnlyList<Type> mediatorRequestTypes,
         List<EfEntityModelEntry> efEntities,
-        IMLog<ApiAnatomyScanner> logger)
+        ILogger<ApiAnatomyScanner> logger)
     {
         Dictionary<string, MFieldConstraintDescriptor> constraintsByPath = new(StringComparer.OrdinalIgnoreCase);
         string? validatorTypeName = null;
+        Type? openValidatorInterface = null;
 
         if (requestBodyType is not null && IsComplexDtoType(requestBodyType))
         {
@@ -1038,19 +2467,76 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
             try
             {
-                Type validatorServiceType = typeof(IValidator<>).MakeGenericType(requestBodyType);
-                if (scopedProvider.GetService(validatorServiceType) is IValidator validator)
+                openValidatorInterface = ResolveFluentValidatorOpenGenericType(logger);
+                if (openValidatorInterface is not null)
                 {
-                    validatorTypeName = validator.GetType().FullName;
-                    MergeFluentValidationConstraints(validator, requestBodyType, constraintsByPath);
+                    Type validatorServiceType = openValidatorInterface.MakeGenericType(requestBodyType);
+                    object? validator = scopedProvider.GetService(validatorServiceType);
+                    if (validator is not null)
+                    {
+                        validatorTypeName = validator.GetType().FullName;
+                        MergeFluentValidationConstraints(validator, requestBodyType, constraintsByPath);
+                    }
                 }
             }
             catch (Exception ex)
             {
-                logger.Warn(
+                logger.LogWarning(
+                    ex,
                     "[ApiAnatomyScanner] Failed resolving IValidator<{RequestType}>: {Message}",
                     requestBodyType.FullName,
                     ex.Message);
+            }
+        }
+
+        // Resolve FluentValidation IValidator<TRequest> for MediatR queries/commands constructed inside the action
+        // (supports DeferValidationToMediatorPipeline where controller binds query/body params and dispatches a Query/Command).
+        if (mediatorRequestTypes.Count > 0)
+        {
+            openValidatorInterface ??= ResolveFluentValidatorOpenGenericType(logger);
+            if (openValidatorInterface is not null)
+            {
+                HashSet<string>? allowedQueryParamNames = requestBodyType is null
+                    ? new HashSet<string>(
+                        allParameters
+                            .Where(static p => string.Equals(p.Source, "Query", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(p.Source, "Route", StringComparison.OrdinalIgnoreCase))
+                            .Select(static p => p.Name),
+                        StringComparer.OrdinalIgnoreCase)
+                    : null;
+
+                foreach (Type mediatorReqType in mediatorRequestTypes)
+                {
+                    if (mediatorReqType == requestBodyType)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        Type validatorServiceType = openValidatorInterface.MakeGenericType(mediatorReqType);
+                        object? mediatorValidator = scopedProvider.GetService(validatorServiceType);
+                        if (mediatorValidator is null)
+                        {
+                            continue;
+                        }
+
+                        validatorTypeName ??= mediatorValidator.GetType().FullName;
+                        MergeFluentValidationConstraints(
+                            mediatorValidator,
+                            mediatorReqType,
+                            constraintsByPath,
+                            allowedPropertyNames: allowedQueryParamNames);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogWarning(
+                            ex,
+                            "[ApiAnatomyScanner] Failed resolving MediatR pipeline IValidator<{RequestType}>: {Message}",
+                            mediatorReqType.FullName,
+                            ex.Message);
+                    }
+                }
             }
         }
 
@@ -1108,7 +2594,9 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             }
 
             // Skip base MEntity infrastructure properties when someone binds an MEntity directly unless decorated
-            if (prop.DeclaringType == typeof(MEntity) && string.Equals(prop.Name, nameof(MEntity.DomainEvents), StringComparison.Ordinal))
+            if (prop.DeclaringType is not null
+                && MatchesTypeName(prop.DeclaringType, "MEntity")
+                && string.Equals(prop.Name, "DomainEvents", StringComparison.Ordinal))
             {
                 continue;
             }
@@ -1125,10 +2613,14 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             {
                 FieldPath = prop.Name,
                 TypeName = underlying.FullName ?? underlying.Name,
-                IsSensitive = prop.IsDefined(typeof(MTraceSensitiveAttribute), inherit: true)
+                IsSensitive = HasAttributeByName(prop, "MTraceSensitiveAttribute")
             };
 
             // Inspect DataAnnotations
+            NullabilityInfo propNullInfo = nullabilityCtx.Create(prop);
+            field.IsNullable = Nullable.GetUnderlyingType(prop.PropertyType) is not null
+                || propNullInfo.WriteState == NullabilityState.Nullable;
+
             RequiredAttribute? reqAttr = prop.GetCustomAttribute<RequiredAttribute>(inherit: true);
             if (reqAttr is not null)
             {
@@ -1140,8 +2632,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             }
             else if (prop.IsDefined(typeof(RequiredMemberAttribute), inherit: true))
             {
-                NullabilityInfo nullInfo = nullabilityCtx.Create(prop);
-                if (nullInfo.WriteState == NullabilityState.NotNull)
+                if (propNullInfo.WriteState == NullabilityState.NotNull)
                 {
                     field.IsNotNull = true;
                 }
@@ -1282,94 +2773,215 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         return descriptor;
     }
 
-    private static void MergeFluentValidationConstraints(
-        IValidator validator,
-        Type requestBodyType,
-        Dictionary<string, MFieldConstraintDescriptor> constraintsByPath)
+    private static Type? ResolveFluentValidatorOpenGenericType(ILogger<ApiAnatomyScanner> logger)
     {
-        IValidatorDescriptor descriptor = validator.CreateDescriptor();
-        foreach (IValidationRule rule in descriptor.Rules)
+        Type? cached = _fluentValidatorOpenGenericType;
+        if (cached is not null)
         {
-            if (string.IsNullOrWhiteSpace(rule.PropertyName))
+            return cached;
+        }
+
+        foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (asm.IsDynamic || IsFrameworkSystemAssembly(asm))
             {
                 continue;
             }
 
-            if (!constraintsByPath.TryGetValue(rule.PropertyName, out MFieldConstraintDescriptor? field))
+            try
             {
-                Type memberType = rule.TypeToValidate
-                    ?? requestBodyType.GetProperty(rule.PropertyName, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase)?.PropertyType
+                Type? candidate = asm.GetType("FluentValidation.IValidator`1", throwOnError: false);
+                if (candidate is { IsInterface: true, IsGenericTypeDefinition: true })
+                {
+                    _fluentValidatorOpenGenericType = candidate;
+                    return candidate;
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(
+                    ex,
+                    "[ApiAnatomyScanner] Failed probing FluentValidation.IValidator<> in assembly {Assembly}.",
+                    asm.FullName);
+            }
+        }
+
+        return null;
+    }
+
+    private static void MergeFluentValidationConstraints(
+        object validator,
+        Type requestBodyType,
+        Dictionary<string, MFieldConstraintDescriptor> constraintsByPath,
+        HashSet<string>? allowedPropertyNames = null)
+    {
+        MethodInfo? createDescriptorMethod = validator.GetType().GetMethod(
+            "CreateDescriptor",
+            BindingFlags.Public | BindingFlags.Instance,
+            binder: null,
+            types: Type.EmptyTypes,
+            modifiers: null);
+
+        if (createDescriptorMethod is null)
+        {
+            Type? iValidatorIface = validator.GetType().GetInterfaces()
+                .FirstOrDefault(static i => string.Equals(i.FullName, "FluentValidation.IValidator", StringComparison.Ordinal));
+            createDescriptorMethod = iValidatorIface?.GetMethod(
+                "CreateDescriptor",
+                BindingFlags.Public | BindingFlags.Instance,
+                binder: null,
+                types: Type.EmptyTypes,
+                modifiers: null);
+        }
+
+        object? descriptor = createDescriptorMethod?.Invoke(validator, null);
+        if (descriptor is null)
+        {
+            return;
+        }
+
+        if (GetPropertyValue(descriptor, "Rules") is not System.Collections.IEnumerable rules)
+        {
+            return;
+        }
+
+        foreach (object? rule in rules)
+        {
+            if (rule is null)
+            {
+                continue;
+            }
+
+            string? propertyName = GetStringPropertyValue(rule, "PropertyName");
+            if (string.IsNullOrWhiteSpace(propertyName))
+            {
+                continue;
+            }
+
+            if (allowedPropertyNames is not null
+                && !allowedPropertyNames.Contains(propertyName)
+                && !PaginationParamNames.Contains(propertyName))
+            {
+                continue;
+            }
+
+            if (!constraintsByPath.TryGetValue(propertyName, out MFieldConstraintDescriptor? field))
+            {
+                Type memberType = GetPropertyValue(rule, "TypeToValidate") as Type
+                    ?? requestBodyType.GetProperty(propertyName, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase)?.PropertyType
                     ?? typeof(string);
                 Type underlying = Nullable.GetUnderlyingType(memberType) ?? memberType;
 
                 field = new MFieldConstraintDescriptor
                 {
-                    FieldPath = rule.PropertyName,
+                    FieldPath = propertyName,
                     TypeName = underlying.FullName ?? underlying.Name
                 };
-                constraintsByPath[rule.PropertyName] = field;
+                constraintsByPath[propertyName] = field;
             }
 
-            foreach (IRuleComponent component in rule.Components)
+            if (GetPropertyValue(rule, "Components") is not System.Collections.IEnumerable components)
             {
-                ApplyFluentPropertyValidator(component.Validator, field);
+                continue;
+            }
+
+            foreach (object? component in components)
+            {
+                if (component is null)
+                {
+                    continue;
+                }
+
+                object? propValidator = GetPropertyValue(component, "Validator");
+                if (propValidator is not null)
+                {
+                    ApplyFluentPropertyValidator(propValidator, field);
+                }
             }
         }
     }
 
-    private static void ApplyFluentPropertyValidator(IPropertyValidator propValidator, MFieldConstraintDescriptor field)
+    private static void ApplyFluentPropertyValidator(object propValidator, MFieldConstraintDescriptor field)
     {
-        if (propValidator is INotNullValidator)
+        Type validatorType = propValidator.GetType();
+        string? validatorName = GetStringPropertyValue(propValidator, "Name");
+
+        if (InheritsOrImplementsTypeName(validatorType, "INotNullValidator")
+            || InheritsOrImplementsTypeName(validatorType, "NotNullValidator")
+            || string.Equals(validatorName, "NotNullValidator", StringComparison.OrdinalIgnoreCase))
         {
             field.IsNotNull = true;
         }
 
-        if (propValidator is INotEmptyValidator)
+        if (InheritsOrImplementsTypeName(validatorType, "INotEmptyValidator")
+            || InheritsOrImplementsTypeName(validatorType, "NotEmptyValidator")
+            || string.Equals(validatorName, "NotEmptyValidator", StringComparison.OrdinalIgnoreCase))
         {
             field.IsNotNull = true;
             field.IsNotEmpty = true;
         }
 
-        if (propValidator is ILengthValidator lengthVal)
+        bool isLengthValidator = InheritsOrImplementsTypeName(validatorType, "ILengthValidator")
+            || InheritsOrImplementsTypeName(validatorType, "LengthValidator")
+            || InheritsOrImplementsTypeName(validatorType, "MaximumLengthValidator")
+            || InheritsOrImplementsTypeName(validatorType, "MinimumLengthValidator")
+            || InheritsOrImplementsTypeName(validatorType, "ExactLengthValidator");
+        if (isLengthValidator)
         {
-            if (lengthVal.Min > 0 || propValidator is IMinimumLengthValidator)
+            int min = GetPropertyValue(propValidator, "Min") is int minVal ? minVal : 0;
+            int max = GetPropertyValue(propValidator, "Max") is int maxVal ? maxVal : -1;
+            bool isMinLengthValidator = InheritsOrImplementsTypeName(validatorType, "IMinimumLengthValidator")
+                || InheritsOrImplementsTypeName(validatorType, "MinimumLengthValidator");
+
+            if (min > 0 || isMinLengthValidator)
             {
-                field.MinLength = MergeLowerInt(field.MinLength, lengthVal.Min);
-                if (lengthVal.Min > 0)
+                field.MinLength = MergeLowerInt(field.MinLength, min);
+                if (min > 0)
                 {
                     field.IsNotEmpty = true;
                 }
             }
 
-            if (lengthVal.Max >= 0)
+            if (max >= 0)
             {
-                field.MaxLength = MergeUpperInt(field.MaxLength, lengthVal.Max);
+                field.MaxLength = MergeUpperInt(field.MaxLength, max);
             }
         }
 
-        if (propValidator is IComparisonValidator compVal && TryConvertToDecimal(compVal.ValueToCompare, out decimal compDec))
+        bool isComparisonValidator = InheritsOrImplementsTypeName(validatorType, "IComparisonValidator")
+            || InheritsOrImplementsTypeName(validatorType, "GreaterThanValidator")
+            || InheritsOrImplementsTypeName(validatorType, "GreaterThanOrEqualValidator")
+            || InheritsOrImplementsTypeName(validatorType, "LessThanValidator")
+            || InheritsOrImplementsTypeName(validatorType, "LessThanOrEqualValidator");
+        if (isComparisonValidator
+            && TryConvertToDecimal(GetPropertyValue(propValidator, "ValueToCompare"), out decimal compDec))
         {
-            switch (compVal.Comparison)
+            string? comparisonName = GetPropertyValue(propValidator, "Comparison")?.ToString();
+            switch (comparisonName)
             {
-                case Comparison.GreaterThan:
+                case "GreaterThan":
                     field.GreaterThan = MergeLowerDecimal(field.GreaterThan, compDec);
                     break;
-                case Comparison.GreaterThanOrEqual:
+                case "GreaterThanOrEqual":
                     field.GreaterThanOrEqual = MergeLowerDecimal(field.GreaterThanOrEqual, compDec);
                     break;
-                case Comparison.LessThan:
+                case "LessThan":
                     field.LessThan = MergeUpperDecimal(field.LessThan, compDec);
                     break;
-                case Comparison.LessThanOrEqual:
+                case "LessThanOrEqual":
                     field.LessThanOrEqual = MergeUpperDecimal(field.LessThanOrEqual, compDec);
                     break;
             }
         }
 
-        if (propValidator is IBetweenValidator betweenVal)
+        bool isBetweenValidator = InheritsOrImplementsTypeName(validatorType, "IBetweenValidator")
+            || InheritsOrImplementsTypeName(validatorType, "InclusiveBetweenValidator")
+            || InheritsOrImplementsTypeName(validatorType, "ExclusiveBetweenValidator");
+        if (isBetweenValidator)
         {
-            bool isExclusive = string.Equals(propValidator.Name, "ExclusiveBetweenValidator", StringComparison.OrdinalIgnoreCase);
-            if (TryConvertToDecimal(betweenVal.From, out decimal fromDec))
+            bool isExclusive = string.Equals(validatorName, "ExclusiveBetweenValidator", StringComparison.OrdinalIgnoreCase)
+                || InheritsOrImplementsTypeName(validatorType, "ExclusiveBetweenValidator");
+            if (TryConvertToDecimal(GetPropertyValue(propValidator, "From"), out decimal fromDec))
             {
                 if (isExclusive)
                 {
@@ -1381,7 +2993,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 }
             }
 
-            if (TryConvertToDecimal(betweenVal.To, out decimal toDec))
+            if (TryConvertToDecimal(GetPropertyValue(propValidator, "To"), out decimal toDec))
             {
                 if (isExclusive)
                 {
@@ -1394,23 +3006,48 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             }
         }
 
-        if (propValidator is IRegularExpressionValidator regexVal && !string.IsNullOrWhiteSpace(regexVal.Expression))
+        if ((InheritsOrImplementsTypeName(validatorType, "IRegularExpressionValidator")
+            || InheritsOrImplementsTypeName(validatorType, "RegularExpressionValidator"))
+            && GetStringPropertyValue(propValidator, "Expression") is string regexExpression
+            && !string.IsNullOrWhiteSpace(regexExpression))
         {
-            field.RegexPattern ??= regexVal.Expression;
+            field.RegexPattern ??= regexExpression;
         }
 
-        if (propValidator is IEmailValidator
-            || string.Equals(propValidator.Name, "EmailValidator", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(propValidator.Name, "AspNetCoreCompatibleEmailValidator", StringComparison.OrdinalIgnoreCase))
+        if (InheritsOrImplementsTypeName(validatorType, "IEmailValidator")
+            || InheritsOrImplementsTypeName(validatorType, "EmailValidator")
+            || InheritsOrImplementsTypeName(validatorType, "AspNetCoreCompatibleEmailValidator")
+            || string.Equals(validatorName, "EmailValidator", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(validatorName, "AspNetCoreCompatibleEmailValidator", StringComparison.OrdinalIgnoreCase))
         {
             field.IsEmail = true;
+        }
+
+        if (InheritsOrImplementsTypeName(validatorType, "IStringEnumValidator")
+            || InheritsOrImplementsTypeName(validatorType, "StringEnumValidator")
+            || InheritsOrImplementsTypeName(validatorType, "IEnumValidator")
+            || InheritsOrImplementsTypeName(validatorType, "EnumValidator"))
+        {
+            Type? enumType = GetPropertyValue(propValidator, "EnumType") as Type
+                ?? validatorType.GetField("_enumType", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(propValidator) as Type;
+            if (enumType is { IsEnum: true })
+            {
+                string[] names = Enum.GetNames(enumType);
+                if (names.Length > 0)
+                {
+                    int maxNameLen = names.Max(static n => n.Length);
+                    field.MaxLength = MergeUpperInt(field.MaxLength, maxNameLen);
+                    field.IsNotNull = true;
+                    field.IsNotEmpty = true;
+                }
+            }
         }
     }
 
     private static List<EfEntityModelEntry> CollectEfCoreEntityModels(
         IServiceProvider scopedProvider,
         List<RouteEndpoint> routeEndpoints,
-        IMLog<ApiAnatomyScanner> logger)
+        ILogger<ApiAnatomyScanner> logger)
     {
         HashSet<Type> candidateContextTypes = [];
 
@@ -1444,16 +3081,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
         foreach (Assembly loadedAsm in AppDomain.CurrentDomain.GetAssemblies())
         {
-            if (loadedAsm.IsDynamic)
-            {
-                continue;
-            }
-
-            string? name = loadedAsm.GetName().Name;
-            if (name is null
-                || name.StartsWith("System.", StringComparison.Ordinal)
-                || name.StartsWith("Microsoft.", StringComparison.Ordinal)
-                || string.Equals(name, "netstandard", StringComparison.Ordinal))
+            if (loadedAsm.IsDynamic || IsFrameworkSystemAssembly(loadedAsm))
             {
                 continue;
             }
@@ -1470,7 +3098,11 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             }
             catch (ReflectionTypeLoadException ex)
             {
-                logger.Debug("[ApiAnatomyScanner] Partial type load scanning DbContexts in {Assembly}: {Message}", asm.FullName, ex.Message);
+                logger.LogDebug(
+                    ex,
+                    "[ApiAnatomyScanner] Partial type load scanning DbContexts in {Assembly}: {Message}",
+                    asm.FullName,
+                    ex.Message);
                 types = ex.Types.OfType<Type>().ToArray();
             }
 
@@ -1480,7 +3112,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                     && !t.IsGenericTypeDefinition
                     && typeof(DbContext).IsAssignableFrom(t)
                     && t != typeof(DbContext)
-                    && t != typeof(MDbContext))
+                    && !MatchesTypeName(t, "MDbContext")
+                    && !MatchesTypeName(t, "MDbContextBase"))
                 {
                     candidateContextTypes.Add(t);
                 }
@@ -1488,21 +3121,41 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         }
 
         List<DbContext> resolvedContexts = [];
+        List<DbContext> ownedFallbackContexts = [];
         HashSet<Type> seenContextRuntimeTypes = [];
+        HashSet<Type> failedRegisteredContextTypes = [];
+        HashSet<Type> catalogContextTypes = catalog is not null
+            ? [.. catalog.DbContextTypes]
+            : [];
 
-        void TryResolveContext(Type serviceType)
+        void TryResolveContext(IServiceProvider provider, Type serviceType, bool trackFailures)
         {
+            if (seenContextRuntimeTypes.Contains(serviceType))
+            {
+                return;
+            }
+
             try
             {
-                if (scopedProvider.GetService(serviceType) is DbContext ctx
+                if (provider.GetService(serviceType) is DbContext ctx
                     && seenContextRuntimeTypes.Add(ctx.GetType()))
                 {
                     resolvedContexts.Add(ctx);
                 }
+                else if (trackFailures && catalogContextTypes.Contains(serviceType))
+                {
+                    failedRegisteredContextTypes.Add(serviceType);
+                }
             }
             catch (Exception ex)
             {
-                logger.Warn(
+                if (trackFailures)
+                {
+                    failedRegisteredContextTypes.Add(serviceType);
+                }
+
+                logger.LogWarning(
+                    ex,
                     "[ApiAnatomyScanner] Could not resolve DbContext {ContextType} during scan: {Message}",
                     serviceType.FullName,
                     ex.Message);
@@ -1511,62 +3164,415 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
         foreach (Type ctxType in candidateContextTypes)
         {
-            TryResolveContext(ctxType);
+            TryResolveContext(scopedProvider, ctxType, trackFailures: true);
         }
 
-        TryResolveContext(typeof(MDbContext));
-        TryResolveContext(typeof(DbContext));
-
-        Dictionary<Type, EfEntityModelEntry> entitiesByClrType = [];
-        foreach (DbContext dbContext in resolvedContexts)
+        foreach (Type mDbContextType in FindLoadedTypesByName("MDbContext", logger))
         {
+            if (!mDbContextType.IsGenericTypeDefinition && typeof(DbContext).IsAssignableFrom(mDbContextType))
+            {
+                TryResolveContext(scopedProvider, mDbContextType, trackFailures: false);
+            }
+        }
+
+        TryResolveContext(scopedProvider, typeof(DbContext), trackFailures: false);
+
+        // Layer 1 (Multi-tenant scope bootstrap): If any registered DbContext failed to resolve in the
+        // tenant-less scan scope (e.g., Tier-3 DB-per-tenant DbContext requiring a tenant context),
+        // bootstrap a configured tenant into a child DI scope and retry resolving the missing DbContexts.
+        IServiceScope? tenantScanScope = null;
+        EventConsumerSecuritySimulationModule.BootstrappedTenantScope? bootstrappedTenant = null;
+        try
+        {
+            List<Type> unresolvedRegistered = failedRegisteredContextTypes
+                .Where(t => !seenContextRuntimeTypes.Contains(t))
+                .ToList();
+
+            if (unresolvedRegistered.Count > 0)
+            {
+                IServiceScopeFactory? scopeFactory = scopedProvider.GetService<IServiceScopeFactory>();
+                SecurityHostServiceDescriptorSnapshot? descriptorSnapshot =
+                    scopedProvider.GetService<SecurityHostServiceDescriptorSnapshot>();
+
+                if (scopeFactory is not null)
+                {
+                    tenantScanScope = scopeFactory.CreateScope();
+                    try
+                    {
+                        IConfiguration? scanConfig = tenantScanScope.ServiceProvider.GetService<IConfiguration>();
+                        bootstrappedTenant = EventConsumerSecuritySimulationModule
+                            .TryBootstrapTenantContextInScopeAsync(
+                                tenantScanScope.ServiceProvider,
+                                scanConfig,
+                                preferredTenantIdentifier: null,
+                                CancellationToken.None,
+                                descriptorSnapshot?.Descriptors)
+                            .GetAwaiter()
+                            .GetResult();
+
+                        if (bootstrappedTenant.IsBootstrapped)
+                        {
+                            logger.LogDebug(
+                                "[ApiAnatomyScanner] Bootstrapped tenant '{TenantId}' via {Mechanism} for EF Core model scan.",
+                                bootstrappedTenant.TenantIdentifier ?? bootstrappedTenant.TenantId,
+                                bootstrappedTenant.Mechanism);
+
+                            foreach (Type missingCtxType in unresolvedRegistered)
+                            {
+                                TryResolveContext(tenantScanScope.ServiceProvider, missingCtxType, trackFailures: false);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogDebug(
+                            ex,
+                            "[ApiAnatomyScanner] Tenant-bootstrapped DbContext resolution fallback encountered an error: {Message}",
+                            ex.Message);
+                    }
+                }
+            }
+
+            // Layer 2 (Resilient read-only model-inspection fallback): For any registered DbContext that STILL
+            // could not be resolved via DI (for example tenant connection factory throws outside full bus/request pipeline),
+            // instantiate a temporary DbContext with read-only relational DbContextOptions purely to inspect dbContext.Model.
+            // EF Core compiles IModel in-memory without opening a live database connection.
+            List<Type> stillUnresolved = failedRegisteredContextTypes
+                .Where(t => !seenContextRuntimeTypes.Contains(t))
+                .ToList();
+
+            if (stillUnresolved.Count > 0)
+            {
+                IServiceProvider fallbackProvider = tenantScanScope?.ServiceProvider ?? scopedProvider;
+                SecurityContainerDatabaseMetadata? containerMetadata =
+                    scopedProvider.GetService<SecurityContainerDatabaseMetadata>();
+
+                foreach (Type missingCtxType in stillUnresolved)
+                {
+                    DbContext? fallbackCtx = TryCreateReadOnlyModelInspectionContext(
+                        fallbackProvider,
+                        missingCtxType,
+                        containerMetadata,
+                        logger);
+
+                    if (fallbackCtx is not null && seenContextRuntimeTypes.Add(fallbackCtx.GetType()))
+                    {
+                        resolvedContexts.Add(fallbackCtx);
+                        ownedFallbackContexts.Add(fallbackCtx);
+                    }
+                }
+            }
+
+            Dictionary<Type, EfEntityModelEntry> entitiesByClrType = [];
+            foreach (DbContext dbContext in resolvedContexts)
+            {
+                try
+                {
+                    foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
+                    {
+                        Type clrType = entityType.ClrType;
+                        if (entityType.IsOwned() || entitiesByClrType.ContainsKey(clrType))
+                        {
+                            continue;
+                        }
+
+                        StoreObjectIdentifier? tableId = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table);
+                        List<MDbColumnConstraintDescriptor> columns = [];
+
+                        foreach (IProperty prop in entityType.GetProperties())
+                        {
+                            string columnName = (tableId.HasValue ? prop.GetColumnName(tableId.Value) : null)
+                                ?? prop.GetColumnName()
+                                ?? prop.Name;
+
+                            columns.Add(new MDbColumnConstraintDescriptor
+                            {
+                                PropertyName = prop.Name,
+                                ColumnName = columnName,
+                                IsNullable = prop.IsNullable,
+                                MaxLength = prop.GetMaxLength(),
+                                IsPrimaryKey = prop.IsPrimaryKey()
+                            });
+                        }
+
+                        bool isTenantScoped = IsEntityTenantScoped(clrType);
+                        entitiesByClrType[clrType] = new EfEntityModelEntry(
+                            clrType,
+                            NormalizeEntityStem(clrType.Name),
+                            isTenantScoped,
+                            columns);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "[ApiAnatomyScanner] Failed reading EF Core model from {ContextType}: {Message}",
+                        dbContext.GetType().FullName,
+                        ex.Message);
+                }
+            }
+
+            return [.. entitiesByClrType.Values];
+        }
+        finally
+        {
+            foreach (DbContext fallbackCtx in ownedFallbackContexts)
+            {
+                try
+                {
+                    fallbackCtx.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    logger.LogDebug(
+                        ex,
+                        "[ApiAnatomyScanner] Ignoring dispose error on temporary model-inspection DbContext {ContextType}: {Message}",
+                        fallbackCtx.GetType().FullName,
+                        ex.Message);
+                }
+            }
+
+            bootstrappedTenant?.Dispose();
+            tenantScanScope?.Dispose();
+        }
+    }
+
+    private static DbContext? TryCreateReadOnlyModelInspectionContext(
+        IServiceProvider serviceProvider,
+        Type dbContextType,
+        SecurityContainerDatabaseMetadata? containerMetadata,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        List<(string ProviderName, string ConnectionString)> providerCandidates = [];
+
+        if (containerMetadata is not null && !string.IsNullOrWhiteSpace(containerMetadata.ProviderName))
+        {
+            string conn = containerMetadata.DistinctDatabases.Count > 0
+                ? containerMetadata.DistinctDatabases[0].ConnectionString
+                : containerMetadata.ConnectionString;
+            if (!string.IsNullOrWhiteSpace(conn))
+            {
+                providerCandidates.Add((containerMetadata.ProviderName, conn));
+            }
+        }
+
+        // Probe available relational EF Core providers matching the host's loaded assemblies (no network connection
+        // is opened just to build dbContext.Model), with in-memory SQLite as the universal final fallback.
+        providerCandidates.Add(("SqlServer", "Server=localhost;Database=SecurityModelScan;TrustServerCertificate=True;"));
+        providerCandidates.Add(("PostgreSql", "Host=localhost;Database=security_model_scan;Username=postgres;Password=postgres"));
+        providerCandidates.Add(("Sqlite", "DataSource=:memory:"));
+
+        HashSet<string> attemptedProviders = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach ((string providerName, string connectionString) in providerCandidates)
+        {
+            if (!attemptedProviders.Add(providerName))
+            {
+                continue;
+            }
+
+            DbContextOptions? tempOptions = BuildTemporaryDbContextOptions(
+                dbContextType,
+                providerName,
+                connectionString,
+                logger);
+
+            if (tempOptions is null)
+            {
+                continue;
+            }
+
+            DbContext? candidate = InstantiateDbContextWithOptions(
+                serviceProvider,
+                dbContextType,
+                tempOptions,
+                logger);
+
+            if (candidate is null)
+            {
+                continue;
+            }
+
             try
             {
-                foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
-                {
-                    Type clrType = entityType.ClrType;
-                    if (entityType.IsOwned() || entitiesByClrType.ContainsKey(clrType))
-                    {
-                        continue;
-                    }
-
-                    StoreObjectIdentifier? tableId = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table);
-                    List<MDbColumnConstraintDescriptor> columns = [];
-
-                    foreach (IProperty prop in entityType.GetProperties())
-                    {
-                        string columnName = (tableId.HasValue ? prop.GetColumnName(tableId.Value) : null)
-                            ?? prop.GetColumnName()
-                            ?? prop.Name;
-
-                        columns.Add(new MDbColumnConstraintDescriptor
-                        {
-                            PropertyName = prop.Name,
-                            ColumnName = columnName,
-                            IsNullable = prop.IsNullable,
-                            MaxLength = prop.GetMaxLength(),
-                            IsPrimaryKey = prop.IsPrimaryKey()
-                        });
-                    }
-
-                    bool isTenantScoped = IsEntityTenantScoped(clrType);
-                    entitiesByClrType[clrType] = new EfEntityModelEntry(
-                        clrType,
-                        NormalizeEntityStem(clrType.Name),
-                        isTenantScoped,
-                        columns);
-                }
+                // Verify that Model compiles cleanly under this relational provider before accepting it.
+                _ = candidate.Model.GetEntityTypes();
+                logger.LogInformation(
+                    "[ApiAnatomyScanner] Extracted EF Core model for {ContextType} using temporary read-only {ProviderName} fallback options.",
+                    dbContextType.FullName,
+                    providerName);
+                return candidate;
             }
             catch (Exception ex)
             {
-                logger.Warn(
-                    "[ApiAnatomyScanner] Failed reading EF Core model from {ContextType}: {Message}",
-                    dbContext.GetType().FullName,
+                logger.LogDebug(
+                    ex,
+                    "[ApiAnatomyScanner] Temporary {ProviderName} model inspection failed for {ContextType}: {Message}",
+                    providerName,
+                    dbContextType.FullName,
                     ex.Message);
+                try
+                {
+                    candidate.Dispose();
+                }
+                catch (Exception disposeEx)
+                {
+                    logger.LogDebug(
+                        disposeEx,
+                        "[ApiAnatomyScanner] Ignoring dispose failure on rejected fallback DbContext {ContextType}: {Message}",
+                        dbContextType.FullName,
+                        disposeEx.Message);
+                }
             }
         }
 
-        return [.. entitiesByClrType.Values];
+        return null;
+    }
+
+    private static DbContextOptions? BuildTemporaryDbContextOptions(
+        Type dbContextType,
+        string providerName,
+        string connectionString,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        try
+        {
+            Type builderType = typeof(DbContextOptionsBuilder<>).MakeGenericType(dbContextType);
+            if (Activator.CreateInstance(builderType) is not DbContextOptionsBuilder optionsBuilder)
+            {
+                return null;
+            }
+
+            if (string.Equals(providerName, "Sqlite", StringComparison.OrdinalIgnoreCase))
+            {
+                optionsBuilder.UseSqlite(connectionString);
+                return optionsBuilder.Options;
+            }
+
+            MethodInfo? providerExtension = SecurityDatabaseProviderHelper.FindRelationalUseExtension(providerName);
+            if (providerExtension is null)
+            {
+                return null;
+            }
+
+            ParameterInfo[] parameters = providerExtension.GetParameters();
+            object?[] invokeArgs = new object?[parameters.Length];
+            invokeArgs[0] = optionsBuilder;
+            invokeArgs[1] = connectionString;
+            for (int i = 2; i < parameters.Length; i++)
+            {
+                invokeArgs[i] = parameters[i].HasDefaultValue ? parameters[i].DefaultValue : null;
+            }
+
+            providerExtension.Invoke(null, invokeArgs);
+            return optionsBuilder.Options;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Could not construct temporary {ProviderName} DbContextOptions for {ContextType}: {Message}",
+                providerName,
+                dbContextType.FullName,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private static DbContext? InstantiateDbContextWithOptions(
+        IServiceProvider serviceProvider,
+        Type dbContextType,
+        DbContextOptions options,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        try
+        {
+            if (ActivatorUtilities.CreateInstance(serviceProvider, dbContextType, options) is DbContext created)
+            {
+                return created;
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] ActivatorUtilities fallback instantiation failed for {ContextType}; trying direct constructor binding: {Message}",
+                dbContextType.FullName,
+                ex.Message);
+        }
+
+        // Secondary constructor fallback for DbContexts whose secondary DI parameters (e.g. tenant info or
+        // optional event dispatchers) cannot be resolved outside a full request/message scope.
+        ConstructorInfo[] constructors = dbContextType
+            .GetConstructors(BindingFlags.Public | BindingFlags.Instance)
+            .OrderBy(static c => c.GetParameters().Length)
+            .ToArray();
+
+        foreach (ConstructorInfo ctor in constructors)
+        {
+            ParameterInfo[] parameters = ctor.GetParameters();
+            object?[] args = new object?[parameters.Length];
+            bool matchedOptions = false;
+
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                Type paramType = parameters[i].ParameterType;
+                if (typeof(DbContextOptions).IsAssignableFrom(paramType) && paramType.IsInstanceOfType(options))
+                {
+                    args[i] = options;
+                    matchedOptions = true;
+                    continue;
+                }
+
+                try
+                {
+                    object? resolved = serviceProvider.GetService(paramType);
+                    if (resolved is not null)
+                    {
+                        args[i] = resolved;
+                        continue;
+                    }
+                }
+                catch (Exception resolveEx)
+                {
+                    logger.LogDebug(
+                        resolveEx,
+                        "[ApiAnatomyScanner] Optional constructor parameter '{ParamName}' ({ParamType}) on {ContextType} could not be resolved; using default value.",
+                        parameters[i].Name,
+                        paramType.FullName,
+                        dbContextType.FullName);
+                }
+
+                args[i] = parameters[i].HasDefaultValue
+                    ? parameters[i].DefaultValue
+                    : (paramType.IsValueType ? Activator.CreateInstance(paramType) : null);
+            }
+
+            if (!matchedOptions && parameters.Length > 0)
+            {
+                continue;
+            }
+
+            try
+            {
+                if (ctor.Invoke(args) is DbContext instance)
+                {
+                    return instance;
+                }
+            }
+            catch (Exception ctorEx)
+            {
+                logger.LogDebug(
+                    ctorEx,
+                    "[ApiAnatomyScanner] Direct constructor invocation failed for {ContextType} ({ParamCount} params): {Message}",
+                    dbContextType.FullName,
+                    parameters.Length,
+                    ctorEx.Message);
+            }
+        }
+
+        return null;
     }
 
     private static EfEntityModelEntry? CorrelateEfEntity(
@@ -1651,33 +3657,45 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
     private static IReadOnlyList<RuleWorkflowDescriptor> CollectRuleWorkflows(
         IServiceProvider scopedProvider,
-        IMLog<ApiAnatomyScanner> logger)
+        ILogger<ApiAnatomyScanner> logger)
     {
-        IRuleSetStore? store = scopedProvider.GetService<IRuleSetStore>();
-        if (store is null)
+        (Type ServiceType, object Instance)? resolvedStore = ResolveServiceByTypeName(
+            scopedProvider,
+            "IRuleSetStore",
+            logger);
+        if (resolvedStore is null)
         {
             return [];
         }
 
+        Type storeServiceType = resolvedStore.Value.ServiceType;
+        object store = resolvedStore.Value.Instance;
+
         List<RuleWorkflowDescriptor> descriptors = [];
         try
         {
-            IReadOnlyList<string> workflowNames = store.GetWorkflowsAsync().GetAwaiter().GetResult();
+            MethodInfo? getWorkflowsMethod = FindInterfaceOrInstanceMethod(store, storeServiceType, "GetWorkflowsAsync", 0);
+            MethodInfo? getAsyncMethod = FindInterfaceOrInstanceMethod(store, storeServiceType, "GetAsync", 1);
+            if (getWorkflowsMethod is null || getAsyncMethod is null)
+            {
+                return [];
+            }
+
+            if (InvokeTaskMethodAndGetResult(getWorkflowsMethod, store) is not IEnumerable<string> workflowNames)
+            {
+                return [];
+            }
+
             foreach (string wfName in workflowNames)
             {
-                string? json = store.GetAsync(wfName).GetAwaiter().GetResult();
+                string? json = InvokeTaskMethodAndGetResult(getAsyncMethod, store, wfName) as string;
                 if (string.IsNullOrWhiteSpace(json))
                 {
                     continue;
                 }
 
-                BoundaryExtractionResult extracted = FeelBoundaryExtractor.Extract(json);
-                List<string> expressions = ExtractRawFeelExpressions(json);
-                List<decimal> thresholds = extracted.Boundaries
-                    .Select(static b => Convert.ToDecimal(b.ThresholdValue, CultureInfo.InvariantCulture))
-                    .Distinct()
-                    .OrderBy(static d => d)
-                    .ToList();
+                List<string> expressions = ExtractRawFeelExpressions(json, logger);
+                List<decimal> thresholds = ExtractFeelNumericThresholds(json, expressions, logger);
                 List<MExternalSinkDescriptor> connectorSinks = ExtractRuleFlowConnectorSinks(json, logger);
 
                 descriptors.Add(new RuleWorkflowDescriptor(wfName, expressions, thresholds, connectorSinks));
@@ -1685,13 +3703,13 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         }
         catch (Exception ex)
         {
-            logger.Warn("[ApiAnatomyScanner] Failed reading workflows from IRuleSetStore: {Message}", ex.Message);
+            logger.LogWarning(ex, "[ApiAnatomyScanner] Failed reading workflows from IRuleSetStore: {Message}", ex.Message);
         }
 
         return descriptors;
     }
 
-    private static List<string> ExtractRawFeelExpressions(string json)
+    private static List<string> ExtractRawFeelExpressions(string json, ILogger<ApiAnatomyScanner> logger)
     {
         List<string> results = [];
         try
@@ -1742,9 +3760,9 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 }
             }
         }
-        catch (JsonException)
+        catch (JsonException ex)
         {
-            // Non-JSON raw expression string
+            logger.LogDebug(ex, "[ApiAnatomyScanner] Treating non-JSON ruleset content as raw FEEL expression.");
             if (!string.IsNullOrWhiteSpace(json))
             {
                 results.Add(json);
@@ -1754,7 +3772,76 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         return results;
     }
 
-    private static List<MExternalSinkDescriptor> ExtractRuleFlowConnectorSinks(string json, IMLog<ApiAnatomyScanner> logger)
+    private static List<decimal> ExtractFeelNumericThresholds(
+        string json,
+        List<string> rawExpressions,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        List<string> expressionsToScan = [.. rawExpressions];
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            JsonElement root = doc.RootElement;
+            if (root.TryGetProperty("rules", out JsonElement rules) && rules.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement rule in rules.EnumerateArray())
+                {
+                    if (rule.TryGetProperty("conditions", out JsonElement conds) && conds.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (JsonElement cond in conds.EnumerateArray())
+                        {
+                            if (cond.ValueKind == JsonValueKind.String)
+                            {
+                                string? condStr = cond.GetString();
+                                if (!string.IsNullOrWhiteSpace(condStr))
+                                {
+                                    expressionsToScan.Add(condStr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch (JsonException ex)
+        {
+            logger.LogDebug(ex, "[ApiAnatomyScanner] Ruleset content is not JSON when scanning decision table rules.");
+        }
+
+        if (expressionsToScan.Count == 0 && !string.IsNullOrWhiteSpace(json))
+        {
+            expressionsToScan.Add(json);
+        }
+
+        List<decimal> thresholds = [];
+        foreach (string expression in expressionsToScan)
+        {
+            foreach (Match m in FeelBetweenRegex.Matches(expression))
+            {
+                if (decimal.TryParse(m.Groups[2].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out decimal lower))
+                {
+                    thresholds.Add(lower);
+                }
+            }
+
+            string stripped = FeelBetweenRegex.Replace(expression, string.Empty);
+            foreach (Match m in FeelComparisonRegex.Matches(stripped))
+            {
+                if (decimal.TryParse(m.Groups[3].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out decimal value))
+                {
+                    thresholds.Add(value);
+                }
+            }
+        }
+
+        return thresholds
+            .Distinct()
+            .OrderBy(static d => d)
+            .ToList();
+    }
+
+    private static List<MExternalSinkDescriptor> ExtractRuleFlowConnectorSinks(string json, ILogger<ApiAnatomyScanner> logger)
     {
         List<MExternalSinkDescriptor> sinks = [];
         try
@@ -1802,7 +3889,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         }
         catch (Exception ex)
         {
-            logger.Debug("[ApiAnatomyScanner] Ignored non-graph ruleset JSON while scanning connector sinks: {Message}", ex.Message);
+            logger.LogDebug(ex, "[ApiAnatomyScanner] Ignored non-graph ruleset JSON while scanning connector sinks: {Message}", ex.Message);
         }
 
         return sinks;
@@ -1814,7 +3901,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         MMediatorAuthMetadata? mediator,
         string? mappedEntityTypeName,
         IReadOnlyList<RuleWorkflowDescriptor> workflows,
-        IMLog<ApiAnatomyScanner> logger)
+        ILogger<ApiAnatomyScanner> logger)
     {
         List<string> matchedWorkflowNames = [];
         List<string> feelExpressions = [];
@@ -1878,13 +3965,13 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 {
                     sinks.Add(new MExternalSinkDescriptor { SinkKind = "Http", TargetName = pt.Name });
                 }
-                else if (typeof(IBackgroundJobScheduler).IsAssignableFrom(pt))
+                else if (InheritsOrImplementsTypeName(pt, "IBackgroundJobScheduler"))
                 {
                     sinks.Add(new MExternalSinkDescriptor { SinkKind = "BackgroundJob", TargetName = pt.Name });
                 }
-                else if (pt.IsGenericType && pt.GetGenericTypeDefinition() == typeof(IMessageRouter<>))
+                else if (FindClosedGenericInterfaceByName(pt, "IMessageRouter`1") is Type routerIface)
                 {
-                    sinks.Add(new MExternalSinkDescriptor { SinkKind = "MessageBus", TargetName = pt.GetGenericArguments()[0].Name });
+                    sinks.Add(new MExternalSinkDescriptor { SinkKind = "MessageBus", TargetName = routerIface.GetGenericArguments()[0].Name });
                 }
                 else if (typeof(DbContext).IsAssignableFrom(pt))
                 {
@@ -1898,7 +3985,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         IServiceProvider scopedProvider,
         string requestTypeName,
         List<MExternalSinkDescriptor> sinks,
-        IMLog<ApiAnatomyScanner> logger)
+        ILogger<ApiAnatomyScanner> logger)
     {
         try
         {
@@ -1911,14 +3998,23 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 return;
             }
 
-            Type? reqIface = FindClosedGenericInterface(reqType, typeof(IRequest<>));
+            Type? reqIface = FindClosedGenericInterfaceByName(reqType, "IRequest`1");
             if (reqIface is null)
             {
                 return;
             }
 
             Type respType = reqIface.GetGenericArguments()[0];
-            Type handlerServiceType = typeof(IRequestHandler<,>).MakeGenericType(reqType, respType);
+            Type? openHandlerInterface = FindOpenGenericInterfaceInAssemblyOrLoaded(
+                reqIface.Assembly,
+                "IRequestHandler`2",
+                logger);
+            if (openHandlerInterface is null)
+            {
+                return;
+            }
+
+            Type handlerServiceType = openHandlerInterface.MakeGenericType(reqType, respType);
             object? handler = scopedProvider.GetService(handlerServiceType);
             if (handler is not null)
             {
@@ -1927,14 +4023,19 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         }
         catch (Exception ex)
         {
-            logger.Debug("[ApiAnatomyScanner] Could not inspect Mediator handler sinks for {RequestType}: {Message}", requestTypeName, ex.Message);
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Could not inspect Mediator handler sinks for {RequestType}: {Message}",
+                requestTypeName,
+                ex.Message);
         }
     }
 
     private static Type? ResolveUnwrappedResponseType(
         RouteEndpoint routeEndpoint,
         MethodInfo? methodInfo,
-        Type? controllerType)
+        Type? controllerType,
+        ILogger<ApiAnatomyScanner> logger)
     {
         Type? candidate = methodInfo?.ReturnType;
 
@@ -1966,7 +4067,127 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             }
         }
 
+        if ((candidate is null || IsUntypedActionReturn(candidate)) && methodInfo is not null)
+        {
+            candidate = InferResponseTypeFromMethodReferences(methodInfo, logger);
+        }
+
         return candidate is not null && !IsUntypedActionReturn(candidate) ? candidate : null;
+    }
+
+    private static Type? InferResponseTypeFromMethodReferences(
+        MethodInfo methodInfo,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        HashSet<Type> referencedTypes = CollectTypesReferencedByMethod(methodInfo, logger);
+        if (referencedTypes.Count == 0)
+        {
+            return null;
+        }
+
+        HashSet<Type> parameterTypes = [];
+        foreach (ParameterInfo parameter in methodInfo.GetParameters())
+        {
+            parameterTypes.Add(parameter.ParameterType);
+        }
+
+        List<Type> mResponseDtoCandidates = [];
+        List<Type> authResponseCandidates = [];
+
+        foreach (Type referencedType in referencedTypes)
+        {
+            if (referencedType.IsGenericType
+                && !referencedType.IsGenericTypeDefinition
+                && referencedType.Name.StartsWith("MResponse`", StringComparison.Ordinal))
+            {
+                Type unwrapped = UnwrapResponseWrappers(referencedType);
+                if (IsConcreteNonPrimitiveResponseDto(unwrapped) && !parameterTypes.Contains(unwrapped))
+                {
+                    mResponseDtoCandidates.Add(unwrapped);
+                }
+            }
+
+            if (IsConcreteNonPrimitiveResponseDto(referencedType)
+                && !parameterTypes.Contains(referencedType)
+                && IsAuthResponseTypeName(referencedType))
+            {
+                authResponseCandidates.Add(referencedType);
+            }
+        }
+
+        if (mResponseDtoCandidates.Count > 0)
+        {
+            return mResponseDtoCandidates
+                .OrderByDescending(static t => IsAuthResponseTypeName(t))
+                .ThenBy(static t => t.FullName ?? t.Name, StringComparer.Ordinal)
+                .First();
+        }
+
+        if (authResponseCandidates.Count > 0)
+        {
+            return authResponseCandidates
+                .OrderBy(static t => t.FullName ?? t.Name, StringComparer.Ordinal)
+                .First();
+        }
+
+        return null;
+    }
+
+    private static bool IsConcreteNonPrimitiveResponseDto(Type type)
+    {
+        if (type.IsPrimitive
+            || type.IsEnum
+            || type.IsInterface
+            || type.IsAbstract
+            || type.IsGenericParameter
+            || type.IsGenericTypeDefinition
+            || type.IsPointer
+            || type.IsByRef
+            || IsUntypedActionReturn(type))
+        {
+            return false;
+        }
+
+        if (type == typeof(string)
+            || type == typeof(decimal)
+            || type == typeof(Guid)
+            || type == typeof(DateTime)
+            || type == typeof(DateTimeOffset)
+            || type == typeof(TimeSpan)
+            || type == typeof(DateOnly)
+            || type == typeof(TimeOnly)
+            || type == typeof(Uri))
+        {
+            return false;
+        }
+
+        string? ns = type.Namespace;
+        if (ns is not null
+            && (string.Equals(ns, "System", StringComparison.Ordinal)
+                || ns.StartsWith("System.", StringComparison.Ordinal)
+                || ns.StartsWith("Microsoft.", StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsAuthResponseTypeName(Type type)
+    {
+        string rawName = type.Name;
+        int tickIndex = rawName.IndexOf('`');
+        string cleanName = tickIndex > 0 ? rawName[..tickIndex] : rawName;
+
+        foreach (string suffix in AuthResponseTypeSuffixes)
+        {
+            if (cleanName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static Type UnwrapResponseWrappers(Type type)
@@ -1990,8 +4211,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             if (def == typeof(Task<>)
                 || def == typeof(ValueTask<>)
                 || def == typeof(ActionResult<>)
-                || def == typeof(MResponse<>)
-                || def == typeof(MPagedResult<>)
+                || string.Equals(def.Name, "MResponse`1", StringComparison.Ordinal)
+                || string.Equals(def.Name, "MPagedResult`1", StringComparison.Ordinal)
                 || def == typeof(IEnumerable<>)
                 || def == typeof(IReadOnlyList<>)
                 || def == typeof(IReadOnlyCollection<>)
@@ -2164,14 +4385,14 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
     private static bool HasSensitiveMembers(Type type)
     {
-        if (type.IsDefined(typeof(MTraceSensitiveAttribute), inherit: true))
+        if (HasAttributeByName(type, "MTraceSensitiveAttribute"))
         {
             return true;
         }
 
         foreach (PropertyInfo prop in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
         {
-            if (prop.IsDefined(typeof(MTraceSensitiveAttribute), inherit: true))
+            if (HasAttributeByName(prop, "MTraceSensitiveAttribute"))
             {
                 return true;
             }
@@ -2189,7 +4410,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
         foreach (PropertyInfo prop in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
         {
-            if (prop.IsDefined(typeof(MTraceSensitiveAttribute), inherit: true))
+            if (HasAttributeByName(prop, "MTraceSensitiveAttribute"))
             {
                 sink.Add(prop.Name);
             }
@@ -2198,12 +4419,6 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
     private static bool IsEntityTenantScoped(Type entityType)
     {
-        if (typeof(ITenantScoped).IsAssignableFrom(entityType)
-            || typeof(Muonroi.Tenancy.Core.Legacy.ITenantScoped).IsAssignableFrom(entityType))
-        {
-            return true;
-        }
-
         return entityType.GetInterfaces().Any(
             static i => string.Equals(i.Name, "ITenantScoped", StringComparison.Ordinal)
                 || string.Equals(i.Name, "IMustHaveTenant", StringComparison.Ordinal));
@@ -2221,7 +4436,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                     || string.Equals(def.Name, "MGenericController`1", StringComparison.Ordinal))
                 {
                     Type candidate = current.GetGenericArguments()[0];
-                    if (typeof(MEntity).IsAssignableFrom(candidate))
+                    if (IsMEntityType(candidate))
                     {
                         return candidate;
                     }
@@ -2234,12 +4449,87 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         return null;
     }
 
-    private static Type? FindClosedGenericBaseType(Type? type, Type openGenericBase)
+    private static bool IsMEntityType(Type type)
+        => InheritsOrImplementsTypeName(type, "MEntity");
+
+    private static bool HasAttributeByName(ICustomAttributeProvider provider, string attributeTypeName)
+    {
+        object[] attributes = provider.GetCustomAttributes(inherit: true);
+        foreach (object attr in attributes)
+        {
+            if (InheritsOrImplementsTypeName(attr.GetType(), attributeTypeName))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchesTypeName(Type type, string shortOrFullName)
+    {
+        if (shortOrFullName.Contains('.'))
+        {
+            if (string.Equals(type.FullName, shortOrFullName, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (type.IsGenericType)
+            {
+                Type genericDef = type.GetGenericTypeDefinition();
+                return string.Equals(genericDef.FullName, shortOrFullName, StringComparison.Ordinal);
+            }
+
+            return false;
+        }
+
+        if (string.Equals(type.Name, shortOrFullName, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (!shortOrFullName.Contains('`') && type.IsGenericType)
+        {
+            string defName = type.GetGenericTypeDefinition().Name;
+            int backtickIndex = defName.IndexOf('`');
+            if (backtickIndex > 0)
+            {
+                return string.Equals(defName[..backtickIndex], shortOrFullName, StringComparison.Ordinal);
+            }
+        }
+
+        return false;
+    }
+
+    private static bool InheritsOrImplementsTypeName(Type type, string shortOrFullName)
+    {
+        for (Type? current = type; current is not null && current != typeof(object); current = current.BaseType)
+        {
+            if (MatchesTypeName(current, shortOrFullName))
+            {
+                return true;
+            }
+        }
+
+        foreach (Type iface in type.GetInterfaces())
+        {
+            if (MatchesTypeName(iface, shortOrFullName))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static Type? FindClosedGenericBaseTypeByName(Type? type, string openGenericBaseName)
     {
         Type? current = type;
         while (current is not null && current != typeof(object))
         {
-            if (current.IsGenericType && current.GetGenericTypeDefinition() == openGenericBase)
+            if (current.IsGenericType
+                && MatchesTypeName(current.GetGenericTypeDefinition(), openGenericBaseName))
             {
                 return current;
             }
@@ -2250,15 +4540,271 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         return null;
     }
 
-    private static Type? FindClosedGenericInterface(Type type, Type openGenericInterface)
+    private static Type? FindClosedGenericInterfaceByName(Type type, string openGenericInterfaceName)
     {
-        if (type.IsInterface && type.IsGenericType && type.GetGenericTypeDefinition() == openGenericInterface)
+        if (type.IsInterface
+            && type.IsGenericType
+            && MatchesTypeName(type.GetGenericTypeDefinition(), openGenericInterfaceName))
         {
             return type;
         }
 
         return type.GetInterfaces().FirstOrDefault(
-            i => i.IsGenericType && i.GetGenericTypeDefinition() == openGenericInterface);
+            i => i.IsGenericType && MatchesTypeName(i.GetGenericTypeDefinition(), openGenericInterfaceName));
+    }
+
+    private static PropertyInfo? FindReadableProperty(Type type, string propertyName)
+    {
+        for (Type? current = type; current is not null && current != typeof(object); current = current.BaseType)
+        {
+            PropertyInfo? declared = current.GetProperty(
+                propertyName,
+                BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+            if (declared is { CanRead: true } && declared.GetIndexParameters().Length == 0)
+            {
+                return declared;
+            }
+        }
+
+        foreach (Type iface in type.GetInterfaces())
+        {
+            PropertyInfo? ifaceProp = iface.GetProperty(
+                propertyName,
+                BindingFlags.Public | BindingFlags.Instance);
+            if (ifaceProp is { CanRead: true } && ifaceProp.GetIndexParameters().Length == 0)
+            {
+                return ifaceProp;
+            }
+        }
+
+        return null;
+    }
+
+    private static object? GetPropertyValue(object target, string propertyName)
+    {
+        PropertyInfo? prop = FindReadableProperty(target.GetType(), propertyName);
+        return prop?.GetValue(target);
+    }
+
+    private static string? GetStringPropertyValue(object target, string propertyName)
+        => GetPropertyValue(target, propertyName) as string;
+
+    private static bool? GetBoolPropertyValue(object target, string propertyName)
+        => GetPropertyValue(target, propertyName) is bool value ? value : null;
+
+    private static bool IsFrameworkSystemAssembly(Assembly asm)
+    {
+        string? name = asm.GetName().Name;
+        return name is null
+            || name.StartsWith("System.", StringComparison.Ordinal)
+            || string.Equals(name, "System", StringComparison.Ordinal)
+            || name.StartsWith("Microsoft.", StringComparison.Ordinal)
+            || string.Equals(name, "netstandard", StringComparison.Ordinal)
+            || string.Equals(name, "mscorlib", StringComparison.Ordinal);
+    }
+
+    private static List<Type> FindLoadedTypesByName(string shortOrFullName, ILogger<ApiAnatomyScanner> logger)
+    {
+        List<Type> matches = [];
+        foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (asm.IsDynamic || IsFrameworkSystemAssembly(asm))
+            {
+                continue;
+            }
+
+            if (shortOrFullName.Contains('.'))
+            {
+                try
+                {
+                    Type? exact = asm.GetType(shortOrFullName, throwOnError: false);
+                    if (exact is not null)
+                    {
+                        matches.Add(exact);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogDebug(
+                        ex,
+                        "[ApiAnatomyScanner] Failed probing type {TypeName} in assembly {Assembly}.",
+                        shortOrFullName,
+                        asm.FullName);
+                }
+
+                continue;
+            }
+
+            Type[] types;
+            try
+            {
+                types = asm.GetTypes();
+            }
+            catch (ReflectionTypeLoadException ex)
+            {
+                logger.LogDebug(
+                    ex,
+                    "[ApiAnatomyScanner] Partial type load while searching for {TypeName} in assembly {Assembly}: {Message}",
+                    shortOrFullName,
+                    asm.FullName,
+                    ex.Message);
+                types = ex.Types.OfType<Type>().ToArray();
+            }
+
+            foreach (Type candidate in types)
+            {
+                if (MatchesTypeName(candidate, shortOrFullName))
+                {
+                    matches.Add(candidate);
+                }
+            }
+        }
+
+        return matches;
+    }
+
+    private static (Type ServiceType, object Instance)? ResolveServiceByTypeName(
+        IServiceProvider scopedProvider,
+        string shortOrFullName,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        foreach (Type serviceType in FindLoadedTypesByName(shortOrFullName, logger))
+        {
+            if (serviceType.IsGenericTypeDefinition)
+            {
+                continue;
+            }
+
+            try
+            {
+                object? instance = scopedProvider.GetService(serviceType);
+                if (instance is not null)
+                {
+                    return (serviceType, instance);
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(
+                    ex,
+                    "[ApiAnatomyScanner] Failed resolving reflected service {ServiceType}.",
+                    serviceType.FullName);
+            }
+        }
+
+        return null;
+    }
+
+    private static Type? FindOpenGenericInterfaceInAssemblyOrLoaded(
+        Assembly preferredAssembly,
+        string openGenericInterfaceName,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        if (!preferredAssembly.IsDynamic)
+        {
+            Type[] preferredTypes;
+            try
+            {
+                preferredTypes = preferredAssembly.GetTypes();
+            }
+            catch (ReflectionTypeLoadException ex)
+            {
+                logger.LogDebug(
+                    ex,
+                    "[ApiAnatomyScanner] Partial type load searching {TypeName} in assembly {Assembly}.",
+                    openGenericInterfaceName,
+                    preferredAssembly.FullName);
+                preferredTypes = ex.Types.OfType<Type>().ToArray();
+            }
+
+            foreach (Type t in preferredTypes)
+            {
+                if (t.IsInterface && t.IsGenericTypeDefinition && MatchesTypeName(t, openGenericInterfaceName))
+                {
+                    return t;
+                }
+            }
+        }
+
+        foreach (Type t in FindLoadedTypesByName(openGenericInterfaceName, logger))
+        {
+            if (t.IsInterface && t.IsGenericTypeDefinition)
+            {
+                return t;
+            }
+        }
+
+        return null;
+    }
+
+    private static MethodInfo? FindInterfaceOrInstanceMethod(
+        object target,
+        Type serviceType,
+        string methodName,
+        int leadingArgCount)
+    {
+        static MethodInfo? MatchOnType(Type t, string name, int minArgs)
+        {
+            return t.GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                .Where(m => string.Equals(m.Name, name, StringComparison.Ordinal)
+                    && !m.IsGenericMethodDefinition
+                    && m.GetParameters().Length >= minArgs)
+                .OrderBy(static m => m.GetParameters().Length)
+                .FirstOrDefault();
+        }
+
+        MethodInfo? match = MatchOnType(serviceType, methodName, leadingArgCount)
+            ?? MatchOnType(target.GetType(), methodName, leadingArgCount);
+        if (match is not null)
+        {
+            return match;
+        }
+
+        foreach (Type iface in target.GetType().GetInterfaces())
+        {
+            match = MatchOnType(iface, methodName, leadingArgCount);
+            if (match is not null)
+            {
+                return match;
+            }
+        }
+
+        return null;
+    }
+
+    private static object? InvokeTaskMethodAndGetResult(MethodInfo method, object target, params object?[] leadingArgs)
+    {
+        ParameterInfo[] parameters = method.GetParameters();
+        object?[] invokeArgs = new object?[parameters.Length];
+
+        for (int i = 0; i < parameters.Length; i++)
+        {
+            if (i < leadingArgs.Length)
+            {
+                invokeArgs[i] = leadingArgs[i];
+            }
+            else if (parameters[i].ParameterType == typeof(CancellationToken))
+            {
+                invokeArgs[i] = CancellationToken.None;
+            }
+            else if (parameters[i].HasDefaultValue)
+            {
+                invokeArgs[i] = parameters[i].DefaultValue;
+            }
+            else
+            {
+                invokeArgs[i] = null;
+            }
+        }
+
+        object? rawResult = method.Invoke(target, invokeArgs);
+        if (rawResult is Task task)
+        {
+            task.GetAwaiter().GetResult();
+            return task.GetType().GetProperty("Result", BindingFlags.Public | BindingFlags.Instance)?.GetValue(task);
+        }
+
+        return rawResult;
     }
 
     private static HashSet<string> ExtractRouteParameterNames(string routeTemplate)
@@ -2290,6 +4836,24 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
     {
         return normalizedRoute.StartsWith("/swagger", StringComparison.OrdinalIgnoreCase)
             || normalizedRoute.StartsWith("/openapi", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsGrpcServerRoute(RouteEndpoint routeEndpoint, string normalizedRoute)
+    {
+        if (normalizedRoute.Contains(":grpcunimplemented", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        foreach (object meta in routeEndpoint.Metadata)
+        {
+            if (string.Equals(meta.GetType().Name, "GrpcMethodMetadata", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static string NormalizeEntityStem(string name)

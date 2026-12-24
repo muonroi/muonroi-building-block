@@ -1,4 +1,3 @@
-using Dapper.Extensions;
 using Muonroi.Core.Abstractions.Interfaces;
 using Muonroi.Core.Abstractions.Response;
 using Muonroi.Core.Abstractions.SeedWorks;
@@ -76,12 +75,12 @@ public class HandlersServicesRepositoriesTests
     private sealed class DefaultSiteService(
         TestSiteMDbContext writeContext,
         IMSiteRepository<TestSiteMDbContext, TestEntity> repository,
-        IDapper readContext,
+        ISiteSqlExecutor readContext,
         ISiteProfileResolver siteResolver)
         : MSiteService<TestSiteMDbContext, TestEntity>(writeContext, repository, readContext, siteResolver)
     {
         public TestSiteMDbContext ExposedWriteContext => WriteContext;
-        public IDapper ExposedReadContext => ReadContext;
+        public ISiteSqlExecutor ExposedReadContext => ReadContext;
         public ISiteProfileResolver ExposedSiteResolver => SiteResolver;
         public IMSiteRepository<TestSiteMDbContext, TestEntity> ExposedRepository => Repository;
     }
@@ -89,7 +88,7 @@ public class HandlersServicesRepositoriesTests
     private sealed class CustomMappingSiteService(
         TestSiteMDbContext writeContext,
         IMSiteRepository<TestSiteMDbContext, TestEntity> repository,
-        IDapper readContext,
+        ISiteSqlExecutor readContext,
         ISiteProfileResolver siteResolver)
         : MSiteService<TestSiteMDbContext, TestEntity>(writeContext, repository, readContext, siteResolver)
     {
@@ -207,13 +206,13 @@ public class HandlersServicesRepositoriesTests
     {
         using var ctx = CreateContext();
         var repo = Mock.Of<IMSiteRepository<TestSiteMDbContext, TestEntity>>();
-        var dapper = Mock.Of<IDapper>();
+        var sqlExecutor = Mock.Of<ISiteSqlExecutor>();
         var resolver = MockResolver("TCI");
 
-        ((Action)(() => new DefaultSiteService(null!, repo, dapper, resolver))).Should().Throw<MArgumentException>();
-        ((Action)(() => new DefaultSiteService(ctx, null!, dapper, resolver))).Should().Throw<MArgumentException>();
+        ((Action)(() => new DefaultSiteService(null!, repo, sqlExecutor, resolver))).Should().Throw<MArgumentException>();
+        ((Action)(() => new DefaultSiteService(ctx, null!, sqlExecutor, resolver))).Should().Throw<MArgumentException>();
         ((Action)(() => new DefaultSiteService(ctx, repo, null!, resolver))).Should().Throw<MArgumentException>();
-        ((Action)(() => new DefaultSiteService(ctx, repo, dapper, null!))).Should().Throw<MArgumentException>();
+        ((Action)(() => new DefaultSiteService(ctx, repo, sqlExecutor, null!))).Should().Throw<MArgumentException>();
     }
 
     [Fact]
@@ -231,13 +230,13 @@ public class HandlersServicesRepositoriesTests
         repoMock.Setup(r => r.ExecuteTransactionAsync(It.IsAny<Func<Task<MVoidMethodResult>>>()))
             .Returns((Func<Task<MVoidMethodResult>> fn) => fn());
 
-        var dapper = Mock.Of<IDapper>();
+        var sqlExecutor = Mock.Of<ISiteSqlExecutor>();
         var resolver = MockResolver("TCI");
 
         // 1. Default service (default MapCreate / MapUpdate)
-        var defaultSvc = new DefaultSiteService(ctx, repoMock.Object, dapper, resolver);
+        var defaultSvc = new DefaultSiteService(ctx, repoMock.Object, sqlExecutor, resolver);
         defaultSvc.ExposedWriteContext.Should().BeSameAs(ctx);
-        defaultSvc.ExposedReadContext.Should().BeSameAs(dapper);
+        defaultSvc.ExposedReadContext.Should().BeSameAs(sqlExecutor);
         defaultSvc.ExposedSiteResolver.Should().BeSameAs(resolver);
         defaultSvc.ExposedRepository.Should().BeSameAs(repoMock.Object);
 
@@ -258,7 +257,7 @@ public class HandlersServicesRepositoriesTests
         txExecuted.Should().BeTrue();
 
         // 2. Custom mapping service
-        var customSvc = new CustomMappingSiteService(ctx, repoMock.Object, dapper, resolver);
+        var customSvc = new CustomMappingSiteService(ctx, repoMock.Object, sqlExecutor, resolver);
         var e2 = new TestEntity { Label = "item" };
         var created2 = await customSvc.CreateAsync(e2);
         created2.Label.Should().Be("created:item");

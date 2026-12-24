@@ -63,4 +63,113 @@ public sealed class EnterpriseSecurityAuditOptions
     /// When <see langword="null"/>, defaults to the directory configured in <see cref="LicenseConfigs.Compliance"/>.
     /// </summary>
     public string? EvidenceOutputDirectory { get; set; }
+
+    /// <summary>
+    /// Gets or sets the security audit profile controlling multi-tenant and ecosystem-specific probes.
+    /// Defaults to <see cref="SecurityAuditProfile.MuonroiEnterprise"/>.
+    /// </summary>
+    public SecurityAuditProfile AuditProfile { get; set; } = SecurityAuditProfile.MuonroiEnterprise;
+
+    /// <summary>
+    /// Gets or sets an optional custom <see cref="ISecurityAuthAdapter"/> used to authenticate personas
+    /// (for example Cookie/Session, API Key, OIDC, or custom authentication schemes).
+    /// When <see langword="null"/>, resolves from host context properties, DI, or defaults to
+    /// <see cref="Muonroi.SecurityTesting.Enterprise.Auth.PersonaTokenMinter"/>.
+    /// </summary>
+    public ISecurityAuthAdapter? AuthAdapter { get; set; }
+
+    /// <summary>
+    /// Gets or sets the HTTP header name used to transmit tenant identity on outbound security probes.
+    /// Defaults to <c>X-Tenant-Id</c>.
+    /// </summary>
+    public string TenantHeaderName { get; set; } = "X-Tenant-Id";
+
+    /// <summary>
+    /// Gets or sets an optional custom JWT claim type emitted alongside standard tenant claims
+    /// (for example <c>org_id</c>).
+    /// </summary>
+    public string? CustomTenantClaimType { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional custom JWT claim type emitted alongside standard role claims
+    /// (for example <c>groups</c>).
+    /// </summary>
+    public string? CustomRoleClaimType { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional custom JWT claim type emitted for permission names
+    /// (for example <c>scope</c> or <c>perms</c>).
+    /// </summary>
+    public string? CustomPermissionClaimType { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether <see cref="Muonroi.SecurityTesting.Enterprise.Auth.PersonaTokenMinter"/>
+    /// emits the numeric Muonroi <c>permission</c> bitmask claim. Set to <see langword="false"/> for standard ASP.NET Core
+    /// JWT applications that do not use Muonroi permission bitmasks. Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EmitMuonroiPermissionBitmask { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether HTTP responses returning <c>Set-Cookie</c> headers are checked
+    /// for cookie security hygiene (such as requiring the <c>HttpOnly</c> flag on session/auth cookies).
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableCookieSecurityHygieneChecks { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the built-in Enterprise business-logic attack scenario packs
+    /// (<c>MSEC201</c> concurrency race condition, <c>MSEC202</c> privilege escalation and impersonation,
+    /// and <c>MSEC204</c> workflow state-machine skipping) execute during an Enterprise audit run.
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableBusinessLogicScenarioPacks { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets the number of simultaneous requests launched during a <c>MSEC201</c> concurrency race-condition burst.
+    /// Values below <c>2</c> are clamped to <c>2</c> at execution time. Defaults to <c>8</c>.
+    /// </summary>
+    public int RaceConditionBurstSize { get; set; } = 8;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the extended Enterprise IAST sink probes
+    /// (<c>MSEC108</c> expression/template injection, <c>MSEC109</c> file upload path traversal and dangerous file acceptance,
+    /// and <c>MSEC110</c> PDF/HTML rendering SSRF and local file inclusion) execute during an Enterprise audit run.
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableExtendedIastSinkProbes { get; set; } = true;
+
+    /// <summary>
+    /// Gets the list of additional table-name patterns (case-insensitive substrings, separators
+    /// ignored) whose writes are passive log/audit/telemetry journaling rather than substantive
+    /// mutations, on top of the built-in Wave 15 patterns (<c>SystemLogs</c>, <c>AuditLogs</c>,
+    /// <c>RequestLog*</c>, <c>Journal*</c>, telemetry/observability/inbox/outbox infrastructure,
+    /// ...). Merged with the OSS <c>MuonroiSecurityTestOptions</c> patterns when both are
+    /// configured. Use this when the application journals requests into a table with a bespoke
+    /// name so correctly rejected 401/403/404 probes are not reported as DbWrites mutation leaks.
+    /// </summary>
+    public IList<string> AdditionalPassiveWriteTablePatterns { get; } = [];
+
+    /// <summary>
+    /// Gets the list of exact table names (case-insensitive, schema/quotes ignored) that must
+    /// always count as substantive domain state even when they match a built-in passive pattern
+    /// (for example an accounting <c>JournalEntries</c> table). These names win over both the
+    /// built-in patterns and <see cref="AdditionalPassiveWriteTablePatterns"/>.
+    /// </summary>
+    public IList<string> SubstantiveWriteTableNames { get; } = [];
+
+    /// <summary>
+    /// Gets optional per-endpoint sample JSON request payloads (<c>EndpointId -&gt; JSON body</c>)
+    /// used as the baseline request payload for owner baseline capture and Body-ID BOLA probing.
+    /// Merged with <see cref="SecurityOwnerBaselineTelemetry.OwnerBaselinePayloadOverridesPropertyKey"/> when both are configured.
+    /// </summary>
+    public Dictionary<string, string> OwnerBaselinePayloadOverrides { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Gets optional typed disposable Tenant-A entity identifiers keyed by resource family
+    /// (for example <c>"admin-role"</c>, <c>"eport-role"</c>, <c>"admin-module"</c>, <c>"article-version"</c>,
+    /// <c>"customer"</c>, <c>"user"</c>). Used by payload synthesis, BOLA targeting, and privilege-escalation
+    /// probes to populate route and body identifier fields with valid type-matched entities without
+    /// substituting unrelated resource IDs.
+    /// </summary>
+    public Dictionary<string, IReadOnlyList<string>> SeededResourceIds { get; } = new(StringComparer.OrdinalIgnoreCase);
 }

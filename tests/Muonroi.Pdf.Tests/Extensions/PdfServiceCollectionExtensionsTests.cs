@@ -15,36 +15,48 @@ public sealed class PdfServiceCollectionExtensionsTests
     /// minimal-doubles pattern used by PdfServiceTestHarness.
     /// </summary>
     [Fact]
-    public void AddPdf_self_registers_logging_and_exec_context()
+    public void AddPdf_standalone_resolves_without_muonroi_ecosystem_or_host_environment()
     {
         IConfiguration config = BuildMinimalConfig();
         var services = new ServiceCollection();
-        // BindConfiguration() resolves IConfiguration from DI — register the instance directly.
         services.AddSingleton(config);
-        // Supply a no-op IFontResolver so DefaultFontResolver's TryAdd (which needs
-        // IHostEnvironment) does not win the slot and trigger an unresolvable dependency.
-        services.AddSingleton<IFontResolver>(new NoOpFontResolver());
 
-        // No other test doubles — AddPdf must supply Logging + ISystemExecutionContextAccessor.
+        // Standalone AddPdf requires zero Muonroi.Logging, zero IHostEnvironment, zero ISystemExecutionContextAccessor.
         services.AddPdf(config);
 
         using ServiceProvider provider = services.BuildServiceProvider(
             new ServiceProviderOptions { ValidateScopes = true });
 
         Action resolve = () => provider.GetRequiredService<IMPdfService>();
-        resolve.Should().NotThrow("AddPdf must self-register Muonroi.Logging so IMPdfService resolves");
+        resolve.Should().NotThrow("standalone AddPdf must resolve IMPdfService with only Microsoft.Extensions.*");
+    }
+
+    [Fact]
+    public void AddMuonroiPdf_self_registers_logging_and_exec_context()
+    {
+        IConfiguration config = BuildMinimalConfig();
+        var services = new ServiceCollection();
+        services.AddSingleton(config);
+        services.AddSingleton<IFontResolver>(new NoOpFontResolver());
+
+        // Ecosystem bridge AddMuonroiPdf auto-wires Muonroi.Logging + ISystemExecutionContextAccessor + telemetry descriptor.
+        services.AddMuonroiPdf(config);
+
+        using ServiceProvider provider = services.BuildServiceProvider(
+            new ServiceProviderOptions { ValidateScopes = true });
+
+        Action resolve = () => provider.GetRequiredService<IMPdfService>();
+        resolve.Should().NotThrow("AddMuonroiPdf must self-register Muonroi.Logging so IMPdfService resolves");
 
         ISystemExecutionContextAccessor? accessor =
             provider.GetService<ISystemExecutionContextAccessor>();
-        accessor.Should().NotBeNull("AddPdf must TryAdd ISystemExecutionContextAccessor");
+        accessor.Should().NotBeNull("AddMuonroiPdf must TryAdd ISystemExecutionContextAccessor");
+
+        provider.GetService<IPdfTenantResolver>().Should().BeOfType<Muonroi.Pdf.Extensions.Muonroi.MuonroiPdfTenantResolver>();
     }
 
-    /// <summary>
-    /// A consumer that pre-registers a custom <see cref="ISystemExecutionContextAccessor"/>
-    /// before calling AddPdf must get their instance back (TryAdd contract).
-    /// </summary>
     [Fact]
-    public void AddPdf_preserves_consumer_exec_context_override()
+    public void AddMuonroiPdf_preserves_consumer_exec_context_override()
     {
         IConfiguration config = BuildMinimalConfig();
         var services = new ServiceCollection();
@@ -54,7 +66,7 @@ public sealed class PdfServiceCollectionExtensionsTests
         var stub = new StubExecutionContextAccessor();
         services.AddSingleton<ISystemExecutionContextAccessor>(stub);
 
-        services.AddPdf(config);
+        services.AddMuonroiPdf(config);
 
         using ServiceProvider provider = services.BuildServiceProvider();
 

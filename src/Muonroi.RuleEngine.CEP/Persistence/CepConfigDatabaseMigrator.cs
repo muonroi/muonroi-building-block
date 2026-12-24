@@ -6,10 +6,11 @@ internal sealed class CepConfigDatabaseMigrator(
 {
     public async Task StartAsync(CancellationToken cancellationToken)
     {
-        bool hasConnectionString =
+        bool hasDatabaseConfiguration =
+            options.Value.ConfigureDbContext is not null ||
             !string.IsNullOrWhiteSpace(options.Value.PostgresConnectionString) ||
             !string.IsNullOrWhiteSpace(options.Value.SqlServerConnectionString);
-        if (!hasConnectionString || !options.Value.AutoMigrateDatabase)
+        if (!hasDatabaseConfiguration || !options.Value.AutoMigrateDatabase)
         {
             return;
         }

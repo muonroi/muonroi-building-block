@@ -171,7 +171,7 @@ public sealed class EcsFileSinkTests : IDisposable
         File.Delete(first);
         sink.Write(Event());
 
-        var ex = Assert.Throws<Muonroi.Core.Abstractions.Exceptions.MTransientException>(() => sink.Flush(durable: true));
+        var ex = Assert.Throws<IOException>(() => sink.Flush(durable: true));
         Assert.IsType<FileNotFoundException>(ex.InnerException);
 
         sink.Write(Event());

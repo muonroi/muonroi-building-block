@@ -27,5 +27,6 @@
     <ProjectReference Include="..\Muonroi.Governance.Enterprise\Muonroi.Governance.Enterprise.csproj" />
     <ProjectReference Include="..\Muonroi.Auth\Muonroi.Auth.csproj" />
     <ProjectReference Include="..\Muonroi.AuthZ\Muonroi.AuthZ.csproj" />
+    <ProjectReference Include="..\Muonroi.SecurityTesting.Extensions.Muonroi\Muonroi.SecurityTesting.Extensions.Muonroi.csproj" />
   </ItemGroup>
 </Project>

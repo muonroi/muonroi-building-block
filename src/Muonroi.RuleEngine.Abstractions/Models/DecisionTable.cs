@@ -13,7 +13,48 @@ public enum RawHitPolicy
     /// <summary>
     /// Only one rule should match; otherwise, an error occurs.
     /// </summary>
-    Unique
+    Unique,
+
+    /// <summary>
+    /// Multiple rules may match only when they all produce identical outputs;
+    /// otherwise, an error occurs. (DMN "ANY".)
+    /// </summary>
+    Any,
+
+    /// <summary>
+    /// Collect the outputs of every matched rule. (DMN "COLLECT".)
+    /// </summary>
+    Collect,
+
+    /// <summary>
+    /// Select the matched rule with the highest priority (lowest order).
+    /// (DMN "PRIORITY".)
+    /// </summary>
+    Priority,
+
+    /// <summary>
+    /// Collect the outputs of every matched rule in rule order.
+    /// (DMN "RULE ORDER".)
+    /// </summary>
+    RuleOrder,
+
+    /// <summary>
+    /// Collect the outputs of every matched rule ordered by output values.
+    /// (DMN "OUTPUT ORDER".)
+    /// </summary>
+    OutputOrder,
+
+    /// <summary>Collect matched outputs aggregated by sum. (DMN "COLLECT" + SUM.)</summary>
+    CollectSum,
+
+    /// <summary>Collect matched outputs aggregated by minimum. (DMN "COLLECT" + MIN.)</summary>
+    CollectMin,
+
+    /// <summary>Collect matched outputs aggregated by maximum. (DMN "COLLECT" + MAX.)</summary>
+    CollectMax,
+
+    /// <summary>Collect matched outputs aggregated by count. (DMN "COLLECT" + COUNT.)</summary>
+    CollectCount
 }
 
 /// <summary>

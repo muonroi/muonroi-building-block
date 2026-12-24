@@ -119,8 +119,47 @@ public sealed class FontPipelineTests
 
         fontBytesMap.Should().ContainKey("Times New Roman",
             because: "caller-supplied font must be registered under the @font-face CSS family name");
-        fontBytesMap["Times New Roman"].Length.Should().Be(callerFontBytes.Length,
+        fontBytesMap["Times New Roman"].Value.Length.Should().Be(callerFontBytes.Length,
             because: "caller-supplied bytes must win over bundled fallback bytes");
+    }
+
+    [Fact]
+    public async Task SharedFaceLoadsOnceWithoutReadingUnusedStyles()
+    {
+        int calls = 0;
+        var bytes = LoadTestFontBytes();
+        var regular = new Lazy<TrueTypeFontFace?>(() =>
+        {
+            Interlocked.Increment(ref calls);
+            return TrueTypeFontFace.TryParse(bytes);
+        });
+        var unused = new Lazy<TrueTypeFontFace?>(() => throw new InvalidOperationException("Unused face was loaded."));
+        var family = new TrueTypeFontCollection.StyleFamily("Test");
+        family.SetVariant(regular, false, false);
+        family.SetVariant(unused, true, false);
+        family.SetVariant(unused, false, true);
+        family.SetVariant(unused, true, true);
+        regular.IsValueCreated.Should().BeFalse();
+
+        var faces = await Task.WhenAll(Enumerable.Range(0, 16)
+            .Select(_ => Task.Run(() => family.Resolve(false, false))));
+        var first = Assert.IsType<TrueTypeFontFace>(faces[0]);
+        faces.Should().OnlyContain(f => ReferenceEquals(f, first));
+        family.StyleOf(first).Should().Be((false, false));
+        calls.Should().Be(1);
+        unused.IsValueCreated.Should().BeFalse();
+    }
+
+    [Fact]
+    public void MissingVariantFallsBackToActualStyleAndHonorsFirstRegistration()
+    {
+        var face = Assert.IsType<TrueTypeFontFace>(TrueTypeFontFace.TryParse(LoadTestFontBytes()));
+        var family = new TrueTypeFontCollection.StyleFamily("Test");
+        family.SetVariant(new Lazy<TrueTypeFontFace?>(() => null), true, true);
+        family.SetVariant(new Lazy<TrueTypeFontFace?>(face), true, false);
+        family.SetVariant(new Lazy<TrueTypeFontFace?>(() => null), true, false);
+        family.Resolve(true, true).Should().BeSameAs(face);
+        family.StyleOf(face).Should().Be((true, false));
     }
 
     private static byte[] LoadTestFontBytes()

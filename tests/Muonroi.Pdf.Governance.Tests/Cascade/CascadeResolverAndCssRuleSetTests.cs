@@ -37,6 +37,87 @@ public sealed class CascadeResolverAndCssRuleSetTests
     }
 
     [Fact]
+    public async Task RepeatedInlineStylesShareComputedValuesButNotNodesOrContent()
+    {
+        var doc = await ParseAndCascadeAsync("""
+            <html><body><section id="forms"><div style="color:red;padding:8px">A</div><div style="color:red;padding:8px">B</div><div style="color:blue;padding:8px">C</div></section></body></html>
+            """, "div { font-size: 12px }");
+        var forms = FindById(doc.Root, "forms").Children;
+        forms[0].Style.Should().BeSameAs(forms[1].Style);
+        forms[0].Children[0].Style.Should().BeSameAs(forms[1].Children[0].Style);
+        forms[0].Children[0].Should().NotBeSameAs(forms[1].Children[0]);
+        forms[1].Children[0].TextContent.Should().Be("B");
+        forms[1].Style.GetValue("padding-left").Should().Be("8px");
+        forms[1].Children[0].Style.GetValue("padding-left").Should().BeNull();
+        forms[1].Children[0].Style.GetValue("color").Should().Be("red");
+        forms[2].Children[0].Style.GetValue("color").Should().Be("blue");
+    }
+
+    [Fact]
+    public async Task StyleOnlyCachePreservesLinkDefaultsAndStructuralSelectors()
+    {
+        const string html = """
+            <html><body><div id="links"><a style="color:red">A</a><a style="color:red" href="#b">B</a><a style="color:red">C</a></div></body></html>
+            """;
+        var plain = FindById((await ParseAndCascadeAsync(html)).Root, "links").Children;
+        plain[0].Style.GetValue("text-decoration").Should().BeNull();
+        plain[1].Style.GetValue("text-decoration").Should().Be("underline");
+        plain[2].Style.GetValue("text-decoration").Should().BeNull();
+
+        var contextual = FindById((await ParseAndCascadeAsync(html, "a:first-child {font-size:26px} a {font-size:12px}")).Root, "links").Children;
+        contextual[0].Style.GetValue("font-size").Should().Be("26px");
+        contextual[2].Style.GetValue("font-size").Should().Be("12px");
+    }
+
+    [Fact]
+    public async Task TagStyleReuse_KeepsSeparateParentAndInlineValues()
+    {
+        var doc = await ParseAndCascadeAsync("""
+            <html><body>
+              <div id="a" style="color:red"><span>A</span><span>B</span><span style="color:green">C</span></div>
+              <div id="b" style="color:blue"><span>D</span></div>
+            </body></html>
+            """, "span {font-size: 12px}");
+        var a = FindById(doc.Root, "a");
+        var b = FindById(doc.Root, "b");
+        a.Children.Should().BeSameAs(a.Children);
+        a.Children[0].Style.GetValue("color").Should().Be("red");
+        a.Children[1].Style.GetValue("color").Should().Be("red");
+        a.Children[2].Style.GetValue("color").Should().Be("green");
+        b.Children[0].Style.GetValue("color").Should().Be("blue");
+        b.Children[0].Children[0].Style.GetValue("color").Should().Be("blue");
+        a.Children[0].Style.GetValue("font-size").Should().Be("12px");
+    }
+
+    [Fact]
+    public async Task StructuralSelectorsAndUserStyleSheets_StayDocumentLocal()
+    {
+        const string html = "<html><body><div id='t'><span>A</span><span>B</span></div></body></html>";
+        var first = await ParseAndCascadeAsync(html, "span {color:red} span:first-child {color:green}");
+        var second = await ParseAndCascadeAsync(html, "span {color:blue}");
+        var one = FindById(first.Root, "t");
+        var two = FindById(second.Root, "t");
+        one.Children[0].Style.GetValue("color").Should().Be("green");
+        one.Children[1].Style.GetValue("color").Should().Be("red");
+        two.Children[0].Style.GetValue("color").Should().Be("blue");
+        two.Children[1].Style.GetValue("color").Should().Be("blue");
+        one.Children[1].Style.GetValue("color").Should().Be("red");
+    }
+
+    [Fact]
+    public async Task TagStyleLimit_FallsBackWithoutReusingAnotherParent()
+    {
+        string html = "<html><body>" + string.Concat(System.Linq.Enumerable.Range(1, 150).Select(i =>
+            $"<div id='row{i}' style='font-size:{i}px'><span>value</span></div>")) + "</body></html>";
+        var doc = await ParseAndCascadeAsync(html);
+        for (int i = 1; i <= 150; i++)
+        {
+            var span = FindById(doc.Root, $"row{i}").Children[0];
+            span.Style.GetValue("font-size").Should().Be($"{i}px");
+        }
+    }
+
+    [Fact]
     public async Task Cascade_SpecificitySourceOrderAndImportantPrecedence()
     {
         const string css = """
@@ -53,7 +134,7 @@ public sealed class CascadeResolverAndCssRuleSetTests
         IStyledNode target = FindById(doc.Root, "target");
 
         // #target has highest specificity for color
-        target.Style.GetValue("color").Should().Contain("0, 0, 255");
+        target.Style.GetValue("color").Should().Be("blue");
         // !important beats later non-important rule
         target.Style.GetValue("font-size").Should().Be("10px");
     }
@@ -230,7 +311,10 @@ public sealed class CascadeResolverAndCssRuleSetTests
         FindById(doc.Root, "hr").Style.GetValue("display").Should().Be("block");
 
         // Lists and blockquote
-        FindById(doc.Root, "ul").Style.GetValue("margin-left").Should().Be("40px");
+        // HTML UA stylesheet: lists indent with padding-inline-start, not margin, so an author
+        // `ul{padding-left:20px}` replaces the indent instead of adding to it.
+        FindById(doc.Root, "ul").Style.GetValue("padding-left").Should().Be("40px");
+        FindById(doc.Root, "ul").Style.GetValue("margin-left").Should().BeNull();
         FindById(doc.Root, "ol").Style.GetValue("list-style-type").Should().Be("decimal");
         FindById(doc.Root, "li").Style.GetValue("display").Should().Be("block");
         FindById(doc.Root, "bq").Style.GetValue("margin-right").Should().Be("40px");

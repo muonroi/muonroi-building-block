@@ -159,7 +159,7 @@ public class MLogContextTests
     [Fact]
     public void Constructor_Should_Throw_On_Null_Factory()
     {
-        Assert.Throws<MArgumentException>(() => new MLogContext(null!));
+        Assert.Throws<ArgumentNullException>(() => new MLogContext(null!));
     }
 }
 

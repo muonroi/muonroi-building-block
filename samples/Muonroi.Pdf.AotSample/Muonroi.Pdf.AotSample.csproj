@@ -10,8 +10,7 @@
     <RuntimeIdentifier>linux-musl-x64</RuntimeIdentifier>
     <StripSymbols>true</StripSymbols>
     <InvariantGlobalization>true</InvariantGlobalization>
-    <!-- Do not treat trim warnings from AngleSharp.Css as errors — they are expected.
-         TrimmerRootDescriptor below preserves the required types at link time. -->
+    <!-- Zero third-party dependencies: AngleSharp/SixLabors fully removed; pure-managed AOT-clean. -->
     <SuppressTrimAnalysisWarnings>false</SuppressTrimAnalysisWarnings>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <NoWarn>$(NoWarn);IL2026;IL3050</NoWarn>
@@ -24,22 +23,15 @@
                          ILCompilerPackVersion="8.0.34" />
   </ItemGroup>
   <ItemGroup>
-    <TrimmerRootDescriptor Include="TrimmerRootDescriptor.xml" />
-  </ItemGroup>
-  <ItemGroup>
     <!-- Self-contained font: embedded so the sample renders on Alpine with zero OS fonts.
          Resource name: Muonroi.Pdf.AotSample.SampleFont.ttf -->
     <EmbeddedResource Include="SampleFont.ttf" />
   </ItemGroup>
   <ItemGroup>
-    <!-- No Muonroi.Observability reference — OtelSetup.cs has AOT-incompatible
-         AppDomain.CurrentDomain.GetAssemblies() + Activator.CreateInstance calls.
-         No Muonroi.Tenancy reference — ITenantContextPolicy.cs has AppDomain reflection. -->
+    <!-- Pure standalone PDF references — zero third-party deps, zero non-Pdf Muonroi deps! -->
     <ProjectReference Include="..\..\src\Muonroi.Pdf\Muonroi.Pdf.csproj" />
     <ProjectReference Include="..\..\src\Muonroi.Pdf.Abstractions\Muonroi.Pdf.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\Muonroi.Pdf.Governance\Muonroi.Pdf.Governance.csproj" />
-    <!-- Logging abstractions needed for AotNoOpLog<T> open-generic IMLog<T> no-op implementation -->
-    <ProjectReference Include="..\..\src\Muonroi.Logging.Abstractions\Muonroi.Logging.Abstractions.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />

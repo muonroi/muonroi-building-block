@@ -6,6 +6,13 @@ namespace Muonroi.RuleEngine.CEP.Options;
 public sealed class CepOptions
 {
     /// <summary>
+    /// Gets or sets an optional delegate used to configure the <see cref="DbContextOptionsBuilder"/>
+    /// for CEP configuration persistence. When specified, this delegate takes precedence
+    /// over <see cref="PostgresConnectionString"/> and <see cref="SqlServerConnectionString"/>.
+    /// </summary>
+    public Action<DbContextOptionsBuilder>? ConfigureDbContext { get; set; }
+
+    /// <summary>
     /// Gets or sets the PostgreSQL connection string.
     /// </summary>
     public string? PostgresConnectionString { get; set; }

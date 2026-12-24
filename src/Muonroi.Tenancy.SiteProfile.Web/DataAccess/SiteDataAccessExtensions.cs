@@ -10,14 +10,14 @@ public static class SiteDataAccessExtensions
     ///
     /// Registers:
     /// <list type="bullet">
-    ///   <item><see cref="ISiteQueryExecutor"/> as scoped — wraps SiteSqlBuilder + IDapperRead
+    ///   <item><see cref="ISiteQueryExecutor"/> as scoped — wraps SiteSqlBuilder + ISiteSqlReadExecutor
     ///     with auto <c>[[PropertyName]]</c> marker interpolation (DATA-02).</item>
     ///   <item><see cref="IMSiteDataAccess{TContext}"/> as scoped — unified facade for EF writes
     ///     + Dapper reads (DATA-01).</item>
     /// </list>
     ///
     /// Prerequisites: Call <c>AddSiteSqlBuilder()</c> and <c>AddSiteDapperInfrastructure()</c>
-    /// before this method so that <c>SiteSqlBuilder</c> and <c>IDapperRead</c> are available.
+    /// before this method so that <c>SiteSqlBuilder</c> and <c>ISiteSqlReadExecutor</c> are available.
     ///
     /// <example>
     /// <code>
@@ -47,7 +47,7 @@ public static class SiteDataAccessExtensions
     public static IServiceCollection AddSiteDataAccess<TContext>(this IServiceCollection services)
         where TContext : MDbContext
     {
-        // ISiteQueryExecutor — scoped, composes SiteSqlBuilder + IDapperRead
+        // ISiteQueryExecutor — scoped, composes SiteSqlBuilder + ISiteSqlReadExecutor
         services.TryAddScoped<ISiteQueryExecutor, SiteQueryExecutor>();
 
         // IMSiteDataAccess<TContext> — scoped, the unified facade

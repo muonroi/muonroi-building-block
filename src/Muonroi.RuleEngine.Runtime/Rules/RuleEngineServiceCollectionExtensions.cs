@@ -86,6 +86,9 @@ public static class RuleEngineServiceCollectionExtensions
             ISystemExecutionContextAccessor executionContextAccessor = sp.GetRequiredService<ISystemExecutionContextAccessor>();
             return new FileRuleSetAuditStore(rootPath, serializer, executionContextAccessor);
         });
+        // Singleton so idempotency keys dedupe across requests/scopes.
+        // TryAdd: a host-registered shared store (DB/Redis) wins.
+        services.TryAddSingleton<IRuleIdempotencyStore, InMemoryDecisionIdempotencyStore>();
         services.TryAddScoped<RulesEngineService>();
 
         return services;

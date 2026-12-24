@@ -29,7 +29,6 @@ global using Muonroi.RuleEngine.Core;
 global using Microsoft.Extensions.Options;
 global using System.Collections.Concurrent;
 global using Muonroi.Core.Abstractions.Response;
-global using Dapper.Extensions;
 global using Muonroi.Tenancy.SiteProfile.Web.Repositories;
 global using System.Reflection;
 global using Muonroi.Tenancy.SiteProfile.Web.Handlers;

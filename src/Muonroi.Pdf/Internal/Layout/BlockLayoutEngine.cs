@@ -2,8 +2,14 @@ namespace Muonroi.Pdf.Internal.Layout;
 
 internal sealed class BlockLayoutEngine
 {
-    internal InlineLayoutEngine InlineEngine { get; } = new();
+    internal InlineLayoutEngine InlineEngine { get; }
     private InlineLayoutEngine _inlineEngine => InlineEngine;
+
+    public BlockLayoutEngine()
+    {
+        // The inline engine lays out inline-block content through this block engine.
+        InlineEngine = new InlineLayoutEngine { BlockEngine = this };
+    }
 
     // Set by LayoutEngine after TableLayoutEngine is constructed (avoids circular ctor dependency).
     internal TableLayoutEngine? TableEngine { get; set; }
@@ -40,26 +46,32 @@ internal sealed class BlockLayoutEngine
     /// <summary>
     /// Lay out <paramref name="box"/> in a BFC. Returns the height consumed.
     /// Appends <see cref="PositionedElement"/> entries to <paramref name="output"/>.
+    /// Pass <c>widthIsBorderBox</c> when the caller has already solved the box's border-box width into
+    /// <see cref="BoxNode.Width"/> (flex/grid items, floats); table cells are always treated this way.
+    /// Otherwise an explicit CSS width is the content width (CSS 2.1 §10.2, content-box).
     /// </summary>
-    public float Layout(BoxNode box, LayoutContext context, List<PositionedElement> output, int pageIndex, bool isRoot = false)
+    public float Layout(BoxNode box, LayoutContext context, List<PositionedElement> output, int pageIndex,
+        bool isRoot = false, bool widthIsBorderBox = false)
     {
-        float availableWidth = ResolveWidth(box, context);
+        float resolvedWidth = ResolveWidth(box, context);
+        // The auto-width branch of ResolveWidth already removed padding + border, and an author
+        // width is the content width, so only a pre-solved border-box width still contains them.
+        float availableWidth = widthIsBorderBox || box is TableCellBox
+            ? resolvedWidth - box.PaddingLeft - box.PaddingRight - box.BorderLeft - box.BorderRight
+            : resolvedWidth;
 
-        float contentX = context.PageMarginLeftPt + box.MarginLeft + box.BorderLeft + box.PaddingLeft;
+        // context.ContentOriginX is this box's own content-left edge when the caller positioned it
+        // (block children via DispatchLayout, table cells, flex/grid items); the root falls back
+        // to the page margin.
+        float contentX = context.ContentOriginX > 0f
+            ? context.ContentOriginX
+            : context.PageMarginLeftPt + box.MarginLeft + box.BorderLeft + box.PaddingLeft;
         float contentY = context.CurrentY + box.PaddingTop + box.BorderTop;
 
-        // Detect if this box establishes a containing block for abs-pos children.
-        // Primary rule: CSS 2.1 §10.1 — position:relative with explicit dimensions.
-        // Pragmatic deviation: overflow:hidden/scroll/auto also establishes a containing block.
-        // Rationale: authors use overflow:hidden as a layout boundary (containing floats,
-        // isolating content). Abs-pos children inside such a box should be anchored to it,
-        // not to the page. CSS 2.1 §10.1 strictly requires position:relative, but
-        // overflow:hidden is the dominant authoring convention for this pattern (e.g. HBND_F
-        // template: <img position:absolute> inside <div style="overflow:hidden"> inside <td>).
-        // Without this deviation the ContainingBlockRect is never set and the image falls back
-        // to page top-left coordinates.
-        bool isContainingBlock = (box.Position == "relative" && box.Width > 0f && box.Height > 0f)
-            || (box.Overflow is "hidden" or "scroll" or "auto" && box.Width > 0f && box.Height > 0f);
+        // A static clipping wrapper is only a fallback when no positioning ancestor exists.
+        bool isContainingBlock = box.Width > 0f && box.Height > 0f &&
+            (box.Position == "relative" || (context.ContainingBlockRect is null &&
+                box.Overflow is "hidden" or "scroll" or "auto"));
         Rect? savedContainingBlock = context.ContainingBlockRect;
 
         // Empty-block collapse (CSS 2.1 §8.3.1 case 3): no children + no border/padding/min-height → height 0
@@ -75,7 +87,7 @@ internal sealed class BlockLayoutEngine
         {
             PageWidth = context.PageWidth,
             PageHeight = context.PageHeight,
-            AvailableWidth = availableWidth - box.PaddingLeft - box.PaddingRight - box.BorderLeft - box.BorderRight,
+            AvailableWidth = availableWidth,
             CurrentY = childY,
             CurrentPageIndex = context.CurrentPageIndex,
             TotalPages = context.TotalPages,
@@ -83,7 +95,9 @@ internal sealed class BlockLayoutEngine
             PageMargins = context.PageMargins,
             TextAlign = box.TextAlign ?? context.TextAlign,  // inherit text-align from container
             ContainingBlockRect = context.ContainingBlockRect,  // propagate from parent by default
-            ContentOriginX = context.ContentOriginX  // Fix A2: propagate cell origin into nested blocks
+            ContentOriginX = context.ContentOriginX,  // Fix A2: propagate cell origin into nested blocks
+            TableHeaders = context.TableHeaders,  // Share table header list so PaginationEngine sees nested <thead> groups
+            RepeatRows = context.RepeatRows
         };
 
         // If this box is a containing block, set it on the child context now.
@@ -91,17 +105,12 @@ internal sealed class BlockLayoutEngine
             childContext.ContainingBlockRect = new Rect(contentX, contentY, box.Width, box.Height);
 
         // Deferred abs-pos list for post-normal-flow placement (CSS 2.1 §9.6).
-        var deferredAbsPos = new List<(BoxNode Child, Rect ContainingBlock)>();
+        var deferredAbsPos = new List<(BoxNode Child, Rect ContainingBlock, float StaticX, float Width)>();
 
         // Float accumulator: reset when entering a BFC root; propagate from parent otherwise.
-        if (bfcRoot)
-        {
-            childContext.Exclusions = new List<FloatExclusion>();  // W5: fresh BFC — reset exclusions list
-        }
-        else
-        {
-            childContext.Exclusions = context.Exclusions;  // W6: propagate exclusions by same reference within BFC
-        }
+        // A fresh formatting context owns its exclusions. Descendants share the parent list.
+        if (!bfcRoot)
+            childContext.Exclusions = context.Exclusions;
 
         // G7b: batch consecutive inline children (InlineBox / LineBreakBox) into a single
         // AnonymousBox so InlineLayoutEngine receives them as one flow, not separate calls.
@@ -109,8 +118,9 @@ internal sealed class BlockLayoutEngine
         // line — breaking mixed text+element content like <p>Mã lô: <a>X</a></p>.
         var effectiveChildren = BatchInlineChildren(box.Children);
 
-        foreach (var child in effectiveChildren)
+        for (int i = 0; i < effectiveChildren.Count; i++)
         {
+            var child = effectiveChildren[i];
             float childMarginTop = child.MarginTop;
 
             if (firstChild && !bfcRoot)
@@ -150,47 +160,72 @@ internal sealed class BlockLayoutEngine
             : childY;
         if (floatBottom > childY) childY = floatBottom;
 
-        // If height is explicit, use it; otherwise use computed content height
+        // If height is explicit, use it; otherwise use computed content height. Padding and
+        // border are added once, in the return below.
         float contentHeight = box.Height > 0f
             ? box.Height
-            : childY - contentY + box.PaddingBottom + box.BorderBottom;
+            : childY - contentY;
 
         // Post-normal-flow: resolve deferred abs-pos children (CSS 2.1 §9.6).
-        foreach (var (absChild, cb) in deferredAbsPos)
+        foreach (var (absChild, cb, staticX, dispatchWidth) in deferredAbsPos)
         {
             float resolvedLeft = ResolvePositionOffset(absChild.LeftRaw, cb.Width);
             float resolvedRight = ResolvePositionOffset(absChild.RightRaw, cb.Width);
             float resolvedTop = ResolvePositionOffset(absChild.TopRaw, cb.Height);
+            float resolvedBottom = ResolvePositionOffset(absChild.BottomRaw, cb.Height);
+            // CSS 2.1 §10.6.4: with top auto, bottom anchors the box's bottom margin edge.
+            bool fromBottom = float.IsNaN(resolvedTop) && !float.IsNaN(resolvedBottom);
+            float absWidth = AbsoluteWidth(absChild, cb, resolvedLeft, resolvedRight, dispatchWidth, context.TextMetrics);
 
-            float absWidth = absChild.Width > 0f ? absChild.Width : cb.Width;
             float absX = !float.IsNaN(resolvedLeft)
                 ? cb.X + resolvedLeft
-                : (!float.IsNaN(resolvedRight) ? cb.X + cb.Width - absWidth - resolvedRight : cb.X);
+                : (!float.IsNaN(resolvedRight) ? cb.X + cb.Width - absWidth - resolvedRight : staticX);
             float absY = !float.IsNaN(resolvedTop) ? cb.Y + resolvedTop : cb.Y;
 
+            // A bottom-anchored box is laid out first, then moved up by its height.
+            List<PositionedElement> absOutput = fromBottom ? new List<PositionedElement>() : output;
+            // The box paints its background before its content (CSS 2.1 Appendix E).
+            int boxIndex = output.Count;
             float absHeight;
-            if (absChild.Height > 0f)
+            if (absChild is ReplacedBox && absChild.Height > 0f)
             {
                 absHeight = absChild.Height;
             }
+            else if (absChild is ReplacedBox { NaturalWidth: > 0f, NaturalHeight: > 0f } image)
+            {
+                absHeight = absWidth * image.NaturalHeight / image.NaturalWidth;
+            }
             else
             {
+                // An explicit height sizes the box but its content is still laid out.
                 var absCtx = new LayoutContext
                 {
                     PageWidth = context.PageWidth,
                     PageHeight = context.PageHeight,
                     AvailableWidth = absWidth,
                     CurrentY = absY,
+                    // The content starts inside the positioned border box, not at the page margin.
+                    ContentOriginX = absX + absChild.BorderLeft + absChild.PaddingLeft,
                     TextMetrics = context.TextMetrics,
                     PageMargins = context.PageMargins
                 };
-                absHeight = Layout(absChild, absCtx, output, pageIndex);
+                absHeight = Layout(absChild, absCtx, absOutput, pageIndex, widthIsBorderBox: true);
             }
 
-            output.Add(new PositionedElement
+            float boxHeight = absHeight > 0f ? absHeight : absChild.Height;
+            if (fromBottom)
+            {
+                float dy = cb.Y + cb.Height - resolvedBottom - boxHeight - absY;
+                foreach (PositionedElement placed in absOutput)
+                    placed.Position = new Rect(placed.Position.X, placed.Position.Y + dy, placed.Position.Width, placed.Position.Height);
+                output.AddRange(absOutput);
+                absY += dy;
+            }
+
+            output.Insert(boxIndex, new PositionedElement
             {
                 Source = absChild,
-                Position = new Rect(absX, absY, absWidth, absHeight > 0f ? absHeight : absChild.Height),
+                Position = new Rect(absX, absY, absWidth, boxHeight),
                 PageIndex = pageIndex
             });
         }
@@ -200,8 +235,27 @@ internal sealed class BlockLayoutEngine
         return contentHeight + box.PaddingTop + box.PaddingBottom + box.BorderTop + box.BorderBottom;
     }
 
+    // CSS 2.1 §10.3.7: an auto-width absolute box stretches between left and right when both are
+    // set, and otherwise shrinks to fit its content within the containing block. A percentage
+    // width resolves against the containing block.
+    private static float AbsoluteWidth(BoxNode box, Rect cb, float left, float right, float dispatchWidth, ITextMetrics metrics)
+    {
+        if (box is ReplacedBox || box.Width > 0f) return dispatchWidth;
+        string? raw = box.WidthRaw?.Trim();
+        if (raw is { Length: > 1 } && raw[^1] == '%' &&
+            float.TryParse(raw.AsSpan(0, raw.Length - 1), System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out float pct))
+            return cb.Width * pct / 100f;
+        float available = cb.Width - (float.IsNaN(left) ? 0f : left) - (float.IsNaN(right) ? 0f : right);
+        if (!float.IsNaN(left) && !float.IsNaN(right))
+            return MathF.Max(0f, available - box.MarginLeft - box.MarginRight);
+        var (min, pref) = TableLayoutEngine.IntrinsicWidths(box, metrics);
+        float outer = MathF.Max(min, MathF.Min(pref, available));
+        return MathF.Max(0f, outer - box.MarginLeft - box.MarginRight);
+    }
+
     private float DispatchLayout(BoxNode child, LayoutContext ctx, List<PositionedElement> output, int pageIndex,
-        List<(BoxNode Child, Rect ContainingBlock)>? deferredAbsPos = null)
+        List<(BoxNode Child, Rect ContainingBlock, float StaticX, float Width)>? deferredAbsPos = null)
     {
         float childWidth = ResolveWidth(child, ctx);
         float startY = ctx.CurrentY;
@@ -210,7 +264,11 @@ internal sealed class BlockLayoutEngine
         if (child.Position == "absolute")
         {
             var cb = ctx.ContainingBlockRect ?? new Rect(ctx.PageMarginLeftPt, 0f, ctx.AvailableWidth, ctx.PageHeight);
-            deferredAbsPos?.Add((child, cb));
+            // Keep the static origin when neither horizontal inset is specified.
+            // Replaced elements retain their intrinsic ratio and width constraints.
+            float staticX = ctx.ContentOriginX > 0f ? ctx.ContentOriginX : cb.X;
+            float width = child is ReplacedBox ? childWidth : child.Width > 0f ? child.Width : cb.Width;
+            deferredAbsPos?.Add((child, cb, staticX, width));
             return 0f;
         }
 
@@ -249,7 +307,7 @@ internal sealed class BlockLayoutEngine
                     ContentOriginX   = originX,
                 };
                 var measureOutput = new List<PositionedElement>();
-                float floatHeight = Layout(floatBlock, measureCtx, measureOutput, pageIndex);
+                float floatHeight = Layout(floatBlock, measureCtx, measureOutput, pageIndex, widthIsBorderBox: true);
 
                 // Step 2: ask solver for placement — may advance Y if collisions found.
                 var cb = new ContainingBlock(originX, ctx.AvailableWidth);
@@ -273,7 +331,7 @@ internal sealed class BlockLayoutEngine
                         PageMargins      = ctx.PageMargins,
                         ContentOriginX   = floatX + floatBlock.PaddingLeft + floatBlock.BorderLeft,
                     };
-                    floatHeight = Layout(floatBlock, remeasureCtx, output, pageIndex);
+                    floatHeight = Layout(floatBlock, remeasureCtx, output, pageIndex, widthIsBorderBox: true);
                 }
                 else
                 {
@@ -316,7 +374,7 @@ internal sealed class BlockLayoutEngine
                     ContentOriginX   = originX + ctx.AvailableWidth - floatWidth,
                 };
                 var measureOutput = new List<PositionedElement>();
-                float floatHeight = Layout(floatBlock, measureCtx, measureOutput, pageIndex);
+                float floatHeight = Layout(floatBlock, measureCtx, measureOutput, pageIndex, widthIsBorderBox: true);
 
                 // Step 2: ask solver for placement.
                 var cb = new ContainingBlock(originX, ctx.AvailableWidth);
@@ -340,7 +398,7 @@ internal sealed class BlockLayoutEngine
                         PageMargins      = ctx.PageMargins,
                         ContentOriginX   = floatX + floatBlock.PaddingLeft + floatBlock.BorderLeft,
                     };
-                    floatHeight = Layout(floatBlock, remeasureCtx, output, pageIndex);
+                    floatHeight = Layout(floatBlock, remeasureCtx, output, pageIndex, widthIsBorderBox: true);
                 }
                 else
                 {
@@ -388,12 +446,49 @@ internal sealed class BlockLayoutEngine
                 return hrHeight;
             }
 
+            case BlockBox { IsInlineBlock: true }:
+            {
+                // An inline-block alone in its parent still sits on a line box of its own.
+                float h = _inlineEngine.Layout(new List<BoxNode> { child }, ctx, output, pageIndex);
+                ctx.CurrentY = startY + h;
+                return h;
+            }
+
             case BlockBox blockChild:
             {
                 // Propagate text-align from this block's context into its child context
                 if (blockChild.TextAlign == null && ctx.TextAlign != null)
                     blockChild.TextAlign = ctx.TextAlign;
-                float h = Layout(blockChild, ctx, output, pageIndex);
+
+                // CSS 2.1 §9.5: non-floated block children start after any left-float edge.
+                // Fix A2: use ContentOriginX as the left baseline when inside a table cell
+                // (ContentOriginX > 0 means we are inside a cell, not page normal flow).
+                // W13: read startX from FloatPlacementSolver (Exclusions list).
+                float xOrigin = ctx.ContentOriginX > 0f ? ctx.ContentOriginX : ctx.PageMarginLeftPt;
+                var cbW13 = new ContainingBlock(xOrigin, ctx.AvailableWidth);
+                var (floatStartX, besideFloats) = FloatPlacementSolver.AvailableWidthAtY(startY, 0f, cbW13, ctx.Exclusions);
+                // Floats that leave no room do not push the block out of its containing block;
+                // its line boxes move below them instead (CSS 2.1 §9.5).
+                float blockStartX = besideFloats >= FloatPlacementSolver.MinLineRoomPt ? floatStartX : xOrigin;
+                float borderBoxWidth = childWidth + blockChild.PaddingLeft + blockChild.PaddingRight
+                    + blockChild.BorderLeft + blockChild.BorderRight;
+                float blockX = blockStartX + blockChild.MarginLeft
+                    + AutoMarginOffset(blockChild, ctx.AvailableWidth - (blockStartX - xOrigin), borderBoxWidth);
+
+                // CSS 2.1 §8.1: the children's containing block is this box's content edge, inside
+                // its margin, border and padding. Layout reads it from ContentOriginX; the shared
+                // sibling context is restored afterwards.
+                float savedOriginX = ctx.ContentOriginX;
+                ctx.ContentOriginX = blockX + blockChild.BorderLeft + blockChild.PaddingLeft;
+                float h;
+                try
+                {
+                    h = Layout(blockChild, ctx, output, pageIndex);
+                }
+                finally
+                {
+                    ctx.ContentOriginX = savedOriginX;
+                }
                 // Fix G8 (Phase 8.9): Do not emit a PositionedElement for the body-root box when
                 // it has no visual rendering (no background-color, no background-image). The body
                 // element's explicit CSS height (e.g. `height:148mm` on HSLA_E) can equal the full
@@ -409,18 +504,12 @@ internal sealed class BlockLayoutEngine
 
                 if (!suppressBodyBox)
                 {
-                    // CSS 2.1 §9.5: non-floated block children start after any left-float edge.
-                    // Fix A2: use ContentOriginX as the left baseline when inside a table cell
-                    // (ContentOriginX > 0 means we are inside a cell, not page normal flow).
-                    // W13: read startX from FloatPlacementSolver (Exclusions list).
-                    float xOrigin = ctx.ContentOriginX > 0f ? ctx.ContentOriginX : ctx.PageMarginLeftPt;
-                    var cbW13 = new ContainingBlock(xOrigin, ctx.AvailableWidth);
-                    float blockStartX = FloatPlacementSolver.AvailableWidthAtY(startY, 0f, cbW13, ctx.Exclusions).StartX;
-                    float blockX = blockStartX + blockChild.MarginLeft;
+                    // The element rect is the border box: background and border paint over the
+                    // padding too (CSS 2.1 §14.2, background-clip: border-box).
                     output.Add(new PositionedElement
                     {
                         Source = blockChild,
-                        Position = new Rect(blockX, startY, childWidth, h),
+                        Position = new Rect(blockX, startY, borderBoxWidth, h),
                         PageIndex = pageIndex
                     });
                 }
@@ -433,7 +522,7 @@ internal sealed class BlockLayoutEngine
             case AnonymousBox anonChild:
             case InlineBox:
             {
-                var inlines = child is AnonymousBox anon ? anon.Children : new List<BoxNode> { child };
+                IEnumerable<BoxNode> inlines = child is AnonymousBox anon ? anon.Children : [child];
                 float h = _inlineEngine.Layout(inlines, ctx, output, pageIndex);
                 ctx.CurrentY = startY + h;
                 return h;
@@ -445,14 +534,28 @@ internal sealed class BlockLayoutEngine
                 // intrinsic NaturalHeight. NaturalHeight is the fallback for un-styled <img>.
                 // Line-height is last resort when the image fails to decode (NaturalHeight=0).
                 // G16: G14 fix had this inverted — NaturalHeight (stub 4px) beat CSS height:100px.
+                // CSS 2.1 §10.6.2: height auto on an image with an intrinsic ratio follows its used
+                // width (author width, percentage or max-width clamp), not the natural height.
                 float h = replacedChild.Height > 0f
                     ? replacedChild.Height
-                    : replacedChild.NaturalHeight > 0f
-                        ? replacedChild.NaturalHeight
+                    : replacedChild is { NaturalWidth: > 0f, NaturalHeight: > 0f }
+                        ? childWidth * replacedChild.NaturalHeight / replacedChild.NaturalWidth
                         : ctx.TextMetrics.GetLineHeight("serif", 12f);
                 // Fix G2 (phase 8.8): respect ContentOriginX for block-level images inside float
                 // children or table cells (same pattern as HrBox Fix F2).
                 float imgOriginX = ctx.ContentOriginX > 0f ? ctx.ContentOriginX : ctx.PageMarginLeftPt;
+                // Replaced elements are dispatched separately from the text run.
+                // Inline images still follow their containing line's alignment.
+                if (replacedChild.Display is "inline" or "inline-block")
+                {
+                    float space = ctx.AvailableWidth - childWidth - replacedChild.MarginLeft - replacedChild.MarginRight;
+                    imgOriginX += ctx.TextAlign switch
+                    {
+                        "center" => space / 2f,
+                        "right" => space,
+                        _ => 0f
+                    };
+                }
                 output.Add(new PositionedElement
                 {
                     Source = replacedChild,
@@ -466,7 +569,7 @@ internal sealed class BlockLayoutEngine
             case TableBox tableChild:
             {
                 float h = TableEngine != null
-                    ? TableEngine.Layout(tableChild, ctx, output, pageIndex)
+                    ? TableEngine.Layout(tableChild, ctx, output, pageIndex, out childWidth)
                     : (tableChild.Height > 0f ? tableChild.Height : 100f);
                 // Fix G2-table (phase 8.8): respect ContentOriginX for tables inside float children.
                 float tableOriginX = ctx.ContentOriginX > 0f ? ctx.ContentOriginX : ctx.PageMarginLeftPt;
@@ -516,6 +619,25 @@ internal sealed class BlockLayoutEngine
                 return h;
             }
 
+            case SvgBox svgChild:
+            {
+                float w = svgChild.Width > 0f ? svgChild.Width
+                    : (svgChild.IntrinsicWidthPt > 0f ? MathF.Min(svgChild.IntrinsicWidthPt, childWidth) : childWidth);
+                float h = svgChild.Height > 0f ? svgChild.Height
+                    : (svgChild.IntrinsicHeightPt > 0f && svgChild.IntrinsicWidthPt > 0f
+                        ? svgChild.IntrinsicHeightPt * (w / svgChild.IntrinsicWidthPt)
+                        : (svgChild.IntrinsicHeightPt > 0f ? svgChild.IntrinsicHeightPt : 100f));
+                float svgOriginX = ctx.ContentOriginX > 0f ? ctx.ContentOriginX : ctx.PageMarginLeftPt;
+                output.Add(new PositionedElement
+                {
+                    Source = svgChild,
+                    Position = new Rect(svgOriginX + svgChild.MarginLeft, startY, w, h),
+                    PageIndex = pageIndex
+                });
+                ctx.CurrentY = startY + h;
+                return h;
+            }
+
             default:
             {
                 ctx.CurrentY = startY;
@@ -529,7 +651,7 @@ internal sealed class BlockLayoutEngine
     /// Returns <see cref="float.NaN"/> when the value is null/empty (not specified).
     /// Percentage values are resolved against <paramref name="containerDimension"/>.
     /// </summary>
-    private static float ResolvePositionOffset(string? raw, float containerDimension)
+    internal static float ResolvePositionOffset(string? raw, float containerDimension)
     {
         if (string.IsNullOrWhiteSpace(raw) || raw == "auto")
             return float.NaN;
@@ -594,7 +716,7 @@ internal sealed class BlockLayoutEngine
         int runLength = 0;
         foreach (var c in children)
         {
-            if (c is InlineBox or LineBreakBox)
+            if (c.IsInlineLevel)
             {
                 runLength++;
                 if (runLength >= 2) { needsBatching = true; break; }
@@ -613,7 +735,7 @@ internal sealed class BlockLayoutEngine
 
         foreach (var c in children)
         {
-            if (c is InlineBox or LineBreakBox)
+            if (c.IsInlineLevel)
             {
                 pendingInline.Add(c);
             }
@@ -648,6 +770,19 @@ internal sealed class BlockLayoutEngine
         return result;
     }
 
+    // CSS 2.1 §10.3.3: when a block has a width, auto horizontal margins share the free space
+    // of the containing block (both auto → centred, one auto → it takes all). An auto width
+    // fills the line, so its auto margins resolve to 0.
+    private static float AutoMarginOffset(BoxNode box, float containingWidth, float borderBoxWidth)
+    {
+        if (!box.MarginLeftAuto) return 0f;
+        bool hasWidth = box.Width > 0f || (box.WidthRaw?.TrimEnd().EndsWith('%') ?? false);
+        if (!hasWidth) return 0f;
+        float free = containingWidth - borderBoxWidth - box.MarginLeft - box.MarginRight;
+        if (free <= 0f) return 0f;
+        return box.MarginRightAuto ? free / 2f : free;
+    }
+
     private static float ResolveWidth(BoxNode box, LayoutContext ctx)
     {
         float width;
@@ -678,7 +813,10 @@ internal sealed class BlockLayoutEngine
             // stretching to the full container width (CSS 2.1 §10.3.2 replaced elements).
             // NaturalWidth is seeded by BoxTreeBuilder from DecodedImage.Width * Units.PxToPt.
             // max-width/min-width clamps below still apply (e.g. max-width:200pt constrains it).
-            width = replaced.NaturalWidth;
+            // CSS 2.1 §10.3.2: with an author height, the auto width follows the intrinsic ratio.
+            width = replaced.Height > 0f && replaced.NaturalHeight > 0f
+                ? replaced.Height * replaced.NaturalWidth / replaced.NaturalHeight
+                : replaced.NaturalWidth;
         }
         else
         {

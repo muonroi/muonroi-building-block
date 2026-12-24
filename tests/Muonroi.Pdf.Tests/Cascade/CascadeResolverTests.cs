@@ -14,7 +14,7 @@ public sealed class CascadeResolverTests
     // -----------------------------------------------------------------------
     // Helper: parse HTML string → IDocument via the shared parse helper
     // -----------------------------------------------------------------------
-    private static async Task<IDocument> ParseDocumentAsync(string html)
+    private static async Task<OwnedDocument> ParseDocumentAsync(string html)
     {
         var parser = new AngleSharpHtmlParser();
         IParsedDocument parsed = await parser.ParseAsync(html).ConfigureAwait(false);
@@ -31,11 +31,11 @@ public sealed class CascadeResolverTests
         string querySelector,
         bool resolveParent = false)
     {
-        IDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
+        OwnedDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
         CssRuleSet ruleSet = CssRuleSet.FromDocument(document);
         var resolver = new CascadeResolver(ruleSet);
 
-        IElement? element = document.QuerySelector(querySelector);
+        OwnedElement? element = document.QuerySelector(querySelector);
         element.Should().NotBeNull(because: $"querySelector '{querySelector}' must find an element");
 
         IReadOnlyDictionary<string, string>? parentMap = null;
@@ -66,8 +66,7 @@ public sealed class CascadeResolverTests
 
         // #x has higher specificity → blue. AngleSharp normalizes both colors.
         map.Should().ContainKey("color", because: "color must be resolved");
-        // Blue in rgba form from AngleSharp: rgba(0, 0, 255, 1)
-        map["color"].Should().Contain("0, 0, 255",
+        map["color"].Should().Be("blue",
             because: "#id rule (color:blue) beats .class rule (color:red) via higher specificity");
     }
 
@@ -88,8 +87,7 @@ public sealed class CascadeResolverTests
         var map = await ResolveAsync(html, "#x").ConfigureAwait(false);
 
         map.Should().ContainKey("color");
-        // Red wins because !important. AngleSharp normalizes: rgba(255, 0, 0, 1)
-        map["color"].Should().Contain("255, 0, 0",
+        map["color"].Should().Be("red",
             because: "!important on .a {color:red} beats #x {color:blue} regardless of specificity");
     }
 
@@ -110,8 +108,7 @@ public sealed class CascadeResolverTests
         var map = await ResolveAsync(html, ".a").ConfigureAwait(false);
 
         map.Should().ContainKey("color");
-        // Second .a { color: blue } wins (same specificity, later source order).
-        map["color"].Should().Contain("0, 0, 255",
+        map["color"].Should().Be("blue",
             because: "the later .a rule (color:blue) overwrites the earlier one at equal specificity");
     }
 
@@ -341,15 +338,15 @@ public sealed class CascadeResolverTests
             "<html><head><style>.parent { color: red }</style></head>" +
             "<body><div class=\"parent\"><span id=\"child\">text</span></div></body></html>";
 
-        IDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
+        OwnedDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
         CssRuleSet ruleSet = CssRuleSet.FromDocument(document);
         var resolver = new CascadeResolver(ruleSet);
 
-        IElement? parent = document.QuerySelector(".parent");
+        OwnedElement? parent = document.QuerySelector(".parent");
         parent.Should().NotBeNull();
         var parentMap = resolver.Resolve(parent!, null);
 
-        IElement? child = document.QuerySelector("#child");
+        OwnedElement? child = document.QuerySelector("#child");
         child.Should().NotBeNull();
         var childMap = resolver.Resolve(child!, parentMap);
 
@@ -370,15 +367,15 @@ public sealed class CascadeResolverTests
             "<html><head><style>.parent { border-top-width: 5px }</style></head>" +
             "<body><div class=\"parent\"><span id=\"child\">text</span></div></body></html>";
 
-        IDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
+        OwnedDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
         CssRuleSet ruleSet = CssRuleSet.FromDocument(document);
         var resolver = new CascadeResolver(ruleSet);
 
-        IElement? parent = document.QuerySelector(".parent");
+        OwnedElement? parent = document.QuerySelector(".parent");
         parent.Should().NotBeNull();
         var parentMap = resolver.Resolve(parent!, null);
 
-        IElement? child = document.QuerySelector("#child");
+        OwnedElement? child = document.QuerySelector("#child");
         child.Should().NotBeNull();
         var childMap = resolver.Resolve(child!, parentMap);
 
@@ -471,15 +468,15 @@ public sealed class CascadeResolverTests
             "<tr class=\"no-border\"><td id=\"suppressed\">B</td></tr>" +
             "</tbody></table></body></html>";
 
-        IDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
+        OwnedDocument document = await ParseDocumentAsync(html).ConfigureAwait(false);
         CssRuleSet ruleSet = CssRuleSet.FromDocument(document);
         var resolver = new CascadeResolver(ruleSet);
 
-        IElement? plainTd = document.QuerySelector("#plain");
+        OwnedElement? plainTd = document.QuerySelector("#plain");
         plainTd.Should().NotBeNull();
         var plainMap = resolver.Resolve(plainTd!, null);
 
-        IElement? suppressedTd = document.QuerySelector("#suppressed");
+        OwnedElement? suppressedTd = document.QuerySelector("#suppressed");
         suppressedTd.Should().NotBeNull();
         var suppressedMap = resolver.Resolve(suppressedTd!, null);
 

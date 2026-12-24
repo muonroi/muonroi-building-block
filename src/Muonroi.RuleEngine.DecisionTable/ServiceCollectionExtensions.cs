@@ -1,3 +1,7 @@
+using Muonroi.RuleEngine.Abstractions.Execution;
+
+using System.Reflection;
+
 namespace Muonroi.RuleEngine.DecisionTable;
 
 /// <summary>
@@ -22,20 +26,42 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<IMJsonSerializeService, MJsonSerializeService>();
         services.TryAddSingleton<IMDateTimeService, MDateTimeService>();
 
-        if (!string.IsNullOrWhiteSpace(options.PostgresConnectionString))
+        if (options.ConfigureDbContext is not null)
         {
+            Action<DbContextOptionsBuilder> configureDbContext = options.ConfigureDbContext;
             services.AddDbContext<DecisionTableDbContext>((_, db) =>
             {
-                db.UseNpgsql(options.PostgresConnectionString);
+                configureDbContext(db);
+            });
+            services.AddScoped<IDecisionTableStore, EfCoreDecisionTableStore>();
+            services.AddHostedService<DecisionTableDatabaseMigrator>();
+        }
+        else if (!string.IsNullOrWhiteSpace(options.PostgresConnectionString))
+        {
+            string connectionString = options.PostgresConnectionString;
+            services.AddDbContext<DecisionTableDbContext>((_, db) =>
+            {
+                InvokeEfProviderExtension(
+                    db,
+                    "Npgsql.EntityFrameworkCore.PostgreSQL",
+                    "Microsoft.EntityFrameworkCore.NpgsqlDbContextOptionsBuilderExtensions",
+                    "UseNpgsql",
+                    connectionString);
             });
             services.AddScoped<IDecisionTableStore, EfCoreDecisionTableStore>();
             services.AddHostedService<DecisionTableDatabaseMigrator>();
         }
         else if (!string.IsNullOrWhiteSpace(options.SqlServerConnectionString))
         {
+            string connectionString = options.SqlServerConnectionString;
             services.AddDbContext<DecisionTableDbContext>((_, db) =>
             {
-                db.UseSqlServer(options.SqlServerConnectionString);
+                InvokeEfProviderExtension(
+                    db,
+                    "Microsoft.EntityFrameworkCore.SqlServer",
+                    "Microsoft.EntityFrameworkCore.SqlServerDbContextOptionsExtensions",
+                    "UseSqlServer",
+                    connectionString);
             });
             services.AddScoped<IDecisionTableStore, EfCoreDecisionTableStore>();
             services.AddHostedService<DecisionTableDatabaseMigrator>();
@@ -52,6 +78,12 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<MultiColumnOverlapDetector>();
         services.AddSingleton<RedundancyDetector>();
         services.AddSingleton<GapDetector>();
+        services.AddSingleton<DecisionTableStaticAnalyzer>();
+        services.AddSingleton<IRuleStaticAnalyzer>(
+            sp => sp.GetRequiredService<DecisionTableStaticAnalyzer>());
+        // Singleton so idempotency keys dedupe across requests/scopes.
+        // TryAdd: a host-registered shared store (DB/Redis) wins.
+        services.TryAddSingleton<IRuleIdempotencyStore, InMemoryDecisionIdempotencyStore>();
         services.AddSingleton<IDecisionTableExecutor, DecisionTableExecutor>();
         services.AddSingleton<DecisionTableDiffer>();
         services.AddSingleton<IDecisionTableConverter, DecisionTableToJsonConverter>();
@@ -65,5 +97,64 @@ public static class ServiceCollectionExtensions
         //   DmnImporter.ImportFromDmnXml(xml)    — DMN 1.3 XML → model
         //   DmnHitPolicyMapper.ToDmnString(...)  — bidirectional hit policy mapping
         return services;
+    }
+
+    [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Throws InvalidOperationException with NuGet installation guidance when the host application has not referenced the requested optional EF Core database provider.")]
+    private static void InvokeEfProviderExtension(
+        DbContextOptionsBuilder db,
+        string assemblyName,
+        string extensionTypeName,
+        string methodName,
+        string connectionString)
+    {
+        Assembly providerAssembly;
+        try
+        {
+            providerAssembly = Assembly.Load(new AssemblyName(assemblyName));
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or FileLoadException or BadImageFormatException)
+        {
+            throw new InvalidOperationException(
+                $"EF Core database provider assembly '{assemblyName}' is required for '{methodName}', but could not be loaded ({ex.Message}). " +
+                $"Install the '{assemblyName}' NuGet package in your host application, or configure EF Core directly via '{nameof(DecisionTableEngineOptions)}.{nameof(DecisionTableEngineOptions.ConfigureDbContext)}'.",
+                ex);
+        }
+
+        Type? extensionType = providerAssembly.GetType(extensionTypeName, throwOnError: false);
+        if (extensionType is null)
+        {
+            throw new InvalidOperationException(
+                $"Could not find EF Core provider extension type '{extensionTypeName}' in assembly '{assemblyName}'. " +
+                $"Install a compatible version of '{assemblyName}' or configure EF Core directly via '{nameof(DecisionTableEngineOptions)}.{nameof(DecisionTableEngineOptions.ConfigureDbContext)}'.");
+        }
+
+        MethodInfo? method = extensionType
+            .GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .FirstOrDefault(m =>
+            {
+                if (!string.Equals(m.Name, methodName, StringComparison.Ordinal) || m.IsGenericMethod)
+                {
+                    return false;
+                }
+
+                ParameterInfo[] parameters = m.GetParameters();
+                return parameters.Length is 2 or 3
+                    && parameters[0].ParameterType == typeof(DbContextOptionsBuilder)
+                    && parameters[1].ParameterType == typeof(string);
+            });
+
+        if (method is null)
+        {
+            throw new InvalidOperationException(
+                $"Could not find '{extensionTypeName}.{methodName}(DbContextOptionsBuilder, string, ...)' in assembly '{assemblyName}'. " +
+                $"Install a compatible version of '{assemblyName}' or configure EF Core directly via '{nameof(DecisionTableEngineOptions)}.{nameof(DecisionTableEngineOptions.ConfigureDbContext)}'.");
+        }
+
+        ParameterInfo[] methodParameters = method.GetParameters();
+        object?[] args = methodParameters.Length == 2
+            ? [db, connectionString]
+            : [db, connectionString, null];
+
+        method.Invoke(null, args);
     }
 }

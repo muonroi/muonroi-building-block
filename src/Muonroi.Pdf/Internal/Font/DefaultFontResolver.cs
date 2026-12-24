@@ -13,12 +13,14 @@ using FontStyle = Muonroi.Pdf.Abstractions.FontStyle;
 /// </list>
 /// Font bytes are loaded once and cached per unique file path. All access is thread-safe.
 /// </summary>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0003",
+    Justification = "Standalone OSS package — uses standard Microsoft.Extensions.Logging.ILogger to avoid Muonroi.Logging coupling.")]
 internal sealed class DefaultFontResolver : IFontResolver
 {
     // ── key: "{family}|{weight}|{style}" (OrdinalIgnoreCase family) → Lazy file load ──
     private readonly List<(string Family, int Weight, FontStyle Style, Lazy<ReadOnlyMemory<byte>?> Bytes)> _registry;
     private readonly PdfFontResolverConfig _config;
-    private readonly IMLog<DefaultFontResolver> _logger;
+    private readonly ILogger<DefaultFontResolver> _logger;
 
     // De-duplicate file reads: multiple entries can reference the same TTF path.
     private readonly ConcurrentDictionary<string, Lazy<ReadOnlyMemory<byte>?>> _fileCache =
@@ -26,17 +28,15 @@ internal sealed class DefaultFontResolver : IFontResolver
 
     public DefaultFontResolver(
         IOptions<PdfConfigs> options,
-        IHostEnvironment hostEnvironment,
-        IMLog<DefaultFontResolver> logger)
+        IHostEnvironment? hostEnvironment = null,
+        ILogger<DefaultFontResolver>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(options);
-        ArgumentNullException.ThrowIfNull(hostEnvironment);
-        ArgumentNullException.ThrowIfNull(logger);
 
         _config = options.Value.FontResolver;
-        _logger = logger;
+        _logger = logger ?? NullLogger<DefaultFontResolver>.Instance;
 
-        string contentRoot = hostEnvironment.ContentRootPath ?? AppContext.BaseDirectory;
+        string contentRoot = hostEnvironment?.ContentRootPath ?? AppContext.BaseDirectory;
 
         _registry = new List<(string, int, FontStyle, Lazy<ReadOnlyMemory<byte>?>)>(_config.Fonts.Count);
 

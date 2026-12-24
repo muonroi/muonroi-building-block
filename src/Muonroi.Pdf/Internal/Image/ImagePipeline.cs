@@ -22,7 +22,8 @@ internal sealed class ImagePipeline
         IResourceResolver resolver,
         IImageDecoder decoder,
         PdfConfigs.PdfLimits limits,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? watermarkSource = null)
     {
         _ = limits; // all PdfLimits members are compile-time constants; referenced by type below
 
@@ -34,6 +35,8 @@ internal sealed class ImagePipeline
             foreach (IStyledDocument extra in extraDocs)
                 allSrcs = allSrcs.Concat(CollectImageSrcs(extra.Root));
         }
+        if (!string.IsNullOrWhiteSpace(watermarkSource))
+            allSrcs = allSrcs.Append(watermarkSource);
         IEnumerable<string> srcs = allSrcs.Distinct(StringComparer.Ordinal);
 
         foreach (string src in srcs)
@@ -84,36 +87,30 @@ internal sealed class ImagePipeline
         return dict;
     }
 
-    private static IEnumerable<string> CollectImageSrcs(IStyledNode node)
+    // Walk in source order with one iterator per document. Keep only the current
+    // ancestor path even for wide tables and skip text leaves without a CSS lookup.
+    private static IEnumerable<string> CollectImageSrcs(IStyledNode root)
     {
-        if (node.IsElement && node.LocalName == "img")
+        var path = new Stack<(IReadOnlyList<IStyledNode> Nodes, int Next)>();
+        var node = root;
+        while (true)
         {
-            string? src = node.GetAttribute("src");
-            if (!string.IsNullOrEmpty(src))
+            if (node.IsElement && node.LocalName == "img" && node.GetAttribute("src") is { Length: > 0 } src)
                 yield return src;
-        }
+            if (!node.IsText && DataUriDecoder.TryExtractCssDataUri(node.Style?.GetValue("background-image"), out string uri))
+                yield return uri;
 
-        // Also collect background-image data URIs from CSS
-        if (!node.IsText)
-        {
-            string? bgImage = node.Style?.GetValue("background-image");
-            if (!string.IsNullOrEmpty(bgImage) &&
-                bgImage.Contains("data:", StringComparison.OrdinalIgnoreCase) &&
-                bgImage.Contains("base64", StringComparison.OrdinalIgnoreCase))
+            var children = node.Children;
+            if (children.Count > 0)
             {
-                int start = bgImage.IndexOf("url(", StringComparison.OrdinalIgnoreCase) + 4;
-                int end = bgImage.LastIndexOf(')');
-                if (start > 4 && end > start)
-                {
-                    string uri = bgImage[start..end].Trim().Trim('\'', '"');
-                    if (uri.StartsWith("data:", StringComparison.Ordinal))
-                        yield return uri;
-                }
+                if (children.Count > 1) path.Push((children, 1));
+                node = children[0];
+                continue;
             }
-        }
 
-        foreach (IStyledNode child in node.Children)
-            foreach (string src in CollectImageSrcs(child))
-                yield return src;
+            if (!path.TryPop(out var frame)) yield break;
+            node = frame.Nodes[frame.Next];
+            if (frame.Next + 1 < frame.Nodes.Count) path.Push((frame.Nodes, frame.Next + 1));
+        }
     }
 }

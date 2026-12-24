@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PackageId>Muonroi.SecurityTesting.Testcontainers</PackageId>
+    <IsTestProject>false</IsTestProject>
+    <IsPackable>true</IsPackable>
+    <Description>Optional Testcontainers PostgreSQL, SQL Server, and MySQL database container provider for Muonroi.SecurityTesting.</Description>
+    <PackageLicenseFile></PackageLicenseFile>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageTags>security;testing;testcontainers;postgresql;sqlserver;mysql;docker;muonroi</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Testcontainers.PostgreSql" />
+    <PackageReference Include="Testcontainers.MsSql" />
+    <PackageReference Include="Testcontainers.MySql" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Muonroi.SecurityTesting.Abstractions\Muonroi.SecurityTesting.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

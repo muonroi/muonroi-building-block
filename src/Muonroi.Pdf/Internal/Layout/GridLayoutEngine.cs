@@ -27,7 +27,7 @@ internal sealed class GridLayoutEngine
 
     internal GridLayoutEngine(BlockLayoutEngine blockEngine)
     {
-        MGuard.NotNull(blockEngine);
+        ArgumentNullException.ThrowIfNull(blockEngine);
         _blockEngine = blockEngine;
     }
 
@@ -43,9 +43,9 @@ internal sealed class GridLayoutEngine
 
     public float Layout(GridContainerBox container, LayoutContext context, List<PositionedElement> output, int pageIndex)
     {
-        MGuard.NotNull(container);
-        MGuard.NotNull(context);
-        MGuard.NotNull(output);
+        ArgumentNullException.ThrowIfNull(container);
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(output);
 
         float originX = context.ContentOriginX > 0f ? context.ContentOriginX : context.PageMarginLeftPt;
         float startY = context.CurrentY;
@@ -772,7 +772,7 @@ internal sealed class GridLayoutEngine
 
         var measureOut = new List<PositionedElement>();
         var savedWidthRaw = box.WidthRaw;
-        float measuredHeight = _blockEngine.Layout(box, measureCtx, measureOut, 0);
+        float measuredHeight = _blockEngine.Layout(box, measureCtx, measureOut, 0, widthIsBorderBox: true);
         box.WidthRaw = savedWidthRaw;
 
         float maxRight = originX;
@@ -908,7 +908,7 @@ internal sealed class GridLayoutEngine
 
         var itemOut = new List<PositionedElement>();
         // Recurse through the EXISTING dispatch so nested grid/flex/block/inline/table compose.
-        _blockEngine.Layout(box, itemCtx, itemOut, pageIndex);
+        _blockEngine.Layout(box, itemCtx, itemOut, pageIndex, widthIsBorderBox: true);
 
         box.WidthRaw = savedWidthRaw;
         box.Width = savedWidth;

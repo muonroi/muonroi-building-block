@@ -136,7 +136,10 @@ public class MConfigurationExtensionTests
     [Fact]
     public void GetConfigHelper_Returns_Raw_Value_On_CryptographicException()
     {
-        string encryptedWithOtherKey = MCryptographyExtension.Encrypt("other-key", "secret");
+        // Use a deterministic truncated-block base64 payload (16-byte IV + 9-byte incomplete AES block)
+        // so AES-CBC decryption deterministically throws CryptographicException instead of hitting the
+        // 1-in-256 random PKCS7 padding collision when decrypting a random IV with a wrong key.
+        string encryptedWithOtherKey = Convert.ToBase64String(new byte[25]);
         IConfiguration configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {

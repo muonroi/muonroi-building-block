@@ -46,4 +46,9 @@ public sealed class LicensePayload
     /// Gets or sets the Signature.
     /// </summary>
     public string? Signature { get; set; }
+    /// <summary>
+    /// Root-signed certificate of the key that signed this payload. Not part of the signed data:
+    /// it is verified independently against the root keys compiled into <c>Muonroi.Governance</c>.
+    /// </summary>
+    public SigningKeyCertificate? SigningKeyCertificate { get; set; }
 }

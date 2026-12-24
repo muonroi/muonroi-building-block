@@ -6,7 +6,15 @@ namespace Muonroi.Pdf.Internal.Font;
     Justification = "Internal PDF pipeline helper is instantiated without DI; Debug.WriteLine is a DEBUG-only trace for unresolved fonts, compiled out in Release.")]
 internal sealed class FontPipeline
 {
-    internal async Task<(SixLaborsTextMetrics TextMetrics, IReadOnlyDictionary<string, ReadOnlyMemory<byte>> FontBytesMap, FontCollection Collection)> ResolveAsync(
+    // Only embedded resources are shared across documents. Registration is cheap,
+    // and each face is read and parsed once on first use, including concurrent renders.
+    private static readonly (string Family, bool Bold, bool Italic, Lazy<ReadOnlyMemory<byte>> Bytes,
+        Lazy<TrueTypeFontFace?> Face)[] BundledFaces = BundledFonts.AllVariants()
+        .Select(v => (v.Family, v.Weight >= FontWeight.Bold, v.Style == Muonroi.Pdf.Abstractions.FontStyle.Italic,
+            v.Bytes, new Lazy<TrueTypeFontFace?>(() => TrueTypeFontFace.TryParse(v.Bytes.Value))))
+        .ToArray();
+
+    internal async Task<(TrueTypeTextMetrics TextMetrics, IReadOnlyDictionary<string, Lazy<ReadOnlyMemory<byte>>> FontBytesMap, TrueTypeFontCollection Collection)> ResolveAsync(
         IStyledDocument doc,
         IFontResolver resolver,
         PdfConfigs.PdfLimits limits,
@@ -23,15 +31,8 @@ internal sealed class FontPipeline
                 fontFaces.Count,
                 PdfConfigs.PdfLimits.Defaults.MaxFontFiles);
 
-        var collection = new FontCollection();
-        var fontBytesMap = new Dictionary<string, ReadOnlyMemory<byte>>(StringComparer.Ordinal);
-
-        // Map from CSS @font-face family name → the actual SixLabors FontFamily.
-        // SixLabors indexes fonts under the internal TTF name-table family name, which
-        // often differs from the CSS family name (e.g. CSS "serif" vs TTF "Muon ITst").
-        // Without this map, SixLaborsTextMetrics falls back to the 0.6× heuristic for
-        // all character-width measurements, producing over-wide word spacing.
-        var cssFamilyMap = new Dictionary<string, FontFamily>(StringComparer.OrdinalIgnoreCase);
+        var collection = new TrueTypeFontCollection();
+        var fontBytesMap = new Dictionary<string, Lazy<ReadOnlyMemory<byte>>>(StringComparer.Ordinal);
 
         foreach (FontFaceDeclaration decl in fontFaces)
         {
@@ -46,71 +47,44 @@ internal sealed class FontPipeline
                 continue;
             }
 
-            FontFamily addedFamily = collection.Add(new MemoryStream(bytes.Value.ToArray()));
-            fontBytesMap[decl.Family] = bytes.Value;
+            bool isBold = decl.Weight >= FontWeight.Bold;
+            bool isItalic = decl.Style == Muonroi.Pdf.Abstractions.FontStyle.Italic
+                         || decl.Style == Muonroi.Pdf.Abstractions.FontStyle.Oblique;
 
-            // Register the added family under the CSS @font-face name so metrics lookups
-            // by CSS name (e.g. "serif") resolve to the correct internal FontFamily.
-            // Without this, TryGetFamily("serif") misses because the collection indexes
-            // the font under its internal TTF name-table family (e.g. "Noto Sans"), causing
-            // all char-width measurements to fall back to the 0.6× heuristic.
-            if (!cssFamilyMap.ContainsKey(decl.Family))
-                cssFamilyMap[decl.Family] = addedFamily;
+            TrueTypeFontCollection.StyleFamily? addedFamily = collection.Add(
+                bytes.Value, decl.Family, isBold, isItalic);
+            fontBytesMap[decl.Family] = new(bytes.Value);
 
-            // FONT-ALIAS-02 (Phase 12.1): when consumer @font-face matches a bundled canonical
-            // (e.g. "Times New Roman" → Liberation Serif), also register the canonical's CSS
-            // aliases (serif, Georgia, Times) pointing at the consumer's FontFamily. Without
-            // this, elements that default to InlineBox.FontFamily="serif" hit the 0.6× width
-            // heuristic, producing over-wide word spacing and incorrect column-width
-            // allocation in tables. Parallel to LayoutEngine fix in commit 4bc0465 (11.6),
-            // which addressed cpToNewGidMap; this addresses cssFamilyMap (metrics side).
-            if (BundledFonts.TryGetFallback(decl.Family, decl.Weight, decl.Style, out _, out string canonical))
+            if (addedFamily is not null &&
+                BundledFonts.TryGetFallback(decl.Family, decl.Weight, decl.Style, out _, out string canonical))
             {
                 foreach (string alias in BundledFonts.GetAliasesForCanonical(canonical))
                 {
-                    if (!cssFamilyMap.ContainsKey(alias))
-                        cssFamilyMap[alias] = addedFamily;
+                    collection.RegisterAlias(alias, addedFamily);
                 }
             }
         }
 
-        // Pre-load all three Liberation families as fallbacks for templates that reference
+        // Register all three Liberation families as fallbacks for templates that reference
         // standard CSS family names (Times New Roman, Arial, Courier New, etc.) without @font-face.
-        // Only registers variants whose canonical family is NOT already covered by @font-face above.
-        // This prevents bundled bytes from shadowing caller-supplied fonts.
         var registeredCanonicalFamilies = new HashSet<string>(
             fontBytesMap.Keys.Select(k =>
                 BundledFonts.TryGetFallback(k, FontWeight.Normal, Muonroi.Pdf.Abstractions.FontStyle.Normal, out _, out string canon)
                     ? canon : k),
             StringComparer.OrdinalIgnoreCase);
 
-        foreach ((string family, FontWeight weight, Muonroi.Pdf.Abstractions.FontStyle style, ReadOnlyMemory<byte> bytes) in BundledFonts.AllVariants())
+        foreach (var (family, bold, italic, bytes, face) in BundledFaces)
         {
             if (registeredCanonicalFamilies.Contains(family)) continue;
-
-            FontFamily addedFamily = collection.Add(new MemoryStream(bytes.ToArray()));
-            fontBytesMap.TryAdd(family, bytes);
-
-            // Register canonical name.
-            if (!cssFamilyMap.ContainsKey(family))
-                cssFamilyMap[family] = addedFamily;
-
-            // Register all alias names so InlineBox.FontFamily lookups succeed for e.g. "Times New Roman".
-            string[] aliases = family switch
+            var addedFamily = collection.GetOrCreate(family);
+            addedFamily.SetVariant(face, bold, italic);
+            if (fontBytesMap.TryAdd(family, bytes))
             {
-                BundledFonts.FamilySerif => ["Times New Roman", "Times", "Georgia", "serif"],
-                BundledFonts.FamilySans => ["Arial", "Helvetica", "Verdana", "sans-serif"],
-                BundledFonts.FamilyMono => ["Courier New", "Courier", "monospace"],
-                _ => []
-            };
-
-            foreach (string alias in aliases)
-            {
-                if (!cssFamilyMap.ContainsKey(alias))
-                    cssFamilyMap[alias] = addedFamily;
+                foreach (string alias in BundledFonts.GetAliasesForCanonical(family))
+                    collection.RegisterAlias(alias, addedFamily);
             }
         }
 
-        return (new SixLaborsTextMetrics(collection, cssFamilyMap), fontBytesMap, collection);
+        return (new TrueTypeTextMetrics(collection), fontBytesMap, collection);
     }
 }

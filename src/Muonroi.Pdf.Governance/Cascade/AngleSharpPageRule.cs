@@ -38,26 +38,30 @@ internal sealed class AngleSharpPageRule : IPageRule
     public bool HasBottomMarginBoxes =>
         BottomLeftHtml is not null || BottomCenterHtml is not null || BottomRightHtml is not null;
 
-    internal static IPageRule? TryExtract(IDocument document)
+    internal static IPageRule? TryExtract(OwnedDocument document)
     {
-        foreach (ICssStyleSheet sheet in document.StyleSheets.OfType<ICssStyleSheet>())
+        foreach (OwnedStyleSheet sheet in document.StyleSheets)
         {
-            ICssRuleList rules = sheet.Rules;
-            for (int i = 0; i < rules.Length; i++)
+            foreach (OwnedCssRule rule in sheet.Rules)
             {
-                if (rules[i] is not ICssPageRule pageRule)
+                if (rule is not OwnedPageRuleAst pageRule)
                     continue;
 
-                PdfMargins margins = ParsePageMargins(pageRule.Style);
-                string? size = NullIfEmpty(pageRule.Style?.GetPropertyValue("size"));
+                var props = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (CssDeclaration d in pageRule.Declarations)
+                    props[d.Property] = d.Value;
 
-                // AngleSharp.Css does not surface @top-*/@bottom-* margin-box at-rules through
-                // ICssPageRule, so parse them from the raw <style> source text instead.
-                string rawCss = CollectRawCss(document);
-                ExtractMarginBoxes(
-                    rawCss,
-                    out string? tl, out string? tc, out string? tr,
-                    out string? bl, out string? bc, out string? br);
+                PdfMargins margins = ParsePageMargins(props);
+                string? size = props.TryGetValue("size", out string? sz) && !string.IsNullOrWhiteSpace(sz)
+                    ? sz.Trim()
+                    : null;
+
+                string? tl = ExtractMarginBoxContent(pageRule.MarginBoxes, "@top-left");
+                string? tc = ExtractMarginBoxContent(pageRule.MarginBoxes, "@top-center");
+                string? tr = ExtractMarginBoxContent(pageRule.MarginBoxes, "@top-right");
+                string? bl = ExtractMarginBoxContent(pageRule.MarginBoxes, "@bottom-left");
+                string? bc = ExtractMarginBoxContent(pageRule.MarginBoxes, "@bottom-center");
+                string? br = ExtractMarginBoxContent(pageRule.MarginBoxes, "@bottom-right");
 
                 return new AngleSharpPageRule(margins, size, tl, tc, tr, bl, bc, br);
             }
@@ -65,112 +69,21 @@ internal sealed class AngleSharpPageRule : IPageRule
         return null;
     }
 
-    private static string CollectRawCss(IDocument document)
+    private static string? ExtractMarginBoxContent(
+        IReadOnlyDictionary<string, IReadOnlyList<CssDeclaration>> boxes,
+        string boxName)
     {
-        var sb = new StringBuilder();
-        foreach (IElement style in document.GetElementsByTagName("style"))
-            sb.AppendLine(style.TextContent);
-        return sb.ToString();
-    }
-
-    // --- Margin-box (@top-*/@bottom-*) parsing from raw CSS -----------------------------------
-
-    private static void ExtractMarginBoxes(
-        string css,
-        out string? topLeft, out string? topCenter, out string? topRight,
-        out string? bottomLeft, out string? bottomCenter, out string? bottomRight)
-    {
-        topLeft = topCenter = topRight = bottomLeft = bottomCenter = bottomRight = null;
-
-        string? pageBlock = FindPageBlock(css);
-        if (pageBlock is null)
-            return;
-
-        topLeft = ExtractBoxContent(pageBlock, "@top-left");
-        topCenter = ExtractBoxContent(pageBlock, "@top-center");
-        topRight = ExtractBoxContent(pageBlock, "@top-right");
-        bottomLeft = ExtractBoxContent(pageBlock, "@bottom-left");
-        bottomCenter = ExtractBoxContent(pageBlock, "@bottom-center");
-        bottomRight = ExtractBoxContent(pageBlock, "@bottom-right");
-    }
-
-    /// <summary>Returns the inner text of the first <c>@page { ... }</c> block (incl. nested boxes).</summary>
-    private static string? FindPageBlock(string css)
-    {
-        int idx = IndexOfIgnoreCase(css, "@page", 0);
-        if (idx < 0)
+        if (!boxes.TryGetValue(boxName, out IReadOnlyList<CssDeclaration>? decls))
             return null;
 
-        int brace = css.IndexOf('{', idx);
-        if (brace < 0)
-            return null;
-
-        int end = MatchBrace(css, brace);
-        if (end < 0)
-            return null;
-
-        return css.Substring(brace + 1, end - brace - 1);
-    }
-
-    /// <summary>
-    /// Extracts the rendered <c>content:</c> fragment of the named margin box, or null. The box name
-    /// must be followed (after optional whitespace) by <c>{</c> so <c>@top-left</c> never matches
-    /// <c>@top-left-corner</c>.
-    /// </summary>
-    private static string? ExtractBoxContent(string pageBlock, string boxName)
-    {
-        int from = 0;
-        while (true)
+        for (int i = decls.Count - 1; i >= 0; i--)
         {
-            int idx = IndexOfIgnoreCase(pageBlock, boxName, from);
-            if (idx < 0)
-                return null;
-
-            int p = idx + boxName.Length;
-            while (p < pageBlock.Length && char.IsWhiteSpace(pageBlock[p]))
-                p++;
-
-            if (p < pageBlock.Length && pageBlock[p] == '{')
-            {
-                int end = MatchBrace(pageBlock, p);
-                if (end < 0)
-                    return null;
-
-                string inner = pageBlock.Substring(p + 1, end - p - 1);
-                return ExtractContentValue(inner);
-            }
-
-            from = idx + boxName.Length;
-        }
-    }
-
-    private static string? ExtractContentValue(string declarations)
-    {
-        int idx = IndexOfIgnoreCase(declarations, "content", 0);
-        while (idx >= 0)
-        {
-            int p = idx + "content".Length;
-            while (p < declarations.Length && char.IsWhiteSpace(declarations[p]))
-                p++;
-
-            if (p < declarations.Length && declarations[p] == ':')
-            {
-                int semi = declarations.IndexOf(';', p);
-                string value = semi < 0
-                    ? declarations[(p + 1)..]
-                    : declarations.Substring(p + 1, semi - p - 1);
-                return ParseContentTokens(value);
-            }
-
-            idx = IndexOfIgnoreCase(declarations, "content", idx + "content".Length);
+            if (decls[i].Property == "content")
+                return ParseContentTokens(decls[i].Value);
         }
         return null;
     }
 
-    /// <summary>
-    /// Flattens a CSS <c>content</c> value (quoted strings + <c>counter(page|pages)</c>) into a
-    /// plain-text fragment, leaving the counter tokens verbatim for downstream substitution.
-    /// </summary>
     private static string? ParseContentTokens(string value)
     {
         var sb = new StringBuilder();
@@ -195,7 +108,7 @@ internal sealed class AngleSharpPageRule : IPageRule
                         i++;
                     }
                 }
-                i++; // skip closing quote
+                i++;
             }
             else if (MatchAt(value, i, "counter(pages)"))
             {
@@ -217,45 +130,29 @@ internal sealed class AngleSharpPageRule : IPageRule
         return string.IsNullOrWhiteSpace(result) ? null : result;
     }
 
-    private static int MatchBrace(string s, int open)
-    {
-        int depth = 0;
-        for (int i = open; i < s.Length; i++)
-        {
-            if (s[i] == '{')
-                depth++;
-            else if (s[i] == '}')
-            {
-                depth--;
-                if (depth == 0)
-                    return i;
-            }
-        }
-        return -1;
-    }
-
     private static bool MatchAt(string s, int i, string sub) =>
         i + sub.Length <= s.Length
         && string.Compare(s, i, sub, 0, sub.Length, StringComparison.OrdinalIgnoreCase) == 0;
 
-    private static int IndexOfIgnoreCase(string s, string sub, int start) =>
-        s.IndexOf(sub, start, StringComparison.OrdinalIgnoreCase);
-
-    // --- Margins / size (unchanged) -----------------------------------------------------------
-
-    private static PdfMargins ParsePageMargins(ICssStyleDeclaration? style)
+    private static PdfMargins ParsePageMargins(Dictionary<string, string> props)
     {
-        if (style is null)
+        if (props.Count == 0)
             return PdfMargins.Default10mm;
 
-        string? shorthand = style.GetPropertyValue("margin");
-        if (!string.IsNullOrEmpty(shorthand))
-            return ParseMarginShorthand(shorthand);
+        if (props.TryGetValue("margin", out string? shorthand) && !string.IsNullOrEmpty(shorthand))
+        {
+            PdfMargins baseM = ParseMarginShorthand(shorthand);
+            double t = props.TryGetValue("margin-top", out string? mt) ? ParseMm(mt, baseM.TopMm) : baseM.TopMm;
+            double r = props.TryGetValue("margin-right", out string? mr) ? ParseMm(mr, baseM.RightMm) : baseM.RightMm;
+            double b = props.TryGetValue("margin-bottom", out string? mb) ? ParseMm(mb, baseM.BottomMm) : baseM.BottomMm;
+            double l = props.TryGetValue("margin-left", out string? ml) ? ParseMm(ml, baseM.LeftMm) : baseM.LeftMm;
+            return new PdfMargins(t, r, b, l);
+        }
 
-        double top = ParseMm(style.GetPropertyValue("margin-top"), 10);
-        double right = ParseMm(style.GetPropertyValue("margin-right"), 10);
-        double bottom = ParseMm(style.GetPropertyValue("margin-bottom"), 10);
-        double left = ParseMm(style.GetPropertyValue("margin-left"), 10);
+        double top = ParseMm(props.GetValueOrDefault("margin-top"), 10);
+        double right = ParseMm(props.GetValueOrDefault("margin-right"), 10);
+        double bottom = ParseMm(props.GetValueOrDefault("margin-bottom"), 10);
+        double left = ParseMm(props.GetValueOrDefault("margin-left"), 10);
         return new PdfMargins(top, right, bottom, left);
     }
 
@@ -277,33 +174,39 @@ internal sealed class AngleSharpPageRule : IPageRule
         if (string.IsNullOrEmpty(value))
             return fallback;
 
-        if (value.EndsWith("mm", StringComparison.OrdinalIgnoreCase)
-            && double.TryParse(value.AsSpan(0, value.Length - 2),
+        string v = value.Trim();
+        if (v == "0") return 0;
+
+        if (v.EndsWith("mm", StringComparison.OrdinalIgnoreCase)
+            && double.TryParse(v.AsSpan(0, v.Length - 2),
                 System.Globalization.NumberStyles.Any,
                 System.Globalization.CultureInfo.InvariantCulture, out double mm))
             return mm;
 
-        if (value.EndsWith("cm", StringComparison.OrdinalIgnoreCase)
-            && double.TryParse(value.AsSpan(0, value.Length - 2),
+        if (v.EndsWith("cm", StringComparison.OrdinalIgnoreCase)
+            && double.TryParse(v.AsSpan(0, v.Length - 2),
                 System.Globalization.NumberStyles.Any,
                 System.Globalization.CultureInfo.InvariantCulture, out double cm))
             return cm * 10;
 
-        if (value.EndsWith("pt", StringComparison.OrdinalIgnoreCase)
-            && double.TryParse(value.AsSpan(0, value.Length - 2),
+        if (v.EndsWith("in", StringComparison.OrdinalIgnoreCase)
+            && double.TryParse(v.AsSpan(0, v.Length - 2),
+                System.Globalization.NumberStyles.Any,
+                System.Globalization.CultureInfo.InvariantCulture, out double inch))
+            return inch * 25.4;
+
+        if (v.EndsWith("pt", StringComparison.OrdinalIgnoreCase)
+            && double.TryParse(v.AsSpan(0, v.Length - 2),
                 System.Globalization.NumberStyles.Any,
                 System.Globalization.CultureInfo.InvariantCulture, out double pt))
             return pt * 0.352778;
 
-        if (value.EndsWith("px", StringComparison.OrdinalIgnoreCase)
-            && double.TryParse(value.AsSpan(0, value.Length - 2),
+        if (v.EndsWith("px", StringComparison.OrdinalIgnoreCase)
+            && double.TryParse(v.AsSpan(0, v.Length - 2),
                 System.Globalization.NumberStyles.Any,
                 System.Globalization.CultureInfo.InvariantCulture, out double px))
             return px * 0.264583;
 
         return fallback;
     }
-
-    private static string? NullIfEmpty(string? value) =>
-        string.IsNullOrEmpty(value) ? null : value;
 }

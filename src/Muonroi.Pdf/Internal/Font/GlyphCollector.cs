@@ -4,8 +4,9 @@ internal sealed class GlyphCollector
 {
     internal IReadOnlyDictionary<string, IReadOnlySet<int>> Collect(
         PositionedPageList pageList,
-        FontCollection fontCollection)
+        TrueTypeFontCollection? fontCollection = null)
     {
+        _ = fontCollection;
         Dictionary<string, HashSet<int>> result = new(StringComparer.Ordinal);
 
         foreach (PositionedPage page in pageList.Pages)

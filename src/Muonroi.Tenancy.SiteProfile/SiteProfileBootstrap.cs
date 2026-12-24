@@ -20,6 +20,9 @@ public static class SiteProfileBootstrap
     /// </summary>
     internal static IMLog? CurrentLog { get; set; }
 
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Optional startup reflection lookup of Muonroi.Tenancy.SiteProfile.Web.SiteProfileDbContextExtensions; gracefully degrades when Web package is absent.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2057", Justification = "Optional assembly-qualified type lookup for Muonroi.Tenancy.SiteProfile.Web; gracefully degrades when absent.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "SiteProfileDbContextExtensions.AddSiteDbContext is a public static method preserved when Muonroi.Tenancy.SiteProfile.Web is referenced.")]
     static SiteProfileBootstrap()
     {
         // Resolve AddSiteDbContext<TContext>(IServiceCollection) via reflection to avoid hard dependency on Web package.
@@ -32,9 +35,10 @@ public static class SiteProfileBootstrap
                 s_addSiteDbContextMethod = extensionsType.GetMethod("AddSiteDbContext", 1, new[] { typeof(IServiceCollection) });
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // Fallback: Web package not present or different version
+            // Fallback: Web package not present or incompatible version — non-fatal when consumer does not use AddSiteDbContext
+            CurrentLog?.Debug("[SiteProfile-AOT] Optional Web DbContext extensions unavailable: {Message}", ex.Message);
             s_addSiteDbContextMethod = null;
         }
     }
@@ -54,6 +58,10 @@ public static class SiteProfileBootstrap
     /// <param name="services">The service collection.</param>
     /// <param name="configuration">Application configuration.</param>
     /// <param name="skipDbContext">Whether to skip DbContext registration.</param>
+    [UnconditionalSuppressMessage("Trimming", "IL2060", Justification = "AddSiteDbContext<TContext> is invoked once at startup for concrete DbContext types registered by generated site profiles.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2067", Justification = "Behavior types are supplied from [SiteProfileBehavior] attributes on concrete site profiles and retain parameterless constructors.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Behavior types are supplied from [SiteProfileBehavior] attributes on concrete site profiles and instantiated once at startup.")]
+    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "AddSiteDbContext<TContext> dynamic generic invocation runs once at startup; NativeAOT consumers can set SkipDbContextRegistration = true and register DbContext directly.")]
     public static void RegisterSiteServices(
         string siteId,
         Type? dbContextType,

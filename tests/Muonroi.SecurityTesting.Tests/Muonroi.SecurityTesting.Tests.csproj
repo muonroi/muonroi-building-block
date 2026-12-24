@@ -17,5 +17,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Muonroi.SecurityTesting\Muonroi.SecurityTesting.csproj" />
     <ProjectReference Include="..\..\src\Muonroi.AspNetCore.RuleEngine\Muonroi.AspNetCore.RuleEngine.csproj" />
+    <ProjectReference Include="..\..\src\Muonroi.SecurityTesting.Extensions.Muonroi\Muonroi.SecurityTesting.Extensions.Muonroi.csproj" />
+    <ProjectReference Include="..\..\src\Muonroi.SecurityTesting.Testcontainers\Muonroi.SecurityTesting.Testcontainers.csproj" />
   </ItemGroup>
 </Project>

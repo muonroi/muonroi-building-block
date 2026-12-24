@@ -11,29 +11,28 @@ internal sealed class AngleSharpStyledDocument : IStyledDocument, IPdfDocumentCo
     private readonly long _sourceHtmlBytes;
     private readonly IReadOnlyList<FontFaceDeclaration> _fontFaces;
 
-    internal AngleSharpStyledDocument(IDocument document, long sourceHtmlBytes)
+    internal AngleSharpStyledDocument(OwnedDocument document, long sourceHtmlBytes)
     {
-        AngleSharpDocument = document;
-        _elementCount = document.All.Length;
-        _maxDepth = ComputeMaxDepth(document);
+        Document = document;
+        _elementCount = document.AllElements.Count;
+        _maxDepth = document.MaxDepth;
         _totalStylesheetBytes = ComputeTotalStylesheetBytes(document);
         _sourceHtmlBytes = sourceHtmlBytes;
 
-        // Build the owned cascade: one CssRuleSet + CascadeResolver per document.
-        // No call to IWindow.GetComputedStyle or ComputeCurrentStyle anywhere.
-        CssRuleSet ruleSet = CssRuleSet.FromDocument(document);
-        var resolver = new CascadeResolver(ruleSet);
+        RuleSet = CssRuleSet.FromDocument(document);
+        Resolver = new CascadeResolver(RuleSet);
         Root = new OwnedStyledNode(
-            document.DocumentElement ?? MGuard.Fail<IElement>("Document has no root element."),
-            resolver,
+            document.DocumentElement,
+            Resolver,
             parentResolved: null);
 
-        // @page and @font-face extraction are unchanged.
         PageRule = AngleSharpPageRule.TryExtract(document);
         _fontFaces = ExtractFontFaces(document);
     }
 
-    internal IDocument AngleSharpDocument { get; }
+    internal OwnedDocument Document { get; }
+    internal CssRuleSet RuleSet { get; }
+    internal CascadeResolver Resolver { get; }
 
     public IStyledNode Root { get; }
     public IPageRule? PageRule { get; }
@@ -44,51 +43,27 @@ internal sealed class AngleSharpStyledDocument : IStyledDocument, IPdfDocumentCo
     long IPdfDocumentContext.TotalStylesheetBytes => _totalStylesheetBytes;
     long IPdfDocumentContext.SourceHtmlBytes => _sourceHtmlBytes;
 
-    private static int ComputeMaxDepth(IDocument document)
-    {
-        int maxDepth = 0;
-        var stack = new Stack<(INode node, int depth)>();
-        if (document.DocumentElement != null)
-            stack.Push((document.DocumentElement, 1));
-
-        while (stack.Count > 0)
-        {
-            var (node, depth) = stack.Pop();
-            if (depth > maxDepth)
-                maxDepth = depth;
-
-            foreach (INode child in node.ChildNodes)
-                stack.Push((child, depth + 1));
-        }
-
-        return maxDepth;
-    }
-
-    private static long ComputeTotalStylesheetBytes(IDocument document)
+    private static long ComputeTotalStylesheetBytes(OwnedDocument document)
     {
         long total = 0;
-        foreach (IStyleSheet sheet in document.StyleSheets)
-        {
-            string text = sheet.OwnerNode?.TextContent ?? string.Empty;
-            total += Encoding.UTF8.GetByteCount(text);
-        }
+        foreach (OwnedStyleSheet sheet in document.StyleSheets)
+            total += Encoding.UTF8.GetByteCount(sheet.RawCss);
         return total;
     }
 
-    private static IReadOnlyList<FontFaceDeclaration> ExtractFontFaces(IDocument document)
+    private static IReadOnlyList<FontFaceDeclaration> ExtractFontFaces(OwnedDocument document)
     {
         var list = new List<FontFaceDeclaration>();
-        foreach (ICssStyleSheet sheet in document.StyleSheets.OfType<ICssStyleSheet>())
+        foreach (OwnedStyleSheet sheet in document.StyleSheets)
         {
-            ICssRuleList rules = sheet.Rules;
-            for (int i = 0; i < rules.Length; i++)
+            foreach (OwnedCssRule rule in sheet.Rules)
             {
-                if (rules[i] is not ICssFontFaceRule fontFaceRule)
+                if (rule is not OwnedFontFaceRule ff)
                     continue;
 
-                string family = fontFaceRule.Family.Trim('\'', '"');
-                PdfFontWeight weight = ParseFontWeight(fontFaceRule.Weight);
-                PdfFontStyle style = ParseFontStyle(fontFaceRule.Style);
+                string family = ff.Family.Trim('\'', '"');
+                PdfFontWeight weight = ParseFontWeight(ff.Weight);
+                PdfFontStyle style = ParseFontStyle(ff.Style);
                 list.Add(new FontFaceDeclaration(family, weight, style));
             }
         }

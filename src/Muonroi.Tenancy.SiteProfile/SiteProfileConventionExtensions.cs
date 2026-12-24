@@ -25,6 +25,10 @@ public static class SiteProfileConventionExtensions
     /// <param name="services">The service collection.</param>
     /// <param name="assemblies">Assemblies to scan.</param>
     /// <returns>The same service collection for chaining.</returns>
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Convention-based assembly scanning is opt-in startup reflection; AOT consumers use source-generated registration.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2067", Justification = "Discovered service implementation types are retained in consumer assemblies scanned at startup.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2072", Justification = "Discovered ISiteProfile and service implementation types are instantiated once at startup via convention scanning.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2075", Justification = "Parameterless constructor check on discovered ISiteProfile types runs once at startup.")]
     public static IServiceCollection AddSiteConventionServices<TServiceInterface>(
         this IServiceCollection services,
         params Assembly[] assemblies)
@@ -49,11 +53,16 @@ public static class SiteProfileConventionExtensions
             }
 
             // Find all ISiteProfile implementations in this assembly
-            var profileTypes = assembly.GetTypes()
-                .Where(t => t is { IsAbstract: false, IsInterface: false }
-                    && typeof(ISiteProfile).IsAssignableFrom(t)
-                    && t.GetConstructor(Type.EmptyTypes) is not null)
-                .ToList();
+            var profileTypes = new List<Type>();
+            foreach (var candidate in assembly.GetTypes())
+            {
+                if (candidate is { IsAbstract: false, IsInterface: false }
+                    && typeof(ISiteProfile).IsAssignableFrom(candidate)
+                    && candidate.GetConstructor(Type.EmptyTypes) is not null)
+                {
+                    profileTypes.Add(candidate);
+                }
+            }
 
             if (profileTypes.Count == 0)
             {
@@ -81,9 +90,12 @@ public static class SiteProfileConventionExtensions
                 {
                     profile = (ISiteProfile)MGuard.NotNull(Activator.CreateInstance(profileType));
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Profile instantiation failed — skip this profile silently
+                    // Profile instantiation failed — skip this profile and emit debug diagnostic
+                    SiteProfileBootstrap.CurrentLog?.Debug(
+                        "[SiteProfile] Skipping convention profile '{ProfileType}' whose constructor failed: {Message}",
+                        profileType.FullName, ex.Message);
                     continue;
                 }
 

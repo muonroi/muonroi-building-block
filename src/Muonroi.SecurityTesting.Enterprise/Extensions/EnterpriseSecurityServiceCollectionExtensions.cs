@@ -2,8 +2,11 @@ using Muonroi.SecurityTesting.Enterprise.Auth;
 using Muonroi.SecurityTesting.Enterprise.Compliance;
 using Muonroi.SecurityTesting.Enterprise.Execution;
 using Muonroi.SecurityTesting.Enterprise.Iast;
+using Muonroi.SecurityTesting.Enterprise.Iast.Probes;
 using Muonroi.SecurityTesting.Enterprise.License;
 using Muonroi.SecurityTesting.Enterprise.Options;
+using Muonroi.SecurityTesting.Enterprise.Scenarios;
+using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Sandbox;
 
 namespace Muonroi.SecurityTesting.Enterprise.Extensions;
@@ -58,12 +61,37 @@ public static class EnterpriseSecurityServiceCollectionExtensions
         services.AddSingleton<EnterpriseSecurityRegistrationMarker>();
 
         // 1. License gate & persona token minter.
-        services.TryAddSingleton<SecurityEnterpriseLicenseGate>();
+        // Resolve scoped ILicenseGuard safely via IServiceScopeFactory so ASP.NET Core Development hosts
+        // with ValidateScopes=true never fail DI container construction when AddLicenseProtection() registers ILicenseGuard as Scoped.
+        services.TryAddSingleton<SecurityEnterpriseLicenseGate>(static sp =>
+            new SecurityEnterpriseLicenseGate(
+                sp.GetRequiredService<IServiceScopeFactory>(),
+                sp.GetService<IMLog<SecurityEnterpriseLicenseGate>>()));
         services.TryAddSingleton<ISecurityEnterpriseLicenseGate>(static sp => sp.GetRequiredService<SecurityEnterpriseLicenseGate>());
         services.TryAddSingleton<PersonaTokenMinter>();
+        services.TryAddSingleton<ISecurityAuthAdapter>(static sp => sp.GetRequiredService<PersonaTokenMinter>());
 
         // 2. Ambient probe capture & SQL taint interceptor.
-        services.TryAddSingleton<SecurityProbeCaptureContext>();
+        // Wave 15: merge passive log/audit table patterns from Enterprise + OSS options so the
+        // probe-capture oracle excludes the same journaling tables as every other oracle.
+        services.TryAddSingleton(static sp =>
+        {
+            EnterpriseSecurityAuditOptions enterpriseOptions =
+                sp.GetService<IOptions<EnterpriseSecurityAuditOptions>>()?.Value
+                ?? new EnterpriseSecurityAuditOptions();
+            MuonroiSecurityTestOptions? ossOptions = sp.GetService<MuonroiSecurityTestOptions>();
+            return new SecurityProbeCaptureContext(
+                additionalPassiveWriteTablePatterns:
+                [
+                    .. enterpriseOptions.AdditionalPassiveWriteTablePatterns,
+                    .. ossOptions?.AdditionalPassiveWriteTablePatterns ?? []
+                ],
+                substantiveWriteTableNames:
+                [
+                    .. enterpriseOptions.SubstantiveWriteTableNames,
+                    .. ossOptions?.SubstantiveWriteTableNames ?? []
+                ]);
+        });
         services.TryAddSingleton<DbCommandTaintInterceptor>();
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IInterceptor, DbCommandTaintInterceptor>(
             static sp => sp.GetRequiredService<DbCommandTaintInterceptor>()));
@@ -82,8 +110,19 @@ public static class EnterpriseSecurityServiceCollectionExtensions
         services.TryAddSingleton<RegisteredDbContextRegistry>();
         ReconcileEnterpriseSpiesAndInterceptors(services);
 
-        // 6. Stateful CRUD attack runner, compliance evidence exporter, and Enterprise plugin.
+        // 5b. Register Enterprise second-order taint sink monitors (SQLi & Log taint -> MSEC308).
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<ISecondOrderTaintSinkMonitor, EnterpriseSqlSecondOrderSinkMonitor>());
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<ISecondOrderTaintSinkMonitor, EnterpriseLogSecondOrderSinkMonitor>());
+
+        // 6. Stateful CRUD attack runner, built-in EF Core dummy entity seeder, business-logic attack packs, extended IAST sink probes, compliance evidence exporter, and Enterprise plugin.
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<ISecurityDataSeeder, AutoEntityDatabaseSeeder>());
         services.TryAddSingleton<StatefulCrudAttackRunner>();
+        services.TryAddSingleton<ConcurrencyRaceConditionPack>();
+        services.TryAddSingleton<PrivilegeEscalationAndImpersonationPack>();
+        services.TryAddSingleton<WorkflowStateMachineSkippingPack>();
+        services.TryAddSingleton<ExpressionAndTemplateInjectionProbe>();
+        services.TryAddSingleton<FileUploadPathTraversalProbe>();
+        services.TryAddSingleton<PdfAndHtmlRenderingSsrfProbe>();
         services.TryAddSingleton<SecurityComplianceEvidenceExporter>();
         services.TryAddSingleton<EnterpriseSecuritySuitePlugin>();
         services.TryAddSingleton<ISecuritySuiteEnterprisePlugin>(
@@ -100,7 +139,37 @@ public static class EnterpriseSecurityServiceCollectionExtensions
         EnsureMessageRouterSpyActive(services);
         EnsureEventOutboxSpyActive(services);
         EnsureBackgroundJobSpyActive(services);
+        EnsurePersonaRefreshTokenValidatorActive(services);
         AttachDbContextInterceptorsAndRegistry(services);
+    }
+
+    private static void EnsurePersonaRefreshTokenValidatorActive(IServiceCollection services)
+    {
+        ServiceDescriptor? existing = services.LastOrDefault(static d => d.ServiceType == typeof(IRefreshTokenValidator));
+        if (existing is null || existing.ImplementationType == typeof(PersonaAwareRefreshTokenValidator))
+        {
+            return;
+        }
+
+        if (DecoratedDescriptors.TryGetValue(existing, out _))
+        {
+            return;
+        }
+
+        DecoratedDescriptors.Add(existing, DecoratedSentinel);
+        services.Remove(existing);
+        ServiceDescriptor wrapped = new(
+            typeof(IRefreshTokenValidator),
+            sp =>
+            {
+                IRefreshTokenValidator? inner = ResolveDescriptorInstance<IRefreshTokenValidator>(sp, existing);
+                IConfiguration configuration = sp.GetRequiredService<IConfiguration>();
+                IMLog<PersonaAwareRefreshTokenValidator>? logger = sp.GetService<IMLog<PersonaAwareRefreshTokenValidator>>();
+                return new PersonaAwareRefreshTokenValidator(inner, sp, configuration, logger);
+            },
+            existing.Lifetime);
+        DecoratedDescriptors.Add(wrapped, DecoratedSentinel);
+        services.Add(wrapped);
     }
 
     private static void EnsureSsrfHttpFilterActive(IServiceCollection services)

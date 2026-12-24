@@ -20,7 +20,7 @@ public class MediatorExceptionTests
     {
         MMediator mediator = new(new EmptyServiceFactory());
 
-        await Assert.ThrowsAsync<MArgumentException>(() => mediator.Send<string>(null!));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => mediator.Send<string>(null!));
     }
 
     private class DummyRequest : IRequest<string>
@@ -32,7 +32,7 @@ public class MediatorExceptionTests
     {
         MMediator mediator = new(new EmptyServiceFactory());
 
-        await Assert.ThrowsAsync<MInternalException>(() => mediator.Send(new DummyRequest()));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => mediator.Send(new DummyRequest()));
     }
 
     private class TestNotification : INotification
@@ -44,7 +44,7 @@ public class MediatorExceptionTests
     {
         MMediator mediator = new(new EmptyServiceFactory());
 
-        await Assert.ThrowsAsync<MArgumentException>(() => mediator.Publish<TestNotification>(null!));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => mediator.Publish<TestNotification>(null!));
     }
 
     [Fact]
@@ -52,7 +52,7 @@ public class MediatorExceptionTests
     {
         MMediator mediator = new(new EmptyServiceFactory());
 
-        await Assert.ThrowsAsync<MInternalException>(() => mediator.Publish(new object()));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => mediator.Publish(new object()));
     }
 
     private class StreamRequest : IStreamRequest<int>
@@ -79,7 +79,7 @@ public class MediatorExceptionTests
         MMediator mediator = new(new EmptyServiceFactory());
 
         // v2: ArgumentNullException instead of NullReferenceException (direct null guard via ArgumentNullException.ThrowIfNull)
-        await Assert.ThrowsAsync<MArgumentException>(async () =>
+        await Assert.ThrowsAsync<ArgumentNullException>(async () =>
         {
             IAsyncEnumerable<int> stream = mediator.CreateStream<int>(null!);
             await foreach (int _ in stream)
@@ -94,6 +94,6 @@ public class MediatorExceptionTests
         MMediator mediator = new(new EmptyServiceFactory());
 
         // v2: ArgumentNullException instead of NullReferenceException (direct null guard via ArgumentNullException.ThrowIfNull)
-        await Assert.ThrowsAsync<MArgumentException>(() => mediator.Send((object)null!));
+        await Assert.ThrowsAsync<ArgumentNullException>(() => mediator.Send((object)null!));
     }
 }

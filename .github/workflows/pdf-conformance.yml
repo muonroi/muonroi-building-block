@@ -1,0 +1,165 @@
+name: PDF Spec Conformance
+
+on:
+  push:
+    paths:
+      - 'src/Muonroi.Pdf*/**'
+      - 'benchmarks/Muonroi.Pdf.Benchmarks/**'
+      - 'tools/PdfConformanceRunner/**'
+      - '.github/workflows/pdf-conformance.yml'
+  pull_request:
+    paths:
+      - 'src/Muonroi.Pdf*/**'
+      - 'benchmarks/Muonroi.Pdf.Benchmarks/**'
+      - 'tools/PdfConformanceRunner/**'
+      - '.github/workflows/pdf-conformance.yml'
+  workflow_dispatch:
+
+jobs:
+  pdf-batch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Check batch content and managed allocation budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils
+          bench=benchmarks/Muonroi.Pdf.Benchmarks
+          dotnet publish "$bench" -c Release -o "$RUNNER_TEMP/pdf-bench"
+          python3 "$bench/check-print.py" "$RUNNER_TEMP/pdf-bench/Muonroi.Pdf.Benchmarks.dll"
+
+  pdf-conformance:
+    runs-on: ubuntu-latest
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+      OUT_DIR: ./pdf-conformance-out
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Setup Java 17 (for veraPDF CLI)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install qpdf, poppler-utils, and veraPDF CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qpdf poppler-utils unzip curl
+
+          qpdf --version
+          pdfinfo -v || true
+
+          VERAPDF_TMP="$(mktemp -d)"
+          pushd "$VERAPDF_TMP" > /dev/null
+          if ! curl -fsSL https://software.verapdf.org/releases/verapdf-installer.zip -o verapdf-installer.zip; then
+            curl -fsSL https://downloads.verapdf.org/rel/verapdf-installer.zip -o verapdf-installer.zip
+          fi
+          unzip -q verapdf-installer.zip -d extracted
+          INSTALLER_JAR="$(find extracted -maxdepth 3 -name 'verapdf-izpack-installer-*.jar' | head -n 1)"
+          if [ -z "$INSTALLER_JAR" ]; then
+            echo "::error::Could not locate verapdf-izpack-installer-*.jar inside verapdf-installer.zip"
+            exit 1
+          fi
+
+          cat << 'EOF' > auto-install.xml
+          <?xml version="1.0" encoding="UTF-8" standalone="no"?>
+          <AutomatedInstallation langpack="eng">
+              <com.izforge.izpack.panels.htmlhello.HTMLHelloPanel id="welcome"/>
+              <com.izforge.izpack.panels.target.TargetPanel id="install_dir">
+                  <installpath>/home/runner/verapdf</installpath>
+              </com.izforge.izpack.panels.target.TargetPanel>
+              <com.izforge.izpack.panels.packs.PacksPanel id="sdk_pack_select"/>
+              <com.izforge.izpack.panels.install.InstallPanel id="install"/>
+              <com.izforge.izpack.panels.finish.FinishPanel id="finish"/>
+          </AutomatedInstallation>
+          EOF
+
+          java -jar "$INSTALLER_JAR" auto-install.xml
+          popd > /dev/null
+          rm -rf "$VERAPDF_TMP"
+
+          echo "/home/runner/verapdf" >> "$GITHUB_PATH"
+          /home/runner/verapdf/verapdf --version
+
+      - name: Generate conformance PDF suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet run --project tools/PdfConformanceRunner/PdfConformanceRunner.csproj \
+            --configuration Release \
+            -- "$OUT_DIR"
+
+      - name: Validate unencrypted PDFs with qpdf --check
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in standard.pdf pdfa2b.pdf pdfua.pdf pdfa2b-ua.pdf pades-b.pdf streaming.pdf objstm.pdf; do
+            echo "=== qpdf --check $f ==="
+            qpdf --check "$OUT_DIR/$f"
+          done
+
+      - name: Validate encrypted PDFs (AES-128 & AES-256) with qpdf
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in aes128.pdf aes256.pdf; do
+            echo "=== qpdf --password=user123 --check $f ==="
+            qpdf --password=user123 --check "$OUT_DIR/$f"
+            echo "=== qpdf --password=user123 --decrypt $f ==="
+            qpdf --password=user123 --decrypt "$OUT_DIR/$f" "$OUT_DIR/decrypted-$f"
+            qpdf --check "$OUT_DIR/decrypted-$f"
+            pdftotext "$OUT_DIR/decrypted-$f" - | grep -F "Hóa đơn điện tử"
+          done
+
+      - name: Verify Vietnamese text extraction and PDF/UA tagging with poppler
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== pdfinfo standard.pdf ==="
+          pdfinfo "$OUT_DIR/standard.pdf"
+          echo "=== Vietnamese text extraction (standard.pdf) ==="
+          pdftotext "$OUT_DIR/standard.pdf" - | tee /dev/stderr | grep -F "Cộng hòa xã hội chủ nghĩa Việt Nam"
+          pdftotext "$OUT_DIR/standard.pdf" - | grep -F "Hóa đơn điện tử"
+
+          echo "=== Verify /StructTreeRoot & Tagged=yes on pdfua.pdf ==="
+          pdfinfo "$OUT_DIR/pdfua.pdf" | tee /dev/stderr | grep -E "Tagged:[[:space:]]+yes"
+          qpdf --qdf --object-streams=disable "$OUT_DIR/pdfua.pdf" "$OUT_DIR/pdfua-qdf.pdf"
+          grep -a "/StructTreeRoot" "$OUT_DIR/pdfua-qdf.pdf"
+
+          echo "=== Verify /StructTreeRoot & Tagged=yes on pdfa2b-ua.pdf ==="
+          pdfinfo "$OUT_DIR/pdfa2b-ua.pdf" | tee /dev/stderr | grep -E "Tagged:[[:space:]]+yes"
+
+      - name: Validate PDF/A-2b conformance with veraPDF
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== verapdf --flavour 2b --format text pdfa2b.pdf ==="
+          if ! verapdf --flavour 2b --format text "$OUT_DIR/pdfa2b.pdf"; then
+            echo "::error::pdfa2b.pdf failed veraPDF PDF/A-2b validation. Detailed report:"
+            verapdf --flavour 2b --format text -v "$OUT_DIR/pdfa2b.pdf" || true
+            exit 1
+          fi
+
+      - name: Upload generated conformance PDFs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-conformance-samples
+          path: ${{ env.OUT_DIR }}/*.pdf
+          retention-days: 14

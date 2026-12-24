@@ -2,10 +2,10 @@ namespace TestProject.Service.IntegrationTests;
 
 /// <summary>
 /// INFR-02: Verifies that AddSiteDapperInfrastructure routes per-site connection strings
-/// correctly via IConnectionStringProvider, and that IDapperRead falls back or uses
+/// correctly via ISiteConnectionStringProvider, and that ISiteSqlReadExecutor falls back or uses
 /// the read replica connection string when configured.
 ///
-/// These tests target IConnectionStringProvider resolution directly (no real DB needed)
+/// These tests target ISiteConnectionStringProvider resolution directly (no real DB needed)
 /// to prove connection string routing without requiring database connectivity.
 /// </summary>
 public sealed class DapperInfrastructureTests
@@ -18,7 +18,7 @@ public sealed class DapperInfrastructureTests
     };
 
     /// <summary>
-    /// Builds a ServiceCollection with AddSiteDapperInfrastructure + keyed IDapper mocks for each site.
+    /// Builds a ServiceCollection with AddSiteDapperInfrastructure + keyed ISiteSqlExecutor mocks for each site.
     /// The siteIdAccessor func is called at scope resolution time.
     /// </summary>
     private static ServiceProvider BuildServiceProvider(
@@ -40,12 +40,12 @@ public sealed class DapperInfrastructureTests
                 o.ReadConnectionString = _ => readConnectionString;
         });
 
-        // Register keyed IDapper mocks for each site so the resolver can find them
-        var mockAlphaDapper = new Mock<IDapper>();
-        var mockBravoDapper = new Mock<IDapper>();
+        // Register keyed ISiteSqlExecutor mocks for each site so the resolver can find them
+        var mockAlphaExecutor = new Mock<ISiteSqlExecutor>();
+        var mockBravoExecutor = new Mock<ISiteSqlExecutor>();
 
-        services.AddKeyedScoped("ALPHA", (_, _) => mockAlphaDapper.Object);
-        services.AddKeyedScoped("BRAVO", (_, _) => mockBravoDapper.Object);
+        services.AddKeyedScoped<ISiteSqlExecutor>("ALPHA", (_, _) => mockAlphaExecutor.Object);
+        services.AddKeyedScoped<ISiteSqlExecutor>("BRAVO", (_, _) => mockBravoExecutor.Object);
 
         return services.BuildServiceProvider(validateScopes: true);
     }
@@ -58,8 +58,8 @@ public sealed class DapperInfrastructureTests
 
         using var scope = provider.CreateScope();
 
-        // Act — resolve IConnectionStringProvider from Alpha scope
-        var connStringProvider = scope.ServiceProvider.GetRequiredService<IConnectionStringProvider>();
+        // Act — resolve ISiteConnectionStringProvider from Alpha scope
+        var connStringProvider = scope.ServiceProvider.GetRequiredService<ISiteConnectionStringProvider>();
         string connectionString = connStringProvider.GetConnectionString("write");
 
         // Assert — must route to testproject_alpha
@@ -74,8 +74,8 @@ public sealed class DapperInfrastructureTests
 
         using var scope = provider.CreateScope();
 
-        // Act — resolve IConnectionStringProvider from Bravo scope
-        var connStringProvider = scope.ServiceProvider.GetRequiredService<IConnectionStringProvider>();
+        // Act — resolve ISiteConnectionStringProvider from Bravo scope
+        var connStringProvider = scope.ServiceProvider.GetRequiredService<ISiteConnectionStringProvider>();
         string connectionString = connStringProvider.GetConnectionString("write");
 
         // Assert — must route to testproject_bravo
@@ -83,7 +83,7 @@ public sealed class DapperInfrastructureTests
     }
 
     [Fact]
-    public void ReadReplica_WhenConfigured_IDapperReadUsesReadConnectionString()
+    public void ReadReplica_WhenConfigured_SqlReadExecutorUsesReadConnectionString()
     {
         // Arrange — configure a read replica with a distinct ApplicationName marker
         const string readCs = "Host=localhost;Port=5432;Database=testproject_alpha;Username=postgres;Password=0967442142;ApplicationName=ReadReplica";
@@ -91,8 +91,8 @@ public sealed class DapperInfrastructureTests
 
         using var scope = provider.CreateScope();
 
-        // Act — resolve IConnectionStringProvider and call with readOnly=true
-        var connStringProvider = scope.ServiceProvider.GetRequiredService<IConnectionStringProvider>();
+        // Act — resolve ISiteConnectionStringProvider and call with readOnly=true
+        var connStringProvider = scope.ServiceProvider.GetRequiredService<ISiteConnectionStringProvider>();
         string readConnection = connStringProvider.GetConnectionString("read", readOnly: true);
 
         // Assert — read requests return the read replica connection string
@@ -101,17 +101,17 @@ public sealed class DapperInfrastructureTests
     }
 
     [Fact]
-    public void AlphaSite_IDapper_ResolvesFromKeyedRegistration()
+    public void AlphaSite_SqlExecutor_ResolvesFromKeyedRegistration()
     {
         // Arrange
         using var provider = BuildServiceProvider("ALPHA");
 
         using var scope = provider.CreateScope();
 
-        // Act — IDapper should resolve from the "ALPHA" keyed registration
-        var dapper = scope.ServiceProvider.GetRequiredService<IDapper>();
+        // Act — ISiteSqlExecutor should resolve from the "ALPHA" keyed registration
+        var executor = scope.ServiceProvider.GetRequiredService<ISiteSqlExecutor>();
 
         // Assert — resolved successfully (not null)
-        Assert.NotNull(dapper);
+        Assert.NotNull(executor);
     }
 }

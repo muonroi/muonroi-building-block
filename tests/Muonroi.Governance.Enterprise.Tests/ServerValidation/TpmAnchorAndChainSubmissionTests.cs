@@ -79,6 +79,7 @@ public sealed class TpmAnchorAndChainSubmissionTests : IDisposable
     {
         using CancellationTokenSource cts = new();
         int ticks = 0;
+        TaskCompletionSource firstTick = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         ServiceCollection services = new();
         IServiceProvider sp = services.BuildServiceProvider();
@@ -97,13 +98,14 @@ public sealed class TpmAnchorAndChainSubmissionTests : IDisposable
         {
             if (Interlocked.Increment(ref ticks) >= 1)
             {
+                firstTick.TrySetResult();
                 cts.Cancel();
             }
         });
 
         ChainSubmissionHostedService svc = new(sp, configs, logger, LicenseState.CreateFree());
         await svc.StartAsync(cts.Token);
-        await Task.Delay(100);
+        await firstTick.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await svc.StopAsync(CancellationToken.None);
 
         ticks.Should().BeGreaterOrEqualTo(1);

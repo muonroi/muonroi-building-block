@@ -17,6 +17,12 @@ internal sealed class PositionedPage
     public List<PositionedElement> Elements { get; } = new();
     public int PageIndex { get; set; }
 
+    /// <summary>
+    /// Scale this page was laid out for when <see cref="PdfRenderOptions.ShrinkToFit"/> lowered it;
+    /// null means <see cref="PdfRenderOptions.Zoom"/>.
+    /// </summary>
+    public float? Zoom { get; set; }
+
     /// <summary>Link annotations collected during inline layout for this page.</summary>
     public List<LinkAnnotation> LinkAnnotations { get; } = new();
 }

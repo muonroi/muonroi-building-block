@@ -1,0 +1,197 @@
+namespace Muonroi.Pdf.Internal.Writer;
+
+/// <summary>
+/// Pure-managed ISO 19005-2 (PDF/A-2b) and ISO 14289-1 (PDF/UA-1) conformance helper: builds uncompressed
+/// XMP metadata packets and a structurally valid ICC v2.1 sRGB OutputIntent profile with zero external
+/// assets or dependencies.
+/// </summary>
+internal static class PdfAConformanceHelper
+{
+    private static readonly Lazy<byte[]> SrgbIccProfileBytes = new(BuildMinimalSrgbIccProfile);
+
+    internal static byte[] GetSrgbIccProfile() => SrgbIccProfileBytes.Value;
+
+    internal static byte[] BuildXmpMetadata(
+        PdfDocumentMetadata? metadata,
+        string isoTimestamp,
+        bool includePdfA2b = true,
+        bool includePdfUa1 = false)
+    {
+        string rawTitle = metadata?.Title ?? string.Empty;
+        if (includePdfUa1 && string.IsNullOrWhiteSpace(rawTitle))
+            rawTitle = "Document";
+
+        string title = EscapeXml(rawTitle);
+        string author = EscapeXml(metadata?.Author ?? string.Empty);
+        string subject = EscapeXml(metadata?.Subject ?? string.Empty);
+        string keywords = EscapeXml(metadata?.Keywords ?? string.Empty);
+        string creator = EscapeXml(metadata?.Creator ?? "Muonroi.Pdf");
+        string timestamp = EscapeXml(isoTimestamp);
+
+        var sb = new StringBuilder(1024);
+        sb.Append("<?xpacket begin=\"").Append('\uFEFF').Append("\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n");
+        sb.Append("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n");
+        sb.Append("  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n");
+        sb.Append("    <rdf:Description rdf:about=\"\"");
+        if (includePdfA2b)
+            sb.Append("\n        xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\"");
+        if (includePdfUa1)
+            sb.Append("\n        xmlns:pdfuaid=\"http://www.aiim.org/pdfua/ns/id/\"");
+        sb.Append("\n        xmlns:dc=\"http://purl.org/dc/elements/1.1/\"");
+        sb.Append("\n        xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\"");
+        sb.Append("\n        xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">\n");
+
+        if (includePdfA2b)
+        {
+            sb.Append("      <pdfaid:part>2</pdfaid:part>\n");
+            sb.Append("      <pdfaid:conformance>B</pdfaid:conformance>\n");
+        }
+
+        if (includePdfUa1)
+        {
+            sb.Append("      <pdfuaid:part>1</pdfuaid:part>\n");
+        }
+
+        sb.Append("      <dc:format>application/pdf</dc:format>\n");
+        sb.Append("      <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">").Append(title).Append("</rdf:li></rdf:Alt></dc:title>\n");
+        sb.Append("      <dc:creator><rdf:Seq><rdf:li>").Append(author).Append("</rdf:li></rdf:Seq></dc:creator>\n");
+        sb.Append("      <dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">").Append(subject).Append("</rdf:li></rdf:Alt></dc:description>\n");
+        sb.Append("      <pdf:Keywords>").Append(keywords).Append("</pdf:Keywords>\n");
+        sb.Append("      <pdf:Producer>Muonroi.Pdf</pdf:Producer>\n");
+        sb.Append("      <xmp:CreatorTool>").Append(creator).Append("</xmp:CreatorTool>\n");
+        sb.Append("      <xmp:CreateDate>").Append(timestamp).Append("</xmp:CreateDate>\n");
+        sb.Append("      <xmp:ModifyDate>").Append(timestamp).Append("</xmp:ModifyDate>\n");
+        sb.Append("    </rdf:Description>\n");
+        sb.Append("  </rdf:RDF>\n");
+        sb.Append("</x:xmpmeta>\n");
+        sb.Append("<?xpacket end=\"w\"?>");
+
+        return Encoding.UTF8.GetBytes(sb.ToString());
+    }
+
+    /// <summary>
+    /// Synthesizes a compact, spec-compliant ICC v2.1 sRGB display profile (D50 PCS, sRGB primaries,
+    /// gamma 2.2 TRC) for the PDF/A-2b <c>/OutputIntents</c> <c>/DestOutputProfile</c> stream.
+    /// </summary>
+    private static byte[] BuildMinimalSrgbIccProfile()
+    {
+        // Build standard ICC v2.1 tags: desc, cprt, wtpt, rXYZ, gXYZ, bXYZ, rTRC, gTRC, bTRC.
+        byte[] descTag = BuildTextDescriptionTag("sRGB IEC61966-2.1");
+        byte[] cprtTag = BuildTextTag("Public Domain");
+        byte[] wtptTag = BuildXyzTag(0.9642, 1.0000, 0.8249); // D50 white point
+        byte[] rXyzTag = BuildXyzTag(0.4361, 0.2225, 0.0139);
+        byte[] gXyzTag = BuildXyzTag(0.3851, 0.7169, 0.0971);
+        byte[] bXyzTag = BuildXyzTag(0.1431, 0.0606, 0.7141);
+        byte[] trcTag  = BuildGammaCurveTag(2.2); // shared by rTRC, gTRC, bTRC
+
+        (string Tag, byte[] Data)[] uniqueTags =
+        [
+            ("desc", descTag),
+            ("cprt", cprtTag),
+            ("wtpt", wtptTag),
+            ("rXYZ", rXyzTag),
+            ("gXYZ", gXyzTag),
+            ("bXYZ", bXyzTag),
+            ("rTRC", trcTag),
+        ];
+
+        const int tagCount = 9; // desc, cprt, wtpt, rXYZ, gXYZ, bXYZ, rTRC, gTRC, bTRC
+        int headerAndTableSize = 128 + 4 + tagCount * 12;
+
+        // Compute offsets (4-byte aligned)
+        var offsets = new Dictionary<string, (int Offset, int Length)>(StringComparer.Ordinal);
+        int cur = headerAndTableSize;
+        foreach (var (tag, data) in uniqueTags)
+        {
+            offsets[tag] = (cur, data.Length);
+            cur += (data.Length + 3) & ~3;
+        }
+        offsets["gTRC"] = offsets["rTRC"];
+        offsets["bTRC"] = offsets["rTRC"];
+
+        int totalSize = cur;
+        byte[] profile = new byte[totalSize];
+
+        // 128-byte ICC v2.1 header
+        BinaryPrimitives.WriteUInt32BigEndian(profile.AsSpan(0, 4), (uint)totalSize);
+        profile[8] = 2; profile[9] = 0x10; // version 2.1.0.0
+        "mntr"u8.CopyTo(profile.AsSpan(12, 4)); // Display device profile
+        "RGB "u8.CopyTo(profile.AsSpan(16, 4)); // Color space: RGB
+        "XYZ "u8.CopyTo(profile.AsSpan(20, 4)); // PCS: XYZ
+        // Date/time: 2000-01-01 00:00:00 (deterministic)
+        BinaryPrimitives.WriteUInt16BigEndian(profile.AsSpan(24, 2), 2000);
+        BinaryPrimitives.WriteUInt16BigEndian(profile.AsSpan(26, 2), 1);
+        BinaryPrimitives.WriteUInt16BigEndian(profile.AsSpan(28, 2), 1);
+        "acsp"u8.CopyTo(profile.AsSpan(36, 4)); // Profile file signature
+        // PCS illuminant D50 (s15Fixed16Number)
+        BinaryPrimitives.WriteInt32BigEndian(profile.AsSpan(68, 4), ToS15Fixed16(0.9642));
+        BinaryPrimitives.WriteInt32BigEndian(profile.AsSpan(72, 4), ToS15Fixed16(1.0000));
+        BinaryPrimitives.WriteInt32BigEndian(profile.AsSpan(76, 4), ToS15Fixed16(0.8249));
+
+        // Tag table
+        BinaryPrimitives.WriteUInt32BigEndian(profile.AsSpan(128, 4), tagCount);
+        string[] orderedTags = ["desc", "cprt", "wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC"];
+        for (int i = 0; i < orderedTags.Length; i++)
+        {
+            int entryOff = 132 + i * 12;
+            Encoding.ASCII.GetBytes(orderedTags[i]).CopyTo(profile.AsSpan(entryOff, 4));
+            var (off, len) = offsets[orderedTags[i]];
+            BinaryPrimitives.WriteUInt32BigEndian(profile.AsSpan(entryOff + 4, 4), (uint)off);
+            BinaryPrimitives.WriteUInt32BigEndian(profile.AsSpan(entryOff + 8, 4), (uint)len);
+        }
+
+        // Write tag payloads
+        foreach (var (tag, data) in uniqueTags)
+            data.CopyTo(profile.AsSpan(offsets[tag].Offset));
+
+        return profile;
+    }
+
+    private static byte[] BuildTextDescriptionTag(string text)
+    {
+        byte[] ascii = Encoding.ASCII.GetBytes(text);
+        int asciiLen = ascii.Length + 1; // null-terminated
+        byte[] buf = new byte[12 + asciiLen + 8 + 67];
+        "desc"u8.CopyTo(buf.AsSpan(0, 4));
+        BinaryPrimitives.WriteUInt32BigEndian(buf.AsSpan(8, 4), (uint)asciiLen);
+        ascii.CopyTo(buf.AsSpan(12));
+        return buf;
+    }
+
+    private static byte[] BuildTextTag(string text)
+    {
+        byte[] ascii = Encoding.ASCII.GetBytes(text);
+        byte[] buf = new byte[8 + ascii.Length + 1];
+        "text"u8.CopyTo(buf.AsSpan(0, 4));
+        ascii.CopyTo(buf.AsSpan(8));
+        return buf;
+    }
+
+    private static byte[] BuildXyzTag(double x, double y, double z)
+    {
+        byte[] buf = new byte[20];
+        "XYZ "u8.CopyTo(buf.AsSpan(0, 4));
+        BinaryPrimitives.WriteInt32BigEndian(buf.AsSpan(8, 4), ToS15Fixed16(x));
+        BinaryPrimitives.WriteInt32BigEndian(buf.AsSpan(12, 4), ToS15Fixed16(y));
+        BinaryPrimitives.WriteInt32BigEndian(buf.AsSpan(16, 4), ToS15Fixed16(z));
+        return buf;
+    }
+
+    private static byte[] BuildGammaCurveTag(double gamma)
+    {
+        byte[] buf = new byte[14];
+        "curv"u8.CopyTo(buf.AsSpan(0, 4));
+        BinaryPrimitives.WriteUInt32BigEndian(buf.AsSpan(8, 4), 1); // count=1 -> u8Fixed8 gamma
+        BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(12, 2), (ushort)Math.Round(gamma * 256.0));
+        return buf;
+    }
+
+    private static int ToS15Fixed16(double value) => (int)Math.Round(value * 65536.0);
+
+    private static string EscapeXml(string value) =>
+        value.Replace("&", "&amp;")
+             .Replace("<", "&lt;")
+             .Replace(">", "&gt;")
+             .Replace("\"", "&quot;")
+             .Replace("'", "&apos;");
+}

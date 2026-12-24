@@ -20,6 +20,21 @@ public sealed record OrchestratorResult(
     IReadOnlyList<string> CompensationErrors)
 {
     /// <summary>
+    /// Explanation tree for this run, populated only by traced execution paths
+    /// (e.g. <c>ExecuteWithTraceAsync</c>); null for plain execution so existing
+    /// callers pay no trace-collection cost.
+    /// </summary>
+    public DecisionTrace? Trace { get; init; }
+
+    /// <summary>
+    /// <c>true</c> when this result was replayed from the idempotency store
+    /// instead of being executed by this call. Only set by traced/idempotent
+    /// execution paths that report replay; plain execution reports
+    /// <c>false</c>.
+    /// </summary>
+    public bool WasReplayed { get; init; }
+
+    /// <summary>
     /// Creates a successful result.
     /// </summary>
     /// <param name="executionMode">The execution mode used for the run.</param>

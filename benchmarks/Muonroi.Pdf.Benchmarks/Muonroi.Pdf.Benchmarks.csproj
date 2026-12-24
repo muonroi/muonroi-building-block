@@ -6,6 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
     <!-- Benchmarks are not test projects; IsTestProject must be false to suppress xunit/FluentAssertions injection -->
     <IsTestProject>false</IsTestProject>

@@ -1,0 +1,2 @@
+FROM mcr.microsoft.com/dotnet/runtime:8.0
+RUN apt-get update && apt-get install -y --no-install-recommends python3 poppler-utils libxrender1 libxext6 fontconfig fonts-liberation2 && rm -rf /var/lib/apt/lists/*

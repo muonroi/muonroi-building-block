@@ -129,24 +129,24 @@ namespace Muonroi.Tenancy.SiteProfile.Web.Tests.DataAccess
         // -------------------------------------------------------------------
 
         [Fact]
-        public async Task AddSiteDataAccess_ExercisesEfWritesAndDapperReadsWithMarkerInterpolation()
+        public async Task AddSiteDataAccess_ExercisesEfWritesAndSqlReadsWithMarkerInterpolation()
         {
-            var dapperRead = Substitute.For<IDapperRead>();
-            dapperRead
-                .QueryAsync<string>("SELECT BOOKING_NO FROM ORDERS", Arg.Any<object?>())
-                .Returns(Task.FromResult(new List<string> { "B1", "B2" }));
-            dapperRead
-                .QueryFirstOrDefaultAsync<string>("SELECT TOP 1 BOOKING_NO FROM ORDERS", Arg.Any<object?>())
-                .Returns(Task.FromResult("B1"));
-            dapperRead
-                .ExecuteAsync("UPDATE ORDERS SET BOOKING_NO = @v", Arg.Any<object?>())
+            var sqlReadExecutor = Substitute.For<ISiteSqlReadExecutor>();
+            sqlReadExecutor
+                .QueryAsync<string>("SELECT BOOKING_NO FROM ORDERS", Arg.Any<object?>(), Arg.Any<int?>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult<IEnumerable<string>>(new List<string> { "B1", "B2" }));
+            sqlReadExecutor
+                .QueryFirstOrDefaultAsync<string>("SELECT TOP 1 BOOKING_NO FROM ORDERS", Arg.Any<object?>(), Arg.Any<int?>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromResult<string?>("B1"));
+            sqlReadExecutor
+                .ExecuteAsync("UPDATE ORDERS SET BOOKING_NO = @v", Arg.Any<object?>(), Arg.Any<int?>(), Arg.Any<CancellationToken>())
                 .Returns(Task.FromResult(3));
 
             var services = new ServiceCollection();
             services.AddScoped(_ => CreateTestContext());
             services.AddSingleton<ISiteColumnMap>(new DefaultSiteColumnMap());
             services.AddScoped<SiteSqlBuilder>();
-            services.AddScoped(_ => dapperRead);
+            services.AddScoped(_ => sqlReadExecutor);
             services.AddSiteDataAccess<DataAccessTestDbContext>();
 
             using var sp = services.BuildServiceProvider();

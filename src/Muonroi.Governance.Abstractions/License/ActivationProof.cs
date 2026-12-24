@@ -47,6 +47,12 @@ public sealed class ActivationProof
     /// <summary>Signing key identifier.</summary>
     public string? SigningKeyId { get; set; }
 
+    /// <summary>
+    /// Root-signed certificate of the key that signed this proof. Not part of <see cref="GetSigningData"/>:
+    /// it is verified independently against the root keys compiled into <c>Muonroi.Governance</c>.
+    /// </summary>
+    public SigningKeyCertificate? SigningKeyCertificate { get; set; }
+
     /// <summary>Allowed assembly hash whitelist.</summary>
     public AssemblyManifestEntry[] AllowedAssemblyHashes { get; set; } = [];
 
@@ -55,6 +61,21 @@ public sealed class ActivationProof
 
     /// <summary>Signature of the activation proof payload.</summary>
     public string Signature { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Signature over <see cref="GetMachineBoundSigningData"/>, made with the same key as <see cref="Signature"/>.
+    /// Unlike <see cref="Signature"/> it covers <see cref="MachineFingerprint"/>, so a proof copied to another
+    /// machine (or edited to name it) no longer verifies. <see cref="Signature"/> stays for older clients.
+    /// </summary>
+    public string? MachineBoundSignature { get; set; }
+
+    /// <summary>
+    /// Builds the machine-bound signing payload: the full <see cref="GetSigningData"/> plus <see cref="MachineFingerprint"/>.
+    /// </summary>
+    public string GetMachineBoundSigningData()
+    {
+        return $"muonroi-activation-proof/v2|{GetSigningData()}|{MachineFingerprint ?? string.Empty}";
+    }
 
     /// <summary>Builds the signing payload including manifest and nonce.</summary>
     public string GetSigningData()

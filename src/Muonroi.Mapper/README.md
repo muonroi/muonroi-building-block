@@ -1,123 +1,79 @@
 # Muonroi.Mapper
-> Lightweight, reflection-based object mapper optimized for structural parity.
+
+> Standalone, zero-dependency, NativeAOT-compatible object mapper for .NET with compile-time Roslyn source generation (`[MMapper]`) and lightweight runtime expression-tree mapping (`SimpleMapper`).
 
 [![NuGet](https://img.shields.io/nuget/v/Muonroi.Mapper.svg)](https://www.nuget.org/packages/Muonroi.Mapper/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](../../LICENSE-APACHE)
 
-## Overview
+## Highlights
 
-The `Muonroi.Mapper` package is an ultra-lightweight, expression-tree-based object-to-object mapping tool. While comprehensive mappers like AutoMapper are feature-rich, they often introduce complex configuration and startup overhead that is unnecessary for many basic mapping scenarios (such as moving data between a DTO and an equivalent Entity).
-
-This mapper avoids the need for heavy pre-registration of profiles by using expression trees compiled dynamically the first time two types are mapped. It automatically pairs properties based on matching names and types. The compiled expressions are then cached in a thread-safe dictionary, resulting in near-native mapping speeds for subsequent calls.
-
-Use this package when you need simple, reliable mapping between structurally similar objects without the bloat of external dependencies or the complexity of explicit configuration profiles.
-
-## Features
-
-- **Expression Tree Compilation**: Generates native CLR instructions for mapping rather than relying on slow reflection at runtime.
-- **Convention-Based Mapping**: Maps properties purely by name and type assignability—no configuration needed.
-- **Thread-Safe Action Caching**: Employs a `ConcurrentDictionary` to cache mapping actions natively, guaranteeing performance under high concurrency.
-- **Zero-Friction Startup**: As mappings are generated lazily and dynamically on first-use, there is zero impact on the application's startup phase.
-- **Dependency Injection Ready**: Exposes simple extensions for `IServiceCollection` to wire up the `IMapper` singleton immediately.
+- **Zero Third-Party Dependencies**: References only `Microsoft.Extensions.DependencyInjection.Abstractions` and the .NET BCL.
+- **NativeAOT Compile-Time Mapping**: Pair with `Muonroi.Mapper.SourceGenerators` and decorate a `partial` class with `[MMapper]` to generate zero-reflection, zero-LINQ mapping methods at build time.
+- **Explicit Overrides & Ignores**: Use `[MMapProperty("SourceProp", "TargetProp")]` for renamed properties and `[MMapIgnore]` to exclude destination properties.
+- **Nested Objects, Collections & Enums**: Automatically wires nested `partial` mapping methods on the same `[MMapper]` class, maps `List<T>`, `IReadOnlyList<T>`, `IEnumerable<T>`, and `T[]`, converts `T? -> T`, and converts enums to `string` or `int`.
+- **Backward-Compatible Runtime Fallback**: Retains `IMapper`, `SimpleMapper`, `MappingConfiguration`, and `ConfigureMapper` (including reflection-based `IMapFrom<T>` discovery) without coupling to `Muonroi.Core.Abstractions`.
 
 ## Installation
 
 ```bash
 dotnet add package Muonroi.Mapper
+dotnet add package Muonroi.Mapper.SourceGenerators
 ```
 
-## Quick Start
-
-### Basic Configuration
-
-Register the simple mapper into the DI container during startup:
+## Compile-Time Source Generator (`[MMapper]`) — NativeAOT Recommended
 
 ```csharp
-using Microsoft.Extensions.DependencyInjection;
-using Muonroi.Mapper.Mapper;
+using Muonroi.Mapper;
 
-var builder = WebApplication.CreateBuilder(args);
+public enum OrderStatus { Pending, Shipped }
 
-// Register the simple mapper and its internal configuration caching
-builder.Services.AddSimpleMapper();
-```
-
-### Mapping Objects
-
-Inject the `IMapper` interface into your services, controllers, or handlers to map instances:
-
-```csharp
-using Muonroi.Mapper.Interfaces; // Or Muonroi.Mapper.Mapper based on usage
-using System.Threading.Tasks;
-
-public class UserService
+public sealed class Order
 {
-    private readonly IMapper _mapper;
-    private readonly IUserRepository _repository;
+    public Guid Id { get; set; }
+    public string FullName { get; set; } = string.Empty;
+    public int? DiscountPercent { get; set; }
+    public OrderStatus Status { get; set; }
+    public Address? ShippingAddress { get; set; }
+    public List<OrderLine> Lines { get; set; } = [];
+}
 
-    public UserService(IMapper mapper, IUserRepository repository)
-    {
-        _mapper = mapper;
-        _repository = repository;
-    }
+public sealed class OrderDto
+{
+    public Guid Id { get; set; }
+    public string DisplayName { get; set; } = string.Empty;
+    public int DiscountPercent { get; set; }
+    public string Status { get; set; } = string.Empty;
+    public AddressDto? ShippingAddress { get; set; }
+    public IReadOnlyList<OrderLineDto> Lines { get; set; } = [];
 
-    public async Task<UserDto> GetUserAsync(Guid id)
-    {
-        UserEntity entity = await _repository.GetByIdAsync(id);
-        
-        // 1. Map to a new instance (infers generic type)
-        return _mapper.Map<UserDto>(entity);
-    }
-    
-    public async Task UpdateUserAsync(Guid id, UserUpdateDto updateDto)
-    {
-        UserEntity entity = await _repository.GetByIdAsync(id);
-        
-        // 2. Map onto an existing instance
-        _mapper.Map(updateDto, entity);
-        
-        await _repository.UpdateAsync(entity);
-    }
+    [MMapIgnore]
+    public string InternalAuditToken { get; set; } = "untouched";
+}
+
+[MMapper]
+public sealed partial class OrderMapper
+{
+    [MMapProperty("FullName", "DisplayName")]
+    public partial OrderDto Map(Order source);
+
+    public partial AddressDto Map(Address source);
+    public partial OrderLineDto Map(OrderLine source);
 }
 ```
 
-## API Reference
+At compile time, `Muonroi.Mapper.SourceGenerators` generates direct property-initializer assignments, null checks (`ArgumentNullException`), nested `Map(...)` calls, and allocation-minimal collection loops with zero runtime reflection.
 
-### Core Types
+## Runtime Mapper (`SimpleMapper`)
 
-- `IMapper`: The core interface declaring overloads for creating mapped instances or mapping onto existing ones.
-- `SimpleMapper`: The concrete implementation of `IMapper` responsible for delegating mapping to cached delegates.
-- `MappingConfiguration`: The internal expression tree compiler. It generates `Action<object, object>` lambdas dynamically by evaluating property matchings, checking `CanRead`, `CanWrite`, and `IsAssignableFrom`.
-- `MapperServiceCollectionExtensions`: Contains the `AddSimpleMapper` method to register the mapping components in the `IServiceCollection` as singletons.
+For dynamic scenarios where compile-time generation is not required:
 
-## Integration
-
-`Muonroi.Mapper` integrates with:
-- **Muonroi.Core.Abstractions**: Uses `MGuard` for standard null safety guarding across mappings.
-
-## Ecosystem Combinations
-
-> Great standalone. Becomes **significantly more powerful** when combined.
-
-### + Data.EntityFrameworkCore → Entity Isolation
-Map entities to DTOs without exposing EF entities to API layer.
-
-### + Mediator → Pipeline Mapping
-Query handlers return mapped DTOs automatically.
-
-### + Tenancy → Tenant-Specific Mapping
-Mappers can be per-site via SiteProfile: different tenants get different mapping strategies.
-
-### Full Mapping Stack
 ```csharp
-builder.Services
-    .AddSimpleMapper(config)
-    .AddSiteProfiles(config);
+using Muonroi.Mapper.Mapper;
+
+builder.Services.ConfigureMapper(typeof(Program).Assembly);
 ```
 
-## Samples
-
-See the working example in [Quickstart.Mapper](../../samples/Quickstart.Mapper).
+Inject `IMapper` and call `mapper.Map<TDestination>(source)` or `mapper.Map(source, destination)`.
 
 ## License
 

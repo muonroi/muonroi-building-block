@@ -77,7 +77,7 @@ public sealed class IntrinsicImageSizeTests
     // height = NaturalHeight = 36pt (engine doesn't auto-aspect).
     // ------------------------------------------------------------------
     [Fact]
-    public void ImgWithCssWidthSet_CssWidthWins_NoAspectRatioForHeight()
+    public void ImgWithCssWidthSet_HeightAuto_KeepsAspectRatio()
     {
         const string src = "test-img-css-w";
         var decoded = new DecodedImage(Width: 64, Height: 48, Data: ReadOnlyMemory<byte>.Empty, ContentType: "image/png");
@@ -91,9 +91,26 @@ public sealed class IntrinsicImageSizeTests
         pe.Position.Width.Should().BeApproximately(100f * Units.PxToPt, precision: 0.01f,
             because: "CSS width:100px overrides intrinsic width; 100*0.75=75pt");
 
-        // No CSS height → NaturalHeight (36pt).  The engine does NOT compute aspect-ratio height.
-        pe.Position.Height.Should().BeApproximately(48f * Units.PxToPt, precision: 0.01f,
-            because: "no CSS height → NaturalHeight fallback = 48px*0.75=36pt (no aspect-ratio)");
+        // CSS 2.1 §10.6.2: height auto + intrinsic ratio → used height = width / ratio = 75 * 48/64.
+        pe.Position.Height.Should().BeApproximately(75f * 48f / 64f, precision: 0.01f,
+            because: "height:auto keeps the 64x48 intrinsic ratio of a width-scaled image");
+    }
+
+    [Fact]
+    public void ImgWithCssHeightSet_WidthAuto_KeepsAspectRatio()
+    {
+        const string src = "test-img-css-h";
+        var decoded = new DecodedImage(Width: 64, Height: 48, Data: ReadOnlyMemory<byte>.Empty, ContentType: "image/png");
+        var root = BuildImgTree(src,
+            imgStyles: new() { ["height"] = "96px" },
+            resolvedImages: new Dictionary<string, DecodedImage> { [src] = decoded });
+
+        var pe = RunLayout(root);
+
+        // CSS 2.1 §10.3.2: width auto + intrinsic ratio → used width = height * ratio = 72pt * 64/48.
+        pe.Position.Height.Should().BeApproximately(96f * Units.PxToPt, precision: 0.01f);
+        pe.Position.Width.Should().BeApproximately(96f * Units.PxToPt * 64f / 48f, precision: 0.01f,
+            because: "width:auto keeps the 64x48 intrinsic ratio of a height-scaled image");
     }
 
     // ------------------------------------------------------------------

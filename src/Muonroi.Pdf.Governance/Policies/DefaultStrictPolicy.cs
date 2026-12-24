@@ -9,23 +9,13 @@ namespace Muonroi.Pdf.Governance.Policies;
 /// </summary>
 public sealed class DefaultStrictPolicy : IPdfCssPolicy
 {
-    /// <summary>Gets the stable identifier for this policy version.</summary>
+    /// <inheritdoc />
     public string Id => "default-strict-v1";
 
-    /// <summary>Gets the structural limits (element count, DOM depth, HTML bytes) enforced by this policy.</summary>
+    /// <inheritdoc />
     public PdfPolicyLimits Limits => PdfPolicyLimits.Strict;
 
-    /// <summary>
-    /// Validates <paramref name="context"/> against the strict CSS policy rules.
-    /// Checks structural limits and, when the context is an <see cref="AngleSharpStyledDocument"/>,
-    /// walks the stylesheet AST and computed element styles for forbidden CSS features.
-    /// </summary>
-    /// <param name="context">The styled document context to validate.</param>
-    /// <param name="ct">Cancellation token (unused; reserved for interface conformance).</param>
-    /// <returns>
-    /// <see cref="PolicyValidationResult.Ok"/> when no violations are found; otherwise a
-    /// failed <see cref="PolicyValidationResult"/> listing all detected violations.
-    /// </returns>
+    /// <inheritdoc />
     public ValueTask<PolicyValidationResult> ValidateAsync(
         IPdfDocumentContext context,
         CancellationToken ct = default)
@@ -35,7 +25,7 @@ public sealed class DefaultStrictPolicy : IPdfCssPolicy
         CheckLimits(context, violations);
 
         if (context is AngleSharpStyledDocument styledDoc)
-            CheckCssFeatures(styledDoc.AngleSharpDocument, violations);
+            CheckCssFeatures(styledDoc, violations);
 
         return ValueTask.FromResult(violations.Count == 0
             ? PolicyValidationResult.Ok
@@ -60,17 +50,17 @@ public sealed class DefaultStrictPolicy : IPdfCssPolicy
                 $"Source HTML {context.SourceHtmlBytes} bytes exceeds limit {Limits.MaxHtmlBytes}."));
     }
 
-    private static void CheckCssFeatures(IDocument document, List<PolicyViolation> violations)
+    private static void CheckCssFeatures(AngleSharpStyledDocument styledDoc, List<PolicyViolation> violations)
     {
-        // Pass 1: Stylesheet AST walk — @import external, @keyframes, transition
-        foreach (ICssStyleSheet sheet in document.StyleSheets.OfType<ICssStyleSheet>())
-        {
-            ICssRuleList rules = sheet.Rules;
-            for (int i = 0; i < rules.Length; i++)
-            {
-                ICssRule rule = rules[i];
+        OwnedDocument document = styledDoc.Document;
+        CascadeResolver resolver = styledDoc.Resolver;
 
-                if (rule is ICssImportRule importRule && IsExternalUri(importRule.Href))
+        // Pass 1: Stylesheet AST walk — @import external, @keyframes, transition
+        foreach (OwnedStyleSheet sheet in document.StyleSheets)
+        {
+            foreach (OwnedCssRule rule in sheet.Rules)
+            {
+                if (rule is OwnedImportRule importRule && IsExternalUri(importRule.Href))
                 {
                     violations.Add(new PolicyViolation(
                         "forbidden.import.external",
@@ -80,7 +70,7 @@ public sealed class DefaultStrictPolicy : IPdfCssPolicy
                         RejectedValue: importRule.Href,
                         SuggestedAlternative: "Inline the stylesheet"));
                 }
-                else if (rule is ICssKeyframesRule keyframesRule)
+                else if (rule is OwnedKeyframesRule keyframesRule)
                 {
                     violations.Add(new PolicyViolation(
                         "forbidden.css-animation",
@@ -90,65 +80,35 @@ public sealed class DefaultStrictPolicy : IPdfCssPolicy
                         RejectedValue: $"@keyframes {keyframesRule.Name}",
                         SuggestedAlternative: "Remove animation properties"));
                 }
-                else if (rule is ICssStyleRule styleRule)
+                else if (rule is OwnedStyleRule styleRule)
                 {
-                    string? transition = styleRule.Style?.GetPropertyValue("transition");
-                    if (!string.IsNullOrEmpty(transition))
+                    foreach (CssDeclaration decl in styleRule.Declarations)
                     {
-                        violations.Add(new PolicyViolation(
-                            "forbidden.css-transition",
-                            "CSS transitions are not supported.",
-                            PropertyName: "transition",
-                            CssSelector: styleRule.SelectorText,
-                            RejectedValue: transition,
-                            SuggestedAlternative: "Remove transition properties"));
+                        if (decl.Property == "transition" && !string.IsNullOrEmpty(decl.Value))
+                        {
+                            violations.Add(new PolicyViolation(
+                                "forbidden.css-transition",
+                                "CSS transitions are not supported.",
+                                PropertyName: "transition",
+                                CssSelector: styleRule.SelectorText,
+                                RejectedValue: decl.Value,
+                                SuggestedAlternative: "Remove transition properties"));
+                        }
                     }
-
                 }
             }
         }
 
-        // Pass 2: Computed style per element — display, float, position
-        IWindow? defaultView = document.DefaultView;
-        if (defaultView is null) return;
-
-        foreach (IElement element in document.All.OfType<IElement>())
+        // Pass 2: Resolved style per element — display, float, position, border-collapse
+        foreach (OwnedElement element in document.AllElements)
         {
-            ICssStyleDeclaration? style;
-            try
-            {
-                style = defaultView.GetComputedStyle(element);
-            }
-            catch (ArgumentException)
-            {
-                // AngleSharp requires a render device to resolve relative units (em, rem, %)
-                // in headless (no-browser) contexts. Fall back to reading keyword-based
-                // CSS values from the matched author-origin rules via the element's
-                // stylesheet-matched styles so that display/float/position are still checked.
-                style = null;
-                foreach (ICssStyleSheet sheet in element.Owner?.StyleSheets.OfType<ICssStyleSheet>()
-                    ?? Enumerable.Empty<ICssStyleSheet>())
-                {
-                    ICssRuleList rules = sheet.Rules;
-                    for (int i = 0; i < rules.Length; i++)
-                    {
-                        if (rules[i] is ICssStyleRule styleRule && element.Matches(styleRule.SelectorText))
-                        {
-                            style = styleRule.Style;
-                            break;
-                        }
-                    }
+            Dictionary<string, string> style = resolver.Resolve(element, parentResolved: null);
+            string selector = element.GetSelector();
 
-                    if (style is not null) break;
-                }
-            }
-
-            if (style is null) continue;
-
-            string selector = element.GetSelector() ?? element.LocalName;
-            string display = style.GetPropertyValue("display") ?? string.Empty;
-            string floatVal = style.GetPropertyValue("float") ?? string.Empty;
-            string position = style.GetPropertyValue("position") ?? string.Empty;
+            string display = style.GetValueOrDefault("display")?.Trim().ToLowerInvariant() ?? string.Empty;
+            string floatVal = style.GetValueOrDefault("float")?.Trim().ToLowerInvariant() ?? string.Empty;
+            string position = style.GetValueOrDefault("position")?.Trim().ToLowerInvariant() ?? string.Empty;
+            string borderCollapse = style.GetValueOrDefault("border-collapse")?.Trim().ToLowerInvariant() ?? string.Empty;
 
             if (display is "flex" or "inline-flex")
                 violations.Add(ViolationFor("forbidden.display.flex", "display", display, selector, "display:block"));
@@ -162,14 +122,12 @@ public sealed class DefaultStrictPolicy : IPdfCssPolicy
                 violations.Add(ViolationFor("forbidden.position.fixed", "position", position, selector, "position:static"));
             if (position is "sticky")
                 violations.Add(ViolationFor("forbidden.position.sticky", "position", position, selector, "position:static"));
-
-            string borderCollapse = style.GetPropertyValue("border-collapse") ?? string.Empty;
             if (borderCollapse is "collapse")
                 violations.Add(ViolationFor("forbidden.border-collapse.collapse", "border-collapse", borderCollapse, selector, "border-collapse:separate"));
         }
 
         // Pass 3: HTML element security — reject <script> elements (SEC-05)
-        foreach (IElement element in document.All.OfType<IElement>())
+        foreach (OwnedElement element in document.AllElements)
         {
             if (element.LocalName.Equals("script", StringComparison.OrdinalIgnoreCase))
             {
@@ -180,13 +138,12 @@ public sealed class DefaultStrictPolicy : IPdfCssPolicy
                     CssSelector: "script",
                     RejectedValue: "script",
                     SuggestedAlternative: "Remove all <script> elements from the HTML template before rendering"));
-                break; // one violation sufficient; don't enumerate all script tags
+                break;
             }
         }
 
-        // Pass 3 (continued): dangerous href schemes — FIDELITY-12 / SEC-02 adjacent
-        // Defense-in-depth: BoxTreeBuilder also filters these at the box-tree level.
-        foreach (IElement element in document.All.OfType<IElement>())
+        // Pass 3 (continued): dangerous href schemes
+        foreach (OwnedElement element in document.AllElements)
         {
             if (!element.LocalName.Equals("a", StringComparison.OrdinalIgnoreCase))
                 continue;
@@ -199,7 +156,6 @@ public sealed class DefaultStrictPolicy : IPdfCssPolicy
             if (Uri.TryCreate(href, UriKind.Absolute, out var uri))
                 scheme = uri.Scheme;
 
-            // Empty scheme = relative URL = allowed
             bool allowed = scheme is "" or "http" or "https" or "mailto";
             if (!allowed)
             {
@@ -213,93 +169,57 @@ public sealed class DefaultStrictPolicy : IPdfCssPolicy
             }
         }
 
-        // Pass 4 (C4 fail-loud): raw-CSS scan for unsupported visual properties. AngleSharp drops these
-        // from the CSSOM (the very reason they are "unsupported"), so they survive only in the raw
-        // <style> text / inline style attributes. Silently dropping them mis-renders, which the
-        // strict charter forbids — reject loudly instead.
-        ScanRawCssForUnsupported(document, violations);
+        // Pass 4 (C4 fail-loud): scan for unsupported visual properties.
+        ScanForUnsupportedVisualProperties(document, violations);
     }
 
-    // Visual CSS properties the renderer does not implement. None appear in any in-scope
-    // template/golden corpus, so rejecting them adds no regression.
-    private static readonly string[] UnsupportedVisualProperties =
-    [
+    private static readonly HashSet<string> UnsupportedVisualProperties = new(StringComparer.OrdinalIgnoreCase)
+    {
         "filter", "clip-path", "-webkit-clip-path", "backdrop-filter", "mix-blend-mode",
-    ];
+    };
 
-    private static void ScanRawCssForUnsupported(IDocument document, List<PolicyViolation> violations)
+    private static void ScanForUnsupportedVisualProperties(OwnedDocument document, List<PolicyViolation> violations)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (IElement styleEl in document.QuerySelectorAll("style"))
-            ScanCssDeclarations(styleEl.TextContent, "<style>", seen, violations);
-
-        foreach (IElement el in document.All.OfType<IElement>())
+        foreach (OwnedStyleSheet sheet in document.StyleSheets)
         {
-            string inline = el.GetAttribute("style") ?? string.Empty;
-            if (inline.Length == 0)
-                continue;
-            ScanCssDeclarations(inline, el.GetSelector() ?? el.LocalName, seen, violations);
+            foreach (OwnedCssRule rule in sheet.Rules)
+            {
+                if (rule is not OwnedStyleRule styleRule) continue;
+                foreach (CssDeclaration decl in styleRule.Declarations)
+                    CheckUnsupportedDecl(decl.Property, decl.Value, "<style>", seen, violations);
+            }
+        }
+
+        foreach (OwnedElement el in document.AllElements)
+        {
+            string? inline = el.GetAttribute("style");
+            if (string.IsNullOrWhiteSpace(inline)) continue;
+            string sel = el.GetSelector();
+            foreach (CssDeclaration decl in OwnedCssParser.ParseDeclarations(inline))
+                CheckUnsupportedDecl(decl.Property, decl.Value, sel, seen, violations);
         }
     }
 
-    // Boundary-matched scan: for each unsupported property, find a declaration `prop : value` where
-    // `prop` is preceded by a declaration boundary (start / whitespace / { ; }) so that e.g. the
-    // `filter` entry never matches inside `backdrop-filter`. Emits at most one violation per property.
-    private static void ScanCssDeclarations(string css, string selector, HashSet<string> seen, List<PolicyViolation> violations)
+    private static void CheckUnsupportedDecl(
+        string property, string value, string selector, HashSet<string> seen, List<PolicyViolation> violations)
     {
-        if (string.IsNullOrWhiteSpace(css))
+        if (!UnsupportedVisualProperties.Contains(property) || seen.Contains(property))
             return;
 
-        foreach (string property in UnsupportedVisualProperties)
-        {
-            if (seen.Contains(property))
-                continue;
+        string v = value.Trim().ToLowerInvariant();
+        if (v.Length == 0 || v is "none" or "normal" or "initial" or "inherit" or "unset" or "revert")
+            return;
 
-            int from = 0;
-            while (true)
-            {
-                int idx = css.IndexOf(property, from, StringComparison.OrdinalIgnoreCase);
-                if (idx < 0)
-                    break;
-                from = idx + property.Length;
-
-                // Preceding char must be a declaration boundary (not part of a longer identifier).
-                if (idx > 0)
-                {
-                    char prev = css[idx - 1];
-                    if (prev is '-' or '_' || char.IsLetterOrDigit(prev))
-                        continue;
-                }
-
-                // Next non-space char must be ':'.
-                int j = from;
-                while (j < css.Length && char.IsWhiteSpace(css[j])) j++;
-                if (j >= css.Length || css[j] != ':')
-                    continue;
-
-                // Extract the value up to the next ';' or '}'.
-                int end = j + 1;
-                while (end < css.Length && css[end] is not (';' or '}'))
-                    end++;
-                string value = css[(j + 1)..end].Trim();
-                if (value.EndsWith("!important", StringComparison.OrdinalIgnoreCase))
-                    value = value[..^"!important".Length].Trim();
-
-                if (value.Length == 0 || value is "none" or "normal" or "initial" or "inherit" or "unset" or "revert")
-                    continue;
-
-                seen.Add(property);
-                violations.Add(new PolicyViolation(
-                    $"unsupported.{property}",
-                    $"CSS property '{property}' is not supported by the PDF renderer and would be silently dropped.",
-                    PropertyName: property,
-                    RejectedValue: value,
-                    CssSelector: selector,
-                    SuggestedAlternative: "Remove the property, or pre-rasterize the affected element into an image."));
-                break;
-            }
-        }
+        seen.Add(property);
+        violations.Add(new PolicyViolation(
+            $"unsupported.{property.ToLowerInvariant()}",
+            $"CSS property '{property}' is not supported by the PDF renderer and would be silently dropped.",
+            PropertyName: property.ToLowerInvariant(),
+            RejectedValue: value.Trim(),
+            CssSelector: selector,
+            SuggestedAlternative: "Remove the property, or pre-rasterize the affected element into an image."));
     }
 
     private static PolicyViolation ViolationFor(

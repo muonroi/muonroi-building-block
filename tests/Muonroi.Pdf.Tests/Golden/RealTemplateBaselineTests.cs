@@ -328,15 +328,17 @@ public sealed class RealTemplateBaselineTests(ITestOutputHelper output)
         // templates with substantial table data. These counts reflect correct behavior.
         // G15b fix: float-epsilon recovers a row's worth of horizontal space → HSLA_E packs 2 pages.
         ["HSLA_E"] = 2,
-        ["HSLA_F"] = 2,
+        // Text-node inheritance fix: body text now renders at the templates' declared 13px (9.75pt)
+        // instead of the 12pt default, so HSLA_F fits one page (visually verified complete).
+        ["HSLA_F"] = 1,
         // Phase 12 G8 fix (CurrentY=0): top margin no longer double-counted, so the form fits one
         // page again — HBND_F and HBCX_F dropped from a spurious 2 (blank page 1) to 1.
         ["HBND_F"] = 1,
-        ["GTHA_F"] = 4,
-        ["GTND_F"] = 4,
-
-        // Multi-page due to table overflow (G14 fix).
-        ["CHNG_F"] = 4,
+        // cellspacing="0" removes the default 2px gap across the spacer grid.
+        // All rows and signatures fit one A4 landscape page at Zoom=1.
+        ["GTHA_F"] = 1,
+        ["GTND_F"] = 1,
+        ["CHNG_F"] = 1,
         ["HBCX_F"] = 1,
 
         // Single-page templates (no table overflow with G14 fix).

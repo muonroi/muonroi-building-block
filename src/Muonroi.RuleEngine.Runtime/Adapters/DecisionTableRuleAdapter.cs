@@ -67,8 +67,17 @@ public sealed class DecisionTableRuleAdapter<TContext>(
         // Build input facts from context projection + FactBag (FactBag has higher priority)
         IReadOnlyDictionary<string, object?> inputs = BuildInputs(ctx, facts, table);
 
-        // Execute
-        DecisionTableExecutionResult result = await _executor.ExecuteAsync(table, inputs, ct);
+        // Execute. When an enclosing traced execution is active, collect the table's
+        // explanation tree and attach it under this rule's trace node; otherwise run
+        // the plain path with no trace overhead.
+        IDecisionTraceSink? traceSink = DecisionTraceScope.Current;
+        DecisionTableExecutionResult result = traceSink is null
+            ? await _executor.ExecuteAsync(table, inputs, ct)
+            : await _executor.ExecuteWithTraceAsync(table, inputs, ct);
+        if (traceSink is not null && result.Trace is not null)
+        {
+            traceSink.AddChild(result.Trace.Root);
+        }
 
         if (!result.Matched)
         {
@@ -77,7 +86,7 @@ public sealed class DecisionTableRuleAdapter<TContext>(
 
             return _failOnNoMatch
                 ? RuleResult.Failure($"No decision table row matched for '{_code}'")
-                : RuleResult.Passed();
+                : RuleResult.NotApplied($"No decision table row matched for '{_code}'.");
         }
 
         // Write all output column values to FactBag
@@ -90,7 +99,8 @@ public sealed class DecisionTableRuleAdapter<TContext>(
         }
 
         _log.Info("DT '{Code}': matched {Count} row(s)", _code, result.MatchedRowIds.Count);
-        return RuleResult.Passed();
+        return RuleResult.Applied(
+            $"Decision table '{_tableId}' matched row(s): {string.Join(", ", result.MatchedRowIds)}.");
     }
 
     /// <inheritdoc />

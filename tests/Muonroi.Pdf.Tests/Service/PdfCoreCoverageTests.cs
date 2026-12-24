@@ -101,14 +101,14 @@ public sealed class PdfCoreCoverageTests
         cascade.CascadeAsync(parsedDoc, null, Arg.Any<CancellationToken>()).Returns(plainStyled);
         policy.Id.Returns("test-policy");
 
-        var directSvc = new MPdfService(parser, cascade, policy, writer, decoder, resolver, configs, emptySp, new SilentLog<MPdfService>());
+        var directSvc = new MPdfService(parser, cascade, policy, writer, decoder, resolver, configs, new SilentLog<MPdfService>());
         using (var ms = new MemoryStream())
         {
             Func<Task> renderSingle = () => directSvc.RenderAsync("<p>x</p>", ms, new PdfRenderOptions());
-            await renderSingle.Should().ThrowAsync<MException>();
+            await renderSingle.Should().ThrowAsync<InvalidOperationException>();
 
             Func<Task> renderMulti = () => directSvc.RenderMultiPageAsync(["<p>x</p>"], ms, new PdfRenderOptions());
-            await renderMulti.Should().ThrowAsync<MException>();
+            await renderMulti.Should().ThrowAsync<InvalidOperationException>();
         }
 
         // 2b. Policy rejected in RenderMultiPageAsync
@@ -173,7 +173,6 @@ public sealed class PdfCoreCoverageTests
                 new PureImageDecoder(),
                 new ThrowingResourceResolver(),
                 Options.Create(new PdfConfigs()),
-                new ServiceCollection().BuildServiceProvider(),
                 new SilentLog<MPdfService>());
 
             using var ms = new MemoryStream();
@@ -480,10 +479,11 @@ public sealed class PdfCoreCoverageTests
 
         Action nullOpts = () => _ = new DefaultFontResolver(null!, env, log);
         nullOpts.Should().Throw<ArgumentNullException>();
-        Action nullEnv = () => _ = new DefaultFontResolver(Options.Create(new PdfConfigs()), null!, log);
-        nullEnv.Should().Throw<ArgumentNullException>();
-        Action nullLog = () => _ = new DefaultFontResolver(Options.Create(new PdfConfigs()), env, null!);
-        nullLog.Should().Throw<ArgumentNullException>();
+        // hostEnvironment and logger are optional for standalone/no-DI usage.
+        Action nullEnv = () => _ = new DefaultFontResolver(Options.Create(new PdfConfigs()), null, log);
+        nullEnv.Should().NotThrow();
+        Action nullLog = () => _ = new DefaultFontResolver(Options.Create(new PdfConfigs()), env, null);
+        nullLog.Should().NotThrow();
 
         // Create a temporary directory + real file + unreadable path (directory path triggers IOException/UnauthorizedAccessException)
         string tempDir = Path.Combine(Path.GetTempPath(), $"pdf-font-test-{Guid.NewGuid():N}");

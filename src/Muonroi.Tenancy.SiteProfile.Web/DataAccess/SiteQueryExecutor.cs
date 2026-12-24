@@ -3,7 +3,7 @@ namespace Muonroi.Tenancy.SiteProfile.Web.DataAccess;
 /// <summary>
 /// Internal implementation of <see cref="ISiteQueryExecutor"/>.
 /// Auto-interpolates <c>[[PropertyName]]</c> markers via <see cref="SiteSqlBuilder.InterpolateMarkers"/>
-/// before delegating to <see cref="IDapperRead"/> for Dapper execution.
+/// before delegating to <see cref="ISiteSqlReadExecutor"/> for SQL execution.
 ///
 /// <para>
 /// This class is <c>internal sealed</c> — consumers resolve <see cref="ISiteQueryExecutor"/>
@@ -12,17 +12,17 @@ namespace Muonroi.Tenancy.SiteProfile.Web.DataAccess;
 /// </summary>
 internal sealed class SiteQueryExecutor(
     SiteSqlBuilder sqlBuilder,
-    IDapperRead dapperRead) : ISiteQueryExecutor
+    ISiteSqlReadExecutor sqlReadExecutor) : ISiteQueryExecutor
 {
     private readonly SiteSqlBuilder _sqlBuilder = sqlBuilder;
-    private readonly IDapperRead _dapperRead = dapperRead;
+    private readonly ISiteSqlReadExecutor _sqlReadExecutor = sqlReadExecutor;
 
     /// <inheritdoc />
     public async Task<IEnumerable<T>> QueryAsync<T>(string markerSql, object? param = null, CancellationToken ct = default)
     {
         MGuard.NotNull(markerSql);
         string resolvedSql = _sqlBuilder.InterpolateMarkers(markerSql);
-        return await _dapperRead.QueryAsync<T>(resolvedSql, param);
+        return await _sqlReadExecutor.QueryAsync<T>(resolvedSql, param, cancellationToken: ct);
     }
 
     /// <inheritdoc />
@@ -30,7 +30,7 @@ internal sealed class SiteQueryExecutor(
     {
         MGuard.NotNull(markerSql);
         string resolvedSql = _sqlBuilder.InterpolateMarkers(markerSql);
-        return await _dapperRead.QueryFirstOrDefaultAsync<T>(resolvedSql, param);
+        return await _sqlReadExecutor.QueryFirstOrDefaultAsync<T>(resolvedSql, param, cancellationToken: ct);
     }
 
     /// <inheritdoc />
@@ -38,6 +38,6 @@ internal sealed class SiteQueryExecutor(
     {
         MGuard.NotNull(markerSql);
         string resolvedSql = _sqlBuilder.InterpolateMarkers(markerSql);
-        return await _dapperRead.ExecuteAsync(resolvedSql, param);
+        return await _sqlReadExecutor.ExecuteAsync(resolvedSql, param, cancellationToken: ct);
     }
 }

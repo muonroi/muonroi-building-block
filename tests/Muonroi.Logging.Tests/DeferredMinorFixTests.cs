@@ -141,8 +141,16 @@ public sealed class DeferredMinorFixTests : IDisposable
     {
         var store = new DiskBufferStore(_dir);
         var (sp, cap) = TestLogging.Build(async: true, configure: s => s.AddSingleton(store));
+        sp.GetServices<IHostedService>().OfType<LogBackgroundProcessor>().Single().ReplayIdleInterval = TimeSpan.FromMinutes(1);
+        IMLog<DeferredMinorFixTests> log = sp.GetRequiredService<IMLog<DeferredMinorFixTests>>();
         await Start(sp);
-        await Task.Delay(200); // the processor is parked waiting for records
+
+        // Wait deterministically until the initial empty-spool check has completed and set _nextReplayAt:
+        // ConsumeAsync is single-threaded, so delivering a live record after ListingCount >= 1 guarantees
+        // TryReplayOne() has returned and armed the 1-minute idle backoff before we write spool files.
+        Assert.True(SpinWait.SpinUntil(() => store.ListingCount >= 1, TimeSpan.FromSeconds(10)));
+        log.Info("processor-ready");
+        Assert.True(SpinWait.SpinUntil(() => cap.Records.Any(r => r.Message == "processor-ready"), TimeSpan.FromSeconds(10)));
 
         for (int i = 0; i < 20; i++)
         {
@@ -214,7 +222,7 @@ public sealed class DeferredMinorFixTests : IDisposable
     {
         var options = new MEcsFileOptions { Directory = directory, FilePrefix = prefix, MaxFileBytes = maxFileBytes, RetainedFiles = retained };
 
-        Assert.Throws<MArgumentException>(() => new MEcsFileSink(options, new MLogMasker(new MLogMaskingOptions())));
+        Assert.ThrowsAny<ArgumentException>(() => new MEcsFileSink(options, new MLogMasker(new MLogMaskingOptions())));
     }
 
     // C3 review (declined to judge, now fixed): a live priority record the file could not take was lost.

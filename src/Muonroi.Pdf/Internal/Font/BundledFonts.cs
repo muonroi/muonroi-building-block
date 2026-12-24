@@ -30,6 +30,14 @@ internal static class BundledFonts
     private static readonly string[] MonoAliases =
         ["Courier New", "Courier", "monospace", FamilyMono];
 
+    /// <summary>
+    /// True when the Liberation TTF embedded resources are compiled into <c>Muonroi.Pdf.dll</c>
+    /// (controlled by MSBuild property <c>PdfEmbedBundledFonts</c>, default <c>true</c>).
+    /// </summary>
+    internal static bool AreBundledFontsEmbedded { get; } =
+        typeof(BundledFonts).Assembly.GetManifestResourceStream(
+            "Muonroi.Pdf.Internal.Font.Resources.LiberationSans-Regular.ttf") is not null;
+
     // Lazy-loaded font bytes per variant.
     private static readonly Lazy<ReadOnlyMemory<byte>> _sansRegular = new(() => Load("LiberationSans-Regular.ttf"));
     private static readonly Lazy<ReadOnlyMemory<byte>> _sansBold = new(() => Load("LiberationSans-Bold.ttf"));
@@ -50,12 +58,15 @@ internal static class BundledFonts
         Assembly asm = typeof(BundledFonts).Assembly;
         using Stream? stream = asm.GetManifestResourceStream(resourceName);
         if (stream is null)
-            return MGuard.Fail<ReadOnlyMemory<byte>>(
-                $"Embedded resource '{resourceName}' not found. Ensure the TTF file is marked as EmbeddedResource.",
-                "FONT-RESOURCE-MISSING");
-        using var ms = new MemoryStream((int)stream.Length);
-        stream.CopyTo(ms);
-        return new ReadOnlyMemory<byte>(ms.ToArray());
+        {
+#pragma warning disable MSTD0001
+            throw new InvalidOperationException(
+                $"Embedded resource '{resourceName}' not found (FONT-RESOURCE-MISSING). Ensure the TTF file is marked as EmbeddedResource.");
+#pragma warning restore MSTD0001
+        }
+        var bytes = new byte[checked((int)stream.Length)];
+        stream.ReadExactly(bytes);
+        return bytes;
     }
 
     /// <summary>
@@ -70,6 +81,12 @@ internal static class BundledFonts
         out ReadOnlyMemory<byte> bytes,
         out string canonicalFamily)
     {
+        if (!AreBundledFontsEmbedded)
+        {
+            bytes = default;
+            canonicalFamily = string.Empty;
+            return false;
+        }
         string[] aliases;
         Lazy<ReadOnlyMemory<byte>>[] variants;
         string canon;
@@ -117,27 +134,26 @@ internal static class BundledFonts
         return true;
     }
 
-    /// <summary>
-    /// Returns all Liberation font variants (Family, Weight, Style, Bytes) for pre-registration
-    /// in FontPipeline. Only variants that have been loaded are included (lazy — loads all on call).
-    /// </summary>
-    internal static IEnumerable<(string Family, FontWeight Weight, FontStyle Style, ReadOnlyMemory<byte> Bytes)> AllVariants()
+    /// <summary>Enumerate resources without loading unused font data.</summary>
+    internal static IEnumerable<(string Family, FontWeight Weight, FontStyle Style, Lazy<ReadOnlyMemory<byte>> Bytes)> AllVariants()
     {
+        if (!AreBundledFontsEmbedded)
+            yield break;
         // Liberation Sans
-        yield return (FamilySans, FontWeight.Normal, FontStyle.Normal, _sansRegular.Value);
-        yield return (FamilySans, FontWeight.Bold, FontStyle.Normal, _sansBold.Value);
-        yield return (FamilySans, FontWeight.Normal, FontStyle.Italic, _sansItalic.Value);
-        yield return (FamilySans, FontWeight.Bold, FontStyle.Italic, _sansBoldItalic.Value);
+        yield return (FamilySans, FontWeight.Normal, FontStyle.Normal, _sansRegular);
+        yield return (FamilySans, FontWeight.Bold, FontStyle.Normal, _sansBold);
+        yield return (FamilySans, FontWeight.Normal, FontStyle.Italic, _sansItalic);
+        yield return (FamilySans, FontWeight.Bold, FontStyle.Italic, _sansBoldItalic);
 
         // Liberation Serif
-        yield return (FamilySerif, FontWeight.Normal, FontStyle.Normal, _serifRegular.Value);
-        yield return (FamilySerif, FontWeight.Bold, FontStyle.Normal, _serifBold.Value);
-        yield return (FamilySerif, FontWeight.Normal, FontStyle.Italic, _serifItalic.Value);
-        yield return (FamilySerif, FontWeight.Bold, FontStyle.Italic, _serifBoldItalic.Value);
+        yield return (FamilySerif, FontWeight.Normal, FontStyle.Normal, _serifRegular);
+        yield return (FamilySerif, FontWeight.Bold, FontStyle.Normal, _serifBold);
+        yield return (FamilySerif, FontWeight.Normal, FontStyle.Italic, _serifItalic);
+        yield return (FamilySerif, FontWeight.Bold, FontStyle.Italic, _serifBoldItalic);
 
         // Liberation Mono
-        yield return (FamilyMono, FontWeight.Normal, FontStyle.Normal, _monoRegular.Value);
-        yield return (FamilyMono, FontWeight.Bold, FontStyle.Normal, _monoBold.Value);
+        yield return (FamilyMono, FontWeight.Normal, FontStyle.Normal, _monoRegular);
+        yield return (FamilyMono, FontWeight.Bold, FontStyle.Normal, _monoBold);
     }
 
     /// <summary>

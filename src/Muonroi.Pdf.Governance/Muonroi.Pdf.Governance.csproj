@@ -6,30 +6,23 @@
     <Nullable>enable</Nullable>
     <AssemblyVersion>1.0.0.0</AssemblyVersion>
     <FileVersion>1.0.0.0</FileVersion>
-    <Description>CSS policy enforcement and HTML/CSS parsing adapters for Muonroi PDF rendering.</Description>
-    <!-- AOT-01 verified: no reflection-emit in hot path; engine is AOT-clean.
-         Audit performed in Phase 08-04: grep for Activator.CreateInstance, Type.GetProperties/Methods/Constructors/Fields,
-         AppDomain.CurrentDomain, Assembly.GetExecutingAssembly, GetType() on non-this expressions — 0 matches found.
-         AngleSharp.Css trim warnings (IL2026/IL2055/IL3050) originate in AngleSharp.Css internals,
-         not in this assembly. Mitigated via TrimmerRootDescriptor preserve="all" in AOT sample. -->
+    <PackageLicenseFile></PackageLicenseFile>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <Description>Zero-dependency pure-managed CSS policy enforcement and HTML/CSS parsing engine for Muonroi PDF rendering.</Description>
+    <!-- Pure-managed, zero third-party dependencies, zero non-Pdf Muonroi dependencies, 100% NativeAOT-compatible. -->
     <IsAotCompatible>true</IsAotCompatible>
-    <!-- NU5104: stable packages shouldn't depend on prerelease packages. AngleSharp.Css is pinned to
-         1.0.0-beta.147 (Directory.Packages.props); a stable 1.0.1 exists but jumping ~120 beta releases
-         is a real behavior-change risk for the CSS parsing this PDF engine depends on, so it's deferred
-         to a dedicated, test-verified upgrade rather than done under release pressure. -->
-    <NoWarn>$(NoWarn);NU5104</NoWarn>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="AngleSharp" />
-    <PackageReference Include="AngleSharp.Css" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Options" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Muonroi.Pdf.Abstractions\Muonroi.Pdf.Abstractions.csproj" />
-    <ProjectReference Include="..\Muonroi.Governance\Muonroi.Governance.csproj" />
   </ItemGroup>
-  <!-- Required by wave-1 cascade plans (12-01 through 12-03) to access internal cascade types -->
+  <!-- Required by cascade tests to access internal cascade & DOM types;
+       Muonroi.Pdf reuses the owned DOM for Excel/Word export from the same model. -->
   <ItemGroup>
     <InternalsVisibleTo Include="Muonroi.Pdf.Tests" />
+    <InternalsVisibleTo Include="Muonroi.Pdf" />
   </ItemGroup>
 </Project>

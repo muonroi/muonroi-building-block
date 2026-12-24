@@ -194,7 +194,7 @@ public static class SiteGrpcExtensions
     /// The site key (e.g., <c>"TCI"</c>, <c>"BRAVO"</c>). Use <c>"default"</c> for the fallback handler.
     /// </param>
     /// <returns>The same <see cref="IServiceCollection"/> for chaining.</returns>
-    public static IServiceCollection AddSiteGrpcHandler<TServiceBase, TImpl>(
+    public static IServiceCollection AddSiteGrpcHandler<TServiceBase, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TImpl>(
         this IServiceCollection services,
         string siteId)
         where TServiceBase : class
@@ -246,7 +246,7 @@ public static class SiteGrpcExtensions
     /// Must match the name used in <see cref="ISiteGrpcClientFactory.CreateFacadeForCurrentSite{TFacade}"/>.
     /// </param>
     /// <returns>The same <see cref="IServiceCollection"/> for chaining.</returns>
-    public static IServiceCollection AddSiteGrpcFacadeClient<TFacade, TImpl>(
+    public static IServiceCollection AddSiteGrpcFacadeClient<TFacade, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TImpl>(
         this IServiceCollection services,
         string siteId,
         string serviceName)

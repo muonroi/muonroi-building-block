@@ -119,4 +119,18 @@ public sealed class RunningHeaderFooterTests
         pages.Pages.Should().HaveCount(2);
         pages.Pages.SelectMany(p => p.Elements).Should().NotContain(e => IsSeparator(e));
     }
+
+    [Fact]
+    public void Header_counter_uses_page_number_offset_for_merged_documents()
+    {
+        // A fragment that starts at page 4 of a 5-page merged document (RenderMultiPageAsync).
+        var pages = new PaginationEngine().Paginate(
+            TwoPageBody(), 100f, 20f, 20f, 420f, 800f, totalPages: 5, running: SampleRunning(),
+            pageNumberOffset: 3);
+
+        pages.Pages.Should().HaveCount(2);
+        pages.Pages[0].Elements.Should().Contain(e => e.RenderedText == "4/5",
+            because: "counter(page) is the global page number: offset 3 + local page 1");
+        pages.Pages[1].Elements.Should().Contain(e => e.RenderedText == "5/5");
+    }
 }

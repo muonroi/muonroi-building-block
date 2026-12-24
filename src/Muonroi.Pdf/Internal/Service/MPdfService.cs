@@ -4,11 +4,12 @@ namespace Muonroi.Pdf.Internal.Service;
 /// End-to-end HTML/CSS → PDF orchestrator. Drives parse → cascade → policy → layout → write,
 /// enforces the render timeout via a linked <see cref="CancellationTokenSource"/> (PIPE-08),
 /// and emits a <c>pdf.render</c> span plus operation/page-count metrics (TEL-02/03/04).
-/// Singleton-safe: the scoped <see cref="ITenantContext"/> is resolved per-call via
-/// <see cref="IServiceProvider"/> to avoid a captive-dependency scope violation (T-06-05).
+/// Singleton-safe: ambient tenant tagging delegates to <see cref="IPdfTenantResolver"/>.
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001",
-    Justification = "PdfInputLimitException and PdfPolicyException are public PDF-contract exception types; consumers catch them directly. Cannot change hierarchy.")]
+    Justification = "Standalone OSS package — uses PdfInputLimitException, PdfPolicyException, and idiomatic .NET InvalidOperationException.")]
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0003",
+    Justification = "Standalone OSS package — uses standard Microsoft.Extensions.Logging.ILogger to avoid Muonroi.Logging coupling.")]
 internal sealed class MPdfService(
     IHtmlParser htmlParser,
     ICssCascadeEngine cascadeEngine,
@@ -17,20 +18,20 @@ internal sealed class MPdfService(
     IImageDecoder imageDecoder,
     IResourceResolver resourceResolver,
     IOptions<PdfConfigs> configs,
-    IServiceProvider serviceProvider,
-    IMLog<MPdfService> log,
-    IFontResolver? fontResolver = null) : IMPdfService
+    ILogger<MPdfService>? log = null,
+    IFontResolver? fontResolver = null,
+    IPdfTenantResolver? tenantResolver = null) : IMPdfService
 {
-    private readonly IHtmlParser _htmlParser = MGuard.NotNull(htmlParser);
-    private readonly ICssCascadeEngine _cascadeEngine = MGuard.NotNull(cascadeEngine);
-    private readonly IPdfCssPolicy _cssPolicy = MGuard.NotNull(cssPolicy);
-    private readonly IPdfWriter _writer = MGuard.NotNull(writer);
-    private readonly IImageDecoder _imageDecoder = MGuard.NotNull(imageDecoder);
-    private readonly IResourceResolver _resourceResolver = MGuard.NotNull(resourceResolver);
-    private readonly IServiceProvider _serviceProvider = MGuard.NotNull(serviceProvider);
-    private readonly IMLog<MPdfService> _log = MGuard.NotNull(log);
+    private readonly IHtmlParser _htmlParser = htmlParser ?? throw new ArgumentNullException(nameof(htmlParser));
+    private readonly ICssCascadeEngine _cascadeEngine = cascadeEngine ?? throw new ArgumentNullException(nameof(cascadeEngine));
+    private readonly IPdfCssPolicy _cssPolicy = cssPolicy ?? throw new ArgumentNullException(nameof(cssPolicy));
+    private readonly IPdfWriter _writer = writer ?? throw new ArgumentNullException(nameof(writer));
+    private readonly IImageDecoder _imageDecoder = imageDecoder ?? throw new ArgumentNullException(nameof(imageDecoder));
+    private readonly IResourceResolver _resourceResolver = resourceResolver ?? throw new ArgumentNullException(nameof(resourceResolver));
+    private readonly ILogger<MPdfService> _log = log ?? NullLogger<MPdfService>.Instance;
     private readonly IFontResolver? _fontResolver = fontResolver;
-    private readonly PdfConfigs _configs = MGuard.NotNull(configs).Value;
+    private readonly IPdfTenantResolver _tenantResolver = tenantResolver ?? NullPdfTenantResolver.Instance;
+    private readonly PdfConfigs _configs = (configs ?? throw new ArgumentNullException(nameof(configs))).Value;
 
     public async Task<PdfRenderResult> RenderAsync(
         string html,
@@ -38,9 +39,9 @@ internal sealed class MPdfService(
         PdfRenderOptions options,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(html);
-        MGuard.NotNull(destination);
-        MGuard.NotNull(options);
+        ArgumentNullException.ThrowIfNull(html);
+        ArgumentNullException.ThrowIfNull(destination);
+        ArgumentNullException.ThrowIfNull(options);
 
         // T-06-04: size-gate untrusted HTML before parsing — early exit.
         int htmlBytes = Encoding.UTF8.GetByteCount(html);
@@ -55,7 +56,7 @@ internal sealed class MPdfService(
         cts.CancelAfter(TimeSpan.FromMilliseconds(_configs.Limits.MaxRenderDurationMs));
 
         using Activity? activity = PdfMetrics.Source.StartActivity("pdf.render", ActivityKind.Internal);
-        string tenantId = _serviceProvider.GetService<ITenantContext>()?.TenantId ?? "unknown";
+        string tenantId = _tenantResolver.GetTenantId() ?? "unknown";
         activity?.SetTag(PdfTelemetryNames.TemplateIdTag, options.TemplateId ?? string.Empty);
         activity?.SetTag(PdfTelemetryNames.TenantIdTag, tenantId);
 
@@ -63,11 +64,11 @@ internal sealed class MPdfService(
         try
         {
             IParsedDocument parsed = await _htmlParser.ParseAsync(html, cts.Token).ConfigureAwait(false);
-            IStyledDocument styled = await _cascadeEngine.CascadeAsync(parsed, null, cts.Token).ConfigureAwait(false);
+            IStyledDocument styled = await _cascadeEngine.CascadeAsync(parsed, options.UserStyleSheet, cts.Token).ConfigureAwait(false);
 
             if (styled is not IPdfDocumentContext documentContext)
             {
-                return MGuard.Fail<PdfRenderResult>(
+                throw new InvalidOperationException(
                     "Styled document must implement IPdfDocumentContext for policy validation.");
             }
 
@@ -80,13 +81,19 @@ internal sealed class MPdfService(
 
             RunningContentSpec? running = await BuildRunningContentAsync(options, styled.PageRule, cts.Token).ConfigureAwait(false);
 
-            var layout = new LayoutEngine();
-            IPositionedPageList pages = await layout.LayoutAsync(
-                styled, options, _configs.Limits, _configs.Policy.AllowModernLayout,
-                _fontResolver, _resourceResolver, _imageDecoder, cts.Token, running)
-                .ConfigureAwait(false);
+            IReadOnlySet<int>? formFieldCodepoints = FormFieldCodepoints(options);
+            (IPositionedPageList pages, _) = await LayoutToFitAsync(options, fitted => new LayoutEngine().LayoutAsync(
+                styled, fitted, _configs.Limits, _configs.Policy.AllowModernLayout,
+                fitted.FontResolver ?? _fontResolver, fitted.ResourceResolver ?? _resourceResolver, _imageDecoder, cts.Token, running,
+                formFieldCodepoints)).ConfigureAwait(false);
 
-            long byteCount = await _writer.WriteAsync(pages, options, destination, cts.Token).ConfigureAwait(false);
+            // Placeholder-anchored form fields resolve against the final
+            // pagination; absolute fields pass through unchanged.
+            PdfRenderOptions effectiveOptions = pages is PositionedPageList positioned
+                ? FormFieldAnchorResolver.Resolve(options, positioned)
+                : options;
+
+            long byteCount = await _writer.WriteAsync(pages, effectiveOptions, destination, cts.Token).ConfigureAwait(false);
             sw.Stop();
 
             int pageCount = (pages as PositionedPageList)?.PageCount ?? 0;
@@ -98,7 +105,7 @@ internal sealed class MPdfService(
             activity?.SetStatus(ActivityStatusCode.Ok);
 
             return new PdfRenderResult(
-                pageCount, byteCount, sw.Elapsed, string.Empty, _cssPolicy.Id, policy.Violations);
+                pageCount, byteCount, sw.Elapsed, string.Empty, _cssPolicy.Id, PrintDiagnostics.Collect(options, pages, policy.Violations));
         }
         catch (OperationCanceledException)
         {
@@ -129,6 +136,13 @@ internal sealed class MPdfService(
         PdfHeaderFooter? header = options.Header;
         PdfHeaderFooter? footer = options.Footer;
 
+        foreach (var band in new[] { header, footer })
+        {
+            if (band?.FullWidthHtml is not null &&
+                (band.LeftHtml is not null || band.CenterHtml is not null || band.RightHtml is not null))
+                throw new PdfFormatException("BAND-COLUMNS", "Full-width content cannot be combined with individual columns.");
+        }
+
         // API wins per band: CSS margin boxes only fill a band the API left null.
         bool topFromCss = header is null && (pageRule?.HasTopMarginBoxes ?? false);
         bool bottomFromCss = footer is null && (pageRule?.HasBottomMarginBoxes ?? false);
@@ -151,15 +165,17 @@ internal sealed class MPdfService(
             return await _cascadeEngine.CascadeAsync(parsed, null, ct).ConfigureAwait(false);
         }
 
-        string? headerLeft = header?.LeftHtml ?? (topFromCss ? pageRule?.TopLeftHtml : null);
+        string? headerLeft = header?.FullWidthHtml ?? header?.LeftHtml ?? (topFromCss ? pageRule?.TopLeftHtml : null);
         string? headerCenter = header?.CenterHtml ?? (topFromCss ? pageRule?.TopCenterHtml : null);
         string? headerRight = header?.RightHtml ?? (topFromCss ? pageRule?.TopRightHtml : null);
-        string? footerLeft = footer?.LeftHtml ?? (bottomFromCss ? pageRule?.BottomLeftHtml : null);
+        string? footerLeft = footer?.FullWidthHtml ?? footer?.LeftHtml ?? (bottomFromCss ? pageRule?.BottomLeftHtml : null);
         string? footerCenter = footer?.CenterHtml ?? (bottomFromCss ? pageRule?.BottomCenterHtml : null);
         string? footerRight = footer?.RightHtml ?? (bottomFromCss ? pageRule?.BottomRightHtml : null);
 
         return new RunningContentSpec
         {
+            HeaderFullWidth = header?.FullWidthHtml is not null,
+            FooterFullWidth = footer?.FullWidthHtml is not null,
             HeaderLeft = hasHeader ? await ColumnAsync(headerLeft, "left").ConfigureAwait(false) : null,
             HeaderCenter = hasHeader ? await ColumnAsync(headerCenter, "center").ConfigureAwait(false) : null,
             HeaderRight = hasHeader ? await ColumnAsync(headerRight, "right").ConfigureAwait(false) : null,
@@ -169,10 +185,38 @@ internal sealed class MPdfService(
             // Margin-box bands have no explicit HeightMm — the layout falls back to measured height.
             HeaderHeightPt = (float)((header?.HeightMm ?? 0d) * Units.MmToPt),
             FooterHeightPt = (float)((footer?.HeightMm ?? 0d) * Units.MmToPt),
+            HeaderSpacingPt = SpacingPt(header),
+            FooterSpacingPt = SpacingPt(footer),
             HeaderShowLine = header?.ShowLine ?? false,
             FooterShowLine = footer?.ShowLine ?? false,
             LineColor = "#888888",
         };
+    }
+
+    private static float? SpacingPt(PdfHeaderFooter? band)
+    {
+        if (band?.SpacingMm is not double mm) return null;
+        if (!double.IsFinite(mm) || mm < 0d)
+            throw new PdfFormatException("OPT-HEADER-SPACING",
+                $"PdfHeaderFooter.SpacingMm must be a finite value >= 0; got {mm.ToString(CultureInfo.InvariantCulture)}.");
+        return (float)(mm * Units.MmToPt);
+    }
+
+    // Glyphs needed by AcroForm appearance streams (default values + drop-down
+    // options), threaded into font subsetting so Vietnamese defaults render with
+    // an embedded font instead of the Helvetica/WinAnsi fallback.
+    private static IReadOnlySet<int>? FormFieldCodepoints(PdfRenderOptions options)
+    {
+        if (options.FormFields is not { Count: > 0 } fields) return null;
+        var codepoints = new HashSet<int>();
+        foreach (PdfFormField field in fields)
+        {
+            if (field.DefaultValue is { } value)
+                foreach (char c in value) codepoints.Add(c);
+            foreach (string option in field.Options)
+                foreach (char c in option) codepoints.Add(c);
+        }
+        return codepoints.Count > 0 ? codepoints : null;
     }
 
     public async Task<(byte[] Bytes, PdfRenderResult Metadata)> RenderToBytesAsync(
@@ -182,7 +226,13 @@ internal sealed class MPdfService(
     {
         using var ms = new MemoryStream();
         PdfRenderResult meta = await RenderAsync(html, ms, options, cancellationToken).ConfigureAwait(false);
-        return (ms.ToArray(), meta);
+        // The built-in buffered writer copies once into this private stream.
+        // Transfer its exact-size array. Never expose spare capacity or alias a
+        // buffer that an application-provided writer could retain.
+        byte[] bytes = _writer is OwnedPdfWriter && ms.Length == ms.Capacity
+            ? ms.GetBuffer()
+            : ms.ToArray();
+        return (bytes, meta);
     }
 
     public async Task<PdfRenderResult> RenderMultiPageAsync(
@@ -216,6 +266,9 @@ internal sealed class MPdfService(
 
         var sw = Stopwatch.StartNew();
 
+        // Phase A: parse + cascade (with options.UserStyleSheet, same as RenderAsync) + policy, and
+        // build each fragment's running header/footer (API bands win; otherwise its @page margin boxes).
+        var prepared = new List<(IStyledDocument Styled, RunningContentSpec? Running)>(htmlPages.Count);
         foreach (string fragmentHtml in htmlPages)
         {
             int htmlBytes = Encoding.UTF8.GetByteCount(fragmentHtml);
@@ -223,10 +276,10 @@ internal sealed class MPdfService(
                 throw new PdfInputLimitException("HTML-MAX-BYTES", "MaxHtmlBytes", htmlBytes, _configs.Limits.MaxHtmlBytes);
 
             IParsedDocument parsed = await _htmlParser.ParseAsync(fragmentHtml, cts.Token).ConfigureAwait(false);
-            IStyledDocument styled = await _cascadeEngine.CascadeAsync(parsed, null, cts.Token).ConfigureAwait(false);
+            IStyledDocument styled = await _cascadeEngine.CascadeAsync(parsed, options.UserStyleSheet, cts.Token).ConfigureAwait(false);
 
             if (styled is not IPdfDocumentContext documentContext)
-                return MGuard.Fail<PdfRenderResult>("Styled document must implement IPdfDocumentContext for policy validation.");
+                throw new InvalidOperationException("Styled document must implement IPdfDocumentContext for policy validation.");
 
             PolicyValidationResult policy = await _cssPolicy.ValidateAsync(documentContext, cts.Token).ConfigureAwait(false);
             if (!policy.Accepted)
@@ -235,17 +288,65 @@ internal sealed class MPdfService(
             if (policy.Violations.Count > 0)
                 diagnostics.AddRange(policy.Violations);
 
-            var layout = new LayoutEngine();
-            IPositionedPageList fragmentPages = await layout.LayoutAsync(
-                styled, options, _configs.Limits, _configs.Policy.AllowModernLayout,
-                _fontResolver, _resourceResolver, _imageDecoder, cts.Token)
-                .ConfigureAwait(false);
+            RunningContentSpec? running = await BuildRunningContentAsync(options, styled.PageRule, cts.Token).ConfigureAwait(false);
+            prepared.Add((styled, running));
+        }
 
+        // Phase B: layout. Two document-wide concerns need a second pass over the fragments:
+        //  * counter(page)/counter(pages) number the MERGED document (global offset + total);
+        //  * fonts are subset per fragment but the merge keeps ONE subset per family, so every
+        //    fragment must subset against the union of all fragments' codepoints — otherwise
+        //    glyphs used only in a later fragment are written as GID 0000 (.notdef).
+        IReadOnlySet<int>? formFieldCodepoints = FormFieldCodepoints(options);
+        var layouts = new IPositionedPageList[prepared.Count];
+        // Each document shrinks on its own, like a wkhtmltopdf object; later passes reuse its zoom.
+        var fitted = new PdfRenderOptions[prepared.Count];
+        long pageCount = 0;
+        for (int i = 0; i < prepared.Count; i++)
+        {
+            var (styledFragment, runningFragment) = prepared[i];
+            (layouts[i], fitted[i]) = await LayoutToFitAsync(options, candidate => LayoutFragmentAsync(
+                styledFragment, runningFragment, candidate, 0, null, formFieldCodepoints, cts.Token)).ConfigureAwait(false);
+            pageCount += PageCountOf(layouts[i]);
+            LayoutEngine.CheckPageLimit(pageCount, _configs.Limits);
+        }
+
+        if (prepared.Count > 1)
+        {
+            bool usesCounters = UsesPageCounters(htmlPages, options);
+            HashSet<int> union = UnionCodepoints(layouts);
+            if (usesCounters)
+            {
+                // Global page numbers can contain digits no fragment-local number produced.
+                for (int digit = '0'; digit <= '9'; digit++) union.Add(digit);
+            }
+
+            if (usesCounters || !AllFragmentsCover(layouts))
+            {
+                if (formFieldCodepoints is not null) union.UnionWith(formFieldCodepoints);
+                int? globalTotal = usesCounters ? (int)pageCount : null;
+                int offset = 0;
+                for (int i = 0; i < prepared.Count; i++)
+                {
+                    layouts[i] = await LayoutFragmentAsync(
+                        prepared[i].Styled, prepared[i].Running, fitted[i],
+                        usesCounters ? offset : 0, globalTotal, union, cts.Token).ConfigureAwait(false);
+                    StampZoom(layouts[i], fitted[i], options);
+                    long nextOffset = (long)offset + PageCountOf(layouts[i]);
+                    LayoutEngine.CheckPageLimit(nextOffset, _configs.Limits);
+                    offset = (int)nextOffset;
+                }
+            }
+        }
+
+        // Phase C: layout-level merge into one page list.
+        foreach (IPositionedPageList fragmentPages in layouts)
+        {
             if (fragmentPages is PositionedPageList pageList)
             {
                 foreach (PositionedPage page in pageList.Pages)
                 {
-                    var reindexed = new PositionedPage { PageIndex = globalPageIndex++ };
+                    var reindexed = new PositionedPage { PageIndex = globalPageIndex++, Zoom = page.Zoom };
                     reindexed.Elements.AddRange(page.Elements.Select(e => new PositionedElement
                     {
                         Source = e.Source,
@@ -276,11 +377,12 @@ internal sealed class MPdfService(
         totalElapsed = sw.Elapsed;
 
         using Activity? activity = PdfMetrics.Source.StartActivity("pdf.render.multi", ActivityKind.Internal);
-        string tenantId = _serviceProvider.GetService<ITenantContext>()?.TenantId ?? "unknown";
+        string tenantId = _tenantResolver.GetTenantId() ?? "unknown";
         activity?.SetTag(PdfTelemetryNames.TemplateIdTag, options.TemplateId ?? string.Empty);
         activity?.SetTag(PdfTelemetryNames.TenantIdTag, tenantId);
 
-        long byteCount = await _writer.WriteAsync(allPages, options, destination, cancellationToken).ConfigureAwait(false);
+        PdfRenderOptions effectiveOptions = FormFieldAnchorResolver.Resolve(options, allPages);
+        long byteCount = await _writer.WriteAsync(allPages, effectiveOptions, destination, cancellationToken).ConfigureAwait(false);
 
         PdfMetrics.OperationCounter.Add(
             1, new TagList { { PdfTelemetryNames.TenantIdTag, tenantId }, { "pdf.status", "ok" } });
@@ -289,6 +391,108 @@ internal sealed class MPdfService(
         activity?.SetStatus(ActivityStatusCode.Ok);
 
         return new PdfRenderResult(
-            allPages.PageCount, byteCount, totalElapsed, string.Empty, _cssPolicy.Id, diagnostics);
+            allPages.PageCount, byteCount, totalElapsed, string.Empty, _cssPolicy.Id, PrintDiagnostics.Collect(options, allPages, diagnostics));
+    }
+
+    // PdfRenderOptions.ShrinkToFit, after wkhtmltopdf EnableIntelligentShrinking: content wider than
+    // the printable width is laid out once more on a virtual page as wide as that content (a smaller
+    // zoom, never below MinZoom). Like WebKit, there is no further pass: content that grows with the
+    // page and still overflows is clipped. Only the width counts; the height still paginates.
+    private static async Task<(IPositionedPageList Pages, PdfRenderOptions Options)> LayoutToFitAsync(
+        PdfRenderOptions options, Func<PdfRenderOptions, Task<IPositionedPageList>> layout)
+    {
+        IPositionedPageList pages = await layout(options).ConfigureAwait(false);
+        if (!options.ShrinkToFit) return (pages, options);
+
+        float zoom = PageZoom.Of(options);
+        float target = MathF.Max(PageZoom.MinOf(options), FittingZoom(pages, options, zoom));
+        if (target >= zoom - 1e-4f) return (pages, options);
+
+        PdfRenderOptions fitted = options with { Zoom = target };
+        pages = await layout(fitted).ConfigureAwait(false);
+        StampZoom(pages, fitted, options);
+        return (pages, fitted);
+    }
+
+    // The zoom at which the right-most content reaches the right margin; zoom itself when it fits.
+    private static float FittingZoom(IPositionedPageList pages, PdfRenderOptions options, float zoom)
+    {
+        if (pages is not PositionedPageList list) return zoom;
+        (float pageWidthPt, _) = LayoutEngine.GetPageDimensions(options);
+        float leftPt = (float)(options.Margins.LeftMm * Units.MmToPt);
+        float printablePt = pageWidthPt - leftPt - (float)(options.Margins.RightMm * Units.MmToPt);
+        float right = 0f;
+        foreach (PositionedPage page in list.Pages)
+        foreach (PositionedElement element in page.Elements)
+        {
+            if (element.Source?.TransformGroup is null && element.Position.Right > right)
+                right = element.Position.Right;
+        }
+        // Layout coordinates are virtual (physical / zoom) and the content starts at the left margin.
+        float neededPt = right - leftPt / zoom;
+        return neededPt * zoom > printablePt + 0.5f ? printablePt / neededPt : zoom;
+    }
+
+    private static void StampZoom(IPositionedPageList pages, PdfRenderOptions fitted, PdfRenderOptions requested)
+    {
+        if (MathF.Abs(fitted.Zoom - requested.Zoom) < 1e-6f || pages is not PositionedPageList list) return;
+        foreach (PositionedPage page in list.Pages)
+            page.Zoom = fitted.Zoom;
+    }
+
+    private Task<IPositionedPageList> LayoutFragmentAsync(
+        IStyledDocument styled,
+        RunningContentSpec? running,
+        PdfRenderOptions options,
+        int pageNumberOffset,
+        int? totalPagesOverride,
+        IReadOnlySet<int>? additionalCodepoints,
+        CancellationToken ct) =>
+        new LayoutEngine().LayoutAsync(
+            styled, options, _configs.Limits, _configs.Policy.AllowModernLayout,
+            options.FontResolver ?? _fontResolver, options.ResourceResolver ?? _resourceResolver, _imageDecoder, ct, running,
+            additionalCodepoints, pageNumberOffset, totalPagesOverride);
+
+    private static HashSet<int> UnionCodepoints(IEnumerable<IPositionedPageList> layouts)
+    {
+        var union = new HashSet<int>();
+        foreach (IPositionedPageList layout in layouts)
+        {
+            if (layout is not PositionedPageList list) continue;
+            foreach (EmbeddedFontInfo fi in list.EmbeddedFonts)
+                union.UnionWith(fi.UsedCodepoints);
+        }
+        return union;
+    }
+
+    // True when every embedded font subset of every fragment already contains all codepoints used
+    // by that family anywhere in the document (no second layout pass needed for fonts).
+    private static bool AllFragmentsCover(IEnumerable<IPositionedPageList> layouts)
+    {
+        var perFamily = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
+        var lists = layouts.OfType<PositionedPageList>().ToList();
+        foreach (EmbeddedFontInfo fi in lists.SelectMany(l => l.EmbeddedFonts))
+        {
+            if (!perFamily.TryGetValue(fi.Family, out HashSet<int>? set))
+                perFamily[fi.Family] = set = new HashSet<int>();
+            set.UnionWith(fi.UsedCodepoints);
+        }
+
+        return lists.SelectMany(l => l.EmbeddedFonts)
+            .All(fi => fi.UsedCodepoints.IsSupersetOf(perFamily[fi.Family]));
+    }
+
+    private static int PageCountOf(IPositionedPageList pages) =>
+        (pages as PositionedPageList)?.PageCount ?? 0;
+
+    // True when any API header/footer column or any fragment (body text or @page margin box)
+    // references counter(page)/counter(pages).
+    private static bool UsesPageCounters(IReadOnlyList<string> htmlPages, PdfRenderOptions options)
+    {
+        static bool Has(string? s) => s is not null && s.Contains("counter(", StringComparison.Ordinal);
+        static bool BandHas(PdfHeaderFooter? hf) =>
+            hf is not null && (Has(hf.FullWidthHtml) || Has(hf.LeftHtml) || Has(hf.CenterHtml) || Has(hf.RightHtml));
+
+        return BandHas(options.Header) || BandHas(options.Footer) || htmlPages.Any(Has);
     }
 }

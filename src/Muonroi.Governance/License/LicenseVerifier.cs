@@ -3,12 +3,44 @@ namespace Muonroi.Governance.License;
 /// <summary>
 /// Represents the License Verifier.
 /// </summary>
-public sealed class LicenseVerifier(
-    LicenseConfigs configs,
-    IHostEnvironment? environment,
-    IMJsonSerializeService jsonSerializeService,
-    IMLog<LicenseVerifier>? logger = null)
+public sealed class LicenseVerifier
 {
+    private const string PublicKeyNotFoundError = "public key not found";
+
+    private readonly LicenseConfigs configs;
+    private readonly IHostEnvironment? environment;
+    private readonly IMJsonSerializeService jsonSerializeService;
+    private readonly IMLog<LicenseVerifier>? logger;
+    private readonly LicenseTrustAnchors trustAnchors;
+
+    /// <summary>
+    /// Creates a verifier that trusts only the Muonroi root keys compiled into this assembly.
+    /// </summary>
+    public LicenseVerifier(
+        LicenseConfigs configs,
+        IHostEnvironment? environment,
+        IMJsonSerializeService jsonSerializeService,
+        IMLog<LicenseVerifier>? logger = null)
+        : this(configs, environment, jsonSerializeService, logger, LicenseTrustAnchors.Embedded)
+    {
+    }
+
+    /// <summary>
+    /// Creates a verifier with explicit trust anchors (tests only; intentionally not public).
+    /// </summary>
+    internal LicenseVerifier(
+        LicenseConfigs configs,
+        IHostEnvironment? environment,
+        IMJsonSerializeService jsonSerializeService,
+        IMLog<LicenseVerifier>? logger,
+        LicenseTrustAnchors trustAnchors)
+    {
+        this.configs = MGuard.NotNull(configs);
+        this.environment = environment;
+        this.jsonSerializeService = MGuard.NotNull(jsonSerializeService);
+        this.logger = logger;
+        this.trustAnchors = MGuard.NotNull(trustAnchors);
+    }
     /// <summary>
     /// Executes the Verify Async operation.
     /// </summary>
@@ -104,7 +136,7 @@ public sealed class LicenseVerifier(
         ActivationProof? verifiedProof = null;
         if (activationProof != null)
         {
-            string? proofError = VerifyActivationProof(activationProof, payload);
+            string? proofError = VerifyActivationProof(activationProof, payload, runtimeFingerprint);
             if (proofError != null)
             {
                 logger?.Warn("[License] Activation proof rejected for license {LicenseId}: {Error}",
@@ -161,24 +193,14 @@ public sealed class LicenseVerifier(
             return false;
         }
 
-        string? keyPath = ResolvePath(configs.PublicKeyPath, environment);
-        if (string.IsNullOrWhiteSpace(keyPath))
+        using RSA? rsa = ResolveVerificationKey(payload.SigningKeyCertificate, out string? keyError);
+        if (rsa is null)
         {
+            logger?.Warn("[License] License payload signing key rejected for {LicenseId}: {Error}",
+                payload.LicenseId ?? "UNKNOWN",
+                keyError ?? "unknown");
             return false;
         }
-
-        string publicKey;
-        try
-        {
-            publicKey = MSecureFileReader.ReadKeyFile(keyPath);
-        }
-        catch
-        {
-            return false;
-        }
-
-        using RSA rsa = RSA.Create();
-        rsa.ImportFromPem(publicKey.ToCharArray());
 
         var signingData = new
         {
@@ -194,47 +216,70 @@ public sealed class LicenseVerifier(
         };
         string json = jsonSerializeService.Serialize(signingData);
         byte[] data = Encoding.UTF8.GetBytes(json);
-        byte[] signature = Convert.FromBase64String(payload.Signature);
+        byte[] signature;
+        try
+        {
+            signature = Convert.FromBase64String(payload.Signature);
+        }
+        catch (FormatException ex)
+        {
+            logger?.Warn("[License] License payload signature for {LicenseId} is not valid base64: {Error}",
+                payload.LicenseId ?? "UNKNOWN",
+                ex.Message);
+            return false;
+        }
+
         return rsa.VerifyData(data, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
     }
 
-    private string? VerifyActivationProof(ActivationProof proof, LicensePayload payload)
+    private string? VerifyActivationProof(ActivationProof proof, LicensePayload payload, string runtimeFingerprint)
     {
-        if (string.IsNullOrWhiteSpace(proof.Signature))
+        // Only the machine-bound signature covers MachineFingerprint; the v1 Signature (kept for older
+        // clients) does not, so accepting it would let a proof be copied to any machine.
+        if (string.IsNullOrWhiteSpace(proof.MachineBoundSignature))
         {
-            return "Activation proof signature missing.";
+            return "Activation proof is not machine-bound. Re-activate against the current license server.";
         }
 
-        string? keyPath = ResolvePath(configs.PublicKeyPath, environment);
-        if (string.IsNullOrWhiteSpace(keyPath))
+        if (proof.SigningKeyCertificate != null &&
+            !string.IsNullOrWhiteSpace(proof.SigningKeyId) &&
+            !string.Equals(proof.SigningKeyId, proof.SigningKeyCertificate.KeyId, StringComparison.Ordinal))
         {
-            return "Activation proof public key not found.";
+            return "Activation proof signing key id does not match its certificate.";
         }
 
-        string publicKey;
+        using RSA? rsa = ResolveVerificationKey(proof.SigningKeyCertificate, out string? keyError);
+        if (rsa is null)
+        {
+            return keyError == PublicKeyNotFoundError
+                ? "Activation proof public key not found."
+                : $"Activation proof signing key untrusted: {keyError}";
+        }
+
+        byte[] signatureBytes;
         try
         {
-            publicKey = MSecureFileReader.ReadKeyFile(keyPath);
+            signatureBytes = Convert.FromBase64String(proof.MachineBoundSignature);
         }
-        catch
+        catch (FormatException ex)
         {
-            return "Activation proof public key not found.";
+            logger?.Warn("[License] Activation proof signature is not valid base64: {Error}", ex.Message);
+            return "Activation proof signature invalid.";
         }
 
-        using RSA rsa = RSA.Create();
-        rsa.ImportFromPem(publicKey.ToCharArray());
-
-        byte[] signatureBytes = Convert.FromBase64String(proof.Signature);
-        byte[] currentData = Encoding.UTF8.GetBytes(proof.GetSigningData());
-        bool currentValid = rsa.VerifyData(currentData, signatureBytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        if (!currentValid)
+        byte[] signedData = Encoding.UTF8.GetBytes(proof.GetMachineBoundSigningData());
+        if (!rsa.VerifyData(signedData, signatureBytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1))
         {
-            byte[] legacyData = Encoding.UTF8.GetBytes(proof.GetLegacySigningData());
-            bool legacyValid = rsa.VerifyData(legacyData, signatureBytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-            if (!legacyValid)
-            {
-                return "Activation proof signature invalid.";
-            }
+            return "Activation proof signature invalid.";
+        }
+
+        // The fingerprint is signed, so it cannot be edited; it must name the machine we are running on.
+        // FingerprintScope.ProjectOnly yields a hardware-free fingerprint, keeping such licenses portable.
+        if (string.IsNullOrWhiteSpace(proof.MachineFingerprint) ||
+            !string.Equals(proof.MachineFingerprint, runtimeFingerprint, StringComparison.OrdinalIgnoreCase))
+        {
+            logger?.Warn("[License] Activation proof {ProofId} was issued for another machine fingerprint.", proof.ProofId);
+            return "Activation proof was issued for another machine. Re-activate on this machine.";
         }
 
         if (proof.SignedLicensePayload == null)
@@ -259,6 +304,65 @@ public sealed class LicenseVerifier(
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Resolves the key that must have produced a signature.
+    /// <list type="bullet">
+    /// <item>With a <see cref="SigningKeyCertificate"/>: the certified key, if the certificate chains to a compiled-in root.</item>
+    /// <item>Without one: the key at <see cref="LicenseConfigs.PublicKeyPath"/>, accepted ONLY when it is a compiled-in
+    /// root key. A host-supplied key file can no longer make a self-signed license valid.</item>
+    /// </list>
+    /// The caller owns the returned key.
+    /// </summary>
+    private RSA? ResolveVerificationKey(SigningKeyCertificate? certificate, out string? error)
+    {
+        if (certificate != null)
+        {
+            return trustAnchors.TryCreateCertifiedKey(certificate, DateTimeOffset.UtcNow, out error);
+        }
+
+        string? keyPath = ResolvePath(configs.PublicKeyPath, environment);
+        if (string.IsNullOrWhiteSpace(keyPath))
+        {
+            error = PublicKeyNotFoundError;
+            return null;
+        }
+
+        string publicKey;
+        try
+        {
+            publicKey = MSecureFileReader.ReadKeyFile(keyPath);
+        }
+        catch (Exception ex)
+        {
+            logger?.Warn("[License] Could not read license public key {Path}: {Error}", keyPath, ex.Message);
+            error = PublicKeyNotFoundError;
+            return null;
+        }
+
+        RSA rsa = RSA.Create();
+        try
+        {
+            rsa.ImportFromPem(publicKey.ToCharArray());
+        }
+        catch (Exception ex) when (ex is CryptographicException or ArgumentException)
+        {
+            logger?.Warn("[License] License public key {Path} is not a valid RSA PEM: {Error}", keyPath, ex.Message);
+            rsa.Dispose();
+            error = "public key is not a valid RSA PEM";
+            return null;
+        }
+
+        if (!trustAnchors.IsRootKey(rsa))
+        {
+            rsa.Dispose();
+            error = "no signing key certificate was supplied and the configured public key is not a trusted Muonroi root key";
+            return null;
+        }
+
+        error = null;
+        return rsa;
     }
 
     private static string? ResolvePath(string? path, IHostEnvironment? environment)

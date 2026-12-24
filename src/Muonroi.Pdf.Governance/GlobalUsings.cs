@@ -1,16 +1,11 @@
-global using AngleSharp;
-global using AngleSharp.Dom;
-global using AngleSharp.Css;
 global using Muonroi.Pdf.Abstractions;
 global using Muonroi.Pdf.Abstractions.Engine;
 global using Muonroi.Pdf.Abstractions.Exceptions;
 global using Muonroi.Pdf.Abstractions.Policy;
-global using Muonroi.Core.Abstractions.Guards;
+global using Muonroi.Pdf.Governance.Dom;
 global using Muonroi.Pdf.Governance.Parsing;
-global using AngleSharp.Css.Dom;
 global using System.Text;
 global using System.Linq;
-global using Muonroi.Core.Abstractions.Exceptions;
 global using Microsoft.Extensions.Logging;
 global using System.Collections.Generic;
 global using System.Diagnostics.CodeAnalysis;

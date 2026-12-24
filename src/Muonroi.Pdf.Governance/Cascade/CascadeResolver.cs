@@ -24,12 +24,18 @@ internal sealed class CascadeResolver
     // -----------------------------------------------------------------------
     private const string Module = "[CascadeResolver]";
 
+    // Only tag selectors and an optional inline style are eligible. Other attributes
+    // can change UA defaults (e.g. href or width). Scope all reuse to this cascade.
+    private readonly Dictionary<(string Tag, string? Inline, IReadOnlyDictionary<string, string>? Parent), OwnedComputedStyle>? _tagStyles;
+    private const int MaxTagStyles = 128;
     private readonly CssRuleSet _ruleSet;
     private readonly ILogger? _logger;
 
     internal CascadeResolver(CssRuleSet ruleSet, ILogger? logger = null)
     {
         _ruleSet = ruleSet;
+        if (ruleSet.Rules.All(rule => rule.SelectorText == "*" || rule.SelectorText.All(char.IsAsciiLetterOrDigit)))
+            _tagStyles = new();
         _logger = logger;
     }
 
@@ -97,7 +103,7 @@ internal sealed class CascadeResolver
     // -----------------------------------------------------------------------
     private static readonly HashSet<string> UaInlineTags = new(StringComparer.OrdinalIgnoreCase)
     {
-        "span", "label", "a", "strong", "em", "b", "i", "u",
+        "span", "img", "label", "a", "strong", "em", "b", "i", "u",
         "code", "kbd", "mark", "small", "sub", "sup", "time",
         "cite", "abbr", "q", "var", "samp", "dfn",
         "tt", "s", "del", "ins", "bdo", "bdi", "ruby", "rt",
@@ -132,8 +138,8 @@ internal sealed class CascadeResolver
             ["h4"]         = new[] { ("margin-top", "17.92px"), ("margin-bottom", "17.92px"), ("font-size", "16px") },
             ["h5"]         = new[] { ("margin-top", "24px"),    ("margin-bottom", "24px"),    ("font-size", "13.28px") },
             ["h6"]         = new[] { ("margin-top", "26.72px"), ("margin-bottom", "26.72px"), ("font-size", "12px") },
-            ["ul"]         = new[] { ("margin-top", "17.92px"), ("margin-bottom", "17.92px"), ("margin-left", "40px") },
-            ["ol"]         = new[] { ("margin-top", "17.92px"), ("margin-bottom", "17.92px"), ("margin-left", "40px"), ("list-style-type", "decimal") },
+            ["ul"]         = new[] { ("margin-top", "17.92px"), ("margin-bottom", "17.92px"), ("padding-left", "40px") },
+            ["ol"]         = new[] { ("margin-top", "17.92px"), ("margin-bottom", "17.92px"), ("padding-left", "40px"), ("list-style-type", "decimal") },
             ["blockquote"] = new[] { ("margin-top", "17.92px"), ("margin-bottom", "17.92px"), ("margin-left", "40px"), ("margin-right", "40px") },
             ["table"]      = new[] { ("border-spacing", "2px") },
         };
@@ -160,39 +166,57 @@ internal sealed class CascadeResolver
     /// A case-insensitive dictionary mapping lowercased CSS property names to resolved values.
     /// </returns>
     internal Dictionary<string, string> Resolve(
-        IElement element,
+        OwnedElement element,
+        IReadOnlyDictionary<string, string>? parentResolved) =>
+        ResolveStyle(element, parentResolved).Properties;
+
+    internal OwnedComputedStyle ResolveStyle(
+        OwnedElement element,
+        IReadOnlyDictionary<string, string>? parentResolved)
+    {
+        string? inline = element.GetAttribute("style");
+        if (_tagStyles is null || element.AttributeCount != (inline is null ? 0 : 1))
+            return new OwnedComputedStyle(ResolveCore(element, parentResolved));
+
+        var key = (element.LocalName, inline, parentResolved);
+        lock (_tagStyles)
+        {
+            if (_tagStyles.TryGetValue(key, out var existing)) return existing;
+            var result = new OwnedComputedStyle(ResolveCore(element, parentResolved));
+            if (_tagStyles.Count < MaxTagStyles) _tagStyles.Add(key, result);
+            return result;
+        }
+    }
+
+    private Dictionary<string, string> ResolveCore(
+        OwnedElement element,
         IReadOnlyDictionary<string, string>? parentResolved)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        // -------------------------------------------------------------------
-        // Step 1+2: Match rules via element.Matches, sort, apply last-wins.
-        // -------------------------------------------------------------------
+        // Step 1+2: Match rules via OwnedSelectorMatcher, sort, apply last-wins (expanding shorthands in-order).
         ApplyAuthorRules(element, map);
 
-        // -------------------------------------------------------------------
-        // Step 3: Inline style= overlay
-        // -------------------------------------------------------------------
+        // Step 3: Inline style= overlay (expanding shorthands in-order).
         ApplyInlineStyle(element, map);
 
-        // -------------------------------------------------------------------
-        // Step 4: Shorthand expansion (into longhands the layout engine reads)
-        // -------------------------------------------------------------------
+        // Step 4: Normalize remaining shorthand/composite keys.
         ExpandShorthands(map);
 
-        // -------------------------------------------------------------------
         // Step 5: UA defaults (only for properties not yet set)
-        // -------------------------------------------------------------------
+        // A paragraph in a table cell uses its own computed font size for
+        // the default margins, including when the cell sets line-height:0.
+        if (element.LocalName == "p" && parentResolved?.GetValueOrDefault("display") == "table-cell")
+        {
+            SetIfAbsent(map, "margin-top", "1em");
+            SetIfAbsent(map, "margin-bottom", "1em");
+        }
         ApplyUaDefaults(element, map);
 
-        // -------------------------------------------------------------------
         // Step 6: Inheritance
-        // -------------------------------------------------------------------
         ApplyInheritance(map, parentResolved);
 
-        // -------------------------------------------------------------------
         // Step 7: Unit resolution (em/rem → px string; % left as-is)
-        // -------------------------------------------------------------------
         ResolveUnits(map);
 
         return map;
@@ -202,31 +226,14 @@ internal sealed class CascadeResolver
     // Step 1+2 — Match author rules; sort; apply into map (last-wins)
     // -----------------------------------------------------------------------
 
-    private void ApplyAuthorRules(IElement element, Dictionary<string, string> map)
+    private void ApplyAuthorRules(OwnedElement element, Dictionary<string, string> map)
     {
-        // Separate important from non-important matched declarations.
-        // Non-important sorted by (specificity, sourceOrder) ascending.
-        // Important layer on top, same sort.
         var nonImportant = new List<(int Specificity, int SourceOrder, CssDeclaration Decl)>();
         var important    = new List<(int Specificity, int SourceOrder, CssDeclaration Decl)>();
 
         foreach (CssMatchableRule rule in _ruleSet.Rules)
         {
-            bool matched;
-            try
-            {
-                matched = element.Matches(rule.SelectorText);
-            }
-            catch (Exception ex)
-            {
-                // No-Silent-Catch: log module + selector + message, then skip this rule.
-                _logger?.LogDebug(
-                    "{Module} selector-match failed for '{Selector}': {Message}",
-                    Module, rule.SelectorText, ex.Message);
-                continue;
-            }
-
-            if (!matched)
+            if (!element.Matches(rule.SelectorText))
                 continue;
 
             foreach (CssDeclaration decl in rule.Declarations)
@@ -238,16 +245,14 @@ internal sealed class CascadeResolver
             }
         }
 
-        // Sort ascending — last entry wins (apply in order, later overwrites earlier).
         nonImportant.Sort(Compare);
         important.Sort(Compare);
 
         foreach (var (_, _, decl) in nonImportant)
-            map[decl.Property] = decl.Value;
+            ApplyDeclaration(map, decl.Property, decl.Value);
 
-        // Important layer overwrites non-important.
         foreach (var (_, _, decl) in important)
-            map[decl.Property] = decl.Value;
+            ApplyDeclaration(map, decl.Property, decl.Value);
     }
 
     private static int Compare(
@@ -262,45 +267,85 @@ internal sealed class CascadeResolver
     // Step 3 — Inline style= overlay
     // -----------------------------------------------------------------------
 
-    private void ApplyInlineStyle(IElement element, Dictionary<string, string> map)
+    private void ApplyInlineStyle(OwnedElement element, Dictionary<string, string> map)
     {
         string? styleAttr = element.GetAttribute("style");
         if (string.IsNullOrWhiteSpace(styleAttr))
             return;
 
-        var inlineNormal    = new List<(string Property, string Value)>();
-        var inlineImportant = new List<(string Property, string Value)>();
+        List<CssDeclaration> parsed = OwnedCssParser.ParseDeclarations(styleAttr);
 
-        // Simple k:v; splitter — sufficient for the inline style="" attribute format.
-        foreach (string decl in styleAttr.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        // Inline normal overlays author non-important.
+        foreach (CssDeclaration decl in parsed)
         {
-            int colon = decl.IndexOf(':');
-            if (colon <= 0)
-                continue;
-
-            string prop  = decl[..colon].Trim().ToLowerInvariant();
-            string value = decl[(colon + 1)..].Trim();
-            if (string.IsNullOrEmpty(prop) || string.IsNullOrEmpty(value))
-                continue;
-
-            bool imp = value.EndsWith("!important", StringComparison.OrdinalIgnoreCase);
-            if (imp)
-                value = value[..^"!important".Length].Trim();
-
-            if (imp)
-                inlineImportant.Add((prop, value));
-            else
-                inlineNormal.Add((prop, value));
+            if (!decl.Important)
+                ApplyDeclaration(map, decl.Property, decl.Value);
         }
 
-        // Inline normal overlays author non-important (already in map).
-        foreach (var (prop, value) in inlineNormal)
-            map[prop] = value;
-
         // Inline important beats everything.
-        foreach (var (prop, value) in inlineImportant)
-            map[prop] = value;
+        foreach (CssDeclaration decl in parsed)
+        {
+            if (decl.Important)
+                ApplyDeclaration(map, decl.Property, decl.Value);
+        }
     }
+
+    private static void ApplyDeclaration(Dictionary<string, string> map, string prop, string value)
+    {
+        switch (prop)
+        {
+            case "border":
+                ExpandBorderShorthand(value, map, overwrite: true, "border-top", "border-right", "border-bottom", "border-left");
+                break;
+            case "border-top":
+            case "border-right":
+            case "border-bottom":
+            case "border-left":
+                ExpandBorderSideShorthand(prop, value, map, overwrite: true);
+                break;
+            case "border-width":
+                ExpandFourBorderSides("width", value, map, overwrite: true);
+                break;
+            case "border-style":
+                ExpandFourBorderSides("style", value, map, overwrite: true);
+                break;
+            case "border-color":
+                ExpandFourBorderSides("color", value, map, overwrite: true);
+                break;
+            case "margin":
+                ExpandFourSides("margin", value, map, overwrite: true);
+                break;
+            case "padding":
+                ExpandFourSides("padding", value, map, overwrite: true);
+                break;
+            case "background":
+                ExpandBackground(value, map, overwrite: true);
+                break;
+            case "font":
+                ExpandFont(value, map, overwrite: true);
+                break;
+            case "display":
+            {
+                string dv = value.Trim().ToLowerInvariant();
+                // Ignore vendor-prefixed / unknown display values (e.g. -webkit-box, -webkit-flex)
+                // per CSS spec so UA display defaults (like table-cell on <td>) remain intact.
+                if (ValidDisplayValues.Contains(dv))
+                    map[prop] = dv;
+                break;
+            }
+            default:
+                map[prop] = value;
+                break;
+        }
+    }
+
+    private static readonly HashSet<string> ValidDisplayValues = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "none", "block", "inline", "inline-block", "list-item",
+        "table", "inline-table", "table-row-group", "table-header-group", "table-footer-group",
+        "table-row", "table-cell", "table-column", "table-column-group", "table-caption",
+        "flex", "inline-flex", "grid", "inline-grid", "contents", "flow-root",
+    };
 
     // -----------------------------------------------------------------------
     // Step 4 — Shorthand expansion
@@ -315,7 +360,7 @@ internal sealed class CascadeResolver
         if (map.TryGetValue("border", out string? borderAll))
         {
             map.Remove("border");
-            ExpandBorderShorthand(borderAll, map,
+            ExpandBorderShorthand(borderAll, map, overwrite: false,
                 "border-top", "border-right", "border-bottom", "border-left");
         }
 
@@ -325,7 +370,7 @@ internal sealed class CascadeResolver
             if (map.TryGetValue(side, out string? sideVal))
             {
                 map.Remove(side);
-                ExpandBorderSideShorthand(side, sideVal, map);
+                ExpandBorderSideShorthand(side, sideVal, map, overwrite: false);
             }
         }
 
@@ -333,28 +378,28 @@ internal sealed class CascadeResolver
         if (map.TryGetValue("margin", out string? margin))
         {
             map.Remove("margin");
-            ExpandFourSides("margin", margin, map);
+            ExpandFourSides("margin", margin, map, overwrite: false);
         }
 
         // padding
         if (map.TryGetValue("padding", out string? padding))
         {
             map.Remove("padding");
-            ExpandFourSides("padding", padding, map);
+            ExpandFourSides("padding", padding, map, overwrite: false);
         }
 
         // background
         if (map.TryGetValue("background", out string? bg))
         {
             map.Remove("background");
-            ExpandBackground(bg, map);
+            ExpandBackground(bg, map, overwrite: false);
         }
 
         // font
         if (map.TryGetValue("font", out string? font))
         {
             map.Remove("font");
-            ExpandFont(font, map);
+            ExpandFont(font, map, overwrite: false);
         }
 
         // text-decoration
@@ -366,60 +411,71 @@ internal sealed class CascadeResolver
         }
     }
 
-    /// <summary>
-    /// Expands <c>border: [width] [style] [color]</c> or <c>border: none</c>/<c>border: 0</c>
-    /// into all four border sides' width/style/color longhands.
-    /// </summary>
     private static void ExpandBorderShorthand(
         string value,
         Dictionary<string, string> map,
+        bool overwrite,
         params string[] sides)
     {
         string v = value.Trim().ToLowerInvariant();
 
         if (v is "none" or "0" or "hidden")
         {
-            // border: none → all four sides width=0, style=none
             foreach (string side in sides)
             {
-                SetIfAbsent(map, $"{side}-width", "0");
-                SetIfAbsent(map, $"{side}-style", "none");
+                SetProp(map, $"{side}-width", "0", overwrite);
+                SetProp(map, $"{side}-style", "none", overwrite);
             }
             return;
         }
 
-        // Parse "width style color" tokens (CSS §8.5.4)
         ParseBorderTokens(v, out string? width, out string? style, out string? color);
 
         foreach (string side in sides)
         {
-            if (width is not null)  SetIfAbsent(map, $"{side}-width", width);
-            if (style is not null)  SetIfAbsent(map, $"{side}-style", style);
-            if (color is not null)  SetIfAbsent(map, $"{side}-color", color);
+            if (width is not null)  SetProp(map, $"{side}-width", width, overwrite);
+            if (style is not null)  SetProp(map, $"{side}-style", style, overwrite);
+            if (color is not null)  SetProp(map, $"{side}-color", color, overwrite);
         }
     }
 
-    /// <summary>
-    /// Expands <c>border-{side}: [width] [style] [color]</c> into three longhands.
-    /// </summary>
     private static void ExpandBorderSideShorthand(
         string side,
         string value,
-        Dictionary<string, string> map)
+        Dictionary<string, string> map,
+        bool overwrite)
     {
         string v = value.Trim().ToLowerInvariant();
 
         if (v is "none" or "0" or "hidden")
         {
-            SetIfAbsent(map, $"{side}-width", "0");
-            SetIfAbsent(map, $"{side}-style", "none");
+            SetProp(map, $"{side}-width", "0", overwrite);
+            SetProp(map, $"{side}-style", "none", overwrite);
             return;
         }
 
         ParseBorderTokens(v, out string? width, out string? style, out string? color);
-        if (width is not null) SetIfAbsent(map, $"{side}-width", width);
-        if (style is not null) SetIfAbsent(map, $"{side}-style", style);
-        if (color is not null) SetIfAbsent(map, $"{side}-color", color);
+        if (width is not null) SetProp(map, $"{side}-width", width, overwrite);
+        if (style is not null) SetProp(map, $"{side}-style", style, overwrite);
+        if (color is not null) SetProp(map, $"{side}-color", color, overwrite);
+    }
+
+    private static void ExpandFourBorderSides(string suffix, string value, Dictionary<string, string> map, bool overwrite)
+    {
+        List<string> tokens = SplitCssTokens(value);
+        if (tokens.Count == 0) return;
+        string top, right, bottom, left;
+        switch (tokens.Count)
+        {
+            case 1: top = right = bottom = left = tokens[0]; break;
+            case 2: top = bottom = tokens[0]; right = left = tokens[1]; break;
+            case 3: top = tokens[0]; right = left = tokens[1]; bottom = tokens[2]; break;
+            default: top = tokens[0]; right = tokens[1]; bottom = tokens[2]; left = tokens[3]; break;
+        }
+        SetProp(map, $"border-top-{suffix}", top, overwrite);
+        SetProp(map, $"border-right-{suffix}", right, overwrite);
+        SetProp(map, $"border-bottom-{suffix}", bottom, overwrite);
+        SetProp(map, $"border-left-{suffix}", left, overwrite);
     }
 
     private static readonly HashSet<string> BorderStyles = new(StringComparer.OrdinalIgnoreCase)
@@ -435,28 +491,49 @@ internal sealed class CascadeResolver
         out string? color)
     {
         width = style = color = null;
-        string[] tokens = value.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        List<string> tokens = SplitCssTokens(value);
         foreach (string tok in tokens)
         {
             if (BorderStyles.Contains(tok))
-            {
                 style ??= tok;
-            }
             else if (IsLengthValue(tok))
-            {
                 width ??= tok;
-            }
             else
-            {
-                // Assume it's a color value.
                 color ??= tok;
+        }
+    }
+
+    private static List<string> SplitCssTokens(string value)
+    {
+        var tokens = new List<string>();
+        int depth = 0;
+        int start = -1;
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (c == '(') depth++;
+            else if (c == ')' && depth > 0) depth--;
+
+            if (char.IsWhiteSpace(c) && depth == 0)
+            {
+                if (start >= 0)
+                {
+                    tokens.Add(value.Substring(start, i - start));
+                    start = -1;
+                }
+            }
+            else if (start < 0)
+            {
+                start = i;
             }
         }
+        if (start >= 0)
+            tokens.Add(value[start..]);
+        return tokens;
     }
 
     private static bool IsLengthValue(string tok)
     {
-        // Quick check: ends with a known unit suffix or is a numeric-ish string.
         return tok.EndsWith("px", StringComparison.OrdinalIgnoreCase)
             || tok.EndsWith("em", StringComparison.OrdinalIgnoreCase)
             || tok.EndsWith("rem", StringComparison.OrdinalIgnoreCase)
@@ -469,12 +546,10 @@ internal sealed class CascadeResolver
             || tok == "thick";
     }
 
-    /// <summary>
-    /// Expands a CSS 1/2/3/4-value shorthand (margin, padding) into four longhands.
-    /// </summary>
-    private static void ExpandFourSides(string prefix, string value, Dictionary<string, string> map)
+    private static void ExpandFourSides(string prefix, string value, Dictionary<string, string> map, bool overwrite)
     {
         string[] tokens = value.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0) return;
         string top, right, bottom, left;
 
         switch (tokens.Length)
@@ -491,7 +566,7 @@ internal sealed class CascadeResolver
                 right  = left  = tokens[1];
                 bottom = tokens[2];
                 break;
-            default: // 4+
+            default:
                 top    = tokens[0];
                 right  = tokens[1];
                 bottom = tokens[2];
@@ -499,43 +574,34 @@ internal sealed class CascadeResolver
                 break;
         }
 
-        SetIfAbsent(map, $"{prefix}-top",    top);
-        SetIfAbsent(map, $"{prefix}-right",  right);
-        SetIfAbsent(map, $"{prefix}-bottom", bottom);
-        SetIfAbsent(map, $"{prefix}-left",   left);
+        SetProp(map, $"{prefix}-top",    top, overwrite);
+        SetProp(map, $"{prefix}-right",  right, overwrite);
+        SetProp(map, $"{prefix}-bottom", bottom, overwrite);
+        SetProp(map, $"{prefix}-left",   left, overwrite);
     }
 
-    /// <summary>
-    /// Minimal background shorthand expansion — extracts color for the profile surface.
-    /// Full background parsing is complex; for the bounded profile surface, only
-    /// background-color and background-image are consumed.
-    /// </summary>
-    private static void ExpandBackground(string value, Dictionary<string, string> map)
+    private static void ExpandBackground(string value, Dictionary<string, string> map, bool overwrite)
     {
         string v = value.Trim();
-        // Phase 14: a gradient in the background shorthand flows to background-image so the box-tree
-        // builder can parse linear-gradient(...). (linear-gradient is the only renderable gradient;
-        // others are rejected by policy before layout.)
         if (v.Contains("gradient", StringComparison.OrdinalIgnoreCase))
         {
-            SetIfAbsent(map, "background-image", v);
+            SetProp(map, "background-image", v, overwrite);
         }
-        // If it looks like a plain color (no url(...)), use as background-color.
-        else if (!v.StartsWith("url(", StringComparison.OrdinalIgnoreCase))
+        else if (v.Contains("url(", StringComparison.OrdinalIgnoreCase))
         {
-            SetIfAbsent(map, "background-color", v);
+            int urlIdx = v.IndexOf("url(", StringComparison.OrdinalIgnoreCase);
+            int urlEnd = v.IndexOf(')', urlIdx);
+            string urlVal = urlEnd > urlIdx ? v.Substring(urlIdx, urlEnd - urlIdx + 1) : v;
+            SetProp(map, "background-image", urlVal, overwrite);
+        }
+        else
+        {
+            SetProp(map, "background-color", v, overwrite);
         }
     }
 
-    /// <summary>
-    /// Minimal font shorthand expansion covering the common "style weight size/line-height family" form.
-    /// E.g.: "bold 12px Arial" → font-weight:bold, font-size:12px, font-family:Arial
-    /// </summary>
-    private static void ExpandFont(string value, Dictionary<string, string> map)
+    private static void ExpandFont(string value, Dictionary<string, string> map, bool overwrite)
     {
-        // font shorthand is complex; cover the common cases seen in legacy print HTML.
-        // Format: [style] [variant] [weight] <size>[/<line-height>] <family>
-        // We extract the tokens we recognize and leave the rest.
         string[] tokens = value.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
 
         var styleKeywords  = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "italic", "oblique", "normal" };
@@ -552,25 +618,24 @@ internal sealed class CascadeResolver
 
             if (!sizeFound && styleKeywords.Contains(tok))
             {
-                SetIfAbsent(map, "font-style", tok);
+                SetProp(map, "font-style", tok, overwrite);
                 continue;
             }
             if (!sizeFound && variantKeywords.Contains(tok))
-                continue; // skip font-variant
+                continue;
 
             if (!sizeFound && weightKeywords.Contains(tok))
             {
-                SetIfAbsent(map, "font-weight", tok);
+                SetProp(map, "font-weight", tok, overwrite);
                 continue;
             }
 
             if (!sizeFound && (IsLengthValue(tok) || tok.Contains('/')))
             {
-                // Size / line-height
                 string[] parts = tok.Split('/');
-                SetIfAbsent(map, "font-size", parts[0]);
+                SetProp(map, "font-size", parts[0], overwrite);
                 if (parts.Length > 1)
-                    SetIfAbsent(map, "line-height", parts[1]);
+                    SetProp(map, "line-height", parts[1], overwrite);
                 sizeFound = true;
                 continue;
             }
@@ -580,7 +645,13 @@ internal sealed class CascadeResolver
         }
 
         if (familyParts.Count > 0)
-            SetIfAbsent(map, "font-family", string.Join(" ", familyParts));
+            SetProp(map, "font-family", string.Join(" ", familyParts), overwrite);
+    }
+
+    private static void SetProp(Dictionary<string, string> map, string key, string value, bool overwrite)
+    {
+        if (overwrite || !map.ContainsKey(key))
+            map[key] = value;
     }
 
     private static void SetIfAbsent(Dictionary<string, string> map, string key, string value)
@@ -589,11 +660,10 @@ internal sealed class CascadeResolver
             map[key] = value;
     }
 
-    // -----------------------------------------------------------------------
-    // Step 5 — UA defaults layer (lowest precedence — only fill gaps)
-    // -----------------------------------------------------------------------
+    private static string? PixelHint(OwnedElement element, string name) =>
+        int.TryParse(element.GetAttribute(name), out int pixels) && pixels >= 0 ? $"{pixels}px" : null;
 
-    private static void ApplyUaDefaults(IElement element, Dictionary<string, string> map)
+    private static void ApplyUaDefaults(OwnedElement element, Dictionary<string, string> map)
     {
         string tag = element.LocalName?.ToLowerInvariant() ?? "";
 
@@ -656,18 +726,15 @@ internal sealed class CascadeResolver
         if (tag == "hr" && !map.ContainsKey("display"))
             map["display"] = "block";
 
-        // body → default margin: 8px (HTML UA stylesheet). AngleSharp's GetComputedStyle
-        // supplied this; the owned cascade must too, or all block content renders 8px
-        // (=6pt) too high. Set the expanded longhands (shorthand expansion already ran in
-        // step 4), and only fill gaps so author CSS still wins.
+        // HTML presentational hints override UA defaults, but never author CSS
+        // (including an explicit zero). Only accept non-negative pixel counts.
         if (tag == "body")
         {
             foreach (string side in new[] { "top", "right", "bottom", "left" })
-            {
-                if (!map.ContainsKey($"margin-{side}"))
-                    map[$"margin-{side}"] = "8px";
-            }
+                SetIfAbsent(map, $"margin-{side}", PixelHint(element, side + "margin") ?? "8px");
         }
+        if (tag == "table" && PixelHint(element, "cellspacing") is { } spacing)
+            SetIfAbsent(map, "border-spacing", spacing);
 
         // Block/heading/list UA box defaults (margins, heading font-size, list margin/marker).
         if (UaBoxDefaults.TryGetValue(tag, out (string Prop, string Val)[]? boxDefaults))
@@ -684,6 +751,18 @@ internal sealed class CascadeResolver
     // -----------------------------------------------------------------------
     // Step 6 — Inheritance
     // -----------------------------------------------------------------------
+
+    /// <summary>
+    /// Computed style of a text node: a text node has no declarations of its own, so it carries
+    /// exactly the inherited properties of its parent element (CSS 2.1 §6.2). Values in
+    /// <paramref name="parentResolved"/> are already unit-resolved (em/rem → px).
+    /// </summary>
+    internal static Dictionary<string, string> ResolveTextNode(IReadOnlyDictionary<string, string>? parentResolved)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        ApplyInheritance(map, parentResolved);
+        return map;
+    }
 
     private static void ApplyInheritance(
         Dictionary<string, string> map,
@@ -706,6 +785,20 @@ internal sealed class CascadeResolver
     // Step 7 — Unit resolution (em/rem → px string literal; % unchanged)
     // -----------------------------------------------------------------------
 
+    // Properties that accept length values and need em/rem resolved.
+    // % values are left as literal strings for layout to interpret.
+    private static readonly string[] LengthProperties =
+    [
+        "width", "height", "min-width", "max-width",
+        "margin-top", "margin-right", "margin-bottom", "margin-left",
+        "padding-top", "padding-right", "padding-bottom", "padding-left",
+        "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
+        "font-size",
+        "line-height",
+        "top", "left", "right", "bottom",
+        "border-spacing",
+    ];
+
     private static void ResolveUnits(Dictionary<string, string> map)
     {
         // Determine effective font-size in px (for em resolution).
@@ -716,21 +809,7 @@ internal sealed class CascadeResolver
             if (parsed > 0f) fontSizePx = parsed;
         }
 
-        // Properties that accept length values and need em/rem resolved.
-        // % values are left as literal strings for layout to interpret.
-        string[] lengthProperties =
-        [
-            "width", "height", "min-width", "max-width",
-            "margin-top", "margin-right", "margin-bottom", "margin-left",
-            "padding-top", "padding-right", "padding-bottom", "padding-left",
-            "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
-            "font-size",
-            "line-height",
-            "top", "left", "right", "bottom",
-            "border-spacing",
-        ];
-
-        foreach (string prop in lengthProperties)
+        foreach (string prop in LengthProperties)
         {
             if (!map.TryGetValue(prop, out string? raw) || string.IsNullOrEmpty(raw))
                 continue;

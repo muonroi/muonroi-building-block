@@ -68,7 +68,7 @@
     <!-- Microsoft.AspNetCore.SignalR.Client -->
     <AspNetCoreSignalRVersion>8.0.1</AspNetCoreSignalRVersion>
     <!-- Microsoft.AspNetCore.TestHost -->
-    <AspNetCoreTestHostVersion>8.0.11</AspNetCoreTestHostVersion>
+    <AspNetCoreTestHostVersion>8.0.15</AspNetCoreTestHostVersion>
   </PropertyGroup>
 
   <!-- net8.0: Override to pin framework-coupled packages to 8.0.x for .NET 8 shared runtime compatibility -->
@@ -96,7 +96,7 @@
     <!-- Microsoft.AspNetCore.SignalR.Client -->
     <AspNetCoreSignalRVersion>8.0.1</AspNetCoreSignalRVersion>
     <!-- Microsoft.AspNetCore.TestHost -->
-    <AspNetCoreTestHostVersion>8.0.11</AspNetCoreTestHostVersion>
+    <AspNetCoreTestHostVersion>8.0.15</AspNetCoreTestHostVersion>
   </PropertyGroup>
 
 </Project>

@@ -111,4 +111,49 @@ public sealed class PaginationTests
         act.Should().Throw<PdfInputLimitException>(
             because: "documents exceeding 1000 pages must throw PdfInputLimitException");
     }
+
+    // Real TCIS template GTND_F: a full-page <table> and its <body> wrapper both start at y=6 and
+    // overflow the 538.587pt body by ~5.7pt. Breaking before the second box cannot help (the new
+    // page starts at the same offset and overflows identically) and used to leave the table's
+    // background alone on a blank page 1 with ALL content on page 2. The content must instead
+    // start on page 1; only what genuinely overflows (the last line) continues on page 2.
+    [Fact]
+    public void SameStartBoxes_SlightlyTallerThanPage_DoNotLeaveBlankFirstPage()
+    {
+        var elements = new List<PositionedElement>
+        {
+            new() { Source = new TableBox { BackgroundColor = "#ffffff" }, Position = new Rect(0, 6f, 500, 538.243f) },
+            new() { Source = new BlockBox { BackgroundColor = "#ffffff" }, Position = new Rect(0, 6f, 500, 538.243f) },
+            new() { Source = new InlineBox { Text = "top" }, RenderedText = "top", Position = new Rect(10, 8f, 40, 12) },
+            new() { Source = new InlineBox { Text = "bottom" }, RenderedText = "bottom", Position = new Rect(10, 530f, 40, 11.2f) },
+        };
+
+        var pages = new PaginationEngine().Paginate(
+            elements, pageBodyHeight: 538.587f, pageTopMarginPt: 28.35f, pageBottomMarginPt: 28.35f,
+            pageWidth: 842f, pageHeight: 595.28f, totalPages: 1, running: null);
+
+        pages.Pages[0].Elements.Should().Contain(e => e.RenderedText == "top",
+            because: "a break before a box that starts at the same Y as the page's content is futile, " +
+                     "so the content is not pushed off page 1");
+        pages.Pages.Should().HaveCount(2, because: "the last line (530 + 11.2 > 538.587) really overflows");
+        pages.Pages[1].Elements.Should().Contain(e => e.RenderedText == "bottom");
+    }
+
+    [Fact]
+    public void LaterBox_OverflowingPage_StillBreaks()
+    {
+        // Guard: the futile-break rule must not suppress ordinary breaks.
+        var elements = new List<PositionedElement>
+        {
+            new() { Source = new InlineBox { Text = "a" }, RenderedText = "a", Position = new Rect(10, 0f, 40, 12) },
+            new() { Source = new InlineBox { Text = "b" }, RenderedText = "b", Position = new Rect(10, 95f, 40, 12) },
+        };
+
+        var pages = new PaginationEngine().Paginate(
+            elements, pageBodyHeight: 100f, pageTopMarginPt: 20f, pageBottomMarginPt: 20f,
+            pageWidth: 420f, pageHeight: 140f, totalPages: 2, running: null);
+
+        pages.Pages.Should().HaveCount(2);
+        pages.Pages[1].Elements.Should().Contain(e => e.RenderedText == "b");
+    }
 }

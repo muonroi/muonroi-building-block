@@ -4,10 +4,11 @@ using Muonroi.SecurityTesting.Options;
 namespace Muonroi.SecurityTesting;
 
 /// <summary>
-/// Base class for turn-key API security and validation coverage test suites targeting a Muonroi <typeparamref name="TEntryPoint"/>.
+/// Base class for turn-key API security and validation coverage test suites targeting an ASP.NET Core <typeparamref name="TEntryPoint"/>.
 /// Manages a <see cref="MuonroiSecurityWebAppFactory{TEntryPoint}"/> instance and executes <see cref="SecurityAuditOrchestrator"/>.
 /// </summary>
 /// <typeparam name="TEntryPoint">Application entry point class (for example <c>Program</c>).</typeparam>
+[SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation and SecurityAuditFailedException.")]
 public abstract class MuonroiSecuritySuiteBase<TEntryPoint> : IAsyncDisposable, IDisposable
     where TEntryPoint : class
 {
@@ -67,13 +68,13 @@ public abstract class MuonroiSecuritySuiteBase<TEntryPoint> : IAsyncDisposable, 
     }
 
     /// <summary>
-    /// Asserts that <paramref name="report"/> contains zero unsuppressed security findings, throwing via <see cref="MGuard"/>
-    /// with a formatted summary when blocking failures exist.
+    /// Asserts that <paramref name="report"/> contains zero unsuppressed security findings, throwing
+    /// <see cref="SecurityAuditFailedException"/> with a formatted summary when blocking failures exist.
     /// </summary>
     /// <param name="report">Audit report to verify.</param>
     protected static void AssertZeroBlockingFindings(MSecurityAuditReport report)
     {
-        MGuard.NotNull(report);
+        ArgumentNullException.ThrowIfNull(report);
 
         if (!report.HasBlockingFailures)
         {
@@ -83,13 +84,12 @@ public abstract class MuonroiSecuritySuiteBase<TEntryPoint> : IAsyncDisposable, 
         string formatted = string.Join(
             Environment.NewLine,
             report.Findings
-                .Where(static f => !f.IsSuppressedByBaseline)
+                .Where(static f => !f.IsSuppressedByBaseline && !f.IsBehavioralVerified)
                 .Select(static f => $"  [{f.RuleId}] ({f.Severity}) {f.EndpointId} -> {f.Message}"));
 
-        MGuard.State(
-            false,
+        throw new SecurityAuditFailedException(
             $"Security audit failed with unsuppressed finding(s):{Environment.NewLine}{formatted}",
-            "SECURITY_AUDIT_FAILED");
+            report);
     }
 
     /// <inheritdoc />

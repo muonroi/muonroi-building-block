@@ -12,7 +12,7 @@ namespace Muonroi.Tenancy.SiteProfile.Web.Services;
 ///     public OrderService(
 ///         TciOrderContext writeContext,
 ///         IMSiteRepository&lt;TciOrderContext, Order&gt; repository,
-///         IDapper readContext,
+///         ISiteSqlExecutor readContext,
 ///         ISiteProfileResolver siteResolver)
 ///         : base(writeContext, repository, readContext, siteResolver) { }
 ///
@@ -27,7 +27,7 @@ namespace Muonroi.Tenancy.SiteProfile.Web.Services;
 ///
 /// <para>
 /// The <see cref="WriteContext"/> exposes the site-specific EF Core DbContext registered via
-/// The <see cref="ReadContext"/> exposes the site-resolved <see cref="IDapper"/> instance
+/// The <see cref="ReadContext"/> exposes the site-resolved <see cref="ISiteSqlExecutor"/> instance
 /// registered via <see cref="SiteProfileDapperExtensions.AddSiteDapperInfrastructure"/>.
 /// </para>
 /// </summary>
@@ -51,10 +51,10 @@ public abstract class MSiteService<TContext, TEntity> : IMSiteService<TContext, 
     protected TContext WriteContext { get; }
 
     /// <summary>
-    /// Gets the site-resolved Dapper instance for read queries.
+    /// Gets the site-resolved SQL executor instance for read queries.
     /// Resolved from DI via <see cref="SiteProfileDapperExtensions.AddSiteDapperInfrastructure"/>.
     /// </summary>
-    protected IDapper ReadContext { get; }
+    protected ISiteSqlExecutor ReadContext { get; }
 
     /// <summary>
     /// Gets the site profile resolver for the current request.
@@ -83,7 +83,7 @@ public abstract class MSiteService<TContext, TEntity> : IMSiteService<TContext, 
     /// The site-aware repository providing CRUD operations and transaction management.
     /// </param>
     /// <param name="readContext">
-    /// The site-resolved Dapper instance for raw SQL read queries.
+    /// The site-resolved SQL executor instance for raw SQL read queries.
     /// </param>
     /// <param name="siteResolver">
     /// Resolves the current site profile. Scoped — one instance per HTTP request.
@@ -94,7 +94,7 @@ public abstract class MSiteService<TContext, TEntity> : IMSiteService<TContext, 
     protected MSiteService(
         TContext writeContext,
         IMSiteRepository<TContext, TEntity> repository,
-        IDapper readContext,
+        ISiteSqlExecutor readContext,
         ISiteProfileResolver siteResolver)
     {
         MGuard.NotNull(writeContext);

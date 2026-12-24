@@ -50,34 +50,13 @@ public sealed class CepWebAndHostingTests
     }
 
     [Fact]
-    public void AddCepWeb_PostgresConnectionString_ConfiguresNpgsqlDbContextAndMigrator()
+    public void AddCepWeb_ConfigureDbContext_ConfiguresDbContextRepositoryAndMigrator()
     {
         ServiceCollection services = new();
         services.AddSingleton<IMediator, StubMediator>();
 
         services.AddCepWeb(options =>
-            options.PostgresConnectionString = "Host=127.0.0.1;Database=cep_test;Username=postgres;Password=test");
-
-        using ServiceProvider provider = services.BuildServiceProvider();
-        using IServiceScope scope = provider.CreateScope();
-        DbContextOptions<CepConfigDbContext> dbOptions =
-            scope.ServiceProvider.GetRequiredService<DbContextOptions<CepConfigDbContext>>();
-
-        Assert.NotNull(dbOptions);
-        Assert.Contains(
-            services,
-            x => x.ServiceType == typeof(IHostedService) &&
-                 x.ImplementationType == typeof(CepConfigDatabaseMigrator));
-    }
-
-    [Fact]
-    public void AddCepWeb_SqlServerConnectionString_ConfiguresSqlServerDbContextAndMigrator()
-    {
-        ServiceCollection services = new();
-        services.AddSingleton<IMediator, StubMediator>();
-
-        services.AddCepWeb(options =>
-            options.SqlServerConnectionString = "Server=127.0.0.1;Database=cep_test;Trusted_Connection=False;User Id=sa;Password=TestPassword1!;");
+            options.ConfigureDbContext = db => db.UseSqlite("DataSource=:memory:"));
 
         using ServiceProvider provider = services.BuildServiceProvider();
         using IServiceScope scope = provider.CreateScope();
@@ -92,6 +71,54 @@ public sealed class CepWebAndHostingTests
             services,
             x => x.ServiceType == typeof(IHostedService) &&
                  x.ImplementationType == typeof(CepConfigDatabaseMigrator));
+    }
+
+    [Fact]
+    public void AddCepWeb_PostgresConnectionString_RegistersEfCoreServicesAndRequiresNpgsqlProvider()
+    {
+        ServiceCollection services = new();
+        services.AddSingleton<IMediator, StubMediator>();
+
+        services.AddCepWeb(options =>
+            options.PostgresConnectionString = "Host=127.0.0.1;Database=cep_test;Username=postgres;Password=test");
+
+        ServiceDescriptor repoDescriptor = Assert.Single(services, x => x.ServiceType == typeof(ICepConfigRepository));
+        Assert.Equal(ServiceLifetime.Scoped, repoDescriptor.Lifetime);
+        Assert.Equal(typeof(EfCoreCepConfigRepository), repoDescriptor.ImplementationType);
+        Assert.Contains(
+            services,
+            x => x.ServiceType == typeof(IHostedService) &&
+                 x.ImplementationType == typeof(CepConfigDatabaseMigrator));
+
+        using ServiceProvider provider = services.BuildServiceProvider();
+        using IServiceScope scope = provider.CreateScope();
+        InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() =>
+            scope.ServiceProvider.GetRequiredService<DbContextOptions<CepConfigDbContext>>());
+        Assert.Contains("Npgsql.EntityFrameworkCore.PostgreSQL", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AddCepWeb_SqlServerConnectionString_RegistersEfCoreServicesAndRequiresSqlServerProvider()
+    {
+        ServiceCollection services = new();
+        services.AddSingleton<IMediator, StubMediator>();
+
+        services.AddCepWeb(options =>
+            options.SqlServerConnectionString = "Server=127.0.0.1;Database=cep_test;Trusted_Connection=False;User Id=sa;Password=TestPassword1!;");
+
+        ServiceDescriptor repoDescriptor = Assert.Single(services, x => x.ServiceType == typeof(ICepConfigRepository));
+        Assert.Equal(ServiceLifetime.Scoped, repoDescriptor.Lifetime);
+        Assert.Equal(typeof(EfCoreCepConfigRepository), repoDescriptor.ImplementationType);
+        Assert.Contains(
+            services,
+            x => x.ServiceType == typeof(IHostedService) &&
+                 x.ImplementationType == typeof(CepConfigDatabaseMigrator));
+
+        using ServiceProvider provider = services.BuildServiceProvider();
+        using IServiceScope scope = provider.CreateScope();
+        InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() =>
+            scope.ServiceProvider.GetRequiredService<DbContextOptions<CepConfigDbContext>>());
+        Assert.Contains("Microsoft.EntityFrameworkCore.SqlServer", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]

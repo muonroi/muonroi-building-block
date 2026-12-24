@@ -269,9 +269,17 @@ public sealed class DeveloperMcpToolTests
 
         WatchRulesTool tool = new(_jsonService);
 
+        string initialRuleFile = Path.Combine(workspace.RootPath, "Generated", "Rules", "ORDER_CHECK.g.cs");
+
         Task writeTask = Task.Run(async () =>
         {
-            await Task.Delay(1000);
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            while (!File.Exists(initialRuleFile) && sw.Elapsed < TimeSpan.FromSeconds(8))
+            {
+                await Task.Delay(50);
+            }
+
+            await Task.Delay(350);
             _ = workspace.WriteFile(
                 Path.Combine("Handlers", "ReviewRuleSource.cs"),
                 BuildRuleSource("REVIEW_CHECK", "ReviewRuleSource", "EvaluateReviewAsync"));
@@ -282,7 +290,7 @@ public sealed class DeveloperMcpToolTests
             Path.Combine("Generated", "Rules"),
             @namespace: "Generated.Rules",
             debounceMs: 150,
-            durationSeconds: 5,
+            durationSeconds: 10,
             workingDirectory: workspace.RootPath,
             ct: CancellationToken.None);
         await writeTask;

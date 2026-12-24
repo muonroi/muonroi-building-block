@@ -19,8 +19,22 @@ public sealed class CodeIntegrityVerifier(
         ActivationProof? proof = state.ActivationProof;
         if (proof == null || proof.AllowedAssemblyHashes.Length == 0)
         {
-            logger?.Info("[License] Activation proof has no assembly manifest. Integrity verification skipped.");
-            return true;
+            if (state.Tier == LicenseTier.Free)
+            {
+                logger?.Info("[License] Free tier without assembly manifest. Integrity verification skipped.");
+                return true;
+            }
+
+            // Fail closed: a paid tier without a server-approved manifest cannot prove that the loaded
+            // Muonroi assemblies are unmodified. Previously this path skipped verification, which made the
+            // check bypassable by simply activating with an empty manifest (SkipAssemblyWhitelist).
+            string reason = proof == null
+                ? "no activation proof is loaded"
+                : "the activation proof has no approved assembly manifest";
+            return Fail(
+                $"[SEC_INTEGRITY] Tier '{state.Tier}' requires an activation proof with an approved assembly manifest, but {reason}. " +
+                "Re-activate without SkipAssemblyWhitelist so the license server can approve the manifest.",
+                throwOnFailure);
         }
 
         IReadOnlyList<AssemblyManifestEntry> runtimeManifest = _assemblyHashCollector.Collect();
@@ -52,10 +66,13 @@ public sealed class CodeIntegrityVerifier(
             return true;
         }
 
-        string message = "[SEC_INTEGRITY] Assembly integrity validation failed: " + string.Join(", ", mismatches);
+        return Fail("[SEC_INTEGRITY] Assembly integrity validation failed: " + string.Join(", ", mismatches), throwOnFailure);
+    }
+
+    private bool Fail(string message, bool throwOnFailure)
+    {
         logger?.Warn(message);
         MGuard.State(!throwOnFailure, message, MErrorCodes.Governance.CodeIntegrityFailed);
-
         return false;
     }
 }
