@@ -2,13 +2,47 @@
 
 These are separate tests. A batch produces independent files with distinct identifiers. A long document is one HTML string, one conversion and one PDF. Page count, file count and rows per table are independent.
 
-## Long-document memory and latency
+## Peak memory across document sizes
 
-The [new comparison](footprint-results.csv) uses the same forced-break HTML, .NET 8 and per-container Docker limits as the previous run. Each trial starts a new process, warms it on three short forms and times conversion to bytes. Poppler checks the page count and all sheet, row, port, lot and approval markers after timing. The baseline is the published worker from 70018640. Runner order rotates on the same four logical CPUs. Other work ran on this host, including separate tests on disjoint CPU sets. The CSV includes elapsed ranges to show the variation.
+The [single-document measurements](peak-results.csv) compare the published ebfe048c worker, the updated renderer and DinkToPdf with one SynchronizedConverter. Each process warmed up on three short forms before converting a single HTML document to bytes. Poppler then validated page counts and content markers on every page. The 75 timed files all passed. See Reproduction below for the Docker limits and commands.
+
+The table shows **median conversion time in ms / median peak process memory in MiB**. Peak memory includes startup and warmup. Compare process peaks across engines because managed allocations exclude native wkhtmltox memory. Runner order rotated on four logical CPUs. Other jobs ran on this host, including the table workload on a separate CPU set. The CSV includes observed timing ranges.
+
+| Pages | Trials per engine | ebfe048c | Updated | DinkToPdf |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 | 3 | 2.57 / 60.94 | 2.56 / 52.81 | 7.90 / 58.59 |
+| 30 | 3 | 11.49 / 62.97 | 10.85 / 54.38 | 23.19 / 59.53 |
+| 300 | 5 | 131.82 / 83.28 | 124.86 / 69.69 | 188.15 / 68.75 |
+| 1,000 | 5 | 390.09 / 103.41 | 329.94 / 98.52 | 665.79 / 91.41 |
+| 3,000 | 3 | 1,030.43 / 175.55 | 993.40 / 149.42 | 3,325.78 / 157.19 |
+| 5,000 | 3 | 1,383.11 / 235.42 | 1,275.64 / 199.25 | 6,797.44 / 221.72 |
+| 10,000 | 3 | 2,354.66 / 349.57 | 2,082.27 / 323.66 | 22,212.93 / 380.78 |
+
+The updated renderer used 13.59 MiB less memory at 300 pages and 36.17 MiB less at 5,000 pages than ebfe048c. DinkToPdf retained a 0.94 MiB advantage at 300 pages and 7.11 MiB at 1,000. Median cumulative managed allocations at 1,000 pages fell from 88.25 to 57.37 MB. The CI budget is now 72 MB for that case and remains 5.5 MB per 160-row report.
+
+Embedded fonts load on demand. Layout reuses positions it owns when no repeated bands or table headers depend on them. Plain single-word cells avoid intermediate line lists. The writer reuses compression buffers and resource maps within each document and releases oversized scratch buffers between pages. Public options and default limits are unchanged.
+
+### Tables with automatic page breaks
+
+The [table run](flow-table-results.csv) uses one worker and 30 independent reports of 1,000 rows each per trial. The values below are medians of three trials per engine. Batch time includes file writes. All 270 reports passed job and row validation.
+
+| Engine | Pages per batch | Seconds per batch | p50 ms | p95 ms | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Muonroi.Pdf ebfe048c | 780 | 2.445 | 68.19 | 167.58 | 106.76 |
+| Muonroi.Pdf | 780 | 2.480 | 65.67 | 169.46 | 104.31 |
+| DinkToPdf | 660 | 6.188 | 203.98 | 234.21 | 82.80 |
+
+Against ebfe048c, the updated renderer saved 2.45 MiB, while median batch duration rose 35 ms and p95 rose 1.87 ms. Batch time ranges overlap. DinkToPdf used 21.51 MiB less peak memory and produced 22 pages per report with shrinking enabled. Muonroi produced 26. Compare per-report times with that pagination difference in mind.
+
+Separate 10,000- and 15,000-page exports and 268 offline renders matched ebfe048c byte for byte. These checks use generated data. Production peak memory and the maximum practical page count depend on the application workload and resource budgets.
+
+## Previous long-document run at ebfe048c
+
+The [earlier comparison](footprint-results.csv) uses the same forced-break HTML, .NET 8 and per-container Docker limits as the previous run. Each trial starts a new process, warms it on three short forms and times conversion to bytes. Poppler checks the page count and all sheet, row, port, lot and approval markers after timing. The baseline is the published worker from 70018640. Runner order rotates on the same four logical CPUs. Other work ran on this host, including separate tests on disjoint CPU sets. The CSV includes elapsed ranges to show the variation.
 
 Each cell gives **median milliseconds / median peak process MiB**. The 15,000-page case is a single timed extension on a separate four-CPU set with the same 1 GiB limit. Sample exports are excluded from timings.
 
-| Pages | Trials | 70018640 | Current | DinkToPdf |
+| Pages | Trials | 70018640 | ebfe048c | DinkToPdf |
 | ---: | ---: | ---: | ---: | ---: |
 | 5 | 3 | 2.95 / 61.6 | 2.66 / 61.1 | 9.98 / 58.8 |
 | 30 | 3 | 17.28 / 65.0 | 13.88 / 63.0 | 25.83 / 59.4 |
@@ -24,7 +58,7 @@ At 10,000 pages, peak memory fell by 51.1% and managed allocations fell from 1,4
 
 The same 10,000-page export and 268 offline input PDFs matched the preceding Muonroi build byte for byte. As a separate check with automatic pagination, four 1,000-row tables passed row and job validation on each renderer. Both Muonroi builds produced 104 pages in total. DinkToPdf produced 88 with shrinking enabled. These checks use generated values. They do not establish a production maximum.
 
-The cascade reuses styles within a document for tag-only selectors when the tag, exact inline declaration and resolved parent match. Any other attributes or contextual selectors bypass this cache. The 128-entry bound remains in place. Text shares only the inherited subset. Most layout boxes avoid allocating storage for optional positioning, decoration and flex/grid properties. Child collections no longer require a second copy and simple inline runs skip redundant traversal. The CI probe limits cumulative managed allocation to 110 MB for 1,000 pages and 5.5 MB per 160-row report. Latency and peak RSS are reported separately.
+The cascade reuses styles within a document for tag-only selectors when the tag, exact inline declaration and resolved parent match. Any other attributes or contextual selectors bypass this cache. The 128-entry bound remains in place. Text shares only the inherited subset. Most layout boxes avoid allocating storage for optional positioning, decoration and flex/grid properties. Child collections no longer require a second copy and simple inline runs skip redundant traversal. The CI probe at ebfe048c limited cumulative managed allocation to 110 MB for 1,000 pages and 5.5 MB per 160-row report. Latency and peak RSS are reported separately.
 
 For the 15,000-page check, increase the trusted worker's budgets to 15,000 pages, 300,000 elements and 16 MiB HTML. Keep the 120-second timeout. The reference runner uses the current workload source with the same DinkToPdf and wkhtmltox versions. From the reproduction setup below, run
 
@@ -123,6 +157,10 @@ docker @runArgs pdf-batch:8 python3 /tools/pages.py $dll --pages 5 30 300 1000 -
 $large = @("-e", "PdfConfigs__Limits__MaxPages=10000", "-e", "PdfConfigs__Limits__MaxElementCount=200000",
     "-e", "PdfConfigs__Policy__UseConfiguredDocumentLimits=true", "-e", "PdfConfigs__Limits__MaxRenderDurationMs=120000")
 docker @runArgs @large pdf-batch:8 python3 /tools/pages.py $dll --expected-limit 10000 --pages 5 30 300 1000 1001 3000 5000 10000 10001
+# Peak memory matrix. Rotate the three runners between trials for comparisons.
+docker @runArgs @large pdf-batch:8 python3 /tools/pages.py $dll --pages 5 30 300 1000 3000 5000 10000 --repeat 3
+docker @runArgs @large pdf-batch:8 python3 /tools/pages.py $dll --pages 300 1000 --repeat 2
+docker @runArgs pdf-batch:8 python3 /tools/batch.py $dll --workers 1 --rows 1000 --counts 30 --repeat 3
 docker @runArgs pdf-batch:8 dotnet $dll --print-soak 160 4 1800
 & "$bench/measure.ps1" -PublishDirectory "$out/app" -OutputDirectory "$out/load" -Image pdf-batch:8 -Count 1000 -Repeat 5 -Workers 1,4,8,16,32
 ```

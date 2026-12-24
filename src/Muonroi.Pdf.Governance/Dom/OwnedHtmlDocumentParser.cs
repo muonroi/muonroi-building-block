@@ -128,25 +128,26 @@ internal static class OwnedHtmlDocumentParser
                 while (nameStart < len && char.IsWhiteSpace(html[nameStart])) nameStart++;
                 int nameEnd = nameStart;
                 while (nameEnd < len && IsTagNameChar(html[nameEnd])) nameEnd++;
-                string closeName = html.Substring(nameStart, nameEnd - nameStart).ToLowerInvariant();
+                ReadOnlySpan<char> closeName = html.AsSpan(nameStart, nameEnd - nameStart);
                 int gt = html.IndexOf('>', nameEnd);
                 pos = gt >= 0 ? gt + 1 : len;
 
-                if (string.IsNullOrEmpty(closeName))
+                if (closeName.IsEmpty)
                     continue;
 
-                if (closeName == "head")
+                if (closeName.Equals("head", StringComparison.OrdinalIgnoreCase))
                 {
                     inHead = false;
                     PopTo(openStack, "head");
                 }
-                else if (closeName is "html" or "body")
+                else if (closeName.Equals("html", StringComparison.OrdinalIgnoreCase)
+                         || closeName.Equals("body", StringComparison.OrdinalIgnoreCase))
                 {
                     // Keep body open for trailing content per HTML5 spec.
                 }
                 else
                 {
-                    if (closeName == "svg" && svgDepth > 0)
+                    if (closeName.Equals("svg", StringComparison.OrdinalIgnoreCase) && svgDepth > 0)
                         svgDepth--;
                     PopTo(openStack, closeName);
                 }
@@ -371,11 +372,11 @@ internal static class OwnedHtmlDocumentParser
         }
     }
 
-    private static void PopTo(List<OwnedElement> stack, string tagName)
+    private static void PopTo(List<OwnedElement> stack, ReadOnlySpan<char> tagName)
     {
         for (int i = stack.Count - 1; i >= 1; i--)
         {
-            if (stack[i].LocalName == tagName)
+            if (tagName.Equals(stack[i].LocalName, StringComparison.OrdinalIgnoreCase))
             {
                 stack.RemoveRange(i, stack.Count - i);
                 return;
@@ -544,8 +545,9 @@ internal static class OwnedHtmlDocumentParser
             if (depth > maxDepth) maxDepth = depth;
             if (node is OwnedElement el)
             {
-                foreach (OwnedNode child in el.ChildNodes)
-                    stack.Push((child, depth + 1));
+                var children = el.ChildNodes;
+                for (int i = 0; i < children.Count; i++)
+                    stack.Push((children[i], depth + 1));
             }
         }
         return maxDepth;
@@ -561,8 +563,9 @@ internal static class OwnedHtmlDocumentParser
             n.OwnerDocument = doc;
             if (n is OwnedElement el)
             {
-                foreach (OwnedNode child in el.ChildNodes)
-                    stack.Push(child);
+                var children = el.ChildNodes;
+                for (int i = 0; i < children.Count; i++)
+                    stack.Push(children[i]);
             }
         }
     }

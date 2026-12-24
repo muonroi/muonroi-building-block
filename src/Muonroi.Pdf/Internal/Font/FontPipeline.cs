@@ -6,13 +6,15 @@ namespace Muonroi.Pdf.Internal.Font;
     Justification = "Internal PDF pipeline helper is instantiated without DI; Debug.WriteLine is a DEBUG-only trace for unresolved fonts, compiled out in Release.")]
 internal sealed class FontPipeline
 {
-    // Cache parsed bundled Liberation font faces once per process (immutable, thread-safe).
-    private static readonly Lazy<IReadOnlyList<(string Family, FontWeight Weight, Muonroi.Pdf.Abstractions.FontStyle Style, ReadOnlyMemory<byte> Bytes, TrueTypeFontFace? Face)>> _bundledFaces =
-        new(() => BundledFonts.AllVariants()
-            .Select(v => (v.Family, v.Weight, v.Style, v.Bytes, TrueTypeFontFace.TryParse(v.Bytes)))
-            .ToArray());
+    // Only embedded resources are shared across documents. Registration is cheap,
+    // and each face is read and parsed once on first use, including concurrent renders.
+    private static readonly (string Family, bool Bold, bool Italic, Lazy<ReadOnlyMemory<byte>> Bytes,
+        Lazy<TrueTypeFontFace?> Face)[] BundledFaces = BundledFonts.AllVariants()
+        .Select(v => (v.Family, v.Weight >= FontWeight.Bold, v.Style == Muonroi.Pdf.Abstractions.FontStyle.Italic,
+            v.Bytes, new Lazy<TrueTypeFontFace?>(() => TrueTypeFontFace.TryParse(v.Bytes.Value))))
+        .ToArray();
 
-    internal async Task<(TrueTypeTextMetrics TextMetrics, IReadOnlyDictionary<string, ReadOnlyMemory<byte>> FontBytesMap, TrueTypeFontCollection Collection)> ResolveAsync(
+    internal async Task<(TrueTypeTextMetrics TextMetrics, IReadOnlyDictionary<string, Lazy<ReadOnlyMemory<byte>>> FontBytesMap, TrueTypeFontCollection Collection)> ResolveAsync(
         IStyledDocument doc,
         IFontResolver resolver,
         PdfConfigs.PdfLimits limits,
@@ -30,7 +32,7 @@ internal sealed class FontPipeline
                 PdfConfigs.PdfLimits.Defaults.MaxFontFiles);
 
         var collection = new TrueTypeFontCollection();
-        var fontBytesMap = new Dictionary<string, ReadOnlyMemory<byte>>(StringComparer.Ordinal);
+        var fontBytesMap = new Dictionary<string, Lazy<ReadOnlyMemory<byte>>>(StringComparer.Ordinal);
 
         foreach (FontFaceDeclaration decl in fontFaces)
         {
@@ -51,7 +53,7 @@ internal sealed class FontPipeline
 
             TrueTypeFontCollection.StyleFamily? addedFamily = collection.Add(
                 bytes.Value, decl.Family, isBold, isItalic);
-            fontBytesMap[decl.Family] = bytes.Value;
+            fontBytesMap[decl.Family] = new(bytes.Value);
 
             if (addedFamily is not null &&
                 BundledFonts.TryGetFallback(decl.Family, decl.Weight, decl.Style, out _, out string canonical))
@@ -63,7 +65,7 @@ internal sealed class FontPipeline
             }
         }
 
-        // Pre-load all three Liberation families as fallbacks for templates that reference
+        // Register all three Liberation families as fallbacks for templates that reference
         // standard CSS family names (Times New Roman, Arial, Courier New, etc.) without @font-face.
         var registeredCanonicalFamilies = new HashSet<string>(
             fontBytesMap.Keys.Select(k =>
@@ -71,28 +73,15 @@ internal sealed class FontPipeline
                     ? canon : k),
             StringComparer.OrdinalIgnoreCase);
 
-        foreach (var (family, weight, style, bytes, face) in _bundledFaces.Value)
+        foreach (var (family, bold, italic, bytes, face) in BundledFaces)
         {
-            if (registeredCanonicalFamilies.Contains(family) || face is null) continue;
-
-            bool isBold = weight >= FontWeight.Bold;
-            bool isItalic = style == Muonroi.Pdf.Abstractions.FontStyle.Italic
-                         || style == Muonroi.Pdf.Abstractions.FontStyle.Oblique;
-
-            TrueTypeFontCollection.StyleFamily addedFamily = collection.AddFace(face, family, isBold, isItalic);
-            fontBytesMap.TryAdd(family, bytes);
-
-            string[] aliases = family switch
+            if (registeredCanonicalFamilies.Contains(family)) continue;
+            var addedFamily = collection.GetOrCreate(family);
+            addedFamily.SetVariant(face, bold, italic);
+            if (fontBytesMap.TryAdd(family, bytes))
             {
-                BundledFonts.FamilySerif => ["Times New Roman", "Times", "Georgia", "serif"],
-                BundledFonts.FamilySans => ["Arial", "Helvetica", "Verdana", "sans-serif"],
-                BundledFonts.FamilyMono => ["Courier New", "Courier", "monospace"],
-                _ => []
-            };
-
-            foreach (string alias in aliases)
-            {
-                collection.RegisterAlias(alias, addedFamily);
+                foreach (string alias in BundledFonts.GetAliasesForCanonical(family))
+                    collection.RegisterAlias(alias, addedFamily);
             }
         }
 

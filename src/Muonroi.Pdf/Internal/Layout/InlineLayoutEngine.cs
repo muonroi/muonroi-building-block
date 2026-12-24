@@ -29,6 +29,17 @@ internal sealed class InlineLayoutEngine
     // Separators that mark word boundaries in inline text content.
     private static readonly char[] WordSeparators = { ' ', '\t', '\n', '\r', '​' };
 
+    // A plain, indivisible word always occupies exactly one line, even when wider
+    // than the cell. Leave placeholders, nested runs and wrapping to full layout.
+    internal static bool IsSingleWord(InlineBox run) =>
+        run is { Source.IsText: true, Text: { Length: > 0 } text, FontSize: > 0f,
+                 WordBreak: null, WhiteSpace: null, Position: null, MarginTop: 0f }
+        && string.IsNullOrEmpty(run.Source.GetAttribute("data-mr-field"))
+        && text.AsSpan().IndexOfAny(WordSeparators) < 0;
+
+    internal static float SingleLineHeight(InlineBox run, ITextMetrics metrics) =>
+        MathF.Max(0f, metrics.GetLineHeight(run.FontFamily, run.FontSize)) * run.LineHeightFactor;
+
     public float Layout(IEnumerable<BoxNode> inlineChildren, LayoutContext context, List<PositionedElement> output, int pageIndex, PositionedPage? page = null)
     {
         var metrics = context.TextMetrics;
@@ -68,6 +79,30 @@ internal sealed class InlineLayoutEngine
         float availWidth = solvedAvailWidth > 0f ? solvedAvailWidth : context.AvailableWidth; // safety: degenerate float state
         float lineY = context.CurrentY;
         float totalHeight = 0f;
+
+        // A single baseline word needs neither a pending line nor an iterator.
+        // It has no break opportunity even if it overflows the available width.
+        if (inlineChildren is IReadOnlyList<BoxNode> runs && runs is [InlineBox { Text: { } value, VerticalAlign: "baseline", LinkHref: null } single]
+            && IsSingleWord(single))
+        {
+            string word = single.TextTransform == "uppercase" ? value.ToUpperInvariant() : value;
+            float width = MeasureWord(single, word);
+            float offset = context.TextAlign switch
+            {
+                "right" => availWidth - width,
+                "center" => (availWidth - width) / 2f,
+                _ => 0f
+            };
+            float height = SingleLineHeight(single, metrics);
+            float glyphHeight = metrics.GetLineHeight(single.FontFamily, single.FontSize);
+            float y = height == 0f ? lineY - glyphHeight / 2f : lineY;
+            output.Add(new PositionedElement
+            {
+                Source = single, RenderedText = word, PageIndex = pageIndex,
+                Position = new Rect(startX + offset, y, width, glyphHeight)
+            });
+            return height;
+        }
 
         // A word token: the text to render, its measured width, and the box it belongs to.
         // Height > 0 marks a sized token (data-mr-field placeholder): it takes

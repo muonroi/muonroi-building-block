@@ -46,29 +46,21 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             return WritePdfInternal(pageList, options, destination, ct);
         }
 
-        byte[] pdfBytes = BuildPdf(pageList, options, ct);
-        await destination.WriteAsync(pdfBytes, 0, pdfBytes.Length, ct).ConfigureAwait(false);
-        return pdfBytes.Length;
+        using var buffer = new MemoryStream(16 * 1024);
+        WritePdfInternal(pageList, options, buffer, ct);
+        if (options.Signature is not null)
+        {
+            byte[] signed = PdfDigitalSigner.SignInPlace(buffer.ToArray(), options.Signature);
+            await destination.WriteAsync(signed, 0, signed.Length, ct).ConfigureAwait(false);
+            return signed.Length;
+        }
+
+        int length = checked((int)buffer.Length);
+        await destination.WriteAsync(buffer.GetBuffer(), 0, length, ct).ConfigureAwait(false);
+        return length;
     }
 
     private static readonly byte[] FixedFileIdBytes = new byte[16]; // 16 zero bytes matching FixedTrailerId
-
-    // ── top-level builder ─────────────────────────────────────────────────────
-
-    private static byte[] BuildPdf(
-        PositionedPageList pageList,
-        PdfRenderOptions options,
-        CancellationToken ct)
-    {
-        using var ms = new MemoryStream(16 * 1024);
-        WritePdfInternal(pageList, options, ms, ct);
-        byte[] pdfBytes = ms.ToArray();
-        if (options.Signature is not null)
-        {
-            pdfBytes = PdfDigitalSigner.SignInPlace(pdfBytes, options.Signature);
-        }
-        return pdfBytes;
-    }
 
     private static long WritePdfInternal(
         PositionedPageList pageList,
@@ -194,6 +186,21 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             w.WriteRawLine($" ] /Count {pageCount} >>");
         });
 
+        // Build family → resourceName map for fast lookup
+        var familyToResName = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach ((string rn, _, EmbeddedFontInfo fi) in fontResources)
+            familyToResName[fi.Family] = rn;
+
+        // Build src → resourceName map for images
+        var srcToResName = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach ((string rn, _, string src) in imageResources)
+            srcToResName[src] = rn;
+
+        // Reuse scratch storage within one document. Drop oversized buffers before
+        // starting another page so a single dense page cannot pin its capacity.
+        var content = new StringBuilder(4096);
+        using var compressed = new MemoryStream(4096);
+
         // Per-page objects
         for (int i = 0; i < pageCount; i++)
         {
@@ -295,18 +302,27 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 .Select(_ => store.ReserveId())
                 .ToArray();
 
-            StringBuilder rawContent = BuildContentStream(
+            if (content.Capacity > 32 * 1024)
+                content = new StringBuilder(4096);
+            else
+                content.Clear();
+            compressed.SetLength(0);
+            if (compressed.Capacity > 64 * 1024)
+                compressed.Capacity = 4096;
+
+            BuildContentStream(
+                content,
                 page,
                 i,
                 layoutHeightPt,
-                fontResources,
-                imageResources,
+                familyToResName,
+                srcToResName,
                 cpToNewGidMap,
                 gradientResNames,
                 radialEllipseCms,
                 extGStateByKey,
                 structTree);
-            byte[] compressedContent = CompressPage(rawContent, zoom);
+            byte[] compressedContent = CompressPage(content, zoom, compressed);
             byte[] contentPayload = encryptor is not null
                 ? encryptor.EncryptData(compressedContent, contentObjIds[i])
                 : compressedContent;
@@ -634,6 +650,9 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             });
         }
 
+        // Buffered mode always uses the private, growable stream created in WriteAsync.
+        if (effectiveMode == PdfWriterMode.Buffered && destination is MemoryStream buffer)
+            store.ReserveBufferedCapacity(buffer);
         return store.FinalizeToStream(destination, catalogId, infoId, encryptObjId, pdfVersion);
     }
 
@@ -1386,12 +1405,13 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         sb.Append(m.F.ToString("F4", CultureInfo.InvariantCulture)); sb.AppendLine(" cm");
     }
 
-    private static StringBuilder BuildContentStream(
+    private static void BuildContentStream(
+        StringBuilder sb,
         PositionedPage page,
         int pageIndex,
         float pageHeightPt,
-        List<(string ResourceName, FontObjectIds Ids, EmbeddedFontInfo Info)> fontResources,
-        List<(string ResourceName, int ObjectId, string Src)> imageResources,
+        Dictionary<string, string> familyToResName,
+        Dictionary<string, string> srcToResName,
         Dictionary<string, Dictionary<int, ushort>> cpToNewGidMap,
         Dictionary<PositionedElement, string> gradientResNames,
         Dictionary<PositionedElement, string> radialEllipseCms,
@@ -1404,16 +1424,6 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             int key = (int)MathF.Round(Math.Clamp(alpha, 0f, 1f) * 1000f);
             return extGStateByKey.TryGetValue(key, out string? rn) ? rn : null;
         }
-        // Build family → resourceName map for fast lookup
-        var familyToResName = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach ((string rn, _, EmbeddedFontInfo fi) in fontResources)
-            familyToResName[fi.Family] = rn;
-
-        // Build src → resourceName map for images
-        var srcToResName = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach ((string rn, _, string src) in imageResources)
-            srcToResName[src] = rn;
-
         // Phase 15: resolve each transform group's pivot (PDF coords, y-up) from its origin block's
         // rect (the element whose Source has HasTransform=true). Descendant elements share the same
         // TransformGroup reference so the block + its text transform as one rigid group.
@@ -1428,7 +1438,6 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             }
         }
 
-        var sb = new StringBuilder(4096);
         sb.AppendLine("BT");
 
         // Returns the pivot-composed PDF affine matrix for an element that belongs to a transform
@@ -2092,8 +2101,6 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         }
 
         sb.AppendLine("ET");
-
-        return sb;
     }
 
     // ── helper: FlateDecode compression ───────────────────────────────────────
@@ -2450,11 +2457,10 @@ internal sealed class OwnedPdfWriter : IPdfWriter
     // ── helper: page dimensions ───────────────────────────────────────────────
 
     // Scales a whole page content stream: q zoom 0 0 zoom 0 0 cm ... Q.
-    private static byte[] CompressPage(StringBuilder content, float zoom)
+    private static byte[] CompressPage(StringBuilder content, float zoom, MemoryStream output)
     {
         // Feed the compressor directly, without allocating a full-page string,
         // ASCII array or scaled copy. Normalize line endings across chunk boundaries.
-        using var output = new MemoryStream(4096);
         using (var zlib = new ZLibStream(output, CompressionLevel.Optimal, leaveOpen: true))
         {
             bool scale = !PageZoom.IsIdentity(zoom);

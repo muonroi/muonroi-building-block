@@ -18,9 +18,9 @@ def main(assembly):
     for pages in (30, 1000, 1001):
         result = measure(assembly, pages, 1000)
         print(json.dumps(result), flush=True)
-        # Total managed allocation, not RSS. The baseline used 151 MB per 1,000 pages.
-        if pages == 1000 and not 0 < result["managedBytes"] <= 110_000_000:
-            raise ValueError("1,000-page render exceeded the 110 MB allocation budget")
+        # Total managed allocation, not RSS. The preceding release used 88 MB per 1,000 pages.
+        if pages == 1000 and not 0 < result["managedBytes"] <= 72_000_000:
+            raise ValueError("1,000-page render exceeded the 72 MB allocation budget")
 
     with patch.dict(os.environ, {
         "PdfConfigs__Limits__MaxPages": "3000",

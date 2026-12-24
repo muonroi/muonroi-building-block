@@ -124,19 +124,18 @@ internal sealed class TableLayoutEngine
                 float cellWidth = CellWidth(cell.ColumnIndex, cell.Colspan, colWidths, borderSpacing);
                 float cellY = rowY[r];
 
-                var cellOut = LayoutCell(cell, cellX, cellY, cellWidth, cellHeight, context, pageIndex, positionedTable);
-                output.AddRange(cellOut);
+                int start = output.Count;
+                LayoutCell(cell, cellX, cellY, cellWidth, cellHeight, context, pageIndex, output, positionedTable);
 
+                // Only repeated rows need another list of references to the cell's output.
                 if (headerElements is not null && r < headerRowCount)
-                {
-                    headerElements.AddRange(cellOut);
-                }
+                    for (int k = start; k < output.Count; k++) headerElements.Add(output[k]);
 
                 if (RowAttr(rowBoxes[r], "data-mr-repeat-group") is not null)
                 {
                     if (!repeatRowElements.TryGetValue(r, out List<PositionedElement>? rowEls))
                         repeatRowElements[r] = rowEls = new List<PositionedElement>();
-                    rowEls.AddRange(cellOut);
+                    for (int k = start; k < output.Count; k++) rowEls.Add(output[k]);
                 }
             }
         }
@@ -164,7 +163,7 @@ internal sealed class TableLayoutEngine
             float x = !float.IsNaN(left) ? tableX + left
                 : !float.IsNaN(right) ? tableX + usedWidth - right - width : tableX;
             float y = (float.IsNaN(top) ? rowY[row] : startY + top) + cell.MarginTop;
-            output.AddRange(LayoutCell(cell, x, y, width, null, context, pageIndex));
+            LayoutCell(cell, x, y, width, null, context, pageIndex, output);
         }
 
         if (headerElements is { Count: > 0 } && headerRowCount < rows.Count)
@@ -206,8 +205,8 @@ internal sealed class TableLayoutEngine
         }
     }
 
-    private List<PositionedElement> LayoutCell(TableCellBox cell, float cellX, float cellY,
-        float cellWidth, float? rowHeight, LayoutContext context, int pageIndex, Rect? positionedTable = null)
+    private void LayoutCell(TableCellBox cell, float cellX, float cellY,
+        float cellWidth, float? rowHeight, LayoutContext context, int pageIndex, List<PositionedElement> output, Rect? positionedTable = null)
     {
         // Row sizing includes the cell's declared height. Alignment needs the
         // natural height of the content inside that row.
@@ -229,25 +228,21 @@ internal sealed class TableLayoutEngine
         // A static cell does not intercept absolute descendants of a positioned table.
         if (positionedTable.HasValue && cell.Position is not ("relative" or "absolute"))
             cellCtx.ContainingBlockRect = positionedTable;
-        var cellOut = new List<PositionedElement>
+        output.Add(new PositionedElement
         {
-            new PositionedElement
-            {
-                Position = new Rect(cellX, cellY, cellWidth, cellHeight),
-                Source = cell,
-                PageIndex = pageIndex
-            }
-        };
+            Position = new Rect(cellX, cellY, cellWidth, cellHeight),
+            Source = cell,
+            PageIndex = pageIndex
+        });
         var savedWidthRaw = cell.WidthRaw;
         float savedWidth = cell.Width;
         cell.Width = cellWidth;
         cell.WidthRaw = null;
-        _blockEngine.Layout(cell, cellCtx, cellOut, pageIndex);
+        _blockEngine.Layout(cell, cellCtx, output, pageIndex);
         // Restore the author width: a nested table is laid out again on every measuring
         // pass of its ancestors and must size its columns from CSS, not the last pass.
         cell.WidthRaw = savedWidthRaw;
         cell.Width = savedWidth;
-        return cellOut;
     }
 
     private static string? RowAttr(TableRowBox row, string name) =>
@@ -323,6 +318,16 @@ internal sealed class TableLayoutEngine
     // cellOriginX is 0 for measurement passes (X doesn't affect height calculation).
     private float MeasureCell(TableCellBox cell, float cellWidth, LayoutContext ctx, bool naturalHeight = false)
     {
+        if (cell.Children is [InlineBox run] && InlineLayoutEngine.IsSingleWord(run))
+        {
+            // Match BlockLayoutEngine's continuous-coordinate arithmetic, including
+            // rounding far down the document. Only the measuring pass skips emission.
+            float y = ctx.CurrentY + cell.PaddingTop + cell.BorderTop;
+            float line = InlineLayoutEngine.SingleLineHeight(run, ctx.TextMetrics);
+            float height = !naturalHeight && cell.Height > 0f ? cell.Height : (y + line) - y;
+            return height + cell.PaddingTop + cell.PaddingBottom + cell.BorderTop + cell.BorderBottom;
+        }
+
         var mc = CellContext(ctx, cellWidth, ctx.CurrentY, cell: cell, cellOriginX: 0f);
         // G23b: prevent double-application of WidthRaw % inside BlockLayoutEngine.
         // Column solver has already resolved cell.Width from WidthRaw; clear WidthRaw

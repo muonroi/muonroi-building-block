@@ -12,31 +12,37 @@ internal sealed class TrueTypeFontCollection
     internal sealed class StyleFamily
     {
         public string Name { get; }
-        public TrueTypeFontFace? Regular { get; set; }
-        public TrueTypeFontFace? Bold { get; set; }
-        public TrueTypeFontFace? Italic { get; set; }
-        public TrueTypeFontFace? BoldItalic { get; set; }
+        private Lazy<TrueTypeFontFace?>? _regular, _bold, _italic, _boldItalic;
 
         public StyleFamily(string name) => Name = name;
 
-        public void SetVariant(TrueTypeFontFace face, bool bold, bool italic)
+        public void SetVariant(Lazy<TrueTypeFontFace?> face, bool bold, bool italic)
         {
             switch (bold, italic)
             {
-                case (false, false): Regular ??= face; break;
-                case (true, false):  Bold ??= face; break;
-                case (false, true):  Italic ??= face; break;
-                case (true, true):   BoldItalic ??= face; break;
+                case (false, false): _regular ??= face; break;
+                case (true, false):  _bold ??= face; break;
+                case (false, true):  _italic ??= face; break;
+                case (true, true):   _boldItalic ??= face; break;
             }
         }
 
         public TrueTypeFontFace? Resolve(bool bold, bool italic) => (bold, italic) switch
         {
-            (true, true)   => BoldItalic ?? Bold ?? Italic ?? Regular,
-            (true, false)  => Bold ?? Regular ?? BoldItalic ?? Italic,
-            (false, true)  => Italic ?? Regular ?? BoldItalic ?? Bold,
-            (false, false) => Regular ?? Bold ?? Italic ?? BoldItalic,
+            (true, true)   => _boldItalic?.Value ?? _bold?.Value ?? _italic?.Value ?? _regular?.Value,
+            (true, false)  => _bold?.Value ?? _regular?.Value ?? _boldItalic?.Value ?? _italic?.Value,
+            (false, true)  => _italic?.Value ?? _regular?.Value ?? _boldItalic?.Value ?? _bold?.Value,
+            (false, false) => _regular?.Value ?? _bold?.Value ?? _italic?.Value ?? _boldItalic?.Value,
         };
+
+        // Binding a resolved face must not materialize the other three styles.
+        public (bool Bold, bool Italic) StyleOf(TrueTypeFontFace face)
+        {
+            if (_boldItalic is { IsValueCreated: true } && _boldItalic.Value == face)
+                return (true, true);
+            return (_bold is { IsValueCreated: true } && _bold.Value == face,
+                    _italic is { IsValueCreated: true } && _italic.Value == face);
+        }
     }
 
     internal StyleFamily? Add(ReadOnlyMemory<byte> fontBytes, string? explicitFamily = null, bool? explicitBold = null, bool? explicitItalic = null)
@@ -55,13 +61,14 @@ internal sealed class TrueTypeFontCollection
 
         string primaryName = !string.IsNullOrEmpty(explicitFamily) ? explicitFamily : face.FamilyName;
         StyleFamily family = GetOrCreate(primaryName);
-        family.SetVariant(face, bold, italic);
+        var resolved = new Lazy<TrueTypeFontFace?>(face);
+        family.SetVariant(resolved, bold, italic);
 
         if (!string.IsNullOrEmpty(face.FamilyName) &&
             !string.Equals(face.FamilyName, primaryName, StringComparison.OrdinalIgnoreCase))
         {
             StyleFamily internalFamily = GetOrCreate(face.FamilyName);
-            internalFamily.SetVariant(face, bold, italic);
+            internalFamily.SetVariant(resolved, bold, italic);
         }
 
         return family;
@@ -76,7 +83,7 @@ internal sealed class TrueTypeFontCollection
     internal bool TryGet(string familyName, [NotNullWhen(true)] out StyleFamily? family) =>
         _families.TryGetValue(familyName, out family);
 
-    private StyleFamily GetOrCreate(string name)
+    internal StyleFamily GetOrCreate(string name)
     {
         if (!_families.TryGetValue(name, out StyleFamily? family))
         {

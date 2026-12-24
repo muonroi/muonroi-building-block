@@ -14,8 +14,7 @@ internal static class NativeFontBinding
             var face = family.Resolve(run.Bold, run.Italic);
             if (face is null) continue;
 
-            bool bold = face == family.Bold || face == family.BoldItalic;
-            bool italic = face == family.Italic || face == family.BoldItalic;
+            var (bold, italic) = family.StyleOf(face);
             string suffix = (bold, italic) switch
             {
                 (true, true) => "BoldItalic",

@@ -30,7 +30,8 @@ internal sealed class PaginationEngine
         RenderedRunningContent? running,
         IReadOnlyList<TableHeaderRepeatGroup>? tableHeaders = null,
         IReadOnlyList<RepeatRowBand>? repeatRows = null,
-        int pageNumberOffset = 0)
+        int pageNumberOffset = 0,
+        bool ownsElements = false)
     {
         var result = new PositionedPageList();
 
@@ -40,8 +41,11 @@ internal sealed class PaginationEngine
         }
         else
         {
+            // Repeat bands retain the original positions for subsequent pages.
+            // Otherwise layout can transfer ownership of its temporary elements.
+            bool reuse = ownsElements && tableHeaders is not { Count: > 0 } && repeatRows is not { Count: > 0 };
             PaginateBody(elements, pageBodyHeight, pageTopMarginPt, pageWidth, result,
-                tableHeaders, repeatRows);
+                tableHeaders, repeatRows, reuse);
         }
 
         CollectLinkAnnotations(result);
@@ -58,7 +62,8 @@ internal sealed class PaginationEngine
         float pageWidth,
         PositionedPageList result,
         IReadOnlyList<TableHeaderRepeatGroup>? tableHeaders,
-        IReadOnlyList<RepeatRowBand>? repeatRows)
+        IReadOnlyList<RepeatRowBand>? repeatRows,
+        bool reuse)
     {
         _ = pageWidth;
 
@@ -248,16 +253,13 @@ internal sealed class PaginationEngine
             // Translate from continuous Y to page-local Y (body starts at the effective top margin).
             float localY = el.Position.Y - pageBodyStart + activeHeaderShiftY + pageTopMarginPt;
 
-            var placedElement = new PositionedElement
-            {
-                Position = new Rect(el.Position.X, localY, el.Position.Width, el.Position.Height),
-                Source = el.Source,
-                RenderedText = el.RenderedText,
-                PageIndex = pageIndex
-            };
+            float continuousY = el.Position.Y;
+            var placedElement = reuse ? el : new PositionedElement { Source = src, RenderedText = el.RenderedText };
+            placedElement.Position = new Rect(el.Position.X, localY, el.Position.Width, el.Position.Height);
+            placedElement.PageIndex = pageIndex;
             currentPage.Elements.Add(placedElement);
-            placed.Add((placedElement, el.Position.Y));
-            TrackBand(src, el.Position.Y, ref bandStartY, ref bandBreakAfterAvoid, bands);
+            placed.Add((placedElement, continuousY));
+            TrackBand(src, continuousY, ref bandStartY, ref bandBreakAfterAvoid, bands);
         }
     }
 

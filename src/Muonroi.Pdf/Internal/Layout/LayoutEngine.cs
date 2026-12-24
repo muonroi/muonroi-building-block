@@ -64,7 +64,7 @@ internal sealed class LayoutEngine
         int? totalPagesOverride = null)
     {
         TrueTypeTextMetrics? realMetrics = null;
-        IReadOnlyDictionary<string, ReadOnlyMemory<byte>> fontBytesMap = new Dictionary<string, ReadOnlyMemory<byte>>();
+        IReadOnlyDictionary<string, Lazy<ReadOnlyMemory<byte>>> fontBytesMap = new Dictionary<string, Lazy<ReadOnlyMemory<byte>>>();
         TrueTypeFontCollection? fontCollection = null;
 
         if (fontResolver != null)
@@ -148,10 +148,8 @@ internal sealed class LayoutEngine
             }
             else
             {
-                foreach (KeyValuePair<string, ReadOnlyMemory<byte>> kvp in fontBytesMap)
+                foreach (var (family, bytes) in fontBytesMap)
                 {
-                    string family = kvp.Key;
-
                     FontFaceDeclaration? decl = doc.FontFaces.FirstOrDefault(f => f.Family == family);
 
                     if (decl != null)
@@ -160,7 +158,7 @@ internal sealed class LayoutEngine
                         // collects under this same name since InlineBox.FontFamily = CSS family.
                         IReadOnlySet<int> codepoints = usedCodepoints.TryGetValue(family, out IReadOnlySet<int>? cp) ? cp : new HashSet<int>();
                         var subsetter = new TrueTypeFontSubsetter();
-                        FontSubsetResult subsetResult = subsetter.Subset(kvp.Value, codepoints);
+                        FontSubsetResult subsetResult = subsetter.Subset(bytes.Value, codepoints);
 
                         embeddedFonts.Add(new EmbeddedFontInfo(
                             decl.Family, decl.Weight, decl.Style,
@@ -186,7 +184,7 @@ internal sealed class LayoutEngine
                                     continue; // alias not referenced by any inline box
 
                                 var aliasSubsetter = new TrueTypeFontSubsetter();
-                                FontSubsetResult aliasSubset = aliasSubsetter.Subset(kvp.Value, aliasCp);
+                                FontSubsetResult aliasSubset = aliasSubsetter.Subset(bytes.Value, aliasCp);
 
                                 embeddedFonts.Add(new EmbeddedFontInfo(
                                     alias, decl.Weight, decl.Style,
@@ -225,7 +223,7 @@ internal sealed class LayoutEngine
                             }
 
                             var subsetter = new TrueTypeFontSubsetter();
-                            FontSubsetResult subsetResult = subsetter.Subset(kvp.Value, aliasCodepoints);
+                            FontSubsetResult subsetResult = subsetter.Subset(bytes.Value, aliasCodepoints);
 
                             embeddedFonts.Add(new EmbeddedFontInfo(
                                 alias,
@@ -360,7 +358,8 @@ internal sealed class LayoutEngine
             rc,
             context.TableHeaders,
             context.RepeatRows,
-            pageNumberOffset);
+            pageNumberOffset,
+            ownsElements: true);
     }
 
     // Phase 13: lay out each header/footer column fragment with the SAME text metrics as the body,

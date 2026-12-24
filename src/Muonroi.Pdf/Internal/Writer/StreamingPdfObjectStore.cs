@@ -39,8 +39,17 @@ internal sealed class PdfObjectBodyWriter
     /// <summary>Writes Latin-1 encoded PDF syntax tokens without a trailing newline.</summary>
     public void WriteRaw(string text)
     {
-        byte[] bytes = Encoding.Latin1.GetBytes(text);
-        _ms.Write(bytes, 0, bytes.Length);
+        // Most object syntax consists of short dictionary fragments.
+        if (text.Length <= 256)
+        {
+            Span<byte> bytes = stackalloc byte[256];
+            int length = Encoding.Latin1.GetBytes(text, bytes);
+            _ms.Write(bytes[..length]);
+        }
+        else
+        {
+            _ms.Write(Encoding.Latin1.GetBytes(text));
+        }
     }
 
     /// <summary>Writes Latin-1 encoded PDF syntax tokens followed by LF (<c>\n</c>).</summary>
@@ -145,6 +154,17 @@ internal sealed class StreamingPdfObjectStore : IPdfObjectStore
 
     /// <summary>Configured writer mode.</summary>
     public PdfWriterMode Mode => _mode;
+
+    // Reserve room for buffered payloads plus object and cross-reference framing.
+    // Only the owner of a growable destination can opt into this.
+    internal void ReserveBufferedCapacity(MemoryStream buffer)
+    {
+        if (_mode != PdfWriterMode.Buffered || _bufferedObjects is null) return;
+        long estimate = 512L + _bufferedObjects.Count * 48L;
+        foreach (var obj in _bufferedObjects) estimate += obj.Data.Length;
+        if (estimate > buffer.Capacity && estimate <= Array.MaxLength)
+            buffer.Capacity = (int)estimate;
+    }
 
     /// <inheritdoc />
     public int ReserveId() => _nextId++;
@@ -590,9 +610,12 @@ internal sealed class StreamingPdfObjectStore : IPdfObjectStore
 
     private static long WriteAscii(Stream destination, string text)
     {
-        byte[] bytes = Encoding.ASCII.GetBytes(text);
-        destination.Write(bytes, 0, bytes.Length);
-        return bytes.Length;
+        if (text.Length > 256)
+            return WriteSpan(destination, Encoding.ASCII.GetBytes(text));
+
+        Span<byte> bytes = stackalloc byte[256];
+        int length = Encoding.ASCII.GetBytes(text, bytes);
+        return WriteSpan(destination, bytes[..length]);
     }
 
     private static long WriteSpan(Stream destination, ReadOnlySpan<byte> data)

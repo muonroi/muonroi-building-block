@@ -4,7 +4,7 @@ Use the final printed document as the acceptance criterion. A reference renderer
 
 ## Batch printing and configurable pagination
 
-The [qualification report](../../benchmarks/Muonroi.Pdf.Benchmarks/QUALIFICATION.md) covers 99,920 independently verified files, the sustained run, and one PDF containing up to 15,000 verified pages. The [follow-up comparison](../../benchmarks/Muonroi.Pdf.Benchmarks/footprint-results.csv) reduced median peak memory from 727 to 355 MiB at 10,000 pages. The reference still uses less memory on the smaller forms through 5,000 pages. See [application settings](README.md#page-limits-for-large-documents) for separate page, element, byte and duration budgets. Keep peak memory and real production replay open until measured on representative inputs.
+The [qualification report](../../benchmarks/Muonroi.Pdf.Benchmarks/QUALIFICATION.md) covers 99,920 independently verified files, the sustained run and single documents of up to 15,000 verified pages. In the [latest comparison](../../benchmarks/Muonroi.Pdf.Benchmarks/peak-results.csv), median peak memory at 5,000 pages fell from 235.42 to 199.25 MiB. DinkToPdf used 221.72 MiB. Remaining gaps include peak memory at 300 and 1,000 pages and [automatically paginated tables](../../benchmarks/Muonroi.Pdf.Benchmarks/flow-table-results.csv). Track table p95 and replay representative production inputs. See [application settings](README.md#page-limits-for-large-documents) for separate page, element, byte and duration budgets.
 
 ## Current evidence
 
