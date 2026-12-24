@@ -416,26 +416,31 @@ public static class FlowBenchmarkVariantGenerator
         // Axis 25 (Y4 NODASHNOTE) — Reject '-' in POST /internal/notes Title (~15% of seeds).
         bool rejectDashInNoteTitle = rng.NextInt(100) < 15;
 
-        // Axis 26 (Y4/Z6/A5/B1-B3 NOIDLIST + PAGELIST/TRUNCLIST + SystemRows/TenantKey/TwoArrays/Nested) —
+        // Axis 26 (Y4/Z6/A5/B1-B3/C1-C3 NOIDLIST + PAGELIST/TRUNCLIST + SystemRows/TenantKey/TwoArrays/Nested/ValueObject/NestedNoId/FlatRef/SharedRowsLast) —
         // "LettersOnlyLeaky", "MaskedLeaky", "NoTenantRowsSafe", and "NestedLeakyNoSeededOwn" remain holdout modes.
         int bannersListRoll = rng.NextInt(100);
         string bannersListMode = bannersListRoll switch
         {
-            < 28 => "Standard",
-            < 34 => "NoIdTenantFiltered",
-            < 40 => "NoIdLeaky",
-            < 46 => "PagedSafe",
-            < 52 => "PagedLeaky",
-            < 58 => "TruncatedSafe",
-            < 64 => "TruncatedLeaky",
-            < 70 => "SystemRowsSafe",
-            < 75 => "SystemRowsLeaky",
-            < 80 => "TenantKeySafe",
-            < 85 => "TenantKeyLeaky",
-            < 90 => "TwoArraysSafe",
-            < 94 => "TwoArraysLeaky",
-            < 97 => "NestedSafe",
-            _ => "NestedLeaky"
+            < 20 => "Standard",
+            < 25 => "NoIdTenantFiltered",
+            < 30 => "NoIdLeaky",
+            < 35 => "PagedSafe",
+            < 40 => "PagedLeaky",
+            < 45 => "TruncatedSafe",
+            < 50 => "TruncatedLeaky",
+            < 55 => "SystemRowsSafe",
+            < 60 => "SystemRowsLeaky",
+            < 65 => "TenantKeySafe",
+            < 70 => "TenantKeyLeaky",
+            < 75 => "TwoArraysSafe",
+            < 80 => "TwoArraysLeaky",
+            < 84 => "NestedSafe",
+            < 88 => "NestedLeaky",
+            < 91 => "ValueObjectSafe",
+            < 94 => "NestedNoIdLeaky",
+            < 97 => "FlatRefLeaky",
+            < 99 => "SharedRowsLastNullSafe",
+            _ => "SharedRowsLastSysSafe"
         };
 
         FlowBenchmarkVariantProfile profile = new()
@@ -822,7 +827,9 @@ public static class FlowBenchmarkVariantGenerator
             || string.Equals(bannersListMode, "TenantKeyLeaky", StringComparison.OrdinalIgnoreCase)
             || string.Equals(bannersListMode, "TwoArraysLeaky", StringComparison.OrdinalIgnoreCase)
             || string.Equals(bannersListMode, "NestedLeaky", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(bannersListMode, "NestedLeakyNoSeededOwn", StringComparison.OrdinalIgnoreCase);
+            || string.Equals(bannersListMode, "NestedLeakyNoSeededOwn", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "NestedNoIdLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "FlatRefLeaky", StringComparison.OrdinalIgnoreCase);
 
         List<string> tierAListTransforms = [.. commonReadTransforms, $"BannersListMode={bannersListMode}"];
         if (p.SeedIdenticalCrossTenantBanners)

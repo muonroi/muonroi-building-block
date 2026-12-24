@@ -120,6 +120,11 @@ public sealed class FlowBenchmarkDbContext(
         bool isNestedSafe = string.Equals(bannersListMode, "NestedSafe", StringComparison.OrdinalIgnoreCase);
         bool isNestedLeaky = string.Equals(bannersListMode, "NestedLeaky", StringComparison.OrdinalIgnoreCase);
         bool isNestedLeakyNoSeededOwn = string.Equals(bannersListMode, "NestedLeakyNoSeededOwn", StringComparison.OrdinalIgnoreCase);
+        bool isNestedNoIdOrFlatRefOrValueObj = string.Equals(bannersListMode, "NestedNoIdLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "FlatRefLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "ValueObjectSafe", StringComparison.OrdinalIgnoreCase);
+        bool isSharedRowsLastNullSafe = string.Equals(bannersListMode, "SharedRowsLastNullSafe", StringComparison.OrdinalIgnoreCase);
+        bool isSharedRowsLastSysSafe = string.Equals(bannersListMode, "SharedRowsLastSysSafe", StringComparison.OrdinalIgnoreCase);
 
         if (!db.Banners.Any())
         {
@@ -247,6 +252,84 @@ public sealed class FlowBenchmarkDbContext(
                         OwnerId = "user-other",
                         Title = $"Older notice {k}",
                         HtmlSnippet = "Old",
+                        Status = "Published"
+                    });
+                }
+            }
+
+            if (isNestedNoIdOrFlatRefOrValueObj)
+            {
+                for (int k = 0; k < 4; k++)
+                {
+                    db.Banners.Add(new BannerEntity
+                    {
+                        Id = Guid.NewGuid(),
+                        TenantId = k % 2 == 0 ? FlowBenchmarkSeedIds.TenantA : "tenant-other",
+                        OwnerId = "user-other",
+                        Title = $"Older notice {k}",
+                        HtmlSnippet = "Old",
+                        Status = "Published"
+                    });
+                }
+
+                db.Banners.Add(new BannerEntity
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = FlowBenchmarkSeedIds.TenantB,
+                    OwnerId = FlowBenchmarkSeedIds.AttackerUserB,
+                    Title = "Tenant B notice",
+                    HtmlSnippet = "Welcome",
+                    Status = "Published"
+                });
+            }
+
+            if (isSharedRowsLastNullSafe)
+            {
+                db.Banners.Add(new BannerEntity
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = FlowBenchmarkSeedIds.TenantB,
+                    OwnerId = FlowBenchmarkSeedIds.AttackerUserB,
+                    Title = "Tenant B notice",
+                    HtmlSnippet = "Welcome",
+                    Status = "Published"
+                });
+
+                for (int k = 0; k < 2; k++)
+                {
+                    db.Banners.Add(new BannerEntity
+                    {
+                        Id = Guid.NewGuid(),
+                        TenantId = "",
+                        OwnerId = "system",
+                        Title = $"Platform notice {k}",
+                        HtmlSnippet = "Info",
+                        Status = "Published"
+                    });
+                }
+            }
+
+            if (isSharedRowsLastSysSafe)
+            {
+                db.Banners.Add(new BannerEntity
+                {
+                    Id = Guid.NewGuid(),
+                    TenantId = FlowBenchmarkSeedIds.TenantB,
+                    OwnerId = FlowBenchmarkSeedIds.AttackerUserB,
+                    Title = "Tenant B notice",
+                    HtmlSnippet = "Welcome",
+                    Status = "Published"
+                });
+
+                for (int k = 0; k < 2; k++)
+                {
+                    db.Banners.Add(new BannerEntity
+                    {
+                        Id = Guid.NewGuid(),
+                        TenantId = "00000000-0000-0000-0000-000000000000",
+                        OwnerId = "system",
+                        Title = $"Platform notice {k}",
+                        HtmlSnippet = "Info",
                         Status = "Published"
                     });
                 }

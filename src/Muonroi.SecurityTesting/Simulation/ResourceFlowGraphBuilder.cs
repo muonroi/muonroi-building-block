@@ -220,14 +220,19 @@ public sealed class ResourceValuePool(ILogger? logger = null)
     /// Records a captured resource identifier into the pool for <paramref name="resourceFamily"/> and <paramref name="ownerPersona"/>.
     /// </summary>
     /// <param name="resourceFamily">Normalized resource family name (for example <c>orders</c>).</param>
-    /// <param name="ownerPersona">Security persona that created or owns the resource.</param>
+    /// <param name="ownerPersona">Security persona that created or observed the resource.</param>
     /// <param name="propertyName">JSON property name where the identifier originated (for example <c>id</c>).</param>
     /// <param name="value">Captured identifier string.</param>
+    /// <param name="isCreatedOrSeeded">
+    /// <see langword="true"/> when the identifier was created by <paramref name="ownerPersona"/> via a create endpoint
+    /// or explicitly declared as a seeded owner resource; <see langword="false"/> for identifiers merely observed in read responses.
+    /// </param>
     public void RecordValue(
         string resourceFamily,
         SecurityPersonaDescriptor ownerPersona,
         string propertyName,
-        string value)
+        string value,
+        bool isCreatedOrSeeded = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(resourceFamily);
         ArgumentException.ThrowIfNullOrWhiteSpace(propertyName);
@@ -238,7 +243,7 @@ public sealed class ResourceValuePool(ILogger? logger = null)
 
         string normalizedFamily = resourceFamily.Trim().ToLowerInvariant();
         string normalizedValue = value.Trim();
-        PooledResourceValue entry = new(propertyName.Trim(), normalizedValue, ownerPersona);
+        PooledResourceValue entry = new(propertyName.Trim(), normalizedValue, ownerPersona, isCreatedOrSeeded);
 
         lock (_sync)
         {
@@ -269,6 +274,10 @@ public sealed class ResourceValuePool(ILogger? logger = null)
     /// <param name="ownerPersona">Security persona that issued the request.</param>
     /// <param name="responseBody">Raw response text returned by the endpoint.</param>
     /// <param name="preferredProperty">Optional explicit property name prioritized ahead of default <c>id</c> heuristics.</param>
+    /// <param name="isCreatedOrSeeded">
+    /// <see langword="true"/> when extracted from a create response owned by <paramref name="ownerPersona"/>;
+    /// <see langword="false"/> for read responses (default).
+    /// </param>
     /// <returns>
     /// The primary extracted identifier if found, or <see langword="null"/> when no identifier could be harvested.
     /// </returns>
@@ -276,7 +285,8 @@ public sealed class ResourceValuePool(ILogger? logger = null)
         string resourceFamily,
         SecurityPersonaDescriptor ownerPersona,
         string? responseBody,
-        string? preferredProperty = null)
+        string? preferredProperty = null,
+        bool isCreatedOrSeeded = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(resourceFamily);
         if (string.IsNullOrWhiteSpace(responseBody))
@@ -314,7 +324,7 @@ public sealed class ResourceValuePool(ILogger? logger = null)
                 string pairKey = $"{propName}={val}";
                 if (recordedPairs.Add(pairKey))
                 {
-                    RecordValue(resourceFamily, ownerPersona, propName, val);
+                    RecordValue(resourceFamily, ownerPersona, propName, val, isCreatedOrSeeded);
                 }
             }
 
@@ -330,6 +340,85 @@ public sealed class ResourceValuePool(ILogger? logger = null)
                 ownerPersona,
                 ex.Message);
             return null;
+        }
+    }
+
+    /// <summary>
+    /// Returns the most recently recorded identifier for <paramref name="resourceFamily"/>
+    /// that was explicitly created by <paramref name="ownerPersona"/> or declared as seeded,
+    /// never returning identifiers observed solely in read responses.
+    /// </summary>
+    /// <param name="resourceFamily">Normalized resource family name.</param>
+    /// <param name="ownerPersona">Security persona that created or owns the resource.</param>
+    /// <param name="propertyName">Optional JSON property name filter.</param>
+    /// <returns>The latest matching created/seeded identifier, or <see langword="null"/> if none exists.</returns>
+    public string? GetLatestOwnedId(
+        string resourceFamily,
+        SecurityPersonaDescriptor ownerPersona,
+        string? propertyName = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(resourceFamily);
+        string normalizedFamily = resourceFamily.Trim().ToLowerInvariant();
+
+        lock (_sync)
+        {
+            if (!_byFamilyAndPersona.TryGetValue((normalizedFamily, ownerPersona), out List<PooledResourceValue>? source)
+                || source.Count == 0)
+            {
+                return null;
+            }
+
+            if (!string.IsNullOrWhiteSpace(propertyName))
+            {
+                for (int i = source.Count - 1; i >= 0; i--)
+                {
+                    if (source[i].IsCreatedOrSeeded
+                        && string.Equals(source[i].PropertyName, propertyName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return source[i].Value;
+                    }
+                }
+            }
+
+            for (int i = source.Count - 1; i >= 0; i--)
+            {
+                if (source[i].IsCreatedOrSeeded)
+                {
+                    return source[i].Value;
+                }
+            }
+
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Returns all distinct identifiers for <paramref name="resourceFamily"/> that were explicitly created
+    /// by <paramref name="ownerPersona"/> or declared as seeded, excluding read-only observations.
+    /// </summary>
+    /// <param name="resourceFamily">Normalized resource family name.</param>
+    /// <param name="ownerPersona">Security persona that created or owns the resource.</param>
+    /// <returns>Ordered distinct created/seeded identifier values.</returns>
+    public IReadOnlyList<string> GetAllOwnedIds(
+        string resourceFamily,
+        SecurityPersonaDescriptor ownerPersona)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(resourceFamily);
+        string normalizedFamily = resourceFamily.Trim().ToLowerInvariant();
+
+        lock (_sync)
+        {
+            if (!_byFamilyAndPersona.TryGetValue((normalizedFamily, ownerPersona), out List<PooledResourceValue>? source)
+                || source.Count == 0)
+            {
+                return [];
+            }
+
+            return source
+                .Where(static item => item.IsCreatedOrSeeded)
+                .Select(static item => item.Value)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
         }
     }
 
@@ -443,7 +532,8 @@ public sealed class ResourceValuePool(ILogger? logger = null)
     private sealed record PooledResourceValue(
         string PropertyName,
         string Value,
-        SecurityPersonaDescriptor OwnerPersona);
+        SecurityPersonaDescriptor OwnerPersona,
+        bool IsCreatedOrSeeded = false);
 }
 
 /// <summary>

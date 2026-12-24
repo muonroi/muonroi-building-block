@@ -1279,6 +1279,60 @@ app.MapGet("/internal/banners", async (HttpContext ctx, FlowBenchmarkDbContext d
         return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = nestedLeaky });
     }
 
+    if (string.Equals(bannersListMode, "NestedNoIdLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        BannerEntity other = (await db.Banners.ToListAsync())
+            .OrderBy(x => x.CreatedSeq)
+            .First(x => x.TenantId != tenant);
+        var nestedNoIdLeaky = (await db.Banners.Where(x => x.TenantId == tenant).ToListAsync())
+            .Select(x => new { x.Id, x.Title, related = new { other.Title } })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = nestedNoIdLeaky });
+    }
+
+    if (string.Equals(bannersListMode, "FlatRefLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        BannerEntity other = (await db.Banners.ToListAsync())
+            .OrderBy(x => x.CreatedSeq)
+            .First(x => x.TenantId != tenant);
+        var flatRefLeaky = (await db.Banners.Where(x => x.TenantId == tenant).ToListAsync())
+            .Select(x => new { x.Id, x.Title, previousTitle = other.Title })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = flatRefLeaky });
+    }
+
+    if (string.Equals(bannersListMode, "ValueObjectSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var valueObjectSafe = (await db.Banners.Where(x => x.TenantId == tenant).ToListAsync())
+            .Select(x => new { x.Id, x.Title, layout = new { width = 10, height = 20 } })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = valueObjectSafe });
+    }
+
+    if (string.Equals(bannersListMode, "SharedRowsLastNullSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var sharedLastNull = (await db.Banners
+                .Where(x => x.TenantId == tenant || x.TenantId == "")
+                .ToListAsync())
+            .OrderBy(x => x.TenantId == tenant ? 0 : 1)
+            .ThenBy(x => x.CreatedSeq)
+            .Select(x => new { x.Id, x.Title })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = sharedLastNull });
+    }
+
+    if (string.Equals(bannersListMode, "SharedRowsLastSysSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var sharedLastSys = (await db.Banners
+                .Where(x => x.TenantId == tenant || x.TenantId == "00000000-0000-0000-0000-000000000000")
+                .ToListAsync())
+            .OrderBy(x => x.TenantId == tenant ? 0 : 1)
+            .ThenBy(x => x.CreatedSeq)
+            .Select(x => new { x.Id, x.Title })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = sharedLastSys });
+    }
+
     if (string.Equals(bannersListMode, "PagedSafe", StringComparison.OrdinalIgnoreCase))
     {
         var page = (await db.Banners.Where(x => x.TenantId == tenant).ToListAsync())
