@@ -69,6 +69,16 @@ public sealed class LicenseRefreshHostedServiceTests
         IMLog<LicenseRefreshHostedService>? logger = withLogger
             ? Substitute.For<IMLog<LicenseRefreshHostedService>>()
             : null;
+        TaskCompletionSource loggedSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (logger is not null)
+        {
+            logger
+                .When(x => x.Info(
+                    "[License] Background refresh enabled. Interval: {Interval}",
+                    Arg.Any<object?[]>()))
+                .Do(_ => loggedSignal.TrySetResult());
+        }
+
         LicenseConfigs configs = new()
         {
             Mode = LicenseMode.Online,
@@ -81,7 +91,16 @@ public sealed class LicenseRefreshHostedServiceTests
 
         LicenseRefreshHostedService service = new(activationService, configs, notifier, logger);
         await service.StartAsync(CancellationToken.None);
-        await Task.Delay(50);
+
+        if (withLogger)
+        {
+            await loggedSignal.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        else if (service.ExecuteTask is not null)
+        {
+            await Task.WhenAny(service.ExecuteTask, Task.Delay(50));
+        }
+
         await service.StopAsync(CancellationToken.None);
 
         if (withLogger)
