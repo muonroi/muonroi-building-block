@@ -959,6 +959,27 @@ public static class CrossTenantOwnershipResolver
         string tableLabel = ownerSnapshot.TableName ?? ownerSnapshot.EntityTypeName ?? "unknown";
 
         // =========================================================================
+        // Priority 0: Tier-3 physically isolated database-per-tenant proof (U2)
+        // Verified at runtime by FlowDataStateOracle: victim tenant DB != attacker tenant DB
+        // AND target row exists in victim tenant DB while absent in attacker tenant DB.
+        // =========================================================================
+        if (!string.IsNullOrWhiteSpace(ownerSnapshot.IsolatedTenantDatabaseTenantId))
+        {
+            string isoTenant = ownerSnapshot.IsolatedTenantDatabaseTenantId.Trim();
+            string dbLabel = !string.IsNullOrWhiteSpace(ownerSnapshot.IsolatedTenantDatabaseName)
+                ? ownerSnapshot.IsolatedTenantDatabaseName.Trim()
+                : "tenant-db";
+            return new RowOwnershipResolution(
+                Kind: RowOwnershipKind.Tenant,
+                TenantId: isoTenant,
+                OwnerUserId: null,
+                Reason: "TenantOwnedIsolatedDatabase",
+                ResolutionPath: $"IsolatedTenantDatabase:{tableLabel}({dbLabel})",
+                InferenceSource: SecurityFlowInferenceSources.EfModelAndSql,
+                ProofSource: RowOwnershipProofSource.DirectColumn);
+        }
+
+        // =========================================================================
         // Priority 1: Direct tenant column on the target row (K2 Req 3)
         // =========================================================================
         DirectTenantColumnDetection directDetection = DetectDirectTenantColumns(

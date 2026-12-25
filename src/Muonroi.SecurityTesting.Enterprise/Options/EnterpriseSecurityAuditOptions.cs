@@ -172,4 +172,12 @@ public sealed class EnterpriseSecurityAuditOptions
     /// substituting unrelated resource IDs.
     /// </summary>
     public Dictionary<string, IReadOnlyList<string>> SeededResourceIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Gets or sets a value indicating whether <c>StatefulCrudAttackRunner</c> may insert a single synthetic reference row
+    /// into an empty non-tenant read-only EF Core lookup table during baseline catalog harvesting so read-only lookup
+    /// endpoints (<c>GET /.../{key}</c>) can be evaluated. Set to <see langword="false"/> to forbid any synthetic DB inserts
+    /// during catalog harvesting. Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableAutoSyntheticEmptyReadOnlyTableSeeding { get; set; } = true;
 }

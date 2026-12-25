@@ -122,7 +122,11 @@ public sealed class StatefulCrudAttackRunner
         "modifiedDateUtc",
         "savedAt",
         "savedAtUtc",
-        "savedDateUtc"
+        "savedDateUtc",
+        "createdBy",
+        "modifiedBy",
+        "updatedBy",
+        "savedBy"
     };
 
     internal const string OwnerDataStateStructuredErrorEnvelope = "StructuredErrorEnvelope";
@@ -2190,6 +2194,106 @@ public sealed class StatefulCrudAttackRunner
                     ResolveEffectiveTenantAId(runState, cfg),
                     descriptors,
                     cancellationToken);
+
+                if (!isPeer)
+                {
+                    runState.HostTenantCandidateA = tenantCandidate;
+                    runState.ConfiguredVictimTenantId = ResolveEffectiveTenantAId(runState, cfg);
+                    string? effectiveTenantB = cfg.TenantBId;
+                    if (cfg.AuthAdapter is not null)
+                    {
+                        try
+                        {
+                            MApiSecurityEndpointNode authSampleEndpoint = runState.Graph?.Endpoints?.FirstOrDefault()
+                                ?? new MApiSecurityEndpointNode
+                                {
+                                    EndpointId = "GET /",
+                                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/" }
+                                };
+                            SecurityAuthEnvelope attackerEnv = await cfg.AuthAdapter.AuthenticateAsync(
+                                new SecurityPersonaAuthRequest
+                                {
+                                    Persona = SecurityPersonaDescriptor.CrossTenantAttacker,
+                                    Endpoint = authSampleEndpoint,
+                                    HostServices = providerServices,
+                                    TenantId = cfg.TenantBId,
+                                    HeaderTenantId = cfg.TenantBId,
+                                    UserId = cfg.UserBId
+                                },
+                                cancellationToken);
+                            if (attackerEnv.IsSupported)
+                            {
+                                if (!string.IsNullOrWhiteSpace(attackerEnv.TenantHeaderValue))
+                                {
+                                    effectiveTenantB = attackerEnv.TenantHeaderValue.Trim();
+                                }
+                                else if (!string.IsNullOrWhiteSpace(attackerEnv.ClaimTenantId))
+                                {
+                                    effectiveTenantB = attackerEnv.ClaimTenantId.Trim();
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger?.Debug(
+                                "[StatefulCrudAttackRunner] Could not resolve CrossTenantAttacker auth envelope for Tenant B candidate lookup: {Message}",
+                                ex.Message);
+                        }
+                    }
+
+                    runState.ConfiguredAttackerTenantId = effectiveTenantB;
+                    if (!string.IsNullOrWhiteSpace(effectiveTenantB) &&
+                        !string.Equals(effectiveTenantB, runState.ConfiguredVictimTenantId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            await using AsyncServiceScope tenantBScope = providerServices.CreateAsyncScope();
+                            IConfiguration? tenantBConfig = tenantBScope.ServiceProvider.GetService<IConfiguration>();
+                            ResolvedTenantCandidate resolvedB = await ResolveTenantCandidateInScopeAsync(
+                                tenantBScope.ServiceProvider,
+                                tenantBConfig,
+                                effectiveTenantB,
+                                descriptors,
+                                cancellationToken);
+
+                            // If configured Tenants list has >= 2 distinct tenants and preferred lookup fell back
+                            // to Tenant A (for example default TenantBId="tenant-b"), pick the first distinct tenant.
+                            bool sameAsA = string.Equals(resolvedB.EffectiveTenantId, tenantCandidate.EffectiveTenantId, StringComparison.OrdinalIgnoreCase)
+                                && string.Equals(resolvedB.EffectiveTenantIdentifier, tenantCandidate.EffectiveTenantIdentifier, StringComparison.OrdinalIgnoreCase);
+                            if (sameAsA && tenantBConfig is not null)
+                            {
+                                List<ConfiguredTenantEntry> allConfigured = ExtractConfiguredTenants(tenantBConfig);
+                                ConfiguredTenantEntry? distinctEntry = allConfigured.FirstOrDefault(e =>
+                                    !string.Equals(e.Id, tenantCandidate.EffectiveTenantId, StringComparison.OrdinalIgnoreCase)
+                                    && !string.Equals(e.Identifier, tenantCandidate.EffectiveTenantIdentifier, StringComparison.OrdinalIgnoreCase));
+                                string? distinctKey = FirstNonEmpty(distinctEntry?.Identifier, distinctEntry?.Id);
+                                if (!string.IsNullOrWhiteSpace(distinctKey))
+                                {
+                                    resolvedB = await ResolveTenantCandidateInScopeAsync(
+                                        tenantBScope.ServiceProvider,
+                                        tenantBConfig,
+                                        distinctKey,
+                                        descriptors,
+                                        cancellationToken);
+                                }
+                            }
+
+                            runState.HostTenantCandidateB = resolvedB;
+                            if (!string.IsNullOrWhiteSpace(resolvedB.EffectiveTenantId))
+                            {
+                                runState.ConfiguredAttackerTenantId = resolvedB.EffectiveTenantId;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger?.Debug(
+                                "[StatefulCrudAttackRunner] Could not pre-resolve Tenant B candidate '{TenantBId}' for Tier-3 DB isolation bootstrap: {Message}",
+                                effectiveTenantB,
+                                ex.Message);
+                        }
+                    }
+                }
+
                 BootstrappedTenantScope bootstrappedTenant = ApplyResolvedTenantSynchronouslyInScope(
                     scope.ServiceProvider,
                     tenantCandidate,
@@ -2243,7 +2347,8 @@ public sealed class StatefulCrudAttackRunner
                                 // Q3: When a Host EF table has 0 rows AND serves read-only GET endpoint(s) with no
                                 // sibling POST creator API, synthesize 1 valid row inside the bootstrapped tenant scope
                                 // so owner-reach evaluation can resolve real natural keys instead of empty-table 404s.
-                                if (!isPeer &&
+                                if (cfg.EnableAutoSyntheticEmptyReadOnlyTableSeeding &&
+                                    !isPeer &&
                                     result.PrimaryKeys.Count == 0 &&
                                     result.AlternateKeys.Count == 0 &&
                                     runState.Graph is not null &&
@@ -2265,11 +2370,13 @@ public sealed class StatefulCrudAttackRunner
 
                                     if (seededRow is not null)
                                     {
+                                        string seededTableName = tableName ?? entityType.ClrType.Name;
                                         _logger?.Info(
                                             "[StatefulCrudAttackRunner] AutoSyntheticEmptyTableSeed inserted 1 synthetic row into empty read-only EF table '{TableName}' ({EntityType}) for owner-reach evaluation.",
-                                            tableName ?? entityType.ClrType.Name,
+                                            seededTableName,
                                             entityType.ClrType.Name);
                                         runState.AutoSyntheticSeededEntityTypes.Add(entityType.ClrType.Name);
+                                        runState.AutoSyntheticSeededTableNames.Add(seededTableName);
 
                                         Task<DbEntityCatalogHarvestResult> reHarvestTask = (Task<DbEntityCatalogHarvestResult>)(HarvestDbCatalogGenericMethod
                                             .MakeGenericMethod(entityType.ClrType)
@@ -4576,6 +4683,28 @@ public sealed class StatefulCrudAttackRunner
                         Outcome: "Pass",
                         StatusCode: mismatchStatus,
                         Reason: "MatchedAuthorizedOwnerBaseline",
+                        Details: $"OwnerStatus={ownerStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}{auditSuffix}",
+                        OwnerStatusCode: ownerStatusCode,
+                        OwnerDataState: ownerDataState));
+                    return;
+                }
+
+                // For non-idempotent mutating endpoints (POST/PUT/PATCH) where both Owner and Mismatch return 2xx
+                // with zero spoofed-tenant tokens introduced in response and zero SQL writes targeting the spoofed
+                // tenant, differences in echoed request inputs or generated child fields do not indicate spoofing.
+                if (isMutatingMethod &&
+                    mismatchStatus is >= 200 and < 300 &&
+                    !introducedSpoofedTenant &&
+                    !writeTargetedSpoofedTenant &&
+                    !IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out _, _logger))
+                {
+                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC101,
+                        Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "Pass",
+                        StatusCode: mismatchStatus,
+                        Reason: "NoSpoofedTenantEffectObserved",
                         Details: $"OwnerStatus={ownerStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}{auditSuffix}",
                         OwnerStatusCode: ownerStatusCode,
                         OwnerDataState: ownerDataState));
@@ -8496,11 +8625,24 @@ public sealed class StatefulCrudAttackRunner
                     runState.VerifiedOwnerSessionCanary = new OwnerSessionCanary(endpoint, targetEntityId);
                 }
 
+                if (ownerStatusCode is >= 200 and < 300 && structuredErrorSummary is null)
+                {
+                    RecordObservedSqlTablesForEndpoint(
+                        runState,
+                        endpoint.EndpointId,
+                        endpoint.Transport.HttpMethod,
+                        scope,
+                        hostServices,
+                        probeCorrelationId);
+                }
+
                 if (allowCacheSuccessfulOwnerBody &&
                     ownerStatusCode is >= 200 and < 300 &&
                     structuredErrorSummary is null)
                 {
-                    if (!string.IsNullOrWhiteSpace(sentRequestBody))
+                    if (!string.IsNullOrWhiteSpace(sentRequestBody) &&
+                        parameterOverrides is null &&
+                        propertyOverrides is null)
                     {
                         runState.SuccessfulOwnerBodiesByEndpoint[endpoint.EndpointId] = sentRequestBody;
                         if (usedPayloadOverride)
@@ -8515,12 +8657,13 @@ public sealed class StatefulCrudAttackRunner
 
                     if (!string.IsNullOrWhiteSpace(requestUri))
                     {
+                        bool isCleanOwnerRequest = parameterOverrides is null && propertyOverrides is null;
                         bool shouldStoreSample =
                             !runState.SuccessfulOwnerBaselines.TryGetValue(
                                 endpoint.EndpointId,
                                 out SecuritySuccessfulOwnerBaselineSample? existingSample) ||
-                            overwriteOwnerBaseline ||
-                            (!string.IsNullOrWhiteSpace(sentRequestBody) && string.IsNullOrWhiteSpace(existingSample.RequestBodyJson)) ||
+                            (isCleanOwnerRequest && overwriteOwnerBaseline) ||
+                            (isCleanOwnerRequest && !string.IsNullOrWhiteSpace(sentRequestBody) && string.IsNullOrWhiteSpace(existingSample.RequestBodyJson)) ||
                             (!string.IsNullOrWhiteSpace(targetEntityId) && string.IsNullOrWhiteSpace(existingSample.EntityId));
 
                         if (shouldStoreSample)
@@ -9050,7 +9193,11 @@ public sealed class StatefulCrudAttackRunner
                          || kvp.Key.Equals("rowVer", StringComparison.OrdinalIgnoreCase)
                          || kvp.Key.Equals("rowVersion", StringComparison.OrdinalIgnoreCase)
                          || kvp.Key.Equals("etag", StringComparison.OrdinalIgnoreCase)
-                         || kvp.Key.Equals("concurrencyStamp", StringComparison.OrdinalIgnoreCase)))
+                         || kvp.Key.Equals("concurrencyStamp", StringComparison.OrdinalIgnoreCase)
+                         || (!CrossTenantOwnershipResolver.IsTenantColumnNameHint(kvp.Key)
+                             && kvp.Key.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                             && scalarNode.TryGetValue(out string? guidCandidate)
+                             && Guid.TryParse(guidCandidate, out _))))
                     {
                         sorted[kvp.Key] = "<VOLATILE>";
                         continue;
@@ -13376,10 +13523,61 @@ public sealed class StatefulCrudAttackRunner
             BodyIdBolaCandidateEndpoints = bodyIdBolaCandidates,
             SuccessfulOwnerBaselines = new Dictionary<string, SecuritySuccessfulOwnerBaselineSample>(
                 runState.SuccessfulOwnerBaselines,
-                StringComparer.OrdinalIgnoreCase)
+                StringComparer.OrdinalIgnoreCase),
+            AutoSeededEmptyReadOnlyTables = [.. runState.AutoSyntheticSeededTableNames.OrderBy(static t => t, StringComparer.OrdinalIgnoreCase)]
         };
         hostContext.Properties[SimulationPropertyKeys.OwnerBaselineSucceededRoutes] = succeededRoutes;
         hostContext.Properties[SimulationPropertyKeys.OwnerBaselineFailed5xxRoutes] = failed5xxRoutes;
+        if (runState.ObservedSqlTablesByEndpoint.Count > 0)
+        {
+            Dictionary<string, IReadOnlyCollection<string>> observedTablesSnapshot = new(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, HashSet<string>> kvp in runState.ObservedSqlTablesByEndpoint)
+            {
+                if (kvp.Value.Count > 0)
+                {
+                    observedTablesSnapshot[kvp.Key] = [.. kvp.Value.OrderBy(static t => t, StringComparer.OrdinalIgnoreCase)];
+                }
+            }
+
+            if (observedTablesSnapshot.Count > 0)
+            {
+                hostContext.Properties[SimulationPropertyKeys.ObservedSqlTablesByEndpoint] = observedTablesSnapshot;
+            }
+        }
+
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredIdsSnapshot = runState.GetReadOnlySeededResourceIds();
+        if (discoveredIdsSnapshot is { Count: > 0 })
+        {
+            hostContext.Properties[SimulationPropertyKeys.DiscoveredDbResourceIds] = discoveredIdsSnapshot;
+        }
+
+        if (runState.HostTenantCandidateA is not null)
+        {
+            ResolvedTenantCandidate candidateA = runState.HostTenantCandidateA;
+            ResolvedTenantCandidate? candidateB = runState.HostTenantCandidateB;
+            string? attackerTenantId = runState.ConfiguredAttackerTenantId;
+            IReadOnlyList<ServiceDescriptor> hostDescriptors = runState.ServiceDescriptors;
+            Func<IServiceProvider, string?, IDisposable?> tenantBootstrapper = (scopeServices, requestedTenantId) =>
+            {
+                ResolvedTenantCandidate selected = candidateA;
+                if (!string.IsNullOrWhiteSpace(requestedTenantId) &&
+                    candidateB is not null &&
+                    (string.Equals(requestedTenantId, attackerTenantId, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(requestedTenantId, candidateB.EffectiveTenantId, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(requestedTenantId, candidateB.EffectiveTenantIdentifier, StringComparison.OrdinalIgnoreCase)))
+                {
+                    selected = candidateB;
+                }
+
+                return ApplyResolvedTenantSynchronouslyInScope(scopeServices, selected, hostDescriptors);
+            };
+            hostContext.Properties[SimulationPropertyKeys.TenantScopeBootstrapper] = tenantBootstrapper;
+        }
+
+        if (!string.IsNullOrWhiteSpace(runState.ConfiguredAttackerTenantId))
+        {
+            hostContext.Properties[SimulationPropertyKeys.AttackerTenantId] = runState.ConfiguredAttackerTenantId;
+        }
 
         if (totalOwnerBaselines >= 2 &&
             errorEnvelopeCount > 0 &&
@@ -16905,6 +17103,18 @@ public sealed class StatefulCrudAttackRunner
 
         public HashSet<string> AutoSyntheticSeededEntityTypes { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+        public HashSet<string> AutoSyntheticSeededTableNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public Dictionary<string, HashSet<string>> ObservedSqlTablesByEndpoint { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public ResolvedTenantCandidate? HostTenantCandidateA { get; set; }
+
+        public ResolvedTenantCandidate? HostTenantCandidateB { get; set; }
+
+        public string? ConfiguredVictimTenantId { get; set; }
+
+        public string? ConfiguredAttackerTenantId { get; set; }
+
         public Dictionary<string, (bool Success, string? Body)> CachedNonDbCollectionResponses { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public IReadOnlyDictionary<string, IReadOnlyList<string>>? GetReadOnlyHarvestedFieldValues()
@@ -19710,8 +19920,9 @@ public sealed class StatefulCrudAttackRunner
                 continue;
             }
 
-            bool ownerSees = JsonResponseContainsExactToken(ownerBody, targetEntityId, _logger);
-            bool attackerSees = JsonResponseContainsExactToken(attackerBody, targetEntityId, _logger);
+            HashSet<string> routeParamHints = ExtractRoutePlaceholderNames(endpoint.Transport.RouteTemplate);
+            bool ownerSees = JsonResponseContainsExactToken(ownerBody, targetEntityId, routeParamHints, _logger);
+            bool attackerSees = JsonResponseContainsExactToken(attackerBody, targetEntityId, routeParamHints, _logger);
 
             if (ownerSees && attackerSees)
             {
@@ -19789,9 +20000,203 @@ public sealed class StatefulCrudAttackRunner
         return result;
     }
 
+    private static readonly Regex SqlTableReferenceRegex = new(
+        @"(?:\b(?:FROM|JOIN|INTO|UPDATE)\s+)(?:\[?(?<schema>[A-Za-z0-9_]+)\]?\.)?[\[\""` ]?(?<table>[A-Za-z_][A-Za-z0-9_]*)[\]\""` ]?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        TimeSpan.FromSeconds(1));
+
+    private static readonly Regex SqlWriteTableReferenceRegex = new(
+        @"\b(?:INTO|UPDATE|DELETE\s+FROM)\s+(?:(?:\[[^\]]+\]|""[^""]+""|`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)\.)?(?:\[(?<table>[^\]]+)\]|""(?<table>[^""]+)""|`(?<table>[^`]+)`|(?<table>[A-Za-z_][A-Za-z0-9_]*))",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        TimeSpan.FromSeconds(1));
+
+    private static void RecordObservedSqlTablesForEndpoint(
+        RunTrackingState runState,
+        string endpointId,
+        string? httpMethod,
+        SecurityProbeCaptureScope scope,
+        IServiceProvider hostServices,
+        string? probeCorrelationId)
+    {
+        if (string.IsNullOrWhiteSpace(endpointId))
+        {
+            return;
+        }
+
+        bool isWriteEndpoint = string.Equals(httpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(httpMethod, "PUT", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(httpMethod, "PATCH", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(httpMethod, "DELETE", StringComparison.OrdinalIgnoreCase);
+
+        HashSet<string>? collected = null;
+        void AddTable(string? rawTable)
+        {
+            if (string.IsNullOrWhiteSpace(rawTable))
+            {
+                return;
+            }
+
+            string clean = rawTable.Trim().Trim('[', ']', '"', '`');
+            if (string.IsNullOrWhiteSpace(clean) || SecurityMeshHost.IsPassiveInfrastructureTable(clean))
+            {
+                return;
+            }
+
+            collected ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            collected.Add(clean);
+        }
+
+        Regex sqlRegex = isWriteEndpoint ? SqlWriteTableReferenceRegex : SqlTableReferenceRegex;
+        foreach (string sql in scope.ExecutedSqlCommands)
+        {
+            if (string.IsNullOrWhiteSpace(sql))
+            {
+                continue;
+            }
+
+            foreach (Match m in sqlRegex.Matches(sql))
+            {
+                AddTable(m.Groups["table"].Value);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(probeCorrelationId))
+        {
+            SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
+            if (meshHost is not null)
+            {
+                foreach (MeshHttpCallRecord call in meshHost.GetCallsByCorrelationId(probeCorrelationId))
+                {
+                    if (call.PeerSqlWriteTables is not null)
+                    {
+                        foreach (string t in call.PeerSqlWriteTables)
+                        {
+                            AddTable(t);
+                        }
+                    }
+
+                    if (!isWriteEndpoint && call.PeerSqlReadTables is not null)
+                    {
+                        foreach (string t in call.PeerSqlReadTables)
+                        {
+                            AddTable(t);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (collected is { Count: > 0 })
+        {
+            if (!runState.ObservedSqlTablesByEndpoint.TryGetValue(endpointId, out HashSet<string>? existing))
+            {
+                existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                runState.ObservedSqlTablesByEndpoint[endpointId] = existing;
+            }
+
+            foreach (string table in collected)
+            {
+                existing.Add(table);
+            }
+        }
+    }
+
+    private static HashSet<string> ExtractRoutePlaceholderNames(string? routeTemplate)
+    {
+        HashSet<string> names = new(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return names;
+        }
+
+        foreach (Match match in Regex.Matches(routeTemplate, @"\{([^}:?=*]+)(?:[^}]*)\}"))
+        {
+            string raw = match.Groups[1].Value.Trim();
+            if (string.IsNullOrWhiteSpace(raw) ||
+                string.Equals(raw, "version", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(raw, "apiVersion", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            names.Add(raw);
+            string compact = raw.Replace("_", string.Empty, StringComparison.Ordinal).Replace("-", string.Empty, StringComparison.Ordinal);
+            if (!string.IsNullOrWhiteSpace(compact))
+            {
+                names.Add(compact);
+            }
+        }
+
+        return names;
+    }
+
+    private static readonly HashSet<string> NonIdentityCollectionPropertyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "page",
+        "pagenumber",
+        "pageindex",
+        "pagesize",
+        "total",
+        "totalcount",
+        "totalitems",
+        "totalpages",
+        "totalrecords",
+        "count",
+        "limit",
+        "offset",
+        "skip",
+        "take",
+        "currentpage",
+        "rowcount",
+        "itemcount",
+        "partitions",
+        "replicas",
+        "status",
+        "statuscode",
+        "errorcode",
+        "version",
+        "rowversion"
+    };
+
+    private static bool IsCollectionItemIdentityProperty(string propertyName, IReadOnlySet<string> routeParamHints)
+    {
+        if (string.IsNullOrWhiteSpace(propertyName))
+        {
+            return false;
+        }
+
+        string compact = propertyName
+            .Replace("_", string.Empty, StringComparison.Ordinal)
+            .Replace("-", string.Empty, StringComparison.Ordinal)
+            .Trim();
+
+        if (routeParamHints.Contains(propertyName) || routeParamHints.Contains(compact))
+        {
+            return true;
+        }
+
+        if (NonIdentityCollectionPropertyNames.Contains(compact))
+        {
+            return false;
+        }
+
+        return compact.Equals("id", StringComparison.OrdinalIgnoreCase)
+            || compact.Equals("key", StringComparison.OrdinalIgnoreCase)
+            || compact.Equals("code", StringComparison.OrdinalIgnoreCase)
+            || compact.Equals("name", StringComparison.OrdinalIgnoreCase)
+            || compact.Equals("slug", StringComparison.OrdinalIgnoreCase)
+            || compact.Equals("username", StringComparison.OrdinalIgnoreCase)
+            || compact.Equals("email", StringComparison.OrdinalIgnoreCase)
+            || compact.EndsWith("id", StringComparison.OrdinalIgnoreCase)
+            || compact.EndsWith("key", StringComparison.OrdinalIgnoreCase)
+            || compact.EndsWith("code", StringComparison.OrdinalIgnoreCase)
+            || compact.EndsWith("name", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool JsonResponseContainsExactToken(
         string responseBody,
         string targetToken,
+        IReadOnlySet<string> routeParamHints,
         IMLog<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(responseBody) || string.IsNullOrWhiteSpace(targetToken))
@@ -19803,7 +20208,7 @@ public sealed class StatefulCrudAttackRunner
         try
         {
             using JsonDocument doc = JsonDocument.Parse(responseBody);
-            return WalkJsonContainsExactToken(doc.RootElement, expected, depth: 0);
+            return WalkJsonContainsExactToken(doc.RootElement, expected, routeParamHints, insideCollectionArray: false, depth: 0);
         }
         catch (JsonException ex)
         {
@@ -19814,7 +20219,12 @@ public sealed class StatefulCrudAttackRunner
         }
     }
 
-    private static bool WalkJsonContainsExactToken(JsonElement element, string expected, int depth)
+    private static bool WalkJsonContainsExactToken(
+        JsonElement element,
+        string expected,
+        IReadOnlySet<string> routeParamHints,
+        bool insideCollectionArray,
+        int depth)
     {
         if (depth > 8)
         {
@@ -19824,13 +20234,15 @@ public sealed class StatefulCrudAttackRunner
         switch (element.ValueKind)
         {
             case JsonValueKind.String:
-                return string.Equals(element.GetString()?.Trim(), expected, StringComparison.OrdinalIgnoreCase);
+                return insideCollectionArray
+                    && string.Equals(element.GetString()?.Trim(), expected, StringComparison.OrdinalIgnoreCase);
             case JsonValueKind.Number:
-                return string.Equals(element.GetRawText().Trim(), expected, StringComparison.OrdinalIgnoreCase);
+                return insideCollectionArray
+                    && string.Equals(element.GetRawText().Trim(), expected, StringComparison.OrdinalIgnoreCase);
             case JsonValueKind.Array:
                 foreach (JsonElement item in element.EnumerateArray())
                 {
-                    if (WalkJsonContainsExactToken(item, expected, depth + 1))
+                    if (WalkJsonContainsExactToken(item, expected, routeParamHints, insideCollectionArray: true, depth + 1))
                     {
                         return true;
                     }
@@ -19840,9 +20252,19 @@ public sealed class StatefulCrudAttackRunner
             case JsonValueKind.Object:
                 foreach (JsonProperty prop in element.EnumerateObject())
                 {
-                    if (WalkJsonContainsExactToken(prop.Value, expected, depth + 1))
+                    if (prop.Value.ValueKind is JsonValueKind.Array or JsonValueKind.Object)
                     {
-                        return true;
+                        if (WalkJsonContainsExactToken(prop.Value, expected, routeParamHints, insideCollectionArray, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                    else if (insideCollectionArray && IsCollectionItemIdentityProperty(prop.Name, routeParamHints))
+                    {
+                        if (WalkJsonContainsExactToken(prop.Value, expected, routeParamHints, insideCollectionArray: true, depth + 1))
+                        {
+                            return true;
+                        }
                     }
                 }
 

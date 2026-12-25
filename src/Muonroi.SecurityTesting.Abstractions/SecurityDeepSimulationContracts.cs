@@ -219,6 +219,31 @@ public static class SimulationPropertyKeys
     /// (<c>IReadOnlyDictionary&lt;SecurityPersonaDescriptor, string&gt;</c>) used during operational preflight verification.
     /// </summary>
     public const string PersonaOperationalCheckEndpoints = "Muonroi.SecurityTesting.PersonaOperationalCheckEndpoints";
+
+    /// <summary>
+    /// Host context property key publishing runtime-observed SQL table names (both host and peer services) per endpoint
+    /// (<c>IReadOnlyDictionary&lt;string, IReadOnlyCollection&lt;string&gt;&gt;</c>) for SQL-table flow graph edge inference.
+    /// </summary>
+    public const string ObservedSqlTablesByEndpoint = "Muonroi.SecurityTesting.ObservedSqlTablesByEndpoint";
+
+    /// <summary>
+    /// Host context property key publishing DB-harvested and seeded entity identifiers per resource family
+    /// (<c>IReadOnlyDictionary&lt;string, IReadOnlyList&lt;string&gt;&gt;</c>) shared between Enterprise BOLA and Flow Matrix engines.
+    /// </summary>
+    public const string DiscoveredDbResourceIds = "Muonroi.SecurityTesting.DiscoveredDbResourceIds";
+
+    /// <summary>
+    /// Host context property key publishing a synchronous tenant-scope bootstrapper callback
+    /// (<c>Func&lt;IServiceProvider, string?, IDisposable?&gt;</c>) that applies multi-tenant context
+    /// inside an <c>IServiceScope</c> so Tier-3 database-per-tenant <c>DbContext</c> instances resolve cleanly.
+    /// </summary>
+    public const string TenantScopeBootstrapper = "Muonroi.SecurityTesting.TenantScopeBootstrapper";
+
+    /// <summary>
+    /// Host context property key publishing the secondary (attacker) tenant identifier (<see cref="string"/>)
+    /// used to verify Tier-3 isolated database-per-tenant row ownership.
+    /// </summary>
+    public const string AttackerTenantId = "Muonroi.SecurityTesting.AttackerTenantId";
 }
 
 /// <summary>

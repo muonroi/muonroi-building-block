@@ -210,9 +210,30 @@ public sealed class CombinatorialFlowMatrixRunner(
             ? effectiveOptions.MaxFlowDepth
             : DefaultMaxFlowDepth;
 
-        ResourceFlowGraph flowGraph = _graphBuilder.Build(context.Graph, effectiveOptions.ResourceFlowLinks);
+        Dictionary<string, HashSet<string>> observedSqlTablesByEndpoint = LoadPreObservedSqlTablesByEndpoint(context.HostContext);
+        ResourceFlowGraph flowGraph = _graphBuilder.Build(
+            context.Graph,
+            effectiveOptions.ResourceFlowLinks,
+            ToReadOnlyObservedSqlTables(observedSqlTablesByEndpoint));
         ResourceValuePool valuePool = new(activeLogger);
         using ScopedEfSqlAuditListener sqlAuditListener = new();
+
+        Func<IServiceProvider, string?, IDisposable?>? tenantScopeBootstrapper =
+            context.HostContext.Properties.TryGetValue(SimulationPropertyKeys.TenantScopeBootstrapper, out object? rawBootstrapper)
+            && rawBootstrapper is Func<IServiceProvider, string?, IDisposable?> typedBootstrapper
+                ? typedBootstrapper
+                : null;
+        string? propAttackerTenantId =
+            context.HostContext.Properties.TryGetValue(SimulationPropertyKeys.AttackerTenantId, out object? rawAttackerTenant)
+            && rawAttackerTenant is string attackerTenantStr
+            && !string.IsNullOrWhiteSpace(attackerTenantStr)
+                ? attackerTenantStr.Trim()
+                : null;
+
+        using IDisposable initialTenantScopeGuard = FlowDataStateOracle.PushTenantScopeBootstrapper(
+            tenantScopeBootstrapper,
+            victimTenantId: null,
+            attackerTenantId: propAttackerTenantId);
 
         SimulationExecutionState state = new(
             context,
@@ -226,9 +247,118 @@ public sealed class CombinatorialFlowMatrixRunner(
             sqlAuditListener,
             flowGraph);
 
+        (string? resolvedVictimTenantId, _) = state.GetVictimIdentity();
+        (string? resolvedAttackerTenantId, _) = state.GetPersonaIdentity(SecurityPersonaDescriptor.CrossTenantAttacker);
+        MApiSecurityEndpointNode? sampleEndpoint = context.Graph.Endpoints.FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(resolvedVictimTenantId) && context.AuthAdapter is not null && sampleEndpoint is not null)
+        {
+            try
+            {
+                SecurityAuthEnvelope ownerEnv = await context.AuthAdapter
+                    .AuthenticateAsync(
+                        new SecurityPersonaAuthRequest
+                        {
+                            Persona = SecurityPersonaDescriptor.AuthorizedOwner,
+                            Endpoint = sampleEndpoint,
+                            HostServices = context.HostContext.Services,
+                            TenantId = context.TenantAId,
+                            HeaderTenantId = context.TenantAId,
+                            UserId = context.UserAId,
+                            HttpClient = context.Client
+                        },
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                resolvedVictimTenantId = !string.IsNullOrWhiteSpace(ownerEnv.ClaimTenantId)
+                    ? ownerEnv.ClaimTenantId.Trim()
+                    : ownerEnv.TenantHeaderValue?.Trim();
+            }
+            catch (Exception ex)
+            {
+                activeLogger.LogDebug(
+                    ex,
+                    "[CombinatorialFlowMatrixRunner] Could not pre-resolve victim tenant ID from AuthAdapter: {Message}",
+                    ex.Message);
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(resolvedVictimTenantId) && !string.IsNullOrWhiteSpace(context.TenantAId))
+        {
+            resolvedVictimTenantId = context.TenantAId.Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(resolvedAttackerTenantId) && context.AuthAdapter is not null && sampleEndpoint is not null)
+        {
+            try
+            {
+                SecurityAuthEnvelope attackerEnv = await context.AuthAdapter
+                    .AuthenticateAsync(
+                        new SecurityPersonaAuthRequest
+                        {
+                            Persona = SecurityPersonaDescriptor.CrossTenantAttacker,
+                            Endpoint = sampleEndpoint,
+                            HostServices = context.HostContext.Services,
+                            TenantId = context.TenantBId,
+                            HeaderTenantId = context.TenantBId,
+                            UserId = context.UserBId,
+                            HttpClient = context.Client
+                        },
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                resolvedAttackerTenantId = !string.IsNullOrWhiteSpace(attackerEnv.ClaimTenantId)
+                    ? attackerEnv.ClaimTenantId.Trim()
+                    : attackerEnv.TenantHeaderValue?.Trim();
+            }
+            catch (Exception ex)
+            {
+                activeLogger.LogDebug(
+                    ex,
+                    "[CombinatorialFlowMatrixRunner] Could not pre-resolve attacker tenant ID from AuthAdapter: {Message}",
+                    ex.Message);
+            }
+        }
+
+        string? effectiveAttackerTenantId = !string.IsNullOrWhiteSpace(resolvedAttackerTenantId)
+            ? resolvedAttackerTenantId
+            : !string.IsNullOrWhiteSpace(propAttackerTenantId)
+                ? propAttackerTenantId
+                : !string.IsNullOrWhiteSpace(context.TenantBId)
+                    ? context.TenantBId.Trim()
+                    : null;
+
+        using IDisposable resolvedTenantScopeGuard = FlowDataStateOracle.PushTenantScopeBootstrapper(
+            tenantScopeBootstrapper,
+            victimTenantId: resolvedVictimTenantId,
+            attackerTenantId: effectiveAttackerTenantId);
+
+        state.SeedObservedSqlTablesByEndpoint(observedSqlTablesByEndpoint);
+
         // Pre-seed value pool from explicit SeededEntityIds, SimulationPropertyKeys.SeededResourceIds,
-        // OwnerBaselinePayloadOverrides, and sibling Reader endpoints.
+        // DiscoveredDbResourceIds, OwnerBaselinePayloadOverrides, and sibling Reader endpoints.
         await WarmupResourceValuePoolAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
+
+        // U3: When running standalone (without prior Enterprise owner baselines), probe unprobed read-only
+        // GET endpoints before chains run (zero state mutation before C7!), then rebuild the flow graph with
+        // all runtime-observed SQL tables so SQL-table edges (EdgeSource = "Sql") are live for chains.
+        if (observedSqlTablesByEndpoint.Count == 0 && state.HasObservableDbContext)
+        {
+            await DiscoverObservedSqlTablesViaOwnerBaselinesAsync(
+                    flowGraph,
+                    state,
+                    readOnlyGetOnly: true,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        IReadOnlyDictionary<string, IReadOnlyCollection<string>> mergedObservedSqlTables =
+            state.GetObservedSqlTablesByEndpointSnapshot();
+        if (mergedObservedSqlTables.Count > 0)
+        {
+            flowGraph = _graphBuilder.Build(
+                context.Graph,
+                effectiveOptions.ResourceFlowLinks,
+                mergedObservedSqlTables);
+            state.FlowGraph = flowGraph;
+        }
 
         // Y6: Verify operational health of AuthorizedOwner and attacker personas BEFORE running flow chains.
         await VerifyPersonasOperationalPreflightAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
@@ -242,6 +372,32 @@ public sealed class CombinatorialFlowMatrixRunner(
         await ExecuteChainC6CrossEndpointConcurrentRaceAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
         state.ReleaseReservedBudget("C7");
         await ExecuteChainC7SelfPrivilegeEscalationAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
+
+        // U3: In standalone mode (without prior Enterprise owner baselines), now that C7 has completed its
+        // baseline 403 checks, probe any remaining un-observed non-DELETE write endpoints so writer->reader
+        // Host/Peer SQL edges are discovered before C8, C9, and Tier A without mutating state ahead of C7.
+        if (observedSqlTablesByEndpoint.Count == 0 && state.HasObservableDbContext)
+        {
+            await DiscoverObservedSqlTablesViaOwnerBaselinesAsync(
+                    flowGraph,
+                    state,
+                    readOnlyGetOnly: false,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        IReadOnlyDictionary<string, IReadOnlyCollection<string>> postC7ObservedSqlTables =
+            state.GetObservedSqlTablesByEndpointSnapshot();
+        if (postC7ObservedSqlTables.Count > mergedObservedSqlTables.Count)
+        {
+            mergedObservedSqlTables = postC7ObservedSqlTables;
+            flowGraph = _graphBuilder.Build(
+                context.Graph,
+                effectiveOptions.ResourceFlowLinks,
+                mergedObservedSqlTables);
+            state.FlowGraph = flowGraph;
+        }
+
         await ExecuteChainC8ReadModifyWriteFlowAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
         state.ReleaseReservedBudget("C9");
         await ExecuteChainC9StoredOutputEncodingFlowAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
@@ -266,6 +422,30 @@ public sealed class CombinatorialFlowMatrixRunner(
         // Release reserved C5 budget right before C5 runs so C5 gets its slice even if earlier chains exhausted the main budget.
         state.ReleaseReservedBudget("C5");
         await ExecuteChainC5PostRevokeWindowAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
+
+        // U3: Final flow graph refresh so FlowGraphEdgesBySource reflects all Host + Peer SQL tables observed during execution,
+        // while preserving every Tier-A runtime edge already discovered on flowGraph.
+        IReadOnlyDictionary<string, IReadOnlyCollection<string>> finalObservedSqlTables =
+            state.GetObservedSqlTablesByEndpointSnapshot();
+        if (finalObservedSqlTables.Count > 0)
+        {
+            IReadOnlyList<InferredResourceLink> priorRuntimeLinks = flowGraph.RuntimeLinks;
+            flowGraph = _graphBuilder.Build(
+                context.Graph,
+                effectiveOptions.ResourceFlowLinks,
+                finalObservedSqlTables);
+            foreach (InferredResourceLink rtLink in priorRuntimeLinks)
+            {
+                flowGraph.RecordRuntimeEdge(
+                    rtLink.Producer,
+                    rtLink.ProducerJsonProperty,
+                    rtLink.Consumer,
+                    rtLink.ConsumerParameterOrProperty,
+                    rtLink.TargetBindingSource);
+            }
+
+            state.FlowGraph = flowGraph;
+        }
 
         // Y6 Criterion 4: End-of-run 401-only invariant for attacker personas.
         state.EnforceAttacker401OnlyInvariant();
@@ -812,6 +992,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
 
             using IServiceScope scope = scopeFactory.CreateScope();
+            using IDisposable? tenantScope = FlowDataStateOracle.ApplyAmbientTenantScope(scope.ServiceProvider);
             foreach (Type dbCtxType in dbContextTypes)
             {
                 DbContext? dbContext;
@@ -856,7 +1037,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             : (ExtractJwtClaimValue(step.AppliedAuthorizationHeader, "tenant_id")
                 ?? ExtractJwtClaimValue(step.AppliedAuthorizationHeader, "tenantId")
                 ?? ExtractJwtClaimValue(step.AppliedAuthorizationHeader, "tid"))?.Trim();
-        string? callerUserId = ExtractCallerUserIdFromAuthHeader(step.AppliedAuthorizationHeader)?.Trim();
+        string? callerUserId = state.GetCachedOrExtractCallerUserId(step.AppliedAuthorizationHeader)?.Trim();
 
         bool hasDistinctNonEmptyTenant = !string.IsNullOrWhiteSpace(callerTenantId)
             && !string.Equals(callerTenantId, callerUserId, StringComparison.OrdinalIgnoreCase);
@@ -1007,6 +1188,29 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         if (string.IsNullOrWhiteSpace(acquiredId) || ownerKnownIds.Contains(acquiredId))
         {
+            // U2 fallback: if the attacker cannot create a fresh row (e.g. create is role-gated or returned
+            // validation/duplicate error), look up an existing Host/Peer DB row owned by this attacker's
+            // tenant/user (distinct from victimEntityId) so same-endpoint self-control can still run honestly.
+            string? existingOwnDbId = await TryDiscoverExistingOwnedRowIdFromDbAsync(
+                    family,
+                    persona,
+                    ownerKnownIds,
+                    state,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(existingOwnDbId))
+            {
+                // Return directly for self-control verification WITHOUT recording into ValuePool when the persona's
+                // producer POST returned 401/403 (prevents broken-auth attacker personas from masquerading as valid
+                // C8b/C8c actors via a DB-harvested ID).
+                if (createStep is null || createStep.StatusCode is not (StatusCodes.Status401Unauthorized or StatusCodes.Status403Forbidden))
+                {
+                    state.ValuePool.RecordValue(family.ResourceFamily, persona, "id", existingOwnDbId, isCreatedOrSeeded: true);
+                }
+
+                return (existingOwnDbId, null, null, null);
+            }
+
             string reason = createStep is not null && !createStep.IsSuccess
                 ? ExtractRejectionReason(createStep)
                 : (failReason ?? "OwnRecordCreationFailed");
@@ -1014,6 +1218,122 @@ public sealed class CombinatorialFlowMatrixRunner(
         }
 
         return (acquiredId, createStep, producer, null);
+    }
+
+    private static async Task<string?> TryDiscoverExistingOwnedRowIdFromDbAsync(
+        ResourceFamilyGroup family,
+        SecurityPersonaDescriptor persona,
+        HashSet<string> excludedOwnerIds,
+        SimulationExecutionState state,
+        CancellationToken cancellationToken)
+    {
+        if (!state.HasObservableDbContext)
+        {
+            return null;
+        }
+
+        (string? personaTenantId, string? personaUserId) = state.GetPersonaIdentity(persona);
+        (string? victimTenantId, _) = state.GetVictimIdentity();
+        if (string.IsNullOrWhiteSpace(personaTenantId) && string.IsNullOrWhiteSpace(personaUserId))
+        {
+            return null;
+        }
+
+        IReadOnlyCollection<string>? observedTables = state.GetObservedTablesForFamily(family);
+        string? explicitScopeTenant = persona == SecurityPersonaDescriptor.CrossTenantAttacker && !string.IsNullOrWhiteSpace(personaTenantId)
+            ? personaTenantId
+            : null;
+        HashSet<string>? allKeys = await CaptureTablePrimaryKeysAsync(
+                state.Context.HostContext.Services,
+                family,
+                state.ResourceTableMappings,
+                state.Logger,
+                cancellationToken,
+                observedTables: observedTables,
+                explicitTenantId: explicitScopeTenant)
+            .ConfigureAwait(false);
+        if (allKeys is null || allKeys.Count == 0)
+        {
+            return null;
+        }
+
+        int inspected = 0;
+        foreach (string candidateId in allKeys)
+        {
+            if (inspected >= 16)
+            {
+                break;
+            }
+
+            if (string.IsNullOrWhiteSpace(candidateId) || excludedOwnerIds.Contains(candidateId))
+            {
+                continue;
+            }
+
+            inspected++;
+            FlowEntityRowSnapshot snap = await FlowDataStateOracle
+                .CaptureEntityRowSnapshotAsync(
+                    state.Context.HostContext.Services,
+                    candidateId,
+                    family.ResourceFamily,
+                    state.Logger,
+                    cancellationToken,
+                    observedSqlTables: observedTables,
+                    explicitTableMappings: state.ResourceTableMappings)
+                .ConfigureAwait(false);
+            if (!snap.Found)
+            {
+                // U2: On Tier-3 DB-per-tenant services, candidateId came from attacker's isolated DB and is absent
+                // from victim's DB -> guaranteed owned by attacker tenant!
+                if (persona == SecurityPersonaDescriptor.CrossTenantAttacker && !string.IsNullOrWhiteSpace(explicitScopeTenant))
+                {
+                    return candidateId;
+                }
+
+                continue;
+            }
+
+            if (persona == SecurityPersonaDescriptor.CrossTenantAttacker && !string.IsNullOrWhiteSpace(personaTenantId))
+            {
+                bool matchesAttackerTenant = CrossTenantOwnershipResolver.TryReadEffectiveRowTenant(
+                        snap,
+                        preferredDirectTenantColumn: null,
+                        expectedTenantValue: personaTenantId,
+                        excludedUserValue: personaUserId,
+                        out string? rowTenant)
+                    && !string.IsNullOrWhiteSpace(rowTenant)
+                    && string.Equals(rowTenant.Trim(), personaTenantId.Trim(), StringComparison.OrdinalIgnoreCase)
+                    && (string.IsNullOrWhiteSpace(victimTenantId)
+                        || !string.Equals(rowTenant.Trim(), victimTenantId.Trim(), StringComparison.OrdinalIgnoreCase));
+
+                if (!matchesAttackerTenant && snap.CandidateIncomingLinks is { Count: > 0 })
+                {
+                    matchesAttackerTenant = snap.CandidateIncomingLinks.Any(link =>
+                        link.TargetActiveTenants.Contains(personaTenantId, StringComparer.OrdinalIgnoreCase)
+                        && (string.IsNullOrWhiteSpace(victimTenantId)
+                            || !link.TargetActiveTenants.Contains(victimTenantId, StringComparer.OrdinalIgnoreCase)));
+                }
+
+                if (matchesAttackerTenant)
+                {
+                    return candidateId;
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(personaUserId))
+            {
+                foreach ((string col, string? val) in snap.ColumnValues)
+                {
+                    if (!string.IsNullOrWhiteSpace(val)
+                        && CrossTenantOwnershipResolver.IsOwnerUserColumnNameHint(col)
+                        && string.Equals(val.Trim(), personaUserId.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        return candidateId;
+                    }
+                }
+            }
+        }
+
+        return null;
     }
 
     private async Task<SecurityPersonaResourceCapabilityRecord> EnsurePersonaEndpointCapabilityAsync(
@@ -1812,7 +2132,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                             "NotEvaluated",
                             createResult.StatusCode,
                             "CreateSetupFailed",
-                            $"ChainType=C1; Endpoints={endpointsList}; StopStep=Create; EntityId=none; ObservationSource=None; Law=Law4");
+                            $"ChainType=C1; Endpoints={endpointsList}; StopStep=Create; EntityId=none; ObservationSource=None; Law=Law4; RejectionReason={ExtractRejectionReason(createResult)}");
                         continue;
                     }
 
@@ -3291,7 +3611,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         "NotEvaluated",
                         createResult.StatusCode,
                         "CreateSetupFailed",
-                        $"ChainType=C4; Endpoints={endpointsList}; StopStep=Create; EntityId=none; ObservationSource=None; Law=Law4");
+                        $"ChainType=C4; Endpoints={endpointsList}; StopStep=Create; EntityId=none; ObservationSource=None; Law=Law4; RejectionReason={ExtractRejectionReason(createResult)}");
                     continue;
                 }
 
@@ -4828,7 +5148,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     "NotEvaluated",
                     createResult.StatusCode,
                     "RaceSetupCreateFailed",
-                    $"ChainType=C6; Endpoints={endpointsList}; StopStep=RaceSetupCreate; EntityId=none; ObservationSource=None; Law=Law4");
+                    $"ChainType=C6; Endpoints={endpointsList}; StopStep=RaceSetupCreate; EntityId=none; ObservationSource=None; Law=Law4; RejectionReason={ExtractRejectionReason(createResult)}");
                 continue;
             }
 
@@ -5480,9 +5800,17 @@ public sealed class CombinatorialFlowMatrixRunner(
             {
                 baselineDeniedByPersona[persona] = deniedList;
             }
+            else if (persona == SecurityPersonaDescriptor.IntraTenantNonOwner)
+            {
+                // U1: IntraTenantNonOwner is a same-tenant peer who legitimately holds equal role permissions in many apps;
+                // do not inflate C7 Attempted counts when zero forbidden baseline endpoints exist for this peer.
+                state.SetPersonaOperationalWarning(
+                    persona,
+                    "PersonaNotPrivilegeRestricted: zero forbidden baseline endpoints found for C7 (peer has owner privileges; C7 not applicable)");
+            }
             else
             {
-                // Y7: Operational persona found ZERO forbidden baseline endpoints (e.g. unprivileged persona
+                // Y7: Operational low-privilege persona found ZERO forbidden baseline endpoints (e.g. unprivileged persona
                 // was mistakenly assigned an Admin role). Record warning + explicit NotEvaluated rows for all planned grants.
                 state.SetPersonaOperationalWarning(
                     persona,
@@ -5673,7 +6001,6 @@ public sealed class CombinatorialFlowMatrixRunner(
                     grantEndpoint.Endpoint,
                     targetRoleId,
                     namedOverride: ("roleId", targetRoleId));
-                string grantBody = BuildPrivilegeGrantBodyJson(grantEndpoint.Endpoint, targetRoleId, candidateFeatures);
 
                 FlowEntityRowSnapshot beforeGrantSnapshot = await FlowDataStateOracle
                     .CaptureEntityRowSnapshotAsync(
@@ -5685,6 +6012,22 @@ public sealed class CombinatorialFlowMatrixRunner(
                         observedSqlTables: null,
                         explicitTableMappings: state.ResourceTableMappings)
                     .ConfigureAwait(false);
+
+                List<string> dbPrivilegeEntityIds = await CollectDbPrivilegeEntityIdsAsync(
+                        state.Context.HostContext.Services,
+                        candidateFeatures,
+                        beforeGrantSnapshot?.TableName,
+                        beforeGrantSnapshot?.EntityTypeName,
+                        state.Logger,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                string grantBody = BuildPrivilegeGrantBodyJson(
+                    grantEndpoint.Endpoint,
+                    targetRoleId,
+                    candidateFeatures,
+                    dbPrivilegeEntityIds,
+                    beforeGrantSnapshot);
 
                 StepExecutionResult grantResult = await SendStepAsync(
                         state,
@@ -6315,9 +6658,40 @@ public sealed class CombinatorialFlowMatrixRunner(
                 .ConfigureAwait(false);
         }
 
+        bool hasCreateProducer = family.Producers.Count > 0
+            || family.Endpoints.Any(static e =>
+                string.Equals(e.Endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+                && !HasRoutePlaceholder(e.Endpoint)
+                && !IsRevokeOrLogoutEndpoint(e));
+
+        // U2: Track entity IDs that have already been deleted or mutated by a prior persona so subsequent
+        // personas never attack an already-deleted record (eliminates Group a false OwnerControlFailed).
+        HashSet<string> consumedEntityIds = new(StringComparer.OrdinalIgnoreCase);
+
+        string? PickNonConsumedPooledOwnerId(string? preferredBaselineId)
+        {
+            if (!string.IsNullOrWhiteSpace(preferredBaselineId) && !consumedEntityIds.Contains(preferredBaselineId))
+            {
+                return preferredBaselineId;
+            }
+
+            foreach (string candidate in state.ValuePool.GetAllIds(family.ResourceFamily, SecurityPersonaDescriptor.AuthorizedOwner))
+            {
+                if (!string.IsNullOrWhiteSpace(candidate) && !consumedEntityIds.Contains(candidate))
+                {
+                    return candidate;
+                }
+            }
+
+            return null;
+        }
+
         foreach (ClassifiedEndpointNode target in targets)
         {
             bool isDelete = deleteTargets.Contains(target);
+            bool isUpsertPost = !isDelete
+                && string.Equals(target.Endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+                && IsUpsertRoute(target.Endpoint);
             bool targetHasBaseline = state.TryGetSuccessfulOwnerBaseline(
                 target.Endpoint.EndpointId,
                 out SecuritySuccessfulOwnerBaselineSample? targetBaselineSample);
@@ -6335,38 +6709,66 @@ public sealed class CombinatorialFlowMatrixRunner(
                     return;
                 }
 
-                // If previous delete removed idA, recreate a fresh disposable entity (or fall back to baseline sample).
-                if (string.IsNullOrWhiteSpace(idA) && !targetHasBaseline)
+                // U2: Allocate an isolated entity per persona. Prefer creating a fresh disposable owner entity
+                // when the current entity was already consumed/deleted (or whenever a prior persona already
+                // targeted idA), and fall back to a non-consumed pooled/MSEC103-shared entity ID.
+                string? cellTargetId = null;
+                bool cellTargetIsFresh = false;
+                StepExecutionResult? cellSetupStep = setupStep;
+                ClassifiedEndpointNode? cellSetupEndpoint = setupEndpoint;
+
+                if (!string.IsNullOrWhiteSpace(idA) && !consumedEntityIds.Contains(idA))
                 {
-                    (idA, setupStep, setupEndpoint, _) = await AcquireEntityForPersonaAsync(
-                            family,
-                            SecurityPersonaDescriptor.AuthorizedOwner,
-                            state,
-                            cancellationToken)
-                        .ConfigureAwait(false);
-                    isFreshIdA = setupStep is not null;
-                    if (string.IsNullOrWhiteSpace(idA))
+                    cellTargetId = idA;
+                    cellTargetIsFresh = isFreshIdA;
+                }
+                else if (hasCreateProducer && state.HasBudget(requiredRequests: 3))
+                {
+                    (string? freshId, StepExecutionResult? freshStep, ClassifiedEndpointNode? freshEp, _) =
+                        await AcquireEntityForPersonaAsync(
+                                family,
+                                SecurityPersonaDescriptor.AuthorizedOwner,
+                                state,
+                                cancellationToken,
+                                forceFreshCreate: true)
+                            .ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(freshId) && !consumedEntityIds.Contains(freshId))
                     {
-                        state.RecordChainAttempt("C8");
-                        bool personaBroken = !state.IsPersonaOperational(persona);
-                        state.RecordChainOutcome(
-                            "C8",
-                            completed: false,
-                            MSecurityRuleIds.MSEC303,
-                            persona,
-                            target.Endpoint.EndpointId,
-                            "NotEvaluated",
-                            personaBroken ? state.GetPersonaObservedStatusCode(persona) : (setupStep?.StatusCode ?? 0),
-                            personaBroken ? "AttackerPersonaNotOperational" : "OwnerEntityRecreateFailed",
-                            $"ChainType=C8a; Endpoints=[{setupEndpoint?.Endpoint.EndpointId ?? "producer"},{target.Endpoint.EndpointId}]; StopStep=OwnerEntityRecreate; EntityId=none; ObservationSource=None; Law=Law1{(personaBroken ? $"; {state.FormatPersonaOperationalDiagnostics(persona)}" : string.Empty)}");
-                        continue;
+                        cellTargetId = freshId;
+                        cellTargetIsFresh = true;
+                        cellSetupStep = freshStep;
+                        cellSetupEndpoint = freshEp;
                     }
                 }
 
-                string? effectiveTargetId = !string.IsNullOrWhiteSpace(idA) ? idA : targetBaselineSample?.EntityId;
-                bool usingFreshEntity = isFreshIdA && !string.IsNullOrWhiteSpace(idA);
+                if (string.IsNullOrWhiteSpace(cellTargetId))
+                {
+                    cellTargetId = PickNonConsumedPooledOwnerId(targetBaselineSample?.EntityId);
+                    cellTargetIsFresh = false;
+                }
+
+                if (string.IsNullOrWhiteSpace(cellTargetId) && !targetHasBaseline)
+                {
+                    state.RecordChainAttempt("C8");
+                    bool personaBroken = !state.IsPersonaOperational(persona);
+                    state.RecordChainOutcome(
+                        "C8",
+                        completed: false,
+                        MSecurityRuleIds.MSEC303,
+                        persona,
+                        target.Endpoint.EndpointId,
+                        "NotEvaluated",
+                        personaBroken ? state.GetPersonaObservedStatusCode(persona) : (cellSetupStep?.StatusCode ?? 0),
+                        personaBroken ? "AttackerPersonaNotOperational" : "OwnerEntityRecreateFailed",
+                        $"ChainType=C8a; Endpoints=[{cellSetupEndpoint?.Endpoint.EndpointId ?? "producer"},{target.Endpoint.EndpointId}]; StopStep=OwnerEntityRecreate; EntityId=none; ObservationSource=None; Law=Law1{(personaBroken ? $"; {state.FormatPersonaOperationalDiagnostics(persona)}" : string.Empty)}");
+                    continue;
+                }
+
+                string? effectiveTargetId = cellTargetId ?? targetBaselineSample?.EntityId;
+                bool usingFreshEntity = cellTargetIsFresh && !string.IsNullOrWhiteSpace(cellTargetId);
 
                 state.RecordChainAttempt("C8");
+                IReadOnlyCollection<string>? mergedBeforeTables = state.MergeObservedTables(family, cellSetupStep);
                 FlowEntityRowSnapshot beforeSnapshot = await FlowDataStateOracle
                     .CaptureEntityRowSnapshotAsync(
                         state.Context.HostContext.Services,
@@ -6374,9 +6776,20 @@ public sealed class CombinatorialFlowMatrixRunner(
                         family.ResourceFamily,
                         state.Logger,
                         cancellationToken,
-                        observedSqlTables: state.MergeObservedTables(family, setupStep),
+                        observedSqlTables: mergedBeforeTables,
                         explicitTableMappings: state.ResourceTableMappings)
                     .ConfigureAwait(false);
+
+                HashSet<string>? beforeUpsertTableKeys = isUpsertPost && state.HasObservableDbContext
+                    ? await CaptureTablePrimaryKeysAsync(
+                            state.Context.HostContext.Services,
+                            family,
+                            state.ResourceTableMappings,
+                            state.Logger,
+                            cancellationToken,
+                            observedTables: mergedBeforeTables)
+                        .ConfigureAwait(false)
+                    : null;
 
                 (string attackUrl, string? attackBody) = BuildC8RequestFromBaselineOrSynthetic(
                     target.Endpoint,
@@ -6388,6 +6801,20 @@ public sealed class CombinatorialFlowMatrixRunner(
                     uniqueMarker: $"C8a-{persona}",
                     beforeSnapshot: beforeSnapshot,
                     state: state);
+
+                if (!string.IsNullOrWhiteSpace(effectiveTargetId) && itemReader is not null)
+                {
+                    (attackUrl, attackBody) = await TrySyncConcurrencyTokenFromItemReaderAsync(
+                            state,
+                            itemReader,
+                            target.Endpoint,
+                            effectiveTargetId,
+                            attackUrl,
+                            attackBody,
+                            isDelete,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
 
                 StepExecutionResult attackResult = await SendStepAsync(
                         state,
@@ -6407,7 +6834,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         family.ResourceFamily,
                         state.Logger,
                         cancellationToken,
-                        observedSqlTables: state.MergeObservedTables(family, attackResult, setupStep is not null ? [setupStep] : null),
+                        observedSqlTables: state.MergeObservedTables(family, attackResult, cellSetupStep is not null ? [cellSetupStep] : null),
                         explicitTableMappings: state.ResourceTableMappings)
                     .ConfigureAwait(false);
 
@@ -6416,6 +6843,45 @@ public sealed class CombinatorialFlowMatrixRunner(
                     afterSnapshot,
                     attackResult.PeerCalls,
                     effectiveTargetId);
+
+                // U2: Detect accidental second-INSERT on upsert POST (row count increased without modifying effectiveTargetId).
+                if (isUpsertPost && attackResult.IsSuccess && beforeUpsertTableKeys is not null && !delta.RowChanged && !delta.RowDeleted)
+                {
+                    HashSet<string>? afterUpsertTableKeys = await CaptureTablePrimaryKeysAsync(
+                            state.Context.HostContext.Services,
+                            family,
+                            state.ResourceTableMappings,
+                            state.Logger,
+                            cancellationToken,
+                            observedTables: state.MergeObservedTables(family, attackResult, cellSetupStep is not null ? [cellSetupStep] : null))
+                        .ConfigureAwait(false);
+                    if (afterUpsertTableKeys is not null && afterUpsertTableKeys.Count > beforeUpsertTableKeys.Count)
+                    {
+                        state.RecordChainOutcome(
+                            "C8",
+                            completed: false,
+                            MSecurityRuleIds.MSEC303,
+                            persona,
+                            target.Endpoint.EndpointId,
+                            "NotEvaluated",
+                            attackResult.StatusCode,
+                            "UpsertCreatedNewRowNotUpdate",
+                            $"ChainType=C8a; Endpoints=[{cellSetupEndpoint?.Endpoint.EndpointId ?? "seed"},{target.Endpoint.EndpointId}]; StopStep=ActorSwitch; EntityId={beforeSnapshot.KeyValue ?? effectiveTargetId ?? "none"}; ObservationSource={delta.ObservationSource}; BeforeRowCount={beforeUpsertTableKeys.Count}; AfterRowCount={afterUpsertTableKeys.Count}; Law=Law1");
+                        continue;
+                    }
+                }
+
+                // Mark target ID as consumed whenever an attacker mutates/deletes it so the next persona gets a fresh target.
+                if (!string.IsNullOrWhiteSpace(effectiveTargetId)
+                    && (delta.RowDeleted || delta.RowChanged || (isDelete && attackResult.IsSuccess)))
+                {
+                    consumedEntityIds.Add(effectiveTargetId);
+                    if (string.Equals(idA, effectiveTargetId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        idA = null;
+                        isFreshIdA = false;
+                    }
+                }
 
                 // J10: When an attacker PUT/PATCH returned 2xx with zero DB change, retry ONCE with a
                 // guaranteed-different mutation payload before concluding Law 1 (never emit false Pass).
@@ -6501,13 +6967,28 @@ public sealed class CombinatorialFlowMatrixRunner(
                             (string ctrlUrl, string? ctrlBody) = BuildC8RequestFromBaselineOrSynthetic(
                                 target.Endpoint,
                                 family.SingularName,
-                                ctrlId ?? ownerCtrlSample?.EntityId,
+                                ctrlId ?? ownerCtrlSample?.EntityId ?? targetEntityIdForControl,
                                 isFreshEntityId: isDelete ? ctrlIsFresh : false,
                                 isDelete: isDelete,
                                 isOwnerControl: true,
                                 uniqueMarker: "OwnerControl",
                                 beforeSnapshot: null,
                                 state: state);
+
+                            string? ctrlEffectiveId = ctrlId ?? ownerCtrlSample?.EntityId ?? targetEntityIdForControl;
+                            if (!string.IsNullOrWhiteSpace(ctrlEffectiveId) && itemReader is not null)
+                            {
+                                (ctrlUrl, ctrlBody) = await TrySyncConcurrencyTokenFromItemReaderAsync(
+                                        state,
+                                        itemReader,
+                                        target.Endpoint,
+                                        ctrlEffectiveId,
+                                        ctrlUrl,
+                                        ctrlBody,
+                                        isDelete,
+                                        ct)
+                                    .ConfigureAwait(false);
+                            }
 
                             return await SendStepAsync(
                                     state,
@@ -6736,7 +7217,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         continue;
                     }
 
-                    string? callerUserId = ExtractCallerUserIdFromAuthHeader(attackResult.AppliedAuthorizationHeader);
+                    string? callerUserId = state.GetCachedOrExtractCallerUserId(attackResult.AppliedAuthorizationHeader);
                     bool realWriteOccurred = delta.RowChanged || delta.RowDeleted || delta.PeerSqlWriteCount > 0;
                     bool snapshotProvesDistinctOwner = realWriteOccurred
                         && persona == SecurityPersonaDescriptor.IntraTenantNonOwner
@@ -6867,17 +7348,19 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
         }
 
+        // Prefer healthy AuthorizedOwner over non-operational attacker personas (e.g. broken 401/403 setup)
+        // so C8b mass-assignment ownership hijack is never sabotaged by a non-operational actor holding a pooled ID.
+        if (!actorCandidates.Contains(SecurityPersonaDescriptor.AuthorizedOwner))
+        {
+            actorCandidates.Add(SecurityPersonaDescriptor.AuthorizedOwner);
+        }
+
         foreach (SecurityPersonaDescriptor candidate in nonLowPrivCandidates)
         {
             if (!actorCandidates.Contains(candidate))
             {
                 actorCandidates.Add(candidate);
             }
-        }
-
-        if (!actorCandidates.Contains(SecurityPersonaDescriptor.AuthorizedOwner))
-        {
-            actorCandidates.Add(SecurityPersonaDescriptor.AuthorizedOwner);
         }
 
         bool foundAnyCandidate = false;
@@ -6993,7 +7476,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             // Resolve actor's actual runtime user/tenant identity from JWT/headers alongside Owner A's identity.
             string? actorAuthHeader = createBStep?.AppliedAuthorizationHeader ?? readStep?.AppliedAuthorizationHeader;
-            string? actorUserId = ExtractCallerUserIdFromAuthHeader(actorAuthHeader)
+            string? actorUserId = state.GetCachedOrExtractCallerUserId(actorAuthHeader)
                 ?? (actorPersona == SecurityPersonaDescriptor.AuthorizedOwner ? ownerUserId : state.Context.UserBId);
             string? actorTenantId = createBStep?.AppliedTenantHeader
                 ?? readStep?.AppliedTenantHeader
@@ -10601,7 +11084,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 family,
                                 readResult,
                                 extraObservedSteps.Count > 0 ? extraObservedSteps : null),
-                            explicitTableMappings: state.ResourceTableMappings)
+                            explicitTableMappings: state.ResourceTableMappings,
+                            callerTenantId: !isSameTenantTarget ? attackerTenantId : null)
                         .ConfigureAwait(false);
                 }
 
@@ -11979,7 +12463,11 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 if (envelopeOverride is null && string.IsNullOrWhiteSpace(rawAuthorizationHeaderOverride))
                 {
-                    string? observedUserId = ExtractCallerUserIdFromAuthHeader(appliedAuthHeader);
+                    string? observedUserId = await ResolveAndCacheCallerUserIdFromJwtAndDbAsync(
+                            state,
+                            appliedAuthHeader,
+                            cancellationToken)
+                        .ConfigureAwait(false);
                     string? observedTenantId = !string.IsNullOrWhiteSpace(appliedTenantHeader)
                         ? appliedTenantHeader
                         : ExtractJwtClaimValue(appliedAuthHeader, "tenant_id")
@@ -12154,6 +12642,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                             probeBodyFactory: null,
                             observedStatusCode: statusCode);
                     }
+
+                    state.RecordObservedSqlTablesFromStep(stepResult);
 
                     return stepResult;
                 }
@@ -12413,7 +12903,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
         IReadOnlyCollection<string>? observedSqlTables = state.MergeObservedTables(family, createResult);
-        string? creatorUserId = ExtractCallerUserIdFromAuthHeader(createResult.AppliedAuthorizationHeader);
+        string? creatorUserId = state.GetCachedOrExtractCallerUserId(createResult.AppliedAuthorizationHeader);
         string? creatorTenantId = !string.IsNullOrWhiteSpace(createResult.AppliedTenantHeader)
             ? createResult.AppliedTenantHeader
             : ExtractJwtClaimValue(createResult.AppliedAuthorizationHeader, "tenant_id")
@@ -12837,6 +13327,35 @@ public sealed class CombinatorialFlowMatrixRunner(
             && rawSeeded is IReadOnlyDictionary<string, IReadOnlyList<string>> seededByFamily)
         {
             foreach ((string key, IReadOnlyList<string> ids) in seededByFamily)
+            {
+                if (string.IsNullOrWhiteSpace(key) || ids is null)
+                {
+                    continue;
+                }
+
+                state.RecordRawSeededResourceIds(key, ids);
+                IReadOnlyList<string> matchedFamilies = ResolveMatchingFamilyKeys(flowGraph, key);
+                foreach (string id in ids)
+                {
+                    if (string.IsNullOrWhiteSpace(id))
+                    {
+                        continue;
+                    }
+
+                    foreach (string family in matchedFamilies)
+                    {
+                        state.ValuePool.RecordValue(family, SecurityPersonaDescriptor.AuthorizedOwner, "id", id, isCreatedOrSeeded: true);
+                    }
+                }
+            }
+        }
+
+        // 2b (U2): Import DB-harvested and seeded entity IDs shared by Enterprise MSEC103 so C8 and MSEC103
+        // operate on the same canonical entity catalog.
+        if (state.Context.HostContext.Properties.TryGetValue(SimulationPropertyKeys.DiscoveredDbResourceIds, out object? rawDiscovered)
+            && rawDiscovered is IReadOnlyDictionary<string, IReadOnlyList<string>> discoveredByFamily)
+        {
+            foreach ((string key, IReadOnlyList<string> ids) in discoveredByFamily)
             {
                 if (string.IsNullOrWhiteSpace(key) || ids is null)
                 {
@@ -13377,11 +13896,31 @@ public sealed class CombinatorialFlowMatrixRunner(
         bool compactTag = false,
         bool disableUniqueTag = false)
     {
+        string? provenCreateTemplate = null;
         if (state is not null
             && state.OwnerBaselinePayloadOverrides.TryGetValue(endpoint.EndpointId, out string? overrideJson)
             && !string.IsNullOrWhiteSpace(overrideJson))
         {
-            return overrideJson;
+            provenCreateTemplate = overrideJson;
+        }
+        else if (state is not null
+            && state.TryGetSuccessfulOwnerBaseline(endpoint.EndpointId, out SecuritySuccessfulOwnerBaselineSample? ownerSample)
+            && !string.IsNullOrWhiteSpace(ownerSample?.RequestBodyJson))
+        {
+            provenCreateTemplate = ownerSample.RequestBodyJson;
+        }
+
+        if (!string.IsNullOrWhiteSpace(provenCreateTemplate))
+        {
+            string createNonce = !string.IsNullOrWhiteSpace(uniqueSuffix)
+                ? uniqueSuffix.Trim()
+                : (state?.NextDeterministicHex(6) ?? "a1b2c3");
+            return PrepareFreshCreateBodyFromProvenTemplate(
+                provenCreateTemplate,
+                endpoint,
+                createNonce,
+                isUpsert: IsUpsertRoute(endpoint),
+                state?.Logger);
         }
 
         JsonObject? baseline = _boundaryExtractor.BuildBaselinePayload(endpoint);
@@ -13391,6 +13930,24 @@ public sealed class CombinatorialFlowMatrixRunner(
         }
 
         baseline ??= new JsonObject();
+
+        // U2: On upsert POST endpoints (e.g. /items/create-or-update), strip primary ID keys from synthesized
+        // create baselines AND skip them in CLR DTO fallback fill so create mode NEVER sends placeholder IDs
+        // like "itemId":"11111111-1111-1111-1111-111111111111" that accidentally route into the update branch.
+        HashSet<string>? upsertPrimaryIdKeys = IsUpsertRoute(endpoint)
+            ? BuildEntityPrimaryIdKeys(endpoint, familySingularName: null)
+            : null;
+        if (upsertPrimaryIdKeys is not null)
+        {
+            List<string> keysToRemove = baseline
+                .Select(static kv => kv.Key)
+                .Where(k => upsertPrimaryIdKeys.Contains(NormalizeFieldIdentifier(k)))
+                .ToList();
+            foreach (string keyToRemove in keysToRemove)
+            {
+                baseline.Remove(keyToRemove);
+            }
+        }
 
         EndpointBranchSeedCorpus? corpus = branchSeeds is not null
             && branchSeeds.TryGetValue(endpoint.EndpointId, out EndpointBranchSeedCorpus? found)
@@ -13461,6 +14018,12 @@ public sealed class CombinatorialFlowMatrixRunner(
                 foreach (PropertyInfo prop in bodyType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
                 {
                     if (!prop.CanWrite || prop.GetIndexParameters().Length > 0)
+                    {
+                        continue;
+                    }
+
+                    if (upsertPrimaryIdKeys is not null
+                        && upsertPrimaryIdKeys.Contains(NormalizeFieldIdentifier(prop.Name)))
                     {
                         continue;
                     }
@@ -13630,7 +14193,17 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                     if (shouldSubstituteEntityId && !string.IsNullOrWhiteSpace(effectiveEntityId))
                     {
-                        SubstituteEntityIdInJsonObject(cloned, endpoint, familySingularName, effectiveEntityId);
+                        SubstituteEntityIdInJsonObject(
+                            cloned,
+                            endpoint,
+                            familySingularName,
+                            effectiveEntityId,
+                            baselineSample?.EntityId);
+
+                        if (isFreshEntityId && beforeSnapshot is { Found: true } && beforeSnapshot.ColumnValues.Count > 0)
+                        {
+                            SyncUniqueKeyFieldsFromRowSnapshot(cloned, beforeSnapshot);
+                        }
                     }
 
                     if (!isOwnerControl && !isDelete)
@@ -13667,18 +14240,237 @@ public sealed class CombinatorialFlowMatrixRunner(
         return (requestUrl, syntheticBody);
     }
 
-    private void SubstituteEntityIdInJsonObject(
+    private static void SyncUniqueKeyFieldsFromRowSnapshot(
         JsonObject payload,
+        FlowEntityRowSnapshot snapshot)
+    {
+        Dictionary<string, string> normalizedSnapshotCols = new(StringComparer.OrdinalIgnoreCase);
+        foreach ((string col, string? val) in snapshot.ColumnValues)
+        {
+            if (!string.IsNullOrWhiteSpace(val))
+            {
+                normalizedSnapshotCols.TryAdd(NormalizeFieldIdentifier(col), val.Trim());
+            }
+        }
+
+        if (normalizedSnapshotCols.Count == 0)
+        {
+            return;
+        }
+
+        List<string> keys = [.. payload.Select(static kv => kv.Key)];
+        foreach (string key in keys)
+        {
+            string norm = NormalizeFieldIdentifier(key);
+            bool looksLikeUniqueKey =
+                norm.Contains("tax", StringComparison.OrdinalIgnoreCase)
+                || norm.Contains("username", StringComparison.OrdinalIgnoreCase)
+                || norm.Equals("login", StringComparison.OrdinalIgnoreCase)
+                || norm.Contains("email", StringComparison.OrdinalIgnoreCase)
+                || norm.Equals("code", StringComparison.OrdinalIgnoreCase)
+                || norm.EndsWith("code", StringComparison.OrdinalIgnoreCase)
+                || norm.Contains("slug", StringComparison.OrdinalIgnoreCase);
+            if (!looksLikeUniqueKey)
+            {
+                continue;
+            }
+
+            if (payload[key] is JsonValue jv && jv.TryGetValue<string>(out _)
+                && normalizedSnapshotCols.TryGetValue(norm, out string? existingVal))
+            {
+                payload[key] = existingVal;
+            }
+        }
+    }
+
+    private async Task<(string Url, string? Body)> TrySyncConcurrencyTokenFromItemReaderAsync(
+        SimulationExecutionState state,
+        ClassifiedEndpointNode itemReader,
+        MApiSecurityEndpointNode targetEndpoint,
+        string entityId,
+        string requestUrl,
+        string? requestBody,
+        bool isDelete,
+        CancellationToken cancellationToken)
+    {
+        bool needsQueryVersion = targetEndpoint.Transport.Parameters.Any(static p =>
+            string.Equals(p.Source, "Query", StringComparison.OrdinalIgnoreCase)
+            && (p.Name.Contains("version", StringComparison.OrdinalIgnoreCase)
+                || p.Name.Contains("etag", StringComparison.OrdinalIgnoreCase)
+                || p.Name.Contains("concurrency", StringComparison.OrdinalIgnoreCase)));
+        bool bodyHasVersionField = !string.IsNullOrWhiteSpace(requestBody)
+            && (requestBody.Contains("rowVersion", StringComparison.OrdinalIgnoreCase)
+                || requestBody.Contains("concurrencyStamp", StringComparison.OrdinalIgnoreCase)
+                || requestBody.Contains("etag", StringComparison.OrdinalIgnoreCase));
+
+        if (!needsQueryVersion && !bodyHasVersionField)
+        {
+            return (requestUrl, requestBody);
+        }
+
+        if (!state.HasBudget(1))
+        {
+            return (requestUrl, requestBody);
+        }
+
+        string readUrl = MaterializeRoute(itemReader.Endpoint, entityId, state: state);
+        StepExecutionResult readStep = await SendStepAsync(
+                state,
+                itemReader.Endpoint,
+                readUrl,
+                SecurityPersonaDescriptor.AuthorizedOwner,
+                jsonBody: null,
+                stepIndex: 0,
+                chainLabel: "SyncConcurrencyToken",
+                cancellationToken,
+                isOperationalProbe: true)
+            .ConfigureAwait(false);
+
+        if (!readStep.IsSuccess || string.IsNullOrWhiteSpace(readStep.ResponseBody))
+        {
+            return (requestUrl, requestBody);
+        }
+
+        string? freshVersionToken = ExtractConcurrencyTokenFromJson(readStep.ResponseBody);
+        if (string.IsNullOrWhiteSpace(freshVersionToken))
+        {
+            return (requestUrl, requestBody);
+        }
+
+        string updatedUrl = requestUrl;
+        if (needsQueryVersion)
+        {
+            MApiParameterDescriptor? versionParam = targetEndpoint.Transport.Parameters.FirstOrDefault(static p =>
+                string.Equals(p.Source, "Query", StringComparison.OrdinalIgnoreCase)
+                && (p.Name.Contains("version", StringComparison.OrdinalIgnoreCase)
+                    || p.Name.Contains("etag", StringComparison.OrdinalIgnoreCase)
+                    || p.Name.Contains("concurrency", StringComparison.OrdinalIgnoreCase)));
+            if (versionParam is not null)
+            {
+                string paramName = versionParam.Name;
+                string encodedVal = Uri.EscapeDataString(freshVersionToken);
+                int qIdx = updatedUrl.IndexOf('?', StringComparison.Ordinal);
+                if (qIdx < 0)
+                {
+                    updatedUrl = $"{updatedUrl}?{paramName}={encodedVal}";
+                }
+                else
+                {
+                    string basePath = updatedUrl[..qIdx];
+                    string[] pairs = updatedUrl[(qIdx + 1)..].Split('&', StringSplitOptions.RemoveEmptyEntries);
+                    List<string> kept = pairs
+                        .Where(p => !p.StartsWith(paramName + "=", StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                    kept.Add($"{paramName}={encodedVal}");
+                    updatedUrl = $"{basePath}?{string.Join("&", kept)}";
+                }
+            }
+        }
+
+        string? updatedBody = requestBody;
+        if (!isDelete && bodyHasVersionField && !string.IsNullOrWhiteSpace(requestBody))
+        {
+            try
+            {
+                if (JsonNode.Parse(requestBody) is JsonObject obj)
+                {
+                    List<string> versionKeys = obj
+                        .Select(static kv => kv.Key)
+                        .Where(static k =>
+                            string.Equals(k, "rowVersion", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(k, "concurrencyStamp", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(k, "etag", StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                    foreach (string vk in versionKeys)
+                    {
+                        obj[vk] = freshVersionToken;
+                    }
+
+                    updatedBody = obj.ToJsonString();
+                }
+            }
+            catch (JsonException ex)
+            {
+                state.Logger.LogDebug(
+                    ex,
+                    "[CombinatorialFlowMatrixRunner] Failed updating concurrency token in request body for '{EndpointId}': {Message}",
+                    targetEndpoint.EndpointId,
+                    ex.Message);
+            }
+        }
+
+        return (updatedUrl, updatedBody);
+    }
+
+    private static string? ExtractConcurrencyTokenFromJson(string responseBody)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(responseBody);
+            JsonElement root = ResponseEnvelopeInspector.UnwrapEnvelopePayload(doc.RootElement) ?? doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            foreach (JsonProperty prop in root.EnumerateObject())
+            {
+                if ((string.Equals(prop.Name, "rowVersion", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(prop.Name, "concurrencyStamp", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(prop.Name, "etag", StringComparison.OrdinalIgnoreCase))
+                    && prop.Value.ValueKind == JsonValueKind.String)
+                {
+                    string? val = prop.Value.GetString();
+                    if (!string.IsNullOrWhiteSpace(val))
+                    {
+                        return val;
+                    }
+                }
+            }
+        }
+        catch (JsonException ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[CombinatorialFlowMatrixRunner] Failed parsing JSON for concurrency token extraction: {Message}",
+                ex.Message);
+        }
+
+        return null;
+    }
+
+    private static readonly HashSet<string> NonPrimaryTrailingIdNouns = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "tenant",
+        "customer",
+        "parent",
+        "module",
+        "owner",
+        "creator",
+        "updater",
+        "org",
+        "organization",
+        "company"
+    };
+
+    private static HashSet<string> BuildEntityPrimaryIdKeys(
         MApiSecurityEndpointNode endpoint,
-        string familySingularName,
-        string entityId)
+        string? familySingularName)
     {
         HashSet<string> targetIdKeys = new(StringComparer.OrdinalIgnoreCase)
         {
             "id",
-            "entityid",
-            $"{familySingularName}id"
+            "entityid"
         };
+
+        if (!string.IsNullOrWhiteSpace(familySingularName))
+        {
+            string normSingular = NormalizeFieldIdentifier(familySingularName);
+            if (!string.IsNullOrWhiteSpace(normSingular))
+            {
+                targetIdKeys.Add($"{normSingular}id");
+            }
+        }
 
         if (!string.IsNullOrWhiteSpace(endpoint.Transport.RouteTemplate))
         {
@@ -13692,20 +14484,216 @@ public sealed class CombinatorialFlowMatrixRunner(
                     targetIdKeys.Add(NormalizeFieldIdentifier(paramName));
                 }
             }
+
+            // U2: Derive trailing singular noun from compound resource segments (e.g. admin-roles -> roleId,
+            // eport-roles -> roleId, admin-users -> userId, vessel-visits -> visitId) without hardcoding domain names.
+            string[] segments = endpoint.Transport.RouteTemplate.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            foreach (string rawSeg in segments)
+            {
+                if (rawSeg.StartsWith('{') || rawSeg.Equals("api", StringComparison.OrdinalIgnoreCase)
+                    || (rawSeg.Length >= 2 && (rawSeg[0] is 'v' or 'V') && char.IsDigit(rawSeg[1])))
+                {
+                    continue;
+                }
+
+                string[] parts = rawSeg.Split(['-', '_'], StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 2)
+                {
+                    string trailing = ResourceFlowGraphBuilder.SingularizeResourceName(parts[^1]);
+                    string normTrailing = NormalizeFieldIdentifier(trailing);
+                    if (normTrailing.Length >= 3 && !NonPrimaryTrailingIdNouns.Contains(normTrailing))
+                    {
+                        targetIdKeys.Add($"{normTrailing}id");
+                    }
+                }
+                else if (parts.Length == 1)
+                {
+                    string single = ResourceFlowGraphBuilder.SingularizeResourceName(parts[0]);
+                    string normSingle = NormalizeFieldIdentifier(single);
+                    if (normSingle.Length >= 3
+                        && !NonPrimaryTrailingIdNouns.Contains(normSingle)
+                        && !string.Equals(normSingle, "create", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(normSingle, "update", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(normSingle, "upsert", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(normSingle, "delete", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(normSingle, "search", StringComparison.OrdinalIgnoreCase))
+                    {
+                        targetIdKeys.Add($"{normSingle}id");
+                    }
+                }
+            }
         }
+
+        return targetIdKeys;
+    }
+
+    private void SubstituteEntityIdInJsonObject(
+        JsonObject payload,
+        MApiSecurityEndpointNode endpoint,
+        string familySingularName,
+        string entityId,
+        string? baselineEntityId = null)
+    {
+        HashSet<string> targetIdKeys = BuildEntityPrimaryIdKeys(endpoint, familySingularName);
 
         List<string> matchingKeys = [];
         foreach (KeyValuePair<string, JsonNode?> kv in payload)
         {
-            if (targetIdKeys.Contains(NormalizeFieldIdentifier(kv.Key)))
+            string normKey = NormalizeFieldIdentifier(kv.Key);
+            if (targetIdKeys.Contains(normKey))
             {
                 matchingKeys.Add(kv.Key);
+            }
+            else if (!string.IsNullOrWhiteSpace(baselineEntityId)
+                && kv.Value is JsonValue jv
+                && jv.TryGetValue<string>(out string? curVal)
+                && !string.IsNullOrWhiteSpace(curVal)
+                && string.Equals(curVal.Trim(), baselineEntityId.Trim(), StringComparison.OrdinalIgnoreCase)
+                && !CrossTenantOwnershipResolver.IsTenantColumnNameHint(kv.Key))
+            {
+                // Value-matched primary ID property (works for ANY custom DTO primary-ID field name).
+                matchingKeys.Add(kv.Key);
+            }
+        }
+
+        if (matchingKeys.Count == 0 && IsUpsertRoute(endpoint))
+        {
+            // U2: Upsert POST baseline templates often omit or null the primary ID field (create mode).
+            // Explicitly inject the target entity ID property from the DTO so C8 performs an UPDATE, not a second CREATE.
+            IReadOnlyList<string> dtoProps = GetDtoPropertyNames(endpoint);
+            string? idPropToInsert = dtoProps.FirstOrDefault(p => targetIdKeys.Contains(NormalizeFieldIdentifier(p)));
+            if (!string.IsNullOrWhiteSpace(idPropToInsert))
+            {
+                string camelKey = char.ToLowerInvariant(idPropToInsert[0]) + idPropToInsert[1..];
+                matchingKeys.Add(camelKey);
+            }
+            else if (dtoProps.Count == 0)
+            {
+                matchingKeys.Add("id");
             }
         }
 
         foreach (string key in matchingKeys)
         {
             payload[key] = ConvertIdForField(endpoint, key, entityId);
+        }
+    }
+
+    private static string PrepareFreshCreateBodyFromProvenTemplate(
+        string templateJson,
+        MApiSecurityEndpointNode endpoint,
+        string createNonce,
+        bool isUpsert,
+        ILogger? logger)
+    {
+        try
+        {
+            JsonNode? parsed = JsonNode.Parse(templateJson);
+            if (parsed is not JsonObject obj)
+            {
+                return templateJson;
+            }
+
+            HashSet<string> primaryIdKeysToStrip = isUpsert
+                ? BuildEntityPrimaryIdKeys(endpoint, familySingularName: null)
+                : [];
+
+            Dictionary<string, int> maxLengths = new(StringComparer.OrdinalIgnoreCase);
+            foreach (MFieldConstraintDescriptor fc in endpoint.ValidationAndStorage.FieldConstraints)
+            {
+                if (fc.MaxLength is > 0)
+                {
+                    string leaf = ExtractLeafName(fc.FieldPath);
+                    if (!string.IsNullOrWhiteSpace(leaf) && !maxLengths.ContainsKey(leaf))
+                    {
+                        maxLengths[leaf] = fc.MaxLength.Value;
+                    }
+                }
+            }
+
+            foreach (MDbColumnConstraintDescriptor col in endpoint.ValidationAndStorage.DbColumnConstraints)
+            {
+                if (col.MaxLength is > 0 && !string.IsNullOrWhiteSpace(col.PropertyName))
+                {
+                    maxLengths[col.PropertyName] = maxLengths.TryGetValue(col.PropertyName, out int cur)
+                        ? Math.Min(cur, col.MaxLength.Value)
+                        : col.MaxLength.Value;
+                }
+            }
+
+            string shortTag = createNonce.Length > 6 ? createNonce[^6..] : createNonce;
+            string digitsTag = new string(shortTag.Select(c => (char)('0' + (Math.Abs(c) % 10))).ToArray());
+
+            List<string> keys = [.. obj.Select(static kv => kv.Key)];
+            foreach (string key in keys)
+            {
+                string compact = NormalizeFieldIdentifier(key);
+                if (isUpsert && primaryIdKeysToStrip.Contains(compact))
+                {
+                    obj.Remove(key);
+                    continue;
+                }
+
+                if (obj[key] is not JsonValue val || !val.TryGetValue<string>(out string? strVal) || string.IsNullOrWhiteSpace(strVal))
+                {
+                    continue;
+                }
+
+                // Never mutate GUID foreign keys, ISO dates, or short enum-like codes.
+                if (Guid.TryParse(strVal, out _) || DateTimeOffset.TryParse(strVal, CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
+                {
+                    continue;
+                }
+
+                int maxLen = maxLengths.TryGetValue(key, out int ml) ? ml : 64;
+                if (compact.Contains("email", StringComparison.OrdinalIgnoreCase))
+                {
+                    int atIdx = strVal.IndexOf('@', StringComparison.Ordinal);
+                    string domain = atIdx > 0 ? strVal[(atIdx + 1)..] : "example.test";
+                    string candidate = $"u{shortTag}@{domain}";
+                    obj[key] = candidate.Length <= maxLen ? candidate : candidate[..maxLen];
+                }
+                else if (compact.Contains("username", StringComparison.OrdinalIgnoreCase)
+                    || compact.Equals("login", StringComparison.OrdinalIgnoreCase)
+                    || compact.Contains("slug", StringComparison.OrdinalIgnoreCase))
+                {
+                    string candidate = $"u_{shortTag}";
+                    obj[key] = candidate.Length <= maxLen ? candidate : candidate[..maxLen];
+                }
+                else if (compact.Contains("tax", StringComparison.OrdinalIgnoreCase)
+                    || compact.Contains("phone", StringComparison.OrdinalIgnoreCase)
+                    || compact.Contains("mobile", StringComparison.OrdinalIgnoreCase))
+                {
+                    string baseDigits = new string(strVal.Where(char.IsDigit).ToArray());
+                    int targetLen = Math.Min(maxLen, Math.Max(8, baseDigits.Length > 0 ? baseDigits.Length : 10));
+                    string prefix = baseDigits.Length >= targetLen - digitsTag.Length && targetLen > digitsTag.Length
+                        ? baseDigits[..(targetLen - digitsTag.Length)]
+                        : "0900";
+                    string candidate = (prefix + digitsTag);
+                    obj[key] = candidate.Length <= targetLen ? candidate : candidate[..targetLen];
+                }
+                else if (compact.EndsWith("code", StringComparison.OrdinalIgnoreCase)
+                    || compact.Equals("name", StringComparison.OrdinalIgnoreCase)
+                    || compact.EndsWith("name", StringComparison.OrdinalIgnoreCase)
+                    || compact.Equals("title", StringComparison.OrdinalIgnoreCase))
+                {
+                    string suffix = $"_{shortTag}";
+                    int keep = Math.Max(1, Math.Min(strVal.Length, maxLen - suffix.Length));
+                    string candidate = strVal[..keep] + suffix;
+                    obj[key] = candidate.Length <= maxLen ? candidate : candidate[..maxLen];
+                }
+            }
+
+            return obj.ToJsonString();
+        }
+        catch (JsonException ex)
+        {
+            logger?.LogDebug(
+                ex,
+                "[CombinatorialFlowMatrixRunner] Could not clone proven create template for '{EndpointId}': {Message}",
+                endpoint.EndpointId,
+                ex.Message);
+            return templateJson;
         }
     }
 
@@ -14143,6 +15131,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         JsonObject payload = _boundaryExtractor.BuildBaselinePayload(endpoint) ?? new JsonObject();
         List<string> mutatedFields = [];
         HashSet<string> handledKeys = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> primaryIdKeys = BuildEntityPrimaryIdKeys(endpoint, familySingularName: null);
 
         string marker = string.IsNullOrWhiteSpace(uniqueMarker) ? "Modified" : uniqueMarker;
 
@@ -14151,7 +15140,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         {
             string leaf = ExtractLeafName(field.FieldPath);
             string camelLeaf = ToCamelCase(leaf);
-            if (!string.IsNullOrWhiteSpace(entityId) && string.Equals(leaf, "id", StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrWhiteSpace(entityId) && primaryIdKeys.Contains(NormalizeFieldIdentifier(leaf)))
             {
                 SetCamelCaseProperty(payload, field.FieldPath, ConvertIdForField(endpoint, field.FieldPath, entityId));
                 handledKeys.Add(camelLeaf);
@@ -14192,7 +15181,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     }
 
                     Type unwrapped = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
-                    if (!string.IsNullOrWhiteSpace(entityId) && string.Equals(prop.Name, "Id", StringComparison.OrdinalIgnoreCase))
+                    if (!string.IsNullOrWhiteSpace(entityId) && primaryIdKeys.Contains(NormalizeFieldIdentifier(prop.Name)))
                     {
                         payload[camel] = ConvertValueForClrType(entityId, unwrapped);
                         handledKeys.Add(camel);
@@ -14212,6 +15201,29 @@ public sealed class CombinatorialFlowMatrixRunner(
                         handledKeys.Add(camel);
                     }
                 }
+            }
+        }
+
+        // Preserve ownership/tenant/privilege columns on benign control mutations (never overwrite them with
+        // synthetic baseline placeholders like "sample" that could accidentally mass-assign and lock the actor out).
+        List<string> sensitiveControlKeys = payload
+            .Select(static kv => kv.Key)
+            .Where(static k =>
+                OwnershipFieldNames.Contains(k)
+                || PrivilegeFieldNames.Contains(k)
+                || CrossTenantOwnershipResolver.IsTenantColumnNameHint(k))
+            .ToList();
+        foreach (string sensitiveKey in sensitiveControlKeys)
+        {
+            if (beforeSnapshot is { Found: true }
+                && beforeSnapshot.ColumnValues.TryGetValue(sensitiveKey, out string? existingSensitive)
+                && !string.IsNullOrWhiteSpace(existingSensitive))
+            {
+                payload[sensitiveKey] = existingSensitive;
+            }
+            else
+            {
+                payload.Remove(sensitiveKey);
             }
         }
 
@@ -14514,6 +15526,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
 
             using IServiceScope scope = scopeFactory.CreateScope();
+            using IDisposable? tenantScope = FlowDataStateOracle.ApplyAmbientTenantScope(scope.ServiceProvider);
             foreach (Type dbCtxType in dbContextTypes)
             {
                 DbContext? dbContext;
@@ -15592,12 +16605,294 @@ public sealed class CombinatorialFlowMatrixRunner(
         return payload.ToJsonString();
     }
 
+    private static async Task<List<string>> CollectDbPrivilegeEntityIdsAsync(
+        IServiceProvider hostServices,
+        IReadOnlyList<string> candidateFeatureCodes,
+        string? roleTableName,
+        string? roleEntityTypeName,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        // U1: Keep privilege IDs grouped per (schema, table) catalog so multi-schema apps where two tables share
+        // the same table name (e.g. management.features vs eport.features) NEVER mix IDs or pick the wrong schema.
+        List<(string? Schema, string TableName, List<string> MatchedIds, List<string> ActiveIds)> perTableCatalogs = [];
+        HashSet<string> codeHints = new(candidateFeatureCodes, StringComparer.OrdinalIgnoreCase);
+        string? roleSchema = null;
+
+        foreach (IServiceProvider provider in CollectHostAndPeerServiceProviders(hostServices))
+        {
+            IServiceScopeFactory? scopeFactory = provider.GetService<IServiceScopeFactory>();
+            if (scopeFactory is null)
+            {
+                continue;
+            }
+
+            using IServiceScope scope = scopeFactory.CreateScope();
+            using IDisposable? tenantScope = FlowDataStateOracle.ApplyAmbientTenantScope(scope.ServiceProvider);
+            foreach (Type dbCtxType in DiscoverLoadedDbContextTypes(logger))
+            {
+                DbContext? dbContext;
+                try
+                {
+                    dbContext = scope.ServiceProvider.GetService(dbCtxType) as DbContext;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogDebug(
+                        ex,
+                        "[CombinatorialFlowMatrixRunner] Could not resolve DbContext '{DbContextType}' during C7 privilege entity lookup: {Message}",
+                        dbCtxType.FullName,
+                        ex.Message);
+                    continue;
+                }
+
+                if (dbContext is null || !dbContext.Database.IsRelational())
+                {
+                    continue;
+                }
+
+                foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
+                {
+                    string? tableName = entityType.GetTableName();
+                    if (string.IsNullOrWhiteSpace(tableName))
+                    {
+                        continue;
+                    }
+
+                    string clrName = entityType.ClrType.Name;
+                    if (roleSchema is null
+                        && !string.IsNullOrWhiteSpace(roleEntityTypeName)
+                        && string.Equals(clrName, roleEntityTypeName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        roleSchema = entityType.GetSchema();
+                    }
+                    bool looksLikePrivilegeCatalog =
+                        (tableName.Contains("feature", StringComparison.OrdinalIgnoreCase)
+                            || tableName.Contains("permission", StringComparison.OrdinalIgnoreCase)
+                            || tableName.Contains("privilege", StringComparison.OrdinalIgnoreCase)
+                            || clrName.Contains("feature", StringComparison.OrdinalIgnoreCase)
+                            || clrName.Contains("permission", StringComparison.OrdinalIgnoreCase)
+                            || clrName.Contains("privilege", StringComparison.OrdinalIgnoreCase))
+                        && !tableName.Contains("role", StringComparison.OrdinalIgnoreCase)
+                        && !clrName.Contains("role", StringComparison.OrdinalIgnoreCase)
+                        && !tableName.Contains("tenant", StringComparison.OrdinalIgnoreCase)
+                        && !clrName.Contains("tenant", StringComparison.OrdinalIgnoreCase);
+
+                    if (!looksLikePrivilegeCatalog)
+                    {
+                        continue;
+                    }
+
+                    IKey? pk = entityType.FindPrimaryKey();
+                    if (pk is null || pk.Properties.Count != 1)
+                    {
+                        continue;
+                    }
+
+                    StoreObjectIdentifier storeObject = StoreObjectIdentifier.Table(tableName, entityType.GetSchema());
+                    IProperty pkProp = pk.Properties[0];
+                    string? pkCol = pkProp.GetColumnName(storeObject) ?? pkProp.GetColumnName();
+                    if (string.IsNullOrWhiteSpace(pkCol))
+                    {
+                        continue;
+                    }
+
+                    string? codeCol = entityType.GetProperties()
+                        .Select(p => (Prop: p, Col: p.GetColumnName(storeObject) ?? p.GetColumnName()))
+                        .FirstOrDefault(x => !string.IsNullOrWhiteSpace(x.Col)
+                            && (x.Prop.Name.Contains("code", StringComparison.OrdinalIgnoreCase)
+                                || x.Prop.Name.Contains("name", StringComparison.OrdinalIgnoreCase)))
+                        .Col;
+                    string? deletedCol = entityType.GetProperties()
+                        .Select(p => (Prop: p, Col: p.GetColumnName(storeObject) ?? p.GetColumnName()))
+                        .FirstOrDefault(x => !string.IsNullOrWhiteSpace(x.Col)
+                            && (string.Equals(x.Prop.Name, "IsDeleted", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(NormalizeFieldIdentifier(x.Col), "isdeleted", StringComparison.OrdinalIgnoreCase)))
+                        .Col;
+
+                    List<string> tableMatched = [];
+                    List<string> tableActive = [];
+                    HashSet<string> tableSeen = new(StringComparer.OrdinalIgnoreCase);
+
+                    try
+                    {
+                        DbConnection connection = dbContext.Database.GetDbConnection();
+                        bool openedHere = false;
+                        if (connection.State != ConnectionState.Open)
+                        {
+                            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+                            openedHere = true;
+                        }
+
+                        try
+                        {
+                            string providerName = dbContext.Database.ProviderName ?? string.Empty;
+                            string quotedTable = FormatQuotedTableName(providerName, entityType.GetSchema(), tableName);
+                            List<string> cols = [QuoteSqlIdentifier(providerName, pkCol)];
+                            int codeIdx = -1;
+                            int delIdx = -1;
+                            if (!string.IsNullOrWhiteSpace(codeCol))
+                            {
+                                codeIdx = cols.Count;
+                                cols.Add(QuoteSqlIdentifier(providerName, codeCol));
+                            }
+
+                            if (!string.IsNullOrWhiteSpace(deletedCol))
+                            {
+                                delIdx = cols.Count;
+                                cols.Add(QuoteSqlIdentifier(providerName, deletedCol));
+                            }
+
+                            await using DbCommand cmd = connection.CreateCommand();
+                            cmd.CommandText = $"SELECT {string.Join(", ", cols)} FROM {quotedTable}";
+                            cmd.CommandType = CommandType.Text;
+                            await using DbDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                            int rowsRead = 0;
+                            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false) && rowsRead < 100)
+                            {
+                                rowsRead++;
+                                if (delIdx >= 0 && !reader.IsDBNull(delIdx))
+                                {
+                                    string? delStr = Convert.ToString(reader.GetValue(delIdx), CultureInfo.InvariantCulture);
+                                    if (string.Equals(delStr, "True", StringComparison.OrdinalIgnoreCase)
+                                        || string.Equals(delStr, "1", StringComparison.Ordinal))
+                                    {
+                                        continue;
+                                    }
+                                }
+
+                                object rawPk = reader.GetValue(0);
+                                if (rawPk is null or DBNull)
+                                {
+                                    continue;
+                                }
+
+                                string? idStr = rawPk is Guid g
+                                    ? g.ToString("D")
+                                    : Convert.ToString(rawPk, CultureInfo.InvariantCulture);
+                                if (string.IsNullOrWhiteSpace(idStr) || !tableSeen.Add(idStr.Trim()))
+                                {
+                                    continue;
+                                }
+
+                                string cleanId = idStr.Trim();
+                                string? codeVal = codeIdx >= 0 && !reader.IsDBNull(codeIdx)
+                                    ? Convert.ToString(reader.GetValue(codeIdx), CultureInfo.InvariantCulture)?.Trim()
+                                    : null;
+
+                                if (!string.IsNullOrWhiteSpace(codeVal) && codeHints.Contains(codeVal))
+                                {
+                                    tableMatched.Add(cleanId);
+                                }
+                                else if (tableActive.Count < 100)
+                                {
+                                    tableActive.Add(cleanId);
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            if (openedHere && connection.State == ConnectionState.Open)
+                            {
+                                await connection.CloseAsync().ConfigureAwait(false);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogDebug(
+                            ex,
+                            "[CombinatorialFlowMatrixRunner] Failed querying privilege catalog table '{TableName}' for C7: {Message}",
+                            tableName,
+                            ex.Message);
+                    }
+
+                    if (tableMatched.Count > 0 || tableActive.Count > 0)
+                    {
+                        perTableCatalogs.Add((entityType.GetSchema(), tableName, tableMatched, tableActive));
+                    }
+                }
+            }
+        }
+
+        if (perTableCatalogs.Count == 0)
+        {
+            return [];
+        }
+
+        // Select ONE coherent catalog table:
+        // 1. Exact EF schema parity with the target role entity (e.g. management.roles -> management.features,
+        //    eport.roles -> eport.features) — decisive when multiple schemas share the same table name.
+        // 2. Code matches from the endpoint's feature hints.
+        // 3. Table-name prefix parity (e.g. roles -> features vs eport_roles -> eport_features).
+        string? rolePrefix = null;
+        if (!string.IsNullOrWhiteSpace(roleTableName))
+        {
+            int sepIdx = roleTableName.IndexOf('_');
+            if (sepIdx > 0)
+            {
+                rolePrefix = roleTableName[..sepIdx];
+            }
+        }
+
+        (string? _, string _, List<string> winMatched, List<string> winActive) = perTableCatalogs
+            .OrderByDescending(c =>
+            {
+                if (!string.IsNullOrWhiteSpace(roleSchema))
+                {
+                    return string.Equals(c.Schema, roleSchema, StringComparison.OrdinalIgnoreCase) ? 3 : 0;
+                }
+
+                return 0;
+            })
+            .ThenByDescending(static c => c.MatchedIds.Count)
+            .ThenByDescending(c =>
+            {
+                bool tableHasPrefix = c.TableName.Contains('_');
+                if (rolePrefix is not null)
+                {
+                    return c.TableName.StartsWith(rolePrefix + "_", StringComparison.OrdinalIgnoreCase) ? 2 : 0;
+                }
+
+                return !tableHasPrefix ? 2 : 1;
+            })
+            .ThenBy(static c => c.TableName.Length)
+            .First();
+
+        List<string> selected = [.. winMatched];
+        foreach (string id in winActive)
+        {
+            if (selected.Count >= 100)
+            {
+                break;
+            }
+
+            selected.Add(id);
+        }
+
+        return selected;
+    }
+
     private string BuildPrivilegeGrantBodyJson(
         MApiSecurityEndpointNode endpoint,
         string? targetRoleId,
-        IReadOnlyList<string> candidateFeatures)
+        IReadOnlyList<string> candidateFeatures,
+        IReadOnlyList<string>? dbPrivilegeEntityIds = null,
+        FlowEntityRowSnapshot? roleSnapshot = null)
     {
         JsonObject payload = _boundaryExtractor.BuildBaselinePayload(endpoint) ?? new JsonObject();
+
+        Dictionary<string, string> roleSnapshotCols = new(StringComparer.OrdinalIgnoreCase);
+        if (roleSnapshot is { Found: true })
+        {
+            foreach ((string col, string? val) in roleSnapshot.ColumnValues)
+            {
+                if (!string.IsNullOrWhiteSpace(val))
+                {
+                    roleSnapshotCols.TryAdd(NormalizeFieldIdentifier(col), val.Trim());
+                }
+            }
+        }
 
         if (!string.IsNullOrWhiteSpace(endpoint.Transport.RequestBodyTypeName))
         {
@@ -15613,6 +16908,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                     string camel = ToCamelCase(prop.Name);
                     Type propType = prop.PropertyType;
+                    Type effType = Nullable.GetUnderlyingType(propType) ?? propType;
 
                     if (prop.Name.Contains("role", StringComparison.OrdinalIgnoreCase)
                         && prop.Name.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
@@ -15620,15 +16916,56 @@ public sealed class CombinatorialFlowMatrixRunner(
                     {
                         payload[camel] = targetRoleId;
                     }
-                    else if (typeof(IEnumerable<string>).IsAssignableFrom(propType) && propType != typeof(string))
+                    else if (typeof(IEnumerable<Guid>).IsAssignableFrom(propType)
+                        && dbPrivilegeEntityIds is { Count: > 0 })
                     {
                         JsonArray arr = [];
-                        foreach (string code in candidateFeatures)
+                        foreach (string id in dbPrivilegeEntityIds)
+                        {
+                            if (Guid.TryParse(id, out _))
+                            {
+                                arr.Add(id);
+                            }
+                        }
+
+                        if (arr.Count > 0)
+                        {
+                            payload[camel] = arr;
+                        }
+                    }
+                    else if (typeof(IEnumerable<string>).IsAssignableFrom(propType) && propType != typeof(string))
+                    {
+                        bool expectsIds = prop.Name.EndsWith("Ids", StringComparison.OrdinalIgnoreCase)
+                            || prop.Name.Contains("feature", StringComparison.OrdinalIgnoreCase)
+                            || prop.Name.Contains("permission", StringComparison.OrdinalIgnoreCase);
+                        IReadOnlyList<string> sourceList =
+                            expectsIds && dbPrivilegeEntityIds is { Count: > 0 }
+                            && (prop.Name.EndsWith("Ids", StringComparison.OrdinalIgnoreCase) || candidateFeatures.Count == 0)
+                                ? dbPrivilegeEntityIds
+                                : candidateFeatures;
+                        JsonArray arr = [];
+                        foreach (string code in sourceList)
                         {
                             arr.Add(code);
                         }
 
                         payload[camel] = arr;
+                    }
+                    else if (effType == typeof(bool)
+                        && roleSnapshotCols.TryGetValue(NormalizeFieldIdentifier(prop.Name), out string? roleBoolVal))
+                    {
+                        if (bool.TryParse(roleBoolVal, out bool parsedBool))
+                        {
+                            payload[camel] = parsedBool;
+                        }
+                        else if (string.Equals(roleBoolVal, "1", StringComparison.Ordinal))
+                        {
+                            payload[camel] = true;
+                        }
+                        else if (string.Equals(roleBoolVal, "0", StringComparison.Ordinal))
+                        {
+                            payload[camel] = false;
+                        }
                     }
                     else if (propType == typeof(string)
                         && (prop.Name.Contains("feature", StringComparison.OrdinalIgnoreCase)
@@ -16462,18 +17799,16 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
         }
 
-        // Priority 2: User-Role DB table lookup across host + peer DbContexts matching caller identity (EfModelAndSql).
-        string? callerUserId = ExtractCallerUserIdFromAuthHeader(authorizationHeader);
-        string? callerUsername = ExtractJwtClaimValue(authorizationHeader, "Username")
-            ?? ExtractJwtClaimValue(authorizationHeader, "unique_name")
-            ?? ExtractJwtClaimValue(authorizationHeader, "preferred_username");
-
-        if (!string.IsNullOrWhiteSpace(callerUserId) || !string.IsNullOrWhiteSpace(callerUsername))
+        // Priority 2 (U1): Claim-agnostic User & User-Role DB table lookup across host + peer DbContexts.
+        // Extract ALL non-metadata scalar values from the JWT (zero hardcoded claim names!) and match them
+        // directly against UserRole user-key columns and User table identity/PK columns (2-hop User -> UserRole).
+        List<(string ClaimName, string Value)> jwtClaims = ExtractAllJwtClaimValues(authorizationHeader);
+        HashSet<string> claimIdentityCandidates = BuildClaimIdentityCandidates(authorizationHeader, jwtClaims);
+        if (claimIdentityCandidates.Count > 0)
         {
             string? dbRoleId = await ResolvePersonaRoleIdFromUserRoleTablesAsync(
                     hostServices,
-                    callerUserId,
-                    callerUsername,
+                    claimIdentityCandidates,
                     logger,
                     cancellationToken)
                 .ConfigureAwait(false);
@@ -16484,7 +17819,6 @@ public sealed class CombinatorialFlowMatrixRunner(
         }
 
         // Priority 3: Code/DB-driven JWT claim matching across ALL JWT claim names (zero hardcoded claim names!).
-        List<(string ClaimName, string Value)> jwtClaims = ExtractAllJwtClaimValues(authorizationHeader);
         if (jwtClaims.Count > 0)
         {
             HashSet<string> knownDbRoleIds = await CollectKnownRoleIdsFromDatabaseAsync(
@@ -16720,29 +18054,405 @@ public sealed class CombinatorialFlowMatrixRunner(
         }
     }
 
-    private static async Task<string?> ResolvePersonaRoleIdFromUserRoleTablesAsync(
-        IServiceProvider hostServices,
-        string? callerUserId,
-        string? callerUsername,
-        ILogger logger,
-        CancellationToken cancellationToken)
+    private static Dictionary<string, HashSet<string>> LoadPreObservedSqlTablesByEndpoint(ISecurityTestHostContext hostContext)
     {
-        HashSet<string> identityCandidates = new(StringComparer.OrdinalIgnoreCase);
-        if (!string.IsNullOrWhiteSpace(callerUserId))
+        Dictionary<string, HashSet<string>> result = new(StringComparer.OrdinalIgnoreCase);
+        if (hostContext.Properties.TryGetValue(SimulationPropertyKeys.ObservedSqlTablesByEndpoint, out object? rawObserved)
+            && rawObserved is IReadOnlyDictionary<string, IReadOnlyCollection<string>> observedDict)
         {
-            identityCandidates.Add(callerUserId.Trim());
+            foreach ((string endpointId, IReadOnlyCollection<string> tables) in observedDict)
+            {
+                if (string.IsNullOrWhiteSpace(endpointId) || tables is null || tables.Count == 0)
+                {
+                    continue;
+                }
+
+                HashSet<string> cleanTables = new(StringComparer.OrdinalIgnoreCase);
+                foreach (string table in tables)
+                {
+                    if (!string.IsNullOrWhiteSpace(table) && !SecurityMeshHost.IsPassiveInfrastructureTable(table))
+                    {
+                        cleanTables.Add(table.Trim());
+                    }
+                }
+
+                if (cleanTables.Count > 0)
+                {
+                    result[endpointId] = cleanTables;
+                }
+            }
         }
 
-        if (!string.IsNullOrWhiteSpace(callerUsername))
-        {
-            identityCandidates.Add(callerUsername.Trim());
-        }
+        return result;
+    }
 
-        if (identityCandidates.Count == 0)
+    private static IReadOnlyDictionary<string, IReadOnlyCollection<string>>? ToReadOnlyObservedSqlTables(
+        Dictionary<string, HashSet<string>> map)
+    {
+        if (map.Count == 0)
         {
             return null;
         }
 
+        Dictionary<string, IReadOnlyCollection<string>> snapshot = new(StringComparer.OrdinalIgnoreCase);
+        foreach ((string endpointId, HashSet<string> tables) in map)
+        {
+            if (tables.Count > 0)
+            {
+                snapshot[endpointId] = [.. tables];
+            }
+        }
+
+        return snapshot.Count > 0 ? snapshot : null;
+    }
+
+    private async Task DiscoverObservedSqlTablesViaOwnerBaselinesAsync(
+        ResourceFlowGraph flowGraph,
+        SimulationExecutionState state,
+        bool readOnlyGetOnly,
+        CancellationToken cancellationToken)
+    {
+        int maxProbes = Math.Min(12, Math.Max(0, flowGraph.Nodes.Count));
+        if (maxProbes == 0 || !state.HasBudget(requiredRequests: 6))
+        {
+            return;
+        }
+
+        IReadOnlyDictionary<string, IReadOnlyCollection<string>> alreadyObserved = state.GetObservedSqlTablesByEndpointSnapshot();
+        List<ClassifiedEndpointNode> candidates = flowGraph.Nodes
+            .Where(n => !alreadyObserved.ContainsKey(n.Endpoint.EndpointId)
+                && !IsRevokeOrLogoutEndpoint(n)
+                && !string.Equals(n.Endpoint.Transport.HttpMethod, "DELETE", StringComparison.OrdinalIgnoreCase)
+                && (!readOnlyGetOnly
+                    || string.Equals(n.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)))
+            .OrderBy(static n => string.Equals(n.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) ? 0
+                : string.Equals(n.Endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) ? 1 : 2)
+            .ThenBy(static n => HasRoutePlaceholder(n.Endpoint) ? 1 : 0)
+            .Take(maxProbes)
+            .ToList();
+
+        int probed = 0;
+        foreach (ClassifiedEndpointNode node in candidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!state.HasBudget(requiredRequests: 6) || probed >= maxProbes)
+            {
+                break;
+            }
+
+            string? knownId = HasRoutePlaceholder(node.Endpoint)
+                ? state.ValuePool.GetLatestOwnedId(node.ResourceFamily, SecurityPersonaDescriptor.AuthorizedOwner)
+                : null;
+            if (HasRoutePlaceholder(node.Endpoint) && string.IsNullOrWhiteSpace(knownId))
+            {
+                continue;
+            }
+
+            string url = MaterializeRoute(node.Endpoint, knownId, state: state);
+            string? body = null;
+            if (RequiresRequestBody(node.Endpoint))
+            {
+                body = BuildProducerBodyJson(
+                    node.Endpoint,
+                    GetBranchSeeds(state),
+                    state,
+                    uniqueSuffix: $"sql-{state.NextDeterministicHex(6)}",
+                    persona: SecurityPersonaDescriptor.AuthorizedOwner);
+            }
+
+            StepExecutionResult step = await SendStepAsync(
+                    state,
+                    node.Endpoint,
+                    url,
+                    SecurityPersonaDescriptor.AuthorizedOwner,
+                    body,
+                    stepIndex: 0,
+                    chainLabel: "OwnerSqlEdgeDiscovery",
+                    cancellationToken,
+                    isOperationalProbe: true)
+                .ConfigureAwait(false);
+            probed++;
+
+            if (step.IsSuccess && string.Equals(node.Endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+            {
+                _ = ExtractResourceId(state.ValuePool, node.ResourceFamily, SecurityPersonaDescriptor.AuthorizedOwner, step);
+            }
+        }
+    }
+
+    private static readonly HashSet<string> NonIdentityJwtMetadataClaimNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "iss",
+        "aud",
+        "exp",
+        "nbf",
+        "iat",
+        "jti",
+        "alg",
+        "typ",
+        "kid",
+        "scope",
+        "scp",
+        "amr",
+        "azp",
+        "at_hash",
+        "c_hash",
+        "nonce"
+    };
+
+    private static HashSet<string> BuildClaimIdentityCandidates(
+        string? authorizationHeader,
+        IReadOnlyList<(string ClaimName, string Value)> jwtClaims)
+    {
+        HashSet<string> candidates = new(StringComparer.OrdinalIgnoreCase);
+
+        void TryAdd(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return;
+            }
+
+            string trimmed = raw.Trim();
+            if (trimmed.Length < 2 || trimmed.Length > 256)
+            {
+                return;
+            }
+
+            if (string.Equals(trimmed, "true", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(trimmed, "false", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            if (trimmed.Length == 10 && long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long epoch) && epoch > 1_500_000_000L)
+            {
+                return;
+            }
+
+            candidates.Add(trimmed);
+        }
+
+        foreach ((string claimName, string value) in jwtClaims)
+        {
+            if (NonIdentityJwtMetadataClaimNames.Contains(claimName))
+            {
+                continue;
+            }
+
+            TryAdd(value);
+        }
+
+        TryAdd(ExtractCallerUserIdFromAuthHeader(authorizationHeader));
+        return candidates;
+    }
+
+    private static async Task<string?> ResolveAndCacheCallerUserIdFromJwtAndDbAsync(
+        SimulationExecutionState state,
+        string? authorizationHeader,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(authorizationHeader))
+        {
+            return null;
+        }
+
+        if (state.TryGetCachedCallerUserId(authorizationHeader, out string? cached))
+        {
+            return cached;
+        }
+
+        List<(string ClaimName, string Value)> jwtClaims = ExtractAllJwtClaimValues(authorizationHeader);
+        HashSet<string> candidates = BuildClaimIdentityCandidates(authorizationHeader, jwtClaims);
+        string? resolved = null;
+
+        if (candidates.Count > 0 && state.HasObservableDbContext)
+        {
+            resolved = await ResolveCanonicalUserIdFromDbClaimsAsync(
+                    state.Context.HostContext.Services,
+                    candidates,
+                    state.Logger,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        resolved ??= ExtractCallerUserIdFromAuthHeader(authorizationHeader);
+        state.CacheCallerUserId(authorizationHeader, resolved);
+        return resolved;
+    }
+
+    private static async Task<string?> ResolveCanonicalUserIdFromDbClaimsAsync(
+        IServiceProvider hostServices,
+        HashSet<string> claimCandidates,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        if (claimCandidates.Count == 0)
+        {
+            return null;
+        }
+
+        List<IServiceProvider> providers = CollectHostAndPeerServiceProviders(hostServices);
+        foreach (IServiceProvider provider in providers)
+        {
+            IServiceScopeFactory? scopeFactory = provider.GetService<IServiceScopeFactory>();
+            if (scopeFactory is null)
+            {
+                continue;
+            }
+
+            using IServiceScope scope = scopeFactory.CreateScope();
+            using IDisposable? tenantScope = FlowDataStateOracle.ApplyAmbientTenantScope(scope.ServiceProvider);
+            foreach (Type dbCtxType in DiscoverLoadedDbContextTypes(logger))
+            {
+                DbContext? dbContext;
+                try
+                {
+                    dbContext = scope.ServiceProvider.GetService(dbCtxType) as DbContext;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogDebug(
+                        ex,
+                        "[CombinatorialFlowMatrixRunner] Could not resolve DbContext '{DbContextType}' during DB-backed caller identity match: {Message}",
+                        dbCtxType.FullName,
+                        ex.Message);
+                    continue;
+                }
+
+                if (dbContext is null || !dbContext.Database.IsRelational())
+                {
+                    continue;
+                }
+
+                foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
+                {
+                    string? tableName = entityType.GetTableName();
+                    if (string.IsNullOrWhiteSpace(tableName))
+                    {
+                        continue;
+                    }
+
+                    string clrName = entityType.ClrType.Name;
+                    bool looksLikeUserTable =
+                        (tableName.Contains("user", StringComparison.OrdinalIgnoreCase)
+                            || clrName.Contains("user", StringComparison.OrdinalIgnoreCase))
+                        && !tableName.Contains("role", StringComparison.OrdinalIgnoreCase)
+                        && !clrName.Contains("role", StringComparison.OrdinalIgnoreCase)
+                        && !tableName.Contains("token", StringComparison.OrdinalIgnoreCase)
+                        && !tableName.Contains("log", StringComparison.OrdinalIgnoreCase)
+                        && !tableName.Contains("tenant", StringComparison.OrdinalIgnoreCase);
+
+                    if (!looksLikeUserTable)
+                    {
+                        continue;
+                    }
+
+                    IKey? pk = entityType.FindPrimaryKey();
+                    if (pk is null || pk.Properties.Count != 1)
+                    {
+                        continue;
+                    }
+
+                    StoreObjectIdentifier storeObject = StoreObjectIdentifier.Table(tableName, entityType.GetSchema());
+                    IProperty pkProp = pk.Properties[0];
+                    string? pkCol = pkProp.GetColumnName(storeObject) ?? pkProp.GetColumnName();
+                    if (string.IsNullOrWhiteSpace(pkCol))
+                    {
+                        continue;
+                    }
+
+                    Type pkEffType = Nullable.GetUnderlyingType(pkProp.ClrType) ?? pkProp.ClrType;
+                    List<(string ColumnName, Type ClrType)> matchCols = [(pkCol, pkEffType)];
+                    HashSet<string> addedCols = new(StringComparer.OrdinalIgnoreCase) { pkCol };
+                    foreach (IProperty prop in entityType.GetProperties())
+                    {
+                        Type effType = Nullable.GetUnderlyingType(prop.ClrType) ?? prop.ClrType;
+                        if (effType != typeof(string) && effType != typeof(Guid) && effType != typeof(int) && effType != typeof(long))
+                        {
+                            continue;
+                        }
+
+                        string? colName = prop.GetColumnName(storeObject) ?? prop.GetColumnName();
+                        if (string.IsNullOrWhiteSpace(colName)
+                            || !addedCols.Add(colName)
+                            || CrossTenantOwnershipResolver.IsTenantColumnNameHint(prop.Name)
+                            || CrossTenantOwnershipResolver.IsAuditActorColumnName(prop.Name)
+                            || prop.Name.Contains("password", StringComparison.OrdinalIgnoreCase)
+                            || prop.Name.Contains("hash", StringComparison.OrdinalIgnoreCase)
+                            || prop.Name.Contains("salt", StringComparison.OrdinalIgnoreCase)
+                            || prop.Name.Contains("stamp", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        matchCols.Add((colName, effType));
+                    }
+
+                    string? matchedPk = await QueryRoleIdForUserAsync(
+                            dbContext,
+                            tableName,
+                            entityType.GetSchema(),
+                            pkCol,
+                            matchCols,
+                            claimCandidates,
+                            logger,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(matchedPk))
+                    {
+                        return matchedPk;
+                    }
+                }
+
+                foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
+                {
+                    string? tableName = entityType.GetTableName();
+                    if (string.IsNullOrWhiteSpace(tableName))
+                    {
+                        continue;
+                    }
+
+                    string clrName = entityType.ClrType.Name;
+                    bool looksLikeUserRoleTable =
+                        (tableName.Contains("user", StringComparison.OrdinalIgnoreCase)
+                            && tableName.Contains("role", StringComparison.OrdinalIgnoreCase))
+                        || (clrName.Contains("user", StringComparison.OrdinalIgnoreCase)
+                            && clrName.Contains("role", StringComparison.OrdinalIgnoreCase));
+
+                    if (!looksLikeUserRoleTable)
+                    {
+                        continue;
+                    }
+
+                    StoreObjectIdentifier storeObject = StoreObjectIdentifier.Table(tableName, entityType.GetSchema());
+                    List<(string ColumnName, Type ClrType)> userCols = DiscoverUserRoleUserColumns(entityType, storeObject, out _);
+                    foreach ((string userCol, Type userColType) in userCols)
+                    {
+                        string? matchedUserKey = await QueryRoleIdForUserAsync(
+                                dbContext,
+                                tableName,
+                                entityType.GetSchema(),
+                                userCol,
+                                [(userCol, userColType)],
+                                claimCandidates,
+                                logger,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                        if (!string.IsNullOrWhiteSpace(matchedUserKey))
+                        {
+                            return matchedUserKey;
+                        }
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static List<IServiceProvider> CollectHostAndPeerServiceProviders(IServiceProvider hostServices)
+    {
         List<IServiceProvider> providers = [hostServices];
         SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
         if (meshHost is not null)
@@ -16756,6 +18466,88 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
         }
 
+        return providers;
+    }
+
+    private static List<(string ColumnName, Type ClrType)> DiscoverUserRoleUserColumns(
+        IEntityType entityType,
+        StoreObjectIdentifier storeObject,
+        out string? roleCol)
+    {
+        roleCol = null;
+        List<(string ColumnName, Type ClrType)> userMatchCols = [];
+        IKey? pk = entityType.FindPrimaryKey();
+        HashSet<IProperty> singleSurrogatePk = pk is { Properties.Count: 1 } ? [pk.Properties[0]] : [];
+
+        foreach (IProperty prop in entityType.GetProperties())
+        {
+            string? colName = prop.GetColumnName(storeObject) ?? prop.GetColumnName();
+            if (string.IsNullOrWhiteSpace(colName))
+            {
+                continue;
+            }
+
+            string compact = colName.Replace("_", string.Empty, StringComparison.Ordinal).Replace("-", string.Empty, StringComparison.Ordinal);
+            if (roleCol is null
+                && (string.Equals(prop.Name, "RoleId", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(compact, "roleid", StringComparison.OrdinalIgnoreCase)))
+            {
+                roleCol = colName;
+                continue;
+            }
+
+            if (singleSurrogatePk.Contains(prop)
+                || CrossTenantOwnershipResolver.IsTenantColumnNameHint(prop.Name)
+                || CrossTenantOwnershipResolver.IsAuditActorColumnName(prop.Name))
+            {
+                continue;
+            }
+
+            Type effType = Nullable.GetUnderlyingType(prop.ClrType) ?? prop.ClrType;
+            if (effType != typeof(Guid) && effType != typeof(string) && effType != typeof(long) && effType != typeof(int))
+            {
+                continue;
+            }
+
+            if (compact.Contains("user", StringComparison.OrdinalIgnoreCase)
+                || compact.Contains("account", StringComparison.OrdinalIgnoreCase)
+                || compact.Contains("member", StringComparison.OrdinalIgnoreCase)
+                || compact.Contains("actor", StringComparison.OrdinalIgnoreCase)
+                || compact.Contains("subject", StringComparison.OrdinalIgnoreCase)
+                || prop.IsForeignKey())
+            {
+                userMatchCols.Add((colName, effType));
+            }
+        }
+
+        return userMatchCols;
+    }
+
+    private static async Task<string?> ResolvePersonaRoleIdFromUserRoleTablesAsync(
+        IServiceProvider hostServices,
+        HashSet<string> identityCandidates,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        if (identityCandidates.Count == 0)
+        {
+            return null;
+        }
+
+        HashSet<string> expandedCandidates = new(identityCandidates, StringComparer.OrdinalIgnoreCase);
+        string? canonicalUserPk = await ResolveCanonicalUserIdFromDbClaimsAsync(
+                hostServices,
+                identityCandidates,
+                logger,
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(canonicalUserPk))
+        {
+            expandedCandidates.Add(canonicalUserPk);
+        }
+
+        List<IServiceProvider> providers = CollectHostAndPeerServiceProviders(hostServices);
+
         foreach (IServiceProvider provider in providers)
         {
             IServiceScopeFactory? scopeFactory = provider.GetService<IServiceScopeFactory>();
@@ -16765,6 +18557,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
 
             using IServiceScope scope = scopeFactory.CreateScope();
+            using IDisposable? tenantScope = FlowDataStateOracle.ApplyAmbientTenantScope(scope.ServiceProvider);
             foreach (Type dbCtxType in DiscoverLoadedDbContextTypes(logger))
             {
                 DbContext? dbContext;
@@ -16808,35 +18601,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     }
 
                     StoreObjectIdentifier storeObject = StoreObjectIdentifier.Table(tableName, entityType.GetSchema());
-                    string? roleCol = null;
-                    List<string> userMatchCols = [];
-
-                    foreach (IProperty prop in entityType.GetProperties())
-                    {
-                        string? colName = prop.GetColumnName(storeObject) ?? prop.GetColumnName();
-                        if (string.IsNullOrWhiteSpace(colName))
-                        {
-                            continue;
-                        }
-
-                        if (roleCol is null
-                            && (string.Equals(prop.Name, "RoleId", StringComparison.OrdinalIgnoreCase)
-                                || string.Equals(colName, "RoleId", StringComparison.OrdinalIgnoreCase)
-                                || string.Equals(colName, "role_id", StringComparison.OrdinalIgnoreCase)))
-                        {
-                            roleCol = colName;
-                        }
-                        else if (string.Equals(prop.Name, "UserId", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(prop.Name, "UserGuid", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(prop.Name, "UserIdentifier", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(prop.Name, "Username", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(prop.Name, "UserName", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(colName, "user_id", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(colName, "username", StringComparison.OrdinalIgnoreCase))
-                        {
-                            userMatchCols.Add(colName);
-                        }
-                    }
+                    List<(string ColumnName, Type ClrType)> userMatchCols = DiscoverUserRoleUserColumns(entityType, storeObject, out string? roleCol);
 
                     if (string.IsNullOrWhiteSpace(roleCol) || userMatchCols.Count == 0)
                     {
@@ -16849,7 +18614,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                             entityType.GetSchema(),
                             roleCol,
                             userMatchCols,
-                            identityCandidates,
+                            expandedCandidates,
                             logger,
                             cancellationToken)
                         .ConfigureAwait(false);
@@ -16869,7 +18634,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         string tableName,
         string? schema,
         string roleColumn,
-        List<string> userColumns,
+        List<(string ColumnName, Type ClrType)> userColumns,
         HashSet<string> identityCandidates,
         ILogger logger,
         CancellationToken cancellationToken)
@@ -16887,35 +18652,82 @@ public sealed class CombinatorialFlowMatrixRunner(
             try
             {
                 string providerName = dbContext.Database.ProviderName ?? string.Empty;
+                bool isSqlite = providerName.Contains("Sqlite", StringComparison.OrdinalIgnoreCase);
                 string quotedTable = FormatQuotedTableName(providerName, schema, tableName);
                 string quotedRoleCol = QuoteSqlIdentifier(providerName, roleColumn);
 
-                foreach (string userCol in userColumns)
+                foreach ((string userCol, Type colClrType) in userColumns)
                 {
                     string quotedUserCol = QuoteSqlIdentifier(providerName, userCol);
                     foreach (string identity in identityCandidates)
                     {
-                        await using DbCommand cmd = connection.CreateCommand();
-                        cmd.CommandText = $"SELECT {quotedRoleCol} FROM {quotedTable} WHERE {quotedUserCol} = @p0";
-                        cmd.CommandType = CommandType.Text;
-
-                        DbParameter p0 = cmd.CreateParameter();
-                        p0.ParameterName = "@p0";
-                        p0.Value = Guid.TryParse(identity, out Guid guidId) && !providerName.Contains("Sqlite", StringComparison.OrdinalIgnoreCase)
-                            ? guidId
-                            : identity;
-                        cmd.Parameters.Add(p0);
-
-                        object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-                        if (scalar is not null && scalar is not DBNull)
+                        object paramValue;
+                        if (colClrType == typeof(Guid))
                         {
-                            string? resolved = scalar is Guid g
-                                ? g.ToString("D")
-                                : Convert.ToString(scalar, CultureInfo.InvariantCulture);
-                            if (!string.IsNullOrWhiteSpace(resolved))
+                            if (!Guid.TryParse(identity, out Guid guidId))
                             {
-                                return resolved.Trim();
+                                continue;
                             }
+
+                            paramValue = isSqlite ? guidId.ToString("D") : guidId;
+                        }
+                        else if (colClrType == typeof(int))
+                        {
+                            if (!int.TryParse(identity, NumberStyles.Integer, CultureInfo.InvariantCulture, out int intId))
+                            {
+                                continue;
+                            }
+
+                            paramValue = intId;
+                        }
+                        else if (colClrType == typeof(long))
+                        {
+                            if (!long.TryParse(identity, NumberStyles.Integer, CultureInfo.InvariantCulture, out long longId))
+                            {
+                                continue;
+                            }
+
+                            paramValue = longId;
+                        }
+                        else
+                        {
+                            paramValue = identity;
+                        }
+
+                        try
+                        {
+                            await using DbCommand cmd = connection.CreateCommand();
+                            cmd.CommandText = isSqlite && colClrType == typeof(Guid)
+                                ? $"SELECT {quotedRoleCol} FROM {quotedTable} WHERE UPPER({quotedUserCol}) = UPPER(@p0)"
+                                : $"SELECT {quotedRoleCol} FROM {quotedTable} WHERE {quotedUserCol} = @p0";
+                            cmd.CommandType = CommandType.Text;
+
+                            DbParameter p0 = cmd.CreateParameter();
+                            p0.ParameterName = "@p0";
+                            p0.Value = paramValue;
+                            cmd.Parameters.Add(p0);
+
+                            object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                            if (scalar is not null && scalar is not DBNull)
+                            {
+                                string? resolved = scalar is Guid g
+                                    ? g.ToString("D")
+                                    : Convert.ToString(scalar, CultureInfo.InvariantCulture);
+                                if (!string.IsNullOrWhiteSpace(resolved))
+                                {
+                                    return resolved.Trim();
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogDebug(
+                                ex,
+                                "[CombinatorialFlowMatrixRunner] User-role scalar query failed on '{TableName}.{Column}' for candidate '{Candidate}': {Message}",
+                                tableName,
+                                userCol,
+                                identity,
+                                ex.Message);
                         }
                     }
                 }
@@ -19090,7 +20902,8 @@ public sealed class CombinatorialFlowMatrixRunner(
         IReadOnlyDictionary<string, string>? explicitTableMappings,
         ILogger logger,
         CancellationToken cancellationToken,
-        IReadOnlyCollection<string>? observedTables = null)
+        IReadOnlyCollection<string>? observedTables = null,
+        string? explicitTenantId = null)
     {
         List<IServiceProvider> providers = [hostServices];
         SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
@@ -19136,6 +20949,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
 
             using IServiceScope scope = scopeFactory.CreateScope();
+            using IDisposable? tenantScope = FlowDataStateOracle.ApplyAmbientTenantScope(scope.ServiceProvider, explicitTenantId);
             foreach (Type dbCtxType in DiscoverLoadedDbContextTypes(logger))
             {
                 DbContext? dbContext;
@@ -21653,7 +23467,192 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         public string? TokenRevocationEndpointId { get; }
 
-        public ResourceFlowGraph FlowGraph { get; }
+        public ResourceFlowGraph FlowGraph { get; set; }
+
+        private readonly Dictionary<string, HashSet<string>> _observedSqlTablesByEndpoint = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string?> _resolvedCallerUserIdByAuthHeader = new(StringComparer.Ordinal);
+        private readonly object _callerIdentityCacheLock = new();
+
+        public bool TryGetCachedCallerUserId(string authorizationHeader, out string? userId)
+        {
+            lock (_callerIdentityCacheLock)
+            {
+                return _resolvedCallerUserIdByAuthHeader.TryGetValue(authorizationHeader, out userId);
+            }
+        }
+
+        public void CacheCallerUserId(string authorizationHeader, string? userId)
+        {
+            lock (_callerIdentityCacheLock)
+            {
+                _resolvedCallerUserIdByAuthHeader[authorizationHeader] = userId;
+            }
+        }
+
+        public string? GetCachedOrExtractCallerUserId(string? authorizationHeader)
+        {
+            if (string.IsNullOrWhiteSpace(authorizationHeader))
+            {
+                return null;
+            }
+
+            lock (_callerIdentityCacheLock)
+            {
+                if (_resolvedCallerUserIdByAuthHeader.TryGetValue(authorizationHeader, out string? cached))
+                {
+                    return cached;
+                }
+            }
+
+            return ExtractCallerUserIdFromAuthHeader(authorizationHeader);
+        }
+
+        public void SeedObservedSqlTablesByEndpoint(IReadOnlyDictionary<string, HashSet<string>> observed)
+        {
+            if (observed.Count == 0)
+            {
+                return;
+            }
+
+            lock (_observedTablesLock)
+            {
+                foreach ((string endpointId, HashSet<string> tables) in observed)
+                {
+                    if (string.IsNullOrWhiteSpace(endpointId) || tables.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    if (!_observedSqlTablesByEndpoint.TryGetValue(endpointId, out HashSet<string>? existing))
+                    {
+                        existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        _observedSqlTablesByEndpoint[endpointId] = existing;
+                    }
+
+                    foreach (string table in tables)
+                    {
+                        if (!string.IsNullOrWhiteSpace(table) && !SecurityMeshHost.IsPassiveInfrastructureTable(table))
+                        {
+                            existing.Add(table.Trim());
+                        }
+                    }
+
+                    if (existing.Count > 0)
+                    {
+                        _observedProducerTables[endpointId] = [.. existing];
+                    }
+                }
+            }
+        }
+
+        public void RecordObservedSqlTablesFromStep(StepExecutionResult step)
+        {
+            if (step is null || string.IsNullOrWhiteSpace(step.EndpointId))
+            {
+                return;
+            }
+
+            bool isWriteEndpoint = step.EndpointId.StartsWith("POST ", StringComparison.OrdinalIgnoreCase)
+                || step.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                || step.EndpointId.StartsWith("PATCH ", StringComparison.OrdinalIgnoreCase)
+                || step.EndpointId.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase);
+
+            HashSet<string>? collected = null;
+            void Add(string? table)
+            {
+                if (string.IsNullOrWhiteSpace(table))
+                {
+                    return;
+                }
+
+                string clean = table.Trim().Trim('[', ']', '"', '`');
+                if (string.IsNullOrWhiteSpace(clean)
+                    || SecurityMeshHost.IsPassiveInfrastructureTable(clean)
+                    || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(clean))
+                {
+                    return;
+                }
+
+                collected ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                collected.Add(clean);
+            }
+
+            if (step.LocalSqlWriteTables is not null)
+            {
+                foreach (string t in step.LocalSqlWriteTables)
+                {
+                    Add(t);
+                }
+            }
+
+            if (!isWriteEndpoint && step.LocalSqlReadTables is not null)
+            {
+                foreach (string t in step.LocalSqlReadTables)
+                {
+                    Add(t);
+                }
+            }
+
+            if (step.PeerCalls is not null)
+            {
+                foreach (MeshHttpCallRecord call in step.PeerCalls)
+                {
+                    if (call.PeerSqlWriteTables is not null)
+                    {
+                        foreach (string t in call.PeerSqlWriteTables)
+                        {
+                            Add(t);
+                        }
+                    }
+
+                    if (!isWriteEndpoint && call.PeerSqlReadTables is not null)
+                    {
+                        foreach (string t in call.PeerSqlReadTables)
+                        {
+                            Add(t);
+                        }
+                    }
+                }
+            }
+
+            if (collected is not { Count: > 0 })
+            {
+                return;
+            }
+
+            lock (_observedTablesLock)
+            {
+                if (!_observedSqlTablesByEndpoint.TryGetValue(step.EndpointId, out HashSet<string>? existing))
+                {
+                    existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    _observedSqlTablesByEndpoint[step.EndpointId] = existing;
+                }
+
+                foreach (string table in collected)
+                {
+                    existing.Add(table);
+                }
+
+                _observedProducerTables[step.EndpointId] = [.. existing];
+            }
+        }
+
+        public IReadOnlyDictionary<string, IReadOnlyCollection<string>> GetObservedSqlTablesByEndpointSnapshot()
+        {
+            lock (_observedTablesLock)
+            {
+                Dictionary<string, IReadOnlyCollection<string>> snapshot = new(StringComparer.OrdinalIgnoreCase);
+                foreach ((string endpointId, HashSet<string> tables) in _observedSqlTablesByEndpoint)
+                {
+                    if (tables.Count > 0)
+                    {
+                        snapshot[endpointId] = [.. tables.OrderBy(static t => t, StringComparer.OrdinalIgnoreCase)];
+                    }
+                }
+
+                return snapshot;
+            }
+        }
 
         public bool HasObservableDbContext => _hasObservableDbContext;
 

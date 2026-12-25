@@ -2206,6 +2206,9 @@ public sealed class SecurityAuditOrchestrator
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
             BodyIdBolaCandidateEndpoints = ownerBaselineTelemetry is not null
                 ? [.. ownerBaselineTelemetry.BodyIdBolaCandidateEndpoints]
+                : [],
+            AutoSeededEmptyReadOnlyTables = ownerBaselineTelemetry?.AutoSeededEmptyReadOnlyTables is { Count: > 0 }
+                ? [.. ownerBaselineTelemetry.AutoSeededEmptyReadOnlyTables]
                 : []
         };
     }

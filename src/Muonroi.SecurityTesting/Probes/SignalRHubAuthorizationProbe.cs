@@ -45,12 +45,10 @@ public sealed class SignalRHubAuthorizationProbe : ISecurityIastProbe
     [
         "tenant",
         "site",
-        "port",
         "group",
         "room",
         "org",
         "channel",
-        "terminal",
         "workspace",
         "company"
     ];
@@ -710,16 +708,10 @@ public sealed class SignalRHubAuthorizationProbe : ISecurityIastProbe
             }
             else if (effectiveType == typeof(string))
             {
-                bool prefersCode = paramName.Contains("code", StringComparison.OrdinalIgnoreCase)
-                    || paramName.Contains("site", StringComparison.OrdinalIgnoreCase)
-                    || paramName.Contains("port", StringComparison.OrdinalIgnoreCase)
-                    || paramName.Contains("terminal", StringComparison.OrdinalIgnoreCase)
-                    || paramName.Contains("identifier", StringComparison.OrdinalIgnoreCase)
-                    || paramName.Contains("group", StringComparison.OrdinalIgnoreCase)
-                    || paramName.Contains("room", StringComparison.OrdinalIgnoreCase)
-                    || paramName.Contains("channel", StringComparison.OrdinalIgnoreCase);
+                bool prefersGuidTenantId = paramName.EndsWith("id", StringComparison.OrdinalIgnoreCase)
+                    && !paramName.Contains("identifier", StringComparison.OrdinalIgnoreCase);
 
-                string value = prefersCode ? tenantBIdentifier : tenantBId;
+                string value = prefersGuidTenantId ? tenantBId : tenantBIdentifier;
                 args[i] = value;
                 primaryDisplay = value;
             }

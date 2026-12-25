@@ -4241,17 +4241,10 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 return null;
             }
 
-            // 1. Check direct response ID harvest first.
-            string? directId = EndpointPayloadSynthesizer.TryHarvestEntityId(postResp, postRespBody);
-            if (!string.IsNullOrWhiteSpace(directId) &&
-                !preExistingIds.Contains(directId) &&
-                !IsLikelyVolatileEnvelopeCorrelationId(directId, postRespBody, _logger))
-            {
-                return directId;
-            }
-
-            // 2. Check peer mesh SQL INSERT IDs observed for this exact owner POST correlation ID.
+            // 1. Collect behavioral DB/peer evidence BEFORE accepting any response-harvested ID so volatile
+            // envelope correlation IDs (regardless of envelope property naming) are rejected cleanly.
             SecurityMeshHost? meshHost = context.HostContext.Services.GetService<SecurityMeshHost>();
+            HashSet<string> peerInsertedIds = new(StringComparer.OrdinalIgnoreCase);
             if (meshHost is not null)
             {
                 IReadOnlyList<MeshHttpCallRecord> postCalls = meshHost.GetCallsByCorrelationId(postCorrId);
@@ -4270,17 +4263,35 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                             !string.Equals(insertedId, effectiveSeedOptions.TenantAId, StringComparison.OrdinalIgnoreCase) &&
                             !string.Equals(insertedId, effectiveSeedOptions.UserAId, StringComparison.OrdinalIgnoreCase))
                         {
-                            return insertedId;
+                            peerInsertedIds.Add(insertedId);
                         }
                     }
                 }
             }
 
-            // 3. Fallback: diff Host + Peer EF primary keys before vs after owner POST.
             HashSet<string> postIds = await CollectMatchingTablePrimaryKeysAsync(
                 context.HostContext.Services,
                 entityFamily,
                 cancellationToken).ConfigureAwait(false);
+            bool dbTableObservable = preExistingIds.Count > 0 || postIds.Count > 0;
+
+            // 2. Check direct response ID harvest first, rejecting volatile envelope IDs behaviorally
+            // (absent from observable DB PKs and absent from peer SQL INSERTs, or generic wrapper shape when DB unobservable).
+            string? directId = EndpointPayloadSynthesizer.TryHarvestEntityId(postResp, postRespBody);
+            if (!string.IsNullOrWhiteSpace(directId) &&
+                !preExistingIds.Contains(directId) &&
+                !IsLikelyVolatileEnvelopeCorrelationId(directId, postRespBody, dbTableObservable, postIds, peerInsertedIds, _logger))
+            {
+                return directId;
+            }
+
+            // 3. Check peer mesh SQL INSERT IDs observed for this exact owner POST correlation ID.
+            foreach (string insertedId in peerInsertedIds)
+            {
+                return insertedId;
+            }
+
+            // 4. Fallback: diff Host + Peer EF primary keys before vs after owner POST.
             foreach (string id in postIds)
             {
                 if (!preExistingIds.Contains(id))
@@ -4307,24 +4318,82 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
     private static bool IsLikelyVolatileEnvelopeCorrelationId(
         string harvestedId,
         string responseBody,
+        bool dbTableObservable,
+        IReadOnlySet<string> postTablePrimaryKeys,
+        IReadOnlySet<string> peerInsertedIds,
         IMLog<PrivilegeEscalationAndImpersonationPack>? logger)
     {
+        // Behavioral proof 1 (T3): when the target DB table is observable (or peer SQL INSERT IDs were captured),
+        // an ID that does not exist in the DB table's primary keys and was not inserted by peer SQL is a volatile
+        // response envelope/correlation identifier regardless of the response JSON schema.
+        if (dbTableObservable || peerInsertedIds.Count > 0)
+        {
+            bool confirmedInDb = postTablePrimaryKeys.Contains(harvestedId) || peerInsertedIds.Contains(harvestedId);
+            if (!confirmedInDb)
+            {
+                return true;
+            }
+
+            return false;
+        }
+
         if (string.IsNullOrWhiteSpace(responseBody))
         {
             return false;
         }
 
+        // Behavioral fallback when DB is unobservable: detect generic response wrapper shape where a root-level
+        // identifier sits alongside a boolean status field and a primitive/null payload wrapper (no entity fields).
         try
         {
             using JsonDocument doc = JsonDocument.Parse(responseBody);
-            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
-                doc.RootElement.TryGetProperty("id", out JsonElement rootId) &&
-                rootId.ValueKind == JsonValueKind.String &&
-                string.Equals(rootId.GetString(), harvestedId, StringComparison.OrdinalIgnoreCase) &&
-                doc.RootElement.TryGetProperty("utcTime", out _) &&
-                doc.RootElement.TryGetProperty("isSuccess", out _))
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
             {
-                // Standard TCIS TResponse envelope carries a per-response correlation "id" alongside "utcTime" + "isSuccess".
+                return false;
+            }
+
+            bool matchesRootId = false;
+            bool hasEnvelopeStatusOrFlag = false;
+            bool hasPrimitiveOrNullWrapperPayload = false;
+            int totalTopLevelProps = 0;
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                totalTopLevelProps++;
+                if (prop.Value.ValueKind == JsonValueKind.String &&
+                    string.Equals(prop.Value.GetString(), harvestedId, StringComparison.OrdinalIgnoreCase) &&
+                    prop.Name.EndsWith("id", StringComparison.OrdinalIgnoreCase))
+                {
+                    matchesRootId = true;
+                    continue;
+                }
+
+                if (prop.Name is "data" or "Data" or "result" or "Result" or "payload" or "Payload" or "value" or "Value")
+                {
+                    if (prop.Value.ValueKind is JsonValueKind.True or JsonValueKind.False or JsonValueKind.Null or JsonValueKind.Number)
+                    {
+                        hasPrimitiveOrNullWrapperPayload = true;
+                        if (prop.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        {
+                            hasEnvelopeStatusOrFlag = true;
+                        }
+                    }
+
+                    continue;
+                }
+
+                if (prop.Value.ValueKind is JsonValueKind.True or JsonValueKind.False
+                    || (prop.Value.ValueKind == JsonValueKind.String
+                        && (prop.Name.Contains("status", StringComparison.OrdinalIgnoreCase)
+                            || prop.Name.Contains("message", StringComparison.OrdinalIgnoreCase)
+                            || prop.Name.Contains("code", StringComparison.OrdinalIgnoreCase)
+                            || prop.Name.Contains("time", StringComparison.OrdinalIgnoreCase))))
+                {
+                    hasEnvelopeStatusOrFlag = true;
+                }
+            }
+
+            if (matchesRootId && hasEnvelopeStatusOrFlag && hasPrimitiveOrNullWrapperPayload && totalTopLevelProps <= 8)
+            {
                 return true;
             }
         }

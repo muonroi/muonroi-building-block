@@ -742,6 +742,9 @@ public sealed class MSecurityCoverageAxisReport
 
     /// <summary>Gets or sets budget-exhausted chain counts grouped by chain type.</summary>
     public Dictionary<string, int>? BudgetExhaustedChainsByType { get; set; }
+
+    /// <summary>Gets or sets empty read-only EF Core table names into which the scanner inserted a synthetic reference row for owner-reach evaluation.</summary>
+    public IReadOnlyList<string> AutoSeededEmptyReadOnlyTables { get; set; } = [];
 }
 
 /// <summary>
@@ -809,6 +812,9 @@ public sealed class SecurityOwnerBaselineTelemetry
     /// <summary>Gets or sets proven successful <c>AuthorizedOwner</c> baseline request samples keyed by <c>EndpointId</c>.</summary>
     public Dictionary<string, SecuritySuccessfulOwnerBaselineSample> SuccessfulOwnerBaselines { get; set; } =
         new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gets or sets empty read-only EF Core table names into which the scanner inserted a synthetic reference row for owner-reach evaluation.</summary>
+    public List<string> AutoSeededEmptyReadOnlyTables { get; set; } = [];
 }
 
 /// <summary>
