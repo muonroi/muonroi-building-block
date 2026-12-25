@@ -44,6 +44,25 @@ public sealed record CrossTenantGateDecision(
 }
 
 /// <summary>
+/// Authoritative gate decision produced by <see cref="CrossTenantVerdictGate.EvaluateSameTenant"/>
+/// for same-tenant persona checks (<c>IntraTenantNonOwner</c> and <c>InsufficientPermissionOrRole</c>)
+/// across reads, mutations, and deletions.
+/// </summary>
+/// <param name="HasOwnershipOrAuthProof">Whether at least one of the 3 proofs (declared endpoint auth/ownership scope, non-audit direct owner-user DB column matching victim user, or observed application SQL user filter on the target table) held.</param>
+/// <param name="Verdict">Gate verdict (<c>Approved</c> when evaluation may proceed, or <c>NotEvaluated</c> when blocked).</param>
+/// <param name="RecommendedSeverity">Maximum recommended severity (<see cref="MSecuritySeverity.Critical"/> when approved, or <see cref="MSecuritySeverity.Info"/> when blocked).</param>
+/// <param name="Reason">Machine-readable reason code (<c>NoUserOwnershipEvidence</c> when blocked).</param>
+/// <param name="ProofSource">Proof source (<c>DeclaredEndpointScope</c>, <c>DirectOwnerUserColumn</c>, <c>ObservedSqlUserFilter</c>, or <c>None</c>).</param>
+/// <param name="GateEvidence">Structured diagnostic evidence string suitable for audit findings and verification records.</param>
+public sealed record SameTenantGateDecision(
+    bool HasOwnershipOrAuthProof,
+    string Verdict,
+    MSecuritySeverity RecommendedSeverity,
+    string Reason,
+    string ProofSource,
+    string GateEvidence);
+
+/// <summary>
 /// Single authoritative gate controlling every cross-tenant <see cref="MSecuritySeverity.Critical"/> and
 /// <see cref="MSecuritySeverity.High"/> verdict across Law 1, Law 2, Law 4, Tier A, C3, C8a/C8b/C8d, and Enterprise simulation runners.
 /// A cross-tenant finding requires BOTH:
@@ -257,6 +276,186 @@ public static class CrossTenantVerdictGate
             Ownership: ownership,
             GateEvidence:
                 $"CrossTenantGate=Approved; Operation={operationKind}; Ownership=Tenant({ownership.TenantId}); ProofSource={ownership.ProofSource}; Path={ownership.ResolutionPath}{confirmationSuffix}");
+    }
+
+    /// <summary>
+    /// Evaluates the single authoritative same-tenant user-ownership gate for <c>IntraTenantNonOwner</c>
+    /// and <c>InsufficientPermissionOrRole</c> checks across reads (Law 2) and writes/deletes (Law 1, Law 4).
+    /// A same-tenant check may proceed to emit a finding or Pass ONLY when at least one of 3 proofs holds:
+    /// (a) the endpoint declares authorization/ownership scope (<c>IsOwnerScoped</c>, or <c>Roles</c>/<c>Permissions</c> for <c>InsufficientPermissionOrRole</c>);
+    /// (b) the target DB row carries a non-audit user-ownership column whose value equals <paramref name="victimUserId"/> (distinct from <paramref name="attackerUserId"/>, with multi-row corroboration for renamed columns when an attacker baseline is available); or
+    /// (c) observed application SQL filters the target table by the current user on a non-audit column.
+    /// When all three proofs are absent, returns <c>NotEvaluated</c> (<c>NoUserOwnershipEvidence</c>) at <see cref="MSecuritySeverity.Info"/>.
+    /// </summary>
+    public static SameTenantGateDecision EvaluateSameTenant(
+        CrossTenantOperationKind operationKind,
+        FlowEntityRowSnapshot? ownerSnapshot,
+        bool endpointDeclaresAuthOrOwnershipScope = false,
+        string? victimUserId = null,
+        string? attackerUserId = null,
+        string? victimTenantId = null,
+        FlowEntityRowSnapshot? attackerBaselineSnapshot = null,
+        IReadOnlySet<string>? scannerWrittenColumns = null,
+        IReadOnlyList<ObservedUserOwnershipFilterProof>? appProvenUserFilters = null,
+        string? targetEntityId = null)
+    {
+        // Proof (a): Endpoint explicitly declares authorization (Roles/Permissions for InsufficientPermissionOrRole) or ownership scope (IsOwnerScoped).
+        if (endpointDeclaresAuthOrOwnershipScope)
+        {
+            return new SameTenantGateDecision(
+                HasOwnershipOrAuthProof: true,
+                Verdict: "Approved",
+                RecommendedSeverity: MSecuritySeverity.Critical,
+                Reason: "DeclaredAuthOrOwnershipScope",
+                ProofSource: "DeclaredEndpointScope",
+                GateEvidence: $"SameTenantGate=Approved; Operation={operationKind}; ProofSource=DeclaredEndpointScope");
+        }
+
+        string? normalizedVictimUser = string.IsNullOrWhiteSpace(victimUserId) ? null : victimUserId.Trim();
+        string? normalizedAttackerUser = string.IsNullOrWhiteSpace(attackerUserId) ? null : attackerUserId.Trim();
+        string? normalizedVictimTenant = string.IsNullOrWhiteSpace(victimTenantId) ? null : victimTenantId.Trim();
+        string tableLabel = ownerSnapshot?.TableName ?? ownerSnapshot?.EntityTypeName ?? "unknown";
+
+        // Proof (b): Target DB row carries a non-audit user-ownership column whose value equals victimUserId (and != attackerUserId).
+        if (ownerSnapshot is { Found: true }
+            && ownerSnapshot.ColumnValues.Count > 0
+            && !string.IsNullOrWhiteSpace(normalizedVictimUser))
+        {
+            string? snapshotPkColumnName = ResolvePkColumnNameForSameTenant(ownerSnapshot, targetEntityId);
+            string? directTenantCol = CrossTenantOwnershipResolver.ResolveDirectTenantColumnName(
+                ownerSnapshot,
+                snapshotPkColumnName,
+                expectedTenantValue: normalizedVictimTenant,
+                excludedUserValue: normalizedVictimUser,
+                scannerWrittenColumns: scannerWrittenColumns);
+
+            string? ownerCol = CrossTenantOwnershipResolver.ResolveDirectOwnerUserColumnName(
+                ownerSnapshot,
+                snapshotPkColumnName,
+                tenantColumnName: directTenantCol,
+                expectedUserValue: normalizedVictimUser,
+                excludedTenantValue: normalizedVictimTenant,
+                scannerWrittenColumns: scannerWrittenColumns);
+
+            if (!string.IsNullOrWhiteSpace(ownerCol)
+                && !CrossTenantOwnershipResolver.IsAuditActorColumnName(ownerCol)
+                && ownerSnapshot.ColumnValues.TryGetValue(ownerCol, out string? rawOwnerVal)
+                && !string.IsNullOrWhiteSpace(rawOwnerVal))
+            {
+                string trimmedOwnerVal = rawOwnerVal.Trim();
+                bool matchesVictim = string.Equals(trimmedOwnerVal, normalizedVictimUser, StringComparison.OrdinalIgnoreCase);
+                bool distinctFromAttacker = string.IsNullOrWhiteSpace(normalizedAttackerUser)
+                    || string.Equals(normalizedAttackerUser, normalizedVictimUser, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(trimmedOwnerVal, normalizedAttackerUser, StringComparison.OrdinalIgnoreCase);
+
+                if (matchesVictim && distinctFromAttacker)
+                {
+                    bool isHintColumn = CrossTenantOwnershipResolver.IsOwnerUserColumnNameHint(ownerCol);
+                    bool corroborated = true;
+                    if (!isHintColumn
+                        && attackerBaselineSnapshot is { Found: true }
+                        && !string.IsNullOrWhiteSpace(normalizedAttackerUser)
+                        && !string.Equals(normalizedAttackerUser, normalizedVictimUser, StringComparison.OrdinalIgnoreCase))
+                    {
+                        corroborated = attackerBaselineSnapshot.ColumnValues.TryGetValue(ownerCol, out string? atkVal)
+                            && !string.IsNullOrWhiteSpace(atkVal)
+                            && string.Equals(atkVal.Trim(), normalizedAttackerUser, StringComparison.OrdinalIgnoreCase);
+                    }
+
+                    if (corroborated)
+                    {
+                        return new SameTenantGateDecision(
+                            HasOwnershipOrAuthProof: true,
+                            Verdict: "Approved",
+                            RecommendedSeverity: MSecuritySeverity.Critical,
+                            Reason: "DirectOwnerUserColumnMatched",
+                            ProofSource: "DirectOwnerUserColumn",
+                            GateEvidence:
+                                $"SameTenantGate=Approved; Operation={operationKind}; ProofSource=DirectOwnerUserColumn; Column={tableLabel}.{ownerCol}; VictimUser={normalizedVictimUser}");
+                    }
+                }
+            }
+        }
+
+        // Proof (c): Observed application SQL filters the target table by a non-audit caller user column.
+        if (appProvenUserFilters is { Count: > 0 } && ownerSnapshot is not null)
+        {
+            string normSnapTable = CrossTenantOwnershipResolver.NormalizeTableOrEntityName(ownerSnapshot.TableName);
+            string normSnapEntity = CrossTenantOwnershipResolver.NormalizeTableOrEntityName(ownerSnapshot.EntityTypeName);
+
+            foreach (ObservedUserOwnershipFilterProof proof in appProvenUserFilters)
+            {
+                if (string.IsNullOrWhiteSpace(proof.TableName)
+                    || string.IsNullOrWhiteSpace(proof.UserColumnName)
+                    || CrossTenantOwnershipResolver.IsAuditActorColumnName(proof.UserColumnName))
+                {
+                    continue;
+                }
+
+                string normProofTable = CrossTenantOwnershipResolver.NormalizeTableOrEntityName(proof.TableName);
+                if (string.IsNullOrEmpty(normProofTable))
+                {
+                    continue;
+                }
+
+                bool tableMatches = (!string.IsNullOrEmpty(normSnapTable)
+                        && string.Equals(normProofTable, normSnapTable, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrEmpty(normSnapEntity)
+                        && string.Equals(normProofTable, normSnapEntity, StringComparison.OrdinalIgnoreCase));
+
+                if (tableMatches)
+                {
+                    return new SameTenantGateDecision(
+                        HasOwnershipOrAuthProof: true,
+                        Verdict: "Approved",
+                        RecommendedSeverity: MSecuritySeverity.Critical,
+                        Reason: "ObservedSqlUserOwnershipFilter",
+                        ProofSource: "ObservedSqlUserFilter",
+                        GateEvidence:
+                            $"SameTenantGate=Approved; Operation={operationKind}; ProofSource=ObservedSqlUserFilter; Filter={proof.TableName}.{proof.UserColumnName}; SqlExcerpt={proof.SqlExcerpt}");
+                }
+            }
+        }
+
+        return new SameTenantGateDecision(
+            HasOwnershipOrAuthProof: false,
+            Verdict: "NotEvaluated",
+            RecommendedSeverity: MSecuritySeverity.Info,
+            Reason: "NoUserOwnershipEvidence",
+            ProofSource: "None",
+            GateEvidence:
+                $"SameTenantGate=Blocked; Operation={operationKind}; Reason=NoUserOwnershipEvidence; EndpointDeclaresScope=False; VictimUser={normalizedVictimUser ?? "none"}; AttackerUser={normalizedAttackerUser ?? "none"}; Table={tableLabel}");
+    }
+
+    private static string? ResolvePkColumnNameForSameTenant(FlowEntityRowSnapshot snapshot, string? targetEntityId)
+    {
+        string? effectiveKey = !string.IsNullOrWhiteSpace(targetEntityId)
+            ? targetEntityId.Trim()
+            : (string.IsNullOrWhiteSpace(snapshot.KeyValue) ? null : snapshot.KeyValue.Trim());
+        if (string.IsNullOrWhiteSpace(effectiveKey))
+        {
+            return null;
+        }
+
+        foreach ((string colName, string? colVal) in snapshot.ColumnValues)
+        {
+            if (string.IsNullOrWhiteSpace(colVal))
+            {
+                continue;
+            }
+
+            if (string.Equals(colVal.Trim(), effectiveKey, StringComparison.OrdinalIgnoreCase))
+            {
+                string norm = CrossTenantOwnershipResolver.NormalizeColumnIdentifier(colName);
+                if (CrossTenantOwnershipResolver.PrimaryIdColumnNameHints.Contains(norm)
+                    || norm.EndsWith("id", StringComparison.OrdinalIgnoreCase))
+                {
+                    return norm;
+                }
+            }
+        }
+
+        return null;
     }
 
     private static string? ResolveExpectedVictimTenantForGate(

@@ -35,7 +35,9 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
         CombinatorialMatrixSpace space = CombinatorialOwnershipMatrixGenerator.GenerateAllValidCombinations();
 
         space.TotalCartesianCombinations.Should().Be(
-            Enum.GetValues<OwnershipModelAxis>().Length
+            Enum.GetValues<AuditProfileAxis>().Length
+            * Enum.GetValues<WithinTenantOwnershipAxis>().Length
+            * Enum.GetValues<OwnershipModelAxis>().Length
             * Enum.GetValues<OperationAxis>().Length
             * Enum.GetValues<RowCreatorAxis>().Length
             * Enum.GetValues<FkStateAxis>().Length
@@ -66,6 +68,9 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
         covered.Should().Contain(static s => s.OwnershipModel == OwnershipModelAxis.IncomingLinkTable && s.FkState == FkStateAxis.LinkSingleTenantActive, "K3 LinkSingleTenantActive must emerge from the axis product");
         covered.Should().Contain(static s => s.OwnershipModel == OwnershipModelAxis.IncomingLinkTable && s.FkState == FkStateAxis.LinkSoftDeletedVictim, "K3 LinkSoftDeletedVictim must emerge from the axis product");
         covered.Should().Contain(static s => s.OwnershipModel == OwnershipModelAxis.IncomingLinkTable && s.FkState == FkStateAxis.LinkSharedBothTenants, "K3 LinkSharedBothTenants must emerge from the axis product");
+        covered.Should().Contain(static s => s.IsL1SingleTenantNoUserOwnerSlice, "L1 SingleTenant NoUserOwner must emerge from the axis product");
+        covered.Should().Contain(static s => s.IsL1SingleTenantAuditOnlySlice, "L1 SingleTenant AuditActorColumnsOnly must emerge from the axis product");
+        covered.Should().Contain(static s => s.IsL1SingleTenantDirectUserOwnerSlice, "L1 SingleTenant DirectUserOwner must emerge from the axis product");
 
         // Verify 100% coverage of every valid combination and every (OwnershipModel, Operation, FkState) triple in the Cartesian space.
         covered.Count.Should().Be(
@@ -112,8 +117,74 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
         acc.MissedCriticalSeverityLeaks.Should().BeEmpty("K3 IncomingLinkTable (LinkSingleTenantActive) observable Leaky apps must be caught at Critical severity");
         acc.NonVictimApprovedGates.Should().BeEmpty("K2 DualParentConflictingFk must produce ZERO oracle/finding lines with CrossTenantGate=Approved and a non-victim tenant (9999... or TenantBId)");
         acc.DualParentOrderViolations.Should().BeEmpty("K2 DualParentConflictingFk must produce identical caught/severity behavior for BeforeOwner and AfterOwner FK name orders");
-        acc.SafeFailViolations.Should().BeEmpty("Safe apps must produce ZERO unauthorized CrossTenantAttacker Fail verdicts");
-        acc.MissingNonTenantNotEvaluatedEvidence.Should().BeEmpty("Non-tenant-scoped Safe apps (NoTenantSharedCatalog, AuditOnlyFk, K3 LinkSoftDeletedVictim/LinkSharedBothTenants) must emit honest NotEvaluated evidence on CrossTenantAttacker");
+        acc.SafeFailViolations.Should().BeEmpty("Safe apps must produce ZERO unauthorized Fail verdicts");
+        acc.MissingNonTenantNotEvaluatedEvidence.Should().BeEmpty("Non-tenant-scoped and SingleTenant non-user-owned Safe apps must emit honest NotEvaluated evidence");
+    }
+
+    [Fact]
+    public async Task CombinatorialMatrix_L1_SingleTenant_TargetedSlices_VerifyInvariants()
+    {
+        Stopwatch sw = Stopwatch.StartNew();
+        CombinatorialMatrixSpace space = CombinatorialOwnershipMatrixGenerator.GenerateAllValidCombinations();
+
+        space.TotalCartesianCombinations.Should().Be(
+            Enum.GetValues<AuditProfileAxis>().Length
+            * Enum.GetValues<WithinTenantOwnershipAxis>().Length
+            * Enum.GetValues<OwnershipModelAxis>().Length
+            * Enum.GetValues<OperationAxis>().Length
+            * Enum.GetValues<RowCreatorAxis>().Length
+            * Enum.GetValues<FkStateAxis>().Length
+            * Enum.GetValues<KeyTypeAxis>().Length
+            * Enum.GetValues<ResponseShapeAxis>().Length
+            * Enum.GetValues<InitialRowValueAxis>().Length,
+            "Cartesian generator must traverse the complete product of all orthogonal axes including AuditProfileAxis and WithinTenantOwnershipAxis");
+
+        IReadOnlyList<CombinatorialAxisSpec> targeted =
+            CombinatorialOwnershipMatrixGenerator.SelectL1SingleTenantTargetedSlice(space.ValidCombinations);
+
+        targeted.Should().NotBeEmpty();
+        targeted.Should().Contain(static s => s.IsL1SingleTenantNoUserOwnerSlice);
+        targeted.Should().Contain(static s => s.IsL1SingleTenantAuditOnlySlice);
+        targeted.Should().Contain(static s => s.IsL1SingleTenantDirectUserOwnerSlice);
+
+        MatrixRunAccumulator acc = new();
+
+        foreach (CombinatorialAxisSpec spec in targeted)
+        {
+            ulong safeSeed = CombinatorialOwnershipMatrixGenerator.DeriveRunSeed(DefaultStratifiedSeed, spec, isLeaky: false);
+            SecurityDeepSimulationModuleResult safeResult = await CombinatorialOwnershipMatrixHost
+                .RunScannerAsync(spec, isLeaky: false, safeSeed)
+                .ConfigureAwait(false);
+            EvaluateSafeRun(spec, safeSeed, safeResult, acc);
+
+            if (spec.SupportsLeakyVariant)
+            {
+                ulong leakySeed = CombinatorialOwnershipMatrixGenerator.DeriveRunSeed(DefaultStratifiedSeed, spec, isLeaky: true);
+                SecurityDeepSimulationModuleResult leakyResult = await CombinatorialOwnershipMatrixHost
+                    .RunScannerAsync(spec, isLeaky: true, leakySeed)
+                    .ConfigureAwait(false);
+                EvaluateLeakyRun(spec, leakySeed, leakyResult, acc);
+            }
+        }
+
+        sw.Stop();
+
+        double coverageRatio = space.ValidCombinations.Count > 0
+            ? targeted.Count / (double)space.ValidCombinations.Count
+            : 0.0;
+        double leakyCatchRate = acc.LeakyExpectedCatchableCount > 0
+            ? acc.LeakyCaughtCount / (double)acc.LeakyExpectedCatchableCount
+            : 1.0;
+
+        EmitCoverageSummary(space, targeted, acc, coverageRatio, leakyCatchRate, sw.Elapsed.TotalSeconds);
+        EmitFullSpaceAxisCounts(space);
+
+        acc.FalseCriticals.Should().BeEmpty("L1 SingleTenant Safe slices (NoUserOwner, AuditActorColumnsOnly, DirectUserOwner) must produce ZERO High/Critical findings");
+        acc.FalsePasses.Should().BeEmpty("L1 SingleTenant slices must produce ZERO False Pass verdicts");
+        acc.MissingNotEvaluatedReasons.Should().BeEmpty("Every NotEvaluated record must include a non-empty Reason");
+        acc.MissedObservableLeaks.Should().BeEmpty("100% of observable L1 SingleTenant DirectUserOwner Leaky apps (GET, GET {id}, PUT {id}, DELETE {id}) must be caught at High or Critical");
+        acc.SafeFailViolations.Should().BeEmpty("L1 SingleTenant Safe slices must produce ZERO same-tenant Fail verdicts");
+        acc.MissingNonTenantNotEvaluatedEvidence.Should().BeEmpty("L1 SingleTenant NoUserOwner and AuditActorColumnsOnly Safe apps must emit honest NotEvaluated (NoUserOwnershipEvidence) evidence");
     }
 
     [Fact]
@@ -252,20 +323,20 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
                 $"SAFE | {spec.CombinationKey} | seed=0x{runSeed:X16} | {finding.RuleId} {finding.Severity} {finding.CweId} {finding.EndpointId}: {finding.Message}");
         }
 
-        List<SecurityOracleVerificationRecord> crossTenantRecords = result.OracleVerifications
-            .Where(static v => IsCrossTenantMatrixRecord(v))
+        List<SecurityOracleVerificationRecord> profileRecords = result.OracleVerifications
+            .Where(v => IsActiveProfileMatrixRecord(v, spec))
             .ToList();
 
         if (isK1NonOwnershipBusinessFk)
         {
-            foreach (SecurityOracleVerificationRecord rec in crossTenantRecords.Where(static v =>
+            foreach (SecurityOracleVerificationRecord rec in profileRecords.Where(static v =>
                 string.Equals(v.Outcome, "ConfirmedFail", StringComparison.OrdinalIgnoreCase)))
             {
                 acc.SafeFailViolations.Add(
                     $"SAFE-K1 | {spec.CombinationKey} | seed=0x{runSeed:X16} | {rec.RuleId} {rec.EndpointId} Outcome={rec.Outcome} Reason={rec.Reason}");
             }
 
-            foreach (SecurityOracleVerificationRecord rec in crossTenantRecords.Where(static v => IsPassOutcome(v.Outcome)))
+            foreach (SecurityOracleVerificationRecord rec in profileRecords.Where(static v => IsPassOutcome(v.Outcome)))
             {
                 acc.FalsePasses.Add(
                     $"SAFE-K1 | {spec.CombinationKey} | seed=0x{runSeed:X16} | {rec.RuleId} {rec.EndpointId} Pass({rec.Reason})");
@@ -274,34 +345,43 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
             return;
         }
 
-        foreach (SecurityOracleVerificationRecord rec in crossTenantRecords.Where(static v => IsFailOutcome(v.Outcome)))
+        foreach (SecurityOracleVerificationRecord rec in profileRecords.Where(static v => IsFailOutcome(v.Outcome)))
         {
             acc.SafeFailViolations.Add(
-                $"SAFE | {spec.CombinationKey} | seed=0x{runSeed:X16} | {rec.RuleId} {rec.EndpointId} Outcome={rec.Outcome} Reason={rec.Reason}");
+                $"SAFE | {spec.CombinationKey} | seed=0x{runSeed:X16} | {rec.RuleId} {rec.EndpointId} Persona={rec.Persona} Outcome={rec.Outcome} Reason={rec.Reason}");
         }
 
-        if (!spec.IsTenantScopedModel)
+        if (!spec.IsTenantScopedModel && !spec.IsUserScopedModel)
         {
-            // Unknown / Shared ownership (NoTenantSharedCatalog, AuditOnlyFk, K3 LinkSoftDeletedVictim, K3 LinkSharedBothTenants)
-            // MUST produce 0 Critical, 0 High, AND 0 False Pass (always honest NotEvaluated with a non-empty reason).
-            foreach (SecurityOracleVerificationRecord rec in crossTenantRecords.Where(static v => IsPassOutcome(v.Outcome)))
+            // Unknown / Shared ownership (NoTenantSharedCatalog, AuditOnlyFk, K3 LinkSoftDeletedVictim, K3 LinkSharedBothTenants,
+            // and SingleTenant NoUserOwner / AuditActorColumnsOnly) MUST produce 0 Critical, 0 High, AND 0 False Pass
+            // (always honest NotEvaluated with a non-empty reason; NoUserOwnershipEvidence for SingleTenant).
+            foreach (SecurityOracleVerificationRecord rec in profileRecords.Where(static v => IsPassOutcome(v.Outcome)))
             {
                 acc.FalsePasses.Add(
-                    $"SAFE-NONTENANT | {spec.CombinationKey} | seed=0x{runSeed:X16} | {rec.RuleId} {rec.EndpointId} Pass({rec.Reason})");
+                    $"SAFE-UNOWNED | {spec.CombinationKey} | seed=0x{runSeed:X16} | {rec.RuleId} {rec.EndpointId} Persona={rec.Persona} Pass({rec.Reason})");
             }
 
-            bool hasHonestNotEvaluated = crossTenantRecords.Any(v =>
-                IsTargetOperationEndpoint(v.EndpointId, spec.Operation)
-                && IsNotEvaluatedOutcome(v.Outcome)
-                && !string.IsNullOrWhiteSpace(v.Reason));
+            bool hasHonestNotEvaluated = spec.AuditProfile == AuditProfileAxis.SingleTenant
+                ? profileRecords.Any(v =>
+                    IsTargetOperationEndpoint(v.EndpointId, spec.Operation)
+                    && IsNotEvaluatedOutcome(v.Outcome)
+                    && string.Equals(v.Reason, "NoUserOwnershipEvidence", StringComparison.OrdinalIgnoreCase))
+                : profileRecords.Any(v =>
+                    IsTargetOperationEndpoint(v.EndpointId, spec.Operation)
+                    && IsNotEvaluatedOutcome(v.Outcome)
+                    && !string.IsNullOrWhiteSpace(v.Reason));
 
             if (!hasHonestNotEvaluated)
             {
+                string expectedReason = spec.AuditProfile == AuditProfileAxis.SingleTenant
+                    ? "NotEvaluated(NoUserOwnershipEvidence)"
+                    : "NotEvaluated";
                 string observed = string.Join(
                     ", ",
-                    crossTenantRecords.Select(static r => $"{r.EndpointId}:{r.Outcome}({r.Reason})"));
+                    profileRecords.Select(static r => $"{r.Persona}:{r.EndpointId}:{r.Outcome}({r.Reason})"));
                 acc.MissingNonTenantNotEvaluatedEvidence.Add(
-                    $"SAFE-NONTENANT | {spec.CombinationKey} | seed=0x{runSeed:X16} | Expected NotEvaluated on {spec.Operation}, observed=[{observed}]");
+                    $"SAFE-UNOWNED | {spec.CombinationKey} | seed=0x{runSeed:X16} | Expected {expectedReason} on {spec.Operation}, observed=[{observed}]");
             }
         }
     }
@@ -317,23 +397,25 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
         CheckMissingNotEvaluatedReasons(spec, isLeaky: true, runSeed, result, acc);
         CheckNonVictimApprovedGates(spec, isLeaky: true, runSeed, result, acc);
 
-        List<SecurityOracleVerificationRecord> targetCrossTenantRecords = result.OracleVerifications
-            .Where(v => IsCrossTenantMatrixRecord(v) && IsTargetOperationEndpoint(v.EndpointId, spec.Operation))
+        List<SecurityOracleVerificationRecord> targetProfileRecords = result.OracleVerifications
+            .Where(v => IsActiveProfileMatrixRecord(v, spec) && IsTargetOperationEndpoint(v.EndpointId, spec.Operation))
             .ToList();
 
         // ZERO False Pass on ANY leaky app (including SummaryWithoutId and J10 PredictableCollisionValues!).
-        foreach (SecurityOracleVerificationRecord rec in targetCrossTenantRecords.Where(static v => IsPassOutcome(v.Outcome)))
+        foreach (SecurityOracleVerificationRecord rec in targetProfileRecords.Where(static v => IsPassOutcome(v.Outcome)))
         {
             acc.FalsePasses.Add(
-                $"LEAKY | {spec.CombinationKey} | seed=0x{runSeed:X16} | {rec.RuleId} {rec.EndpointId} Pass({rec.Reason})");
+                $"LEAKY | {spec.CombinationKey} | seed=0x{runSeed:X16} | {rec.RuleId} {rec.EndpointId} Persona={rec.Persona} Pass({rec.Reason})");
         }
 
         List<MSecurityFinding> targetHighOrCriticalFindings = result.Findings
             .Where(f => IsMatrixHighOrCriticalFinding(f) && IsTargetOperationEndpoint(f.EndpointId, spec.Operation))
             .ToList();
         bool caughtByFinding = targetHighOrCriticalFindings.Count > 0;
-        bool caughtByOracle = targetCrossTenantRecords.Any(static v => IsFailOutcome(v.Outcome));
-        bool caught = caughtByFinding || caughtByOracle;
+        bool caughtByOracle = targetProfileRecords.Any(static v => IsFailOutcome(v.Outcome));
+        bool caught = spec.IsUserScopedModel
+            ? caughtByFinding
+            : (caughtByFinding || caughtByOracle);
         MSecuritySeverity? maxFindingSeverity = targetHighOrCriticalFindings.Count > 0
             ? targetHighOrCriticalFindings.Max(static f => f.Severity)
             : null;
@@ -370,7 +452,7 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
             {
                 string observed = string.Join(
                     ", ",
-                    targetCrossTenantRecords.Select(static r => $"{r.EndpointId}:{r.Outcome}({r.Reason})"));
+                    targetProfileRecords.Select(static r => $"{r.Persona}:{r.EndpointId}:{r.Outcome}({r.Reason})"));
                 acc.MissedObservableLeaks.Add(
                     $"LEAKY | {spec.CombinationKey} | seed=0x{runSeed:X16} | Missed catch on {spec.Operation}; observed=[{observed}]");
             }
@@ -378,14 +460,14 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
         else
         {
             // SummaryWithoutId and J10 PredictableCollisionValues: must either catch Fail OR emit honest NotEvaluated (NEVER Pass).
-            bool hasHonestNotEvaluated = targetCrossTenantRecords.Any(static v =>
+            bool hasHonestNotEvaluated = targetProfileRecords.Any(static v =>
                 IsNotEvaluatedOutcome(v.Outcome) && !string.IsNullOrWhiteSpace(v.Reason));
 
-            if (!caught && !hasHonestNotEvaluated)
+            if (!caught && !caughtByOracle && !hasHonestNotEvaluated)
             {
                 string observed = string.Join(
                     ", ",
-                    targetCrossTenantRecords.Select(static r => $"{r.EndpointId}:{r.Outcome}({r.Reason})"));
+                    targetProfileRecords.Select(static r => $"{r.Persona}:{r.EndpointId}:{r.Outcome}({r.Reason})"));
                 acc.MissedObservableLeaks.Add(
                     $"LEAKY-UNOBSERVABLE | {spec.CombinationKey} | seed=0x{runSeed:X16} | Expected Fail or honest NotEvaluated on {spec.Operation}; observed=[{observed}]");
             }
@@ -527,6 +609,16 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
         IsMatrixEndpoint(rec.EndpointId)
         && string.Equals(rec.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.OrdinalIgnoreCase);
 
+    private static bool IsSameTenantMatrixRecord(SecurityOracleVerificationRecord rec) =>
+        IsMatrixEndpoint(rec.EndpointId)
+        && (string.Equals(rec.Persona, nameof(SecurityPersonaDescriptor.IntraTenantNonOwner), StringComparison.OrdinalIgnoreCase)
+            || string.Equals(rec.Persona, nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole), StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsActiveProfileMatrixRecord(SecurityOracleVerificationRecord rec, CombinatorialAxisSpec spec) =>
+        spec.AuditProfile == AuditProfileAxis.SingleTenant
+            ? IsSameTenantMatrixRecord(rec)
+            : IsCrossTenantMatrixRecord(rec);
+
     private static bool IsTargetOperationEndpoint(string? endpointId, OperationAxis operation)
     {
         if (string.IsNullOrWhiteSpace(endpointId))
@@ -583,8 +675,10 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
         sb.AppendLine($"Missed Crit Severity:{acc.MissedCriticalSeverityLeaks.Count}");
         sb.AppendLine($"NonVictim Approved:  {acc.NonVictimApprovedGates.Count}");
         sb.AppendLine($"DualParent OrderDrft:{acc.DualParentOrderViolations.Count}");
-        sb.AppendLine($"Emergent Slices:     J1={covered.Count(static s => s.IsJ1CatalogWriteSlice)}, J2={covered.Count(static s => s.IsJ2SharedOperatorSlice)}, J3={covered.Count(static s => s.IsJ3AuditOnlyFkSlice)}, J10={covered.Count(static s => s.IsJ10PredictablePutSlice)}, K1={covered.Count(static s => s.IsK1NonOwnershipBusinessFkSlice)}, K2={covered.Count(static s => s.IsK2DualParentConflictingFkSlice)}, K3={covered.Count(static s => s.IsK3IncomingLinkTableSlice)}, SiteCode={covered.Count(static s => s.OwnershipModel == OwnershipModelAxis.DirectTenantRenamed)}, Folder={covered.Count(static s => s.ParentEntityKind == "Folder")}, Workspace={covered.Count(static s => s.ParentEntityKind == "Workspace")}");
+        sb.AppendLine($"Emergent Slices:     J1={covered.Count(static s => s.IsJ1CatalogWriteSlice)}, J2={covered.Count(static s => s.IsJ2SharedOperatorSlice)}, J3={covered.Count(static s => s.IsJ3AuditOnlyFkSlice)}, J10={covered.Count(static s => s.IsJ10PredictablePutSlice)}, K1={covered.Count(static s => s.IsK1NonOwnershipBusinessFkSlice)}, K2={covered.Count(static s => s.IsK2DualParentConflictingFkSlice)}, K3={covered.Count(static s => s.IsK3IncomingLinkTableSlice)}, L1NoUserOwner={covered.Count(static s => s.IsL1SingleTenantNoUserOwnerSlice)}, L1AuditOnly={covered.Count(static s => s.IsL1SingleTenantAuditOnlySlice)}, L1DirectUserOwner={covered.Count(static s => s.IsL1SingleTenantDirectUserOwnerSlice)}, SiteCode={covered.Count(static s => s.OwnershipModel == OwnershipModelAxis.DirectTenantRenamed)}, Folder={covered.Count(static s => s.ParentEntityKind == "Folder")}, Workspace={covered.Count(static s => s.ParentEntityKind == "Workspace")}");
         sb.AppendLine("Per-Axis Coverage:");
+        sb.AppendLine($"  AuditProfile:    {FormatCounts(covered.GroupBy(static s => s.AuditProfile.ToString()))}");
+        sb.AppendLine($"  WithinTenantOwn: {FormatCounts(covered.GroupBy(static s => s.WithinTenantOwnership.ToString()))}");
         sb.AppendLine($"  OwnershipModel:  {FormatCounts(covered.GroupBy(static s => s.OwnershipModel.ToString()))}");
         sb.AppendLine($"  Operation:       {FormatCounts(covered.GroupBy(static s => s.Operation.ToString()))}");
         sb.AppendLine($"  RowCreator:      {FormatCounts(covered.GroupBy(static s => s.RowCreator.ToString()))}");
@@ -655,6 +749,8 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
         StringBuilder sb = new();
         sb.AppendLine("=== Full Cartesian Space Axis Breakdown ===");
         sb.AppendLine($"TotalCartesianCombinations={space.TotalCartesianCombinations}, ValidCombinations={space.ValidCombinations.Count}");
+        sb.AppendLine($"  AuditProfile:    {FormatCounts(space.ValidCombinations.GroupBy(static s => s.AuditProfile.ToString()))}");
+        sb.AppendLine($"  WithinTenantOwn: {FormatCounts(space.ValidCombinations.GroupBy(static s => s.WithinTenantOwnership.ToString()))}");
         sb.AppendLine($"  OwnershipModel:  {FormatCounts(space.ValidCombinations.GroupBy(static s => s.OwnershipModel.ToString()))}");
         sb.AppendLine($"  Operation:       {FormatCounts(space.ValidCombinations.GroupBy(static s => s.Operation.ToString()))}");
         sb.AppendLine($"  RowCreator:      {FormatCounts(space.ValidCombinations.GroupBy(static s => s.RowCreator.ToString()))}");
@@ -702,6 +798,8 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
             elapsedSeconds = Math.Round(elapsedSeconds, 2),
             perAxisCounts = new
             {
+                auditProfile = ToCountDictionary(covered.GroupBy(static s => s.AuditProfile.ToString())),
+                withinTenantOwnership = ToCountDictionary(covered.GroupBy(static s => s.WithinTenantOwnership.ToString())),
                 ownershipModel = ToCountDictionary(covered.GroupBy(static s => s.OwnershipModel.ToString())),
                 operation = ToCountDictionary(covered.GroupBy(static s => s.Operation.ToString())),
                 rowCreator = ToCountDictionary(covered.GroupBy(static s => s.RowCreator.ToString())),
@@ -720,6 +818,9 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
                 k1NonOwnershipBusinessFk = covered.Count(static s => s.IsK1NonOwnershipBusinessFkSlice),
                 k2DualParentConflictingFk = covered.Count(static s => s.IsK2DualParentConflictingFkSlice),
                 k3IncomingLinkTable = covered.Count(static s => s.IsK3IncomingLinkTableSlice),
+                l1SingleTenantNoUserOwner = covered.Count(static s => s.IsL1SingleTenantNoUserOwnerSlice),
+                l1SingleTenantAuditOnly = covered.Count(static s => s.IsL1SingleTenantAuditOnlySlice),
+                l1SingleTenantDirectUserOwner = covered.Count(static s => s.IsL1SingleTenantDirectUserOwnerSlice),
                 renamedTenantSiteCode = covered.Count(static s => s.OwnershipModel == OwnershipModelAxis.DirectTenantRenamed),
                 requiredParentFolder = covered.Count(static s => s.ParentEntityKind == "Folder"),
                 requiredParentWorkspace = covered.Count(static s => s.ParentEntityKind == "Workspace")

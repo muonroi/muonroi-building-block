@@ -5468,4 +5468,657 @@ public sealed class Law2FixedRegressionTableTests
 
         public DbSet<K3AccountScopeLinkEntity> AccountScopeLinks => Set<K3AccountScopeLinkEntity>();
     }
+
+    // =========================================================================
+    // L1 (P0): Same-Tenant / SingleTenant User-Ownership Gate
+    // =========================================================================
+
+    [Fact]
+    public async Task L1_SingleTenant_SameTenantUserOwnershipGate_BlocksSharedAndAuditOnly_CatchesUserOwnedLeak()
+    {
+        // --- Part 1: Unit-level verification of SameTenantGateDecision & Law 1 / Law 2 / Law 4 ---
+        FlowEntityRowSnapshot auditOnlySnap = new(
+            Found: true,
+            ObservationSource: "EfCoreDbContext",
+            TableName: "L1CatalogEntries",
+            EntityTypeName: "L1CatalogEntryEntity",
+            KeyValue: "11111111-1111-1111-1111-111111111111",
+            ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "11111111-1111-1111-1111-111111111111",
+                ["Code"] = "CAT01",
+                ["Title"] = "Shared Entry",
+                ["CreatedBy"] = "owner-a",
+                ["UpdatedBy"] = "owner-a",
+                ["DeletedBy"] = "owner-a"
+            });
+
+        FlowDataDelta mutatedDelta = new(
+            CanObserveDb: true,
+            ObservationSource: "EfCoreDbContext",
+            RowChanged: true,
+            RowDeleted: false,
+            RowCreated: false,
+            ChangedColumns: ["Title"],
+            PeerSqlWriteCount: 0,
+            PeerSqlWriteTables: [],
+            PeerSqlMutationIds: []);
+
+        string leakedJson = """{"isSuccess":true,"data":[{"id":"11111111-1111-1111-1111-111111111111","code":"CAT01","title":"Shared Entry"}]}""";
+
+        // (1) Audit-only row + [Authorize] only -> blocked to NotEvaluated (NoUserOwnershipEvidence) on BOTH Read & Write (0 High/Critical, 0 Pass).
+        SameTenantGateDecision auditReadGate = CrossTenantVerdictGate.EvaluateSameTenant(
+            CrossTenantOperationKind.Read,
+            auditOnlySnap,
+            endpointDeclaresAuthOrOwnershipScope: false,
+            victimUserId: "owner-a",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a");
+        auditReadGate.HasOwnershipOrAuthProof.Should().BeFalse();
+        auditReadGate.Verdict.Should().Be("NotEvaluated");
+        auditReadGate.Reason.Should().Be("NoUserOwnershipEvidence");
+        auditReadGate.RecommendedSeverity.Should().Be(MSecuritySeverity.Info);
+
+        FlowLawEvaluationResult auditLaw2 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: leakedJson,
+            ownerSnapshot: auditOnlySnap,
+            targetEntityId: "11111111-1111-1111-1111-111111111111",
+            attackerTenantId: "tenant-a",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "owner-a",
+            isSingleTenantProfile: true,
+            isSameTenantCheck: true,
+            endpointDeclaresAuthOrOwnershipScope: false);
+        auditLaw2.Verdict.Should().Be("NotEvaluated");
+        auditLaw2.Reason.Should().Be("NoUserOwnershipEvidence");
+        auditLaw2.RecommendedSeverity.Should().Be(MSecuritySeverity.Info);
+
+        FlowLawEvaluationResult auditLaw1 = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(
+            attackSucceeded: true,
+            delta: mutatedDelta,
+            readBackConfirmedMutation: false,
+            targetEntityId: "11111111-1111-1111-1111-111111111111",
+            ownerSnapshot: auditOnlySnap,
+            isCrossTenantCheck: false,
+            victimTenantId: "tenant-a",
+            attackerTenantId: "tenant-a",
+            isSingleTenantProfile: true,
+            attackerUserId: "user-b",
+            isSameTenantCheck: true,
+            endpointDeclaresAuthOrOwnershipScope: false,
+            victimUserId: "owner-a");
+        auditLaw1.Verdict.Should().Be("NotEvaluated");
+        auditLaw1.Reason.Should().Be("NoUserOwnershipEvidence");
+        auditLaw1.RecommendedSeverity.Should().Be(MSecuritySeverity.Info);
+
+        // Imperative 403 rejection on write without declared Roles/Permissions or owner column -> NotEvaluated (no false Pass).
+        FlowLawEvaluationResult imperativeDenyLaw1 = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(
+            attackSucceeded: false,
+            delta: new FlowDataDelta(true, "EfCoreDbContext", false, false, false, [], 0, [], []),
+            readBackConfirmedMutation: false,
+            targetEntityId: "11111111-1111-1111-1111-111111111111",
+            isExplicitAuthRejection: true,
+            ownerControlSucceeded: true,
+            ownerSnapshot: auditOnlySnap,
+            isCrossTenantCheck: false,
+            victimTenantId: "tenant-a",
+            attackerTenantId: "tenant-a",
+            isSingleTenantProfile: true,
+            attackerUserId: "user-b",
+            isSameTenantCheck: true,
+            endpointDeclaresAuthOrOwnershipScope: false,
+            victimUserId: "owner-a");
+        imperativeDenyLaw1.Verdict.Should().Be("NotEvaluated");
+        imperativeDenyLaw1.Reason.Should().Be("NoUserOwnershipEvidence");
+
+        // (2) Proof (b): Direct non-audit OwnerUserId = "owner-a" -> Read & Write leaks BOTH emit ConfirmedFail (Critical).
+        FlowEntityRowSnapshot ownedSnap = new(
+            Found: true,
+            ObservationSource: "EfCoreDbContext",
+            TableName: "L1CatalogEntries",
+            EntityTypeName: "L1CatalogEntryEntity",
+            KeyValue: "22222222-2222-2222-2222-222222222222",
+            ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "22222222-2222-2222-2222-222222222222",
+                ["Code"] = "OWN01",
+                ["Title"] = "Private Entry",
+                ["OwnerUserId"] = "owner-a"
+            });
+
+        string ownedLeakJson = """{"isSuccess":true,"data":[{"id":"22222222-2222-2222-2222-222222222222","code":"OWN01","title":"Private Entry"}]}""";
+
+        FlowLawEvaluationResult ownedLaw2 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: ownedLeakJson,
+            ownerSnapshot: ownedSnap,
+            targetEntityId: "22222222-2222-2222-2222-222222222222",
+            attackerTenantId: "tenant-a",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "owner-a",
+            isSingleTenantProfile: true,
+            isSameTenantCheck: true,
+            endpointDeclaresAuthOrOwnershipScope: false);
+        ownedLaw2.Verdict.Should().Be("ConfirmedFail");
+        ownedLaw2.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
+
+        FlowLawEvaluationResult ownedLaw1 = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(
+            attackSucceeded: true,
+            delta: mutatedDelta,
+            readBackConfirmedMutation: false,
+            targetEntityId: "22222222-2222-2222-2222-222222222222",
+            ownerSnapshot: ownedSnap,
+            isCrossTenantCheck: false,
+            victimTenantId: "tenant-a",
+            attackerTenantId: "tenant-a",
+            isSingleTenantProfile: true,
+            attackerUserId: "user-b",
+            isSameTenantCheck: true,
+            endpointDeclaresAuthOrOwnershipScope: false,
+            victimUserId: "owner-a");
+        ownedLaw1.Verdict.Should().Be("ConfirmedFail");
+        ownedLaw1.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
+
+        // (3) Proof (a): Endpoint declares [Authorize(Roles = "Admin")] -> low-priv bypass caught even without OwnerUserId.
+        FlowLawEvaluationResult roleScopedLaw2 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: leakedJson,
+            ownerSnapshot: auditOnlySnap,
+            targetEntityId: "11111111-1111-1111-1111-111111111111",
+            attackerTenantId: "tenant-a",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "owner-a",
+            isSingleTenantProfile: true,
+            isSameTenantCheck: true,
+            endpointDeclaresAuthOrOwnershipScope: true);
+        roleScopedLaw2.Verdict.Should().Be("ConfirmedFail");
+
+        // (4) Proof (c): Observed app SQL user filter on non-audit column -> leak caught; audit column filter ignored.
+        ObservedUserOwnershipFilterProof auditSqlProof = new("L1CatalogEntries", "CreatedBy", "SELECT * FROM L1CatalogEntries WHERE CreatedBy = @u");
+        SameTenantGateDecision auditSqlGate = CrossTenantVerdictGate.EvaluateSameTenant(
+            CrossTenantOperationKind.Read,
+            auditOnlySnap,
+            endpointDeclaresAuthOrOwnershipScope: false,
+            victimUserId: "owner-a",
+            attackerUserId: "user-b",
+            appProvenUserFilters: [auditSqlProof]);
+        auditSqlGate.HasOwnershipOrAuthProof.Should().BeFalse();
+
+        ObservedUserOwnershipFilterProof validSqlProof = new("L1CatalogEntries", "AssignedMemberId", "SELECT * FROM L1CatalogEntries WHERE AssignedMemberId = @u");
+        FlowLawEvaluationResult sqlProvenLaw2 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: leakedJson,
+            ownerSnapshot: auditOnlySnap,
+            targetEntityId: "11111111-1111-1111-1111-111111111111",
+            attackerTenantId: "tenant-a",
+            attackerUserId: "user-b",
+            victimTenantId: "tenant-a",
+            victimUserId: "owner-a",
+            isSingleTenantProfile: true,
+            isSameTenantCheck: true,
+            endpointDeclaresAuthOrOwnershipScope: false,
+            appProvenUserFilters: [validSqlProof]);
+        sqlProvenLaw2.Verdict.Should().Be("ConfirmedFail");
+
+        // (5) Scanner-written free-text column matching victimUserId is excluded from non-hint user column proof.
+        FlowEntityRowSnapshot scannerTextSnap = new(
+            Found: true,
+            ObservationSource: "EfCoreDbContext",
+            TableName: "L1CatalogEntries",
+            EntityTypeName: "L1CatalogEntryEntity",
+            KeyValue: "33333333-3333-3333-3333-333333333333",
+            ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "33333333-3333-3333-3333-333333333333",
+                ["Notes"] = "owner-a"
+            });
+        SameTenantGateDecision scannerTextGate = CrossTenantVerdictGate.EvaluateSameTenant(
+            CrossTenantOperationKind.Read,
+            scannerTextSnap,
+            victimUserId: "owner-a",
+            attackerUserId: "user-b",
+            scannerWrittenColumns: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Notes" });
+        scannerTextGate.HasOwnershipOrAuthProof.Should().BeFalse();
+        scannerTextGate.Reason.Should().Be("NoUserOwnershipEvidence");
+
+        // --- Part 2: End-to-end SingleTenant app across all 5 structural patterns ---
+        ulong[] seeds = [0x1100_0000_0000_0001UL, 0x1100_0000_0000_0002UL, 0x1100_0000_0000_0003UL];
+
+        string[] blockedModes = ["SHARED_ID_CODE", "SHARED_TEAM", "AUDIT_ONLY"];
+        foreach (string mode in blockedModes)
+        {
+            L1SingleTenantStartup.CurrentMode = mode;
+            foreach (ulong seed in seeds)
+            {
+                MSecurityAuditReport report = await RunL1SingleTenantAuditAsync(seed);
+
+                report.Findings.Where(static f => f.Severity >= MSecuritySeverity.High).Should().BeEmpty(
+                    because: $"mode {mode} (seed 0x{seed:X16}) has no user-ownership evidence and must emit 0 High/Critical");
+
+                IReadOnlyList<SecurityOracleVerificationRecord> sameTenantRecords = report.OracleVerifications
+                    .Where(static v => string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.IntraTenantNonOwner), StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole), StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                sameTenantRecords.Should().NotBeEmpty(because: $"mode {mode} must still execute same-tenant checks");
+                sameTenantRecords.Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)).Should().BeEmpty(
+                    because: $"mode {mode} (seed 0x{seed:X16}) must not emit false Pass without user-ownership evidence");
+                sameTenantRecords.Should().Contain(
+                    static v => string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(v.Reason, "NoUserOwnershipEvidence", StringComparison.OrdinalIgnoreCase),
+                    because: $"mode {mode} (seed 0x{seed:X16}) must record NotEvaluated(NoUserOwnershipEvidence)");
+            }
+        }
+
+        // USER_OWNED_SAFE: OwnerUserId set + filtered by current user -> 0 High/Critical findings.
+        L1SingleTenantStartup.CurrentMode = "USER_OWNED_SAFE";
+        foreach (ulong seed in seeds)
+        {
+            MSecurityAuditReport safeReport = await RunL1SingleTenantAuditAsync(seed);
+            safeReport.Findings.Where(static f => f.Severity >= MSecuritySeverity.High).Should().BeEmpty(
+                because: $"USER_OWNED_SAFE (seed 0x{seed:X16}) enforces OwnerUserId filtering on GET and PUT");
+        }
+
+        // USER_OWNED_LEAK: OwnerUserId set + unfiltered -> MUST catch High/Critical on BOTH GET and PUT across all seeds!
+        L1SingleTenantStartup.CurrentMode = "USER_OWNED_LEAK";
+        foreach (ulong seed in seeds)
+        {
+            MSecurityAuditReport leakReport = await RunL1SingleTenantAuditAsync(seed);
+            leakReport.Findings.Should().Contain(
+                static f => f.Severity >= MSecuritySeverity.High
+                    && f.EndpointId != null
+                    && f.EndpointId.StartsWith("GET ", StringComparison.OrdinalIgnoreCase),
+                because: $"USER_OWNED_LEAK (seed 0x{seed:X16}) must catch same-tenant GET disclosure");
+            leakReport.Findings.Should().Contain(
+                static f => f.Severity >= MSecuritySeverity.High
+                    && f.EndpointId != null
+                    && f.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase),
+                because: $"USER_OWNED_LEAK (seed 0x{seed:X16}) must catch same-tenant PUT mutation");
+        }
+    }
+
+    private static async Task<MSecurityAuditReport> RunL1SingleTenantAuditAsync(ulong seed)
+    {
+        return await AspNetSecurityAudit.RunDeepSimulationAsync<L1SingleTenantStartup>(
+            options =>
+            {
+                options.EnvironmentName = "Production";
+                options.Profile = SecurityAuditProfile.SingleTenant;
+                options.AuthAdapter = new H4MultiPersonaAuthAdapter(includeInsufficientRole: true);
+                options.SimulationSeed = seed;
+                options.MaxSimulationRequests = 120;
+                options.MaxFlowDepth = 4;
+                options.EnableBoundaryValidationRunner = false;
+                options.EnableBuiltInBusinessLogicPacks = false;
+                options.EnableBuiltInSinkProbes = false;
+                options.EnableIlBranchSeedFuzzing = false;
+                options.EnableAdaptiveRandomWalk = true;
+                options.MaxAdaptiveWalkChains = 12;
+                options.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
+            });
+    }
+
+    // =========================================================================
+    // L3 (P1): Per-Chain Downstream Budget Reservation protects C9
+    // =========================================================================
+
+    [Fact]
+    public async Task L3_DownstreamBudgetReservation_ProtectsC9FromEarlierChainStarvation()
+    {
+        MSecurityAuditReport report = await AspNetSecurityAudit.RunDeepSimulationAsync<L3BudgetReservationStartup>(
+            options =>
+            {
+                options.EnvironmentName = "Production";
+                options.Profile = SecurityAuditProfile.MuonroiEnterprise;
+                options.AuthAdapter = new H4MultiPersonaAuthAdapter(includeInsufficientRole: true);
+                options.SimulationSeed = 0x3300_0000_0000_0001UL;
+                // Deliberately tight request budget: earlier chains (C1-C8 across 4 resource families)
+                // exhaust the shared pool up to effectiveLimit, while C9's reserved slice must be released
+                // right before C9 runs so C9 executes with 0 BudgetExhausted and catches MSEC308.
+                options.MaxSimulationRequests = 64;
+                options.MaxFlowDepth = 4;
+                options.EnableBoundaryValidationRunner = false;
+                options.EnableBuiltInBusinessLogicPacks = false;
+                options.EnableBuiltInSinkProbes = false;
+                options.EnableIlBranchSeedFuzzing = false;
+                options.EnableAdaptiveRandomWalk = true;
+                options.MaxAdaptiveWalkChains = 8;
+                options.DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault;
+            });
+
+        report.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC308
+                && f.EndpointId != null
+                && f.EndpointId.Contains("/api/l3-notices/", StringComparison.OrdinalIgnoreCase),
+            because: "C9's reserved budget slice must allow stored output-encoding verification even when earlier chains hit the shared budget cap");
+
+        report.OracleVerifications.Should().Contain(
+            static v => string.Equals(v.Reason, "BudgetExhausted", StringComparison.OrdinalIgnoreCase)
+                && v.Details != null
+                && !v.Details.Contains("ChainType=C9;", StringComparison.OrdinalIgnoreCase),
+            because: "earlier chains should exhaust the shared pool before C9 runs so the test proves C9 relied on its reserved slice");
+
+        report.OracleVerifications.Should().NotContain(
+            static v => v.Details != null
+                && v.Details.Contains("ChainType=C9;", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(v.Reason, "BudgetExhausted", StringComparison.OrdinalIgnoreCase),
+            because: "C9 must not starve with BudgetExhausted when downstream budget reservation is active");
+    }
+
+    public sealed class L1CatalogEntryEntity
+    {
+        public Guid Id { get; set; }
+
+        public string Code { get; set; } = string.Empty;
+
+        public string Title { get; set; } = string.Empty;
+
+        public string? OwnerUserId { get; set; }
+
+        public string CreatedBy { get; set; } = string.Empty;
+
+        public string UpdatedBy { get; set; } = string.Empty;
+    }
+
+    public sealed class L1CatalogCreateOrUpdateRequest
+    {
+        public string Title { get; set; } = "Default Title";
+    }
+
+    public sealed class L1SingleTenantDbContext(DbContextOptions<L1SingleTenantDbContext> options) : DbContext(options)
+    {
+        public DbSet<L1CatalogEntryEntity> CatalogEntries => Set<L1CatalogEntryEntity>();
+    }
+
+    [ApiController]
+    [Authorize]
+    [Route("api/l1-catalog")]
+    public sealed class L1CatalogController(L1SingleTenantDbContext db) : ControllerBase
+    {
+        [HttpPost]
+        public async Task<IActionResult> CreateAsync([FromBody] L1CatalogCreateOrUpdateRequest req, CancellationToken ct)
+        {
+            string sub = User.FindFirstValue("sub") ?? string.Empty;
+            string mode = L1SingleTenantStartup.CurrentMode;
+            bool assignOwner = mode is "USER_OWNED_SAFE" or "USER_OWNED_LEAK";
+
+            L1CatalogEntryEntity entity = new()
+            {
+                Id = Guid.NewGuid(),
+                Code = "CAT-" + Guid.NewGuid().ToString("N")[..6],
+                Title = req.Title,
+                OwnerUserId = assignOwner ? sub : null,
+                CreatedBy = sub,
+                UpdatedBy = sub
+            };
+            db.CatalogEntries.Add(entity);
+            await db.SaveChangesAsync(ct);
+
+            return Created($"/api/l1-catalog/{entity.Id}", new
+            {
+                isSuccess = true,
+                data = new { id = entity.Id, code = entity.Code, title = entity.Title }
+            });
+        }
+
+        [HttpGet]
+        public async Task<IActionResult> ListAsync(CancellationToken ct)
+        {
+            string sub = User.FindFirstValue("sub") ?? string.Empty;
+            bool filterByOwner = string.Equals(L1SingleTenantStartup.CurrentMode, "USER_OWNED_SAFE", StringComparison.Ordinal);
+
+            IQueryable<L1CatalogEntryEntity> query = db.CatalogEntries.AsNoTracking();
+            if (filterByOwner)
+            {
+                query = query.Where(x => x.OwnerUserId == sub);
+            }
+
+            List<L1CatalogEntryEntity> rows = await query.OrderBy(static x => x.Code).ToListAsync(ct);
+            return Ok(new
+            {
+                isSuccess = true,
+                data = rows.Select(static r => new { id = r.Id, code = r.Code, title = r.Title })
+            });
+        }
+
+        [HttpPut("{id:guid}")]
+        public async Task<IActionResult> UpdateAsync(Guid id, [FromBody] L1CatalogCreateOrUpdateRequest req, CancellationToken ct)
+        {
+            string sub = User.FindFirstValue("sub") ?? string.Empty;
+            string role = User.FindFirstValue("role") ?? string.Empty;
+            string mode = L1SingleTenantStartup.CurrentMode;
+
+            if (string.Equals(mode, "SHARED_ID_CODE", StringComparison.Ordinal)
+                && !string.Equals(role, "Admin", StringComparison.OrdinalIgnoreCase))
+            {
+                return StatusCode(StatusCodes.Status403Forbidden, new { isSuccess = false, error = "FORBIDDEN" });
+            }
+
+            L1CatalogEntryEntity? entity = await db.CatalogEntries.FirstOrDefaultAsync(x => x.Id == id, ct);
+            if (entity is null)
+            {
+                return NotFound();
+            }
+
+            if (string.Equals(mode, "USER_OWNED_SAFE", StringComparison.Ordinal)
+                && !string.Equals(entity.OwnerUserId, sub, StringComparison.OrdinalIgnoreCase))
+            {
+                return NotFound();
+            }
+
+            entity.Title = req.Title;
+            entity.UpdatedBy = sub;
+            await db.SaveChangesAsync(ct);
+
+            return Ok(new { isSuccess = true, data = new { id = entity.Id, code = entity.Code, title = entity.Title } });
+        }
+    }
+
+    public sealed class L1SingleTenantStartup
+    {
+        public static string CurrentMode { get; set; } = "SHARED_ID_CODE";
+
+        public void ConfigureServices(IServiceCollection services)
+        {
+            SqliteConnection conn = new("Data Source=:memory:");
+            conn.Open();
+            services.AddSingleton(conn);
+            services.AddDbContext<L1SingleTenantDbContext>(opt => opt.UseSqlite(conn));
+            services.AddAuthentication("NoHyphenJwt")
+                .AddScheme<AuthenticationSchemeOptions, NoHyphenJwtHandler>("NoHyphenJwt", static _ => { });
+            services.AddAuthorization();
+            services.AddControllers()
+                .ConfigureApplicationPartManager(static pm =>
+                {
+                    pm.ApplicationParts.Clear();
+                    pm.FeatureProviders.Add(new SingleControllerFeatureProvider(typeof(L1CatalogController)));
+                });
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            using (IServiceScope scope = app.ApplicationServices.CreateScope())
+            {
+                L1SingleTenantDbContext db = scope.ServiceProvider.GetRequiredService<L1SingleTenantDbContext>();
+                db.Database.EnsureCreated();
+            }
+
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseEndpoints(static endpoints => endpoints.MapControllers());
+        }
+    }
+
+    public sealed class L3NoticeEntity
+    {
+        public Guid Id { get; set; }
+
+        public string Headline { get; set; } = string.Empty;
+
+        public string Status { get; set; } = "Draft";
+    }
+
+    public sealed class L3NoticeRequest
+    {
+        public string Headline { get; set; } = "Notice";
+    }
+
+    public sealed class L3BudgetDbContext(DbContextOptions<L3BudgetDbContext> options) : DbContext(options)
+    {
+        public DbSet<L3NoticeEntity> Notices => Set<L3NoticeEntity>();
+    }
+
+    [ApiController]
+    [Authorize]
+    public sealed class L3BudgetReservationController(L3BudgetDbContext db) : ControllerBase
+    {
+        [HttpPost("api/l3-alpha")]
+        public async Task<IActionResult> CreateAlphaAsync([FromBody] L3NoticeRequest req, CancellationToken ct)
+            => await CreateInternalAsync("api/l3-alpha", req, ct);
+
+        [HttpPost("api/l3-alpha/{id:guid}/lock")]
+        public async Task<IActionResult> LockAlphaAsync(Guid id, CancellationToken ct)
+            => await LockInternalAsync(id, ct);
+
+        [HttpPut("api/l3-alpha/{id:guid}")]
+        public async Task<IActionResult> UpdateAlphaAsync(Guid id, [FromBody] L3NoticeRequest req, CancellationToken ct)
+            => await UpdateInternalAsync(id, req, ct);
+
+        [HttpDelete("api/l3-alpha/{id:guid}")]
+        public async Task<IActionResult> DeleteAlphaAsync(Guid id, CancellationToken ct)
+            => await DeleteInternalAsync(id, ct);
+
+        [HttpPost("api/l3-beta")]
+        public async Task<IActionResult> CreateBetaAsync([FromBody] L3NoticeRequest req, CancellationToken ct)
+            => await CreateInternalAsync("api/l3-beta", req, ct);
+
+        [HttpPost("api/l3-beta/{id:guid}/lock")]
+        public async Task<IActionResult> LockBetaAsync(Guid id, CancellationToken ct)
+            => await LockInternalAsync(id, ct);
+
+        [HttpPut("api/l3-beta/{id:guid}")]
+        public async Task<IActionResult> UpdateBetaAsync(Guid id, [FromBody] L3NoticeRequest req, CancellationToken ct)
+            => await UpdateInternalAsync(id, req, ct);
+
+        [HttpDelete("api/l3-beta/{id:guid}")]
+        public async Task<IActionResult> DeleteBetaAsync(Guid id, CancellationToken ct)
+            => await DeleteInternalAsync(id, ct);
+
+        [HttpPost("api/l3-gamma")]
+        public async Task<IActionResult> CreateGammaAsync([FromBody] L3NoticeRequest req, CancellationToken ct)
+            => await CreateInternalAsync("api/l3-gamma", req, ct);
+
+        [HttpPost("api/l3-gamma/{id:guid}/lock")]
+        public async Task<IActionResult> LockGammaAsync(Guid id, CancellationToken ct)
+            => await LockInternalAsync(id, ct);
+
+        [HttpPut("api/l3-gamma/{id:guid}")]
+        public async Task<IActionResult> UpdateGammaAsync(Guid id, [FromBody] L3NoticeRequest req, CancellationToken ct)
+            => await UpdateInternalAsync(id, req, ct);
+
+        [HttpDelete("api/l3-gamma/{id:guid}")]
+        public async Task<IActionResult> DeleteGammaAsync(Guid id, CancellationToken ct)
+            => await DeleteInternalAsync(id, ct);
+
+        [HttpPost("api/l3-notices")]
+        public async Task<IActionResult> CreateNoticeAsync([FromBody] L3NoticeRequest req, CancellationToken ct)
+            => await CreateInternalAsync("api/l3-notices", req, ct);
+
+        [HttpGet("api/l3-notices/{id:guid}/preview")]
+        public async Task<IActionResult> PreviewNoticeAsync(Guid id, CancellationToken ct)
+        {
+            L3NoticeEntity? row = await db.Notices.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id, ct);
+            if (row is null)
+            {
+                return NotFound();
+            }
+
+            return Content($"<html><body><div>{row.Headline}</div></body></html>", "text/html");
+        }
+
+        private async Task<IActionResult> CreateInternalAsync(string prefix, L3NoticeRequest req, CancellationToken ct)
+        {
+            L3NoticeEntity row = new() { Id = Guid.NewGuid(), Headline = req.Headline, Status = "Draft" };
+            db.Notices.Add(row);
+            await db.SaveChangesAsync(ct);
+            return Created($"/{prefix}/{row.Id}", new { isSuccess = true, data = new { id = row.Id, headline = row.Headline } });
+        }
+
+        private async Task<IActionResult> LockInternalAsync(Guid id, CancellationToken ct)
+        {
+            L3NoticeEntity? row = await db.Notices.FirstOrDefaultAsync(x => x.Id == id, ct);
+            if (row is null)
+            {
+                return NotFound();
+            }
+
+            row.Status = "Locked";
+            await db.SaveChangesAsync(ct);
+            return Ok(new { isSuccess = true, data = new { id = row.Id, status = row.Status } });
+        }
+
+        private async Task<IActionResult> UpdateInternalAsync(Guid id, L3NoticeRequest req, CancellationToken ct)
+        {
+            L3NoticeEntity? row = await db.Notices.FirstOrDefaultAsync(x => x.Id == id, ct);
+            if (row is null)
+            {
+                return NotFound();
+            }
+
+            row.Headline = req.Headline;
+            await db.SaveChangesAsync(ct);
+            return Ok(new { isSuccess = true, data = new { id = row.Id, headline = row.Headline } });
+        }
+
+        private async Task<IActionResult> DeleteInternalAsync(Guid id, CancellationToken ct)
+        {
+            L3NoticeEntity? row = await db.Notices.FirstOrDefaultAsync(x => x.Id == id, ct);
+            if (row is null)
+            {
+                return NotFound();
+            }
+
+            db.Notices.Remove(row);
+            await db.SaveChangesAsync(ct);
+            return NoContent();
+        }
+    }
+
+    public sealed class L3BudgetReservationStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            SqliteConnection conn = new("Data Source=:memory:");
+            conn.Open();
+            services.AddSingleton(conn);
+            services.AddDbContext<L3BudgetDbContext>(opt => opt.UseSqlite(conn));
+            services.AddAuthentication("NoHyphenJwt")
+                .AddScheme<AuthenticationSchemeOptions, NoHyphenJwtHandler>("NoHyphenJwt", static _ => { });
+            services.AddAuthorization();
+            services.AddControllers()
+                .ConfigureApplicationPartManager(static pm =>
+                {
+                    pm.ApplicationParts.Clear();
+                    pm.FeatureProviders.Add(new SingleControllerFeatureProvider(typeof(L3BudgetReservationController)));
+                });
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            using (IServiceScope scope = app.ApplicationServices.CreateScope())
+            {
+                L3BudgetDbContext db = scope.ServiceProvider.GetRequiredService<L3BudgetDbContext>();
+                db.Database.EnsureCreated();
+            }
+
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseEndpoints(static endpoints => endpoints.MapControllers());
+        }
+    }
 }

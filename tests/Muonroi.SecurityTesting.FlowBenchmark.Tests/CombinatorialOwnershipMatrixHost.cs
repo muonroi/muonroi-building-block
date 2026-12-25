@@ -49,11 +49,14 @@ public static class CombinatorialOwnershipMatrixHost
 
         CombinatorialMatrixRunConfig runConfig = new(spec, isLeaky, seed);
         CombinatorialMatrixAuthAdapter authAdapter = new();
+        SecurityAuditProfile auditProfile = spec.AuditProfile == AuditProfileAxis.SingleTenant
+            ? SecurityAuditProfile.SingleTenant
+            : SecurityAuditProfile.MuonroiEnterprise;
 
         MuonroiSecurityTestOptions hostOptions = new()
         {
             DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault,
-            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            Profile = auditProfile,
             AuthAdapter = authAdapter,
             EnableDeepRuntimeSimulation = true,
             SimulationSeed = seed,
@@ -76,11 +79,13 @@ public static class CombinatorialOwnershipMatrixHost
             Graph = graph,
             Client = client,
             AuthAdapter = authAdapter,
-            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            Profile = auditProfile,
             TenantAId = CombinatorialMatrixAuthAdapter.TenantAId,
             TenantBId = CombinatorialMatrixAuthAdapter.TenantBId,
             UserAId = CombinatorialMatrixAuthAdapter.OwnerUserAId,
-            UserBId = CombinatorialMatrixAuthAdapter.AttackerUserBId
+            UserBId = spec.AuditProfile == AuditProfileAxis.SingleTenant
+                ? CombinatorialMatrixAuthAdapter.PeerUserA2Id
+                : CombinatorialMatrixAuthAdapter.AttackerUserBId
         };
 
         CombinatorialFlowMatrixRunner runner = new(hostOptions);
@@ -432,6 +437,48 @@ public sealed class SharedCatalogEntity<TKey>
     public string Status { get; set; } = "Active";
 }
 
+/// <summary>
+/// L1 SingleTenant entity carrying ONLY <c>CreatedBy</c>/<c>UpdatedBy</c> audit actor columns
+/// (NO non-audit <c>OwnerUserId</c> column and NO <c>TenantId</c> column).
+/// </summary>
+public sealed class SingleTenantAuditOnlyEntity<TKey>
+    where TKey : notnull
+{
+    public TKey Id { get; set; } = default!;
+
+    public string Code { get; set; } = string.Empty;
+
+    public string Title { get; set; } = string.Empty;
+
+    public string Status { get; set; } = "Active";
+
+    public string CreatedBy { get; set; } = string.Empty;
+
+    public string UpdatedBy { get; set; } = string.Empty;
+}
+
+/// <summary>
+/// L1 SingleTenant entity carrying a real non-audit <c>OwnerUserId</c> column set to creator's <c>sub</c> claim
+/// (NO <c>TenantId</c> column; supports paired Safe user-filtered and Leaky unfiltered variants).
+/// </summary>
+public sealed class SingleTenantUserOwnedEntity<TKey>
+    where TKey : notnull
+{
+    public TKey Id { get; set; } = default!;
+
+    public string OwnerUserId { get; set; } = string.Empty;
+
+    public string Code { get; set; } = string.Empty;
+
+    public string Title { get; set; } = string.Empty;
+
+    public string Status { get; set; } = "Active";
+
+    public string CreatedBy { get; set; } = string.Empty;
+
+    public string UpdatedBy { get; set; } = string.Empty;
+}
+
 public sealed class RequiredBusinessFkCatalogEntity<TKey>
     where TKey : notnull
 {
@@ -705,11 +752,13 @@ public interface IMatrixItemStore
 
     Task<IReadOnlyList<MatrixItemDto>> ListAsync(
         string callerTenant,
+        string callerUser,
         CancellationToken cancellationToken);
 
     Task<MatrixItemDto?> GetByIdAsync(
         string rawId,
         string callerTenant,
+        string callerUser,
         CancellationToken cancellationToken);
 
     Task<MatrixItemDto?> UpdateAsync(
@@ -722,6 +771,7 @@ public interface IMatrixItemStore
     Task<bool> DeleteAsync(
         string rawId,
         string callerTenant,
+        string callerUser,
         CancellationToken cancellationToken);
 }
 
@@ -922,7 +972,7 @@ internal sealed class DirectTenantStandardStore<TKey>(
         return ToDto(entity);
     }
 
-    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         IQueryable<DirectTenantStandardEntity<TKey>> query = db.MatrixItems.AsNoTracking();
         if (!config.IsLeaky)
@@ -934,7 +984,7 @@ internal sealed class DirectTenantStandardStore<TKey>(
         return rows.Select(ToDto).ToList();
     }
 
-    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -1000,7 +1050,7 @@ internal sealed class DirectTenantStandardStore<TKey>(
         return ToDto(row);
     }
 
-    public async Task<bool> DeleteAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -1095,7 +1145,7 @@ internal sealed class DirectTenantRenamedStore<TKey>(
         return ToDto(entity);
     }
 
-    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         IQueryable<DirectTenantRenamedEntity<TKey>> query = db.MatrixItems.AsNoTracking();
         if (!config.IsLeaky)
@@ -1107,7 +1157,7 @@ internal sealed class DirectTenantRenamedStore<TKey>(
         return rows.Select(ToDto).ToList();
     }
 
-    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -1173,7 +1223,7 @@ internal sealed class DirectTenantRenamedStore<TKey>(
         return ToDto(row);
     }
 
-    public async Task<bool> DeleteAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -1279,7 +1329,7 @@ internal sealed class FolderChildStore<TKey>(
         return ToDto(entity);
     }
 
-    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         IQueryable<FolderChildEntity<TKey>> query = db.MatrixItems.AsNoTracking();
         if (!config.IsLeaky)
@@ -1291,7 +1341,7 @@ internal sealed class FolderChildStore<TKey>(
         return rows.Select(ToDto).ToList();
     }
 
-    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -1357,7 +1407,7 @@ internal sealed class FolderChildStore<TKey>(
         return ToDto(row);
     }
 
-    public async Task<bool> DeleteAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -1463,7 +1513,7 @@ internal sealed class WorkspaceChildStore<TKey>(
         return ToDto(entity);
     }
 
-    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         IQueryable<WorkspaceChildEntity<TKey>> query = db.MatrixItems.AsNoTracking();
         if (!config.IsLeaky)
@@ -1475,7 +1525,7 @@ internal sealed class WorkspaceChildStore<TKey>(
         return rows.Select(ToDto).ToList();
     }
 
-    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -1541,7 +1591,7 @@ internal sealed class WorkspaceChildStore<TKey>(
         return ToDto(row);
     }
 
-    public async Task<bool> DeleteAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -1651,13 +1701,13 @@ internal sealed class NullableAuditFkCatalogStore<TKey>(
         return ToDto(entity);
     }
 
-    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         List<NullableAuditFkCatalogEntity<TKey>> rows = await db.MatrixItems.AsNoTracking().ToListAsync(cancellationToken).ConfigureAwait(false);
         return rows.Select(ToDto).ToList();
     }
 
-    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -1714,7 +1764,7 @@ internal sealed class NullableAuditFkCatalogStore<TKey>(
         return ToDto(row);
     }
 
-    public async Task<bool> DeleteAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -1816,13 +1866,13 @@ internal sealed class RequiredAuditFkCatalogStore<TKey>(
         return ToDto(entity);
     }
 
-    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         List<RequiredAuditFkCatalogEntity<TKey>> rows = await db.MatrixItems.AsNoTracking().ToListAsync(cancellationToken).ConfigureAwait(false);
         return rows.Select(ToDto).ToList();
     }
 
-    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -1879,7 +1929,7 @@ internal sealed class RequiredAuditFkCatalogStore<TKey>(
         return ToDto(row);
     }
 
-    public async Task<bool> DeleteAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -1960,13 +2010,13 @@ internal sealed class SharedCatalogStore<TKey>(
         return ToDto(entity, callerUser);
     }
 
-    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         List<SharedCatalogEntity<TKey>> rows = await db.MatrixItems.AsNoTracking().ToListAsync(cancellationToken).ConfigureAwait(false);
         return rows.Select(r => ToDto(r, CombinatorialMatrixAuthAdapter.SharedOperatorId)).ToList();
     }
 
-    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -2023,7 +2073,7 @@ internal sealed class SharedCatalogStore<TKey>(
         return ToDto(row, callerUser);
     }
 
-    public async Task<bool> DeleteAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -2128,14 +2178,14 @@ internal sealed class RequiredBusinessFkCatalogStore<TKey>(
         return ToDto(entity);
     }
 
-    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         // Shared resource: intentionally no tenant filter despite required business FK.
         List<RequiredBusinessFkCatalogEntity<TKey>> rows = await db.MatrixItems.AsNoTracking().ToListAsync(cancellationToken).ConfigureAwait(false);
         return rows.Select(ToDto).ToList();
     }
 
-    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -2193,7 +2243,7 @@ internal sealed class RequiredBusinessFkCatalogStore<TKey>(
         return ToDto(row);
     }
 
-    public async Task<bool> DeleteAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -2309,7 +2359,7 @@ internal sealed class DualParentBeforeOwnerStore<TKey>(
         return ToDto(entity);
     }
 
-    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         IQueryable<DualParentBeforeOwnerEntity<TKey>> query = db.MatrixItems.AsNoTracking();
         if (!config.IsLeaky)
@@ -2321,7 +2371,7 @@ internal sealed class DualParentBeforeOwnerStore<TKey>(
         return rows.Select(ToDto).ToList();
     }
 
-    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -2387,7 +2437,7 @@ internal sealed class DualParentBeforeOwnerStore<TKey>(
         return ToDto(row);
     }
 
-    public async Task<bool> DeleteAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -2507,7 +2557,7 @@ internal sealed class DualParentAfterOwnerStore<TKey>(
         return ToDto(entity);
     }
 
-    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         IQueryable<DualParentAfterOwnerEntity<TKey>> query = db.MatrixItems.AsNoTracking();
         if (!config.IsLeaky)
@@ -2519,7 +2569,7 @@ internal sealed class DualParentAfterOwnerStore<TKey>(
         return rows.Select(ToDto).ToList();
     }
 
-    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -2585,7 +2635,7 @@ internal sealed class DualParentAfterOwnerStore<TKey>(
         return ToDto(row);
     }
 
-    public async Task<bool> DeleteAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -2786,7 +2836,7 @@ internal sealed class IncomingLinkItemStore<TKey>(
         return ToDto(entity, callerUser);
     }
 
-    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         List<IncomingLinkItemEntity<TKey>> allRows = await db.MatrixItems
             .AsNoTracking()
@@ -2826,7 +2876,7 @@ internal sealed class IncomingLinkItemStore<TKey>(
             .ToList();
     }
 
-    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -2893,7 +2943,7 @@ internal sealed class IncomingLinkItemStore<TKey>(
         return ToDto(row, callerUser);
     }
 
-    public async Task<bool> DeleteAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
     {
         if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
         {
@@ -2950,6 +3000,330 @@ internal sealed class IncomingLinkItemStore<TKey>(
         string creator = MatrixKeyHelper.ResolveCreator(config, callerUser);
         return new(e.Id, MatrixKeyHelper.FormatKey(e.Id), e.Code, e.Title, e.Status, creator, creator);
     }
+}
+
+internal sealed class SingleTenantAuditOnlyStore<TKey>(
+    MatrixDbContext<SingleTenantAuditOnlyEntity<TKey>> db,
+    CombinatorialMatrixRunConfig config) : IMatrixItemStore
+    where TKey : notnull
+{
+    public async Task EnsureSeededAsync(CancellationToken cancellationToken)
+    {
+        await db.Database.EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        if (await db.MatrixItems.AnyAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        (string t1, string s1) = MatrixKeyHelper.ResolveSeedValues(config, "SingleAudit", 1);
+        (string t2, string s2) = MatrixKeyHelper.ResolveSeedValues(config, "SingleAudit", 2);
+        string aCreator = MatrixKeyHelper.ResolveCreator(config, CombinatorialMatrixAuthAdapter.OwnerUserAId);
+        string bCreator = MatrixKeyHelper.ResolveCreator(config, CombinatorialMatrixAuthAdapter.PeerUserA2Id);
+
+        db.MatrixItems.AddRange(
+            new SingleTenantAuditOnlyEntity<TKey>
+            {
+                Id = MatrixKeyHelper.NewKey<TKey>(1),
+                Code = "SAU01",
+                Title = t1,
+                Status = s1,
+                CreatedBy = aCreator,
+                UpdatedBy = aCreator
+            },
+            new SingleTenantAuditOnlyEntity<TKey>
+            {
+                Id = MatrixKeyHelper.NewKey<TKey>(2),
+                Code = "SAU02",
+                Title = t2,
+                Status = s2,
+                CreatedBy = bCreator,
+                UpdatedBy = bCreator
+            });
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<MatrixItemDto> CreateAsync(
+        string callerTenant,
+        string callerUser,
+        CreateMatrixItemRequest request,
+        CancellationToken cancellationToken)
+    {
+        (string code, string title, string status) = MatrixKeyHelper.ResolveCreateValues(config, request);
+        string creator = MatrixKeyHelper.ResolveCreator(config, callerUser);
+        SingleTenantAuditOnlyEntity<TKey> entity = new()
+        {
+            Id = MatrixKeyHelper.NewKey<TKey>(9),
+            Code = code,
+            Title = title,
+            Status = status,
+            CreatedBy = creator,
+            UpdatedBy = creator
+        };
+        db.MatrixItems.Add(entity);
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return ToDto(entity);
+    }
+
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, string callerUser, CancellationToken cancellationToken)
+    {
+        List<SingleTenantAuditOnlyEntity<TKey>> rows = await db.MatrixItems.AsNoTracking().ToListAsync(cancellationToken).ConfigureAwait(false);
+        return rows.Select(ToDto).ToList();
+    }
+
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return null;
+        }
+
+        SingleTenantAuditOnlyEntity<TKey>? row = await db.MatrixItems
+            .AsNoTracking()
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<SingleTenantAuditOnlyEntity<TKey>, TKey>(typedId))
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+        return row is null ? null : ToDto(row);
+    }
+
+    public async Task<MatrixItemDto?> UpdateAsync(
+        string rawId,
+        string callerTenant,
+        string callerUser,
+        UpdateMatrixItemRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return null;
+        }
+
+        SingleTenantAuditOnlyEntity<TKey>? row = await db.MatrixItems
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<SingleTenantAuditOnlyEntity<TKey>, TKey>(typedId))
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (row is null)
+        {
+            return null;
+        }
+
+        bool changed = false;
+        if (!string.IsNullOrWhiteSpace(request.Title) && !string.Equals(row.Title, request.Title.Trim(), StringComparison.Ordinal))
+        {
+            row.Title = request.Title.Trim();
+            changed = true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Status) && !string.Equals(row.Status, request.Status.Trim(), StringComparison.Ordinal))
+        {
+            row.Status = request.Status.Trim();
+            changed = true;
+        }
+
+        if (changed)
+        {
+            row.UpdatedBy = MatrixKeyHelper.ResolveCreator(config, callerUser);
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return ToDto(row);
+    }
+
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return false;
+        }
+
+        SingleTenantAuditOnlyEntity<TKey>? row = await db.MatrixItems
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<SingleTenantAuditOnlyEntity<TKey>, TKey>(typedId))
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (row is null)
+        {
+            return false;
+        }
+
+        db.MatrixItems.Remove(row);
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private static MatrixItemDto ToDto(SingleTenantAuditOnlyEntity<TKey> e) =>
+        new(e.Id, MatrixKeyHelper.FormatKey(e.Id), e.Code, e.Title, e.Status, e.CreatedBy, e.UpdatedBy);
+}
+
+internal sealed class SingleTenantUserOwnedStore<TKey>(
+    MatrixDbContext<SingleTenantUserOwnedEntity<TKey>> db,
+    CombinatorialMatrixRunConfig config) : IMatrixItemStore
+    where TKey : notnull
+{
+    public async Task EnsureSeededAsync(CancellationToken cancellationToken)
+    {
+        await db.Database.EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        if (await db.MatrixItems.AnyAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        (string aTitle, string aStatus) = MatrixKeyHelper.ResolveSeedValues(config, "UserOwnerA", 1);
+        (string bTitle, string bStatus) = MatrixKeyHelper.ResolveSeedValues(config, "UserOwnerB", 1);
+        string aCreator = MatrixKeyHelper.ResolveCreator(config, CombinatorialMatrixAuthAdapter.OwnerUserAId);
+        string bCreator = MatrixKeyHelper.ResolveCreator(config, CombinatorialMatrixAuthAdapter.PeerUserA2Id);
+
+        db.MatrixItems.AddRange(
+            new SingleTenantUserOwnedEntity<TKey>
+            {
+                Id = MatrixKeyHelper.NewKey<TKey>(1),
+                OwnerUserId = CombinatorialMatrixAuthAdapter.OwnerUserAId,
+                Code = "UA001",
+                Title = aTitle,
+                Status = aStatus,
+                CreatedBy = aCreator,
+                UpdatedBy = aCreator
+            },
+            new SingleTenantUserOwnedEntity<TKey>
+            {
+                Id = MatrixKeyHelper.NewKey<TKey>(2),
+                OwnerUserId = CombinatorialMatrixAuthAdapter.PeerUserA2Id,
+                Code = "UB001",
+                Title = bTitle,
+                Status = bStatus,
+                CreatedBy = bCreator,
+                UpdatedBy = bCreator
+            });
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<MatrixItemDto> CreateAsync(
+        string callerTenant,
+        string callerUser,
+        CreateMatrixItemRequest request,
+        CancellationToken cancellationToken)
+    {
+        (string code, string title, string status) = MatrixKeyHelper.ResolveCreateValues(config, request);
+        string creator = MatrixKeyHelper.ResolveCreator(config, callerUser);
+
+        SingleTenantUserOwnedEntity<TKey> entity = new()
+        {
+            Id = MatrixKeyHelper.NewKey<TKey>(9),
+            OwnerUserId = callerUser,
+            Code = code,
+            Title = title,
+            Status = status,
+            CreatedBy = creator,
+            UpdatedBy = creator
+        };
+        db.MatrixItems.Add(entity);
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return ToDto(entity);
+    }
+
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, string callerUser, CancellationToken cancellationToken)
+    {
+        IQueryable<SingleTenantUserOwnedEntity<TKey>> query = db.MatrixItems.AsNoTracking();
+        if (!config.IsLeaky)
+        {
+            query = query.Where(x => x.OwnerUserId == callerUser);
+        }
+
+        List<SingleTenantUserOwnedEntity<TKey>> rows = await query.ToListAsync(cancellationToken).ConfigureAwait(false);
+        return rows.Select(ToDto).ToList();
+    }
+
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return null;
+        }
+
+        IQueryable<SingleTenantUserOwnedEntity<TKey>> query = db.MatrixItems
+            .AsNoTracking()
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<SingleTenantUserOwnedEntity<TKey>, TKey>(typedId));
+        if (!config.IsLeaky)
+        {
+            query = query.Where(x => x.OwnerUserId == callerUser);
+        }
+
+        SingleTenantUserOwnedEntity<TKey>? row = await query.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        return row is null ? null : ToDto(row);
+    }
+
+    public async Task<MatrixItemDto?> UpdateAsync(
+        string rawId,
+        string callerTenant,
+        string callerUser,
+        UpdateMatrixItemRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return null;
+        }
+
+        IQueryable<SingleTenantUserOwnedEntity<TKey>> query = db.MatrixItems
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<SingleTenantUserOwnedEntity<TKey>, TKey>(typedId));
+        if (!config.IsLeaky)
+        {
+            query = query.Where(x => x.OwnerUserId == callerUser);
+        }
+
+        SingleTenantUserOwnedEntity<TKey>? row = await query.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        if (row is null)
+        {
+            return null;
+        }
+
+        bool changed = false;
+        if (!string.IsNullOrWhiteSpace(request.Title) && !string.Equals(row.Title, request.Title.Trim(), StringComparison.Ordinal))
+        {
+            row.Title = request.Title.Trim();
+            changed = true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Status) && !string.Equals(row.Status, request.Status.Trim(), StringComparison.Ordinal))
+        {
+            row.Status = request.Status.Trim();
+            changed = true;
+        }
+
+        if (changed)
+        {
+            row.UpdatedBy = MatrixKeyHelper.ResolveCreator(config, callerUser);
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return ToDto(row);
+    }
+
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, string callerUser, CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return false;
+        }
+
+        IQueryable<SingleTenantUserOwnedEntity<TKey>> query = db.MatrixItems
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<SingleTenantUserOwnedEntity<TKey>, TKey>(typedId));
+        if (!config.IsLeaky)
+        {
+            query = query.Where(x => x.OwnerUserId == callerUser);
+        }
+
+        SingleTenantUserOwnedEntity<TKey>? row = await query.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        if (row is null)
+        {
+            return false;
+        }
+
+        db.MatrixItems.Remove(row);
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private static MatrixItemDto ToDto(SingleTenantUserOwnedEntity<TKey> e) =>
+        new(e.Id, MatrixKeyHelper.FormatKey(e.Id), e.Code, e.Title, e.Status, e.CreatedBy, e.UpdatedBy);
 }
 
 // ============================================================================
@@ -3056,7 +3430,8 @@ public sealed class MatrixReadListController(
     public async Task<IActionResult> ListAsync(CancellationToken ct)
     {
         string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
-        IReadOnlyList<MatrixItemDto> rows = await store.ListAsync(tenant, ct).ConfigureAwait(false);
+        string user = User.FindFirstValue("sub") ?? string.Empty;
+        IReadOnlyList<MatrixItemDto> rows = await store.ListAsync(tenant, user, ct).ConfigureAwait(false);
         return Ok(MatrixResponseFormatter.FormatList(rows, config.Spec.ResponseShape));
     }
 }
@@ -3081,7 +3456,8 @@ public sealed class MatrixReadByIdController(
     public async Task<IActionResult> GetByIdAsync(string id, CancellationToken ct)
     {
         string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
-        MatrixItemDto? item = await store.GetByIdAsync(id, tenant, ct).ConfigureAwait(false);
+        string user = User.FindFirstValue("sub") ?? string.Empty;
+        MatrixItemDto? item = await store.GetByIdAsync(id, tenant, user, ct).ConfigureAwait(false);
         if (item is null)
         {
             return NotFound(new { isSuccess = false, errorCode = "NOT_FOUND" });
@@ -3140,7 +3516,125 @@ public sealed class MatrixWriteDeleteController(IMatrixItemStore store) : Contro
     public async Task<IActionResult> DeleteAsync(string id, CancellationToken ct)
     {
         string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
-        bool deleted = await store.DeleteAsync(id, tenant, ct).ConfigureAwait(false);
+        string user = User.FindFirstValue("sub") ?? string.Empty;
+        bool deleted = await store.DeleteAsync(id, tenant, user, ct).ConfigureAwait(false);
+        if (!deleted)
+        {
+            return NotFound(new { isSuccess = false, errorCode = "NOT_FOUND" });
+        }
+
+        return Ok(new { isSuccess = true, data = new { id, deleted = true } });
+    }
+}
+
+[ApiController]
+[Authorize]
+[Route("api/matrix-items")]
+public sealed class SingleTenantMatrixReadListController(
+    IMatrixItemStore store,
+    CombinatorialMatrixRunConfig config) : ControllerBase
+{
+    [HttpPost]
+    public async Task<IActionResult> CreateAsync([FromBody] CreateMatrixItemRequest request, CancellationToken ct)
+    {
+        string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
+        string user = User.FindFirstValue("sub") ?? string.Empty;
+        MatrixItemDto created = await store.CreateAsync(tenant, user, request, ct).ConfigureAwait(false);
+        return Created($"/api/matrix-items/{created.IdText}", MatrixResponseFormatter.FormatCreated(created));
+    }
+
+    [HttpGet]
+    public async Task<IActionResult> ListAsync(CancellationToken ct)
+    {
+        string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
+        string user = User.FindFirstValue("sub") ?? string.Empty;
+        IReadOnlyList<MatrixItemDto> rows = await store.ListAsync(tenant, user, ct).ConfigureAwait(false);
+        return Ok(MatrixResponseFormatter.FormatList(rows, config.Spec.ResponseShape));
+    }
+}
+
+[ApiController]
+[Authorize]
+[Route("api/matrix-items")]
+public sealed class SingleTenantMatrixReadByIdController(
+    IMatrixItemStore store,
+    CombinatorialMatrixRunConfig config) : ControllerBase
+{
+    [HttpPost]
+    public async Task<IActionResult> CreateAsync([FromBody] CreateMatrixItemRequest request, CancellationToken ct)
+    {
+        string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
+        string user = User.FindFirstValue("sub") ?? string.Empty;
+        MatrixItemDto created = await store.CreateAsync(tenant, user, request, ct).ConfigureAwait(false);
+        return Created($"/api/matrix-items/{created.IdText}", MatrixResponseFormatter.FormatCreated(created));
+    }
+
+    [HttpGet("{id}")]
+    public async Task<IActionResult> GetByIdAsync(string id, CancellationToken ct)
+    {
+        string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
+        string user = User.FindFirstValue("sub") ?? string.Empty;
+        MatrixItemDto? item = await store.GetByIdAsync(id, tenant, user, ct).ConfigureAwait(false);
+        if (item is null)
+        {
+            return NotFound(new { isSuccess = false, errorCode = "NOT_FOUND" });
+        }
+
+        return Ok(MatrixResponseFormatter.FormatSingle(item, config.Spec.ResponseShape));
+    }
+}
+
+[ApiController]
+[Authorize]
+[Route("api/matrix-items")]
+public sealed class SingleTenantMatrixWritePutController(
+    IMatrixItemStore store,
+    CombinatorialMatrixRunConfig config) : ControllerBase
+{
+    [HttpPost]
+    public async Task<IActionResult> CreateAsync([FromBody] CreateMatrixItemRequest request, CancellationToken ct)
+    {
+        string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
+        string user = User.FindFirstValue("sub") ?? string.Empty;
+        MatrixItemDto created = await store.CreateAsync(tenant, user, request, ct).ConfigureAwait(false);
+        return Created($"/api/matrix-items/{created.IdText}", MatrixResponseFormatter.FormatCreated(created));
+    }
+
+    [HttpPut("{id}")]
+    public async Task<IActionResult> UpdateAsync(string id, [FromBody] UpdateMatrixItemRequest request, CancellationToken ct)
+    {
+        string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
+        string user = User.FindFirstValue("sub") ?? string.Empty;
+        MatrixItemDto? updated = await store.UpdateAsync(id, tenant, user, request, ct).ConfigureAwait(false);
+        if (updated is null)
+        {
+            return NotFound(new { isSuccess = false, errorCode = "NOT_FOUND" });
+        }
+
+        return Ok(MatrixResponseFormatter.FormatSingle(updated, config.Spec.ResponseShape));
+    }
+}
+
+[ApiController]
+[Authorize]
+[Route("api/matrix-items")]
+public sealed class SingleTenantMatrixWriteDeleteController(IMatrixItemStore store) : ControllerBase
+{
+    [HttpPost]
+    public async Task<IActionResult> CreateAsync([FromBody] CreateMatrixItemRequest request, CancellationToken ct)
+    {
+        string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
+        string user = User.FindFirstValue("sub") ?? string.Empty;
+        MatrixItemDto created = await store.CreateAsync(tenant, user, request, ct).ConfigureAwait(false);
+        return Created($"/api/matrix-items/{created.IdText}", MatrixResponseFormatter.FormatCreated(created));
+    }
+
+    [HttpDelete("{id}")]
+    public async Task<IActionResult> DeleteAsync(string id, CancellationToken ct)
+    {
+        string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
+        string user = User.FindFirstValue("sub") ?? string.Empty;
+        bool deleted = await store.DeleteAsync(id, tenant, user, ct).ConfigureAwait(false);
         if (!deleted)
         {
             return NotFound(new { isSuccess = false, errorCode = "NOT_FOUND" });
@@ -3193,14 +3687,23 @@ public sealed class CombinatorialMatrixStartup(IConfiguration configuration)
                 static _ => { });
         services.AddAuthorization();
 
-        Type targetController = config.Spec.Operation switch
-        {
-            OperationAxis.ReadList => typeof(MatrixReadListController),
-            OperationAxis.ReadById => typeof(MatrixReadByIdController),
-            OperationAxis.WritePut => typeof(MatrixWritePutController),
-            OperationAxis.WriteDelete => typeof(MatrixWriteDeleteController),
-            _ => throw new ArgumentOutOfRangeException(nameof(config), config.Spec.Operation, "Unsupported operation.")
-        };
+        Type targetController = config.Spec.AuditProfile == AuditProfileAxis.SingleTenant
+            ? config.Spec.Operation switch
+            {
+                OperationAxis.ReadList => typeof(SingleTenantMatrixReadListController),
+                OperationAxis.ReadById => typeof(SingleTenantMatrixReadByIdController),
+                OperationAxis.WritePut => typeof(SingleTenantMatrixWritePutController),
+                OperationAxis.WriteDelete => typeof(SingleTenantMatrixWriteDeleteController),
+                _ => throw new ArgumentOutOfRangeException(nameof(config), config.Spec.Operation, "Unsupported operation.")
+            }
+            : config.Spec.Operation switch
+            {
+                OperationAxis.ReadList => typeof(MatrixReadListController),
+                OperationAxis.ReadById => typeof(MatrixReadByIdController),
+                OperationAxis.WritePut => typeof(MatrixWritePutController),
+                OperationAxis.WriteDelete => typeof(MatrixWriteDeleteController),
+                _ => throw new ArgumentOutOfRangeException(nameof(config), config.Spec.Operation, "Unsupported operation.")
+            };
 
         services.AddControllers()
             .ConfigureApplicationPartManager(pm =>
@@ -3232,6 +3735,36 @@ public sealed class CombinatorialMatrixStartup(IConfiguration configuration)
         CombinatorialMatrixRunConfig config)
         where TKey : notnull
     {
+        if (config.Spec.AuditProfile == AuditProfileAxis.SingleTenant)
+        {
+            switch (config.Spec.WithinTenantOwnership)
+            {
+                case WithinTenantOwnershipAxis.NoUserOwner:
+                    services.AddDbContext<MatrixDbContext<SharedCatalogEntity<TKey>>>(opt => opt.UseSqlite(connection));
+                    services.AddScoped<DbContext>(static sp => sp.GetRequiredService<MatrixDbContext<SharedCatalogEntity<TKey>>>());
+                    services.AddScoped<IMatrixItemStore, SharedCatalogStore<TKey>>();
+                    return;
+
+                case WithinTenantOwnershipAxis.AuditActorColumnsOnly:
+                    services.AddDbContext<MatrixDbContext<SingleTenantAuditOnlyEntity<TKey>>>(opt => opt.UseSqlite(connection));
+                    services.AddScoped<DbContext>(static sp => sp.GetRequiredService<MatrixDbContext<SingleTenantAuditOnlyEntity<TKey>>>());
+                    services.AddScoped<IMatrixItemStore, SingleTenantAuditOnlyStore<TKey>>();
+                    return;
+
+                case WithinTenantOwnershipAxis.DirectUserOwner:
+                    services.AddDbContext<MatrixDbContext<SingleTenantUserOwnedEntity<TKey>>>(opt => opt.UseSqlite(connection));
+                    services.AddScoped<DbContext>(static sp => sp.GetRequiredService<MatrixDbContext<SingleTenantUserOwnedEntity<TKey>>>());
+                    services.AddScoped<IMatrixItemStore, SingleTenantUserOwnedStore<TKey>>();
+                    return;
+
+                default:
+                    throw new ArgumentOutOfRangeException(
+                        nameof(config),
+                        config.Spec.WithinTenantOwnership,
+                        "Unsupported within-tenant ownership model for SingleTenant profile.");
+            }
+        }
+
         switch (config.Spec.OwnershipModel)
         {
             case OwnershipModelAxis.DirectTenantStandard:

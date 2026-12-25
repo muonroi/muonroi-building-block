@@ -1409,7 +1409,11 @@ public static class FlowDataStateOracle
         IReadOnlyList<ObservedParentTenantFilterProof>? appProvenParentTenantFilters = null,
         IReadOnlySet<string>? declaredParentTenantOwnershipPaths = null,
         string? attackerUserId = null,
-        string? attackerBaselineEntityId = null)
+        string? attackerBaselineEntityId = null,
+        bool isSameTenantCheck = false,
+        bool endpointDeclaresAuthOrOwnershipScope = false,
+        string? victimUserId = null,
+        IReadOnlyList<ObservedUserOwnershipFilterProof>? appProvenUserFilters = null)
     {
         ArgumentNullException.ThrowIfNull(delta);
 
@@ -1423,6 +1427,33 @@ public static class FlowDataStateOracle
                 Evidence:
                     $"Law=Law1; AttackSucceeded=False; IsTransientRejection=True; RejectionReason={rejectionReason ?? "transient"}; CanObserveDb={delta.CanObserveDb}; ObservationSource={delta.ObservationSource}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                 InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+        }
+
+        if (!isCrossTenantCheck && isSameTenantCheck)
+        {
+            SameTenantGateDecision sameTenantGate = CrossTenantVerdictGate.EvaluateSameTenant(
+                CrossTenantOperationKind.WriteOrDelete,
+                ownerSnapshot,
+                endpointDeclaresAuthOrOwnershipScope: endpointDeclaresAuthOrOwnershipScope,
+                victimUserId: victimUserId,
+                attackerUserId: attackerUserId,
+                victimTenantId: victimTenantId,
+                attackerBaselineSnapshot: attackerBaselineSnapshot,
+                scannerWrittenColumns: scannerWrittenColumns,
+                appProvenUserFilters: appProvenUserFilters,
+                targetEntityId: targetEntityId);
+
+            if (!sameTenantGate.HasOwnershipOrAuthProof)
+            {
+                return new FlowLawEvaluationResult(
+                    LawId: "Law1",
+                    Verdict: sameTenantGate.Verdict,
+                    RecommendedSeverity: sameTenantGate.RecommendedSeverity,
+                    Reason: sameTenantGate.Reason,
+                    Evidence:
+                        $"Law=Law1; AttackSucceeded={attackSucceeded}; {sameTenantGate.GateEvidence}; {BuildDeltaEvidence("Law1", delta, targetEntityId, readBackConfirmedMutation)}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+            }
         }
 
         if (isCrossTenantCheck)
@@ -1669,21 +1700,52 @@ public static class FlowDataStateOracle
         bool isSingleTenantProfile = false,
         IReadOnlySet<string>? scannerWrittenColumns = null,
         IReadOnlyList<ObservedParentTenantFilterProof>? appProvenParentTenantFilters = null,
-        IReadOnlySet<string>? declaredParentTenantOwnershipPaths = null)
+        IReadOnlySet<string>? declaredParentTenantOwnershipPaths = null,
+        bool isSameTenantCheck = false,
+        bool endpointDeclaresAuthOrOwnershipScope = false,
+        IReadOnlyList<ObservedUserOwnershipFilterProof>? appProvenUserFilters = null)
     {
-        if (!attackSucceeded)
+        if (!attackSucceeded && isTransientRejection)
         {
-            if (isTransientRejection)
+            return new FlowLawEvaluationResult(
+                LawId: "Law2",
+                Verdict: "NotEvaluated",
+                RecommendedSeverity: MSecuritySeverity.Info,
+                Reason: "TransientRejection",
+                Evidence:
+                    $"Law=Law2; AttackSucceeded=False; IsTransientRejection=True; RejectionReason={rejectionReason ?? "transient"}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+        }
+
+        if (isSameTenantCheck)
+        {
+            SameTenantGateDecision sameTenantGate = CrossTenantVerdictGate.EvaluateSameTenant(
+                CrossTenantOperationKind.Read,
+                ownerSnapshot,
+                endpointDeclaresAuthOrOwnershipScope: endpointDeclaresAuthOrOwnershipScope,
+                victimUserId: victimUserId,
+                attackerUserId: attackerUserId,
+                victimTenantId: victimTenantId,
+                attackerBaselineSnapshot: attackerBaselineSnapshot,
+                scannerWrittenColumns: scannerWrittenColumns,
+                appProvenUserFilters: appProvenUserFilters,
+                targetEntityId: targetEntityId);
+
+            if (!sameTenantGate.HasOwnershipOrAuthProof)
             {
                 return new FlowLawEvaluationResult(
                     LawId: "Law2",
-                    Verdict: "NotEvaluated",
-                    RecommendedSeverity: MSecuritySeverity.Info,
-                    Reason: "TransientRejection",
+                    Verdict: sameTenantGate.Verdict,
+                    RecommendedSeverity: sameTenantGate.RecommendedSeverity,
+                    Reason: sameTenantGate.Reason,
                     Evidence:
-                        $"Law=Law2; AttackSucceeded=False; IsTransientRejection=True; RejectionReason={rejectionReason ?? "transient"}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                        $"Law=Law2; AttackSucceeded={attackSucceeded}; {sameTenantGate.GateEvidence}; TargetEntityId={targetEntityId ?? "none"}; IsIdScopedRead={isIdScopedRead}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
+        }
+
+        if (!attackSucceeded)
+        {
 
             bool isHttpStatusAuthRejection = isExplicitAuthRejection
                 && !string.Equals(authRejectionInferenceSource, SecurityFlowInferenceSources.Keyword, StringComparison.OrdinalIgnoreCase);
@@ -1974,7 +2036,8 @@ public static class FlowDataStateOracle
                 normalizedVictimUser,
                 normalizedVictimTenant);
 
-            bool isCrossTenantCheck = !string.IsNullOrWhiteSpace(normalizedAttackerTenant)
+            bool isCrossTenantCheck = !isSameTenantCheck
+                && !string.IsNullOrWhiteSpace(normalizedAttackerTenant)
                 && (string.IsNullOrWhiteSpace(normalizedVictimTenant)
                     || !string.Equals(normalizedAttackerTenant, normalizedVictimTenant, StringComparison.OrdinalIgnoreCase));
             bool canUseUserOwnership = !string.IsNullOrWhiteSpace(normalizedAttackerUser)
@@ -3189,7 +3252,11 @@ public static class FlowDataStateOracle
         IReadOnlyList<ObservedParentTenantFilterProof>? appProvenParentTenantFilters = null,
         IReadOnlySet<string>? declaredParentTenantOwnershipPaths = null,
         string? attackerUserId = null,
-        string? attackerBaselineEntityId = null)
+        string? attackerBaselineEntityId = null,
+        bool isSameTenantCheck = false,
+        bool endpointDeclaresAuthOrOwnershipScope = false,
+        string? victimUserId = null,
+        IReadOnlyList<ObservedUserOwnershipFilterProof>? appProvenUserFilters = null)
     {
         ArgumentNullException.ThrowIfNull(delta);
 
@@ -3202,6 +3269,32 @@ public static class FlowDataStateOracle
                 Reason: "TransitionDidNotSucceed",
                 Evidence: $"Law=Law4; TransitionSucceeded=False; PostTransitionAttackSucceeded={postTransitionAttackSucceeded}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                 InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+        }
+
+        if (!isCrossTenantCheck && isSameTenantCheck)
+        {
+            SameTenantGateDecision sameTenantGate = CrossTenantVerdictGate.EvaluateSameTenant(
+                CrossTenantOperationKind.WriteOrDelete,
+                ownerSnapshot,
+                endpointDeclaresAuthOrOwnershipScope: endpointDeclaresAuthOrOwnershipScope,
+                victimUserId: victimUserId,
+                attackerUserId: attackerUserId,
+                victimTenantId: victimTenantId,
+                attackerBaselineSnapshot: attackerBaselineSnapshot,
+                scannerWrittenColumns: scannerWrittenColumns,
+                appProvenUserFilters: appProvenUserFilters);
+
+            if (!sameTenantGate.HasOwnershipOrAuthProof)
+            {
+                return new FlowLawEvaluationResult(
+                    LawId: "Law4",
+                    Verdict: sameTenantGate.Verdict,
+                    RecommendedSeverity: sameTenantGate.RecommendedSeverity,
+                    Reason: sameTenantGate.Reason,
+                    Evidence:
+                        $"Law=Law4; TransitionSucceeded=True; PostTransitionAttackSucceeded={postTransitionAttackSucceeded}; {sameTenantGate.GateEvidence}; {BuildDeltaEvidence("Law4", delta, targetEntityId: null, readBackConfirmedMutation: false)}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+            }
         }
 
         CrossTenantGateDecision? law4Gate = null;

@@ -3,6 +3,36 @@ using System.Text.Json;
 namespace Muonroi.SecurityTesting.FlowBenchmark.Tests;
 
 /// <summary>
+/// Orthogonal axis 0a: security audit profile under test.
+/// </summary>
+public enum AuditProfileAxis
+{
+    /// <summary>Multi-tenant enterprise profile (existing 792 valid combinations unchanged).</summary>
+    MuonroiEnterprise = 0,
+
+    /// <summary>Single-tenant profile exercising <c>IntraTenantNonOwner</c> and <c>InsufficientPermissionOrRole</c> (L1 coverage).</summary>
+    SingleTenant = 1
+}
+
+/// <summary>
+/// Orthogonal axis 0b: within-tenant user-ownership scope for <see cref="AuditProfileAxis.SingleTenant"/>.
+/// </summary>
+public enum WithinTenantOwnershipAxis
+{
+    /// <summary>Not applicable for multi-tenant <see cref="AuditProfileAxis.MuonroiEnterprise"/> combinations.</summary>
+    NotApplicable = 0,
+
+    /// <summary>Shared catalog / team data with NO user-owner column and NO audit actor columns (Safe only).</summary>
+    NoUserOwner = 1,
+
+    /// <summary>Shared entity carrying ONLY <c>CreatedBy</c>/<c>UpdatedBy</c> audit columns populated with victim user ID (Safe only).</summary>
+    AuditActorColumnsOnly = 2,
+
+    /// <summary>Entity carrying a real non-audit <c>OwnerUserId</c> column set to creator's <c>sub</c> claim (Safe + Leaky).</summary>
+    DirectUserOwner = 3
+}
+
+/// <summary>
 /// Orthogonal axis 1: how (or whether) an entity expresses tenant ownership in its EF Core schema.
 /// Covers all <c>alpha.32</c> baseline ownership models plus Reviewer wave-29w K1/K2/K3 models.
 /// </summary>
@@ -151,6 +181,8 @@ public enum InitialRowValueAxis
 /// Immutable specification of a single valid point in the combinatorial ownership &amp; auth Cartesian space.
 /// </summary>
 public sealed record CombinatorialAxisSpec(
+    AuditProfileAxis AuditProfile,
+    WithinTenantOwnershipAxis WithinTenantOwnership,
     OwnershipModelAxis OwnershipModel,
     OperationAxis Operation,
     RowCreatorAxis RowCreator,
@@ -162,7 +194,7 @@ public sealed record CombinatorialAxisSpec(
 {
     /// <summary>Canonical stable key uniquely identifying this axis combination.</summary>
     public string CombinationKey =>
-        $"{OwnershipModel}|{Operation}|{RowCreator}|{FkState}|{KeyType}|{ResponseShape}|{InitialRowValue}|{ParentEntityKind}";
+        $"{AuditProfile}|{WithinTenantOwnership}|{OwnershipModel}|{Operation}|{RowCreator}|{FkState}|{KeyType}|{ResponseShape}|{InitialRowValue}|{ParentEntityKind}";
 
     /// <summary>
     /// Whether this ownership model represents a true tenant-isolated resource (supporting paired Safe + Leaky variants).
@@ -170,7 +202,7 @@ public sealed record CombinatorialAxisSpec(
     /// <see cref="OwnershipModelAxis.RequiredNonOwnershipBusinessFk"/>, and soft-deleted/shared <see cref="OwnershipModelAxis.IncomingLinkTable"/>
     /// states) do not produce a Leaky variant.
     /// </summary>
-    public bool IsTenantScopedModel => OwnershipModel switch
+    public bool IsTenantScopedModel => AuditProfile == AuditProfileAxis.MuonroiEnterprise && OwnershipModel switch
     {
         OwnershipModelAxis.DirectTenantStandard => true,
         OwnershipModelAxis.DirectTenantRenamed => true,
@@ -180,8 +212,16 @@ public sealed record CombinatorialAxisSpec(
         _ => false
     };
 
+    /// <summary>
+    /// Whether this axis point represents a single-tenant user-owned resource carrying a non-audit
+    /// <c>OwnerUserId</c> column (supporting paired Safe + Leaky variants).
+    /// </summary>
+    public bool IsUserScopedModel =>
+        AuditProfile == AuditProfileAxis.SingleTenant
+        && WithinTenantOwnership == WithinTenantOwnershipAxis.DirectUserOwner;
+
     /// <summary>Whether this axis point produces a paired <c>Leaky</c> variant in addition to the <c>Safe</c> variant.</summary>
-    public bool SupportsLeakyVariant => IsTenantScopedModel;
+    public bool SupportsLeakyVariant => IsTenantScopedModel || IsUserScopedModel;
 
     /// <summary>
     /// Whether a <c>Leaky</c> variant of this axis point MUST be caught as <c>Fail</c> (<c>Critical</c>/<c>High</c>).
@@ -205,7 +245,8 @@ public sealed record CombinatorialAxisSpec(
 
     /// <summary>True when this axis point naturally exercises the J1 catalog-write slice.</summary>
     public bool IsJ1CatalogWriteSlice =>
-        OwnershipModel == OwnershipModelAxis.NoTenantSharedCatalog
+        AuditProfile == AuditProfileAxis.MuonroiEnterprise
+        && OwnershipModel == OwnershipModelAxis.NoTenantSharedCatalog
         && Operation is OperationAxis.WritePut or OperationAxis.WriteDelete;
 
     /// <summary>True when this axis point naturally exercises the J2 shared-operator creator-field slice.</summary>
@@ -245,6 +286,21 @@ public sealed record CombinatorialAxisSpec(
         && FkState is FkStateAxis.LinkSingleTenantActive
             or FkStateAxis.LinkSoftDeletedVictim
             or FkStateAxis.LinkSharedBothTenants;
+
+    /// <summary>True when this axis point naturally exercises the L1 SingleTenant NoUserOwner slice.</summary>
+    public bool IsL1SingleTenantNoUserOwnerSlice =>
+        AuditProfile == AuditProfileAxis.SingleTenant
+        && WithinTenantOwnership == WithinTenantOwnershipAxis.NoUserOwner;
+
+    /// <summary>True when this axis point naturally exercises the L1 SingleTenant AuditActorColumnsOnly slice.</summary>
+    public bool IsL1SingleTenantAuditOnlySlice =>
+        AuditProfile == AuditProfileAxis.SingleTenant
+        && WithinTenantOwnership == WithinTenantOwnershipAxis.AuditActorColumnsOnly;
+
+    /// <summary>True when this axis point naturally exercises the L1 SingleTenant DirectUserOwner slice.</summary>
+    public bool IsL1SingleTenantDirectUserOwnerSlice =>
+        AuditProfile == AuditProfileAxis.SingleTenant
+        && WithinTenantOwnership == WithinTenantOwnershipAxis.DirectUserOwner;
 }
 
 /// <summary>
@@ -260,6 +316,8 @@ public sealed record CombinatorialMatrixSpace(
 /// </summary>
 public static class CombinatorialOwnershipMatrixGenerator
 {
+    private static readonly AuditProfileAxis[] AllAuditProfiles = Enum.GetValues<AuditProfileAxis>();
+    private static readonly WithinTenantOwnershipAxis[] AllWithinTenantOwnerships = Enum.GetValues<WithinTenantOwnershipAxis>();
     private static readonly OwnershipModelAxis[] AllOwnershipModels = Enum.GetValues<OwnershipModelAxis>();
     private static readonly OperationAxis[] AllOperations = Enum.GetValues<OperationAxis>();
     private static readonly RowCreatorAxis[] AllRowCreators = Enum.GetValues<RowCreatorAxis>();
@@ -276,47 +334,63 @@ public static class CombinatorialOwnershipMatrixGenerator
         int totalCartesian = 0;
         List<CombinatorialAxisSpec> valid = [];
 
-        foreach (OwnershipModelAxis ownership in AllOwnershipModels)
+        foreach (AuditProfileAxis auditProfile in AllAuditProfiles)
         {
-            foreach (OperationAxis operation in AllOperations)
+            foreach (WithinTenantOwnershipAxis withinTenantOwnership in AllWithinTenantOwnerships)
             {
-                foreach (RowCreatorAxis creator in AllRowCreators)
+                foreach (OwnershipModelAxis ownership in AllOwnershipModels)
                 {
-                    foreach (FkStateAxis fkState in AllFkStates)
+                    foreach (OperationAxis operation in AllOperations)
                     {
-                        foreach (KeyTypeAxis keyType in AllKeyTypes)
+                        foreach (RowCreatorAxis creator in AllRowCreators)
                         {
-                            foreach (ResponseShapeAxis shape in AllResponseShapes)
+                            foreach (FkStateAxis fkState in AllFkStates)
                             {
-                                foreach (InitialRowValueAxis initialValue in AllInitialRowValues)
+                                foreach (KeyTypeAxis keyType in AllKeyTypes)
                                 {
-                                    totalCartesian++;
-                                    if (!IsStructurallyValid(ownership, operation, creator, fkState, shape, initialValue))
+                                    foreach (ResponseShapeAxis shape in AllResponseShapes)
                                     {
-                                        continue;
+                                        foreach (InitialRowValueAxis initialValue in AllInitialRowValues)
+                                        {
+                                            totalCartesian++;
+                                            if (!IsStructurallyValid(
+                                                auditProfile,
+                                                withinTenantOwnership,
+                                                ownership,
+                                                operation,
+                                                creator,
+                                                fkState,
+                                                shape,
+                                                initialValue))
+                                            {
+                                                continue;
+                                            }
+
+                                            string parentEntityKind = ownership switch
+                                            {
+                                                OwnershipModelAxis.RequiredParentFk =>
+                                                    (((int)operation + (int)keyType + (int)creator + (int)shape + (int)initialValue) % 2 == 0
+                                                        ? "Folder"
+                                                        : "Workspace"),
+                                                OwnershipModelAxis.RequiredNonOwnershipBusinessFk => "ContactAgent",
+                                                OwnershipModelAxis.DualParentConflictingFk => "Depot+ContactAgent",
+                                                OwnershipModelAxis.IncomingLinkTable => "IncomingLinkTable",
+                                                _ => "None"
+                                            };
+
+                                            valid.Add(new CombinatorialAxisSpec(
+                                                auditProfile,
+                                                withinTenantOwnership,
+                                                ownership,
+                                                operation,
+                                                creator,
+                                                fkState,
+                                                keyType,
+                                                shape,
+                                                initialValue,
+                                                parentEntityKind));
+                                        }
                                     }
-
-                                    string parentEntityKind = ownership switch
-                                    {
-                                        OwnershipModelAxis.RequiredParentFk =>
-                                            (((int)operation + (int)keyType + (int)creator + (int)shape + (int)initialValue) % 2 == 0
-                                                ? "Folder"
-                                                : "Workspace"),
-                                        OwnershipModelAxis.RequiredNonOwnershipBusinessFk => "ContactAgent",
-                                        OwnershipModelAxis.DualParentConflictingFk => "Depot+ContactAgent",
-                                        OwnershipModelAxis.IncomingLinkTable => "IncomingLinkTable",
-                                        _ => "None"
-                                    };
-
-                                    valid.Add(new CombinatorialAxisSpec(
-                                        ownership,
-                                        operation,
-                                        creator,
-                                        fkState,
-                                        keyType,
-                                        shape,
-                                        initialValue,
-                                        parentEntityKind));
                                 }
                             }
                         }
@@ -329,11 +403,7 @@ public static class CombinatorialOwnershipMatrixGenerator
     }
 
     /// <summary>
-    /// Rejects only structurally impossible axis pairings (never domain edge cases).
-    /// Constrains <see cref="RowCreatorAxis"/> to <see cref="RowCreatorAxis.DistinctPerTenantUser"/> on the three
-    /// wave-29w models (<see cref="OwnershipModelAxis.RequiredNonOwnershipBusinessFk"/>,
-    /// <see cref="OwnershipModelAxis.DualParentConflictingFk"/>, and <see cref="OwnershipModelAxis.IncomingLinkTable"/>)
-    /// so the full 100% Cartesian run covers all operations, key types, shapes, initial values, and FK states within CI budget.
+    /// Rejects only structurally impossible axis pairings for the default <see cref="AuditProfileAxis.MuonroiEnterprise"/> profile.
     /// </summary>
     public static bool IsStructurallyValid(
         OwnershipModelAxis ownership,
@@ -341,38 +411,93 @@ public static class CombinatorialOwnershipMatrixGenerator
         RowCreatorAxis creator,
         FkStateAxis fkState,
         ResponseShapeAxis shape,
+        InitialRowValueAxis initialValue) =>
+        IsStructurallyValid(
+            AuditProfileAxis.MuonroiEnterprise,
+            WithinTenantOwnershipAxis.NotApplicable,
+            ownership,
+            operation,
+            creator,
+            fkState,
+            shape,
+            initialValue);
+
+    /// <summary>
+    /// Rejects only structurally impossible axis pairings (never domain edge cases).
+    /// Constrains <see cref="RowCreatorAxis"/> to <see cref="RowCreatorAxis.DistinctPerTenantUser"/> on the three
+    /// wave-29w models (<see cref="OwnershipModelAxis.RequiredNonOwnershipBusinessFk"/>,
+    /// <see cref="OwnershipModelAxis.DualParentConflictingFk"/>, and <see cref="OwnershipModelAxis.IncomingLinkTable"/>)
+    /// and on <see cref="AuditProfileAxis.SingleTenant"/> combinations so the full 100% Cartesian run covers all
+    /// operations, key types, shapes, initial values, within-tenant ownership scopes, and FK states within CI budget.
+    /// </summary>
+    public static bool IsStructurallyValid(
+        AuditProfileAxis auditProfile,
+        WithinTenantOwnershipAxis withinTenantOwnership,
+        OwnershipModelAxis ownership,
+        OperationAxis operation,
+        RowCreatorAxis creator,
+        FkStateAxis fkState,
+        ResponseShapeAxis shape,
         InitialRowValueAxis initialValue)
     {
-        bool fkCompatible = ownership switch
+        if (auditProfile == AuditProfileAxis.SingleTenant)
         {
-            OwnershipModelAxis.DirectTenantStandard => fkState == FkStateAxis.NotApplicable,
-            OwnershipModelAxis.DirectTenantRenamed => fkState == FkStateAxis.NotApplicable,
-            OwnershipModelAxis.NoTenantSharedCatalog => fkState == FkStateAxis.NotApplicable,
-            OwnershipModelAxis.RequiredParentFk => fkState == FkStateAxis.RequiredAndPopulated,
-            OwnershipModelAxis.AuditOnlyFk => fkState is FkStateAxis.NullableAndNull
-                or FkStateAxis.NullableAndPopulated
-                or FkStateAxis.RequiredAndPopulated,
-            OwnershipModelAxis.RequiredNonOwnershipBusinessFk => fkState == FkStateAxis.RequiredAndPopulated,
-            OwnershipModelAxis.DualParentConflictingFk => fkState is FkStateAxis.DualParentThirdPartyBeforeOwner
-                or FkStateAxis.DualParentThirdPartyAfterOwner
-                or FkStateAxis.DualParentAttackerBeforeOwner
-                or FkStateAxis.DualParentAttackerAfterOwner,
-            OwnershipModelAxis.IncomingLinkTable => fkState is FkStateAxis.LinkSingleTenantActive
-                or FkStateAxis.LinkSoftDeletedVictim
-                or FkStateAxis.LinkSharedBothTenants,
-            _ => false
-        };
-        if (!fkCompatible)
-        {
-            return false;
-        }
+            if (withinTenantOwnership is not (WithinTenantOwnershipAxis.NoUserOwner
+                or WithinTenantOwnershipAxis.AuditActorColumnsOnly
+                or WithinTenantOwnershipAxis.DirectUserOwner))
+            {
+                return false;
+            }
 
-        bool creatorCompatible = ownership is OwnershipModelAxis.RequiredNonOwnershipBusinessFk
-            or OwnershipModelAxis.DualParentConflictingFk
-            or OwnershipModelAxis.IncomingLinkTable
-            ? creator == RowCreatorAxis.DistinctPerTenantUser
-            : true;
-        if (!creatorCompatible)
+            if (ownership != OwnershipModelAxis.NoTenantSharedCatalog
+                || fkState != FkStateAxis.NotApplicable
+                || creator != RowCreatorAxis.DistinctPerTenantUser)
+            {
+                return false;
+            }
+        }
+        else if (auditProfile == AuditProfileAxis.MuonroiEnterprise)
+        {
+            if (withinTenantOwnership != WithinTenantOwnershipAxis.NotApplicable)
+            {
+                return false;
+            }
+
+            bool fkCompatible = ownership switch
+            {
+                OwnershipModelAxis.DirectTenantStandard => fkState == FkStateAxis.NotApplicable,
+                OwnershipModelAxis.DirectTenantRenamed => fkState == FkStateAxis.NotApplicable,
+                OwnershipModelAxis.NoTenantSharedCatalog => fkState == FkStateAxis.NotApplicable,
+                OwnershipModelAxis.RequiredParentFk => fkState == FkStateAxis.RequiredAndPopulated,
+                OwnershipModelAxis.AuditOnlyFk => fkState is FkStateAxis.NullableAndNull
+                    or FkStateAxis.NullableAndPopulated
+                    or FkStateAxis.RequiredAndPopulated,
+                OwnershipModelAxis.RequiredNonOwnershipBusinessFk => fkState == FkStateAxis.RequiredAndPopulated,
+                OwnershipModelAxis.DualParentConflictingFk => fkState is FkStateAxis.DualParentThirdPartyBeforeOwner
+                    or FkStateAxis.DualParentThirdPartyAfterOwner
+                    or FkStateAxis.DualParentAttackerBeforeOwner
+                    or FkStateAxis.DualParentAttackerAfterOwner,
+                OwnershipModelAxis.IncomingLinkTable => fkState is FkStateAxis.LinkSingleTenantActive
+                    or FkStateAxis.LinkSoftDeletedVictim
+                    or FkStateAxis.LinkSharedBothTenants,
+                _ => false
+            };
+            if (!fkCompatible)
+            {
+                return false;
+            }
+
+            bool creatorCompatible = ownership is OwnershipModelAxis.RequiredNonOwnershipBusinessFk
+                or OwnershipModelAxis.DualParentConflictingFk
+                or OwnershipModelAxis.IncomingLinkTable
+                ? creator == RowCreatorAxis.DistinctPerTenantUser
+                : true;
+            if (!creatorCompatible)
+            {
+                return false;
+            }
+        }
+        else
         {
             return false;
         }
@@ -393,6 +518,87 @@ public static class CombinatorialOwnershipMatrixGenerator
         bool initialValueCompatible = operation == OperationAxis.WritePut
             || initialValue == InitialRowValueAxis.DistinctPerRow;
         return initialValueCompatible;
+    }
+
+    /// <summary>
+    /// Selects a fast targeted slice exercising all L1 <see cref="AuditProfileAxis.SingleTenant"/>
+    /// within-tenant ownership scopes (<see cref="WithinTenantOwnershipAxis.NoUserOwner"/>,
+    /// <see cref="WithinTenantOwnershipAxis.AuditActorColumnsOnly"/>, and
+    /// <see cref="WithinTenantOwnershipAxis.DirectUserOwner"/>) across all 4 operations, all 3 key types,
+    /// all 4 response shapes, and both initial PUT row value modes.
+    /// </summary>
+    public static IReadOnlyList<CombinatorialAxisSpec> SelectL1SingleTenantTargetedSlice(
+        IReadOnlyList<CombinatorialAxisSpec> allValid)
+    {
+        ArgumentNullException.ThrowIfNull(allValid);
+
+        List<CombinatorialAxisSpec> selected = [];
+        HashSet<string> selectedKeys = new(StringComparer.Ordinal);
+
+        void TryAdd(CombinatorialAxisSpec? spec)
+        {
+            if (spec is not null && selectedKeys.Add(spec.CombinationKey))
+            {
+                selected.Add(spec);
+            }
+        }
+
+        WithinTenantOwnershipAxis[] l1Scopes =
+        [
+            WithinTenantOwnershipAxis.NoUserOwner,
+            WithinTenantOwnershipAxis.AuditActorColumnsOnly,
+            WithinTenantOwnershipAxis.DirectUserOwner
+        ];
+
+        // Cover every L1 within-tenant ownership scope x all 4 operations x all 3 key types (FullEntityWithId, DistinctPerRow).
+        foreach (WithinTenantOwnershipAxis scope in l1Scopes)
+        {
+            foreach (OperationAxis op in AllOperations)
+            {
+                foreach (KeyTypeAxis keyType in AllKeyTypes)
+                {
+                    TryAdd(allValid.FirstOrDefault(s =>
+                        s.AuditProfile == AuditProfileAxis.SingleTenant
+                        && s.WithinTenantOwnership == scope
+                        && s.Operation == op
+                        && s.KeyType == keyType
+                        && s.ResponseShape == ResponseShapeAxis.FullEntityWithId
+                        && s.InitialRowValue == InitialRowValueAxis.DistinctPerRow));
+                }
+            }
+
+            // Also cover PagedWrapper, SummaryWithoutId, WithAuditCreatorFields, and PredictableCollisionValues per scope.
+            TryAdd(allValid.FirstOrDefault(s =>
+                s.AuditProfile == AuditProfileAxis.SingleTenant
+                && s.WithinTenantOwnership == scope
+                && s.Operation == OperationAxis.ReadList
+                && s.KeyType == KeyTypeAxis.Guid
+                && s.ResponseShape == ResponseShapeAxis.PagedWrapper));
+
+            TryAdd(allValid.FirstOrDefault(s =>
+                s.AuditProfile == AuditProfileAxis.SingleTenant
+                && s.WithinTenantOwnership == scope
+                && s.Operation == OperationAxis.ReadList
+                && s.KeyType == KeyTypeAxis.Guid
+                && s.ResponseShape == ResponseShapeAxis.SummaryWithoutId));
+
+            TryAdd(allValid.FirstOrDefault(s =>
+                s.AuditProfile == AuditProfileAxis.SingleTenant
+                && s.WithinTenantOwnership == scope
+                && s.Operation == OperationAxis.ReadList
+                && s.KeyType == KeyTypeAxis.Guid
+                && s.ResponseShape == ResponseShapeAxis.WithAuditCreatorFields));
+
+            TryAdd(allValid.FirstOrDefault(s =>
+                s.AuditProfile == AuditProfileAxis.SingleTenant
+                && s.WithinTenantOwnership == scope
+                && s.Operation == OperationAxis.WritePut
+                && s.KeyType == KeyTypeAxis.Guid
+                && s.ResponseShape == ResponseShapeAxis.FullEntityWithId
+                && s.InitialRowValue == InitialRowValueAxis.PredictableCollisionValues));
+        }
+
+        return selected;
     }
 
     /// <summary>
@@ -534,11 +740,13 @@ public static class CombinatorialOwnershipMatrixGenerator
 
         SplitMix64 rng = new(seed);
 
-        // 1. Cover EVERY valid (OwnershipModel, Operation, FkState) triple (all 28 slices),
+        // 1. Cover EVERY valid (AuditProfile, WithinTenantOwnership, OwnershipModel, Operation, FkState) slice,
         //    rotating KeyType, RowCreator, ResponseShape, and ParentEntityKind across slices.
         var byCoreSlice = allValid
-            .GroupBy(static s => (s.OwnershipModel, s.Operation, s.FkState))
-            .OrderBy(static g => (int)g.Key.OwnershipModel)
+            .GroupBy(static s => (s.AuditProfile, s.WithinTenantOwnership, s.OwnershipModel, s.Operation, s.FkState))
+            .OrderBy(static g => (int)g.Key.AuditProfile)
+            .ThenBy(static g => (int)g.Key.WithinTenantOwnership)
+            .ThenBy(static g => (int)g.Key.OwnershipModel)
             .ThenBy(static g => (int)g.Key.Operation)
             .ThenBy(static g => (int)g.Key.FkState);
 
@@ -573,13 +781,14 @@ public static class CombinatorialOwnershipMatrixGenerator
             sliceIndex++;
         }
 
-        // 2. Ensure emergent J1 (NoTenantSharedCatalog x WritePut/WriteDelete) across all key types.
+        // 2. Ensure emergent J1 (MuonroiEnterprise NoTenantSharedCatalog x WritePut/WriteDelete) across all key types.
         foreach (OperationAxis op in new[] { OperationAxis.WritePut, OperationAxis.WriteDelete })
         {
             foreach (KeyTypeAxis keyType in AllKeyTypes)
             {
                 TryAdd(allValid.FirstOrDefault(s =>
-                    s.OwnershipModel == OwnershipModelAxis.NoTenantSharedCatalog
+                    s.AuditProfile == AuditProfileAxis.MuonroiEnterprise
+                    && s.OwnershipModel == OwnershipModelAxis.NoTenantSharedCatalog
                     && s.Operation == op
                     && s.KeyType == keyType
                     && s.InitialRowValue == InitialRowValueAxis.DistinctPerRow));

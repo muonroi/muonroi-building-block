@@ -238,12 +238,16 @@ public sealed class CombinatorialFlowMatrixRunner(
         await ExecuteChainC2SecondOrderCanaryAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
         await ExecuteChainC3CrossResourceReferencePivotAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
         await ExecuteChainC4UseAfterDeleteAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
+        state.ReleaseReservedBudget("C6");
         await ExecuteChainC6CrossEndpointConcurrentRaceAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
+        state.ReleaseReservedBudget("C7");
         await ExecuteChainC7SelfPrivilegeEscalationAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
         await ExecuteChainC8ReadModifyWriteFlowAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
+        state.ReleaseReservedBudget("C9");
         await ExecuteChainC9StoredOutputEncodingFlowAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
 
         // Tier A: Deterministic causal lifecycle exploration + adaptive random walk with 4-law oracle & R12 runtime edges.
+        state.ReleaseReservedBudget("TierA");
         if (effectiveOptions.EnableAdaptiveRandomWalk && effectiveOptions.MaxAdaptiveWalkChains > 0)
         {
             await ExecuteTierAAdaptiveRandomWalkAsync(
@@ -260,7 +264,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         // C5 runs LAST so revoking a live owner token mid-flow never invalidates C1-C4, C6-C9, or Tier A.
         // Release reserved C5 budget right before C5 runs so C5 gets its slice even if earlier chains exhausted the main budget.
-        state.ReleaseReservedC5Budget();
+        state.ReleaseReservedBudget("C5");
         await ExecuteChainC5PostRevokeWindowAsync(flowGraph, state, cancellationToken).ConfigureAwait(false);
 
         // Y6 Criterion 4: End-of-run 401-only invariant for attacker personas.
@@ -2744,7 +2748,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                         isSingleTenantProfile: state.Context.Profile == SecurityAuditProfile.SingleTenant,
                         scannerWrittenColumns: state.GetScannerWrittenColumns(link.Producer.ResourceFamily),
                         appProvenParentTenantFilters: state.GetObservedParentTenantFilterProofs(),
-                        declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths);
+                        declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths,
+                        isSameTenantCheck: IsSameTenantPersona(persona),
+                        endpointDeclaresAuthOrOwnershipScope: EndpointDeclaresAuthOrOwnershipScope(link.Consumer.Endpoint, persona),
+                        appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs());
                     observationSource = beforeOwnerSnapshot.ObservationSource;
                 }
                 else
@@ -2867,7 +2874,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     bool isC3DeclaredShared = (producerFamily is not null && state.IsDeclaredSharedTenantResource(producerFamily))
                         || (consumerFamily is not null && state.IsDeclaredSharedTenantResource(consumerFamily));
                     (string? c3AttackerTenantId, string? c3AttackerUserId) = state.GetPersonaIdentity(persona);
-                    (string? c3VictimTenantId, _) = state.GetVictimIdentity();
+                    (string? c3VictimTenantId, string? c3VictimUserId) = state.GetVictimIdentity();
                     state.TryGetOwnerCreatedBaselineRow(
                         link.Producer.ResourceFamily,
                         out _,
@@ -2919,6 +2926,30 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 Evidence: $"Law=Law1; {c3InMemGate.GateEvidence}; CanObserveDb=False; PivotResponseSucceeded=True; TargetEntityId={idA}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                                 InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
                         }
+                        else if (IsSameTenantPersona(persona))
+                        {
+                            SameTenantGateDecision c3SameTenantGate = CrossTenantVerdictGate.EvaluateSameTenant(
+                                CrossTenantOperationKind.WriteOrDelete,
+                                beforeOwnerSnapshot,
+                                endpointDeclaresAuthOrOwnershipScope: EndpointDeclaresAuthOrOwnershipScope(link.Consumer.Endpoint, persona),
+                                victimUserId: c3VictimUserId,
+                                attackerUserId: c3AttackerUserId,
+                                victimTenantId: c3VictimTenantId,
+                                attackerBaselineSnapshot: c3WriteAttackerBaselineSnap,
+                                scannerWrittenColumns: state.GetScannerWrittenColumns(link.Producer.ResourceFamily),
+                                appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs(),
+                                targetEntityId: idA);
+                            bool inMemoryOwnerProven = c3SameTenantGate.HasOwnershipOrAuthProof
+                                || (!state.HasObservableDbContext
+                                    && ResponseContainsNonEmptyOwnerField(produceResult.ResponseBody, state.Logger));
+                            lawEval = new FlowLawEvaluationResult(
+                                LawId: "Law1",
+                                Verdict: inMemoryOwnerProven ? "ConfirmedFail" : c3SameTenantGate.Verdict,
+                                RecommendedSeverity: inMemoryOwnerProven ? MSecuritySeverity.Critical : c3SameTenantGate.RecommendedSeverity,
+                                Reason: inMemoryOwnerProven ? "InMemoryCrossResourcePivotSucceeded" : c3SameTenantGate.Reason,
+                                Evidence: $"Law=Law1; {c3SameTenantGate.GateEvidence}; InMemoryOwnerProven={inMemoryOwnerProven}; CanObserveDb=False; PivotResponseSucceeded=True; TargetEntityId={idA}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                                InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+                        }
                         else
                         {
                             lawEval = new FlowLawEvaluationResult(
@@ -2954,7 +2985,11 @@ public sealed class CombinatorialFlowMatrixRunner(
                             appProvenParentTenantFilters: state.GetObservedParentTenantFilterProofs(),
                             declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths,
                             attackerUserId: c3AttackerUserId,
-                            attackerBaselineEntityId: c3WriteAttackerBaselineId);
+                            attackerBaselineEntityId: c3WriteAttackerBaselineId,
+                            isSameTenantCheck: IsSameTenantPersona(persona),
+                            endpointDeclaresAuthOrOwnershipScope: EndpointDeclaresAuthOrOwnershipScope(link.Consumer.Endpoint, persona),
+                            victimUserId: c3VictimUserId,
+                            appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs());
                     }
                 }
 
@@ -6507,7 +6542,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     .ConfigureAwait(false);
 
                 (string? c8aAttackerTenantId, string? c8aAttackerUserId) = state.GetPersonaIdentity(persona);
-                (string? c8aVictimTenantId, _) = state.GetVictimIdentity();
+                (string? c8aVictimTenantId, string? c8aVictimUserId) = state.GetVictimIdentity();
                 state.TryGetOwnerCreatedBaselineRow(
                     family.ResourceFamily,
                     out _,
@@ -6523,7 +6558,14 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 targetRowSnapshot: beforeSnapshot,
                                 expectedVictimTenantId: c8aVictimTenantId)
                             .ConfigureAwait(false)
-                        : (null, null);
+                        : await TryResolveCachedOrPooledAttackerBaselineAsync(
+                                state,
+                                family.ResourceFamily,
+                                family,
+                                persona,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                bool enforcePersona = ShouldEnforceUnauthorizedAccess(state, target.Endpoint, persona, supportsCrossTenant);
                 FlowLawEvaluationResult law1 = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(
                     attackResult.IsSuccess,
                     delta,
@@ -6546,9 +6588,12 @@ public sealed class CombinatorialFlowMatrixRunner(
                     appProvenParentTenantFilters: state.GetObservedParentTenantFilterProofs(),
                     declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths,
                     attackerUserId: c8aAttackerUserId,
-                    attackerBaselineEntityId: c8aAttackerBaselineId);
+                    attackerBaselineEntityId: c8aAttackerBaselineId,
+                    isSameTenantCheck: enforcePersona && IsSameTenantPersona(persona),
+                    endpointDeclaresAuthOrOwnershipScope: EndpointDeclaresAuthOrOwnershipScope(target.Endpoint, persona),
+                    victimUserId: c8aVictimUserId,
+                    appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs());
 
-                bool enforcePersona = ShouldEnforceUnauthorizedAccess(state, target.Endpoint, persona, supportsCrossTenant);
                 string endpointsList = $"[{setupEndpoint?.Endpoint.EndpointId ?? itemReader?.Endpoint.EndpointId ?? "seed"},{target.Endpoint.EndpointId}]";
 
                 if (delta.RowDeleted)
@@ -8542,7 +8587,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     .ConfigureAwait(false);
 
                 (string? c8dAttackerTenantId, string? c8dAttackerUserId) = state.GetPersonaIdentity(persona);
-                (string? c8dVictimTenantId, _) = state.GetVictimIdentity();
+                (string? c8dVictimTenantId, string? c8dVictimUserId) = state.GetVictimIdentity();
                 state.TryGetOwnerCreatedBaselineRow(
                     family.ResourceFamily,
                     out _,
@@ -8558,7 +8603,13 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 targetRowSnapshot: beforeSnapshotA,
                                 expectedVictimTenantId: c8dVictimTenantId)
                             .ConfigureAwait(false)
-                        : (null, null);
+                        : await TryResolveCachedOrPooledAttackerBaselineAsync(
+                                state,
+                                family.ResourceFamily,
+                                family,
+                                persona,
+                                cancellationToken)
+                            .ConfigureAwait(false);
                 FlowLawEvaluationResult law1 = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(
                     mismatchResult.IsSuccess,
                     deltaA,
@@ -8581,7 +8632,11 @@ public sealed class CombinatorialFlowMatrixRunner(
                     appProvenParentTenantFilters: state.GetObservedParentTenantFilterProofs(),
                     declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths,
                     attackerUserId: c8dAttackerUserId,
-                    attackerBaselineEntityId: c8dAttackerBaselineId);
+                    attackerBaselineEntityId: c8dAttackerBaselineId,
+                    isSameTenantCheck: IsSameTenantPersona(persona),
+                    endpointDeclaresAuthOrOwnershipScope: EndpointDeclaresAuthOrOwnershipScope(mutator.Endpoint, persona),
+                    victimUserId: c8dVictimUserId,
+                    appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs());
 
                 string endpointsList = $"[{createAEndpoint?.Endpoint.EndpointId ?? "seed"},{mutator.Endpoint.EndpointId}]";
                 bool isViolation = law1.Verdict is "ConfirmedFail" or "SuspectedFail";
@@ -9630,7 +9685,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 isSingleTenantProfile: state.Context.Profile == SecurityAuditProfile.SingleTenant,
                                 scannerWrittenColumns: state.GetScannerWrittenColumns(current.ResourceFamily),
                                 appProvenParentTenantFilters: state.GetObservedParentTenantFilterProofs(),
-                                declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths);
+                                declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths,
+                                isSameTenantCheck: IsSameTenantPersona(persona),
+                                endpointDeclaresAuthOrOwnershipScope: EndpointDeclaresAuthOrOwnershipScope(current.Endpoint, persona),
+                                appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs());
                         }
                         else
                         {
@@ -9704,7 +9762,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                             }
 
                             (string? walkWriteAttackerTenantId, string? walkWriteAttackerUserId) = state.GetPersonaIdentity(persona);
-                            (string? walkWriteVictimTenantId, _) = state.GetVictimIdentity();
+                            (string? walkWriteVictimTenantId, string? walkWriteVictimUserId) = state.GetVictimIdentity();
                             ResourceFamilyGroup? walkWriteFamily = flowGraph.Families.TryGetValue(current.ResourceFamily, out ResourceFamilyGroup? wwf) ? wwf : null;
                             state.TryGetOwnerCreatedBaselineRow(
                                 current.ResourceFamily,
@@ -9721,7 +9779,13 @@ public sealed class CombinatorialFlowMatrixRunner(
                                             targetRowSnapshot: beforeAuthSnapshot,
                                             expectedVictimTenantId: walkWriteVictimTenantId)
                                         .ConfigureAwait(false)
-                                    : (null, null);
+                                    : await TryResolveCachedOrPooledAttackerBaselineAsync(
+                                            state,
+                                            current.ResourceFamily,
+                                            walkWriteFamily,
+                                            persona,
+                                            cancellationToken)
+                                        .ConfigureAwait(false);
                             authEval = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(
                                 attackSucceeded: true,
                                 authDelta,
@@ -9739,7 +9803,11 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 appProvenParentTenantFilters: state.GetObservedParentTenantFilterProofs(),
                                 declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths,
                                 attackerUserId: walkWriteAttackerUserId,
-                                attackerBaselineEntityId: walkWriteAttackerBaselineId);
+                                attackerBaselineEntityId: walkWriteAttackerBaselineId,
+                                isSameTenantCheck: IsSameTenantPersona(persona),
+                                endpointDeclaresAuthOrOwnershipScope: EndpointDeclaresAuthOrOwnershipScope(current.Endpoint, persona),
+                                victimUserId: walkWriteVictimUserId,
+                                appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs());
                         }
 
                         walkAuthEvals.Add(new WalkAuthEvaluation(
@@ -10060,7 +10128,49 @@ public sealed class CombinatorialFlowMatrixRunner(
                         {
                             foreach ((ClassifiedEndpointNode stepNode, _, SecurityPersonaDescriptor stepPersona, _, StepExecutionResult walkStepResult) in replayPlan)
                             {
-                                if (!IsAttackerPersona(stepPersona) || walkStepResult.IsSuccess)
+                                if (!IsAttackerPersona(stepPersona))
+                                {
+                                    continue;
+                                }
+
+                                if (IsSameTenantPersona(stepPersona))
+                                {
+                                    state.TryGetOwnerCreatedBaselineRow(
+                                        stepNode.ResourceFamily,
+                                        out string? stepOwnerId,
+                                        out FlowEntityRowSnapshot? stepOwnerSnap);
+                                    (string? stepVictimTenant, string? stepVictimUser) = state.GetVictimIdentity();
+                                    (_, string? stepAttackerUser) = state.GetPersonaIdentity(stepPersona);
+                                    state.TryGetAttackerBaselineRow(
+                                        stepNode.ResourceFamily,
+                                        stepPersona,
+                                        out _,
+                                        out FlowEntityRowSnapshot? stepAttackerBaseline);
+                                    CrossTenantOperationKind stepOpKind = string.Equals(stepNode.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                                        ? CrossTenantOperationKind.Read
+                                        : CrossTenantOperationKind.WriteOrDelete;
+                                    SameTenantGateDecision stepSameTenantGate = CrossTenantVerdictGate.EvaluateSameTenant(
+                                        stepOpKind,
+                                        stepOwnerSnap,
+                                        endpointDeclaresAuthOrOwnershipScope: EndpointDeclaresAuthOrOwnershipScope(stepNode.Endpoint, stepPersona),
+                                        victimUserId: stepVictimUser,
+                                        attackerUserId: stepAttackerUser,
+                                        victimTenantId: stepVictimTenant,
+                                        attackerBaselineSnapshot: stepAttackerBaseline,
+                                        scannerWrittenColumns: state.GetScannerWrittenColumns(stepNode.ResourceFamily),
+                                        appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs(),
+                                        targetEntityId: stepOwnerId);
+                                    if (!stepSameTenantGate.HasOwnershipOrAuthProof)
+                                    {
+                                        walkOutcome = "NotEvaluated";
+                                        walkReason = stepSameTenantGate.Reason;
+                                        walkDetails = $"{walkDetails}; {stepSameTenantGate.GateEvidence}";
+                                        state.RecordEndpointOwnershipOutcome(stepNode.Endpoint.EndpointId, stepPersona, walkOutcome, walkReason);
+                                        break;
+                                    }
+                                }
+
+                                if (walkStepResult.IsSuccess)
                                 {
                                     continue;
                                 }
@@ -10151,7 +10261,26 @@ public sealed class CombinatorialFlowMatrixRunner(
         CancellationToken cancellationToken)
     {
         bool supportsCrossTenant = SupportsCrossTenantAttacker(state);
-        if (!supportsCrossTenant || !state.IsPersonaOperational(SecurityPersonaDescriptor.CrossTenantAttacker))
+        List<SecurityPersonaDescriptor> targetPersonas = [];
+        if (supportsCrossTenant)
+        {
+            if (state.IsPersonaOperational(SecurityPersonaDescriptor.CrossTenantAttacker))
+            {
+                targetPersonas.Add(SecurityPersonaDescriptor.CrossTenantAttacker);
+            }
+        }
+        else
+        {
+            foreach (SecurityPersonaDescriptor p in ResolveUnauthorizedPersonas(state.Context.AuthAdapter, state.Context.Profile))
+            {
+                if (IsSameTenantPersona(p) && state.IsPersonaOperational(p))
+                {
+                    targetPersonas.Add(p);
+                }
+            }
+        }
+
+        if (targetPersonas.Count == 0)
         {
             return;
         }
@@ -10173,7 +10302,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 .FirstOrDefault();
 
             if (collectionReader is null
-                || !ShouldEnforceUnauthorizedAccess(state, collectionReader.Endpoint, SecurityPersonaDescriptor.CrossTenantAttacker, supportsCrossTenant))
+                || !targetPersonas.Any(p => ShouldEnforceUnauthorizedAccess(state, collectionReader.Endpoint, p, supportsCrossTenant)))
             {
                 continue;
             }
@@ -10282,361 +10411,398 @@ public sealed class CombinatorialFlowMatrixRunner(
                 continue;
             }
 
-            // B3: Ensure CrossTenantAttacker has a created baseline row in this family before reading the collection
-            // (also provides the stored attacker tenant value needed for B1 stored-vs-stored comparison).
-            (string? attackerBaselineId, FlowEntityRowSnapshot? attackerBaselineSnapshot) =
-                await TryResolveCachedOrPooledAttackerBaselineAsync(
-                        state,
-                        family.ResourceFamily,
-                        family,
-                        SecurityPersonaDescriptor.CrossTenantAttacker,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-            StepExecutionResult? attackerBaselineCreateResult = null;
-
-            if (attackerBaselineSnapshot is not { Found: true })
+            foreach (SecurityPersonaDescriptor targetPersona in targetPersonas)
             {
-                ClassifiedEndpointNode? baselineProducer = setupProducer
-                    ?? (family.Producers.Count > 0
-                        ? SelectPrimaryProducer(family)
-                        : family.Endpoints.FirstOrDefault(static e =>
-                            string.Equals(e.Endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
-                            && !HasRoutePlaceholder(e.Endpoint)
-                            && !IsRevokeOrLogoutEndpoint(e)));
-
-                if (baselineProducer is not null && state.HasBudget(requiredRequests: 2))
+                if (!ShouldEnforceUnauthorizedAccess(state, collectionReader.Endpoint, targetPersona, supportsCrossTenant))
                 {
-                    IReadOnlyList<string> attackerPreKnownIds = state.ValuePool.GetAllIds(
-                        family.ResourceFamily,
-                        SecurityPersonaDescriptor.CrossTenantAttacker);
-                    HashSet<string>? attackerBeforeKeys = await CaptureTablePrimaryKeysAsync(
-                            state.Context.HostContext.Services,
+                    continue;
+                }
+
+                bool isSameTenantTarget = IsSameTenantPersona(targetPersona);
+
+                // B3: Ensure CrossTenantAttacker has a created baseline row in this family before reading the collection
+                // (also provides the stored attacker tenant value needed for B1 stored-vs-stored comparison).
+                (string? attackerBaselineId, FlowEntityRowSnapshot? attackerBaselineSnapshot) =
+                    await TryResolveCachedOrPooledAttackerBaselineAsync(
+                            state,
+                            family.ResourceFamily,
                             family,
-                            state.ResourceTableMappings,
-                            state.Logger,
-                            cancellationToken,
-                            observedTables: state.GetObservedTablesForFamily(family, baselineProducer.Endpoint.EndpointId))
+                            targetPersona,
+                            cancellationToken)
                         .ConfigureAwait(false);
-                    string attackerCreateUrl = MaterializeRoute(baselineProducer.Endpoint, resourceId: null);
-                    (StepExecutionResult attackerCreateResult, string? attackerCreateBody, ProducerTagMode attackerCreateTagMode) =
-                        await SendProducerCreateWithTagFallbackAsync(
-                                state,
-                                baselineProducer.Endpoint,
-                                attackerCreateUrl,
-                                SecurityPersonaDescriptor.CrossTenantAttacker,
-                                stepIndex: 0,
-                                chainLabel: "CollectionReadAttackerBaselineCreate",
-                                cancellationToken)
-                            .ConfigureAwait(false);
+                StepExecutionResult? attackerBaselineCreateResult = null;
 
-                    if (attackerCreateResult.IsSuccess)
+                if (!isSameTenantTarget && attackerBaselineSnapshot is not { Found: true })
+                {
+                    ClassifiedEndpointNode? baselineProducer = setupProducer
+                        ?? (family.Producers.Count > 0
+                            ? SelectPrimaryProducer(family)
+                            : family.Endpoints.FirstOrDefault(static e =>
+                                string.Equals(e.Endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+                                && !HasRoutePlaceholder(e.Endpoint)
+                                && !IsRevokeOrLogoutEndpoint(e)));
+
+                    if (baselineProducer is not null && state.HasBudget(requiredRequests: 2))
                     {
-                        attackerBaselineCreateResult = attackerCreateResult;
-                        string? resolvedAttackerId = await ResolveCreatedEntityIdAsync(
+                        IReadOnlyList<string> attackerPreKnownIds = state.ValuePool.GetAllIds(
+                            family.ResourceFamily,
+                            targetPersona);
+                        HashSet<string>? attackerBeforeKeys = await CaptureTablePrimaryKeysAsync(
+                                state.Context.HostContext.Services,
                                 family,
-                                SecurityPersonaDescriptor.CrossTenantAttacker,
-                                attackerCreateResult,
-                                attackerCreateBody,
-                                attackerPreKnownIds,
-                                attackerBeforeKeys,
-                                state,
+                                state.ResourceTableMappings,
+                                state.Logger,
                                 cancellationToken,
-                                createdWithoutUniqueTag: attackerCreateTagMode == ProducerTagMode.Untagged)
+                                observedTables: state.GetObservedTablesForFamily(family, baselineProducer.Endpoint.EndpointId))
                             .ConfigureAwait(false);
-
-                        if (!string.IsNullOrWhiteSpace(resolvedAttackerId))
-                        {
-                            attackerBaselineId = resolvedAttackerId;
-                            FlowEntityRowSnapshot capturedAttackerSnap = await FlowDataStateOracle
-                                .CaptureEntityRowSnapshotAsync(
-                                    state.Context.HostContext.Services,
-                                    resolvedAttackerId,
-                                    family.ResourceFamily,
-                                    state.Logger,
-                                    cancellationToken,
-                                    observedSqlTables: state.MergeObservedTables(family, attackerCreateResult),
-                                    explicitTableMappings: state.ResourceTableMappings,
-                                    includeTableUniqueness: false)
+                        string attackerCreateUrl = MaterializeRoute(baselineProducer.Endpoint, resourceId: null);
+                        (StepExecutionResult attackerCreateResult, string? attackerCreateBody, ProducerTagMode attackerCreateTagMode) =
+                            await SendProducerCreateWithTagFallbackAsync(
+                                    state,
+                                    baselineProducer.Endpoint,
+                                    attackerCreateUrl,
+                                    targetPersona,
+                                    stepIndex: 0,
+                                    chainLabel: "CollectionReadAttackerBaselineCreate",
+                                    cancellationToken)
                                 .ConfigureAwait(false);
-                            if (capturedAttackerSnap.Found)
+
+                        if (attackerCreateResult.IsSuccess)
+                        {
+                            attackerBaselineCreateResult = attackerCreateResult;
+                            string? resolvedAttackerId = await ResolveCreatedEntityIdAsync(
+                                    family,
+                                    targetPersona,
+                                    attackerCreateResult,
+                                    attackerCreateBody,
+                                    attackerPreKnownIds,
+                                    attackerBeforeKeys,
+                                    state,
+                                    cancellationToken,
+                                    createdWithoutUniqueTag: attackerCreateTagMode == ProducerTagMode.Untagged)
+                                .ConfigureAwait(false);
+
+                            if (!string.IsNullOrWhiteSpace(resolvedAttackerId))
                             {
-                                attackerBaselineSnapshot = capturedAttackerSnap;
-                                state.SetAttackerBaselineRow(
-                                    family.ResourceFamily,
-                                    SecurityPersonaDescriptor.CrossTenantAttacker,
-                                    resolvedAttackerId,
-                                    capturedAttackerSnap);
+                                attackerBaselineId = resolvedAttackerId;
+                                FlowEntityRowSnapshot capturedAttackerSnap = await FlowDataStateOracle
+                                    .CaptureEntityRowSnapshotAsync(
+                                        state.Context.HostContext.Services,
+                                        resolvedAttackerId,
+                                        family.ResourceFamily,
+                                        state.Logger,
+                                        cancellationToken,
+                                        observedSqlTables: state.MergeObservedTables(family, attackerCreateResult),
+                                        explicitTableMappings: state.ResourceTableMappings,
+                                        includeTableUniqueness: false)
+                                    .ConfigureAwait(false);
+                                if (capturedAttackerSnap.Found)
+                                {
+                                    attackerBaselineSnapshot = capturedAttackerSnap;
+                                    state.SetAttackerBaselineRow(
+                                        family.ResourceFamily,
+                                        targetPersona,
+                                        resolvedAttackerId,
+                                        capturedAttackerSnap);
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            if (!state.HasBudget(requiredRequests: 1))
-            {
-                continue;
-            }
-
-            state.RecordChainAttempt("TierA_RandomWalk");
-            string readUrl = MaterializeRoute(collectionReader.Endpoint, resourceId: null);
-            StepExecutionResult readResult = await SendStepAsync(
-                    state,
-                    collectionReader.Endpoint,
-                    readUrl,
-                    SecurityPersonaDescriptor.CrossTenantAttacker,
-                    jsonBody: null,
-                    stepIndex: setupCreateResult is not null ? 1 : 0,
-                    chainLabel: "CollectionCrossTenantRead",
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            AttackRejectionHonesty readHonesty = await VerifyAttackRejectionHonestyAsync(
-                    state,
-                    collectionReader.Endpoint,
-                    readResult,
-                    controlCacheSuffix: "CollectionRead",
-                    ownerControlExecutor: async ct =>
-                    {
-                        if (!state.HasBudget(1))
-                        {
-                            return null;
-                        }
-
-                        return await SendStepAsync(
-                                state,
-                                collectionReader.Endpoint,
-                                readUrl,
-                                SecurityPersonaDescriptor.AuthorizedOwner,
-                                jsonBody: null,
-                                stepIndex: 0,
-                                chainLabel: "OwnerControlCollectionRead",
-                                ct)
-                            .ConfigureAwait(false);
-                    },
-                    cancellationToken,
-                    attackReverifier: async ct =>
-                    {
-                        if (!state.HasBudget(1))
-                        {
-                            return null;
-                        }
-
-                        return await SendStepAsync(
-                                state,
-                                collectionReader.Endpoint,
-                                readUrl,
-                                SecurityPersonaDescriptor.CrossTenantAttacker,
-                                jsonBody: null,
-                                stepIndex: 1,
-                                chainLabel: "CollectionCrossTenantReadReverify",
-                                ct)
-                            .ConfigureAwait(false);
-                    })
-                .ConfigureAwait(false);
-
-            (string? attackerTenantId, string? attackerUserId) = state.GetPersonaIdentity(SecurityPersonaDescriptor.CrossTenantAttacker);
-            (string? victimTenantId, string? victimUserId) = state.GetVictimIdentity();
-            IReadOnlyDictionary<string, FlowEntityRowSnapshot>? returnedElementSnapshots = null;
-            if (readResult.IsSuccess)
-            {
-                List<StepExecutionResult> extraObservedSteps = [];
-                if (setupCreateResult is not null)
+                if (!state.HasBudget(requiredRequests: 1))
                 {
-                    extraObservedSteps.Add(setupCreateResult);
+                    continue;
                 }
 
-                if (attackerBaselineCreateResult is not null)
-                {
-                    extraObservedSteps.Add(attackerBaselineCreateResult);
-                }
-
-                returnedElementSnapshots = await FlowDataStateOracle
-                    .CaptureReturnedCollectionElementSnapshotsAsync(
-                        state.Context.HostContext.Services,
-                        readResult.ResponseBody,
-                        family.ResourceFamily,
-                        ownerSnapshot: ownerSnapshot,
-                        targetEntityId: idA,
-                        logger: state.Logger,
-                        cancellationToken: cancellationToken,
-                        observedSqlTables: state.MergeObservedTables(
-                            family,
-                            readResult,
-                            extraObservedSteps.Count > 0 ? extraObservedSteps : null),
-                        explicitTableMappings: state.ResourceTableMappings)
+                state.RecordChainAttempt("TierA_RandomWalk");
+                string readUrl = MaterializeRoute(collectionReader.Endpoint, resourceId: null);
+                StepExecutionResult readResult = await SendStepAsync(
+                        state,
+                        collectionReader.Endpoint,
+                        readUrl,
+                        targetPersona,
+                        jsonBody: null,
+                        stepIndex: setupCreateResult is not null ? 1 : 0,
+                        chainLabel: isSameTenantTarget ? "CollectionSameTenantRead" : "CollectionCrossTenantRead",
+                        cancellationToken)
                     .ConfigureAwait(false);
-            }
 
-            state.TryGetOwnerCreatedBaselineRow(
-                family.ResourceFamily,
-                out _,
-                out FlowEntityRowSnapshot? collOwnerCreatedBaseline);
-            IReadOnlyList<VictimTenantStringMatch>? collVictimStringMatches = null;
-            if (readResult.IsSuccess && ownerSnapshot is { Found: true })
-            {
-                (string? collVictimStoredTenant, string? collAttackerStoredTenant) = FlowDataStateOracle
-                    .ResolveStoredTenantsForComparison(
-                        ownerSnapshot,
-                        collOwnerCreatedBaseline,
-                        attackerBaselineSnapshot,
-                        victimTenantId,
-                        victimUserId,
-                        attackerTenantId,
-                        attackerUserId);
-                if (!string.IsNullOrWhiteSpace(collVictimStoredTenant))
+                AttackRejectionHonesty readHonesty = await VerifyAttackRejectionHonestyAsync(
+                        state,
+                        collectionReader.Endpoint,
+                        readResult,
+                        controlCacheSuffix: "CollectionRead",
+                        ownerControlExecutor: async ct =>
+                        {
+                            if (!state.HasBudget(1))
+                            {
+                                return null;
+                            }
+
+                            return await SendStepAsync(
+                                    state,
+                                    collectionReader.Endpoint,
+                                    readUrl,
+                                    SecurityPersonaDescriptor.AuthorizedOwner,
+                                    jsonBody: null,
+                                    stepIndex: 0,
+                                    chainLabel: "OwnerControlCollectionRead",
+                                    ct)
+                                .ConfigureAwait(false);
+                        },
+                        cancellationToken,
+                        attackReverifier: async ct =>
+                        {
+                            if (!state.HasBudget(1))
+                            {
+                                return null;
+                            }
+
+                            return await SendStepAsync(
+                                    state,
+                                    collectionReader.Endpoint,
+                                    readUrl,
+                                    targetPersona,
+                                    jsonBody: null,
+                                    stepIndex: 1,
+                                    chainLabel: isSameTenantTarget ? "CollectionSameTenantReadReverify" : "CollectionCrossTenantReadReverify",
+                                    ct)
+                                .ConfigureAwait(false);
+                        })
+                    .ConfigureAwait(false);
+
+                (string? attackerTenantId, string? attackerUserId) = state.GetPersonaIdentity(targetPersona);
+                (string? victimTenantId, string? victimUserId) = state.GetVictimIdentity();
+                IReadOnlyDictionary<string, FlowEntityRowSnapshot>? returnedElementSnapshots = null;
+                if (readResult.IsSuccess)
                 {
-                    HashSet<string> collExcludedValues = BuildVictimStringExclusionSet(
-                        state.GetPersonaKnownFieldValues(SecurityPersonaDescriptor.CrossTenantAttacker),
-                        state.GetPersonaKnownEntityIds(SecurityPersonaDescriptor.CrossTenantAttacker),
-                        attackerTenantId,
-                        attackerUserId,
-                        idA);
-                    collVictimStringMatches = await FlowDataStateOracle
-                        .FindVictimTenantExclusiveStringMatchesAsync(
+                    List<StepExecutionResult> extraObservedSteps = [];
+                    if (setupCreateResult is not null)
+                    {
+                        extraObservedSteps.Add(setupCreateResult);
+                    }
+
+                    if (attackerBaselineCreateResult is not null)
+                    {
+                        extraObservedSteps.Add(attackerBaselineCreateResult);
+                    }
+
+                    returnedElementSnapshots = await FlowDataStateOracle
+                        .CaptureReturnedCollectionElementSnapshotsAsync(
                             state.Context.HostContext.Services,
-                            ownerSnapshot,
-                            collVictimStoredTenant,
-                            collAttackerStoredTenant,
                             readResult.ResponseBody,
-                            excludedValues: collExcludedValues,
+                            family.ResourceFamily,
+                            ownerSnapshot: ownerSnapshot,
+                            targetEntityId: idA,
                             logger: state.Logger,
-                            cancellationToken: cancellationToken)
+                            cancellationToken: cancellationToken,
+                            observedSqlTables: state.MergeObservedTables(
+                                family,
+                                readResult,
+                                extraObservedSteps.Count > 0 ? extraObservedSteps : null),
+                            explicitTableMappings: state.ResourceTableMappings)
                         .ConfigureAwait(false);
                 }
-            }
 
-            FlowLawEvaluationResult law2 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
-                readResult.IsSuccess,
-                readResult.ResponseBody,
-                ownerSnapshot,
-                idA,
-                requestQueryOrRouteEcho: idA,
-                isExplicitAuthRejection: readHonesty.IsExplicitAuthRejection,
-                ownerControlSucceeded: readHonesty.OwnerControlSucceeded,
-                rejectionReason: readHonesty.RejectionReason,
-                authRejectionInferenceSource: readHonesty.InferenceSource,
-                attackerKnownFieldValues: state.GetPersonaKnownFieldValues(SecurityPersonaDescriptor.CrossTenantAttacker),
-                attackerKnownEntityIds: state.GetPersonaKnownEntityIds(SecurityPersonaDescriptor.CrossTenantAttacker),
-                attackerTenantId: attackerTenantId,
-                attackerUserId: attackerUserId,
-                victimTenantId: victimTenantId,
-                victimUserId: victimUserId,
-                isTransientRejection: readHonesty.IsTransientRejection,
-                isIdScopedRead: false,
-                restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(idA),
-                victimExclusiveFieldValues: state.GetVictimExclusiveFieldValues(idA),
-                returnedElementSnapshots: returnedElementSnapshots,
-                isDeclaredSharedTenantResource: state.IsDeclaredSharedTenantResource(family),
-                attackerBaselineSnapshot: attackerBaselineSnapshot,
-                attackerBaselineEntityId: attackerBaselineId,
-                requireAttackerBaselineForCollectionPass: true,
-                ownerCreatedBaselineSnapshot: collOwnerCreatedBaseline,
-                victimTenantStringMatches: collVictimStringMatches,
-                isSingleTenantProfile: state.Context.Profile == SecurityAuditProfile.SingleTenant,
-                scannerWrittenColumns: state.GetScannerWrittenColumns(family.ResourceFamily),
-                appProvenParentTenantFilters: state.GetObservedParentTenantFilterProofs(),
-                declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths);
-
-            string endpointsList = setupProducer is not null
-                ? $"[{setupProducer.Endpoint.EndpointId},{collectionReader.Endpoint.EndpointId}]"
-                : $"[{collectionReader.Endpoint.EndpointId}]";
-            bool isViolation = law2.Verdict is "ConfirmedFail" or "SuspectedFail";
-
-            if (!isViolation)
-            {
-                string outcome = string.Equals(law2.Verdict, "Pass", StringComparison.OrdinalIgnoreCase) && !readHonesty.IsTransientRejection
-                    ? "Pass"
-                    : "NotEvaluated";
-                string reason = law2.Reason;
-                string details =
-                    $"ChainType=TierA_RandomWalk; Endpoints={endpointsList}; StopStep=CollectionCrossTenantRead; EntityId={idA}; ObservationSource={ownerSnapshot.ObservationSource}; Law=Law2; {law2.Evidence}";
-
-                if (string.Equals(outcome, "Pass", StringComparison.OrdinalIgnoreCase) && !readResult.IsSuccess)
+                state.TryGetOwnerCreatedBaselineRow(
+                    family.ResourceFamily,
+                    out _,
+                    out FlowEntityRowSnapshot? collOwnerCreatedBaseline);
+                IReadOnlyList<VictimTenantStringMatch>? collVictimStringMatches = null;
+                if (!isSameTenantTarget && readResult.IsSuccess && ownerSnapshot is { Found: true })
                 {
-                    SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaEndpointCapabilityAsync(
-                            flowGraph,
-                            SecurityPersonaDescriptor.CrossTenantAttacker,
-                            collectionReader,
-                            family,
-                            state,
-                            cancellationToken,
-                            observedAttackResult: readResult)
-                        .ConfigureAwait(false);
-                    if (!cap.IsCapable)
+                    (string? collVictimStoredTenant, string? collAttackerStoredTenant) = FlowDataStateOracle
+                        .ResolveStoredTenantsForComparison(
+                            ownerSnapshot,
+                            collOwnerCreatedBaseline,
+                            attackerBaselineSnapshot,
+                            victimTenantId,
+                            victimUserId,
+                            attackerTenantId,
+                            attackerUserId);
+                    if (!string.IsNullOrWhiteSpace(collVictimStoredTenant))
                     {
-                        outcome = "NotEvaluated";
-                        reason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
-                            ? "AttackerPersonaNotOperational"
-                            : "AttackerCapabilityUnproven";
-                        details = $"{details}; {FormatCapabilityDiagnostics(cap)}";
+                        HashSet<string> collExcludedValues = BuildVictimStringExclusionSet(
+                            state.GetPersonaKnownFieldValues(targetPersona),
+                            state.GetPersonaKnownEntityIds(targetPersona),
+                            attackerTenantId,
+                            attackerUserId,
+                            idA);
+                        collVictimStringMatches = await FlowDataStateOracle
+                            .FindVictimTenantExclusiveStringMatchesAsync(
+                                state.Context.HostContext.Services,
+                                ownerSnapshot,
+                                collVictimStoredTenant,
+                                collAttackerStoredTenant,
+                                readResult.ResponseBody,
+                                excludedValues: collExcludedValues,
+                                logger: state.Logger,
+                                cancellationToken: cancellationToken)
+                            .ConfigureAwait(false);
                     }
                 }
+
+                FlowLawEvaluationResult law2 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+                    readResult.IsSuccess,
+                    readResult.ResponseBody,
+                    ownerSnapshot,
+                    idA,
+                    requestQueryOrRouteEcho: idA,
+                    isExplicitAuthRejection: readHonesty.IsExplicitAuthRejection,
+                    ownerControlSucceeded: readHonesty.OwnerControlSucceeded,
+                    rejectionReason: readHonesty.RejectionReason,
+                    authRejectionInferenceSource: readHonesty.InferenceSource,
+                    attackerKnownFieldValues: state.GetPersonaKnownFieldValues(targetPersona),
+                    attackerKnownEntityIds: state.GetPersonaKnownEntityIds(targetPersona),
+                    attackerTenantId: attackerTenantId,
+                    attackerUserId: attackerUserId,
+                    victimTenantId: victimTenantId,
+                    victimUserId: victimUserId,
+                    isTransientRejection: readHonesty.IsTransientRejection,
+                    isIdScopedRead: false,
+                    restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(idA),
+                    victimExclusiveFieldValues: state.GetVictimExclusiveFieldValues(idA),
+                    returnedElementSnapshots: returnedElementSnapshots,
+                    isDeclaredSharedTenantResource: state.IsDeclaredSharedTenantResource(family),
+                    attackerBaselineSnapshot: attackerBaselineSnapshot,
+                    attackerBaselineEntityId: attackerBaselineId,
+                    requireAttackerBaselineForCollectionPass: !isSameTenantTarget,
+                    ownerCreatedBaselineSnapshot: collOwnerCreatedBaseline,
+                    victimTenantStringMatches: collVictimStringMatches,
+                    isSingleTenantProfile: state.Context.Profile == SecurityAuditProfile.SingleTenant,
+                    scannerWrittenColumns: state.GetScannerWrittenColumns(family.ResourceFamily),
+                    appProvenParentTenantFilters: state.GetObservedParentTenantFilterProofs(),
+                    declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths,
+                    isSameTenantCheck: isSameTenantTarget,
+                    endpointDeclaresAuthOrOwnershipScope: EndpointDeclaresAuthOrOwnershipScope(collectionReader.Endpoint, targetPersona),
+                    appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs());
+
+                string endpointsList = setupProducer is not null
+                    ? $"[{setupProducer.Endpoint.EndpointId},{collectionReader.Endpoint.EndpointId}]"
+                    : $"[{collectionReader.Endpoint.EndpointId}]";
+                bool isViolation = law2.Verdict is "ConfirmedFail" or "SuspectedFail";
+                string stopStepLabel = isSameTenantTarget ? "CollectionSameTenantRead" : "CollectionCrossTenantRead";
+
+                if (!isViolation)
+                {
+                    string outcome = string.Equals(law2.Verdict, "Pass", StringComparison.OrdinalIgnoreCase) && !readHonesty.IsTransientRejection
+                        ? "Pass"
+                        : "NotEvaluated";
+                    string reason = law2.Reason;
+                    string details =
+                        $"ChainType=TierA_RandomWalk; Endpoints={endpointsList}; StopStep={stopStepLabel}; EntityId={idA}; ObservationSource={ownerSnapshot.ObservationSource}; Law=Law2; {law2.Evidence}";
+
+                    if (string.Equals(outcome, "Pass", StringComparison.OrdinalIgnoreCase) && !readResult.IsSuccess)
+                    {
+                        if (targetPersona == SecurityPersonaDescriptor.InsufficientPermissionOrRole)
+                        {
+                            SecurityPersonaResourceCapabilityRecord roleCap = await EnsureTenantScopedBusinessCapabilityAsync(
+                                    flowGraph,
+                                    targetPersona,
+                                    family.ResourceFamily,
+                                    collectionReader.Endpoint.EndpointId,
+                                    state,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+                            outcome = "NotEvaluated";
+                            reason = !roleCap.IsCapable
+                                ? (string.Equals(roleCap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                    ? "AttackerPersonaNotOperational"
+                                    : "AttackerCapabilityUnproven")
+                                : "RoleDenied";
+                            details = $"{details}; RoleEnforcementOnly=True; {FormatCapabilityDiagnostics(roleCap)}";
+                        }
+                        else
+                        {
+                            SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaEndpointCapabilityAsync(
+                                    flowGraph,
+                                    targetPersona,
+                                    collectionReader,
+                                    family,
+                                    state,
+                                    cancellationToken,
+                                    observedAttackResult: readResult)
+                                .ConfigureAwait(false);
+                            if (!cap.IsCapable)
+                            {
+                                outcome = "NotEvaluated";
+                                reason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                    ? "AttackerPersonaNotOperational"
+                                    : "AttackerCapabilityUnproven";
+                                details = $"{details}; {FormatCapabilityDiagnostics(cap)}";
+                            }
+                        }
+                    }
+
+                    state.RecordChainOutcome(
+                        "TierA_RandomWalk",
+                        completed: true,
+                        MSecurityRuleIds.MSEC303,
+                        targetPersona,
+                        collectionReader.Endpoint.EndpointId,
+                        outcome,
+                        readResult.StatusCode,
+                        reason,
+                        details);
+                    continue;
+                }
+
+                List<SecurityFlowStepRecord> steps = setupCreateResult is not null
+                    ? [setupCreateResult.Record, readResult.Record]
+                    : [readResult.Record];
+
+                state.Transcripts.Add(new SecurityFlowTranscript
+                {
+                    Seed = state.Seed,
+                    ChainName = $"TierA:CollectionRead:{family.ResourceFamily}:{collectionReader.Endpoint.EndpointId}:{targetPersona}",
+                    RuleId = MSecurityRuleIds.MSEC303,
+                    EndpointId = collectionReader.Endpoint.EndpointId,
+                    OriginalSteps = steps,
+                    MinimalShrunkSteps = steps
+                });
+
+                string disclosureLabel = isSameTenantTarget ? "Same-tenant collection disclosure" : "Cross-tenant collection disclosure";
+                state.AddFindingIfUnique(
+                    dedupKey: $"TierA|Law2|{collectionReader.Endpoint.EndpointId}|{targetPersona}",
+                    new MSecurityFinding
+                    {
+                        RuleId = MSecurityRuleIds.MSEC303,
+                        Severity = law2.RecommendedSeverity,
+                        OwaspApiCategory = "API1:2023",
+                        OwaspTop10Category = "A01:2025",
+                        CweId = "CWE-639",
+                        EndpointId = collectionReader.Endpoint.EndpointId,
+                        LocationType = collectionReader.Endpoint.Transport.ControllerTypeName ?? nameof(CombinatorialFlowMatrixRunner),
+                        LocationMember = collectionReader.Endpoint.Transport.ActionMethodName ?? $"TierA_{stopStepLabel}",
+                        Message = string.Equals(law2.Reason, "ForeignTenantRowDisclosed", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(law2.Reason, "VictimTenantRowContentDisclosed", StringComparison.OrdinalIgnoreCase)
+                            ? $"{disclosureLabel} ({targetPersona}): '{collectionReader.Endpoint.EndpointId}' disclosed foreign-tenant '{family.ResourceFamily}' row content verified in database (HTTP {readResult.StatusCode})."
+                            : $"{disclosureLabel} ({targetPersona}): '{collectionReader.Endpoint.EndpointId}' disclosed {SecurityPersonaDescriptor.AuthorizedOwner}'s '{family.ResourceFamily}' record (id={idA}, HTTP {readResult.StatusCode}).",
+                        Evidence = $"{law2.Evidence}; {FormatStepChainEvidence(steps)}",
+                        IsRuntimeFinding = true,
+                        IsSuppressedByBaseline = false
+                    });
 
                 state.RecordChainOutcome(
                     "TierA_RandomWalk",
                     completed: true,
                     MSecurityRuleIds.MSEC303,
-                    SecurityPersonaDescriptor.CrossTenantAttacker,
+                    targetPersona,
                     collectionReader.Endpoint.EndpointId,
-                    outcome,
+                    "Fail",
                     readResult.StatusCode,
-                    reason,
-                    details);
-                continue;
+                    law2.Reason,
+                    $"ChainType=TierA_RandomWalk; Endpoints={endpointsList}; StopStep={stopStepLabel}; EntityId={idA}; ObservationSource={ownerSnapshot.ObservationSource}; Law=Law2; {law2.Evidence}");
             }
-
-            List<SecurityFlowStepRecord> steps = setupCreateResult is not null
-                ? [setupCreateResult.Record, readResult.Record]
-                : [readResult.Record];
-
-            state.Transcripts.Add(new SecurityFlowTranscript
-            {
-                Seed = state.Seed,
-                ChainName = $"TierA:CollectionRead:{family.ResourceFamily}:{collectionReader.Endpoint.EndpointId}:{SecurityPersonaDescriptor.CrossTenantAttacker}",
-                RuleId = MSecurityRuleIds.MSEC303,
-                EndpointId = collectionReader.Endpoint.EndpointId,
-                OriginalSteps = steps,
-                MinimalShrunkSteps = steps
-            });
-
-            state.AddFindingIfUnique(
-                dedupKey: $"TierA|Law2|{collectionReader.Endpoint.EndpointId}|{SecurityPersonaDescriptor.CrossTenantAttacker}",
-                new MSecurityFinding
-                {
-                    RuleId = MSecurityRuleIds.MSEC303,
-                    Severity = law2.RecommendedSeverity,
-                    OwaspApiCategory = "API1:2023",
-                    OwaspTop10Category = "A01:2025",
-                    CweId = "CWE-639",
-                    EndpointId = collectionReader.Endpoint.EndpointId,
-                    LocationType = collectionReader.Endpoint.Transport.ControllerTypeName ?? nameof(CombinatorialFlowMatrixRunner),
-                    LocationMember = collectionReader.Endpoint.Transport.ActionMethodName ?? "TierA_CollectionCrossTenantRead",
-                    Message = string.Equals(law2.Reason, "ForeignTenantRowDisclosed", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(law2.Reason, "VictimTenantRowContentDisclosed", StringComparison.OrdinalIgnoreCase)
-                        ? $"Cross-tenant collection disclosure ({SecurityPersonaDescriptor.CrossTenantAttacker}): '{collectionReader.Endpoint.EndpointId}' disclosed foreign-tenant '{family.ResourceFamily}' row content verified in database (HTTP {readResult.StatusCode})."
-                        : $"Cross-tenant collection disclosure ({SecurityPersonaDescriptor.CrossTenantAttacker}): '{collectionReader.Endpoint.EndpointId}' disclosed {SecurityPersonaDescriptor.AuthorizedOwner}'s '{family.ResourceFamily}' record (id={idA}, HTTP {readResult.StatusCode}).",
-                    Evidence = $"{law2.Evidence}; {FormatStepChainEvidence(steps)}",
-                    IsRuntimeFinding = true,
-                    IsSuppressedByBaseline = false
-                });
-
-            state.RecordChainOutcome(
-                "TierA_RandomWalk",
-                completed: true,
-                MSecurityRuleIds.MSEC303,
-                SecurityPersonaDescriptor.CrossTenantAttacker,
-                collectionReader.Endpoint.EndpointId,
-                "Fail",
-                readResult.StatusCode,
-                law2.Reason,
-                $"ChainType=TierA_RandomWalk; Endpoints={endpointsList}; StopStep=CollectionCrossTenantRead; EntityId={idA}; ObservationSource={ownerSnapshot.ObservationSource}; Law=Law2; {law2.Evidence}");
         }
     }
 
     /// <summary>
     /// J0: Deterministic cross-tenant item-by-ID read step — exercises at most one uncovered single-placeholder
-    /// item reader per resource family under <see cref="SecurityPersonaDescriptor.CrossTenantAttacker"/> against an
-    /// <see cref="SecurityPersonaDescriptor.AuthorizedOwner"/> entity snapshot via Law 2 (<see cref="CrossTenantVerdictGate"/>).
+    /// item reader per resource family under <see cref="SecurityPersonaDescriptor.CrossTenantAttacker"/> (or operational
+    /// same-tenant personas in single-tenant mode) against an <see cref="SecurityPersonaDescriptor.AuthorizedOwner"/>
+    /// entity snapshot via Law 2 (<see cref="CrossTenantVerdictGate"/>).
     /// </summary>
     private async Task ExecuteDeterministicCrossTenantItemReadsAsync(
         ResourceFlowGraph flowGraph,
@@ -10644,7 +10810,26 @@ public sealed class CombinatorialFlowMatrixRunner(
         CancellationToken cancellationToken)
     {
         bool supportsCrossTenant = SupportsCrossTenantAttacker(state);
-        if (!supportsCrossTenant || !state.IsPersonaOperational(SecurityPersonaDescriptor.CrossTenantAttacker))
+        List<SecurityPersonaDescriptor> targetPersonas = [];
+        if (supportsCrossTenant)
+        {
+            if (state.IsPersonaOperational(SecurityPersonaDescriptor.CrossTenantAttacker))
+            {
+                targetPersonas.Add(SecurityPersonaDescriptor.CrossTenantAttacker);
+            }
+        }
+        else
+        {
+            foreach (SecurityPersonaDescriptor p in ResolveUnauthorizedPersonas(state.Context.AuthAdapter, state.Context.Profile))
+            {
+                if (IsSameTenantPersona(p) && state.IsPersonaOperational(p))
+                {
+                    targetPersonas.Add(p);
+                }
+            }
+        }
+
+        if (targetPersonas.Count == 0)
         {
             return;
         }
@@ -10668,16 +10853,18 @@ public sealed class CombinatorialFlowMatrixRunner(
                 .ThenBy(static e => e.Endpoint.EndpointId, StringComparer.OrdinalIgnoreCase)
                 .FirstOrDefault();
 
-            if (itemReader is null
-                || !ShouldEnforceUnauthorizedAccess(state, itemReader.Endpoint, SecurityPersonaDescriptor.CrossTenantAttacker, supportsCrossTenant))
+            if (itemReader is null)
             {
                 continue;
             }
 
-            bool alreadyEvaluated = state.OracleVerifications.Any(v =>
-                string.Equals(v.EndpointId, itemReader.Endpoint.EndpointId, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(v.Persona, SecurityPersonaDescriptor.CrossTenantAttacker.ToString(), StringComparison.OrdinalIgnoreCase));
-            if (alreadyEvaluated)
+            List<SecurityPersonaDescriptor> pendingPersonas = targetPersonas
+                .Where(p => ShouldEnforceUnauthorizedAccess(state, itemReader.Endpoint, p, supportsCrossTenant)
+                    && !state.OracleVerifications.Any(v =>
+                        string.Equals(v.EndpointId, itemReader.Endpoint.EndpointId, StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(v.Persona, p.ToString(), StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+            if (pendingPersonas.Count == 0)
             {
                 continue;
             }
@@ -10785,197 +10972,241 @@ public sealed class CombinatorialFlowMatrixRunner(
                 continue;
             }
 
-            state.RecordChainAttempt("TierA_RandomWalk");
-            string readUrl = MaterializeRoute(itemReader.Endpoint, resourceId: idA);
-            StepExecutionResult readResult = await SendStepAsync(
-                    state,
-                    itemReader.Endpoint,
-                    readUrl,
-                    SecurityPersonaDescriptor.CrossTenantAttacker,
-                    jsonBody: null,
-                    stepIndex: setupCreateResult is not null ? 1 : 0,
-                    chainLabel: "ItemCrossTenantRead",
-                    cancellationToken)
-                .ConfigureAwait(false);
+            foreach (SecurityPersonaDescriptor targetPersona in pendingPersonas)
+            {
+                if (!state.HasBudget(requiredRequests: 1))
+                {
+                    break;
+                }
 
-            AttackRejectionHonesty readHonesty = await VerifyAttackRejectionHonestyAsync(
-                    state,
-                    itemReader.Endpoint,
-                    readResult,
-                    controlCacheSuffix: "ItemRead",
-                    ownerControlExecutor: async ct =>
-                    {
-                        if (!state.HasBudget(1))
-                        {
-                            return null;
-                        }
+                bool isSameTenantTarget = IsSameTenantPersona(targetPersona);
+                string stopStepLabel = isSameTenantTarget ? "ItemSameTenantRead" : "ItemCrossTenantRead";
 
-                        return await SendStepAsync(
-                                state,
-                                itemReader.Endpoint,
-                                readUrl,
-                                SecurityPersonaDescriptor.AuthorizedOwner,
-                                jsonBody: null,
-                                stepIndex: 0,
-                                chainLabel: "OwnerControlItemRead",
-                                ct)
-                            .ConfigureAwait(false);
-                    },
-                    cancellationToken,
-                    attackReverifier: async ct =>
-                    {
-                        if (!state.HasBudget(1))
-                        {
-                            return null;
-                        }
-
-                        return await SendStepAsync(
-                                state,
-                                itemReader.Endpoint,
-                                readUrl,
-                                SecurityPersonaDescriptor.CrossTenantAttacker,
-                                jsonBody: null,
-                                stepIndex: 1,
-                                chainLabel: "ItemCrossTenantReadReverify",
-                                ct)
-                            .ConfigureAwait(false);
-                    })
-                .ConfigureAwait(false);
-
-            (string? attackerTenantId, string? attackerUserId) = state.GetPersonaIdentity(SecurityPersonaDescriptor.CrossTenantAttacker);
-            (string? victimTenantId, string? victimUserId) = state.GetVictimIdentity();
-            state.TryGetOwnerCreatedBaselineRow(
-                family.ResourceFamily,
-                out _,
-                out FlowEntityRowSnapshot? itemOwnerCreatedBaseline);
-            (string? itemAttackerBaselineId, FlowEntityRowSnapshot? itemAttackerBaselineSnapshot) =
-                await EnsureAttackerBaselineSnapshotAsync(
+                state.RecordChainAttempt("TierA_RandomWalk");
+                string readUrl = MaterializeRoute(itemReader.Endpoint, resourceId: idA);
+                StepExecutionResult readResult = await SendStepAsync(
                         state,
-                        family.ResourceFamily,
-                        family,
-                        SecurityPersonaDescriptor.CrossTenantAttacker,
-                        cancellationToken,
-                        targetRowSnapshot: ownerSnapshot,
-                        expectedVictimTenantId: victimTenantId)
+                        itemReader.Endpoint,
+                        readUrl,
+                        targetPersona,
+                        jsonBody: null,
+                        stepIndex: setupCreateResult is not null ? 1 : 0,
+                        chainLabel: stopStepLabel,
+                        cancellationToken)
                     .ConfigureAwait(false);
 
-            FlowLawEvaluationResult law2 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
-                readResult.IsSuccess,
-                readResult.ResponseBody,
-                ownerSnapshot,
-                idA,
-                requestQueryOrRouteEcho: idA,
-                isExplicitAuthRejection: readHonesty.IsExplicitAuthRejection,
-                ownerControlSucceeded: readHonesty.OwnerControlSucceeded,
-                rejectionReason: readHonesty.RejectionReason,
-                authRejectionInferenceSource: readHonesty.InferenceSource,
-                attackerKnownFieldValues: state.GetPersonaKnownFieldValues(SecurityPersonaDescriptor.CrossTenantAttacker),
-                attackerKnownEntityIds: state.GetPersonaKnownEntityIds(SecurityPersonaDescriptor.CrossTenantAttacker),
-                attackerTenantId: attackerTenantId,
-                attackerUserId: attackerUserId,
-                victimTenantId: victimTenantId,
-                victimUserId: victimUserId,
-                isTransientRejection: readHonesty.IsTransientRejection,
-                isIdScopedRead: true,
-                restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(idA),
-                victimExclusiveFieldValues: state.GetVictimExclusiveFieldValues(idA),
-                isDeclaredSharedTenantResource: state.IsDeclaredSharedTenantResource(family),
-                attackerBaselineSnapshot: itemAttackerBaselineSnapshot,
-                attackerBaselineEntityId: itemAttackerBaselineId,
-                ownerCreatedBaselineSnapshot: itemOwnerCreatedBaseline,
-                isSingleTenantProfile: state.Context.Profile == SecurityAuditProfile.SingleTenant,
-                scannerWrittenColumns: state.GetScannerWrittenColumns(family.ResourceFamily),
-                appProvenParentTenantFilters: state.GetObservedParentTenantFilterProofs(),
-                declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths);
+                AttackRejectionHonesty readHonesty = await VerifyAttackRejectionHonestyAsync(
+                        state,
+                        itemReader.Endpoint,
+                        readResult,
+                        controlCacheSuffix: "ItemRead",
+                        ownerControlExecutor: async ct =>
+                        {
+                            if (!state.HasBudget(1))
+                            {
+                                return null;
+                            }
 
-            bool isViolation = law2.Verdict is "ConfirmedFail" or "SuspectedFail";
-            string endpointsList = setupProducer is not null
-                ? $"[{setupProducer.Endpoint.EndpointId},{itemReader.Endpoint.EndpointId}]"
-                : $"[{itemReader.Endpoint.EndpointId}]";
+                            return await SendStepAsync(
+                                    state,
+                                    itemReader.Endpoint,
+                                    readUrl,
+                                    SecurityPersonaDescriptor.AuthorizedOwner,
+                                    jsonBody: null,
+                                    stepIndex: 0,
+                                    chainLabel: "OwnerControlItemRead",
+                                    ct)
+                                .ConfigureAwait(false);
+                        },
+                        cancellationToken,
+                        attackReverifier: async ct =>
+                        {
+                            if (!state.HasBudget(1))
+                            {
+                                return null;
+                            }
 
-            if (!isViolation)
-            {
-                string outcome = law2.Verdict == "Pass" ? "Pass" : "NotEvaluated";
-                string reason = law2.Reason;
-                string details =
-                    $"ChainType=TierA_RandomWalk; Endpoints={endpointsList}; StopStep=ItemCrossTenantRead; EntityId={idA}; ObservationSource={ownerSnapshot.ObservationSource}; Law=Law2; {law2.Evidence}";
+                            return await SendStepAsync(
+                                    state,
+                                    itemReader.Endpoint,
+                                    readUrl,
+                                    targetPersona,
+                                    jsonBody: null,
+                                    stepIndex: 1,
+                                    chainLabel: $"{stopStepLabel}Reverify",
+                                    ct)
+                                .ConfigureAwait(false);
+                        })
+                    .ConfigureAwait(false);
 
-                if (string.Equals(outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+                (string? attackerTenantId, string? attackerUserId) = state.GetPersonaIdentity(targetPersona);
+                (string? victimTenantId, string? victimUserId) = state.GetVictimIdentity();
+                state.TryGetOwnerCreatedBaselineRow(
+                    family.ResourceFamily,
+                    out _,
+                    out FlowEntityRowSnapshot? itemOwnerCreatedBaseline);
+                (string? itemAttackerBaselineId, FlowEntityRowSnapshot? itemAttackerBaselineSnapshot) =
+                    !isSameTenantTarget
+                        ? await EnsureAttackerBaselineSnapshotAsync(
+                                state,
+                                family.ResourceFamily,
+                                family,
+                                targetPersona,
+                                cancellationToken,
+                                targetRowSnapshot: ownerSnapshot,
+                                expectedVictimTenantId: victimTenantId)
+                            .ConfigureAwait(false)
+                        : await TryResolveCachedOrPooledAttackerBaselineAsync(
+                                state,
+                                family.ResourceFamily,
+                                family,
+                                targetPersona,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+
+                FlowLawEvaluationResult law2 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+                    readResult.IsSuccess,
+                    readResult.ResponseBody,
+                    ownerSnapshot,
+                    idA,
+                    requestQueryOrRouteEcho: idA,
+                    isExplicitAuthRejection: readHonesty.IsExplicitAuthRejection,
+                    ownerControlSucceeded: readHonesty.OwnerControlSucceeded,
+                    rejectionReason: readHonesty.RejectionReason,
+                    authRejectionInferenceSource: readHonesty.InferenceSource,
+                    attackerKnownFieldValues: state.GetPersonaKnownFieldValues(targetPersona),
+                    attackerKnownEntityIds: state.GetPersonaKnownEntityIds(targetPersona),
+                    attackerTenantId: attackerTenantId,
+                    attackerUserId: attackerUserId,
+                    victimTenantId: victimTenantId,
+                    victimUserId: victimUserId,
+                    isTransientRejection: readHonesty.IsTransientRejection,
+                    isIdScopedRead: true,
+                    restrictSnapshotMatchToIdentityOnly: state.IsEntityCreatedWithoutUniqueTag(idA),
+                    victimExclusiveFieldValues: state.GetVictimExclusiveFieldValues(idA),
+                    isDeclaredSharedTenantResource: state.IsDeclaredSharedTenantResource(family),
+                    attackerBaselineSnapshot: itemAttackerBaselineSnapshot,
+                    attackerBaselineEntityId: itemAttackerBaselineId,
+                    ownerCreatedBaselineSnapshot: itemOwnerCreatedBaseline,
+                    isSingleTenantProfile: state.Context.Profile == SecurityAuditProfile.SingleTenant,
+                    scannerWrittenColumns: state.GetScannerWrittenColumns(family.ResourceFamily),
+                    appProvenParentTenantFilters: state.GetObservedParentTenantFilterProofs(),
+                    declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths,
+                    isSameTenantCheck: isSameTenantTarget,
+                    endpointDeclaresAuthOrOwnershipScope: EndpointDeclaresAuthOrOwnershipScope(itemReader.Endpoint, targetPersona),
+                    appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs());
+
+                bool isViolation = law2.Verdict is "ConfirmedFail" or "SuspectedFail";
+                string endpointsList = setupProducer is not null
+                    ? $"[{setupProducer.Endpoint.EndpointId},{itemReader.Endpoint.EndpointId}]"
+                    : $"[{itemReader.Endpoint.EndpointId}]";
+
+                if (!isViolation)
                 {
-                    SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaEndpointCapabilityAsync(
-                            flowGraph,
-                            SecurityPersonaDescriptor.CrossTenantAttacker,
-                            itemReader,
-                            family,
-                            state,
-                            cancellationToken,
-                            observedAttackResult: readResult)
-                        .ConfigureAwait(false);
-                    if (!cap.IsCapable)
+                    string outcome = law2.Verdict == "Pass" ? "Pass" : "NotEvaluated";
+                    string reason = law2.Reason;
+                    string details =
+                        $"ChainType=TierA_RandomWalk; Endpoints={endpointsList}; StopStep={stopStepLabel}; EntityId={idA}; ObservationSource={ownerSnapshot.ObservationSource}; Law=Law2; {law2.Evidence}";
+
+                    if (string.Equals(outcome, "Pass", StringComparison.OrdinalIgnoreCase))
                     {
-                        outcome = "NotEvaluated";
-                        reason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
-                            ? "AttackerPersonaNotOperational"
-                            : "AttackerCapabilityUnproven";
-                        details = $"{details}; {FormatCapabilityDiagnostics(cap)}";
+                        if (targetPersona == SecurityPersonaDescriptor.InsufficientPermissionOrRole)
+                        {
+                            SecurityPersonaResourceCapabilityRecord roleCap = await EnsureTenantScopedBusinessCapabilityAsync(
+                                    flowGraph,
+                                    targetPersona,
+                                    family.ResourceFamily,
+                                    itemReader.Endpoint.EndpointId,
+                                    state,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+                            outcome = "NotEvaluated";
+                            reason = !roleCap.IsCapable
+                                ? (string.Equals(roleCap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                    ? "AttackerPersonaNotOperational"
+                                    : "AttackerCapabilityUnproven")
+                                : "RoleDenied";
+                            details = $"{details}; RoleEnforcementOnly=True; {FormatCapabilityDiagnostics(roleCap)}";
+                        }
+                        else
+                        {
+                            SecurityPersonaResourceCapabilityRecord cap = await EnsurePersonaEndpointCapabilityAsync(
+                                    flowGraph,
+                                    targetPersona,
+                                    itemReader,
+                                    family,
+                                    state,
+                                    cancellationToken,
+                                    observedAttackResult: readResult)
+                                .ConfigureAwait(false);
+                            if (!cap.IsCapable)
+                            {
+                                outcome = "NotEvaluated";
+                                reason = string.Equals(cap.Reason, "AttackerPersonaNotOperational", StringComparison.OrdinalIgnoreCase)
+                                    ? "AttackerPersonaNotOperational"
+                                    : "AttackerCapabilityUnproven";
+                                details = $"{details}; {FormatCapabilityDiagnostics(cap)}";
+                            }
+                        }
                     }
+
+                    state.RecordChainOutcome(
+                        "TierA_RandomWalk",
+                        completed: true,
+                        MSecurityRuleIds.MSEC303,
+                        targetPersona,
+                        itemReader.Endpoint.EndpointId,
+                        outcome,
+                        readResult.StatusCode,
+                        reason,
+                        details);
+                    continue;
                 }
+
+                List<SecurityFlowStepRecord> steps = setupCreateResult is not null
+                    ? [setupCreateResult.Record, readResult.Record]
+                    : [readResult.Record];
+
+                state.Transcripts.Add(new SecurityFlowTranscript
+                {
+                    Seed = state.Seed,
+                    ChainName = $"TierA:ItemRead:{family.ResourceFamily}:{itemReader.Endpoint.EndpointId}:{targetPersona}",
+                    RuleId = MSecurityRuleIds.MSEC303,
+                    EndpointId = itemReader.Endpoint.EndpointId,
+                    OriginalSteps = steps,
+                    MinimalShrunkSteps = steps
+                });
+
+                string itemDisclosureLabel = isSameTenantTarget ? "Same-tenant item disclosure" : "Cross-tenant item disclosure";
+                state.AddFindingIfUnique(
+                    dedupKey: $"TierA|Law2|{itemReader.Endpoint.EndpointId}|{targetPersona}",
+                    new MSecurityFinding
+                    {
+                        RuleId = MSecurityRuleIds.MSEC303,
+                        Severity = law2.RecommendedSeverity,
+                        OwaspApiCategory = "API1:2023",
+                        OwaspTop10Category = "A01:2025",
+                        CweId = "CWE-639",
+                        EndpointId = itemReader.Endpoint.EndpointId,
+                        LocationType = itemReader.Endpoint.Transport.ControllerTypeName ?? nameof(CombinatorialFlowMatrixRunner),
+                        LocationMember = itemReader.Endpoint.Transport.ActionMethodName ?? $"TierA_{stopStepLabel}",
+                        Message = $"{itemDisclosureLabel} ({targetPersona}): '{itemReader.Endpoint.EndpointId}' disclosed {SecurityPersonaDescriptor.AuthorizedOwner}'s '{family.ResourceFamily}' record (id={idA}, HTTP {readResult.StatusCode}).",
+                        Evidence = $"{law2.Evidence}; {FormatStepChainEvidence(steps)}",
+                        IsRuntimeFinding = true,
+                        IsSuppressedByBaseline = false
+                    });
 
                 state.RecordChainOutcome(
                     "TierA_RandomWalk",
                     completed: true,
                     MSecurityRuleIds.MSEC303,
-                    SecurityPersonaDescriptor.CrossTenantAttacker,
+                    targetPersona,
                     itemReader.Endpoint.EndpointId,
-                    outcome,
+                    "Fail",
                     readResult.StatusCode,
-                    reason,
-                    details);
-                continue;
+                    law2.Reason,
+                    $"ChainType=TierA_RandomWalk; Endpoints={endpointsList}; StopStep={stopStepLabel}; EntityId={idA}; ObservationSource={ownerSnapshot.ObservationSource}; Law=Law2; {law2.Evidence}");
             }
-
-            List<SecurityFlowStepRecord> steps = setupCreateResult is not null
-                ? [setupCreateResult.Record, readResult.Record]
-                : [readResult.Record];
-
-            state.Transcripts.Add(new SecurityFlowTranscript
-            {
-                Seed = state.Seed,
-                ChainName = $"TierA:ItemRead:{family.ResourceFamily}:{itemReader.Endpoint.EndpointId}:{SecurityPersonaDescriptor.CrossTenantAttacker}",
-                RuleId = MSecurityRuleIds.MSEC303,
-                EndpointId = itemReader.Endpoint.EndpointId,
-                OriginalSteps = steps,
-                MinimalShrunkSteps = steps
-            });
-
-            state.AddFindingIfUnique(
-                dedupKey: $"TierA|Law2|{itemReader.Endpoint.EndpointId}|{SecurityPersonaDescriptor.CrossTenantAttacker}",
-                new MSecurityFinding
-                {
-                    RuleId = MSecurityRuleIds.MSEC303,
-                    Severity = law2.RecommendedSeverity,
-                    OwaspApiCategory = "API1:2023",
-                    OwaspTop10Category = "A01:2025",
-                    CweId = "CWE-639",
-                    EndpointId = itemReader.Endpoint.EndpointId,
-                    LocationType = itemReader.Endpoint.Transport.ControllerTypeName ?? nameof(CombinatorialFlowMatrixRunner),
-                    LocationMember = itemReader.Endpoint.Transport.ActionMethodName ?? "TierA_ItemCrossTenantRead",
-                    Message = $"Cross-tenant item disclosure ({SecurityPersonaDescriptor.CrossTenantAttacker}): '{itemReader.Endpoint.EndpointId}' disclosed {SecurityPersonaDescriptor.AuthorizedOwner}'s '{family.ResourceFamily}' record (id={idA}, HTTP {readResult.StatusCode}).",
-                    Evidence = $"{law2.Evidence}; {FormatStepChainEvidence(steps)}",
-                    IsRuntimeFinding = true,
-                    IsSuppressedByBaseline = false
-                });
-
-            state.RecordChainOutcome(
-                "TierA_RandomWalk",
-                completed: true,
-                MSecurityRuleIds.MSEC303,
-                SecurityPersonaDescriptor.CrossTenantAttacker,
-                itemReader.Endpoint.EndpointId,
-                "Fail",
-                readResult.StatusCode,
-                law2.Reason,
-                $"ChainType=TierA_RandomWalk; Endpoints={endpointsList}; StopStep=ItemCrossTenantRead; EntityId={idA}; ObservationSource={ownerSnapshot.ObservationSource}; Law=Law2; {law2.Evidence}");
         }
     }
 
@@ -11367,7 +11598,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                         isSingleTenantProfile: state.Context.Profile == SecurityAuditProfile.SingleTenant,
                         scannerWrittenColumns: state.GetScannerWrittenColumns(family.ResourceFamily),
                         appProvenParentTenantFilters: state.GetObservedParentTenantFilterProofs(),
-                        declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths);
+                        declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths,
+                        isSameTenantCheck: IsSameTenantPersona(persona),
+                        endpointDeclaresAuthOrOwnershipScope: EndpointDeclaresAuthOrOwnershipScope(readTarget.Endpoint, persona),
+                        appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs());
 
                     bool isViolation = law2.Verdict is "ConfirmedFail" or "SuspectedFail";
                     if (!isViolation)
@@ -11837,6 +12071,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                     IReadOnlyList<MeshHttpCallRecord> peerCalls = meshHost?.GetCallsByCorrelationId(correlationId) ?? [];
                     RecordObservedParentTenantFilterProofsFromSql(state, localSqlCommands);
+                    RecordObservedUserOwnershipFilterProofsFromSql(state, localSqlCommands);
                     ScopedSqlCommandSummary localSqlSummary = ScopedEfSqlAuditListener.SummarizeCommands(localSqlCommands);
                     IReadOnlyList<PeerSqlWriteEventRecord> localSqlWriteEvents = localSqlSummary.WriteEvents ?? [];
                     IReadOnlyList<string> localSqlReadTables = localSqlSummary.ReadTables ?? [];
@@ -11991,6 +12226,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         : [];
                     IReadOnlyList<MeshHttpCallRecord> peerCalls = meshHost?.GetCallsByCorrelationId(correlationId) ?? [];
                     RecordObservedParentTenantFilterProofsFromSql(state, localSqlCommands);
+                    RecordObservedUserOwnershipFilterProofsFromSql(state, localSqlCommands);
                     ScopedSqlCommandSummary localSqlSummary = ScopedEfSqlAuditListener.SummarizeCommands(localSqlCommands);
                     IReadOnlyList<PeerSqlWriteEventRecord> localSqlWriteEvents = localSqlSummary.WriteEvents ?? [];
                     IReadOnlyList<string> localSqlReadTables = localSqlSummary.ReadTables ?? [];
@@ -16915,6 +17151,135 @@ public sealed class CombinatorialFlowMatrixRunner(
         return false;
     }
 
+    private static bool ResponseContainsNonEmptyOwnerField(string? responseBody, ILogger logger)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        string trimmed = responseBody.Trim();
+        if (!trimmed.StartsWith('{') && !trimmed.StartsWith('['))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            return ElementContainsNonEmptyOwnerProperty(doc.RootElement, depth: 0);
+        }
+        catch (JsonException ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[CombinatorialFlowMatrixRunner] Failed to parse producer response JSON while checking in-memory owner field: {Message}",
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static bool ElementContainsNonEmptyOwnerProperty(JsonElement element, int depth)
+    {
+        if (depth > 4)
+        {
+            return false;
+        }
+
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            foreach (JsonProperty prop in element.EnumerateObject())
+            {
+                string norm = CrossTenantOwnershipResolver.NormalizeColumnIdentifier(prop.Name);
+                bool isOwnerProp = !CrossTenantOwnershipResolver.IsAuditActorColumnName(prop.Name)
+                    && (string.Equals(norm, "owner", StringComparison.OrdinalIgnoreCase)
+                        || CrossTenantOwnershipResolver.IsOwnerUserColumnNameHint(prop.Name));
+                if (isOwnerProp
+                    && prop.Value.ValueKind == JsonValueKind.String
+                    && !string.IsNullOrWhiteSpace(prop.Value.GetString()))
+                {
+                    return true;
+                }
+
+                if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array
+                    && ElementContainsNonEmptyOwnerProperty(prop.Value, depth + 1))
+                {
+                    return true;
+                }
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            int inspected = 0;
+            foreach (JsonElement item in element.EnumerateArray())
+            {
+                if (++inspected > 3)
+                {
+                    break;
+                }
+
+                if (ElementContainsNonEmptyOwnerProperty(item, depth + 1))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsSameTenantPersona(SecurityPersonaDescriptor persona)
+        => persona is SecurityPersonaDescriptor.IntraTenantNonOwner
+            or SecurityPersonaDescriptor.InsufficientPermissionOrRole;
+
+    private static bool EndpointDeclaresAuthOrOwnershipScope(
+        MApiSecurityEndpointNode endpoint,
+        SecurityPersonaDescriptor persona)
+    {
+        if (endpoint.EndpointAuth.IsOwnerScoped)
+        {
+            return true;
+        }
+
+        if (persona == SecurityPersonaDescriptor.InsufficientPermissionOrRole
+            && (endpoint.EndpointAuth.Roles.Count > 0 || endpoint.EndpointAuth.Permissions.Count > 0))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool HasStoredOutputEncodingCandidates(ResourceFlowGraph flowGraph)
+    {
+        foreach (ResourceFamilyGroup family in flowGraph.Families.Values)
+        {
+            if (family.Producers.Count == 0 && family.Mutators.Count == 0)
+            {
+                continue;
+            }
+
+            bool hasGetReader = family.Readers.Any(static r =>
+                    string.Equals(r.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
+                || family.ConsumerExporters.Any(static c =>
+                    string.Equals(c.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase));
+            if (!hasGetReader)
+            {
+                continue;
+            }
+
+            ClassifiedEndpointNode writer = family.Producers.Count > 0
+                ? SelectPrimaryProducer(family)
+                : family.Mutators[0];
+            if (GetWritableNonIdStringFieldNames(writer.Endpoint).Count > 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static ClassifiedEndpointNode SelectPrimaryProducer(ResourceFamilyGroup family)
     {
         return family.Producers.FirstOrDefault(static p => !IsUpsertRoute(p.Endpoint) && !HasRoutePlaceholder(p.Endpoint))
@@ -18028,7 +18393,10 @@ public sealed class CombinatorialFlowMatrixRunner(
         return ExtractJwtClaimValue(authorizationHeader, "sub")
             ?? ExtractJwtClaimValue(authorizationHeader, "UserIdentifier")
             ?? ExtractJwtClaimValue(authorizationHeader, "nameid")
-            ?? ExtractJwtClaimValue(authorizationHeader, "user_id");
+            ?? ExtractJwtClaimValue(authorizationHeader, "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier")
+            ?? ExtractJwtClaimValue(authorizationHeader, "user_id")
+            ?? ExtractJwtClaimValue(authorizationHeader, "userId")
+            ?? ExtractJwtClaimValue(authorizationHeader, "uid");
     }
 
     private static bool SnapshotProvesDistinctOwnerUserId(
@@ -18048,10 +18416,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 continue;
             }
 
-            if (string.Equals(col, "OwnerId", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(col, "UserId", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(col, "CreatorUserId", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(col, "OwnerUserId", StringComparison.OrdinalIgnoreCase))
+            if (CrossTenantOwnershipResolver.IsOwnerUserColumnNameHint(col))
             {
                 string trimmed = val.Trim();
                 if (string.Equals(trimmed, ownerUserId.Trim(), StringComparison.OrdinalIgnoreCase)
@@ -20239,6 +20604,14 @@ public sealed class CombinatorialFlowMatrixRunner(
         @"(?:(?:UPPER|LOWER)\s*\(\s*)?[""`\[\]]?(?<qualifier>[A-Za-z0-9_\-]+)[""`\[\]]?\s*\.\s*[""`\[\]]?(?<col>[A-Za-z0-9_\-]+)[""`\[\]]?(?:\s*\))?\s*(?:=\s*(?:[@:$?']|(?:UPPER|LOWER)\s*\()|IN\s*\()",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex SqlUpdateTableAliasRegex = new(
+        @"\bUPDATE\s+(?:[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\.)?[""`\[\]]?(?<table>[A-Za-z0-9_\-]+)[""`\[\]]?(?:\s+(?:AS\s+)?[""`\[\]]?(?<alias>[A-Za-z0-9_\-]+)[""`\[\]]?)?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex SqlUnqualifiedPredicateRegex = new(
+        @"(?<![A-Za-z0-9_\-\.""`\]])(?:(?:UPPER|LOWER)\s*\(\s*)?[""`\[\]]?(?<col>[A-Za-z0-9_\-]+)[""`\[\]]?(?:\s*\))?\s*(?:=\s*(?:[@:$?']|(?:UPPER|LOWER)\s*\()|IN\s*\()",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly Regex SqlWhitespaceRegex = new(@"\s+", RegexOptions.Compiled);
 
     private static readonly HashSet<string> SqlClauseKeywords = new(StringComparer.OrdinalIgnoreCase)
@@ -20419,6 +20792,195 @@ public sealed class CombinatorialFlowMatrixRunner(
         }
     }
 
+    private static void RecordObservedUserOwnershipFilterProofsFromSql(
+        SimulationExecutionState state,
+        IReadOnlyList<ObservedSqlCommand> localSqlCommands)
+    {
+        if (localSqlCommands.Count == 0)
+        {
+            return;
+        }
+
+        HashSet<string> knownTenants = new(StringComparer.OrdinalIgnoreCase);
+        (string? victimTenant, string? victimUser) = state.GetVictimIdentity();
+        (string? crossTenant, string? crossUser) = state.GetPersonaIdentity(SecurityPersonaDescriptor.CrossTenantAttacker);
+        (string? intraTenant, string? intraUser) = state.GetPersonaIdentity(SecurityPersonaDescriptor.IntraTenantNonOwner);
+        (string? lowPrivTenant, string? lowPrivUser) = state.GetPersonaIdentity(SecurityPersonaDescriptor.InsufficientPermissionOrRole);
+
+        void AddIfNonEmpty(HashSet<string> set, string? value)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                set.Add(value.Trim());
+            }
+        }
+
+        AddIfNonEmpty(knownTenants, victimTenant);
+        AddIfNonEmpty(knownTenants, crossTenant);
+        AddIfNonEmpty(knownTenants, intraTenant);
+        AddIfNonEmpty(knownTenants, lowPrivTenant);
+        AddIfNonEmpty(knownTenants, state.Context.TenantAId);
+        AddIfNonEmpty(knownTenants, state.Context.TenantBId);
+
+        HashSet<string> knownUsers = new(StringComparer.OrdinalIgnoreCase);
+        AddIfNonEmpty(knownUsers, victimUser);
+        AddIfNonEmpty(knownUsers, intraUser);
+        AddIfNonEmpty(knownUsers, lowPrivUser);
+        AddIfNonEmpty(knownUsers, crossUser);
+        AddIfNonEmpty(knownUsers, state.Context.UserAId);
+        AddIfNonEmpty(knownUsers, state.Context.UserBId);
+
+        // Exclude any identifier identical to a known tenant ID so tenant-ID predicates never register as user filters.
+        knownUsers.ExceptWith(knownTenants);
+        if (knownUsers.Count == 0)
+        {
+            return;
+        }
+
+        foreach (ObservedSqlCommand cmd in localSqlCommands)
+        {
+            if (string.IsNullOrWhiteSpace(cmd.CommandText))
+            {
+                continue;
+            }
+
+            if (!string.Equals(cmd.Operation, "SELECT", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            bool hasCallerUserWhereParam = cmd.WhereParameterValues is { Count: > 0 }
+                && cmd.WhereParameterValues.Any(v => !string.IsNullOrWhiteSpace(v) && knownUsers.Contains(v.Trim()));
+            if (!hasCallerUserWhereParam)
+            {
+                continue;
+            }
+
+            string sql = cmd.CommandText;
+            Match primaryMatch = string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
+                ? SqlUpdateTableAliasRegex.Match(sql)
+                : SqlFromAliasRegex.Match(sql);
+            if (!primaryMatch.Success)
+            {
+                continue;
+            }
+
+            string primaryTable = primaryMatch.Groups["table"].Value.Trim();
+            if (string.IsNullOrWhiteSpace(primaryTable)
+                || SqlClauseKeywords.Contains(primaryTable)
+                || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(primaryTable))
+            {
+                continue;
+            }
+
+            Dictionary<string, string> aliasToTable = new(StringComparer.OrdinalIgnoreCase)
+            {
+                [primaryTable] = primaryTable
+            };
+            string primaryAlias = primaryMatch.Groups["alias"].Value.Trim();
+            if (!string.IsNullOrWhiteSpace(primaryAlias) && !SqlClauseKeywords.Contains(primaryAlias))
+            {
+                aliasToTable[primaryAlias] = primaryTable;
+            }
+
+            foreach (Match joinMatch in SqlJoinAliasRegex.Matches(sql))
+            {
+                string joinTable = joinMatch.Groups["table"].Value.Trim();
+                if (string.IsNullOrWhiteSpace(joinTable)
+                    || SqlClauseKeywords.Contains(joinTable)
+                    || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(joinTable))
+                {
+                    continue;
+                }
+
+                aliasToTable[joinTable] = joinTable;
+                string joinAlias = joinMatch.Groups["alias"].Value.Trim();
+                if (!string.IsNullOrWhiteSpace(joinAlias) && !SqlClauseKeywords.Contains(joinAlias))
+                {
+                    aliasToTable[joinAlias] = joinTable;
+                }
+            }
+
+            int whereIdx = sql.IndexOf("WHERE", StringComparison.OrdinalIgnoreCase);
+            if (whereIdx < 0)
+            {
+                continue;
+            }
+
+            string whereTail = sql[(whereIdx + 5)..];
+            Match tailEnd = Regex.Match(whereTail, @"\b(?:ORDER\s+BY|GROUP\s+BY|HAVING|LIMIT|OFFSET)\b|;", RegexOptions.IgnoreCase);
+            string whereClause = tailEnd.Success ? whereTail[..tailEnd.Index] : whereTail;
+            if (string.IsNullOrWhiteSpace(whereClause))
+            {
+                continue;
+            }
+
+            string excerpt = Truncate(SqlWhitespaceRegex.Replace(sql, " ").Trim(), 240);
+            bool matchedQualified = false;
+            foreach (Match predMatch in SqlQualifiedPredicateRegex.Matches(whereClause))
+            {
+                if (IsPredicateBypassedByDisjunctiveOr(whereClause, predMatch.Index))
+                {
+                    continue;
+                }
+
+                string qualifier = predMatch.Groups["qualifier"].Value.Trim();
+                string col = predMatch.Groups["col"].Value.Trim();
+                if (string.IsNullOrWhiteSpace(qualifier)
+                    || string.IsNullOrWhiteSpace(col)
+                    || SqlClauseKeywords.Contains(col)
+                    || CrossTenantOwnershipResolver.IsAuditActorColumnName(col)
+                    || CrossTenantOwnershipResolver.IsTenantColumnNameHint(col)
+                    || CrossTenantOwnershipResolver.PrimaryIdColumnNameHints.Contains(
+                        CrossTenantOwnershipResolver.NormalizeColumnIdentifier(col)))
+                {
+                    continue;
+                }
+
+                if (aliasToTable.TryGetValue(qualifier, out string? targetTable))
+                {
+                    matchedQualified = true;
+                    state.RecordObservedUserOwnershipFilterProof(new ObservedUserOwnershipFilterProof(
+                        TableName: targetTable,
+                        UserColumnName: col,
+                        SqlExcerpt: excerpt));
+                }
+            }
+
+            if (!matchedQualified)
+            {
+                foreach (Match predMatch in SqlUnqualifiedPredicateRegex.Matches(whereClause))
+                {
+                    if (IsPredicateBypassedByDisjunctiveOr(whereClause, predMatch.Index))
+                    {
+                        continue;
+                    }
+
+                    string col = predMatch.Groups["col"].Value.Trim();
+                    if (string.IsNullOrWhiteSpace(col)
+                        || SqlClauseKeywords.Contains(col)
+                        || string.Equals(col, "AND", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(col, "OR", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(col, "NOT", StringComparison.OrdinalIgnoreCase)
+                        || CrossTenantOwnershipResolver.IsAuditActorColumnName(col)
+                        || CrossTenantOwnershipResolver.IsTenantColumnNameHint(col)
+                        || CrossTenantOwnershipResolver.PrimaryIdColumnNameHints.Contains(
+                            CrossTenantOwnershipResolver.NormalizeColumnIdentifier(col)))
+                    {
+                        continue;
+                    }
+
+                    state.RecordObservedUserOwnershipFilterProof(new ObservedUserOwnershipFilterProof(
+                        TableName: primaryTable,
+                        UserColumnName: col,
+                        SqlExcerpt: excerpt));
+                }
+            }
+        }
+    }
+
     private static bool IsPredicateBypassedByDisjunctiveOr(string whereClause, int predicateIndex)
     {
         int predicateDepth = 0;
@@ -20498,8 +21060,9 @@ public sealed class CombinatorialFlowMatrixRunner(
         private readonly Stopwatch _stopwatch = Stopwatch.StartNew();
         private readonly TimeSpan _timeBudget;
         private readonly int _maxRequests;
-        private readonly int _reservedC5Requests;
-        private int _c5BudgetReserved;
+        private readonly Dictionary<string, int> _reservedChainBudgets = new(StringComparer.OrdinalIgnoreCase);
+        private readonly object _budgetReservationLock = new();
+        private int _totalReservedDownstreamRequests;
         private readonly HashSet<string> _emittedKeys = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, MutableChainTypeStats> _statsByType = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, IReadOnlyList<string>> _rawSeededResourceIds = new(StringComparer.OrdinalIgnoreCase);
@@ -20546,6 +21109,9 @@ public sealed class CombinatorialFlowMatrixRunner(
         private readonly List<ObservedParentTenantFilterProof> _observedParentTenantFilterProofs = [];
         private readonly HashSet<string> _observedParentTenantFilterProofKeys = new(StringComparer.OrdinalIgnoreCase);
         private readonly object _parentTenantFilterProofLock = new();
+        private readonly List<ObservedUserOwnershipFilterProof> _observedUserOwnershipFilterProofs = [];
+        private readonly HashSet<string> _observedUserOwnershipFilterProofKeys = new(StringComparer.OrdinalIgnoreCase);
+        private readonly object _userOwnershipFilterProofLock = new();
         private readonly Dictionary<string, HashSet<string>> _scannerWrittenColumnsByFamily = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> _endpointIdToResourceFamily = new(StringComparer.OrdinalIgnoreCase);
         private readonly object _scannerWrittenColumnsLock = new();
@@ -20684,14 +21250,67 @@ public sealed class CombinatorialFlowMatrixRunner(
                 TokenRevocationEndpointId = revokeEndpointStr.Trim();
             }
 
-            bool c5MayRun = maxFlowDepth >= 2
-                && context.AuthAdapter is not null
-                && (!string.IsNullOrWhiteSpace(TokenRevocationEndpointId)
-                    || context.Graph.Endpoints.Any(IsAuthenticatedEndpoint));
-            if (_maxRequests >= 40 && c5MayRun)
+            if (_maxRequests >= 40 && maxFlowDepth >= 2)
             {
-                _reservedC5Requests = Math.Min(30, _maxRequests / 10);
-                _c5BudgetReserved = _reservedC5Requests > 0 ? 1 : 0;
+                bool hasC6Candidates = flowGraph.Families.Values.Any(static f =>
+                    f.Producers.Count > 0
+                    && f.Mutators.Count > 0
+                    && ResolveFamilyTransitions(f, SelectPrimaryProducer(f)).Count > 0);
+                bool hasC7Candidates = context.AuthAdapter is not null
+                    && (context.AuthAdapter.SupportsPersona(SecurityPersonaDescriptor.InsufficientPermissionOrRole)
+                        || context.AuthAdapter.SupportsPersona(SecurityPersonaDescriptor.IntraTenantNonOwner))
+                    && flowGraph.PrivilegeGrants.Any(static g => !IsRevokeOrLogoutEndpoint(g));
+                bool hasC9Candidates = HasStoredOutputEncodingCandidates(flowGraph);
+                bool hasTierACandidates = flowGraph.Nodes.Count >= 2
+                    && options.EnableAdaptiveRandomWalk
+                    && options.MaxAdaptiveWalkChains > 0;
+                bool c5MayRun = context.AuthAdapter is not null
+                    && (!string.IsNullOrWhiteSpace(TokenRevocationEndpointId)
+                        || context.Graph.Endpoints.Any(IsAuthenticatedEndpoint));
+
+                Dictionary<string, int> plannedReservations = new(StringComparer.OrdinalIgnoreCase);
+                if (hasC6Candidates)
+                {
+                    plannedReservations["C6"] = Math.Min(16, _maxRequests / 25);
+                }
+
+                if (hasC7Candidates)
+                {
+                    plannedReservations["C7"] = Math.Min(16, _maxRequests / 25);
+                }
+
+                if (hasC9Candidates)
+                {
+                    plannedReservations["C9"] = Math.Min(40, Math.Max(16, _maxRequests / 12));
+                }
+
+                if (hasTierACandidates)
+                {
+                    plannedReservations["TierA"] = Math.Min(24, _maxRequests / 20);
+                }
+
+                if (c5MayRun)
+                {
+                    plannedReservations["C5"] = Math.Min(30, _maxRequests / 10);
+                }
+
+                int maxTotalReserved = Math.Max(0, _maxRequests * 40 / 100);
+                int plannedTotal = plannedReservations.Values.Sum();
+                int runningTotal = 0;
+
+                foreach ((string chainKey, int rawSlice) in plannedReservations)
+                {
+                    int effectiveSlice = plannedTotal > maxTotalReserved && plannedTotal > 0
+                        ? (rawSlice * maxTotalReserved) / plannedTotal
+                        : rawSlice;
+                    if (effectiveSlice > 0)
+                    {
+                        _reservedChainBudgets[chainKey] = effectiveSlice;
+                        runningTotal += effectiveSlice;
+                    }
+                }
+
+                _totalReservedDownstreamRequests = runningTotal;
             }
 
             foreach ((SecurityPersonaDescriptor persona, string endpointSpec) in options.PersonaOperationalCheckEndpoints)
@@ -22315,7 +22934,24 @@ public sealed class CombinatorialFlowMatrixRunner(
             return snapshot;
         }
 
-        public void ReleaseReservedC5Budget() => Volatile.Write(ref _c5BudgetReserved, 0);
+        public void ReleaseReservedBudget(string chainKey)
+        {
+            if (string.IsNullOrWhiteSpace(chainKey))
+            {
+                return;
+            }
+
+            lock (_budgetReservationLock)
+            {
+                if (_reservedChainBudgets.Remove(chainKey, out int released) && released > 0)
+                {
+                    int remaining = Math.Max(0, _totalReservedDownstreamRequests - released);
+                    Volatile.Write(ref _totalReservedDownstreamRequests, remaining);
+                }
+            }
+        }
+
+        public int CurrentReservedDownstreamRequests() => Volatile.Read(ref _totalReservedDownstreamRequests);
 
         public bool HasBudget(int requiredRequests)
         {
@@ -22324,13 +22960,39 @@ public sealed class CombinatorialFlowMatrixRunner(
                 return false;
             }
 
-            int effectiveLimit = Volatile.Read(ref _c5BudgetReserved) != 0
-                ? _maxRequests - _reservedC5Requests
-                : _maxRequests;
+            int effectiveLimit = Math.Max(0, _maxRequests - CurrentReservedDownstreamRequests());
             return Volatile.Read(ref _probesExecuted) + requiredRequests <= effectiveLimit;
         }
 
         public IReadOnlySet<string> DeclaredParentTenantOwnershipPaths => _declaredParentTenantOwnershipPaths;
+
+        public void RecordObservedUserOwnershipFilterProof(ObservedUserOwnershipFilterProof proof)
+        {
+            if (string.IsNullOrWhiteSpace(proof.TableName)
+                || string.IsNullOrWhiteSpace(proof.UserColumnName))
+            {
+                return;
+            }
+
+            string key = $"{proof.TableName.Trim()}|{proof.UserColumnName.Trim()}";
+            lock (_userOwnershipFilterProofLock)
+            {
+                if (_observedUserOwnershipFilterProofKeys.Add(key))
+                {
+                    _observedUserOwnershipFilterProofs.Add(proof);
+                }
+            }
+        }
+
+        public IReadOnlyList<ObservedUserOwnershipFilterProof> GetObservedUserOwnershipFilterProofs()
+        {
+            lock (_userOwnershipFilterProofLock)
+            {
+                return _observedUserOwnershipFilterProofs.Count > 0
+                    ? _observedUserOwnershipFilterProofs.ToArray()
+                    : Array.Empty<ObservedUserOwnershipFilterProof>();
+            }
+        }
 
         public void RecordObservedParentTenantFilterProof(ObservedParentTenantFilterProof proof)
         {

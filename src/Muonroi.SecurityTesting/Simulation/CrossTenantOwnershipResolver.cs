@@ -106,6 +106,17 @@ public sealed record ObservedParentTenantFilterProof(
     string SqlExcerpt);
 
 /// <summary>
+/// Captures runtime SQL proof that the application itself queries or filters a table by a caller user identifier column.
+/// </summary>
+/// <param name="TableName">Database table name observed in the SQL <c>FROM</c>/<c>UPDATE</c>/<c>DELETE</c> clause.</param>
+/// <param name="UserColumnName">Non-audit user column filtered against a caller user value in <c>WHERE</c>.</param>
+/// <param name="SqlExcerpt">Normalized, truncated excerpt of the observed application SQL query.</param>
+public sealed record ObservedUserOwnershipFilterProof(
+    string TableName,
+    string UserColumnName,
+    string SqlExcerpt);
+
+/// <summary>
 /// Result of resolving a single database row's tenant ownership via <see cref="CrossTenantOwnershipResolver"/>.
 /// </summary>
 /// <param name="Kind">Resolved ownership classification (<see cref="RowOwnershipKind.Tenant"/>, <see cref="RowOwnershipKind.Shared"/>, or <see cref="RowOwnershipKind.Unknown"/>).</param>
@@ -457,13 +468,15 @@ public static class CrossTenantOwnershipResolver
     /// <param name="tenantColumnName">Resolved tenant column name to exclude from user-column matching.</param>
     /// <param name="expectedUserValue">Optional expected user value for value-first column detection.</param>
     /// <param name="excludedTenantValue">Optional tenant value to avoid confusing with an owner-user column.</param>
+    /// <param name="scannerWrittenColumns">Optional set of column/property names written by the scanner (excluded from non-hint value matching).</param>
     /// <returns>The matched non-audit owner-user column name, or <see langword="null"/> if none found.</returns>
     public static string? ResolveDirectOwnerUserColumnName(
         FlowEntityRowSnapshot? snapshot,
         string? snapshotPkColumnName,
         string? tenantColumnName = null,
         string? expectedUserValue = null,
-        string? excludedTenantValue = null)
+        string? excludedTenantValue = null,
+        IReadOnlySet<string>? scannerWrittenColumns = null)
     {
         if (snapshot is not { Found: true } || snapshot.ColumnValues.Count == 0)
         {
@@ -473,6 +486,7 @@ public static class CrossTenantOwnershipResolver
         string? normalizedUser = string.IsNullOrWhiteSpace(expectedUserValue) ? null : expectedUserValue.Trim();
         string? normalizedTenant = string.IsNullOrWhiteSpace(excludedTenantValue) ? null : excludedTenantValue.Trim();
         string? trimmedKey = string.IsNullOrWhiteSpace(snapshot.KeyValue) ? null : snapshot.KeyValue.Trim();
+        HashSet<string>? excludedCols = MergeNormalizedColumnSet(scannerWrittenColumns, snapshot.ScannerWrittenColumns);
 
         if (!string.IsNullOrWhiteSpace(normalizedUser))
         {
@@ -502,6 +516,13 @@ public static class CrossTenantOwnershipResolver
                 }
 
                 bool isOwnerNamedColumn = IsOwnerUserColumnNameHint(colName);
+                if (!isOwnerNamedColumn
+                    && excludedCols is { Count: > 0 }
+                    && excludedCols.Contains(normalizedCol))
+                {
+                    continue;
+                }
+
                 if (!string.IsNullOrWhiteSpace(tenantColumnName)
                     && string.Equals(colName, tenantColumnName, StringComparison.OrdinalIgnoreCase)
                     && !isOwnerNamedColumn)
@@ -2006,7 +2027,7 @@ public static class CrossTenantOwnershipResolver
         return trimmed.Replace(" ", string.Empty, StringComparison.Ordinal);
     }
 
-    private static string NormalizeTableOrEntityName(string? name)
+    internal static string NormalizeTableOrEntityName(string? name)
     {
         if (string.IsNullOrWhiteSpace(name))
         {
