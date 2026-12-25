@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Muonroi.SecurityTesting.Enterprise.Iast;
 
 namespace Muonroi.SecurityTesting.Enterprise.Execution;
@@ -134,7 +135,83 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
         return seeded;
     }
 
-    private static bool ShouldAttemptSeed(IEntityType entityType)
+    /// <summary>
+    /// Seeds a single synthetic valid row into an empty EF Core entity table (for example a read-only reference/lookup
+    /// table with no POST creator API), supporting private primary-key constructors and EF Core MaxLength constraints.
+    /// </summary>
+    internal async Task<object?> TrySeedSingleEmptyEntityAsync(
+        DbContext db,
+        IEntityType entityType,
+        string tenantAId,
+        string userAId,
+        IReadOnlySet<string>? routeParameterHints,
+        CancellationToken cancellationToken)
+    {
+        MGuard.NotNull(db);
+        MGuard.NotNull(entityType);
+
+        if (!ShouldAttemptSeed(entityType, allowNonParameterlessConstructor: true))
+        {
+            return null;
+        }
+
+        Guid deterministicUserGuid = Guid.TryParse(userAId, out Guid parsedUser)
+            ? parsedUser
+            : CreateDeterministicGuid(userAId);
+
+        Dictionary<Type, object> existingPrincipalPks = [];
+        foreach (IForeignKey fk in entityType.GetForeignKeys())
+        {
+            if (fk.PrincipalEntityType == entityType || fk.Properties.Count != 1)
+            {
+                continue;
+            }
+
+            object? principalPk = TryReadExistingPrimaryKey(db, fk.PrincipalEntityType);
+            if (principalPk is not null)
+            {
+                existingPrincipalPks[fk.PrincipalEntityType.ClrType] = principalPk;
+            }
+            else if (fk.IsRequired)
+            {
+                return null;
+            }
+        }
+
+        object? entity = TryConstructMinimalEntity(
+            entityType,
+            tenantAId,
+            userAId,
+            deterministicUserGuid,
+            existingPrincipalPks,
+            routeParameterHints);
+        if (entity is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            db.Add(entity);
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            return entity;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            db.ChangeTracker.Clear();
+            _logger?.Debug(
+                "[AutoEntityDatabaseSeeder] Synthetic empty-table seed skipped for '{EntityType}': {Message}",
+                entityType.ClrType.Name,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private static bool ShouldAttemptSeed(IEntityType entityType, bool allowNonParameterlessConstructor = false)
     {
         Type clr = entityType.ClrType;
         if (clr.IsAbstract || clr.IsValueType || entityType.IsOwned())
@@ -159,6 +236,11 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
             {
                 return false;
             }
+        }
+
+        if (allowNonParameterlessConstructor)
+        {
+            return true;
         }
 
         return clr.GetConstructor(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, Type.EmptyTypes) is not null;
@@ -242,18 +324,50 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
         string tenantAId,
         string userAId,
         Guid userAGuid,
-        Dictionary<Type, object> seededPks)
+        Dictionary<Type, object> seededPks,
+        IReadOnlySet<string>? routeParameterHints = null)
     {
-        object? instance;
+        object? instance = null;
+        Type clr = entityType.ClrType;
+        IKey? pk = entityType.FindPrimaryKey();
+        IProperty? singlePkProp = pk is { Properties.Count: 1 } ? pk.Properties[0] : null;
+
         try
         {
-            instance = Activator.CreateInstance(entityType.ClrType, nonPublic: true);
+            ConstructorInfo? parameterlessCtor = clr.GetConstructor(
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                Type.EmptyTypes);
+            if (parameterlessCtor is not null)
+            {
+                instance = parameterlessCtor.Invoke(null);
+            }
+            else if (singlePkProp is not null)
+            {
+                Type pkType = Nullable.GetUnderlyingType(singlePkProp.ClrType) ?? singlePkProp.ClrType;
+                ConstructorInfo? pkCtor = clr.GetConstructor(
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                    [pkType]);
+                if (pkCtor is not null)
+                {
+                    object? pkArg = BuildSafePropertyValue(singlePkProp, pkType, clr.Name);
+                    if (pkArg is not null)
+                    {
+                        instance = pkCtor.Invoke([pkArg]);
+                    }
+                }
+            }
+
+            if (instance is null)
+            {
+                instance = RuntimeHelpers.GetUninitializedObject(clr);
+                InitializeNullCollectionFields(instance, clr);
+            }
         }
         catch (Exception ex)
         {
             _logger?.Debug(
                 "[AutoEntityDatabaseSeeder] Failed to instantiate '{EntityType}': {Message}",
-                entityType.ClrType.Name,
+                clr.Name,
                 ex.Message);
             return null;
         }
@@ -278,7 +392,6 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
             }
         }
 
-        IKey? pk = entityType.FindPrimaryKey();
         HashSet<string> pkNames = pk is not null
             ? new HashSet<string>(pk.Properties.Select(static p => p.Name), StringComparer.OrdinalIgnoreCase)
             : [];
@@ -329,8 +442,19 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
                 continue;
             }
 
-            // Only populate required/non-nullable properties (or Guid EntityId/Id).
-            bool shouldPopulate = !prop.IsNullable || pkNames.Contains(propName) || propName.Equals("EntityId", StringComparison.OrdinalIgnoreCase);
+            // Populate required/non-nullable properties, PKs, EntityId, AND nullable natural-key/indexed short strings
+            // referenced by GET route parameters (e.g. {listKey}, {code}, {vesCd}) so lookup endpoints resolve cleanly.
+            bool isRouteMatchedOrIndexedLookupString = targetType == typeof(string)
+                && (prop.IsIndex()
+                    || prop.IsUniqueIndex()
+                    || (routeParameterHints is not null && routeParameterHints.Contains(propName))
+                    || propName.EndsWith("Code", StringComparison.OrdinalIgnoreCase)
+                    || propName.EndsWith("Key", StringComparison.OrdinalIgnoreCase)
+                    || propName.EndsWith("Cd", StringComparison.OrdinalIgnoreCase));
+            bool shouldPopulate = !prop.IsNullable
+                || pkNames.Contains(propName)
+                || propName.Equals("EntityId", StringComparison.OrdinalIgnoreCase)
+                || isRouteMatchedOrIndexedLookupString;
             if (!shouldPopulate)
             {
                 continue;
@@ -350,6 +474,39 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
         }
 
         return instance;
+    }
+
+    private void InitializeNullCollectionFields(object instance, Type clr)
+    {
+        for (Type? current = clr; current is not null && current != typeof(object); current = current.BaseType)
+        {
+            foreach (FieldInfo field in current.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+            {
+                if (field.GetValue(instance) is not null)
+                {
+                    continue;
+                }
+
+                Type ft = field.FieldType;
+                if (!ft.IsAbstract && !ft.IsInterface && ft != typeof(string) &&
+                    typeof(System.Collections.IEnumerable).IsAssignableFrom(ft) &&
+                    ft.GetConstructor(Type.EmptyTypes) is not null)
+                {
+                    try
+                    {
+                        field.SetValue(instance, Activator.CreateInstance(ft));
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.Debug(
+                            "[AutoEntityDatabaseSeeder] Could not initialize collection field '{FieldName}' on '{TypeName}': {Message}",
+                            field.Name,
+                            clr.Name,
+                            ex.Message);
+                    }
+                }
+            }
+        }
     }
 
     private static object? BuildSafePropertyValue(IProperty prop, Type targetType, string entityName)

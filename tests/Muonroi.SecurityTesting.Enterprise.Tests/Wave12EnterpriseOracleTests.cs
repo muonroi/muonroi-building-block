@@ -333,9 +333,21 @@ public sealed class Wave12EnterpriseOracleTests
 
         StubHostContext hostCtx = new(sp, () => new HttpClient(new DelegateHttpMessageHandler((req, _) =>
         {
-            if (!req.Headers.Contains("X-Dev-Tenant-Id"))
+            if (!req.Headers.TryGetValues("X-Dev-Tenant-Id", out IEnumerable<string>? tenantVals))
             {
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+            }
+
+            string callerTenant = tenantVals.FirstOrDefault() ?? string.Empty;
+            if (string.Equals(req.RequestUri?.AbsolutePath, "/api/v1/workspaces", StringComparison.OrdinalIgnoreCase))
+            {
+                string listJson = string.Equals(callerTenant, "CTL", StringComparison.Ordinal)
+                    ? "{\"isSuccess\":true,\"data\":[{\"id\":\"ws-ctl-99\"}]}"
+                    : "{\"isSuccess\":true,\"data\":[]}";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(listJson, Encoding.UTF8, "application/json")
+                });
             }
 
             // VULNERABLE: returns CTL's workspace pending visits to ANY authenticated tenant!
@@ -356,6 +368,20 @@ public sealed class Wave12EnterpriseOracleTests
             ApplicationName = "VulnerablePendingApi",
             Endpoints =
             [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/workspaces",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "GET",
+                        RouteTemplate = "/api/v1/workspaces"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata
+                    {
+                        HasAuthorizeAttribute = true,
+                        RequiresTenantIsolation = true
+                    }
+                },
                 new MApiSecurityEndpointNode
                 {
                     EndpointId = "GET /api/v1/workspaces/{id}/pending",

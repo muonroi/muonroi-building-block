@@ -5842,10 +5842,10 @@ public static class FlowDataStateOracle
         return false;
     }
 
-    private static List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps, int DomainColumnCount, bool HasUniqueOrCompositeKey)>
+    private static List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps, int DomainColumnCount, bool HasUniqueOrCompositeKey, bool HasAppendOnlyTimestampWithoutMutationAudit)>
         DiscoverCandidateLinkPropertyPairs(IEntityType linkEntity, IEntityType rootEntityType, Type rootPkUnwrappedType)
     {
-        List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps, int DomainColumnCount, bool HasUniqueOrCompositeKey)> pairs = [];
+        List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps, int DomainColumnCount, bool HasUniqueOrCompositeKey, bool HasAppendOnlyTimestampWithoutMutationAudit)> pairs = [];
         IKey? linkPk = linkEntity.FindPrimaryKey();
         HashSet<IProperty> singleSurrogatePkProps = [];
         if (linkPk is not null && linkPk.Properties.Count == 1)
@@ -5856,6 +5856,8 @@ public static class FlowDataStateOracle
         List<IProperty> softDeleteBoolProps = [];
         List<IProperty> softDeleteTimestampProps = [];
         List<IProperty> remainingDomainProps = [];
+        bool hasCreationOrEventTimestamp = false;
+        bool hasMutationAuditOrSoftDelete = false;
 
         foreach (IProperty prop in linkEntity.GetProperties())
         {
@@ -5867,24 +5869,43 @@ public static class FlowDataStateOracle
             if (IsSoftDeleteBoolProperty(prop))
             {
                 softDeleteBoolProps.Add(prop);
+                hasMutationAuditOrSoftDelete = true;
                 continue;
             }
 
             if (IsSoftDeleteTimestampProperty(prop))
             {
                 softDeleteTimestampProps.Add(prop);
+                hasMutationAuditOrSoftDelete = true;
                 continue;
             }
 
+            string normalizedName = CrossTenantOwnershipResolver.NormalizeColumnIdentifier(prop.Name);
             if (prop.IsConcurrencyToken
                 || CrossTenantOwnershipResolver.IsAuditActorColumnName(prop.Name)
-                || LinkTableMetadataPropertyNames.Contains(CrossTenantOwnershipResolver.NormalizeColumnIdentifier(prop.Name)))
+                || LinkTableMetadataPropertyNames.Contains(normalizedName))
             {
+                string lowerNormalizedName = normalizedName.ToLowerInvariant();
+                if (lowerNormalizedName is "updatedat" or "updateddate" or "updatedon" or "updatedatutc" or "updatedtime"
+                    or "modifiedat" or "modifieddate" or "modifiedon"
+                    or "lastmodifiedat" or "lastmodifieddate" or "lastmodifiedtime" or "lastmodificationtime" or "lastmodificationtimets"
+                    or "updatedby" or "modifiedby" or "updatedusername" or "modifiedusername" or "deletedusername")
+                {
+                    hasMutationAuditOrSoftDelete = true;
+                }
+                else if (lowerNormalizedName is "createdat" or "createddate" or "createdon" or "createdatutc" or "createdtime"
+                    or "creationtime" or "creationtimets" or "timestamp" or "occurredat" or "recordedat" or "loggedat" or "at")
+                {
+                    hasCreationOrEventTimestamp = true;
+                }
+
                 continue;
             }
 
             remainingDomainProps.Add(prop);
         }
+
+        bool hasAppendOnlyTimestampWithoutMutationAudit = hasCreationOrEventTimestamp && !hasMutationAuditOrSoftDelete;
 
         if (remainingDomainProps.Count < 2 || remainingDomainProps.Count > 4)
         {
@@ -5924,7 +5945,7 @@ public static class FlowDataStateOracle
                 }
 
                 bool hasUniqueOrCompositeKey = HasUniqueOrCompositeKeyCoveringPair(linkEntity, refProp, tenantProp);
-                pairs.Add((refProp, tenantProp, softDeleteBoolProps, softDeleteTimestampProps, remainingDomainProps.Count, hasUniqueOrCompositeKey));
+                pairs.Add((refProp, tenantProp, softDeleteBoolProps, softDeleteTimestampProps, remainingDomainProps.Count, hasUniqueOrCompositeKey, hasAppendOnlyTimestampWithoutMutationAudit));
             }
         }
 
@@ -5973,7 +5994,7 @@ public static class FlowDataStateOracle
                 continue;
             }
 
-            List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps, int DomainColumnCount, bool HasUniqueOrCompositeKey)> pairs =
+            List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps, int DomainColumnCount, bool HasUniqueOrCompositeKey, bool HasAppendOnlyTimestampWithoutMutationAudit)> pairs =
                 DiscoverCandidateLinkPropertyPairs(linkEntity, rootEntityType, rootPkUnwrapped);
             if (pairs.Count == 0)
             {
@@ -5983,7 +6004,7 @@ public static class FlowDataStateOracle
             StoreObjectIdentifier linkStoreObj = StoreObjectIdentifier.Table(linkTable, linkSchema);
             string quotedLinkTable = FormatQualifiedTableName(providerName, linkSchema, linkTable);
 
-            foreach ((IProperty refProp, IProperty tenantProp, List<IProperty> sdBools, List<IProperty> sdTimestamps, int domainColumnCount, bool hasUniqueOrCompositeKey) in pairs)
+            foreach ((IProperty refProp, IProperty tenantProp, List<IProperty> sdBools, List<IProperty> sdTimestamps, int domainColumnCount, bool hasUniqueOrCompositeKey, bool hasAppendOnlyTimestampWithoutMutationAudit) in pairs)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -6089,7 +6110,8 @@ public static class FlowDataStateOracle
                             TargetActiveTenants: targetActiveTenants,
                             ActiveTargetEntityLinks: activeLinks,
                             DomainColumnCount: domainColumnCount,
-                            HasUniqueOrCompositeKeyOnRefAndTenant: hasUniqueOrCompositeKey));
+                            HasUniqueOrCompositeKeyOnRefAndTenant: hasUniqueOrCompositeKey,
+                            HasAppendOnlyTimestampWithoutMutationAudit: hasAppendOnlyTimestampWithoutMutationAudit));
                     }
                 }
                 catch (Exception ex)
@@ -6216,7 +6238,7 @@ public static class FlowDataStateOracle
 
         foreach (IEntityType linkEntity in otherEntities)
         {
-            List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps, int DomainColumnCount, bool HasUniqueOrCompositeKey)> pairs =
+            List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps, int DomainColumnCount, bool HasUniqueOrCompositeKey, bool HasAppendOnlyTimestampWithoutMutationAudit)> pairs =
                 DiscoverCandidateLinkPropertyPairs(linkEntity, rootEntityType, rootPkUnwrapped);
             if (pairs.Count == 0)
             {
@@ -6231,7 +6253,7 @@ public static class FlowDataStateOracle
             }
 
             string linkTableName = linkEntity.GetTableName() ?? linkEntity.ClrType.Name;
-            foreach ((IProperty refProp, IProperty tenantProp, List<IProperty> sdBools, List<IProperty> sdTimestamps, int domainColumnCount, bool hasUniqueOrCompositeKey) in pairs)
+            foreach ((IProperty refProp, IProperty tenantProp, List<IProperty> sdBools, List<IProperty> sdTimestamps, int domainColumnCount, bool hasUniqueOrCompositeKey, bool hasAppendOnlyTimestampWithoutMutationAudit) in pairs)
             {
                 PropertyInfo? refInfo = refProp.PropertyInfo;
                 PropertyInfo? tenantInfo = tenantProp.PropertyInfo;
@@ -6302,7 +6324,8 @@ public static class FlowDataStateOracle
                         TargetActiveTenants: targetActiveTenants.OrderBy(static t => t, StringComparer.Ordinal).ToList(),
                         ActiveTargetEntityLinks: activeLinks,
                         DomainColumnCount: domainColumnCount,
-                        HasUniqueOrCompositeKeyOnRefAndTenant: hasUniqueOrCompositeKey));
+                        HasUniqueOrCompositeKeyOnRefAndTenant: hasUniqueOrCompositeKey,
+                        HasAppendOnlyTimestampWithoutMutationAudit: hasAppendOnlyTimestampWithoutMutationAudit));
                 }
             }
         }

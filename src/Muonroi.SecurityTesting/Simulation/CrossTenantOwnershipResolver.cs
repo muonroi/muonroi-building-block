@@ -95,6 +95,7 @@ public sealed record ResolvedParentFkPath(
 /// <param name="ActiveTargetEntityLinks">Sample of active <c>(RefKey, TenantValue)</c> pairs whose <c>RefKey</c> was verified via <c>INNER JOIN</c> to exist as a real PK in the target table.</param>
 /// <param name="DomainColumnCount">Total number of non-surrogate, non-audit, non-soft-delete domain columns in the candidate link table (a pure binary link table has 2).</param>
 /// <param name="HasUniqueOrCompositeKeyOnRefAndTenant">Whether EF metadata defines a primary key, alternate key, or unique index strictly covering <c>(RefColumnName, TenantColumnName)</c>.</param>
+/// <param name="HasAppendOnlyTimestampWithoutMutationAudit">Whether the candidate table has a creation/event timestamp column without mutable-entity update/soft-delete columns (append-only log/history shape).</param>
 public sealed record CandidateIncomingLinkEvidence(
     string LinkTableName,
     string RefColumnName,
@@ -102,7 +103,8 @@ public sealed record CandidateIncomingLinkEvidence(
     IReadOnlyList<string> TargetActiveTenants,
     IReadOnlyList<KeyValuePair<string, string>> ActiveTargetEntityLinks,
     int DomainColumnCount = 2,
-    bool HasUniqueOrCompositeKeyOnRefAndTenant = false);
+    bool HasUniqueOrCompositeKeyOnRefAndTenant = false,
+    bool HasAppendOnlyTimestampWithoutMutationAudit = false);
 
 /// <summary>
 /// Captures runtime SQL proof that the application itself queries or filters a child table by a joined parent table's tenant column.
@@ -1496,10 +1498,12 @@ public static class CrossTenantOwnershipResolver
                 continue;
             }
 
-            // L2: Distinguish strong incoming membership/link tables from child history/audit/event tables
-            // that carry extra payload columns (e.g., (PriceId, TenantId, Action, At)) without a composite PK
-            // or unique index on (Ref, Tenant) and without observed app SQL filtering or user declaration.
-            bool isPureBinaryLink = link.DomainColumnCount <= 2;
+            // L2 + Q4: Distinguish strong incoming membership/link tables from child history/audit/event/log tables
+            // that either carry extra payload columns (e.g., (PriceId, TenantId, Action, At)) OR carry an append-only
+            // creation/event timestamp without mutation-audit/soft-delete columns (e.g., (PriceId, TenantId, CreatedAt))
+            // when no composite PK/unique index on (Ref, Tenant), no observed app SQL filtering, and no user declaration exist.
+            bool isPureBinaryLink = link.DomainColumnCount <= 2
+                && !link.HasAppendOnlyTimestampWithoutMutationAudit;
             bool isUniqueOrCompositeKey = link.HasUniqueOrCompositeKeyOnRefAndTenant;
             string? sqlConfirmation = FindObservedLinkTableFilterProof(
                 tableLabel,

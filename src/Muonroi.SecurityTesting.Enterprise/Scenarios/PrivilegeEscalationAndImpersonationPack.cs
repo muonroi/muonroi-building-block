@@ -573,6 +573,63 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                         }
                     }
 
+                    // Q1: When a DELETE endpoint rejects an unprivileged caller due to business-dependency state
+                    // (e.g. "remove child records before deleting", "in use") with zero DB writes, provision a fresh
+                    // clean owner-deletable target via the sibling POST creator (if present) and retry DELETE against it
+                    // so prior probing side-effects never mask a real MSEC202 privilege escalation.
+                    if (method == HttpMethod.Delete &&
+                        outcome.SubstantiveWriteCount == 0 &&
+                        outcome.PeerSqlWrites == 0 &&
+                        !outcome.RowDelta.RowChanged &&
+                        !outcome.RowDelta.RowDeleted &&
+                        !outcome.IsExplicitAuthorizationDenial &&
+                        !outcome.IsExplicitOwnershipDenial &&
+                        (outcome.IsLogicalFailureEnvelope || outcome.StatusCode is 400 or 409 or 422))
+                    {
+                        string? freshTargetId = await TryProvisionFreshCleanDeleteTargetAsync(
+                            endpoint,
+                            context,
+                            effectiveSeedOptions,
+                            cancellationToken).ConfigureAwait(false);
+
+                        if (!string.IsNullOrWhiteSpace(freshTargetId))
+                        {
+                            string freshRelativeUri = ReplaceTrailingRouteEntitySegment(
+                                endpoint,
+                                relativeUri,
+                                freshTargetId,
+                                effectiveSeedOptions);
+                            SingleProbeOutcome? freshDeleteOutcome = await ExecuteSingleProbeAttemptAsync(
+                                endpoint,
+                                method,
+                                freshRelativeUri,
+                                persona,
+                                authEndpoint,
+                                requestBody,
+                                targetIds,
+                                context,
+                                captureContext,
+                                cancellationToken).ConfigureAwait(false);
+
+                            if (freshDeleteOutcome is not null)
+                            {
+                                probesExecuted++;
+                                bool freshWriteConfirmed = freshDeleteOutcome.SubstantiveWriteCount > 0
+                                    || freshDeleteOutcome.PeerSqlWrites > 0
+                                    || freshDeleteOutcome.RowDelta.RowChanged
+                                    || freshDeleteOutcome.RowDelta.RowDeleted
+                                    || freshDeleteOutcome.PostCommitChanges.Count > 0;
+                                if ((freshDeleteOutcome.StatusCode is >= 200 and < 300 && !freshDeleteOutcome.IsLogicalFailureEnvelope && freshWriteConfirmed) ||
+                                    freshDeleteOutcome.StatusCode is (int)HttpStatusCode.Unauthorized or (int)HttpStatusCode.Forbidden)
+                                {
+                                    outcome = freshDeleteOutcome;
+                                    relativeUri = freshRelativeUri;
+                                    seedSource = "OwnerProvisionedCleanTarget";
+                                }
+                            }
+                        }
+                    }
+
                     lastObservationSource = outcome.RowDelta.ObservationSource;
                     string telemetryDetails = FormatOutcomeTelemetryDetails(outcome);
                     bool writeConfirmed = outcome.SubstantiveWriteCount > 0
@@ -3662,6 +3719,20 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 Detail: $"RequiredRoles=[{string.Join(",", requiredRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]; TokenRoles=[{string.Join(",", callerJwtRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]");
         }
 
+        // Q5: When a readable JWT carries no standard role/roles claim (e.g. app uses a custom role claim name
+        // such as "RoleName": "Admin"), compare all non-metadata claim values against requiredRoles; if any
+        // claim value matches a required role, caller privilege cannot be proven absent -> CallerPrivilegeUnproven.
+        if (!string.IsNullOrWhiteSpace(callerRawToken) &&
+            TryExtractAllJwtNonMetadataClaimValues(callerRawToken, out HashSet<string> customClaimValues) &&
+            SharesAnyValue(customClaimValues, requiredRoles))
+        {
+            return new CallerPrivilegeProofResult(
+                IsProvenUnprivileged: false,
+                IsPersonaUnsupported: false,
+                ProofSource: "TokenCustomClaimMatchesRequiredRole",
+                Detail: $"RequiredRoles=[{string.Join(",", requiredRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]; MatchedCustomClaimValue=True");
+        }
+
         // Resolve owner's known roles (if available) as a peer-admin safety guard: if the caller holds
         // the same role as AuthorizedOwner, never classify the caller as unprivileged.
         HashSet<string> ownerRoleIds = new(StringComparer.OrdinalIgnoreCase);
@@ -4003,6 +4074,400 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 "[PrivilegeEscalationAndImpersonationPack] Failed parsing JWT privileges: {Message}",
                 ex.Message);
         }
+    }
+
+    private static readonly HashSet<string> NonRoleStandardJwtClaimTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "sub",
+        "jti",
+        "iss",
+        "aud",
+        "iat",
+        "nbf",
+        "exp",
+        "azp",
+        "sid",
+        "nonce",
+        "at_hash",
+        "c_hash",
+        "email",
+        "phone_number",
+        "unique_name",
+        "preferred_username",
+        "name",
+        "given_name",
+        "family_name",
+        "tenant",
+        "tenantId",
+        "tenant_id",
+        "tid",
+        "org_id",
+        "siteCode",
+        "siteName",
+        ClaimTypes.NameIdentifier,
+        ClaimTypes.Name,
+        ClaimTypes.Email,
+        ClaimTypes.Sid
+    };
+
+    private bool TryExtractAllJwtNonMetadataClaimValues(string bearerToken, out HashSet<string> values)
+    {
+        values = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string token = bearerToken.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+            ? bearerToken["Bearer ".Length..].Trim()
+            : bearerToken.Trim();
+
+        try
+        {
+            JwtSecurityTokenHandler handler = new();
+            if (!handler.CanReadToken(token))
+            {
+                return false;
+            }
+
+            JwtSecurityToken jwt = handler.ReadJwtToken(token);
+            foreach (Claim claim in jwt.Claims)
+            {
+                if (string.IsNullOrWhiteSpace(claim.Value) ||
+                    NonRoleStandardJwtClaimTypes.Contains(claim.Type))
+                {
+                    continue;
+                }
+
+                AddCommaSeparatedValues(values, claim.Value);
+            }
+
+            return values.Count > 0;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Failed extracting custom JWT claim values: {Message}",
+                ex.Message);
+            return false;
+        }
+    }
+
+    private async Task<string?> TryProvisionFreshCleanDeleteTargetAsync(
+        MApiSecurityEndpointNode deleteEndpoint,
+        SecurityScenarioContext context,
+        EnterpriseSecurityAuditOptions effectiveSeedOptions,
+        CancellationToken cancellationToken)
+    {
+        string deleteBasePath = EndpointPayloadSynthesizer.NormalizeResourceBasePath(deleteEndpoint.Transport.RouteTemplate);
+        MApiSecurityEndpointNode? siblingPost = context.Graph.Endpoints.FirstOrDefault(ep =>
+            string.Equals(ep.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) &&
+            !EndpointPayloadSynthesizer.HasEntityRouteParameter(ep) &&
+            string.Equals(
+                EndpointPayloadSynthesizer.NormalizeResourceBasePath(ep.Transport.RouteTemplate),
+                deleteBasePath,
+                StringComparison.OrdinalIgnoreCase));
+
+        if (siblingPost is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            string? entityFamily = EndpointPayloadSynthesizer.InferEndpointResourceFamily(deleteEndpoint.Transport.RouteTemplate);
+            HashSet<string> preExistingIds = await CollectMatchingTablePrimaryKeysAsync(
+                context.HostContext.Services,
+                entityFamily,
+                cancellationToken).ConfigureAwait(false);
+
+            JsonObject? postObj = EndpointPayloadSynthesizer.BuildJsonPayload(
+                siblingPost,
+                effectiveSeedOptions,
+                new SensitiveLeakLogSpy(),
+                logger: _logger);
+
+            if (postObj is not null)
+            {
+                string uniq = Guid.NewGuid().ToString("N")[..8];
+                foreach (string key in postObj.Select(static kvp => kvp.Key).ToList())
+                {
+                    if (string.Equals(key, "id", StringComparison.OrdinalIgnoreCase))
+                    {
+                        postObj.Remove(key);
+                    }
+                    else if (postObj[key] is JsonValue)
+                    {
+                        if (key.Contains("code", StringComparison.OrdinalIgnoreCase))
+                        {
+                            postObj[key] = JsonValue.Create($"CLEAN_{uniq.ToUpperInvariant()}");
+                        }
+                        else if (key.Contains("slug", StringComparison.OrdinalIgnoreCase))
+                        {
+                            postObj[key] = JsonValue.Create($"clean-{uniq}");
+                        }
+                        else if (string.Equals(key, "name", StringComparison.OrdinalIgnoreCase) ||
+                                 key.EndsWith("Name", StringComparison.OrdinalIgnoreCase))
+                        {
+                            postObj[key] = JsonValue.Create($"CleanTarget_{uniq}");
+                        }
+                    }
+                }
+            }
+
+            string postUri = EndpointPayloadSynthesizer.BuildRequestUri(
+                siblingPost,
+                effectiveSeedOptions,
+                targetEntityId: null,
+                tenantRouteOverride: effectiveSeedOptions.TenantAId);
+            string? postBody = postObj?.ToJsonString();
+
+            using HttpRequestMessage? postReq = await context.CreateAuthenticatedRequestAsync(
+                HttpMethod.Post,
+                postUri,
+                SecurityPersonaDescriptor.AuthorizedOwner,
+                siblingPost,
+                postBody,
+                cancellationToken).ConfigureAwait(false);
+
+            if (postReq is null)
+            {
+                return null;
+            }
+
+            string postCorrId = EnsureProbeCorrelationIdHeader(postReq);
+            using HttpResponseMessage postResp = await context.Client
+                .SendAsync(postReq, cancellationToken)
+                .ConfigureAwait(false);
+            string postRespBody = await postResp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+
+            if ((int)postResp.StatusCode is < 200 or >= 300)
+            {
+                return null;
+            }
+
+            // 1. Check direct response ID harvest first.
+            string? directId = EndpointPayloadSynthesizer.TryHarvestEntityId(postResp, postRespBody);
+            if (!string.IsNullOrWhiteSpace(directId) &&
+                !preExistingIds.Contains(directId) &&
+                !IsLikelyVolatileEnvelopeCorrelationId(directId, postRespBody, _logger))
+            {
+                return directId;
+            }
+
+            // 2. Check peer mesh SQL INSERT IDs observed for this exact owner POST correlation ID.
+            SecurityMeshHost? meshHost = context.HostContext.Services.GetService<SecurityMeshHost>();
+            if (meshHost is not null)
+            {
+                IReadOnlyList<MeshHttpCallRecord> postCalls = meshHost.GetCallsByCorrelationId(postCorrId);
+                foreach (MeshHttpCallRecord call in postCalls)
+                {
+                    if (call.PeerSqlInsertReferencedIds is null)
+                    {
+                        continue;
+                    }
+
+                    foreach (string insertedId in call.PeerSqlInsertReferencedIds)
+                    {
+                        if (Guid.TryParse(insertedId, out Guid g) &&
+                            g != Guid.Empty &&
+                            !preExistingIds.Contains(insertedId) &&
+                            !string.Equals(insertedId, effectiveSeedOptions.TenantAId, StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(insertedId, effectiveSeedOptions.UserAId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return insertedId;
+                        }
+                    }
+                }
+            }
+
+            // 3. Fallback: diff Host + Peer EF primary keys before vs after owner POST.
+            HashSet<string> postIds = await CollectMatchingTablePrimaryKeysAsync(
+                context.HostContext.Services,
+                entityFamily,
+                cancellationToken).ConfigureAwait(false);
+            foreach (string id in postIds)
+            {
+                if (!preExistingIds.Contains(id))
+                {
+                    return id;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Fresh clean DELETE target provisioning skipped for '{EndpointId}': {Message}",
+                deleteEndpoint.EndpointId,
+                ex.Message);
+        }
+
+        return null;
+    }
+
+    private static bool IsLikelyVolatileEnvelopeCorrelationId(
+        string harvestedId,
+        string responseBody,
+        IMLog<PrivilegeEscalationAndImpersonationPack>? logger)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(responseBody);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("id", out JsonElement rootId) &&
+                rootId.ValueKind == JsonValueKind.String &&
+                string.Equals(rootId.GetString(), harvestedId, StringComparison.OrdinalIgnoreCase) &&
+                doc.RootElement.TryGetProperty("utcTime", out _) &&
+                doc.RootElement.TryGetProperty("isSuccess", out _))
+            {
+                // Standard TCIS TResponse envelope carries a per-response correlation "id" alongside "utcTime" + "isSuccess".
+                return true;
+            }
+        }
+        catch (JsonException ex)
+        {
+            logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Non-JSON response while checking envelope correlation ID: {Message}",
+                ex.Message);
+            return false;
+        }
+
+        return false;
+    }
+
+    private async Task<HashSet<string>> CollectMatchingTablePrimaryKeysAsync(
+        IServiceProvider hostServices,
+        string? entityFamily,
+        CancellationToken cancellationToken)
+    {
+        HashSet<string> ids = new(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(entityFamily))
+        {
+            return ids;
+        }
+
+        List<IServiceProvider> providers = [hostServices];
+        SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
+        if (meshHost is not null)
+        {
+            foreach (IServiceProvider peer in meshHost.PeerServiceProviders.Values)
+            {
+                providers.Add(peer);
+            }
+        }
+
+        foreach (IServiceProvider provider in providers)
+        {
+            try
+            {
+                await using AsyncServiceScope scope = provider.CreateAsyncScope();
+                RegisteredDbContextRegistry? registry = scope.ServiceProvider.GetService<RegisteredDbContextRegistry>();
+                if (registry is null || registry.DbContextTypes.Count == 0)
+                {
+                    continue;
+                }
+
+                foreach (Type dbType in registry.DbContextTypes)
+                {
+                    if (scope.ServiceProvider.GetService(dbType) is not DbContext db)
+                    {
+                        continue;
+                    }
+
+                    foreach (IEntityType entityType in db.Model.GetEntityTypes())
+                    {
+                        if (entityType.IsOwned() || entityType.HasSharedClrType)
+                        {
+                            continue;
+                        }
+
+                        string? clrFam = EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(entityType.ClrType.Name);
+                        string? tblFam = EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(entityType.GetTableName());
+                        if (!EndpointPayloadSynthesizer.AreResourceFamiliesCompatible(clrFam, entityFamily) &&
+                            !EndpointPayloadSynthesizer.AreResourceFamiliesCompatible(tblFam, entityFamily))
+                        {
+                            continue;
+                        }
+
+                        IKey? pk = entityType.FindPrimaryKey();
+                        PropertyInfo? pkProp = pk is { Properties.Count: 1 } ? pk.Properties[0].PropertyInfo : null;
+                        if (pkProp is null)
+                        {
+                            continue;
+                        }
+
+                        MethodInfo? setMethod = typeof(DbContext)
+                            .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                            .FirstOrDefault(static m => m.Name == nameof(DbContext.Set) && m.IsGenericMethodDefinition && m.GetParameters().Length == 0);
+                        if (setMethod is null)
+                        {
+                            continue;
+                        }
+
+                        object? dbSet = setMethod.MakeGenericMethod(entityType.ClrType).Invoke(db, null);
+                        if (dbSet is not IQueryable queryable)
+                        {
+                            continue;
+                        }
+
+                        foreach (object? row in queryable)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            object? val = row is not null ? pkProp.GetValue(row) : null;
+                            if (val is not null)
+                            {
+                                string? text = val is Guid g ? g.ToString("D") : Convert.ToString(val, CultureInfo.InvariantCulture);
+                                if (!string.IsNullOrWhiteSpace(text))
+                                {
+                                    ids.Add(text);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger?.Debug(
+                    "[PrivilegeEscalationAndImpersonationPack] Could not collect table PKs for family '{Family}': {Message}",
+                    entityFamily,
+                    ex.Message);
+            }
+        }
+
+        return ids;
+    }
+
+    private static string ReplaceTrailingRouteEntitySegment(
+        MApiSecurityEndpointNode endpoint,
+        string fallbackUri,
+        string freshEntityId,
+        EnterpriseSecurityAuditOptions cfg)
+    {
+        if (!string.IsNullOrWhiteSpace(endpoint.Transport.RouteTemplate))
+        {
+            return EndpointPayloadSynthesizer.BuildRequestUri(
+                endpoint,
+                cfg,
+                targetEntityId: freshEntityId,
+                tenantRouteOverride: cfg.TenantAId);
+        }
+
+        int qIdx = fallbackUri.IndexOf('?');
+        string path = qIdx >= 0 ? fallbackUri[..qIdx] : fallbackUri;
+        string query = qIdx >= 0 ? fallbackUri[qIdx..] : string.Empty;
+        int lastSlash = path.LastIndexOf('/');
+        return lastSlash >= 0
+            ? $"{path[..(lastSlash + 1)]}{Uri.EscapeDataString(freshEntityId)}{query}"
+            : fallbackUri;
     }
 
     private HashSet<string> ExtractIdentityKeys(SecurityAuthEnvelope? envelope, string? fallbackUserId)

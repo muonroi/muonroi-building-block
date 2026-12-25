@@ -1504,6 +1504,12 @@ internal static class EndpointPayloadSynthesizer
 
             if (IsEntityIdStringPropertyName(propName))
             {
+                bool isForeignParentIdOnMutating =
+                    (string.Equals(endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(endpoint.Transport.HttpMethod, "PUT", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(endpoint.Transport.HttpMethod, "PATCH", StringComparison.OrdinalIgnoreCase)) &&
+                    !IsEndpointPrimaryResourceIdProperty(propName, endpoint.Transport.RouteTemplate);
+
                 if (TryResolveTypedResourceId(
                         propName,
                         endpoint.Transport.RouteTemplate,
@@ -1511,7 +1517,8 @@ internal static class EndpointPayloadSynthesizer
                         disposableTargetEntityIds,
                         protectedPersonaIds,
                         out string typedId,
-                        discoveredResourceIds) &&
+                        discoveredResourceIds,
+                        preferNonDisposableParent: isForeignParentIdOnMutating) &&
                     Guid.TryParse(typedId, out Guid typedGuid) &&
                     typedGuid != Guid.Empty)
                 {
@@ -1916,12 +1923,9 @@ internal static class EndpointPayloadSynthesizer
             || string.Equals(last, "feature", StringComparison.OrdinalIgnoreCase)
             || string.Equals(last, "permission", StringComparison.OrdinalIgnoreCase)
             || string.Equals(last, "module", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(last, "visit", StringComparison.OrdinalIgnoreCase)
             || string.Equals(last, "user", StringComparison.OrdinalIgnoreCase)
             || string.Equals(last, "member", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(last, "customer", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(last, "berth", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(last, "terminal", StringComparison.OrdinalIgnoreCase);
+            || string.Equals(last, "customer", StringComparison.OrdinalIgnoreCase);
     }
 
     private static Type? ResolveEnumerableElementType(Type collectionType)
@@ -2464,7 +2468,8 @@ internal static class EndpointPayloadSynthesizer
         IReadOnlyDictionary<string, string>? disposableTargetEntityIds,
         IReadOnlySet<string>? protectedPersonaIds,
         out string resolvedId,
-        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null)
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
+        bool preferNonDisposableParent = false)
     {
         if (TryResolveTypedResourceIds(
                 propOrParamName,
@@ -2473,7 +2478,8 @@ internal static class EndpointPayloadSynthesizer
                 disposableTargetEntityIds,
                 protectedPersonaIds,
                 out IReadOnlyList<string> ids,
-                discoveredResourceIds) &&
+                discoveredResourceIds,
+                preferNonDisposableParent) &&
             ids.Count > 0)
         {
             resolvedId = ids[0];
@@ -2491,25 +2497,52 @@ internal static class EndpointPayloadSynthesizer
         IReadOnlyDictionary<string, string>? disposableTargetEntityIds,
         IReadOnlySet<string>? protectedPersonaIds,
         out IReadOnlyList<string> resolvedIds,
-        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null)
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
+        bool preferNonDisposableParent = false)
     {
         IReadOnlyList<string> familyCandidates = ResolveResourceFamilyCandidates(propOrParamName, routeTemplate);
 
         // Priority 1a: Exact family match in EnterpriseSecurityAuditOptions.SeededResourceIds.
         // Append any additional non-duplicate exact-matched DB/GET discoveredResourceIds after the explicit seed IDs
         // so Attempt 0 preserves explicit precedence while retry rotation can traverse other live entities of the same family.
+        // Q1: When synthesizing a foreign-key parent ID on a child endpoint (preferNonDisposableParent == true),
+        // prefer non-disposable existing DB parents FIRST so child creation does not lock disposable deletion targets.
         if (options is not null && options.SeededResourceIds.Count > 0 &&
             TryMatchResourceIdDictionary(options.SeededResourceIds, familyCandidates, protectedPersonaIds, allowCompatibleFallback: false, out IReadOnlyList<string> explicitIds))
         {
             if (discoveredResourceIds is not null && discoveredResourceIds.Count > 0 &&
                 TryMatchResourceIdDictionary(discoveredResourceIds, familyCandidates, protectedPersonaIds, allowCompatibleFallback: false, out IReadOnlyList<string> extraDiscovered))
             {
-                List<string> merged = [.. explicitIds];
-                foreach (string discoveredId in extraDiscovered)
+                List<string> merged = [];
+                if (preferNonDisposableParent)
                 {
-                    if (!merged.Contains(discoveredId, StringComparer.OrdinalIgnoreCase))
+                    HashSet<string> explicitSet = new(explicitIds, StringComparer.OrdinalIgnoreCase);
+                    foreach (string discoveredId in extraDiscovered)
                     {
-                        merged.Add(discoveredId);
+                        if (!explicitSet.Contains(discoveredId) &&
+                            !merged.Contains(discoveredId, StringComparer.OrdinalIgnoreCase))
+                        {
+                            merged.Add(discoveredId);
+                        }
+                    }
+
+                    foreach (string explicitId in explicitIds)
+                    {
+                        if (!merged.Contains(explicitId, StringComparer.OrdinalIgnoreCase))
+                        {
+                            merged.Add(explicitId);
+                        }
+                    }
+                }
+                else
+                {
+                    merged.AddRange(explicitIds);
+                    foreach (string discoveredId in extraDiscovered)
+                    {
+                        if (!merged.Contains(discoveredId, StringComparer.OrdinalIgnoreCase))
+                        {
+                            merged.Add(discoveredId);
+                        }
                     }
                 }
 
@@ -2980,6 +3013,12 @@ internal static class EndpointPayloadSynthesizer
         }
         else if (IsEntityIdStringPropertyName(propName))
         {
+            bool isForeignParentIdOnMutating =
+                (string.Equals(httpMethod, "POST", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(httpMethod, "PUT", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(httpMethod, "PATCH", StringComparison.OrdinalIgnoreCase)) &&
+                !IsEndpointPrimaryResourceIdProperty(propName, routeTemplate);
+
             candidate = TryResolveTypedResourceId(
                     propName,
                     routeTemplate,
@@ -2987,7 +3026,8 @@ internal static class EndpointPayloadSynthesizer
                     disposableTargetEntityIds,
                     protectedPersonaIds,
                     out string typedId,
-                    discoveredResourceIds)
+                    discoveredResourceIds,
+                    preferNonDisposableParent: isForeignParentIdOnMutating)
                 ? typedId
                 : DefaultDisposableEntityGuid;
         }
@@ -3103,15 +3143,12 @@ internal static class EndpointPayloadSynthesizer
             return true;
         }
 
-        // On top-level POST create, only hydrate foreign-key/reference codes & types (never primary unique identifiers like taxNo/code/slug).
+        // On top-level POST create, only hydrate generic foreign-key/reference metadata types/keys/prefixes
+        // (never primary unique identifiers like taxNo/code/slug and zero domain-specific keywords).
         return propName.Contains("type", StringComparison.OrdinalIgnoreCase) ||
             propName.Contains("key", StringComparison.OrdinalIgnoreCase) ||
             propName.Contains("prefix", StringComparison.OrdinalIgnoreCase) ||
-            propName.Contains("liner", StringComparison.OrdinalIgnoreCase) ||
-            propName.Contains("port", StringComparison.OrdinalIgnoreCase) ||
-            propName.Contains("terminal", StringComparison.OrdinalIgnoreCase) ||
-            propName.Contains("operator", StringComparison.OrdinalIgnoreCase) ||
-            propName.Contains("ves", StringComparison.OrdinalIgnoreCase);
+            propName.Contains("operator", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static string EnsureMatchesRegexConstraint(

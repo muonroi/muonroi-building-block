@@ -1308,6 +1308,19 @@ public sealed class Wave29EnterpriseReviewFixesTests
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
             }
 
+            if (req.Method == HttpMethod.Get &&
+                string.Equals(req.RequestUri?.AbsolutePath, "/api/v1/roles", StringComparison.OrdinalIgnoreCase))
+            {
+                bool isOwner = string.Equals(req.Headers.Authorization.Parameter, "owner-token", StringComparison.Ordinal);
+                string listJson = isOwner
+                    ? $$$"""{"isSuccess":true,"data":[{"id":"{{{roleId}}}","name":"TenantARole"}]}"""
+                    : """{"isSuccess":true,"data":[]}""";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(listJson, Encoding.UTF8, "application/json")
+                });
+            }
+
             string corrId = req.Headers.TryGetValues("X-Correlation-Id", out IEnumerable<string>? vals)
                 ? vals.FirstOrDefault() ?? string.Empty
                 : string.Empty;
@@ -1344,7 +1357,20 @@ public sealed class Wave29EnterpriseReviewFixesTests
         MApiSecurityGraph graph = new()
         {
             ApplicationName = "Wave29oH5BolaPeerWriteApp",
-            Endpoints = [endpoint]
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/roles",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "GET",
+                        RouteTemplate = "/api/v1/roles"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                endpoint
+            ]
         };
 
         StatefulCrudAttackRunSummary summary = await runner.RunAsync(hostCtx, graph);
