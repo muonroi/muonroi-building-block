@@ -239,74 +239,85 @@ public class SmtpConnectorTests
 
         private async Task HandleClientAsync(TcpClient client)
         {
-            using (client)
-            using (NetworkStream stream = client.GetStream())
-            using (StreamReader reader = new(stream, Encoding.ASCII, leaveOpen: true))
-            using (StreamWriter writer = new(stream, Encoding.ASCII, leaveOpen: true) { NewLine = "\r\n", AutoFlush = true })
+            try
             {
-                await writer.WriteLineAsync("220 localhost ESMTP Fake");
-
-                while (!_cts.IsCancellationRequested)
+                using (client)
+                using (NetworkStream stream = client.GetStream())
+                using (StreamReader reader = new(stream, Encoding.ASCII, leaveOpen: true))
+                using (StreamWriter writer = new(stream, Encoding.ASCII, leaveOpen: true) { NewLine = "\r\n", AutoFlush = true })
                 {
-                    string? line = await reader.ReadLineAsync(_cts.Token);
-                    if (line is null)
-                    {
-                        break;
-                    }
+                    await writer.WriteLineAsync("220 localhost ESMTP Fake");
 
-                    if (line.StartsWith("EHLO", StringComparison.OrdinalIgnoreCase))
+                    while (!_cts.IsCancellationRequested)
                     {
-                        await writer.WriteLineAsync("250-localhost");
-                        await writer.WriteLineAsync("250 AUTH PLAIN");
-                    }
-                    else if (line.StartsWith("HELO", StringComparison.OrdinalIgnoreCase))
-                    {
-                        await writer.WriteLineAsync("250 localhost");
-                    }
-                    else if (line.StartsWith("AUTH", StringComparison.OrdinalIgnoreCase))
-                    {
-                        Authenticated = true;
-                        await writer.WriteLineAsync("235 2.7.0 Authentication successful");
-                    }
-                    else if (line.StartsWith("MAIL FROM", StringComparison.OrdinalIgnoreCase) ||
-                             line.StartsWith("RCPT TO", StringComparison.OrdinalIgnoreCase))
-                    {
-                        await writer.WriteLineAsync("250 OK");
-                    }
-                    else if (line.Equals("DATA", StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (_rejectData)
+                        string? line = await reader.ReadLineAsync(_cts.Token);
+                        if (line is null)
                         {
-                            await writer.WriteLineAsync("550 Rejected by test server");
-                            continue;
+                            break;
                         }
 
-                        await writer.WriteLineAsync("354 Start mail input; end with <CRLF>.<CRLF>");
-                        StringBuilder data = new();
-                        while (true)
+                        if (line.StartsWith("EHLO", StringComparison.OrdinalIgnoreCase))
                         {
-                            string? dataLine = await reader.ReadLineAsync(_cts.Token);
-                            if (dataLine is null || dataLine == ".")
+                            await writer.WriteLineAsync("250-localhost");
+                            await writer.WriteLineAsync("250 AUTH PLAIN");
+                        }
+                        else if (line.StartsWith("HELO", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await writer.WriteLineAsync("250 localhost");
+                        }
+                        else if (line.StartsWith("AUTH", StringComparison.OrdinalIgnoreCase))
+                        {
+                            Authenticated = true;
+                            await writer.WriteLineAsync("235 2.7.0 Authentication successful");
+                        }
+                        else if (line.StartsWith("MAIL FROM", StringComparison.OrdinalIgnoreCase) ||
+                                 line.StartsWith("RCPT TO", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await writer.WriteLineAsync("250 OK");
+                        }
+                        else if (line.Equals("DATA", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (_rejectData)
                             {
-                                break;
+                                await writer.WriteLineAsync("550 Rejected by test server");
+                                continue;
                             }
 
-                            data.AppendLine(dataLine);
-                        }
+                            await writer.WriteLineAsync("354 Start mail input; end with <CRLF>.<CRLF>");
+                            StringBuilder data = new();
+                            while (true)
+                            {
+                                string? dataLine = await reader.ReadLineAsync(_cts.Token);
+                                if (dataLine is null || dataLine == ".")
+                                {
+                                    break;
+                                }
 
-                        ReceivedData = data.ToString();
-                        await writer.WriteLineAsync("250 OK");
-                    }
-                    else if (line.Equals("QUIT", StringComparison.OrdinalIgnoreCase))
-                    {
-                        await writer.WriteLineAsync("221 Bye");
-                        break;
-                    }
-                    else
-                    {
-                        await writer.WriteLineAsync("250 OK");
+                                data.AppendLine(dataLine);
+                            }
+
+                            ReceivedData = data.ToString();
+                            await writer.WriteLineAsync("250 OK");
+                        }
+                        else if (line.Equals("QUIT", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await writer.WriteLineAsync("221 Bye");
+                            break;
+                        }
+                        else
+                        {
+                            await writer.WriteLineAsync("250 OK");
+                        }
                     }
                 }
+            }
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+            {
+                // Expected during DisposeAsync teardown when client disconnects without QUIT after 550 rejection.
+            }
+            catch (IOException) when (_cts.IsCancellationRequested)
+            {
+                // Expected during DisposeAsync teardown when loopback socket closes mid-read.
             }
         }
 

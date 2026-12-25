@@ -1,4 +1,4 @@
-using System.Reflection;
+﻿using System.Reflection;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
@@ -24,7 +24,7 @@ using Muonroi.SecurityTesting.Simulation;
 namespace Muonroi.SecurityTesting.Tests;
 
 /// <summary>
-/// Frozen Law 2 regression table locking Reviewer probes P1–P10 together with W1, X1, A1/A2 positive-proof DB lookup,
+/// Frozen Law 2 regression table locking Reviewer probes P1â€“P10 together with W1, X1, A1/A2 positive-proof DB lookup,
 /// DB-driven column uniqueness via SQLite, hyphen-free compact tag fallback,
 /// and end-to-end Z1 / Z4 regression tests.
 /// </summary>
@@ -436,7 +436,7 @@ public sealed class Law2FixedRegressionTableTests
                 provider,
                 pagedBody,
                 resourceFamilyHint: "items",
-                ownerSnapshot: ownerSnapshot,
+                callerTenantId: null, ownerSnapshot: ownerSnapshot,
                 targetEntityId: victimNewest.ToString("D"));
 
         elementSnapshots.Should().HaveCount(3);
@@ -510,7 +510,7 @@ public sealed class Law2FixedRegressionTableTests
                 provider,
                 safePagedBody,
                 resourceFamilyHint: "items",
-                ownerSnapshot: ownerSnapshot,
+                callerTenantId: null, ownerSnapshot: ownerSnapshot,
                 targetEntityId: victimRow.ToString("D"));
 
         elementSnapshots.Should().HaveCount(2);
@@ -571,7 +571,7 @@ public sealed class Law2FixedRegressionTableTests
                 provider,
                 sharedBody,
                 resourceFamilyHint: "items",
-                ownerSnapshot: ownerSnapshot,
+                callerTenantId: null, ownerSnapshot: ownerSnapshot,
                 targetEntityId: victimRow.ToString("D"));
 
         FlowLawEvaluationResult result = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
@@ -636,7 +636,7 @@ public sealed class Law2FixedRegressionTableTests
                 provider,
                 pagedBody,
                 resourceFamilyHint: "notices",
-                ownerSnapshot: ownerSnapshot,
+                callerTenantId: null, ownerSnapshot: ownerSnapshot,
                 targetEntityId: victimRow.ToString("D"));
 
         elementSnapshots.Should().ContainKey(foreignRow.ToString("D"));
@@ -699,7 +699,7 @@ public sealed class Law2FixedRegressionTableTests
                 provider,
                 listBody,
                 resourceFamilyHint: "currencies",
-                ownerSnapshot: ownerSnapshot,
+                callerTenantId: null, ownerSnapshot: ownerSnapshot,
                 targetEntityId: vndId.ToString("D"));
 
         elementSnapshots.Should().ContainKey(usdId.ToString("D"));
@@ -781,7 +781,7 @@ public sealed class Law2FixedRegressionTableTests
                 provider,
                 sysRowsBody,
                 resourceFamilyHint: "items",
-                ownerSnapshot: ownerSnapshot,
+                callerTenantId: null, ownerSnapshot: ownerSnapshot,
                 targetEntityId: victimRowId.ToString("D"));
 
         FlowLawEvaluationResult result = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
@@ -865,7 +865,7 @@ public sealed class Law2FixedRegressionTableTests
                 provider,
                 safeMappedBody,
                 resourceFamilyHint: "items",
-                ownerSnapshot: ownerSnapshot,
+                callerTenantId: null, ownerSnapshot: ownerSnapshot,
                 targetEntityId: victimRow.ToString("D"));
 
         // With attacker baseline snapshot: stored "T-2222" == stored "T-2222" -> Pass: AllReturnedRowsVerifiedAttackerTenant.
@@ -968,7 +968,7 @@ public sealed class Law2FixedRegressionTableTests
                 provider,
                 twoArraysBody,
                 resourceFamilyHint: "items",
-                ownerSnapshot: ownerSnapshot,
+                callerTenantId: null, ownerSnapshot: ownerSnapshot,
                 targetEntityId: victimTargetId.ToString("D"));
 
         elementSnapshots.Should().ContainKey(attackerOwnId.ToString("D"));
@@ -1038,7 +1038,7 @@ public sealed class Law2FixedRegressionTableTests
             resourceFamilyHint: "items",
             includeTableUniqueness: false);
 
-        // Case 1: NESTEDOWN leaky — nested `related` object belongs to victim's tenant -> ConfirmedFail: ForeignTenantRowDisclosed.
+        // Case 1: NESTEDOWN leaky â€” nested `related` object belongs to victim's tenant -> ConfirmedFail: ForeignTenantRowDisclosed.
         string leakyNestedBody = $$"""
             {
               "isSuccess": true,
@@ -1057,7 +1057,7 @@ public sealed class Law2FixedRegressionTableTests
                 provider,
                 leakyNestedBody,
                 resourceFamilyHint: "items",
-                ownerSnapshot: ownerSnapshot,
+                callerTenantId: null, ownerSnapshot: ownerSnapshot,
                 targetEntityId: victimTargetId.ToString("D"));
 
         FlowLawEvaluationResult leakyResult = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
@@ -1102,7 +1102,7 @@ public sealed class Law2FixedRegressionTableTests
                 provider,
                 lookupNestedBody,
                 resourceFamilyHint: "items",
-                ownerSnapshot: ownerSnapshot,
+                callerTenantId: null, ownerSnapshot: ownerSnapshot,
                 targetEntityId: victimTargetId.ToString("D"));
 
         lookupSnapshots.Should().ContainKey(globalCategoryId.ToString("D"));
@@ -1147,7 +1147,7 @@ public sealed class Law2FixedRegressionTableTests
                 provider,
                 unresolvedNestedBody,
                 resourceFamilyHint: "items",
-                ownerSnapshot: ownerSnapshot,
+                callerTenantId: null, ownerSnapshot: ownerSnapshot,
                 targetEntityId: victimTargetId.ToString("D"));
 
         unresolvedSnapshots.Should().NotContainKey(unresolvedNestedId.ToString("D"));
@@ -2531,7 +2531,7 @@ public sealed class Law2FixedRegressionTableTests
                 provider,
                 nestedNoIdLeakBody,
                 resourceFamilyHint: "items",
-                ownerSnapshot: ownerSnapshot,
+                callerTenantId: null, ownerSnapshot: ownerSnapshot,
                 targetEntityId: newestVictimId.ToString("D"));
         IReadOnlyList<VictimTenantStringMatch> nestedStringMatches = await FlowDataStateOracle
             .FindVictimTenantExclusiveStringMatchesAsync(
@@ -2591,7 +2591,7 @@ public sealed class Law2FixedRegressionTableTests
                 provider,
                 flatRefLeakBody,
                 resourceFamilyHint: "items",
-                ownerSnapshot: ownerSnapshot,
+                callerTenantId: null, ownerSnapshot: ownerSnapshot,
                 targetEntityId: newestVictimId.ToString("D"));
         IReadOnlyList<VictimTenantStringMatch> flatStringMatches = await FlowDataStateOracle
             .FindVictimTenantExclusiveStringMatchesAsync(
@@ -2675,7 +2675,7 @@ public sealed class Law2FixedRegressionTableTests
                 provider,
                 valueObjSafeBody,
                 resourceFamilyHint: "items",
-                ownerSnapshot: ownerSnapshot,
+                callerTenantId: null, ownerSnapshot: ownerSnapshot,
                 targetEntityId: newestVictimId.ToString("D"));
         IReadOnlyList<VictimTenantStringMatch> safeStringMatches = await FlowDataStateOracle
             .FindVictimTenantExclusiveStringMatchesAsync(
@@ -2826,7 +2826,7 @@ public sealed class Law2FixedRegressionTableTests
                 provider,
                 attackerResponseBody,
                 resourceFamilyHint: "boards",
-                ownerSnapshot: ownerSnapshot,
+                callerTenantId: null, ownerSnapshot: ownerSnapshot,
                 targetEntityId: victimNewestId.ToString("D"));
 
         FlowLawEvaluationResult result = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(

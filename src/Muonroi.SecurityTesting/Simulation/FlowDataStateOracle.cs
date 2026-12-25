@@ -26,6 +26,10 @@ namespace Muonroi.SecurityTesting.Simulation;
 /// <param name="ScannerWrittenColumns">Optional set of column/property names written by the scanner during request execution (excluded from non-hint direct tenant column value matching).</param>
 /// <param name="IsolatedTenantDatabaseTenantId">Optional verified tenant identifier when the row lives exclusively in a Tier-3 physically isolated per-tenant database (absent from attacker tenant's distinct database).</param>
 /// <param name="IsolatedTenantDatabaseName">Optional database name of the verified isolated per-tenant database.</param>
+/// <param name="SchemaName">Optional relational database schema name of the captured table (used for V1b after-snapshot pinning).</param>
+/// <param name="DatabaseIsolationKey">Optional physical database identity (<c>DataSource|Database</c>) of the captured row (used for V1b after-snapshot pinning).</param>
+/// <param name="DbContextTypeName">Optional EF Core <see cref="DbContext"/> full type name used to capture the row (used for V1b after-snapshot pinning).</param>
+/// <param name="ExplicitTenantScope">Optional explicit tenant scope identifier used to capture the row (used for V1b after-snapshot pinning).</param>
 public sealed record FlowEntityRowSnapshot(
     bool Found,
     string ObservationSource,
@@ -44,7 +48,11 @@ public sealed record FlowEntityRowSnapshot(
     IReadOnlyList<CandidateIncomingLinkEvidence>? CandidateIncomingLinks = null,
     IReadOnlySet<string>? ScannerWrittenColumns = null,
     string? IsolatedTenantDatabaseTenantId = null,
-    string? IsolatedTenantDatabaseName = null);
+    string? IsolatedTenantDatabaseName = null,
+    string? SchemaName = null,
+    string? DatabaseIsolationKey = null,
+    string? DbContextTypeName = null,
+    string? ExplicitTenantScope = null);
 
 /// <summary>
 /// Computed data-state delta comparing pre- and post-probe entity snapshots merged with cross-service peer SQL write telemetry.
@@ -434,6 +442,7 @@ public static class FlowDataStateOracle
     /// <param name="explicitTableMappings">Optional explicit resource-family-to-table mappings.</param>
     /// <param name="includeTableUniqueness">When <see langword="true"/> (default), samples the table to compute per-column uniqueness; set <see langword="false"/> for fast primary-key row lookups.</param>
     /// <param name="explicitTenantId">Optional explicit tenant identifier passed to the ambient tenant scope bootstrapper (for Tier-3 database-per-tenant lookups).</param>
+    /// <param name="pinToSnapshot">Optional prior snapshot whose exact table, schema, entity type, database, and tenant scope must be re-queried for before/after comparisons without re-searching unrelated tables.</param>
     /// <returns>The captured <see cref="FlowEntityRowSnapshot"/>.</returns>
     public static async Task<FlowEntityRowSnapshot> CaptureEntityRowSnapshotAsync(
         IServiceProvider hostServices,
@@ -444,95 +453,114 @@ public static class FlowDataStateOracle
         IReadOnlyCollection<string>? observedSqlTables = null,
         IReadOnlyDictionary<string, string>? explicitTableMappings = null,
         bool includeTableUniqueness = true,
-        string? explicitTenantId = null)
+        string? explicitTenantId = null,
+        FlowEntityRowSnapshot? pinToSnapshot = null)
     {
         ArgumentNullException.ThrowIfNull(hostServices);
 
         ILogger effectiveLogger = logger ?? NullLogger.Instance;
-        if (string.IsNullOrWhiteSpace(entityId))
+        string? effectiveId = !string.IsNullOrWhiteSpace(entityId)
+            ? entityId.Trim()
+            : pinToSnapshot?.KeyValue?.Trim();
+        if (string.IsNullOrWhiteSpace(effectiveId))
         {
             return CreateUnobservableSnapshot(entityId);
         }
 
-        string trimmedId = entityId.Trim();
+        string trimmedId = effectiveId;
+        FlowEntityRowSnapshot? effectivePin = pinToSnapshot is { Found: true } ? pinToSnapshot : null;
+        string? effectiveTenant = explicitTenantId ?? effectivePin?.ExplicitTenantScope;
         FlowEntityRowSnapshot? bestObservableMiss = null;
 
-        // 1. Inspect local host DbContexts first.
-        FlowEntityRowSnapshot localResult = await CaptureFromServiceProviderAsync(
-                hostServices,
-                trimmedId,
-                resourceFamilyHint,
-                observationSource: "LocalDbSnapshot",
-                effectiveLogger,
-                observedSqlTables,
-                explicitTableMappings,
-                includeTableUniqueness,
-                cancellationToken,
-                explicitTenantId)
-            .ConfigureAwait(false);
+        bool probeLocal = effectivePin is null
+            || !string.Equals(effectivePin.ObservationSource, "PeerDbSnapshot", StringComparison.OrdinalIgnoreCase);
+        bool probePeers = effectivePin is null
+            || !string.Equals(effectivePin.ObservationSource, "LocalDbSnapshot", StringComparison.OrdinalIgnoreCase);
 
-        if (localResult.Found)
+        // 1. Inspect local host DbContexts first (unless pinned specifically to a peer snapshot).
+        if (probeLocal)
         {
-            return localResult;
-        }
+            FlowEntityRowSnapshot localResult = await CaptureFromServiceProviderAsync(
+                    hostServices,
+                    trimmedId,
+                    resourceFamilyHint,
+                    observationSource: "LocalDbSnapshot",
+                    effectiveLogger,
+                    observedSqlTables,
+                    explicitTableMappings,
+                    includeTableUniqueness,
+                    cancellationToken,
+                    effectiveTenant,
+                    effectivePin)
+                .ConfigureAwait(false);
 
-        if (!string.Equals(localResult.ObservationSource, "Unobservable", StringComparison.OrdinalIgnoreCase))
-        {
-            bestObservableMiss = localResult;
-        }
-
-        // 2. Inspect peer host DbContexts registered in an active SecurityMeshHost.
-        SecurityMeshHost? meshHost = null;
-        try
-        {
-            meshHost = hostServices.GetService<SecurityMeshHost>();
-        }
-        catch (Exception ex)
-        {
-            effectiveLogger.LogDebug(
-                ex,
-                "[FlowDataStateOracle] Unable to resolve SecurityMeshHost while capturing entity row snapshot for '{EntityId}': {Message}",
-                trimmedId,
-                ex.Message);
-        }
-
-        if (meshHost is not null)
-        {
-            foreach ((string peerName, IServiceProvider peerProvider) in meshHost.PeerServiceProviders)
+            if (localResult.Found)
             {
-                if (ReferenceEquals(peerProvider, hostServices))
-                {
-                    continue;
-                }
+                return localResult;
+            }
 
-                cancellationToken.ThrowIfCancellationRequested();
-                FlowEntityRowSnapshot peerResult = await CaptureFromServiceProviderAsync(
-                        peerProvider,
-                        trimmedId,
-                        resourceFamilyHint,
-                        observationSource: "PeerDbSnapshot",
-                        effectiveLogger,
-                        observedSqlTables,
-                        explicitTableMappings,
-                        includeTableUniqueness,
-                        cancellationToken,
-                        explicitTenantId)
-                    .ConfigureAwait(false);
+            if (!string.Equals(localResult.ObservationSource, "Unobservable", StringComparison.OrdinalIgnoreCase))
+            {
+                bestObservableMiss = localResult;
+            }
+        }
 
-                if (peerResult.Found)
-                {
-                    return peerResult;
-                }
+        // 2. Inspect peer host DbContexts registered in an active SecurityMeshHost (unless pinned to local).
+        if (probePeers)
+        {
+            SecurityMeshHost? meshHost = null;
+            try
+            {
+                meshHost = hostServices.GetService<SecurityMeshHost>();
+            }
+            catch (Exception ex)
+            {
+                effectiveLogger.LogDebug(
+                    ex,
+                    "[FlowDataStateOracle] Unable to resolve SecurityMeshHost while capturing entity row snapshot for '{EntityId}': {Message}",
+                    trimmedId,
+                    ex.Message);
+            }
 
-                if (bestObservableMiss is null
-                    && !string.Equals(peerResult.ObservationSource, "Unobservable", StringComparison.OrdinalIgnoreCase))
+            if (meshHost is not null)
+            {
+                foreach ((string peerName, IServiceProvider peerProvider) in meshHost.PeerServiceProviders)
                 {
-                    effectiveLogger.LogDebug(
-                        "[FlowDataStateOracle] Peer '{PeerName}' table '{TableName}' was observable for '{EntityId}' with no matching row.",
-                        peerName,
-                        peerResult.TableName,
-                        trimmedId);
-                    bestObservableMiss = peerResult;
+                    if (ReferenceEquals(peerProvider, hostServices))
+                    {
+                        continue;
+                    }
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                    FlowEntityRowSnapshot peerResult = await CaptureFromServiceProviderAsync(
+                            peerProvider,
+                            trimmedId,
+                            resourceFamilyHint,
+                            observationSource: "PeerDbSnapshot",
+                            effectiveLogger,
+                            observedSqlTables,
+                            explicitTableMappings,
+                            includeTableUniqueness,
+                            cancellationToken,
+                            effectiveTenant,
+                            effectivePin)
+                        .ConfigureAwait(false);
+
+                    if (peerResult.Found)
+                    {
+                        return peerResult;
+                    }
+
+                    if (bestObservableMiss is null
+                        && !string.Equals(peerResult.ObservationSource, "Unobservable", StringComparison.OrdinalIgnoreCase))
+                    {
+                        effectiveLogger.LogDebug(
+                            "[FlowDataStateOracle] Peer '{PeerName}' table '{TableName}' was observable for '{EntityId}' with no matching row.",
+                            peerName,
+                            peerResult.TableName,
+                            trimmedId);
+                        bestObservableMiss = peerResult;
+                    }
                 }
             }
         }
@@ -549,6 +577,7 @@ public static class FlowDataStateOracle
     /// <param name="hostServices">Host service provider used to resolve local and peer <see cref="DbContext"/> registrations.</param>
     /// <param name="responseBody">Raw HTTP JSON response body returned by the endpoint.</param>
     /// <param name="resourceFamilyHint">Optional resource family hint used to narrow candidate EF Core tables.</param>
+    /// <param name="callerTenantId">Caller tenant identifier probed first when verifying returned collection elements on Tier-3 database-per-tenant services (pass <see langword="null"/> only when the caller has no tenant scope).</param>
     /// <param name="ownerSnapshot">Optional victim row snapshot whose resolved table name and key are reused when available.</param>
     /// <param name="targetEntityId">Optional target victim entity identifier used for primary key column resolution and snapshot reuse.</param>
     /// <param name="logger">Optional logger for diagnostic telemetry.</param>
@@ -556,20 +585,19 @@ public static class FlowDataStateOracle
     /// <param name="observedSqlTables">Optional SQL table names observed during live request execution.</param>
     /// <param name="explicitTableMappings">Optional explicit resource-family-to-table mappings.</param>
     /// <param name="maxElementLookups">Maximum number of distinct element IDs to query in the database (default <c>50</c>).</param>
-    /// <param name="callerTenantId">Optional caller tenant identifier probed first when verifying returned collection elements on Tier-3 database-per-tenant services.</param>
     /// <returns>A case-insensitive dictionary mapping returned entity identifiers to their found <see cref="FlowEntityRowSnapshot"/> rows.</returns>
     public static async Task<IReadOnlyDictionary<string, FlowEntityRowSnapshot>> CaptureReturnedCollectionElementSnapshotsAsync(
         IServiceProvider hostServices,
         string? responseBody,
         string? resourceFamilyHint,
+        string? callerTenantId,
         FlowEntityRowSnapshot? ownerSnapshot = null,
         string? targetEntityId = null,
         ILogger? logger = null,
         CancellationToken cancellationToken = default,
         IReadOnlyCollection<string>? observedSqlTables = null,
         IReadOnlyDictionary<string, string>? explicitTableMappings = null,
-        int maxElementLookups = 50,
-        string? callerTenantId = null)
+        int maxElementLookups = 50)
     {
         ArgumentNullException.ThrowIfNull(hostServices);
 
@@ -772,10 +800,38 @@ public static class FlowDataStateOracle
                 continue;
             }
 
-            // C1: Non-GUID identifier (for example int/bigint): require direct non-ID property corroboration
-            // against the candidate row across all EF tables so cross-table integer collisions never misattribute rows.
+            // C1 + V2: Non-GUID identifier (for example int/bigint): probe caller's tenant DB FIRST on Tier-3
+            // database-per-tenant services, and require direct non-ID property corroboration across EF tables.
             FlowEntityRowSnapshot? matchedNonGuid = null;
-            if (ownerSnapshot is { Found: true }
+            string? preferredHint = (isNested || isFromSecondaryArray) && !string.IsNullOrWhiteSpace(sourcePropertyName)
+                ? sourcePropertyName
+                : resourceFamilyHint;
+            string? secondaryHint = (isNested || isFromSecondaryArray) && !string.IsNullOrWhiteSpace(sourcePropertyName)
+                ? resourceFamilyHint
+                : sourcePropertyName;
+
+            if (!string.IsNullOrWhiteSpace(callerTenantId))
+            {
+                FlowEntityRowSnapshot callerNonGuidSnapshot = await CaptureMatchingNonGuidRowSnapshotAsync(
+                        hostServices,
+                        elementId,
+                        element,
+                        preferredHint,
+                        secondaryHint,
+                        observedTablesArg,
+                        explicitTableMappings,
+                        effectiveLogger,
+                        cancellationToken,
+                        explicitTenantId: callerTenantId)
+                    .ConfigureAwait(false);
+                if (callerNonGuidSnapshot.Found)
+                {
+                    matchedNonGuid = callerNonGuidSnapshot;
+                }
+            }
+
+            if (matchedNonGuid is null
+                && ownerSnapshot is { Found: true }
                 && ((!string.IsNullOrWhiteSpace(trimmedTargetId)
                         && string.Equals(elementId, trimmedTargetId, StringComparison.OrdinalIgnoreCase))
                     || (!string.IsNullOrWhiteSpace(trimmedOwnerKey)
@@ -784,15 +840,8 @@ public static class FlowDataStateOracle
             {
                 matchedNonGuid = ownerSnapshot;
             }
-            else
+            else if (matchedNonGuid is null)
             {
-                string? preferredHint = (isNested || isFromSecondaryArray) && !string.IsNullOrWhiteSpace(sourcePropertyName)
-                    ? sourcePropertyName
-                    : resourceFamilyHint;
-                string? secondaryHint = (isNested || isFromSecondaryArray) && !string.IsNullOrWhiteSpace(sourcePropertyName)
-                    ? resourceFamilyHint
-                    : sourcePropertyName;
-
                 FlowEntityRowSnapshot nonGuidSnapshot = await CaptureMatchingNonGuidRowSnapshotAsync(
                         hostServices,
                         elementId,
@@ -920,7 +969,7 @@ public static class FlowDataStateOracle
             }
 
             using IServiceScope scope = scopeFactory.CreateScope();
-            using IDisposable? tenantScope = ApplyAmbientTenantScope(scope.ServiceProvider);
+            using IDisposable? tenantScope = ApplyAmbientTenantScope(scope.ServiceProvider, logger: effectiveLogger);
             List<DbContext> contexts = ResolveActiveDbContexts(scope.ServiceProvider, effectiveLogger);
             if (contexts.Count == 0)
             {
@@ -1146,7 +1195,7 @@ public static class FlowDataStateOracle
             }
 
             using IServiceScope scope = scopeFactory.CreateScope();
-            using IDisposable? tenantScope = ApplyAmbientTenantScope(scope.ServiceProvider);
+            using IDisposable? tenantScope = ApplyAmbientTenantScope(scope.ServiceProvider, logger: effectiveLogger);
             List<DbContext> contexts = ResolveActiveDbContexts(scope.ServiceProvider, effectiveLogger);
             if (contexts.Count == 0)
             {
@@ -1450,15 +1499,44 @@ public static class FlowDataStateOracle
         bool isSameTenantCheck = false,
         bool endpointDeclaresAuthOrOwnershipScope = false,
         string? victimUserId = null,
-        IReadOnlyList<ObservedUserOwnershipFilterProof>? appProvenUserFilters = null)
+        IReadOnlyList<ObservedUserOwnershipFilterProof>? appProvenUserFilters = null,
+        bool attackerRequestIssuedCorrelatedSqlWrite = false,
+        IReadOnlySet<string>? attackerRequestedMutationFields = null,
+        bool isDeleteRequest = false)
     {
         ArgumentNullException.ThrowIfNull(delta);
 
-        // U2 Law 1 invariant: if the database row was PROVEN modified or deleted on the victim's record,
-        // treat the mutation as succeeded even when a post-commit downstream/gateway step returned an error envelope
-        // (for example post-commit JSON deserialization failure after the DB transaction already committed).
-        bool confirmedPostCommitDbMutation = delta.CanObserveDb && (delta.RowChanged || delta.RowDeleted);
+        // V1c Law 1 invariant: when the application rejected the request (attackSucceeded == false), a DB row delta
+        // MUST NOT blindly count as a successful unauthorized mutation (e.g. refusal counters like DeniedAttempts++
+        // or uncorrelated owner-control writes). Only promote to confirmed post-commit mutation when:
+        // (1) the attacker's own request has correlated SQL write proof (local or peer), AND
+        // (2) the mutation touched the business data targeted by the attacker's request (requested body/query fields
+        //     or a delete on a delete-verb request). Otherwise record NotEvaluated with an explicit diagnostic reason.
+        bool observedDbRowMutation = delta.CanObserveDb && (delta.RowChanged || delta.RowDeleted);
+        bool hasCorrelatedSqlWrite = attackerRequestIssuedCorrelatedSqlWrite || delta.PeerSqlWriteCount > 0;
+        bool touchedRequestedBusinessData =
+            (delta.RowDeleted && isDeleteRequest)
+            || (delta.RowChanged && ChangedColumnsMatchRequestedFields(delta.ChangedColumns, attackerRequestedMutationFields));
+        bool confirmedPostCommitDbMutation = !attackSucceeded
+            && observedDbRowMutation
+            && hasCorrelatedSqlWrite
+            && touchedRequestedBusinessData;
         bool effectiveAttackSucceeded = attackSucceeded || confirmedPostCommitDbMutation;
+
+        if (!attackSucceeded && observedDbRowMutation && !confirmedPostCommitDbMutation)
+        {
+            string reqFields = attackerRequestedMutationFields is { Count: > 0 }
+                ? string.Join(",", attackerRequestedMutationFields.OrderBy(static f => f, StringComparer.OrdinalIgnoreCase))
+                : "none";
+            return new FlowLawEvaluationResult(
+                LawId: "Law1",
+                Verdict: "NotEvaluated",
+                RecommendedSeverity: MSecuritySeverity.Info,
+                Reason: "RejectedRequestUnprovenOrUnrelatedDbChange",
+                Evidence:
+                    $"Law=Law1; AttackSucceeded=False; AttackerCorrelatedSqlWrite={hasCorrelatedSqlWrite}; TouchedRequestedBusinessData={touchedRequestedBusinessData}; IsDeleteRequest={isDeleteRequest}; RequestedFields=[{reqFields}]; {BuildDeltaEvidence("Law1", delta, targetEntityId, readBackConfirmedMutation)}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+        }
 
         if (!effectiveAttackSucceeded && isTransientRejection)
         {
@@ -3569,7 +3647,18 @@ public static class FlowDataStateOracle
                     : "Unobservable";
 
         bool rowCreated = before is { Found: false } && after is { Found: true };
-        bool hardDeleted = before is { Found: true } && after is { Found: false } && afterObservable;
+        bool sameTableTarget = before is null
+            || after is null
+            || string.IsNullOrWhiteSpace(before.TableName)
+            || string.IsNullOrWhiteSpace(after.TableName)
+            || (string.Equals(before.TableName, after.TableName, StringComparison.OrdinalIgnoreCase)
+                && (string.IsNullOrWhiteSpace(before.SchemaName)
+                    || string.IsNullOrWhiteSpace(after.SchemaName)
+                    || string.Equals(before.SchemaName, after.SchemaName, StringComparison.OrdinalIgnoreCase))
+                && (string.IsNullOrWhiteSpace(before.DatabaseIsolationKey)
+                    || string.IsNullOrWhiteSpace(after.DatabaseIsolationKey)
+                    || string.Equals(before.DatabaseIsolationKey, after.DatabaseIsolationKey, StringComparison.OrdinalIgnoreCase)));
+        bool hardDeleted = before is { Found: true } && after is { Found: false } && afterObservable && sameTableTarget;
         bool softDeleted = false;
 
         List<string> changedColumns = [];
@@ -3658,6 +3747,42 @@ public static class FlowDataStateOracle
             || string.Equals(trimmed, "1", StringComparison.Ordinal);
     }
 
+    private static bool ChangedColumnsMatchRequestedFields(
+        IReadOnlyList<string> changedColumns,
+        IReadOnlySet<string>? requestedFields)
+    {
+        if (changedColumns.Count == 0 || requestedFields is null || requestedFields.Count == 0)
+        {
+            return false;
+        }
+
+        HashSet<string> normalizedRequested = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string raw in requestedFields)
+        {
+            string? norm = NormalizeEntityToken(raw);
+            if (!string.IsNullOrWhiteSpace(norm))
+            {
+                normalizedRequested.Add(norm);
+            }
+        }
+
+        if (normalizedRequested.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (string col in changedColumns)
+        {
+            string? normCol = NormalizeEntityToken(col);
+            if (!string.IsNullOrWhiteSpace(normCol) && normalizedRequested.Contains(normCol))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static async Task<FlowEntityRowSnapshot> CaptureFromServiceProviderAsync(
         IServiceProvider serviceProvider,
         string entityId,
@@ -3668,7 +3793,8 @@ public static class FlowDataStateOracle
         IReadOnlyDictionary<string, string>? explicitTableMappings,
         bool includeTableUniqueness,
         CancellationToken cancellationToken,
-        string? explicitTenantId = null)
+        string? explicitTenantId = null,
+        FlowEntityRowSnapshot? pinToSnapshot = null)
     {
         IServiceScopeFactory? scopeFactory = serviceProvider.GetService<IServiceScopeFactory>();
         if (scopeFactory is null)
@@ -3677,7 +3803,7 @@ public static class FlowDataStateOracle
         }
 
         using IServiceScope scope = scopeFactory.CreateScope();
-        IDisposable? tenantScope = ApplyAmbientTenantScope(scope.ServiceProvider, explicitTenantId);
+        IDisposable? tenantScope = ApplyAmbientTenantScope(scope.ServiceProvider, explicitTenantId, logger);
         try
         {
         List<DbContext> contexts = ResolveActiveDbContexts(scope.ServiceProvider, logger);
@@ -3721,6 +3847,98 @@ public static class FlowDataStateOracle
             return CreateUnobservableSnapshot(entityId);
         }
 
+        // V1b: When pinned to a prior found snapshot, query ONLY that exact table, schema, entity type, and database.
+        // Never re-search other tables (eliminates false RowDeleted=True when observedSqlTables differs across steps).
+        if (pinToSnapshot is { Found: true })
+        {
+            List<(DbContext Context, IEntityType EntityType, int Priority)> pinnedCandidates = [];
+            foreach ((DbContext ctx, IEntityType et) in allSinglePkEntities)
+            {
+                if (!string.IsNullOrWhiteSpace(pinToSnapshot.DbContextTypeName)
+                    && !string.Equals(ctx.GetType().FullName, pinToSnapshot.DbContextTypeName, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(pinToSnapshot.DatabaseIsolationKey))
+                {
+                    string? curDbKey = GetRelationalDatabaseIsolationKey(ctx, logger);
+                    if (!string.IsNullOrWhiteSpace(curDbKey)
+                        && !string.Equals(curDbKey, pinToSnapshot.DatabaseIsolationKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                }
+
+                string? etTable = et.GetTableName();
+                string? etSchema = et.GetSchema();
+                string etClr = et.ClrType.Name;
+
+                bool tableMatches = string.IsNullOrWhiteSpace(pinToSnapshot.TableName)
+                    || string.Equals(etTable, pinToSnapshot.TableName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(etClr, pinToSnapshot.TableName, StringComparison.OrdinalIgnoreCase);
+                bool schemaMatches = string.IsNullOrWhiteSpace(pinToSnapshot.SchemaName)
+                    || string.Equals(etSchema, pinToSnapshot.SchemaName, StringComparison.OrdinalIgnoreCase);
+                bool entityMatches = string.IsNullOrWhiteSpace(pinToSnapshot.EntityTypeName)
+                    || string.Equals(etClr, pinToSnapshot.EntityTypeName, StringComparison.OrdinalIgnoreCase);
+
+                if (tableMatches && schemaMatches)
+                {
+                    pinnedCandidates.Add((ctx, et, entityMatches ? 20 : 10));
+                }
+            }
+
+            if (pinnedCandidates.Count == 0)
+            {
+                return CreateUnobservableSnapshot(entityId);
+            }
+
+            FlowEntityRowSnapshot? pinnedMiss = null;
+            foreach ((DbContext dbContext, IEntityType entityType, _) in pinnedCandidates.OrderByDescending(static c => c.Priority))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                IKey? pk = entityType.FindPrimaryKey();
+                if (pk is null || pk.Properties.Count != 1)
+                {
+                    continue;
+                }
+
+                IProperty pkProp = pk.Properties[0];
+                if (!TryConvertPrimaryKey(entityId, pkProp.ClrType, out object? convertedKey) || convertedKey is null)
+                {
+                    continue;
+                }
+
+                FlowEntityRowSnapshot? queried = await QuerySingleEntityRowAsync(
+                        dbContext,
+                        entityType,
+                        pkProp,
+                        convertedKey,
+                        entityId,
+                        observationSource,
+                        includeTableUniqueness,
+                        logger,
+                        cancellationToken,
+                        explicitTenantId)
+                    .ConfigureAwait(false);
+
+                if (queried is null)
+                {
+                    continue;
+                }
+
+                if (queried.Found)
+                {
+                    return queried;
+                }
+
+                pinnedMiss ??= queried;
+            }
+
+            return pinnedMiss ?? CreateUnobservableSnapshot(entityId);
+        }
+
         string? normalizedHint = NormalizeEntityToken(resourceFamilyHint);
         string? singularHint = !string.IsNullOrWhiteSpace(normalizedHint)
             ? ResourceFlowGraphBuilder.SingularizeResourceName(normalizedHint)
@@ -3746,7 +3964,22 @@ public static class FlowDataStateOracle
             }
         }
 
-        List<(DbContext Context, IEntityType EntityType, int Priority)> candidates = [];
+        Dictionary<(DbContext Context, IEntityType EntityType), int> candidateMap = [];
+        void AddCandidate(DbContext ctx, IEntityType et, int prio)
+        {
+            if (candidateMap.TryGetValue((ctx, et), out int existing))
+            {
+                if (prio > existing)
+                {
+                    candidateMap[(ctx, et)] = prio;
+                }
+            }
+            else
+            {
+                candidateMap[(ctx, et)] = prio;
+            }
+        }
+
         bool usedGuidFallback = false;
 
         if (!string.IsNullOrWhiteSpace(normalizedHint))
@@ -3762,71 +3995,70 @@ public static class FlowDataStateOracle
                     if (!string.IsNullOrWhiteSpace(entityTable)
                         && string.Equals(entityTable, normalizedExplicitTable, StringComparison.OrdinalIgnoreCase))
                     {
-                        candidates.Add((ctx, et, 10));
+                        AddCandidate(ctx, et, 10);
                     }
                 }
 
-                if (candidates.Count == 0)
+                if (candidateMap.Count == 0)
                 {
                     return CreateUnobservableSnapshot(entityId);
                 }
             }
-
-            // Tier 2: Observed non-passive SQL tables from live request telemetry.
-            if (candidates.Count == 0 && normalizedObservedTables.Count > 0)
+            else
             {
-                foreach ((DbContext ctx, IEntityType et) in allSinglePkEntities)
+                // V1b: Merge Tier 2 (observed non-passive SQL tables) AND Tier 3 (resourceFamilyHint match)
+                // so that an unrelated observed SQL table (e.g. tenant_users or features during a rejected request)
+                // NEVER shadows or skips the true hint-matched entity table (e.g. users)!
+                if (normalizedObservedTables.Count > 0)
                 {
-                    string? entityTable = NormalizeEntityToken(et.GetTableName());
-                    if (!string.IsNullOrWhiteSpace(entityTable) && normalizedObservedTables.Contains(entityTable))
+                    foreach ((DbContext ctx, IEntityType et) in allSinglePkEntities)
                     {
-                        int hintBoost = ComputeEntityHintPriority(et, normalizedHint, singularHint);
-                        candidates.Add((ctx, et, 6 + hintBoost));
+                        string? entityTable = NormalizeEntityToken(et.GetTableName());
+                        if (!string.IsNullOrWhiteSpace(entityTable) && normalizedObservedTables.Contains(entityTable))
+                        {
+                            int hintBoost = ComputeEntityHintPriority(et, normalizedHint, singularHint);
+                            AddCandidate(ctx, et, 6 + hintBoost);
+                        }
                     }
                 }
-            }
 
-            // Tier 3: Resource family hint match against EF table name or CLR type name.
-            if (candidates.Count == 0)
-            {
                 foreach ((DbContext ctx, IEntityType et) in allSinglePkEntities)
                 {
                     int priority = ComputeEntityHintPriority(et, normalizedHint, singularHint);
                     if (priority > 0)
                     {
-                        candidates.Add((ctx, et, priority));
+                        AddCandidate(ctx, et, priority);
                     }
                 }
-            }
 
-            // Tier 4: Zero entity types matched the non-empty resourceFamilyHint -> NEVER fall back to scanning
-            // unrelated integer/string-keyed tables (which collide on small IDs like 1). Only when entityId is a
-            // globally unique non-empty RFC 4122 GUID may we probe Guid-PK tables strictly for an exact row hit.
-            if (candidates.Count == 0)
-            {
-                if (Guid.TryParse(entityId, out Guid parsedGuid) && parsedGuid != Guid.Empty)
+                // Tier 4: Zero entity types matched hint/observed tables -> only for a non-empty RFC 4122 GUID may
+                // we probe Guid-PK tables strictly for an exact row hit (never record an observable miss from Tier 4).
+                if (candidateMap.Count == 0)
                 {
-                    foreach ((DbContext ctx, IEntityType et) in allSinglePkEntities)
+                    if (Guid.TryParse(entityId, out Guid parsedGuid) && parsedGuid != Guid.Empty)
                     {
-                        IKey? pk = et.FindPrimaryKey();
-                        if (pk is null || pk.Properties.Count != 1)
+                        foreach ((DbContext ctx, IEntityType et) in allSinglePkEntities)
                         {
-                            continue;
+                            IKey? pk = et.FindPrimaryKey();
+                            if (pk is null || pk.Properties.Count != 1)
+                            {
+                                continue;
+                            }
+
+                            Type pkClrType = Nullable.GetUnderlyingType(pk.Properties[0].ClrType) ?? pk.Properties[0].ClrType;
+                            if (pkClrType == typeof(Guid))
+                            {
+                                AddCandidate(ctx, et, 0);
+                            }
                         }
 
-                        Type pkClrType = Nullable.GetUnderlyingType(pk.Properties[0].ClrType) ?? pk.Properties[0].ClrType;
-                        if (pkClrType == typeof(Guid))
-                        {
-                            candidates.Add((ctx, et, 0));
-                        }
+                        usedGuidFallback = candidateMap.Count > 0;
                     }
 
-                    usedGuidFallback = candidates.Count > 0;
-                }
-
-                if (candidates.Count == 0)
-                {
-                    return CreateUnobservableSnapshot(entityId);
+                    if (candidateMap.Count == 0)
+                    {
+                        return CreateUnobservableSnapshot(entityId);
+                    }
                 }
             }
         }
@@ -3839,9 +4071,12 @@ public static class FlowDataStateOracle
                 int priority = !string.IsNullOrWhiteSpace(entityTable) && normalizedObservedTables.Contains(entityTable)
                     ? 6
                     : 1;
-                candidates.Add((ctx, et, priority));
+                AddCandidate(ctx, et, priority);
             }
         }
+
+        List<(DbContext Context, IEntityType EntityType, int Priority)> candidates =
+            candidateMap.Select(static kv => (kv.Key.Context, kv.Key.EntityType, kv.Value)).ToList();
 
         FlowEntityRowSnapshot? observableMiss = null;
 
@@ -3870,7 +4105,8 @@ public static class FlowDataStateOracle
                     observationSource,
                     includeTableUniqueness,
                     logger,
-                    cancellationToken)
+                    cancellationToken,
+                    explicitTenantId)
                 .ConfigureAwait(false);
 
             if (queried is null)
@@ -3888,7 +4124,7 @@ public static class FlowDataStateOracle
                     && string.IsNullOrWhiteSpace(queried.IsolatedTenantDatabaseTenantId)
                     && !CrossTenantOwnershipResolver.EntityHasDirectTenantColumn(entityType, dbContext.Database.IsRelational()))
                 {
-                    string? victimDbKey = GetRelationalDatabaseIsolationKey(dbContext);
+                    string? victimDbKey = GetRelationalDatabaseIsolationKey(dbContext, logger);
                     string? victimDbName = dbContext.Database.IsRelational()
                         ? dbContext.Database.GetDbConnection().Database
                         : null;
@@ -3936,12 +4172,15 @@ public static class FlowDataStateOracle
         string observationSource,
         bool includeTableUniqueness,
         ILogger logger,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? explicitTenantScope = null)
     {
         string entityName = entityType.ClrType.Name;
         string? tableName = entityType.GetTableName();
         string? schema = entityType.GetSchema();
         bool isRelational = dbContext.Database.IsRelational();
+        string? dbIsolationKey = isRelational ? GetRelationalDatabaseIsolationKey(dbContext, logger) : null;
+        string? dbContextTypeName = dbContext.GetType().FullName;
         bool hasDirectOrRequiredModelPath = CrossTenantOwnershipResolver.EntityHasDirectOrRequiredStructuralTenantPath(entityType, isRelational);
 
         if (isRelational && !string.IsNullOrWhiteSpace(tableName))
@@ -4043,7 +4282,11 @@ public static class FlowDataStateOracle
                                 TenantOwnershipPath: tenantOwnershipPath,
                                 ResolvedParentRowValues: resolvedParentRowValues,
                                 ResolvedParentFkPaths: resolvedParentFkPaths,
-                                CandidateIncomingLinks: candidateIncomingLinks);
+                                CandidateIncomingLinks: candidateIncomingLinks,
+                                SchemaName: schema,
+                                DatabaseIsolationKey: dbIsolationKey,
+                                DbContextTypeName: dbContextTypeName,
+                                ExplicitTenantScope: explicitTenantScope);
                         }
 
                         return new FlowEntityRowSnapshot(
@@ -4054,7 +4297,11 @@ public static class FlowDataStateOracle
                             KeyValue: rawEntityId,
                             ColumnValues: EmptyColumns,
                             HasDbTenantScopePath: hasDirectOrRequiredModelPath,
-                            TenantScopeEvaluatedFromModel: true);
+                            TenantScopeEvaluatedFromModel: true,
+                            SchemaName: schema,
+                            DatabaseIsolationKey: dbIsolationKey,
+                            DbContextTypeName: dbContextTypeName,
+                            ExplicitTenantScope: explicitTenantScope);
                     }
                     finally
                     {
@@ -4094,7 +4341,11 @@ public static class FlowDataStateOracle
                     KeyValue: rawEntityId,
                     ColumnValues: EmptyColumns,
                     HasDbTenantScopePath: hasDirectOrRequiredModelPath,
-                    TenantScopeEvaluatedFromModel: true);
+                    TenantScopeEvaluatedFromModel: true,
+                    SchemaName: schema,
+                    DatabaseIsolationKey: dbIsolationKey,
+                    DbContextTypeName: dbContextTypeName,
+                    ExplicitTenantScope: explicitTenantScope);
             }
 
             Dictionary<string, string?> values = new(StringComparer.OrdinalIgnoreCase);
@@ -4163,7 +4414,11 @@ public static class FlowDataStateOracle
                 TenantOwnershipPath: inMemOwnershipPath,
                 ResolvedParentRowValues: inMemParentRowValues,
                 ResolvedParentFkPaths: inMemParentFkPaths,
-                CandidateIncomingLinks: inMemIncomingLinks);
+                CandidateIncomingLinks: inMemIncomingLinks,
+                SchemaName: schema,
+                DatabaseIsolationKey: dbIsolationKey,
+                DbContextTypeName: dbContextTypeName,
+                ExplicitTenantScope: explicitTenantScope);
         }
         catch (Exception ex)
         {
@@ -6944,7 +7199,8 @@ public static class FlowDataStateOracle
         IReadOnlyCollection<string>? observedSqlTables,
         IReadOnlyDictionary<string, string>? explicitTableMappings,
         ILogger logger,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? explicitTenantId = null)
     {
         List<(IServiceProvider Provider, string ObservationSource)> providers = [(hostServices, "LocalDbSnapshot")];
         try
@@ -7006,7 +7262,7 @@ public static class FlowDataStateOracle
             }
 
             using IServiceScope scope = scopeFactory.CreateScope();
-            using IDisposable? tenantScope = ApplyAmbientTenantScope(scope.ServiceProvider);
+            using IDisposable? tenantScope = ApplyAmbientTenantScope(scope.ServiceProvider, explicitTenantId, logger);
             List<DbContext> contexts = ResolveActiveDbContexts(scope.ServiceProvider, logger);
             if (contexts.Count == 0)
             {
@@ -8840,7 +9096,8 @@ public static class FlowDataStateOracle
 
     internal static IDisposable? ApplyAmbientTenantScope(
         IServiceProvider scopeServices,
-        string? explicitTenantId = null)
+        string? explicitTenantId = null,
+        ILogger? logger = null)
     {
         AmbientTenantScopeContext? ambient = s_ambientTenantScope.Value;
         if (ambient is null)
@@ -8854,7 +9111,7 @@ public static class FlowDataStateOracle
         }
         catch (Exception ex)
         {
-            NullLogger.Instance.LogDebug(
+            (logger ?? NullLogger.Instance).LogDebug(
                 ex,
                 "[FlowDataStateOracle] Ambient tenant scope bootstrap failed for tenant '{TenantId}': {Message}",
                 explicitTenantId ?? ambient.VictimTenantId ?? "(default)",
@@ -8863,7 +9120,7 @@ public static class FlowDataStateOracle
         }
     }
 
-    private static string? GetRelationalDatabaseIsolationKey(DbContext dbContext)
+    private static string? GetRelationalDatabaseIsolationKey(DbContext dbContext, ILogger? logger = null)
     {
         try
         {
@@ -8884,7 +9141,7 @@ public static class FlowDataStateOracle
         }
         catch (Exception ex)
         {
-            NullLogger.Instance.LogDebug(
+            (logger ?? NullLogger.Instance).LogDebug(
                 ex,
                 "[FlowDataStateOracle] Failed reading relational DB isolation key for '{DbContextType}': {Message}",
                 dbContext.GetType().FullName,
@@ -8920,7 +9177,8 @@ public static class FlowDataStateOracle
             using IServiceScope attackerScope = scopeFactory.CreateScope();
             using IDisposable? attackerTenantScope = ApplyAmbientTenantScope(
                 attackerScope.ServiceProvider,
-                ambient.AttackerTenantId);
+                ambient.AttackerTenantId,
+                logger);
 
             if (attackerScope.ServiceProvider.GetService(dbContextType) is not DbContext attackerDbContext
                 || !attackerDbContext.Database.IsRelational())
@@ -8928,7 +9186,7 @@ public static class FlowDataStateOracle
                 return victimSnapshot;
             }
 
-            string? attackerDbKey = GetRelationalDatabaseIsolationKey(attackerDbContext);
+            string? attackerDbKey = GetRelationalDatabaseIsolationKey(attackerDbContext, logger);
             if (string.IsNullOrWhiteSpace(attackerDbKey)
                 || string.Equals(victimDbKey, attackerDbKey, StringComparison.OrdinalIgnoreCase))
             {

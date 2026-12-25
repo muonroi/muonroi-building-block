@@ -4689,10 +4689,18 @@ public sealed class StatefulCrudAttackRunner
                     return;
                 }
 
-                // For non-idempotent mutating endpoints (POST/PUT/PATCH) where both Owner and Mismatch return 2xx
-                // with zero spoofed-tenant tokens introduced in response and zero SQL writes targeting the spoofed
-                // tenant, differences in echoed request inputs or generated child fields do not indicate spoofing.
+                // V3: Never emit Pass on a diverging POST/PUT/PATCH response when database observation is unavailable
+                // (for example POST /orders/search leaking another tenant's rows without naming the tenant in JSON).
+                // Require direct DB write telemetry proving the mutating endpoint actually executed SQL writes
+                // targeting only the owner's tenant (never the spoofed tenant).
+                int observedOwnerSqlWrites = outcome.Scope?.ExecutedWriteSqlCommands.Count ?? 0;
+                bool hasObservedOwnerDbWrite = outcome.Scope is not null
+                    && outcome.Scope.HasObservedSqlCommand
+                    && observedOwnerSqlWrites > 0
+                    && !writeTargetedSpoofedTenant;
+
                 if (isMutatingMethod &&
+                    hasObservedOwnerDbWrite &&
                     mismatchStatus is >= 200 and < 300 &&
                     !introducedSpoofedTenant &&
                     !writeTargetedSpoofedTenant &&
@@ -4705,7 +4713,7 @@ public sealed class StatefulCrudAttackRunner
                         Outcome: "Pass",
                         StatusCode: mismatchStatus,
                         Reason: "NoSpoofedTenantEffectObserved",
-                        Details: $"OwnerStatus={ownerStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}{auditSuffix}",
+                        Details: $"OwnerStatus={ownerStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}; ObservedOwnerSqlWrites={observedOwnerSqlWrites}{auditSuffix}",
                         OwnerStatusCode: ownerStatusCode,
                         OwnerDataState: ownerDataState));
                     return;
@@ -5715,9 +5723,10 @@ public sealed class StatefulCrudAttackRunner
                                                 hostServices,
                                                 seededEntityId,
                                                 crossTenantResourceHint,
-                                                logger: null,
+                                                logger: _logger,
                                                 cancellationToken: cancellationToken,
-                                                includeTableUniqueness: false);
+                                                includeTableUniqueness: false,
+                                                pinToSnapshot: crossTenantBeforeSnapshot);
                                             FlowDataDelta delta = FlowDataStateOracle.CompareSnapshots(
                                                 crossTenantBeforeSnapshot,
                                                 afterSnapshot,
@@ -6582,9 +6591,10 @@ public sealed class StatefulCrudAttackRunner
                                         hostServices,
                                         targetEntityId,
                                         bodyResourceHint,
-                                        logger: null,
+                                        logger: _logger,
                                         cancellationToken: cancellationToken,
-                                        includeTableUniqueness: false);
+                                        includeTableUniqueness: false,
+                                        pinToSnapshot: bodyBeforeSnapshot);
                                     FlowDataDelta bodyDelta = FlowDataStateOracle.CompareSnapshots(
                                         bodyBeforeSnapshot,
                                         bodyAfterSnapshot,
@@ -6764,9 +6774,10 @@ public sealed class StatefulCrudAttackRunner
                                 hostServices,
                                 targetEntityId,
                                 bodyResourceHint,
-                                logger: null,
+                                logger: _logger,
                                 cancellationToken: cancellationToken,
-                                includeTableUniqueness: false);
+                                includeTableUniqueness: false,
+                                pinToSnapshot: bodyBeforeSnapshot);
                             bodyPreDenialDelta = FlowDataStateOracle.CompareSnapshots(
                                 bodyBeforeSnapshot,
                                 bodyPreDenialAfter,
