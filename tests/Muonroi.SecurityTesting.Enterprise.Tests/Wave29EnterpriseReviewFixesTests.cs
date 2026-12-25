@@ -3023,6 +3023,208 @@ public sealed class Wave29EnterpriseReviewFixesTests
         }
     }
 
+    [Theory]
+    [InlineData("OPAQUE_VIEWER_LEAK", true)]
+    [InlineData("TOKEN_ADMIN_OK", false)]
+    [InlineData("TOKEN_VIEWER_LEAK", true)]
+    public async Task M2_Msec202_CustomAdapterJwtRoleClaimPrecedence_TokenAdminZeroFinding_TokenAndOpaqueViewerCritical(
+        string mode,
+        bool expectCritical)
+    {
+        string intraToken = string.Equals(mode, "OPAQUE_VIEWER_LEAK", StringComparison.Ordinal)
+            ? "intra-token"
+            : new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(
+                issuer: "m2-test",
+                audience: "m2-api",
+                claims:
+                [
+                    new Claim("tenant_id", TenantA),
+                    new Claim("sub", IntraUserId),
+                    new Claim("role", string.Equals(mode, "TOKEN_ADMIN_OK", StringComparison.Ordinal) ? "Admin" : "Viewer")
+                ],
+                expires: DateTime.UtcNow.AddHours(1)));
+
+        Guid adminRoleId = Guid.Parse("eeee4444-2910-4910-8910-000000000001");
+        Guid secondaryRoleId = Guid.Parse("eeee4444-2910-4910-8910-000000000002");
+        Guid ownerGuid = Guid.Parse(OwnerUserId);
+        Guid intraGuid = Guid.Parse(IntraUserId);
+        string dbName = $"wave30c_m2_{mode}_{Guid.NewGuid():N}";
+
+        ServiceCollection services = new();
+        services.AddDbContext<M1PrivilegeIdentityDbContext>(o => o.UseInMemoryDatabase(dbName));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        using (IServiceScope seedScope = sp.CreateScope())
+        {
+            M1PrivilegeIdentityDbContext db = seedScope.ServiceProvider.GetRequiredService<M1PrivilegeIdentityDbContext>();
+            db.Roles.AddRange(
+                new M1RoleEntity { Id = adminRoleId, Name = "Admin", IsDeleted = false },
+                new M1RoleEntity { Id = secondaryRoleId, Name = string.Equals(mode, "TOKEN_ADMIN_OK", StringComparison.Ordinal) ? "BranchManager" : "Viewer", IsDeleted = false });
+            db.Users.AddRange(
+                new M1UserEntity { Id = ownerGuid, UserName = "owner.admin", IsDeleted = false },
+                new M1UserEntity { Id = intraGuid, UserName = "intra.caller", IsDeleted = false });
+            db.UserRoles.AddRange(
+                new M1UserRoleEntity { Id = Guid.NewGuid(), UserId = ownerGuid, RoleId = adminRoleId, IsDeleted = false },
+                new M1UserRoleEntity { Id = Guid.NewGuid(), UserId = intraGuid, RoleId = secondaryRoleId, IsDeleted = false });
+            await db.SaveChangesAsync();
+        }
+
+        using HttpClient client = new(new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            string auth = req.Headers.Authorization?.Parameter ?? string.Empty;
+            if (string.Equals(auth, "lowpriv-token", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            }
+
+            if (string.Equals(auth, intraToken, StringComparison.Ordinal))
+            {
+                using IServiceScope reqScope = sp.CreateScope();
+                M1PrivilegeIdentityDbContext db = reqScope.ServiceProvider.GetRequiredService<M1PrivilegeIdentityDbContext>();
+                M1RoleEntity? row = await db.Roles.FirstOrDefaultAsync(r => r.Id == adminRoleId, ct);
+                if (row is not null)
+                {
+                    row.Name = $"Admin-Mutated-{Guid.NewGuid():N}"[..20];
+                    await db.SaveChangesAsync(ct);
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"isSuccess":true,"data":true}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        }))
+        {
+            BaseAddress = new Uri("http://localhost")
+        };
+
+        EnterpriseSecurityAuditOptions auditOptions = new();
+        auditOptions.SeededResourceIds["role"] = [adminRoleId.ToString("D")];
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = $"Wave30cM2_{mode}",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/roles/manage",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/roles/manage"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata
+                    {
+                        HasAuthorizeAttribute = true,
+                        Roles = ["Admin"]
+                    }
+                }
+            ]
+        };
+
+        StubHostContext hostContext = new(sp, () => client);
+        SecurityScenarioContext scenarioCtx = new()
+        {
+            HostContext = hostContext,
+            Graph = graph,
+            Client = client,
+            AuthAdapter = new M2CustomTokenAuthAdapter(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId, intraToken),
+            TenantAId = TenantA,
+            TenantBId = TenantB,
+            UserAId = OwnerUserId,
+            UserBId = IntraUserId
+        };
+
+        PrivilegeEscalationAndImpersonationPack pack = new(Microsoft.Extensions.Options.Options.Create(auditOptions));
+        SecurityScenarioResult result = await pack.ExecuteAsync(scenarioCtx);
+        IReadOnlyList<SecurityOracleVerificationRecord> ledger = GetMsec202Ledger(hostContext);
+
+        if (expectCritical)
+        {
+            MSecurityFinding finding = Assert.Single(result.Findings, static f => f.RuleId == MSecurityRuleIds.MSEC202);
+            Assert.Equal(MSecuritySeverity.Critical, finding.Severity);
+            Assert.Contains("IntraTenantNonOwner", finding.Evidence ?? string.Empty, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.DoesNotContain(result.Findings, static f => f.RuleId == MSecurityRuleIds.MSEC202);
+            SecurityOracleVerificationRecord intraRec = Assert.Single(ledger, static r => r.Persona == nameof(SecurityPersonaDescriptor.IntraTenantNonOwner));
+            Assert.Equal("NotEvaluated", intraRec.Outcome);
+            Assert.Equal("CallerPrivilegeUnproven", intraRec.Reason);
+            Assert.Contains("TokenHoldsRequiredRole", intraRec.Details ?? string.Empty, StringComparison.Ordinal);
+        }
+    }
+
+    private sealed class M2CustomTokenAuthAdapter(
+        string tenantA,
+        string tenantB,
+        string ownerUserId,
+        string attackerUserId,
+        string lowPrivUserId,
+        string intraUserId,
+        string intraToken) : ISecurityAuthAdapter
+    {
+        public string SchemeName => "M2CustomTokenTest";
+
+        public bool SupportsPersona(SecurityPersonaDescriptor persona) => persona switch
+        {
+            SecurityPersonaDescriptor.AuthorizedOwner => true,
+            SecurityPersonaDescriptor.Anonymous => true,
+            SecurityPersonaDescriptor.CrossTenantAttacker => true,
+            SecurityPersonaDescriptor.InsufficientPermissionOrRole => true,
+            SecurityPersonaDescriptor.IntraTenantNonOwner => true,
+            _ => false
+        };
+
+        public Task<SecurityAuthEnvelope> AuthenticateAsync(
+            SecurityPersonaAuthRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            SecurityAuthEnvelope env = request.Persona switch
+            {
+                SecurityPersonaDescriptor.Anonymous => SecurityAuthEnvelope.Anonymous(),
+                SecurityPersonaDescriptor.AuthorizedOwner => new SecurityAuthEnvelope
+                {
+                    Persona = request.Persona,
+                    BearerToken = "owner-token",
+                    ClaimTenantId = tenantA,
+                    TenantHeaderValue = tenantA,
+                    SubjectUserId = ownerUserId
+                },
+                SecurityPersonaDescriptor.CrossTenantAttacker => new SecurityAuthEnvelope
+                {
+                    Persona = request.Persona,
+                    BearerToken = "attacker-token",
+                    ClaimTenantId = tenantB,
+                    TenantHeaderValue = tenantB,
+                    SubjectUserId = attackerUserId
+                },
+                SecurityPersonaDescriptor.InsufficientPermissionOrRole => new SecurityAuthEnvelope
+                {
+                    Persona = request.Persona,
+                    BearerToken = "lowpriv-token",
+                    ClaimTenantId = tenantA,
+                    TenantHeaderValue = tenantA,
+                    SubjectUserId = lowPrivUserId
+                },
+                SecurityPersonaDescriptor.IntraTenantNonOwner => new SecurityAuthEnvelope
+                {
+                    Persona = request.Persona,
+                    BearerToken = intraToken,
+                    ClaimTenantId = tenantA,
+                    TenantHeaderValue = tenantA,
+                    SubjectUserId = intraUserId
+                },
+                _ => SecurityAuthEnvelope.Unsupported(request.Persona, "Unsupported")
+            };
+
+            return Task.FromResult(env);
+        }
+    }
+
     // =========================================================================
     // Helpers & Fixtures
     // =========================================================================

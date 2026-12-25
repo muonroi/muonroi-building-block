@@ -6121,4 +6121,142 @@ public sealed class Law2FixedRegressionTableTests
             app.UseEndpoints(static endpoints => endpoints.MapControllers());
         }
     }
+
+    // =========================================================================
+    // L2 (Wave 30c): Incoming History Table vs Pure Binary / Unique-Key Link Table
+    // =========================================================================
+
+    [Fact]
+    public async Task L2_IncomingLinkTable_HistoryTableCapsAtHigh_PureBinaryAndUniqueKeyStayCritical()
+    {
+        const string victimTenant = "11111111-1111-4111-8111-111111111111";
+        const string attackerTenant = "22222222-2222-4222-8222-222222222222";
+
+        await using SqliteConnection connection = new("Data Source=:memory:");
+        await connection.OpenAsync();
+
+        ServiceCollection services = new();
+        services.AddSingleton(connection);
+        services.AddDbContext<L2IncomingLinkTestDbContext>(opt => opt.UseSqlite(connection));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        Guid histItemA = Guid.Parse("70000000-0000-4000-8000-000000000001");
+        Guid histItemB = Guid.Parse("70000000-0000-4000-8000-000000000002");
+        Guid binItemA = Guid.Parse("70000000-0000-4000-8000-000000000003");
+        Guid binItemB = Guid.Parse("70000000-0000-4000-8000-000000000004");
+        Guid uniqItemA = Guid.Parse("70000000-0000-4000-8000-000000000005");
+        Guid uniqItemB = Guid.Parse("70000000-0000-4000-8000-000000000006");
+
+        using (IServiceScope seedScope = sp.CreateScope())
+        {
+            L2IncomingLinkTestDbContext db = seedScope.ServiceProvider.GetRequiredService<L2IncomingLinkTestDbContext>();
+            await db.Database.EnsureCreatedAsync();
+
+            db.HistoryRoots.AddRange(
+                new L2HistoryRoot { Id = histItemA, Title = "HistA" },
+                new L2HistoryRoot { Id = histItemB, Title = "HistB" });
+            db.HistoryLogs.AddRange(
+                new L2HistoryLog { Id = Guid.NewGuid(), RootId = histItemA, TenantId = victimTenant, Action = "CREATE", At = DateTime.UtcNow },
+                new L2HistoryLog { Id = Guid.NewGuid(), RootId = histItemB, TenantId = attackerTenant, Action = "CREATE", At = DateTime.UtcNow });
+
+            db.BinaryRoots.AddRange(
+                new L2BinaryRoot { Id = binItemA, Title = "BinA" },
+                new L2BinaryRoot { Id = binItemB, Title = "BinB" });
+            db.BinaryLinks.AddRange(
+                new L2BinaryLink { Id = Guid.NewGuid(), RootId = binItemA, TenantId = victimTenant },
+                new L2BinaryLink { Id = Guid.NewGuid(), RootId = binItemB, TenantId = attackerTenant });
+
+            db.UniqueRoots.AddRange(
+                new L2UniqueRoot { Id = uniqItemA, Title = "UniqA" },
+                new L2UniqueRoot { Id = uniqItemB, Title = "UniqB" });
+            db.UniqueLinks.AddRange(
+                new L2UniqueLink { Id = Guid.NewGuid(), RootId = uniqItemA, TenantId = victimTenant, Role = "Owner", Note = "Assigned" },
+                new L2UniqueLink { Id = Guid.NewGuid(), RootId = uniqItemB, TenantId = attackerTenant, Role = "Owner", Note = "Assigned" });
+
+            await db.SaveChangesAsync();
+        }
+
+        // 1. 4-column child history table without unique key -> IncomingLinkTableUnconfirmed -> capped at High, 0 Critical!
+        FlowEntityRowSnapshot histSnap = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(sp, histItemA.ToString("D"), "historyroots");
+        histSnap.Found.Should().BeTrue();
+        histSnap.CandidateIncomingLinks.Should().NotBeNullOrEmpty();
+        CandidateIncomingLinkEvidence histLink = histSnap.CandidateIncomingLinks!.Single(static l => l.TenantColumnName == "TenantId");
+        histLink.DomainColumnCount.Should().Be(4);
+        histLink.HasUniqueOrCompositeKeyOnRefAndTenant.Should().BeFalse();
+
+        CrossTenantGateDecision histGate = CrossTenantVerdictGate.EvaluateWrite(
+            ownerSnapshot: histSnap,
+            hasVerifiedTargetRowMutation: true,
+            victimTenantId: victimTenant,
+            attackerTenantId: attackerTenant,
+            targetEntityId: histItemA.ToString("D"));
+        histGate.AllowCritical.Should().BeFalse();
+        histGate.AllowFinding.Should().BeTrue();
+        histGate.MaxAllowedSeverity.Should().Be(MSecuritySeverity.High);
+        histGate.Ownership.ProofSource.Should().Be(RowOwnershipProofSource.IncomingLinkTableUnconfirmed);
+        histGate.GateEvidence.Should().Contain("IncomingLinkTableOwnershipUnconfirmed=True");
+
+        // 2. Pure 2-column binary link table -> VerifiedLinkTable -> Critical!
+        FlowEntityRowSnapshot binSnap = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(sp, binItemA.ToString("D"), "binaryroots");
+        binSnap.Found.Should().BeTrue();
+        binSnap.CandidateIncomingLinks.Should().NotBeNullOrEmpty();
+        CandidateIncomingLinkEvidence binLink = binSnap.CandidateIncomingLinks!.Single(static l => l.TenantColumnName == "TenantId");
+        binLink.DomainColumnCount.Should().Be(2);
+
+        CrossTenantGateDecision binGate = CrossTenantVerdictGate.EvaluateWrite(
+            ownerSnapshot: binSnap,
+            hasVerifiedTargetRowMutation: true,
+            victimTenantId: victimTenant,
+            attackerTenantId: attackerTenant,
+            targetEntityId: binItemA.ToString("D"));
+        binGate.AllowCritical.Should().BeTrue();
+        binGate.MaxAllowedSeverity.Should().Be(MSecuritySeverity.Critical);
+        binGate.Ownership.ProofSource.Should().Be(RowOwnershipProofSource.VerifiedLinkTable);
+
+        // 3. 4-column link table WITH unique index on (RootId, TenantId) -> VerifiedLinkTable -> Critical!
+        FlowEntityRowSnapshot uniqSnap = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(sp, uniqItemA.ToString("D"), "uniqueroots");
+        uniqSnap.Found.Should().BeTrue();
+        uniqSnap.CandidateIncomingLinks.Should().NotBeNullOrEmpty();
+        CandidateIncomingLinkEvidence uniqLink = uniqSnap.CandidateIncomingLinks!.Single(static l => l.TenantColumnName == "TenantId");
+        uniqLink.DomainColumnCount.Should().Be(4);
+        uniqLink.HasUniqueOrCompositeKeyOnRefAndTenant.Should().BeTrue();
+
+        CrossTenantGateDecision uniqGate = CrossTenantVerdictGate.EvaluateWrite(
+            ownerSnapshot: uniqSnap,
+            hasVerifiedTargetRowMutation: true,
+            victimTenantId: victimTenant,
+            attackerTenantId: attackerTenant,
+            targetEntityId: uniqItemA.ToString("D"));
+        uniqGate.AllowCritical.Should().BeTrue();
+        uniqGate.MaxAllowedSeverity.Should().Be(MSecuritySeverity.Critical);
+        uniqGate.Ownership.ProofSource.Should().Be(RowOwnershipProofSource.VerifiedLinkTable);
+    }
+
+    public sealed class L2HistoryRoot { public Guid Id { get; set; } public string Title { get; set; } = string.Empty; }
+    public sealed class L2HistoryLog { public Guid Id { get; set; } public Guid RootId { get; set; } public L2HistoryRoot? Root { get; set; } public string TenantId { get; set; } = string.Empty; public string Action { get; set; } = string.Empty; public DateTime At { get; set; } }
+    public sealed class L2BinaryRoot { public Guid Id { get; set; } public string Title { get; set; } = string.Empty; }
+    public sealed class L2BinaryLink { public Guid Id { get; set; } public Guid RootId { get; set; } public L2BinaryRoot? Root { get; set; } public string TenantId { get; set; } = string.Empty; }
+    public sealed class L2UniqueRoot { public Guid Id { get; set; } public string Title { get; set; } = string.Empty; }
+    public sealed class L2UniqueLink { public Guid Id { get; set; } public Guid RootId { get; set; } public L2UniqueRoot? Root { get; set; } public string TenantId { get; set; } = string.Empty; public string Role { get; set; } = string.Empty; public string Note { get; set; } = string.Empty; }
+
+    public sealed class L2IncomingLinkTestDbContext(DbContextOptions<L2IncomingLinkTestDbContext> options) : DbContext(options)
+    {
+        public DbSet<L2HistoryRoot> HistoryRoots => Set<L2HistoryRoot>();
+        public DbSet<L2HistoryLog> HistoryLogs => Set<L2HistoryLog>();
+        public DbSet<L2BinaryRoot> BinaryRoots => Set<L2BinaryRoot>();
+        public DbSet<L2BinaryLink> BinaryLinks => Set<L2BinaryLink>();
+        public DbSet<L2UniqueRoot> UniqueRoots => Set<L2UniqueRoot>();
+        public DbSet<L2UniqueLink> UniqueLinks => Set<L2UniqueLink>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<L2HistoryLog>().HasOne(static x => x.Root).WithMany().HasForeignKey(static x => x.RootId);
+            modelBuilder.Entity<L2BinaryLink>().HasOne(static x => x.Root).WithMany().HasForeignKey(static x => x.RootId);
+            modelBuilder.Entity<L2UniqueLink>(e =>
+            {
+                e.HasOne(static x => x.Root).WithMany().HasForeignKey(static x => x.RootId);
+                e.HasIndex(static x => new { x.RootId, x.TenantId }).IsUnique();
+            });
+        }
+    }
 }

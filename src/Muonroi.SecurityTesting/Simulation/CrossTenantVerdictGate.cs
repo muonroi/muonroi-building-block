@@ -264,6 +264,19 @@ public static class CrossTenantVerdictGate
                     $"CrossTenantGate=ApprovedHighUnconfirmedParentFk; Operation={operationKind}; Ownership=Tenant({ownership.TenantId}); ProofSource=ParentFkUnconfirmed; {CrossTenantOwnershipResolver.UnconfirmedParentFkEvidence}; Path={ownership.ResolutionPath}");
         }
 
+        // L2: Unconfirmed multi-column incoming link/history table inference is capped at High and explicitly labeled.
+        if (ownership.ProofSource == RowOwnershipProofSource.IncomingLinkTableUnconfirmed)
+        {
+            return new CrossTenantGateDecision(
+                AllowCritical: false,
+                Verdict: "ConfirmedFail",
+                MaxAllowedSeverity: MSecuritySeverity.High,
+                Reason: effectiveApprovedReason,
+                Ownership: ownership,
+                GateEvidence:
+                    $"CrossTenantGate=ApprovedHighUnconfirmedIncomingLink; Operation={operationKind}; Ownership=Tenant({ownership.TenantId}); ProofSource=IncomingLinkTableUnconfirmed; {CrossTenantOwnershipResolver.UnconfirmedIncomingLinkEvidence}; Path={ownership.ResolutionPath}");
+        }
+
         string confirmationSuffix = string.IsNullOrWhiteSpace(ownership.ConfirmationEvidence)
             ? string.Empty
             : $"; {ownership.ConfirmationEvidence}";

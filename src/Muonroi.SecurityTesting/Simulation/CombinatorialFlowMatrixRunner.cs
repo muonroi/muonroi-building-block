@@ -23206,6 +23206,20 @@ public sealed class CombinatorialFlowMatrixRunner(
                     finding.Message += " [ParentFkOwnershipUnconfirmed — needs ownership confirmation / cần xác nhận quan hệ sở hữu]";
                 }
             }
+            else if (!string.IsNullOrWhiteSpace(finding.Evidence)
+                && finding.Evidence.Contains("ProofSource=IncomingLinkTableUnconfirmed", StringComparison.OrdinalIgnoreCase))
+            {
+                if (finding.Severity > MSecuritySeverity.High)
+                {
+                    finding.Severity = MSecuritySeverity.High;
+                }
+
+                if (!string.IsNullOrWhiteSpace(finding.Message)
+                    && !finding.Message.Contains("IncomingLinkTableOwnershipUnconfirmed", StringComparison.OrdinalIgnoreCase))
+                {
+                    finding.Message += " [IncomingLinkTableOwnershipUnconfirmed — needs ownership confirmation / cần xác nhận quan hệ sở hữu]";
+                }
+            }
 
             if (finding.Severity > MSecuritySeverity.Medium
                 && IsKeywordOnlyFindingWithoutDbOrRuntimeProof(finding.Evidence))

@@ -57,7 +57,15 @@ public enum RowOwnershipProofSource
     /// positively confirmed either by an observed application SQL query filtering by that parent's tenant column
     /// or by an explicit user declaration in <c>DeclaredParentTenantOwnershipPaths</c>.
     /// </summary>
-    ParentFkConfirmedByAppOrUser = 4
+    ParentFkConfirmedByAppOrUser = 4,
+
+    /// <summary>
+    /// Tenant value was read from an incoming child/history table with extra non-key payload columns
+    /// (more than 2 domain columns), no composite primary key or unique index on <c>(RefColumn, TenantColumn)</c>,
+    /// and neither an observed application SQL filter nor a user declaration confirming ownership.
+    /// Findings using this proof source are capped at <see cref="MSecuritySeverity.High"/> and labeled as needing ownership confirmation.
+    /// </summary>
+    IncomingLinkTableUnconfirmed = 5
 }
 
 /// <summary>
@@ -85,12 +93,16 @@ public sealed record ResolvedParentFkPath(
 /// <param name="TenantColumnName">Candidate tenant column/property name in the link table.</param>
 /// <param name="TargetActiveTenants">Distinct non-empty active (non-soft-deleted) tenant values linked to the specific target row.</param>
 /// <param name="ActiveTargetEntityLinks">Sample of active <c>(RefKey, TenantValue)</c> pairs whose <c>RefKey</c> was verified via <c>INNER JOIN</c> to exist as a real PK in the target table.</param>
+/// <param name="DomainColumnCount">Total number of non-surrogate, non-audit, non-soft-delete domain columns in the candidate link table (a pure binary link table has 2).</param>
+/// <param name="HasUniqueOrCompositeKeyOnRefAndTenant">Whether EF metadata defines a primary key, alternate key, or unique index strictly covering <c>(RefColumnName, TenantColumnName)</c>.</param>
 public sealed record CandidateIncomingLinkEvidence(
     string LinkTableName,
     string RefColumnName,
     string TenantColumnName,
     IReadOnlyList<string> TargetActiveTenants,
-    IReadOnlyList<KeyValuePair<string, string>> ActiveTargetEntityLinks);
+    IReadOnlyList<KeyValuePair<string, string>> ActiveTargetEntityLinks,
+    int DomainColumnCount = 2,
+    bool HasUniqueOrCompositeKeyOnRefAndTenant = false);
 
 /// <summary>
 /// Captures runtime SQL proof that the application itself queries or filters a child table by a joined parent table's tenant column.
@@ -171,6 +183,9 @@ public static class CrossTenantOwnershipResolver
     /// </summary>
     internal const string UnconfirmedParentFkEvidence =
         "OwnershipConfirmationRequired=True; Label=needs ownership confirmation (cần xác nhận quan hệ sở hữu)";
+
+    internal const string UnconfirmedIncomingLinkEvidence =
+        "IncomingLinkTableOwnershipUnconfirmed=True; OwnershipConfirmationRequired=True; Label=needs ownership confirmation (cần xác nhận quan hệ sở hữu)";
 
     private static readonly HashSet<string> TenantColumnNameHintSet = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -1019,7 +1034,7 @@ public static class CrossTenantOwnershipResolver
         }
 
         // =========================================================================
-        // Priority 2: Incoming link/join tables verified by values (K3)
+        // Priority 2: Incoming link/join tables verified by values (K3 + L2)
         // =========================================================================
         if (ownerSnapshot.CandidateIncomingLinks is { Count: > 0 })
         {
@@ -1036,7 +1051,9 @@ public static class CrossTenantOwnershipResolver
                 targetEntityId,
                 ownerCreatedBaselineSnapshot,
                 attackerBaselineSnapshot,
-                attackerBaselineEntityId);
+                attackerBaselineEntityId,
+                appProvenParentTenantFilters,
+                declaredParentTenantOwnershipPaths);
 
             if (linkResolution is not null)
             {
@@ -1324,7 +1341,9 @@ public static class CrossTenantOwnershipResolver
         string? targetEntityId,
         FlowEntityRowSnapshot? ownerCreatedBaselineSnapshot,
         FlowEntityRowSnapshot? attackerBaselineSnapshot,
-        string? attackerBaselineEntityId)
+        string? attackerBaselineEntityId,
+        IReadOnlyList<ObservedParentTenantFilterProof>? appProvenParentTenantFilters = null,
+        IReadOnlySet<string>? declaredParentTenantOwnershipPaths = null)
     {
         if (ownerSnapshot.CandidateIncomingLinks is not { Count: > 0 })
         {
@@ -1360,7 +1379,7 @@ public static class CrossTenantOwnershipResolver
         AddIfNonEmpty(attackerPkHints, normalizedAttackerUser);
 
         bool sharedAcrossBoth = false;
-        List<(string TenantVal, string LinkPath)> verifiedLinkResolutions = [];
+        List<(string TenantVal, string LinkPath, RowOwnershipProofSource ProofSource, string? ConfirmationEvidence)> verifiedLinkResolutions = [];
 
         foreach (CandidateIncomingLinkEvidence link in ownerSnapshot.CandidateIncomingLinks)
         {
@@ -1477,16 +1496,51 @@ public static class CrossTenantOwnershipResolver
                 continue;
             }
 
-            string linkPath = $"VerifiedLinkTable:{link.LinkTableName}({link.RefColumnName}->{link.TenantColumnName})";
+            // L2: Distinguish strong incoming membership/link tables from child history/audit/event tables
+            // that carry extra payload columns (e.g., (PriceId, TenantId, Action, At)) without a composite PK
+            // or unique index on (Ref, Tenant) and without observed app SQL filtering or user declaration.
+            bool isPureBinaryLink = link.DomainColumnCount <= 2;
+            bool isUniqueOrCompositeKey = link.HasUniqueOrCompositeKeyOnRefAndTenant;
+            string? sqlConfirmation = FindObservedLinkTableFilterProof(
+                tableLabel,
+                ownerSnapshot.EntityTypeName,
+                link,
+                appProvenParentTenantFilters);
+            bool isUserDeclared = MatchesDeclaredIncomingLinkPath(
+                tableLabel,
+                ownerSnapshot.EntityTypeName,
+                link,
+                declaredParentTenantOwnershipPaths);
+
+            bool isStrongLinkTable = isPureBinaryLink
+                || isUniqueOrCompositeKey
+                || !string.IsNullOrWhiteSpace(sqlConfirmation)
+                || isUserDeclared;
+
+            RowOwnershipProofSource linkProofSource = isStrongLinkTable
+                ? RowOwnershipProofSource.VerifiedLinkTable
+                : RowOwnershipProofSource.IncomingLinkTableUnconfirmed;
+            string? linkConfirmationEvidence = !string.IsNullOrWhiteSpace(sqlConfirmation)
+                ? sqlConfirmation
+                : isUserDeclared
+                    ? $"DeclaredLinkOwnership={link.LinkTableName}({link.RefColumnName}->{link.TenantColumnName})"
+                    : isUniqueOrCompositeKey
+                        ? $"LinkUniqueKey={link.LinkTableName}({link.RefColumnName},{link.TenantColumnName})"
+                        : isStrongLinkTable
+                            ? null
+                            : UnconfirmedIncomingLinkEvidence;
+
+            string linkPrefix = isStrongLinkTable ? "VerifiedLinkTable" : "UnconfirmedLinkTable";
+            string linkPath = $"{linkPrefix}:{link.LinkTableName}({link.RefColumnName}->{link.TenantColumnName})";
             if (targetActiveSet.Count == 1)
             {
-                verifiedLinkResolutions.Add((targetActiveSet.First(), linkPath));
+                verifiedLinkResolutions.Add((targetActiveSet.First(), linkPath, linkProofSource, linkConfirmationEvidence));
             }
             else
             {
                 foreach (string distinctTenant in targetActiveSet.OrderBy(static t => t, StringComparer.Ordinal))
                 {
-                    verifiedLinkResolutions.Add((distinctTenant, linkPath));
+                    verifiedLinkResolutions.Add((distinctTenant, linkPath, linkProofSource, linkConfirmationEvidence));
                 }
             }
         }
@@ -1526,6 +1580,10 @@ public static class CrossTenantOwnershipResolver
                 ProofSource: RowOwnershipProofSource.None);
         }
 
+        var chosen = verifiedLinkResolutions
+            .OrderByDescending(static r => r.ProofSource == RowOwnershipProofSource.VerifiedLinkTable)
+            .First();
+
         return ClassifyResolvedStoredTenant(
             storedTenant: distinctLinkTenants[0],
             ownerUserId: resolvedOwnerUserId,
@@ -1533,9 +1591,102 @@ public static class CrossTenantOwnershipResolver
             normalizedVictimTenant: normalizedVictimTenant,
             normalizedAttackerTenant: normalizedAttackerTenant,
             attackerBaselineStoredTenant: normalizedAttackerTenant,
-            successReason: "VerifiedLinkTableTenant",
-            resolutionPath: verifiedLinkResolutions[0].LinkPath,
-            successProofSource: RowOwnershipProofSource.VerifiedLinkTable);
+            successReason: chosen.ProofSource == RowOwnershipProofSource.VerifiedLinkTable
+                ? "VerifiedLinkTableTenant"
+                : "UnconfirmedLinkTableTenant",
+            resolutionPath: chosen.LinkPath,
+            successProofSource: chosen.ProofSource,
+            successConfirmationEvidence: chosen.ConfirmationEvidence);
+    }
+
+    private static string? FindObservedLinkTableFilterProof(
+        string tableLabel,
+        string? entityTypeName,
+        CandidateIncomingLinkEvidence link,
+        IReadOnlyList<ObservedParentTenantFilterProof>? appProvenFilters)
+    {
+        if (appProvenFilters is not { Count: > 0 })
+        {
+            return null;
+        }
+
+        string normRootTable = NormalizeTableOrEntityName(tableLabel);
+        string normRootEntity = NormalizeTableOrEntityName(entityTypeName);
+        string normLinkTable = NormalizeTableOrEntityName(link.LinkTableName);
+        string normTenantCol = NormalizeColumnIdentifier(link.TenantColumnName);
+
+        foreach (ObservedParentTenantFilterProof proof in appProvenFilters)
+        {
+            string normChild = NormalizeTableOrEntityName(proof.ChildTableName);
+            string normParent = NormalizeTableOrEntityName(proof.ParentTableName);
+            bool matchesRoot = (!string.IsNullOrEmpty(normRootTable) && string.Equals(normChild, normRootTable, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrEmpty(normRootEntity) && string.Equals(normChild, normRootEntity, StringComparison.OrdinalIgnoreCase));
+            bool matchesLink = !string.IsNullOrEmpty(normLinkTable)
+                && string.Equals(normParent, normLinkTable, StringComparison.OrdinalIgnoreCase);
+
+            if (!matchesRoot || !matchesLink)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(normTenantCol)
+                && !string.IsNullOrWhiteSpace(proof.ParentTenantColumnName)
+                && !string.Equals(NormalizeColumnIdentifier(proof.ParentTenantColumnName), normTenantCol, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            return $"AppSqlLinkFilterProof={proof.SqlExcerpt}";
+        }
+
+        return null;
+    }
+
+    private static bool MatchesDeclaredIncomingLinkPath(
+        string tableLabel,
+        string? entityTypeName,
+        CandidateIncomingLinkEvidence link,
+        IReadOnlySet<string>? declaredPaths)
+    {
+        if (declaredPaths is not { Count: > 0 })
+        {
+            return false;
+        }
+
+        string normLink = NormalizeTableOrEntityName(link.LinkTableName);
+        string normRef = NormalizeColumnIdentifier(link.RefColumnName);
+        string normTenant = NormalizeColumnIdentifier(link.TenantColumnName);
+        string normRoot = NormalizeTableOrEntityName(tableLabel);
+        string normEntity = NormalizeTableOrEntityName(entityTypeName);
+
+        foreach (string raw in declaredPaths)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            string trimmed = raw.Trim();
+            if (trimmed.Contains(link.LinkTableName, StringComparison.OrdinalIgnoreCase)
+                && (trimmed.Contains(link.RefColumnName, StringComparison.OrdinalIgnoreCase)
+                    || trimmed.Contains(link.TenantColumnName, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            string normalized = NormalizeColumnIdentifier(trimmed);
+            if (!string.IsNullOrEmpty(normLink)
+                && normalized.Contains(normLink, StringComparison.OrdinalIgnoreCase)
+                && (normalized.Contains(normRef, StringComparison.OrdinalIgnoreCase)
+                    || normalized.Contains(normTenant, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrEmpty(normRoot) && normalized.Contains(normRoot, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrEmpty(normEntity) && normalized.Contains(normEntity, StringComparison.OrdinalIgnoreCase))))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static List<ResolvedParentFkPath> CollectEffectiveParentFkPaths(

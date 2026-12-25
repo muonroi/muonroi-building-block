@@ -3579,7 +3579,9 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         }
 
         // External / custom ISecurityAuthAdapter: authenticate once (no HTTP call) to obtain caller identity
-        // and verify support, then check explicit PersonaRoleIds and DB user-role tables.
+        // and verify support, then check (1) readable JWT role claims FIRST (M2), falling back to
+        // (2) explicit PersonaRoleIds and (3) DB user-role tables ONLY when the token is opaque/unreadable
+        // or carries no role claims.
         SecurityAuthEnvelope? callerEnvelope = await GetCachedPersonaEnvelopeAsync(
             persona,
             authEndpoint,
@@ -3605,6 +3607,61 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 Detail: $"Endpoint declares Permissions=[{string.Join(",", requiredStringPermissions.OrderBy(static p => p, StringComparer.OrdinalIgnoreCase))}] without comparable Roles");
         }
 
+        SecurityAuthEnvelope? ownerEnvelope = await GetCachedPersonaEnvelopeAsync(
+            SecurityPersonaDescriptor.AuthorizedOwner,
+            endpoint,
+            context,
+            cachedAuthEnvelopes,
+            cancellationToken).ConfigureAwait(false);
+
+        // M2 Channel 1 (Custom AuthAdapter): Inspect JWT role claims FIRST.
+        // If the token is a readable JWT carrying role claim(s):
+        // - If it holds a required role (or shares owner's JWT role), caller is NOT proven unprivileged -> CallerPrivilegeUnproven (0 finding).
+        // - If it carries explicit role claim(s) and NONE match requiredRoles (nor owner's JWT role), that is the strongest proof
+        //   that caller lacks the required role (e.g., token carries "Viewer" while endpoint demands "Admin").
+        // Only fall through to PersonaRoleIds / DB roles when the token is unreadable/opaque or carries zero role claims.
+        string? callerRawToken = ExtractBearerTokenFromEnvelope(callerEnvelope);
+        ExtractJwtPrivileges(
+            callerRawToken,
+            effectiveSeedOptions,
+            out HashSet<string> callerJwtRoles,
+            out _,
+            out _);
+
+        HashSet<string> ownerJwtRoles = new(StringComparer.OrdinalIgnoreCase);
+        string? ownerRawToken = ExtractBearerTokenFromEnvelope(ownerEnvelope);
+        if (!string.IsNullOrWhiteSpace(ownerRawToken))
+        {
+            ExtractJwtPrivileges(ownerRawToken, effectiveSeedOptions, out ownerJwtRoles, out _, out _);
+        }
+
+        if (callerJwtRoles.Count > 0)
+        {
+            if (SharesAnyValue(callerJwtRoles, requiredRoles))
+            {
+                return new CallerPrivilegeProofResult(
+                    IsProvenUnprivileged: false,
+                    IsPersonaUnsupported: false,
+                    ProofSource: "TokenHoldsRequiredRole",
+                    Detail: $"RequiredRoles=[{string.Join(",", requiredRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]; TokenRoles=[{string.Join(",", callerJwtRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]");
+            }
+
+            if (SharesAnyValue(callerJwtRoles, ownerJwtRoles))
+            {
+                return new CallerPrivilegeProofResult(
+                    IsProvenUnprivileged: false,
+                    IsPersonaUnsupported: false,
+                    ProofSource: "TokenSharesOwnerRole",
+                    Detail: $"TokenRoles=[{string.Join(",", callerJwtRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]");
+            }
+
+            return new CallerPrivilegeProofResult(
+                IsProvenUnprivileged: true,
+                IsPersonaUnsupported: false,
+                ProofSource: "TokenMissingRequiredRole",
+                Detail: $"RequiredRoles=[{string.Join(",", requiredRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]; TokenRoles=[{string.Join(",", callerJwtRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]");
+        }
+
         // Resolve owner's known roles (if available) as a peer-admin safety guard: if the caller holds
         // the same role as AuthorizedOwner, never classify the caller as unprivileged.
         HashSet<string> ownerRoleIds = new(StringComparer.OrdinalIgnoreCase);
@@ -3614,12 +3671,6 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             ResolveRoleTokensFromCatalog(declaredOwnerRoles, catalog, ownerRoleIds, ownerRoleNames, out _);
         }
 
-        SecurityAuthEnvelope? ownerEnvelope = await GetCachedPersonaEnvelopeAsync(
-            SecurityPersonaDescriptor.AuthorizedOwner,
-            endpoint,
-            context,
-            cachedAuthEnvelopes,
-            cancellationToken).ConfigureAwait(false);
         CollectDbRolesForIdentity(
             ExtractIdentityKeys(ownerEnvelope, context.UserAId),
             catalog,
@@ -3854,6 +3905,33 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 sink.Add(part);
             }
         }
+    }
+
+    private static string? ExtractBearerTokenFromEnvelope(SecurityAuthEnvelope? envelope)
+    {
+        if (envelope is null)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(envelope.BearerToken))
+        {
+            return envelope.BearerToken;
+        }
+
+        if (envelope.Headers is not null)
+        {
+            foreach ((string key, string val) in envelope.Headers)
+            {
+                if (string.Equals(key, "Authorization", StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrWhiteSpace(val))
+                {
+                    return val;
+                }
+            }
+        }
+
+        return null;
     }
 
     private void ExtractJwtPrivileges(

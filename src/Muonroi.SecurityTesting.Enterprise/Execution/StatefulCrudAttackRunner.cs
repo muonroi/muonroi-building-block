@@ -4127,7 +4127,8 @@ public sealed class StatefulCrudAttackRunner
                                     }
 
                                     bool isUnconfirmedParentFk = crossTenantGateDecision is not null
-                                        && crossTenantGateDecision.Ownership.ProofSource == RowOwnershipProofSource.ParentFkUnconfirmed;
+                                        && crossTenantGateDecision.Ownership.ProofSource is RowOwnershipProofSource.ParentFkUnconfirmed
+                                            or RowOwnershipProofSource.IncomingLinkTableUnconfirmed;
                                     if (isUnconfirmedParentFk && crossTenantGateDecision is not null)
                                     {
                                         if (severity > crossTenantGateDecision.MaxAllowedSeverity)
@@ -4948,7 +4949,8 @@ public sealed class StatefulCrudAttackRunner
                             }
 
                             bool isBodyUnconfirmedParentFk = bodyGateDecision is not null
-                                && bodyGateDecision.Ownership.ProofSource == RowOwnershipProofSource.ParentFkUnconfirmed;
+                                && bodyGateDecision.Ownership.ProofSource is RowOwnershipProofSource.ParentFkUnconfirmed
+                                    or RowOwnershipProofSource.IncomingLinkTableUnconfirmed;
                             if (isBodyUnconfirmedParentFk && bodyGateDecision is not null)
                             {
                                 if (severity > bodyGateDecision.MaxAllowedSeverity)
@@ -5071,9 +5073,13 @@ public sealed class StatefulCrudAttackRunner
                                     : string.Empty;
                                 string gateSeg = bodyPreDenialGate is not null ? $"; {bodyPreDenialGate.GateEvidence}" : string.Empty;
                                 string preDenialMsg = $"Partial Cross-Tenant Body-ID BOLA (Pre-Denial DB Write) on '{endpoint.EndpointId}': although the final response rejected '{bodyPreGateAttackerTenant}/{bodyPreGateAttackerUser}' (HTTP {status.ToString(CultureInfo.InvariantCulture)}), a database write mutated Tenant-A entity '{targetEntityId}' (body field '{bodyFieldName}') before authorization denied the request.";
-                                if (bodyPreDenialGate is not null && bodyPreDenialGate.Ownership.ProofSource == RowOwnershipProofSource.ParentFkUnconfirmed)
+                                if (bodyPreDenialGate is not null
+                                    && bodyPreDenialGate.Ownership.ProofSource is RowOwnershipProofSource.ParentFkUnconfirmed
+                                        or RowOwnershipProofSource.IncomingLinkTableUnconfirmed)
                                 {
-                                    preDenialMsg += UnconfirmedParentFkMessageSuffix;
+                                    preDenialMsg += bodyPreDenialGate.Ownership.ProofSource == RowOwnershipProofSource.IncomingLinkTableUnconfirmed
+                                        ? UnconfirmedIncomingLinkMessageSuffix
+                                        : UnconfirmedParentFkMessageSuffix;
                                 }
 
                                 findings.Add(new MSecurityFinding
@@ -17077,6 +17083,9 @@ public sealed class StatefulCrudAttackRunner
     private const string UnconfirmedParentFkMessageSuffix =
         " [ParentFkOwnershipUnconfirmed — needs ownership confirmation / cần xác nhận quan hệ sở hữu]";
 
+    private const string UnconfirmedIncomingLinkMessageSuffix =
+        " [IncomingLinkTableOwnershipUnconfirmed — needs ownership confirmation / cần xác nhận quan hệ sở hữu]";
+
     private static IReadOnlySet<string>? ResolveDeclaredParentTenantOwnershipPaths(IServiceProvider hostServices)
     {
         HashSet<string> declared = new(StringComparer.OrdinalIgnoreCase);
@@ -17265,7 +17274,8 @@ public sealed class StatefulCrudAttackRunner
 
         string gateSegment = gateDecision is not null ? $"; {gateDecision.GateEvidence}" : string.Empty;
         bool isUnconfirmedParentFk = gateDecision is not null
-            && gateDecision.Ownership.ProofSource == RowOwnershipProofSource.ParentFkUnconfirmed;
+            && gateDecision.Ownership.ProofSource is RowOwnershipProofSource.ParentFkUnconfirmed
+                or RowOwnershipProofSource.IncomingLinkTableUnconfirmed;
 
         if (targetCorrelatedPeerWrites.Count > 0)
         {

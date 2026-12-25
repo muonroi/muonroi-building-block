@@ -5816,10 +5816,36 @@ public static class FlowDataStateOracle
             || unwrapped == typeof(long);
     }
 
-    private static List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps)>
+    private static bool HasUniqueOrCompositeKeyCoveringPair(IEntityType linkEntity, IProperty refProp, IProperty tenantProp)
+    {
+        foreach (IKey key in linkEntity.GetKeys())
+        {
+            if (key.Properties.Count == 2
+                && key.Properties.Contains(refProp)
+                && key.Properties.Contains(tenantProp))
+            {
+                return true;
+            }
+        }
+
+        foreach (IIndex index in linkEntity.GetIndexes())
+        {
+            if (index.IsUnique
+                && index.Properties.Count == 2
+                && index.Properties.Contains(refProp)
+                && index.Properties.Contains(tenantProp))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps, int DomainColumnCount, bool HasUniqueOrCompositeKey)>
         DiscoverCandidateLinkPropertyPairs(IEntityType linkEntity, IEntityType rootEntityType, Type rootPkUnwrappedType)
     {
-        List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps)> pairs = [];
+        List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps, int DomainColumnCount, bool HasUniqueOrCompositeKey)> pairs = [];
         IKey? linkPk = linkEntity.FindPrimaryKey();
         HashSet<IProperty> singleSurrogatePkProps = [];
         if (linkPk is not null && linkPk.Properties.Count == 1)
@@ -5897,7 +5923,8 @@ public static class FlowDataStateOracle
                     continue;
                 }
 
-                pairs.Add((refProp, tenantProp, softDeleteBoolProps, softDeleteTimestampProps));
+                bool hasUniqueOrCompositeKey = HasUniqueOrCompositeKeyCoveringPair(linkEntity, refProp, tenantProp);
+                pairs.Add((refProp, tenantProp, softDeleteBoolProps, softDeleteTimestampProps, remainingDomainProps.Count, hasUniqueOrCompositeKey));
             }
         }
 
@@ -5946,7 +5973,7 @@ public static class FlowDataStateOracle
                 continue;
             }
 
-            List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps)> pairs =
+            List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps, int DomainColumnCount, bool HasUniqueOrCompositeKey)> pairs =
                 DiscoverCandidateLinkPropertyPairs(linkEntity, rootEntityType, rootPkUnwrapped);
             if (pairs.Count == 0)
             {
@@ -5956,7 +5983,7 @@ public static class FlowDataStateOracle
             StoreObjectIdentifier linkStoreObj = StoreObjectIdentifier.Table(linkTable, linkSchema);
             string quotedLinkTable = FormatQualifiedTableName(providerName, linkSchema, linkTable);
 
-            foreach ((IProperty refProp, IProperty tenantProp, List<IProperty> sdBools, List<IProperty> sdTimestamps) in pairs)
+            foreach ((IProperty refProp, IProperty tenantProp, List<IProperty> sdBools, List<IProperty> sdTimestamps, int domainColumnCount, bool hasUniqueOrCompositeKey) in pairs)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -6060,7 +6087,9 @@ public static class FlowDataStateOracle
                             RefColumnName: refCol,
                             TenantColumnName: tenantCol,
                             TargetActiveTenants: targetActiveTenants,
-                            ActiveTargetEntityLinks: activeLinks));
+                            ActiveTargetEntityLinks: activeLinks,
+                            DomainColumnCount: domainColumnCount,
+                            HasUniqueOrCompositeKeyOnRefAndTenant: hasUniqueOrCompositeKey));
                     }
                 }
                 catch (Exception ex)
@@ -6187,7 +6216,7 @@ public static class FlowDataStateOracle
 
         foreach (IEntityType linkEntity in otherEntities)
         {
-            List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps)> pairs =
+            List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps, int DomainColumnCount, bool HasUniqueOrCompositeKey)> pairs =
                 DiscoverCandidateLinkPropertyPairs(linkEntity, rootEntityType, rootPkUnwrapped);
             if (pairs.Count == 0)
             {
@@ -6202,7 +6231,7 @@ public static class FlowDataStateOracle
             }
 
             string linkTableName = linkEntity.GetTableName() ?? linkEntity.ClrType.Name;
-            foreach ((IProperty refProp, IProperty tenantProp, List<IProperty> sdBools, List<IProperty> sdTimestamps) in pairs)
+            foreach ((IProperty refProp, IProperty tenantProp, List<IProperty> sdBools, List<IProperty> sdTimestamps, int domainColumnCount, bool hasUniqueOrCompositeKey) in pairs)
             {
                 PropertyInfo? refInfo = refProp.PropertyInfo;
                 PropertyInfo? tenantInfo = tenantProp.PropertyInfo;
@@ -6271,7 +6300,9 @@ public static class FlowDataStateOracle
                         RefColumnName: refProp.Name,
                         TenantColumnName: tenantProp.Name,
                         TargetActiveTenants: targetActiveTenants.OrderBy(static t => t, StringComparer.Ordinal).ToList(),
-                        ActiveTargetEntityLinks: activeLinks));
+                        ActiveTargetEntityLinks: activeLinks,
+                        DomainColumnCount: domainColumnCount,
+                        HasUniqueOrCompositeKeyOnRefAndTenant: hasUniqueOrCompositeKey));
                 }
             }
         }
