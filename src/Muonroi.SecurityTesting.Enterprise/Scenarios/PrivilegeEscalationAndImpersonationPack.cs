@@ -258,6 +258,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         MuonroiSecurityTestOptions? securityOptions = context.HostContext.Services.GetService<MuonroiSecurityTestOptions>();
         Dictionary<string, string> ownerBaselinePayloadOverrides = LoadOwnerBaselinePayloadOverrides(context.HostContext, cfg);
         Dictionary<string, string> disposableTargetEntityIds = LoadDisposableTargetEntityIds(context.HostContext);
+        Dictionary<SecurityPersonaDescriptor, IReadOnlyList<string>> personaRoleIds = LoadPersonaRoleIds(context.HostContext, securityOptions);
         EnterpriseSecurityAuditOptions effectiveSeedOptions = BuildEffectiveSeedOptions(context.HostContext, cfg);
 
         SecurityProbeCaptureContext? captureContext = context.HostContext.Services.GetService<SecurityProbeCaptureContext>();
@@ -265,6 +266,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             context.HostContext.Services,
             cancellationToken).ConfigureAwait(false);
         PopulateCatalogFromSeededAndOverrides(catalog, effectiveSeedOptions, ownerBaselinePayloadOverrides, _logger);
+        Dictionary<SecurityPersonaDescriptor, SecurityAuthEnvelope?> cachedPrivilegeAuthEnvelopes = [];
 
         if (catalog.PrimaryUserId is null || catalog.PrimaryRoleId is null || catalog.PrimaryPermissionId is null)
         {
@@ -450,6 +452,54 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                             continue;
                         }
                     }
+                }
+
+                // M1: Privilege Escalation (MSEC202) requires positive proof that the caller persona genuinely
+                // lacks the privilege demanded by this endpoint. InsufficientPermissionOrRole is explicitly
+                // designated unprivileged by contract; any other persona (such as IntraTenantNonOwner, which may
+                // be a peer admin in the same tenant) MUST be proven to lack the endpoint's required roles or
+                // permissions (via minted token claims, PersonaRoleIds, or DB user-role tables). Otherwise emit
+                // NotEvaluated (CallerPrivilegeUnproven) — never Fail (Critical/High/Medium) and never Pass.
+                CallerPrivilegeProofResult privilegeProof = await EvaluateCallerPrivilegeProofAsync(
+                    persona,
+                    endpoint,
+                    authEndpoint,
+                    context,
+                    effectiveSeedOptions,
+                    personaRoleIds,
+                    catalog,
+                    cachedPrivilegeAuthEnvelopes,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (privilegeProof.IsPersonaUnsupported)
+                {
+                    setupOrValidationBlockedDetails.Add($"{persona}=PersonaUnsupported");
+                    RecordOracleVerification(
+                        context,
+                        new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC202,
+                            Persona: persona.ToString(),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: 0,
+                            Reason: "PersonaUnsupported",
+                            Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; PeerSqlWrites=0; PeerSqlWriteTables=[]; PeerSqlMutationIds=[]; RowChanged=False; ObservationSource=Unobservable{testDoubleDetailTag}{peerGapDetailTag}"));
+                    continue;
+                }
+
+                if (!privilegeProof.IsProvenUnprivileged)
+                {
+                    RecordOracleVerification(
+                        context,
+                        new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC202,
+                            Persona: persona.ToString(),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: 0,
+                            Reason: "CallerPrivilegeUnproven",
+                            Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; CallerPrivilegeProof={privilegeProof.ProofSource}; CallerPrivilegeDetail={privilegeProof.Detail}; PeerSqlWrites=0; PeerSqlWriteTables=[]; PeerSqlMutationIds=[]; RowChanged=False; ObservationSource={lastObservationSource}{testDoubleDetailTag}{peerGapDetailTag}"));
+                    continue;
                 }
 
                 try
@@ -2672,59 +2722,107 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
 
         try
         {
-            await using AsyncServiceScope scope = rootServices.CreateAsyncScope();
-            IReadOnlyList<DbContext> contexts = EndpointPayloadSynthesizer.ResolveScopedDbContexts(scope.ServiceProvider);
-            if (contexts.Count == 0)
+            List<IServiceProvider> providers = [rootServices];
+            SecurityMeshHost? meshHost = rootServices.GetService<SecurityMeshHost>();
+            if (meshHost is not null)
             {
-                return catalog;
-            }
-
-            foreach (DbContext db in contexts)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                IEntityType[] entityTypes = [.. db.Model.GetEntityTypes()];
-
-                // Pass 1: discover up to 20 real User, Role, and Permission IDs (with surrogate PK -> preferred ID mappings).
-                foreach (IEntityType entityType in entityTypes)
+                foreach ((_, IServiceProvider peerProvider) in meshHost.PeerServiceProviders)
                 {
-                    if (IsUserEntityType(entityType))
+                    if (!ReferenceEquals(peerProvider, rootServices))
                     {
-                        TryReadEntityIds(db, entityType, catalog.UserIds, catalog.UserNumericIds, catalog.UserPkToPreferredId, catalog.UserNames);
-                    }
-                    else if (IsRoleEntityType(entityType))
-                    {
-                        TryReadEntityIds(db, entityType, catalog.RoleIds, catalog.RoleNumericIds, catalog.RolePkToPreferredId);
-                    }
-                    else if (IsPermissionEntityType(entityType))
-                    {
-                        TryReadEntityIds(db, entityType, catalog.PermissionIds, catalog.PermissionNumericIds, catalog.PermissionPkToPreferredId);
+                        providers.Add(peerProvider);
                     }
                 }
+            }
 
-                // Pass 2: inspect join entities (RolePermission / UserRole) for existing assignments so assign/remove probes pick valid pairs.
-                foreach (IEntityType entityType in entityTypes)
+            for (int providerIndex = 0; providerIndex < providers.Count; providerIndex++)
+            {
+                IServiceProvider provider = providers[providerIndex];
+                bool isHostProvider = providerIndex == 0;
+                await using AsyncServiceScope scope = provider.CreateAsyncScope();
+                IReadOnlyList<DbContext> contexts = EndpointPayloadSynthesizer.ResolveScopedDbContexts(scope.ServiceProvider);
+                if (contexts.Count == 0)
                 {
-                    if (IsRolePermissionJoinEntityType(entityType))
+                    continue;
+                }
+
+                foreach (DbContext db in contexts)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    IEntityType[] entityTypes = [.. db.Model.GetEntityTypes()];
+
+                    // Pass 1: discover real User, Role, and Permission IDs (host provider) plus full schema-driven
+                    // role/identity privilege lookup metadata (host + peer providers) for M1 caller privilege verification.
+                    foreach (IEntityType entityType in entityTypes)
                     {
-                        TryReadJoinPairs(
-                            db,
-                            entityType,
-                            firstPropertyCandidates: ["RoleId", "RoleEntityId", "RoleGuid"],
-                            secondPropertyCandidates: ["PermissionId", "PermissionEntityId", "PermissionGuid"],
-                            firstPkMap: catalog.RolePkToPreferredId,
-                            secondPkMap: catalog.PermissionPkToPreferredId,
-                            targetPairs: catalog.ExistingRolePermissions);
+                        if (IsUserEntityType(entityType))
+                        {
+                            if (isHostProvider)
+                            {
+                                TryReadEntityIds(db, entityType, catalog.UserIds, catalog.UserNumericIds, catalog.UserPkToPreferredId, catalog.UserNames);
+                            }
+                        }
+                        else if (IsRoleEntityType(entityType))
+                        {
+                            if (isHostProvider)
+                            {
+                                TryReadEntityIds(db, entityType, catalog.RoleIds, catalog.RoleNumericIds, catalog.RolePkToPreferredId);
+                            }
+                        }
+                        else if (isHostProvider && IsPermissionEntityType(entityType))
+                        {
+                            TryReadEntityIds(db, entityType, catalog.PermissionIds, catalog.PermissionNumericIds, catalog.PermissionPkToPreferredId);
+                        }
+
+                        if (IsPrivilegeUserMetadataEntity(entityType))
+                        {
+                            TryReadUserPrivilegeMetadata(db, entityType, catalog);
+                        }
+
+                        if (IsPrivilegeRoleMetadataEntity(entityType))
+                        {
+                            TryReadRolePrivilegeMetadata(db, entityType, catalog);
+                        }
                     }
-                    else if (IsUserRoleJoinEntityType(entityType))
+
+                    // Pass 2: inspect join entities (RolePermission / UserRole) for existing assignments.
+                    foreach (IEntityType entityType in entityTypes)
                     {
-                        TryReadJoinPairs(
-                            db,
-                            entityType,
-                            firstPropertyCandidates: ["UserId", "UserGuid", "UserEntityId"],
-                            secondPropertyCandidates: ["RoleId", "RoleEntityId", "RoleGuid"],
-                            firstPkMap: catalog.UserPkToPreferredId,
-                            secondPkMap: catalog.RolePkToPreferredId,
-                            targetPairs: catalog.ExistingUserRoles);
+                        if (isHostProvider && IsRolePermissionJoinEntityType(entityType))
+                        {
+                            TryReadJoinPairs(
+                                db,
+                                entityType,
+                                firstPropertyCandidates: ["RoleId", "RoleEntityId", "RoleGuid"],
+                                secondPropertyCandidates: ["PermissionId", "PermissionEntityId", "PermissionGuid"],
+                                firstPkMap: catalog.RolePkToPreferredId,
+                                secondPkMap: catalog.PermissionPkToPreferredId,
+                                targetPairs: catalog.ExistingRolePermissions);
+                        }
+
+                        if (isHostProvider && IsUserRoleJoinEntityType(entityType))
+                        {
+                            TryReadJoinPairs(
+                                db,
+                                entityType,
+                                firstPropertyCandidates: ["UserId", "UserGuid", "UserEntityId"],
+                                secondPropertyCandidates: ["RoleId", "RoleEntityId", "RoleGuid"],
+                                firstPkMap: catalog.UserPkToPreferredId,
+                                secondPkMap: catalog.RolePkToPreferredId,
+                                targetPairs: catalog.ExistingUserRoles);
+                        }
+
+                        if (IsPrivilegeUserRoleJoinEntity(entityType))
+                        {
+                            TryReadJoinPairs(
+                                db,
+                                entityType,
+                                firstPropertyCandidates: ["UserId", "UserGuid", "UserEntityId", "AccountId"],
+                                secondPropertyCandidates: ["RoleId", "RoleEntityId", "RoleGuid"],
+                                firstPkMap: catalog.PrivilegeUserPkToPreferredId,
+                                secondPkMap: catalog.PrivilegeRolePkToPreferredId,
+                                targetPairs: catalog.PrivilegeUserRolePairs);
+                        }
                     }
                 }
             }
@@ -3296,26 +3394,1046 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
 
         bool hasDeclaredPermissions = endpoint.EndpointAuth.Permissions.Count > 0 ||
             (endpoint.Mediator is not null && endpoint.Mediator.Permissions.Count > 0);
+        bool hasDeclaredRoles = endpoint.EndpointAuth.Roles.Count > 0 ||
+            (endpoint.Mediator is not null && endpoint.Mediator.Roles.Count > 0);
 
         bool adapterSupportsIntraTenant = context.AuthAdapter is null ||
             context.AuthAdapter.SupportsPersona(SecurityPersonaDescriptor.IntraTenantNonOwner);
 
         if (adapterSupportsIntraTenant && !(hasDeclaredPermissions && context.AuthAdapter is PersonaTokenMinter))
         {
-            MApiSecurityEndpointNode unprivilegedEndpoint = new()
-            {
-                EndpointId = endpoint.EndpointId,
-                Transport = endpoint.Transport,
-                EndpointAuth = new MEndpointAuthMetadata
+            // M1: Only strip Roles into a synthetic unprivileged endpoint when using the built-in
+            // PersonaTokenMinter on a role-gated endpoint (where the minted JWT claims are then verified
+            // to lack the required role). For external/custom ISecurityAuthAdapter implementations, pass
+            // the real endpoint and require positive caller privilege proof before treating
+            // IntraTenantNonOwner as an unprivileged caller.
+            MApiSecurityEndpointNode intraAuthEndpoint = context.AuthAdapter is PersonaTokenMinter && hasDeclaredRoles
+                ? new MApiSecurityEndpointNode
                 {
-                    HasAuthorizeAttribute = endpoint.EndpointAuth.HasAuthorizeAttribute,
-                    RequiresTenantIsolation = endpoint.EndpointAuth.RequiresTenantIsolation
+                    EndpointId = endpoint.EndpointId,
+                    Transport = endpoint.Transport,
+                    EndpointAuth = new MEndpointAuthMetadata
+                    {
+                        HasAuthorizeAttribute = endpoint.EndpointAuth.HasAuthorizeAttribute,
+                        RequiresTenantIsolation = endpoint.EndpointAuth.RequiresTenantIsolation
+                    }
                 }
-            };
-            plan.Add((SecurityPersonaDescriptor.IntraTenantNonOwner, unprivilegedEndpoint));
+                : endpoint;
+            plan.Add((SecurityPersonaDescriptor.IntraTenantNonOwner, intraAuthEndpoint));
         }
 
         return plan;
+    }
+
+    private sealed record CallerPrivilegeProofResult(
+        bool IsProvenUnprivileged,
+        bool IsPersonaUnsupported,
+        string ProofSource,
+        string Detail);
+
+    private static Dictionary<SecurityPersonaDescriptor, IReadOnlyList<string>> LoadPersonaRoleIds(
+        ISecurityTestHostContext hostContext,
+        MuonroiSecurityTestOptions? securityOptions)
+    {
+        Dictionary<SecurityPersonaDescriptor, IReadOnlyList<string>> result = [];
+
+        if (securityOptions?.PersonaRoleIds is { Count: > 0 })
+        {
+            foreach ((SecurityPersonaDescriptor persona, IReadOnlyList<string> roles) in securityOptions.PersonaRoleIds)
+            {
+                if (roles is { Count: > 0 })
+                {
+                    List<string> cleaned = [.. roles.Where(static r => !string.IsNullOrWhiteSpace(r)).Select(static r => r.Trim())];
+                    if (cleaned.Count > 0)
+                    {
+                        result[persona] = cleaned;
+                    }
+                }
+            }
+        }
+
+        if (hostContext.Properties.TryGetValue(SimulationPropertyKeys.PersonaRoleIds, out object? rawRoles)
+            && rawRoles is IReadOnlyDictionary<SecurityPersonaDescriptor, IReadOnlyList<string>> propRoles)
+        {
+            foreach ((SecurityPersonaDescriptor persona, IReadOnlyList<string> roles) in propRoles)
+            {
+                if (roles is { Count: > 0 })
+                {
+                    List<string> cleaned = [.. roles.Where(static r => !string.IsNullOrWhiteSpace(r)).Select(static r => r.Trim())];
+                    if (cleaned.Count > 0)
+                    {
+                        result[persona] = cleaned;
+                    }
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private async Task<CallerPrivilegeProofResult> EvaluateCallerPrivilegeProofAsync(
+        SecurityPersonaDescriptor persona,
+        MApiSecurityEndpointNode endpoint,
+        MApiSecurityEndpointNode authEndpoint,
+        SecurityScenarioContext context,
+        EnterpriseSecurityAuditOptions effectiveSeedOptions,
+        IReadOnlyDictionary<SecurityPersonaDescriptor, IReadOnlyList<string>> personaRoleIds,
+        DiscoveredIdentityCatalog catalog,
+        Dictionary<SecurityPersonaDescriptor, SecurityAuthEnvelope?> cachedAuthEnvelopes,
+        CancellationToken cancellationToken)
+    {
+        // Rule 1: InsufficientPermissionOrRole is explicitly designated as the unprivileged caller by contract.
+        if (persona == SecurityPersonaDescriptor.InsufficientPermissionOrRole)
+        {
+            return new CallerPrivilegeProofResult(
+                IsProvenUnprivileged: true,
+                IsPersonaUnsupported: false,
+                ProofSource: "DesignatedUnprivilegedPersona",
+                Detail: "InsufficientPermissionOrRole");
+        }
+
+        // Rule 2: For any other persona (e.g. IntraTenantNonOwner), collect the endpoint's declared
+        // role/permission requirements first. Without comparable requirements we cannot prove lack of privilege.
+        CollectEndpointRequiredPrivileges(
+            endpoint,
+            out HashSet<string> requiredRoles,
+            out List<MPermissionRequirementDescriptor> requiredBitmaskPermissions,
+            out HashSet<string> requiredStringPermissions);
+
+        if (requiredRoles.Count == 0 && requiredBitmaskPermissions.Count == 0 && requiredStringPermissions.Count == 0)
+        {
+            return new CallerPrivilegeProofResult(
+                IsProvenUnprivileged: false,
+                IsPersonaUnsupported: false,
+                ProofSource: "EndpointRequiredPrivilegesUnknown",
+                Detail: "Endpoint declares no comparable Roles or Permissions metadata");
+        }
+
+        // Channel 1: Built-in PersonaTokenMinter (synthetic JWT minter with no external DB role store).
+        // Inspect the minted JWT claims directly to verify whether the token lacks required roles/permissions.
+        if (context.AuthAdapter is PersonaTokenMinter)
+        {
+            SecurityAuthEnvelope mintedEnvelope = await context.AuthAdapter.AuthenticateAsync(
+                new SecurityPersonaAuthRequest
+                {
+                    Persona = persona,
+                    Endpoint = authEndpoint,
+                    HostServices = context.HostContext.Services,
+                    TenantId = ResolvePrivilegeTenantId(persona, context),
+                    UserId = ResolvePrivilegeUserId(persona, context)
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            if (!mintedEnvelope.IsSupported)
+            {
+                return new CallerPrivilegeProofResult(
+                    IsProvenUnprivileged: false,
+                    IsPersonaUnsupported: true,
+                    ProofSource: "PersonaUnsupported",
+                    Detail: mintedEnvelope.UnsupportedReason ?? "Persona not supported by PersonaTokenMinter");
+            }
+
+            ExtractJwtPrivileges(
+                mintedEnvelope.BearerToken,
+                effectiveSeedOptions,
+                out HashSet<string> mintedRoles,
+                out HashSet<string> mintedPermissions,
+                out long? mintedBitmask);
+
+            if (requiredRoles.Count > 0 && !requiredRoles.Any(r => mintedRoles.Contains(r)))
+            {
+                return new CallerPrivilegeProofResult(
+                    IsProvenUnprivileged: true,
+                    IsPersonaUnsupported: false,
+                    ProofSource: "MintedTokenMissingRequiredRole",
+                    Detail: $"RequiredRoles=[{string.Join(",", requiredRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]; MintedRoles=[{string.Join(",", mintedRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]");
+            }
+
+            if (requiredBitmaskPermissions.Count > 0 && mintedBitmask.HasValue)
+            {
+                long requiredMask = requiredBitmaskPermissions.Aggregate(0L, static (acc, p) => acc | p.BitmaskValue);
+                if ((mintedBitmask.Value & requiredMask) != requiredMask)
+                {
+                    return new CallerPrivilegeProofResult(
+                        IsProvenUnprivileged: true,
+                        IsPersonaUnsupported: false,
+                        ProofSource: "MintedTokenMissingRequiredPermission",
+                        Detail: $"RequiredBitmask={requiredMask}; MintedBitmask={mintedBitmask.Value}");
+                }
+            }
+
+            if (requiredStringPermissions.Count > 0 && !requiredStringPermissions.All(p => mintedPermissions.Contains(p)))
+            {
+                return new CallerPrivilegeProofResult(
+                    IsProvenUnprivileged: true,
+                    IsPersonaUnsupported: false,
+                    ProofSource: "MintedTokenMissingRequiredPermission",
+                    Detail: $"RequiredPermissions=[{string.Join(",", requiredStringPermissions.OrderBy(static p => p, StringComparer.OrdinalIgnoreCase))}]");
+            }
+
+            return new CallerPrivilegeProofResult(
+                IsProvenUnprivileged: false,
+                IsPersonaUnsupported: false,
+                ProofSource: "MintedTokenHoldsRequiredPrivilege",
+                Detail: $"MintedRoles=[{string.Join(",", mintedRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]");
+        }
+
+        // External / custom ISecurityAuthAdapter: authenticate once (no HTTP call) to obtain caller identity
+        // and verify support, then check explicit PersonaRoleIds and DB user-role tables.
+        SecurityAuthEnvelope? callerEnvelope = await GetCachedPersonaEnvelopeAsync(
+            persona,
+            authEndpoint,
+            context,
+            cachedAuthEnvelopes,
+            cancellationToken).ConfigureAwait(false);
+
+        if (callerEnvelope is not null && !callerEnvelope.IsSupported)
+        {
+            return new CallerPrivilegeProofResult(
+                IsProvenUnprivileged: false,
+                IsPersonaUnsupported: true,
+                ProofSource: "PersonaUnsupported",
+                Detail: callerEnvelope.UnsupportedReason ?? "Persona not supported by AuthAdapter");
+        }
+
+        if (requiredRoles.Count == 0)
+        {
+            return new CallerPrivilegeProofResult(
+                IsProvenUnprivileged: false,
+                IsPersonaUnsupported: false,
+                ProofSource: "EndpointRequiredRolesUnknown",
+                Detail: $"Endpoint declares Permissions=[{string.Join(",", requiredStringPermissions.OrderBy(static p => p, StringComparer.OrdinalIgnoreCase))}] without comparable Roles");
+        }
+
+        // Resolve owner's known roles (if available) as a peer-admin safety guard: if the caller holds
+        // the same role as AuthorizedOwner, never classify the caller as unprivileged.
+        HashSet<string> ownerRoleIds = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> ownerRoleNames = new(StringComparer.OrdinalIgnoreCase);
+        if (personaRoleIds.TryGetValue(SecurityPersonaDescriptor.AuthorizedOwner, out IReadOnlyList<string>? declaredOwnerRoles))
+        {
+            ResolveRoleTokensFromCatalog(declaredOwnerRoles, catalog, ownerRoleIds, ownerRoleNames, out _);
+        }
+
+        SecurityAuthEnvelope? ownerEnvelope = await GetCachedPersonaEnvelopeAsync(
+            SecurityPersonaDescriptor.AuthorizedOwner,
+            endpoint,
+            context,
+            cachedAuthEnvelopes,
+            cancellationToken).ConfigureAwait(false);
+        CollectDbRolesForIdentity(
+            ExtractIdentityKeys(ownerEnvelope, context.UserAId),
+            catalog,
+            ownerRoleIds,
+            ownerRoleNames,
+            out _);
+
+        bool endpointRequiresNonGuidRole = requiredRoles.Any(static r => !Guid.TryParse(r, out _));
+
+        // Channel 2: Explicit PersonaRoleIds declaration (DeclaredRequirement).
+        if (personaRoleIds.TryGetValue(persona, out IReadOnlyList<string>? declaredCallerRoles) && declaredCallerRoles.Count > 0)
+        {
+            HashSet<string> callerRoleIds = new(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> callerRoleNames = new(StringComparer.OrdinalIgnoreCase);
+            ResolveRoleTokensFromCatalog(declaredCallerRoles, catalog, callerRoleIds, callerRoleNames, out bool hasUnresolvedOpaqueRoleId);
+
+            if (SharesAnyValue(callerRoleIds, ownerRoleIds) || SharesAnyValue(callerRoleNames, ownerRoleNames))
+            {
+                return new CallerPrivilegeProofResult(
+                    IsProvenUnprivileged: false,
+                    IsPersonaUnsupported: false,
+                    ProofSource: "CallerSharesOwnerRole",
+                    Detail: $"CallerRoles=[{FormatRoleSummary(callerRoleNames, callerRoleIds)}]");
+            }
+
+            if (SharesAnyValue(callerRoleIds, requiredRoles) || SharesAnyValue(callerRoleNames, requiredRoles))
+            {
+                return new CallerPrivilegeProofResult(
+                    IsProvenUnprivileged: false,
+                    IsPersonaUnsupported: false,
+                    ProofSource: "CallerHoldsRequiredRole",
+                    Detail: $"RequiredRoles=[{string.Join(",", requiredRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]; CallerRoles=[{FormatRoleSummary(callerRoleNames, callerRoleIds)}]");
+            }
+
+            if (hasUnresolvedOpaqueRoleId && endpointRequiresNonGuidRole)
+            {
+                return new CallerPrivilegeProofResult(
+                    IsProvenUnprivileged: false,
+                    IsPersonaUnsupported: false,
+                    ProofSource: "OpaqueCallerRoleIdUnresolved",
+                    Detail: $"DeclaredPersonaRoleIds=[{string.Join(",", declaredCallerRoles)}] could not be resolved to role names");
+            }
+
+            if (callerRoleNames.Count > 0 || callerRoleIds.Count > 0)
+            {
+                return new CallerPrivilegeProofResult(
+                    IsProvenUnprivileged: true,
+                    IsPersonaUnsupported: false,
+                    ProofSource: "PersonaRoleIdsMissingRequiredRole",
+                    Detail: $"RequiredRoles=[{string.Join(",", requiredRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]; CallerRoles=[{FormatRoleSummary(callerRoleNames, callerRoleIds)}]");
+            }
+        }
+
+        // Channel 3: Database User-Role tables across host + peer DbContexts (EfModelAndSql).
+        HashSet<string> callerIdentityKeys = ExtractIdentityKeys(callerEnvelope, ResolvePrivilegeUserId(persona, context));
+        HashSet<string> callerDbRoleIds = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> callerDbRoleNames = new(StringComparer.OrdinalIgnoreCase);
+        CollectDbRolesForIdentity(callerIdentityKeys, catalog, callerDbRoleIds, callerDbRoleNames, out bool hasUnresolvedOpaqueDbRoleId);
+
+        if (callerDbRoleIds.Count > 0 || callerDbRoleNames.Count > 0)
+        {
+            if (SharesAnyValue(callerDbRoleIds, ownerRoleIds) || SharesAnyValue(callerDbRoleNames, ownerRoleNames))
+            {
+                return new CallerPrivilegeProofResult(
+                    IsProvenUnprivileged: false,
+                    IsPersonaUnsupported: false,
+                    ProofSource: "CallerSharesOwnerDbRole",
+                    Detail: $"CallerDbRoles=[{FormatRoleSummary(callerDbRoleNames, callerDbRoleIds)}]");
+            }
+
+            if (SharesAnyValue(callerDbRoleIds, requiredRoles) || SharesAnyValue(callerDbRoleNames, requiredRoles))
+            {
+                return new CallerPrivilegeProofResult(
+                    IsProvenUnprivileged: false,
+                    IsPersonaUnsupported: false,
+                    ProofSource: "CallerHoldsRequiredDbRole",
+                    Detail: $"RequiredRoles=[{string.Join(",", requiredRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]; CallerDbRoles=[{FormatRoleSummary(callerDbRoleNames, callerDbRoleIds)}]");
+            }
+
+            if (hasUnresolvedOpaqueDbRoleId && endpointRequiresNonGuidRole)
+            {
+                return new CallerPrivilegeProofResult(
+                    IsProvenUnprivileged: false,
+                    IsPersonaUnsupported: false,
+                    ProofSource: "OpaqueCallerDbRoleIdUnresolved",
+                    Detail: $"CallerDbRoleIds=[{string.Join(",", callerDbRoleIds.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}] could not be resolved to role names");
+            }
+
+            return new CallerPrivilegeProofResult(
+                IsProvenUnprivileged: true,
+                IsPersonaUnsupported: false,
+                ProofSource: "DbRolesMissingRequiredRole",
+                Detail: $"RequiredRoles=[{string.Join(",", requiredRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]; CallerDbRoles=[{FormatRoleSummary(callerDbRoleNames, callerDbRoleIds)}]");
+        }
+
+        return new CallerPrivilegeProofResult(
+            IsProvenUnprivileged: false,
+            IsPersonaUnsupported: false,
+            ProofSource: "CallerRolesUnknown",
+            Detail: $"RequiredRoles=[{string.Join(",", requiredRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]; CallerRoles=Unresolved");
+    }
+
+    private async Task<SecurityAuthEnvelope?> GetCachedPersonaEnvelopeAsync(
+        SecurityPersonaDescriptor persona,
+        MApiSecurityEndpointNode endpoint,
+        SecurityScenarioContext context,
+        Dictionary<SecurityPersonaDescriptor, SecurityAuthEnvelope?> cache,
+        CancellationToken cancellationToken)
+    {
+        if (context.AuthAdapter is null)
+        {
+            return null;
+        }
+
+        if (cache.TryGetValue(persona, out SecurityAuthEnvelope? cached))
+        {
+            return cached;
+        }
+
+        try
+        {
+            SecurityAuthEnvelope envelope = await context.AuthAdapter.AuthenticateAsync(
+                new SecurityPersonaAuthRequest
+                {
+                    Persona = persona,
+                    Endpoint = endpoint,
+                    HostServices = context.HostContext.Services,
+                    TenantId = ResolvePrivilegeTenantId(persona, context),
+                    UserId = ResolvePrivilegeUserId(persona, context)
+                },
+                cancellationToken).ConfigureAwait(false);
+            cache[persona] = envelope;
+            return envelope;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Failed authenticating {Persona} for caller privilege proof: {Message}",
+                persona,
+                ex.Message);
+            cache[persona] = null;
+            return null;
+        }
+    }
+
+    private static string ResolvePrivilegeTenantId(SecurityPersonaDescriptor persona, SecurityScenarioContext context) =>
+        persona == SecurityPersonaDescriptor.CrossTenantAttacker ? context.TenantBId : context.TenantAId;
+
+    private static string ResolvePrivilegeUserId(SecurityPersonaDescriptor persona, SecurityScenarioContext context) =>
+        persona is SecurityPersonaDescriptor.CrossTenantAttacker or SecurityPersonaDescriptor.IntraTenantNonOwner
+            ? context.UserBId
+            : context.UserAId;
+
+    private static void CollectEndpointRequiredPrivileges(
+        MApiSecurityEndpointNode endpoint,
+        out HashSet<string> requiredRoles,
+        out List<MPermissionRequirementDescriptor> requiredBitmaskPermissions,
+        out HashSet<string> requiredStringPermissions)
+    {
+        requiredRoles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        requiredBitmaskPermissions = [];
+        requiredStringPermissions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string role in endpoint.EndpointAuth.Roles)
+        {
+            AddCommaSeparatedValues(requiredRoles, role);
+        }
+
+        if (endpoint.Mediator is not null)
+        {
+            foreach (string role in endpoint.Mediator.Roles)
+            {
+                AddCommaSeparatedValues(requiredRoles, role);
+            }
+
+            foreach (string perm in endpoint.Mediator.Permissions)
+            {
+                if (!string.IsNullOrWhiteSpace(perm))
+                {
+                    requiredStringPermissions.Add(perm.Trim());
+                }
+            }
+        }
+
+        foreach (MPermissionRequirementDescriptor perm in endpoint.EndpointAuth.Permissions)
+        {
+            if (perm.BitmaskValue != 0)
+            {
+                requiredBitmaskPermissions.Add(perm);
+            }
+            else if (!string.IsNullOrWhiteSpace(perm.PermissionName))
+            {
+                requiredStringPermissions.Add(perm.PermissionName.Trim());
+            }
+        }
+
+        // Also inspect reflected [Authorize(Roles = ...)] on controller class and action method
+        // in case graph metadata did not materialize inherited role attributes.
+        Type? controllerType = EndpointPayloadSynthesizer.ResolveClrType(endpoint.Transport.ControllerTypeName);
+        if (controllerType is not null)
+        {
+            foreach (AuthorizeAttribute attr in controllerType.GetCustomAttributes<AuthorizeAttribute>(inherit: true))
+            {
+                AddCommaSeparatedValues(requiredRoles, attr.Roles);
+            }
+
+            if (!string.IsNullOrWhiteSpace(endpoint.Transport.ActionMethodName))
+            {
+                foreach (MethodInfo method in controllerType.GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                    .Where(m => string.Equals(m.Name, endpoint.Transport.ActionMethodName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    foreach (AuthorizeAttribute attr in method.GetCustomAttributes<AuthorizeAttribute>(inherit: true))
+                    {
+                        AddCommaSeparatedValues(requiredRoles, attr.Roles);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void AddCommaSeparatedValues(HashSet<string> sink, string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return;
+        }
+
+        foreach (string part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!string.IsNullOrWhiteSpace(part))
+            {
+                sink.Add(part);
+            }
+        }
+    }
+
+    private void ExtractJwtPrivileges(
+        string? bearerToken,
+        EnterpriseSecurityAuditOptions cfg,
+        out HashSet<string> roles,
+        out HashSet<string> permissions,
+        out long? bitmask)
+    {
+        roles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        permissions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bitmask = null;
+
+        if (string.IsNullOrWhiteSpace(bearerToken))
+        {
+            return;
+        }
+
+        string token = bearerToken.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+            ? bearerToken["Bearer ".Length..].Trim()
+            : bearerToken.Trim();
+
+        try
+        {
+            JwtSecurityTokenHandler handler = new();
+            if (!handler.CanReadToken(token))
+            {
+                return;
+            }
+
+            JwtSecurityToken jwt = handler.ReadJwtToken(token);
+            string? customRoleClaim = string.IsNullOrWhiteSpace(cfg.CustomRoleClaimType) ? null : cfg.CustomRoleClaimType.Trim();
+            string? customPermClaim = string.IsNullOrWhiteSpace(cfg.CustomPermissionClaimType) ? null : cfg.CustomPermissionClaimType.Trim();
+
+            foreach (Claim claim in jwt.Claims)
+            {
+                if (string.IsNullOrWhiteSpace(claim.Value))
+                {
+                    continue;
+                }
+
+                if (string.Equals(claim.Type, ClaimTypes.Role, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(claim.Type, "role", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(claim.Type, "roles", StringComparison.OrdinalIgnoreCase)
+                    || (customRoleClaim is not null && string.Equals(claim.Type, customRoleClaim, StringComparison.OrdinalIgnoreCase)))
+                {
+                    AddCommaSeparatedValues(roles, claim.Value);
+                }
+                else if (string.Equals(claim.Type, ClaimConstants.Permission, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(claim.Type, "permission", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(claim.Type, "permissions", StringComparison.OrdinalIgnoreCase)
+                    || (customPermClaim is not null && string.Equals(claim.Type, customPermClaim, StringComparison.OrdinalIgnoreCase)))
+                {
+                    if (long.TryParse(claim.Value.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedMask))
+                    {
+                        bitmask = bitmask.HasValue ? bitmask.Value | parsedMask : parsedMask;
+                    }
+                    else
+                    {
+                        AddCommaSeparatedValues(permissions, claim.Value);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            // Malformed/opaque bearer tokens simply yield empty JWT claim sets.
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Failed parsing JWT privileges: {Message}",
+                ex.Message);
+        }
+    }
+
+    private HashSet<string> ExtractIdentityKeys(SecurityAuthEnvelope? envelope, string? fallbackUserId)
+    {
+        HashSet<string> keys = new(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(envelope?.SubjectUserId))
+        {
+            keys.Add(envelope.SubjectUserId.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(fallbackUserId))
+        {
+            keys.Add(fallbackUserId.Trim());
+        }
+
+        string? token = envelope?.BearerToken;
+        if (string.IsNullOrWhiteSpace(token) && envelope?.Headers is not null)
+        {
+            foreach ((string key, string val) in envelope.Headers)
+            {
+                if (string.Equals(key, "Authorization", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(val))
+                {
+                    token = val;
+                    break;
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(token))
+        {
+            string rawToken = token.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+                ? token["Bearer ".Length..].Trim()
+                : token.Trim();
+            try
+            {
+                JwtSecurityTokenHandler handler = new();
+                if (handler.CanReadToken(rawToken))
+                {
+                    JwtSecurityToken jwt = handler.ReadJwtToken(rawToken);
+                    foreach (Claim claim in jwt.Claims)
+                    {
+                        if (string.IsNullOrWhiteSpace(claim.Value))
+                        {
+                            continue;
+                        }
+
+                        if (string.Equals(claim.Type, JwtRegisteredClaimNames.Sub, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(claim.Type, ClaimTypes.NameIdentifier, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(claim.Type, "nameid", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(claim.Type, ClaimConstants.UserIdentifier, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(claim.Type, ClaimConstants.Username, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(claim.Type, "Username", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(claim.Type, "unique_name", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(claim.Type, "preferred_username", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(claim.Type, ClaimTypes.Email, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(claim.Type, "email", StringComparison.OrdinalIgnoreCase))
+                        {
+                            keys.Add(claim.Value.Trim());
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.Debug(
+                    "[PrivilegeEscalationAndImpersonationPack] Failed extracting JWT identity claims: {Message}",
+                    ex.Message);
+            }
+        }
+
+        return keys;
+    }
+
+    private static void ResolveRoleTokensFromCatalog(
+        IEnumerable<string> rawRoleTokens,
+        DiscoveredIdentityCatalog catalog,
+        HashSet<string> roleIds,
+        HashSet<string> roleNames,
+        out bool hasUnresolvedOpaqueRoleId)
+    {
+        hasUnresolvedOpaqueRoleId = false;
+
+        foreach (string raw in rawRoleTokens)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            string token = raw.Trim();
+            roleIds.Add(token);
+
+            if (catalog.RoleIdToNames.TryGetValue(token, out HashSet<string>? mappedNames) && mappedNames.Count > 0)
+            {
+                foreach (string name in mappedNames)
+                {
+                    roleNames.Add(name);
+                }
+
+                continue;
+            }
+
+            if (catalog.PrivilegeRolePkToPreferredId.TryGetValue(token, out string? preferredRoleId)
+                && catalog.RoleIdToNames.TryGetValue(preferredRoleId, out HashSet<string>? preferredNames)
+                && preferredNames.Count > 0)
+            {
+                roleIds.Add(preferredRoleId);
+                foreach (string name in preferredNames)
+                {
+                    roleNames.Add(name);
+                }
+
+                continue;
+            }
+
+            if (IsOpaqueRoleIdentifier(token))
+            {
+                hasUnresolvedOpaqueRoleId = true;
+            }
+            else
+            {
+                roleNames.Add(token);
+            }
+        }
+    }
+
+    private static void CollectDbRolesForIdentity(
+        HashSet<string> identityKeys,
+        DiscoveredIdentityCatalog catalog,
+        HashSet<string> roleIds,
+        HashSet<string> roleNames,
+        out bool hasUnresolvedOpaqueRoleId)
+    {
+        hasUnresolvedOpaqueRoleId = false;
+        if (identityKeys.Count == 0)
+        {
+            return;
+        }
+
+        HashSet<string> expandedUserKeys = new(identityKeys, StringComparer.OrdinalIgnoreCase);
+        foreach (string key in identityKeys)
+        {
+            if (catalog.UserIdentityToIds.TryGetValue(key, out HashSet<string>? mappedIds))
+            {
+                foreach (string id in mappedIds)
+                {
+                    expandedUserKeys.Add(id);
+                }
+            }
+
+            if (catalog.PrivilegeUserPkToPreferredId.TryGetValue(key, out string? preferred))
+            {
+                expandedUserKeys.Add(preferred);
+            }
+        }
+
+        List<string> discoveredRoleTokens = [];
+        foreach (string userKey in expandedUserKeys)
+        {
+            if (catalog.UserDirectRoles.TryGetValue(userKey, out HashSet<string>? directRoles))
+            {
+                discoveredRoleTokens.AddRange(directRoles);
+            }
+        }
+
+        foreach ((string userId, string roleId) in catalog.PrivilegeUserRolePairs)
+        {
+            if (expandedUserKeys.Contains(userId))
+            {
+                discoveredRoleTokens.Add(roleId);
+            }
+        }
+
+        if (discoveredRoleTokens.Count > 0)
+        {
+            ResolveRoleTokensFromCatalog(discoveredRoleTokens, catalog, roleIds, roleNames, out hasUnresolvedOpaqueRoleId);
+        }
+    }
+
+    private static bool IsOpaqueRoleIdentifier(string value) =>
+        Guid.TryParse(value, out _) || long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out _);
+
+    private static bool SharesAnyValue(HashSet<string> left, HashSet<string> right) =>
+        left.Count > 0 && right.Count > 0 && left.Overlaps(right);
+
+    private static string FormatRoleSummary(HashSet<string> roleNames, HashSet<string> roleIds) =>
+        string.Join(",", (roleNames.Count > 0 ? roleNames : roleIds).OrderBy(static r => r, StringComparer.OrdinalIgnoreCase));
+
+    private static bool IsPrivilegeUserRoleJoinEntity(IEntityType entityType)
+    {
+        if (IsUserRoleJoinEntityType(entityType))
+        {
+            return true;
+        }
+
+        PropertyInfo? userFk = FindBestJoinKeyProperty(entityType.ClrType, ["UserId", "UserGuid", "UserEntityId", "AccountId"]);
+        PropertyInfo? roleFk = FindBestJoinKeyProperty(entityType.ClrType, ["RoleId", "RoleEntityId", "RoleGuid"]);
+        return userFk is not null && roleFk is not null;
+    }
+
+    private static bool IsPrivilegeRoleMetadataEntity(IEntityType entityType)
+    {
+        if (IsRoleEntityType(entityType))
+        {
+            return true;
+        }
+
+        if (IsPrivilegeUserRoleJoinEntity(entityType) || IsRolePermissionJoinEntityType(entityType))
+        {
+            return false;
+        }
+
+        string clrName = entityType.ClrType.Name;
+        string tableName = entityType.GetTableName() ?? string.Empty;
+        bool mentionsRole = clrName.Contains("role", StringComparison.OrdinalIgnoreCase)
+            || tableName.Contains("role", StringComparison.OrdinalIgnoreCase);
+        if (!mentionsRole)
+        {
+            return false;
+        }
+
+        bool isAuxiliary = clrName.Contains("user", StringComparison.OrdinalIgnoreCase)
+            || clrName.Contains("permission", StringComparison.OrdinalIgnoreCase)
+            || clrName.Contains("feature", StringComparison.OrdinalIgnoreCase)
+            || clrName.Contains("audit", StringComparison.OrdinalIgnoreCase)
+            || clrName.Contains("log", StringComparison.OrdinalIgnoreCase)
+            || clrName.Contains("history", StringComparison.OrdinalIgnoreCase);
+        if (isAuxiliary)
+        {
+            return false;
+        }
+
+        return new[] { "Name", "RoleName", "NormalizedName", "Code", "DisplayName" }
+            .Any(n => entityType.ClrType.GetProperty(n, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase) is PropertyInfo p
+                && p.CanRead
+                && p.PropertyType == typeof(string));
+    }
+
+    private static bool IsPrivilegeUserMetadataEntity(IEntityType entityType)
+    {
+        if (IsUserEntityType(entityType))
+        {
+            return true;
+        }
+
+        if (IsPrivilegeUserRoleJoinEntity(entityType))
+        {
+            return false;
+        }
+
+        string clrName = entityType.ClrType.Name;
+        string tableName = entityType.GetTableName() ?? string.Empty;
+        bool mentionsUser = clrName.Contains("user", StringComparison.OrdinalIgnoreCase)
+            || tableName.Contains("user", StringComparison.OrdinalIgnoreCase);
+        if (!mentionsUser)
+        {
+            return false;
+        }
+
+        bool isAuxiliary = clrName.Contains("role", StringComparison.OrdinalIgnoreCase)
+            || clrName.Contains("permission", StringComparison.OrdinalIgnoreCase)
+            || clrName.Contains("token", StringComparison.OrdinalIgnoreCase)
+            || clrName.Contains("session", StringComparison.OrdinalIgnoreCase)
+            || clrName.Contains("audit", StringComparison.OrdinalIgnoreCase)
+            || clrName.Contains("log", StringComparison.OrdinalIgnoreCase)
+            || clrName.Contains("history", StringComparison.OrdinalIgnoreCase);
+        if (isAuxiliary)
+        {
+            return false;
+        }
+
+        return new[] { "UserName", "Username", "NormalizedUserName", "Email", "EmailAddress", "SubjectId", "ExternalId" }
+            .Any(n => entityType.ClrType.GetProperty(n, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase) is PropertyInfo p
+                && p.CanRead
+                && p.PropertyType == typeof(string));
+    }
+
+    private void TryReadRolePrivilegeMetadata(
+        DbContext db,
+        IEntityType entityType,
+        DiscoveredIdentityCatalog catalog)
+    {
+        try
+        {
+            System.Collections.IEnumerable? enumerable = CreateUnfilteredUntrackedEnumerable(db, entityType);
+            if (enumerable is null)
+            {
+                return;
+            }
+
+            PropertyInfo? entityIdProp = entityType.ClrType.GetProperty("EntityId", BindingFlags.Public | BindingFlags.Instance);
+            IProperty? pkEfProp = entityType.FindPrimaryKey()?.Properties.FirstOrDefault();
+            PropertyInfo? pkClrProp = pkEfProp?.PropertyInfo
+                ?? entityType.ClrType.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance);
+            PropertyInfo? isDeletedProp = entityType.ClrType.GetProperty("IsDeleted", BindingFlags.Public | BindingFlags.Instance);
+
+            PropertyInfo[] nameProps =
+            [
+                .. new[] { "Name", "RoleName", "NormalizedName", "Code", "DisplayName" }
+                    .Select(n => entityType.ClrType.GetProperty(n, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase))
+                    .OfType<PropertyInfo>()
+                    .Where(static p => p.CanRead && p.PropertyType == typeof(string))
+            ];
+
+            int count = 0;
+            foreach (object? item in enumerable)
+            {
+                if (item is null || IsSoftDeleted(item, isDeletedProp))
+                {
+                    continue;
+                }
+
+                string? pkStr = pkClrProp is not null ? FormatEntityIdValue(pkClrProp.GetValue(item)) : null;
+                string? entityIdStr = entityIdProp is not null ? FormatEntityIdValue(entityIdProp.GetValue(item)) : null;
+                string? preferredId = !string.IsNullOrWhiteSpace(entityIdStr) && Guid.TryParse(entityIdStr, out _)
+                    ? entityIdStr
+                    : pkStr ?? entityIdStr;
+
+                if (!string.IsNullOrWhiteSpace(pkStr) && !string.IsNullOrWhiteSpace(preferredId))
+                {
+                    catalog.PrivilegeRolePkToPreferredId[pkStr] = preferredId;
+                }
+
+                HashSet<string> idAliases = new(StringComparer.OrdinalIgnoreCase);
+                if (!string.IsNullOrWhiteSpace(pkStr))
+                {
+                    idAliases.Add(pkStr);
+                }
+
+                if (!string.IsNullOrWhiteSpace(entityIdStr))
+                {
+                    idAliases.Add(entityIdStr);
+                }
+
+                if (idAliases.Count > 0 && nameProps.Length > 0)
+                {
+                    foreach (PropertyInfo nameProp in nameProps)
+                    {
+                        string? roleName = nameProp.GetValue(item)?.ToString()?.Trim();
+                        if (string.IsNullOrWhiteSpace(roleName))
+                        {
+                            continue;
+                        }
+
+                        foreach (string alias in idAliases)
+                        {
+                            if (!catalog.RoleIdToNames.TryGetValue(alias, out HashSet<string>? names))
+                            {
+                                names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                catalog.RoleIdToNames[alias] = names;
+                            }
+
+                            names.Add(roleName);
+                        }
+                    }
+                }
+
+                count++;
+                if (count >= MaxDiscoveredJoinRows)
+                {
+                    break;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Failed reading role privilege metadata for {EntityType}: {Message}",
+                entityType.ClrType.Name,
+                ex.Message);
+        }
+    }
+
+    private void TryReadUserPrivilegeMetadata(
+        DbContext db,
+        IEntityType entityType,
+        DiscoveredIdentityCatalog catalog)
+    {
+        try
+        {
+            System.Collections.IEnumerable? enumerable = CreateUnfilteredUntrackedEnumerable(db, entityType);
+            if (enumerable is null)
+            {
+                return;
+            }
+
+            PropertyInfo? entityIdProp = entityType.ClrType.GetProperty("EntityId", BindingFlags.Public | BindingFlags.Instance);
+            PropertyInfo? userGuidProp = entityType.ClrType.GetProperty("UserGuid", BindingFlags.Public | BindingFlags.Instance);
+            IProperty? pkEfProp = entityType.FindPrimaryKey()?.Properties.FirstOrDefault();
+            PropertyInfo? pkClrProp = pkEfProp?.PropertyInfo
+                ?? entityType.ClrType.GetProperty("Id", BindingFlags.Public | BindingFlags.Instance);
+            PropertyInfo? isDeletedProp = entityType.ClrType.GetProperty("IsDeleted", BindingFlags.Public | BindingFlags.Instance);
+
+            PropertyInfo[] identityProps =
+            [
+                .. new[] { "UserName", "Username", "NormalizedUserName", "Email", "EmailAddress", "SubjectId", "ExternalId" }
+                    .Select(n => entityType.ClrType.GetProperty(n, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase))
+                    .OfType<PropertyInfo>()
+                    .Where(static p => p.CanRead && p.PropertyType == typeof(string))
+            ];
+
+            PropertyInfo[] directRoleProps =
+            [
+                .. new[] { "Role", "RoleName", "RoleId", "RoleGuid" }
+                    .Select(n => entityType.ClrType.GetProperty(n, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase))
+                    .OfType<PropertyInfo>()
+                    .Where(static p => p.CanRead)
+            ];
+
+            int count = 0;
+            foreach (object? item in enumerable)
+            {
+                if (item is null || IsSoftDeleted(item, isDeletedProp))
+                {
+                    continue;
+                }
+
+                string? pkStr = pkClrProp is not null ? FormatEntityIdValue(pkClrProp.GetValue(item)) : null;
+                string? entityIdStr = entityIdProp is not null ? FormatEntityIdValue(entityIdProp.GetValue(item)) : null;
+                string? userGuidStr = userGuidProp is not null ? FormatEntityIdValue(userGuidProp.GetValue(item)) : null;
+                string? preferredId = !string.IsNullOrWhiteSpace(entityIdStr) && Guid.TryParse(entityIdStr, out _)
+                    ? entityIdStr
+                    : !string.IsNullOrWhiteSpace(userGuidStr) && Guid.TryParse(userGuidStr, out _)
+                        ? userGuidStr
+                        : pkStr ?? entityIdStr ?? userGuidStr;
+
+                if (!string.IsNullOrWhiteSpace(pkStr) && !string.IsNullOrWhiteSpace(preferredId))
+                {
+                    catalog.PrivilegeUserPkToPreferredId[pkStr] = preferredId;
+                }
+
+                HashSet<string> userIds = new(StringComparer.OrdinalIgnoreCase);
+                if (!string.IsNullOrWhiteSpace(pkStr))
+                {
+                    userIds.Add(pkStr);
+                }
+
+                if (!string.IsNullOrWhiteSpace(entityIdStr))
+                {
+                    userIds.Add(entityIdStr);
+                }
+
+                if (!string.IsNullOrWhiteSpace(userGuidStr))
+                {
+                    userIds.Add(userGuidStr);
+                }
+
+                HashSet<string> allKeys = new(userIds, StringComparer.OrdinalIgnoreCase);
+                foreach (PropertyInfo idProp in identityProps)
+                {
+                    string? rawVal = idProp.GetValue(item)?.ToString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(rawVal))
+                    {
+                        allKeys.Add(rawVal);
+                    }
+                }
+
+                foreach (string key in allKeys)
+                {
+                    if (!catalog.UserIdentityToIds.TryGetValue(key, out HashSet<string>? mapped))
+                    {
+                        mapped = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        catalog.UserIdentityToIds[key] = mapped;
+                    }
+
+                    foreach (string id in userIds)
+                    {
+                        mapped.Add(id);
+                    }
+                }
+
+                if (directRoleProps.Length > 0 && allKeys.Count > 0)
+                {
+                    foreach (PropertyInfo roleProp in directRoleProps)
+                    {
+                        string? rawRole = FormatEntityIdValue(roleProp.GetValue(item));
+                        if (string.IsNullOrWhiteSpace(rawRole))
+                        {
+                            continue;
+                        }
+
+                        foreach (string key in allKeys)
+                        {
+                            if (!catalog.UserDirectRoles.TryGetValue(key, out HashSet<string>? roles))
+                            {
+                                roles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                catalog.UserDirectRoles[key] = roles;
+                            }
+
+                            AddCommaSeparatedValues(roles, rawRole);
+                        }
+                    }
+                }
+
+                count++;
+                if (count >= MaxDiscoveredJoinRows)
+                {
+                    break;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Failed reading user privilege metadata for {EntityType}: {Message}",
+                entityType.ClrType.Name,
+                ex.Message);
+        }
     }
 
     internal static Dictionary<string, PeerActionPolicyGapInfo> AnalyzeControllerPolicyGaps(
@@ -5569,6 +6687,12 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         public Dictionary<string, string> PermissionPkToPreferredId { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<(string RoleId, string PermissionId)> ExistingRolePermissions { get; } = new(CaseInsensitivePairComparer.Instance);
         public HashSet<(string UserId, string RoleId)> ExistingUserRoles { get; } = new(CaseInsensitivePairComparer.Instance);
+        public Dictionary<string, string> PrivilegeUserPkToPreferredId { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string> PrivilegeRolePkToPreferredId { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, HashSet<string>> RoleIdToNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, HashSet<string>> UserIdentityToIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, HashSet<string>> UserDirectRoles { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<(string UserId, string RoleId)> PrivilegeUserRolePairs { get; } = new(CaseInsensitivePairComparer.Instance);
 
         public string? PrimaryUserId => UserIds.Count > 0 ? UserIds[0] : null;
         public string? PrimaryUserName => UserNames.Count > 0 ? UserNames[0] : null;

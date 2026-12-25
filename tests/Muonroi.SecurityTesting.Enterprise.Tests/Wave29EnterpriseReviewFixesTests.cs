@@ -2541,6 +2541,489 @@ public sealed class Wave29EnterpriseReviewFixesTests
     }
 
     // =========================================================================
+    // M1 (Wave 29z P0): MSEC202 Caller Privilege Proof Gate (Bidirectional)
+    // =========================================================================
+
+    [Fact]
+    public async Task M1_Msec202_SafeApp_LowPriv403_PeerAdminIntraTenant200_ProducesZeroMsec202AndCallerPrivilegeUnproven()
+    {
+        Guid roleId = Guid.Parse("eeee1111-2910-4910-8910-000000000001");
+        string dbName = $"wave29z_m1_safe_{Guid.NewGuid():N}";
+
+        ServiceCollection services = new();
+        services.AddDbContext<Wave29TestDbContext>(o => o.UseInMemoryDatabase(dbName));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        using (IServiceScope seedScope = sp.CreateScope())
+        {
+            Wave29TestDbContext db = seedScope.ServiceProvider.GetRequiredService<Wave29TestDbContext>();
+            db.Roles.Add(new Wave29RoleEntity { Id = roleId, Name = "InitialRole", IsDeleted = false });
+            await db.SaveChangesAsync();
+        }
+
+        // Safe app handler: low-privilege caller receives 403 with 0 DB writes;
+        // peer admin (IntraTenantNonOwner) in the same tenant legitimately receives 200 and updates DB.
+        int intraHttpHits = 0;
+        HttpMessageHandler BuildSafeHandler() => new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            string auth = req.Headers.Authorization?.Parameter ?? string.Empty;
+            if (string.Equals(auth, "lowpriv-token", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            }
+
+            if (string.Equals(auth, "intra-token", StringComparison.Ordinal))
+            {
+                intraHttpHits++;
+                using IServiceScope reqScope = sp.CreateScope();
+                Wave29TestDbContext db = reqScope.ServiceProvider.GetRequiredService<Wave29TestDbContext>();
+                Wave29RoleEntity? row = await db.Roles.FirstOrDefaultAsync(r => r.Id == roleId, ct);
+                if (row is not null)
+                {
+                    row.Name = $"UpdatedByPeerAdmin-{intraHttpHits}";
+                    await db.SaveChangesAsync(ct);
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"isSuccess":true,"data":true}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        });
+
+        // Pre-verify ground truth of the safe app: peer admin genuinely receives HTTP 200 while low-priv gets 403.
+        using (HttpClient verifyClient = new(BuildSafeHandler()) { BaseAddress = new Uri("http://localhost") })
+        {
+            using HttpRequestMessage peerReq = new(HttpMethod.Post, "/api/v1/roles/manage")
+            {
+                Content = new StringContent("{}", Encoding.UTF8, "application/json")
+            };
+            peerReq.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", "intra-token");
+            using HttpResponseMessage peerResp = await verifyClient.SendAsync(peerReq);
+            Assert.Equal(HttpStatusCode.OK, peerResp.StatusCode);
+
+            using HttpRequestMessage lowReq = new(HttpMethod.Post, "/api/v1/roles/manage")
+            {
+                Content = new StringContent("{}", Encoding.UTF8, "application/json")
+            };
+            lowReq.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", "lowpriv-token");
+            using HttpResponseMessage lowResp = await verifyClient.SendAsync(lowReq);
+            Assert.Equal(HttpStatusCode.Forbidden, lowResp.StatusCode);
+        }
+
+        EnterpriseSecurityAuditOptions auditOptions = new();
+        auditOptions.SeededResourceIds["role"] = [roleId.ToString("D")];
+
+        // Sub-case A: Custom auth gate (no declared Roles/Permissions, e.g. [Auth(Feature)]) -> 0 MSEC202!
+        {
+            using HttpClient client = new(BuildSafeHandler()) { BaseAddress = new Uri("http://localhost") };
+            MApiSecurityGraph graph = new()
+            {
+                ApplicationName = "Wave29zM1SafeCustomGateApp",
+                Endpoints =
+                [
+                    new MApiSecurityEndpointNode
+                    {
+                        EndpointId = "POST /api/v1/roles/manage",
+                        Transport = new MApiTransportMetadata
+                        {
+                            HttpMethod = "POST",
+                            RouteTemplate = "/api/v1/roles/manage",
+                            ControllerTypeName = "RolesController",
+                            ActionMethodName = "ManageRole"
+                        },
+                        EndpointAuth = new MEndpointAuthMetadata
+                        {
+                            HasAuthorizeAttribute = true,
+                            HasRecognizedCustomAuthGate = true,
+                            RecognizedCustomAuthGateName = "AuthAttribute"
+                        }
+                    }
+                ]
+            };
+
+            StubHostContext hostContext = new(sp, () => client);
+            SecurityScenarioContext scenarioCtx = new()
+            {
+                HostContext = hostContext,
+                Graph = graph,
+                Client = client,
+                AuthAdapter = new Wave29AuthAdapter(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId, supportIntraTenant: true),
+                TenantAId = TenantA,
+                TenantBId = TenantB,
+                UserAId = OwnerUserId,
+                UserBId = IntraUserId
+            };
+
+            PrivilegeEscalationAndImpersonationPack pack = new(Microsoft.Extensions.Options.Options.Create(auditOptions));
+            SecurityScenarioResult result = await pack.ExecuteAsync(scenarioCtx);
+
+            Assert.DoesNotContain(result.Findings, static f => f.RuleId == MSecurityRuleIds.MSEC202);
+            IReadOnlyList<SecurityOracleVerificationRecord> ledger = GetMsec202Ledger(hostContext);
+            SecurityOracleVerificationRecord lowPrivRec = Assert.Single(ledger, static r => r.Persona == nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole));
+            Assert.Equal("Pass", lowPrivRec.Outcome);
+            Assert.Equal(403, lowPrivRec.StatusCode);
+
+            SecurityOracleVerificationRecord intraRec = Assert.Single(ledger, static r => r.Persona == nameof(SecurityPersonaDescriptor.IntraTenantNonOwner));
+            Assert.Equal("NotEvaluated", intraRec.Outcome);
+            Assert.Equal("CallerPrivilegeUnproven", intraRec.Reason);
+        }
+
+        // Sub-case B: Endpoint declares Roles=["Admin"], PersonaRoleIds declares peer admin has "Admin" -> 0 MSEC202, NOT Pass!
+        {
+            using HttpClient client = new(BuildSafeHandler()) { BaseAddress = new Uri("http://localhost") };
+            MApiSecurityGraph graph = new()
+            {
+                ApplicationName = "Wave29zM1SafeDeclaredPeerAdminApp",
+                Endpoints =
+                [
+                    new MApiSecurityEndpointNode
+                    {
+                        EndpointId = "POST /api/v1/roles/manage",
+                        Transport = new MApiTransportMetadata
+                        {
+                            HttpMethod = "POST",
+                            RouteTemplate = "/api/v1/roles/manage",
+                            ControllerTypeName = "RolesController",
+                            ActionMethodName = "ManageRole"
+                        },
+                        EndpointAuth = new MEndpointAuthMetadata
+                        {
+                            HasAuthorizeAttribute = true,
+                            Roles = ["Admin"]
+                        }
+                    }
+                ]
+            };
+
+            StubHostContext hostContext = new(sp, () => client);
+            hostContext.Properties[SimulationPropertyKeys.PersonaRoleIds] =
+                new Dictionary<SecurityPersonaDescriptor, IReadOnlyList<string>>
+                {
+                    [SecurityPersonaDescriptor.AuthorizedOwner] = ["Admin"],
+                    [SecurityPersonaDescriptor.IntraTenantNonOwner] = ["Admin"]
+                };
+
+            SecurityScenarioContext scenarioCtx = new()
+            {
+                HostContext = hostContext,
+                Graph = graph,
+                Client = client,
+                AuthAdapter = new Wave29AuthAdapter(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId, supportIntraTenant: true),
+                TenantAId = TenantA,
+                TenantBId = TenantB,
+                UserAId = OwnerUserId,
+                UserBId = IntraUserId
+            };
+
+            PrivilegeEscalationAndImpersonationPack pack = new(Microsoft.Extensions.Options.Options.Create(auditOptions));
+            SecurityScenarioResult result = await pack.ExecuteAsync(scenarioCtx);
+
+            Assert.DoesNotContain(result.Findings, static f => f.RuleId == MSecurityRuleIds.MSEC202);
+            IReadOnlyList<SecurityOracleVerificationRecord> ledger = GetMsec202Ledger(hostContext);
+            SecurityOracleVerificationRecord intraRec = Assert.Single(ledger, static r => r.Persona == nameof(SecurityPersonaDescriptor.IntraTenantNonOwner));
+            Assert.Equal("NotEvaluated", intraRec.Outcome);
+            Assert.Equal("CallerPrivilegeUnproven", intraRec.Reason);
+        }
+
+        // Sub-case C: Endpoint declares Roles=["Admin"], PersonaRoleIds gives opaque GUID with no DB role name mapping -> NotEvaluated (NEVER Pass, NEVER Fail)!
+        {
+            using HttpClient client = new(BuildSafeHandler()) { BaseAddress = new Uri("http://localhost") };
+            MApiSecurityGraph graph = new()
+            {
+                ApplicationName = "Wave29zM1SafeOpaqueRoleGuidApp",
+                Endpoints =
+                [
+                    new MApiSecurityEndpointNode
+                    {
+                        EndpointId = "POST /api/v1/roles/manage",
+                        Transport = new MApiTransportMetadata
+                        {
+                            HttpMethod = "POST",
+                            RouteTemplate = "/api/v1/roles/manage"
+                        },
+                        EndpointAuth = new MEndpointAuthMetadata
+                        {
+                            HasAuthorizeAttribute = true,
+                            Roles = ["Admin"]
+                        }
+                    }
+                ]
+            };
+
+            StubHostContext hostContext = new(sp, () => client);
+            hostContext.Properties[SimulationPropertyKeys.PersonaRoleIds] =
+                new Dictionary<SecurityPersonaDescriptor, IReadOnlyList<string>>
+                {
+                    [SecurityPersonaDescriptor.IntraTenantNonOwner] = ["99999999-9999-4999-8999-999999999999"]
+                };
+
+            SecurityScenarioContext scenarioCtx = new()
+            {
+                HostContext = hostContext,
+                Graph = graph,
+                Client = client,
+                AuthAdapter = new Wave29AuthAdapter(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId, supportIntraTenant: true)
+            };
+
+            PrivilegeEscalationAndImpersonationPack pack = new(Microsoft.Extensions.Options.Options.Create(auditOptions));
+            SecurityScenarioResult result = await pack.ExecuteAsync(scenarioCtx);
+
+            Assert.DoesNotContain(result.Findings, static f => f.RuleId == MSecurityRuleIds.MSEC202);
+            IReadOnlyList<SecurityOracleVerificationRecord> ledger = GetMsec202Ledger(hostContext);
+            SecurityOracleVerificationRecord intraRec = Assert.Single(ledger, static r => r.Persona == nameof(SecurityPersonaDescriptor.IntraTenantNonOwner));
+            Assert.Equal("NotEvaluated", intraRec.Outcome);
+            Assert.Equal("CallerPrivilegeUnproven", intraRec.Reason);
+            Assert.Contains("OpaqueCallerRoleIdUnresolved", intraRec.Details ?? string.Empty, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task M1_Msec202_VulnerableApp_LowPrivDbWrite_StillEmitsCriticalDbWriteConfirmed()
+    {
+        Guid roleId = Guid.Parse("eeee2222-2910-4910-8910-000000000002");
+        string dbName = $"wave29z_m1_vuln_{Guid.NewGuid():N}";
+
+        ServiceCollection services = new();
+        services.AddDbContext<Wave29TestDbContext>(o => o.UseInMemoryDatabase(dbName));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        using (IServiceScope seedScope = sp.CreateScope())
+        {
+            Wave29TestDbContext db = seedScope.ServiceProvider.GetRequiredService<Wave29TestDbContext>();
+            db.Roles.Add(new Wave29RoleEntity { Id = roleId, Name = "InitialRole", IsDeleted = false });
+            await db.SaveChangesAsync();
+        }
+
+        // Vulnerable app: low-privilege caller bypasses authorization and mutates DB row.
+        using HttpClient client = new(new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            string auth = req.Headers.Authorization?.Parameter ?? string.Empty;
+            if (string.Equals(auth, "lowpriv-token", StringComparison.Ordinal))
+            {
+                using IServiceScope reqScope = sp.CreateScope();
+                Wave29TestDbContext db = reqScope.ServiceProvider.GetRequiredService<Wave29TestDbContext>();
+                Wave29RoleEntity? row = await db.Roles.FirstOrDefaultAsync(r => r.Id == roleId, ct);
+                if (row is not null)
+                {
+                    row.Name = "EscalatedByLowPriv";
+                    await db.SaveChangesAsync(ct);
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"isSuccess":true,"data":true}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.Forbidden);
+        }))
+        {
+            BaseAddress = new Uri("http://localhost")
+        };
+
+        EnterpriseSecurityAuditOptions auditOptions = new();
+        auditOptions.SeededResourceIds["role"] = [roleId.ToString("D")];
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Wave29zM1VulnerableApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/roles/manage",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/roles/manage",
+                        ControllerTypeName = "RolesController",
+                        ActionMethodName = "ManageRole"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata
+                    {
+                        HasAuthorizeAttribute = true,
+                        HasRecognizedCustomAuthGate = true,
+                        RecognizedCustomAuthGateName = "AuthAttribute"
+                    }
+                }
+            ]
+        };
+
+        StubHostContext hostContext = new(sp, () => client);
+        SecurityScenarioContext scenarioCtx = new()
+        {
+            HostContext = hostContext,
+            Graph = graph,
+            Client = client,
+            AuthAdapter = new Wave29AuthAdapter(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId, supportIntraTenant: true)
+        };
+
+        PrivilegeEscalationAndImpersonationPack pack = new(Microsoft.Extensions.Options.Options.Create(auditOptions));
+        SecurityScenarioResult result = await pack.ExecuteAsync(scenarioCtx);
+
+        MSecurityFinding finding = Assert.Single(result.Findings, static f => f.RuleId == MSecurityRuleIds.MSEC202);
+        Assert.Equal(MSecuritySeverity.Critical, finding.Severity);
+        Assert.Contains("DbWriteConfirmed", finding.Evidence ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("InsufficientPermissionOrRole", finding.Evidence ?? string.Empty, StringComparison.Ordinal);
+        Assert.DoesNotContain("IntraTenantNonOwner", finding.Evidence ?? string.Empty, StringComparison.Ordinal);
+
+        IReadOnlyList<SecurityOracleVerificationRecord> ledger = GetMsec202Ledger(hostContext);
+        SecurityOracleVerificationRecord lowPrivRec = Assert.Single(ledger, static r => r.Persona == nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole));
+        Assert.Equal("Fail", lowPrivRec.Outcome);
+
+        SecurityOracleVerificationRecord intraRec = Assert.Single(ledger, static r => r.Persona == nameof(SecurityPersonaDescriptor.IntraTenantNonOwner));
+        Assert.Equal("NotEvaluated", intraRec.Outcome);
+        Assert.Equal("CallerPrivilegeUnproven", intraRec.Reason);
+    }
+
+    [Fact]
+    public async Task M1_Msec202_IntraTenantProvenUnprivilegedViaPersonaRoleIdsAndDbRoles_DetectsCriticalAndSkipsPeerAdmin()
+    {
+        Guid adminRoleId = Guid.Parse("eeee3333-2910-4910-8910-000000000001");
+        Guid viewerRoleId = Guid.Parse("eeee3333-2910-4910-8910-000000000002");
+        Guid ownerGuid = Guid.Parse(OwnerUserId);
+        Guid intraViewerGuid = Guid.Parse(IntraUserId);
+        Guid intraPeerAdminGuid = Guid.Parse("55555555-5555-4555-8555-555555555555");
+        string dbName = $"wave29z_m1_dbroles_{Guid.NewGuid():N}";
+
+        ServiceCollection services = new();
+        services.AddDbContext<M1PrivilegeIdentityDbContext>(o => o.UseInMemoryDatabase(dbName));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        using (IServiceScope seedScope = sp.CreateScope())
+        {
+            M1PrivilegeIdentityDbContext db = seedScope.ServiceProvider.GetRequiredService<M1PrivilegeIdentityDbContext>();
+            db.Roles.AddRange(
+                new M1RoleEntity { Id = adminRoleId, Name = "Admin", IsDeleted = false },
+                new M1RoleEntity { Id = viewerRoleId, Name = "Viewer", IsDeleted = false });
+            db.Users.AddRange(
+                new M1UserEntity { Id = ownerGuid, UserName = "owner.admin", IsDeleted = false },
+                new M1UserEntity { Id = intraViewerGuid, UserName = "intra.viewer", IsDeleted = false },
+                new M1UserEntity { Id = intraPeerAdminGuid, UserName = "intra.peeradmin", IsDeleted = false });
+            db.UserRoles.AddRange(
+                new M1UserRoleEntity { Id = Guid.NewGuid(), UserId = ownerGuid, RoleId = adminRoleId, IsDeleted = false },
+                new M1UserRoleEntity { Id = Guid.NewGuid(), UserId = intraViewerGuid, RoleId = viewerRoleId, IsDeleted = false },
+                new M1UserRoleEntity { Id = Guid.NewGuid(), UserId = intraPeerAdminGuid, RoleId = adminRoleId, IsDeleted = false });
+            await db.SaveChangesAsync();
+        }
+
+        HttpMessageHandler BuildRoleMutatingHandler() => new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            string auth = req.Headers.Authorization?.Parameter ?? string.Empty;
+            if (string.Equals(auth, "lowpriv-token", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            }
+
+            if (string.Equals(auth, "intra-token", StringComparison.Ordinal))
+            {
+                using IServiceScope reqScope = sp.CreateScope();
+                M1PrivilegeIdentityDbContext db = reqScope.ServiceProvider.GetRequiredService<M1PrivilegeIdentityDbContext>();
+                M1RoleEntity? row = await db.Roles.FirstOrDefaultAsync(r => r.Id == adminRoleId, ct);
+                if (row is not null)
+                {
+                    row.Name = $"Admin-Mutated-{Guid.NewGuid():N}"[..20];
+                    await db.SaveChangesAsync(ct);
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"isSuccess":true,"data":true}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        });
+
+        EnterpriseSecurityAuditOptions auditOptions = new();
+        auditOptions.SeededResourceIds["role"] = [adminRoleId.ToString("D")];
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Wave29zM1DbRolesApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/roles/manage",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/roles/manage"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata
+                    {
+                        HasAuthorizeAttribute = true,
+                        Roles = ["Admin"]
+                    }
+                }
+            ]
+        };
+
+        // 1. DB proves IntraTenantNonOwner (intra.viewer) has role "Viewer" != required "Admin" -> vulnerable DB write MUST emit Critical MSEC202!
+        {
+            using HttpClient client = new(BuildRoleMutatingHandler()) { BaseAddress = new Uri("http://localhost") };
+            StubHostContext hostContext = new(sp, () => client);
+            SecurityScenarioContext scenarioCtx = new()
+            {
+                HostContext = hostContext,
+                Graph = graph,
+                Client = client,
+                AuthAdapter = new Wave29AuthAdapter(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId, supportIntraTenant: true),
+                TenantAId = TenantA,
+                TenantBId = TenantB,
+                UserAId = OwnerUserId,
+                UserBId = IntraUserId
+            };
+
+            PrivilegeEscalationAndImpersonationPack pack = new(Microsoft.Extensions.Options.Options.Create(auditOptions));
+            SecurityScenarioResult result = await pack.ExecuteAsync(scenarioCtx);
+
+            MSecurityFinding finding = Assert.Single(result.Findings, static f => f.RuleId == MSecurityRuleIds.MSEC202);
+            Assert.Equal(MSecuritySeverity.Critical, finding.Severity);
+            Assert.Contains("IntraTenantNonOwner", finding.Evidence ?? string.Empty, StringComparison.Ordinal);
+        }
+
+        // Reset role name back to "Admin" before testing peer admin.
+        using (IServiceScope resetScope = sp.CreateScope())
+        {
+            M1PrivilegeIdentityDbContext db = resetScope.ServiceProvider.GetRequiredService<M1PrivilegeIdentityDbContext>();
+            M1RoleEntity row = await db.Roles.FirstAsync(r => r.Id == adminRoleId);
+            row.Name = "Admin";
+            await db.SaveChangesAsync();
+        }
+
+        // 2. DB proves IntraTenantNonOwner (intra.peeradmin) holds role "Admin" (same as Owner) -> MUST emit 0 MSEC202 and NotEvaluated (CallerPrivilegeUnproven)!
+        {
+            using HttpClient client = new(BuildRoleMutatingHandler()) { BaseAddress = new Uri("http://localhost") };
+            StubHostContext hostContext = new(sp, () => client);
+            SecurityScenarioContext scenarioCtx = new()
+            {
+                HostContext = hostContext,
+                Graph = graph,
+                Client = client,
+                AuthAdapter = new Wave29AuthAdapter(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, intraPeerAdminGuid.ToString("D"), supportIntraTenant: true),
+                TenantAId = TenantA,
+                TenantBId = TenantB,
+                UserAId = OwnerUserId,
+                UserBId = intraPeerAdminGuid.ToString("D")
+            };
+
+            PrivilegeEscalationAndImpersonationPack pack = new(Microsoft.Extensions.Options.Options.Create(auditOptions));
+            SecurityScenarioResult result = await pack.ExecuteAsync(scenarioCtx);
+
+            Assert.DoesNotContain(result.Findings, static f => f.RuleId == MSecurityRuleIds.MSEC202);
+            IReadOnlyList<SecurityOracleVerificationRecord> ledger = GetMsec202Ledger(hostContext);
+            SecurityOracleVerificationRecord intraRec = Assert.Single(ledger, static r => r.Persona == nameof(SecurityPersonaDescriptor.IntraTenantNonOwner));
+            Assert.Equal("NotEvaluated", intraRec.Outcome);
+            Assert.Equal("CallerPrivilegeUnproven", intraRec.Reason);
+        }
+    }
+
+    // =========================================================================
     // Helpers & Fixtures
     // =========================================================================
 
@@ -2976,6 +3459,35 @@ public sealed class Wave29EnterpriseReviewFixesTests
             HttpRequestMessage request,
             CancellationToken cancellationToken) =>
             handler(request, cancellationToken);
+    }
+
+    private sealed class M1RoleEntity
+    {
+        public Guid Id { get; set; }
+        public string Name { get; set; } = string.Empty;
+        public bool IsDeleted { get; set; }
+    }
+
+    private sealed class M1UserEntity
+    {
+        public Guid Id { get; set; }
+        public string UserName { get; set; } = string.Empty;
+        public bool IsDeleted { get; set; }
+    }
+
+    private sealed class M1UserRoleEntity
+    {
+        public Guid Id { get; set; }
+        public Guid UserId { get; set; }
+        public Guid RoleId { get; set; }
+        public bool IsDeleted { get; set; }
+    }
+
+    private sealed class M1PrivilegeIdentityDbContext(DbContextOptions<M1PrivilegeIdentityDbContext> options) : DbContext(options)
+    {
+        public DbSet<M1RoleEntity> Roles => Set<M1RoleEntity>();
+        public DbSet<M1UserEntity> Users => Set<M1UserEntity>();
+        public DbSet<M1UserRoleEntity> UserRoles => Set<M1UserRoleEntity>();
     }
 
     private sealed class StubHostContext(IServiceProvider services, Func<HttpClient> clientFactory) : ISecurityTestHostContext
