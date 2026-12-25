@@ -992,25 +992,16 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
 
             using IServiceScope scope = scopeFactory.CreateScope();
-            using IDisposable? tenantScope = FlowDataStateOracle.ApplyAmbientTenantScope(scope.ServiceProvider);
+            using IDisposable? tenantScope = FlowDataStateOracle.ApplyAmbientTenantScope(scope.ServiceProvider, logger: logger);
             foreach (Type dbCtxType in dbContextTypes)
             {
-                DbContext? dbContext;
-                try
-                {
-                    dbContext = scope.ServiceProvider.GetService(dbCtxType) as DbContext;
-                }
-                catch (Exception ex)
-                {
-                    logger.LogDebug(
-                        ex,
-                        "[CombinatorialFlowMatrixRunner] Could not resolve DbContext '{DbContextType}' for relational DB detection: {Message}",
-                        dbCtxType.FullName,
-                        ex.Message);
-                    continue;
-                }
-
-                if (dbContext is not null && dbContext.Database.IsRelational())
+                if (TryResolveRelationalDbContext(
+                        scope.ServiceProvider,
+                        dbCtxType,
+                        logger,
+                        "relational DB detection",
+                        out _,
+                        out _))
                 {
                     return true;
                 }
@@ -5248,6 +5239,17 @@ public sealed class CombinatorialFlowMatrixRunner(
                 string mutUrl = MaterializeRoute(mutatorNode.Endpoint, entityId);
                 (string mutBody, IReadOnlyList<string> mutFields) = BuildPostTransitionMutationBodyJson(mutatorNode.Endpoint, entityId, beforeSnapshot: preSnapshot);
 
+                // W1: Resolve and cache caller identity BEFORE opening the concurrent C6 race gate so
+                // neither concurrent task enters DbContext lookup simultaneously or injects DB lookup
+                // latency into the TOCTOU race window.
+                await PrewarmPersonaCallerIdentityAsync(
+                        execState,
+                        transitionNode.Endpoint,
+                        transUrl,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        ct)
+                    .ConfigureAwait(false);
+
                 Task<StepExecutionResult> tTask = Task.Run(async () =>
                 {
                     await gate.Task.ConfigureAwait(false);
@@ -5259,7 +5261,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                             transBody,
                             stepIndex: 1,
                             chainLabel: "ConcurrentTransition",
-                            ct)
+                            ct,
+                            skipCallerIdentityDbLookup: true)
                         .ConfigureAwait(false);
                 }, ct);
 
@@ -5276,7 +5279,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                             mutBody,
                             stepIndex: 2,
                             chainLabel: "ConcurrentMutate",
-                            ct)
+                            ct,
+                            skipCallerIdentityDbLookup: true)
                         .ConfigureAwait(false);
                 }, ct);
 
@@ -5291,7 +5295,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                         execState.Logger,
                         ct,
                         observedSqlTables: execState.MergeObservedTables(resourceFamily, results[0], [results[1], setupCreate]),
-                        explicitTableMappings: execState.ResourceTableMappings)
+                        explicitTableMappings: execState.ResourceTableMappings,
+                        pinToSnapshot: preSnapshot)
                     .ConfigureAwait(false);
 
                 FlowDataDelta delta = FlowDataStateOracle.CompareSnapshots(preSnapshot, postSnapshot, peers, entityId);
@@ -5909,6 +5914,11 @@ public sealed class CombinatorialFlowMatrixRunner(
                 {
                     state.RecordChainAttempt("C7");
                     string unresolvedEndpoints = $"[{protectedTargets[0].Node.Endpoint.EndpointId},{grantEndpoint.Endpoint.EndpointId}]";
+                    bool hadDbLookupError = state.TryGetCallerIdentityDbLookupFailure(persona, out string? dbLookupError);
+                    string unresolvedReason = hadDbLookupError ? "CallerRoleDbLookupFailed" : "CallerRoleUnresolved";
+                    string dbErrorSegment = hadDbLookupError && !string.IsNullOrWhiteSpace(dbLookupError)
+                        ? $"; CallerLookupDbError={dbLookupError}"
+                        : string.Empty;
                     state.RecordChainOutcome(
                         "C7",
                         completed: false,
@@ -5917,8 +5927,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                         grantEndpoint.Endpoint.EndpointId,
                         "NotEvaluated",
                         0,
-                        "CallerRoleUnresolved",
-                        $"ChainType=C7; Endpoints={unresolvedEndpoints}; StopStep=ResolveCallerRole; EntityId=none; ObservationSource=None; Law=Law3; InferenceSource={roleInferenceSource}");
+                        unresolvedReason,
+                        $"ChainType=C7; Endpoints={unresolvedEndpoints}; StopStep=ResolveCallerRole; EntityId=none; ObservationSource=None; Law=Law3; InferenceSource={roleInferenceSource}{dbErrorSegment}");
                     continue;
                 }
 
@@ -12524,7 +12534,8 @@ public sealed class CombinatorialFlowMatrixRunner(
         string? rawAuthorizationHeaderOverride = null,
         string? rawTenantHeaderOverride = null,
         SecurityAuthEnvelope? envelopeOverride = null,
-        bool isOperationalProbe = false)
+        bool isOperationalProbe = false,
+        bool skipCallerIdentityDbLookup = false)
     {
         HttpMethod method = new(endpoint.Transport.HttpMethod);
         SecurityMeshHost? meshHost = state.Context.HostContext.Services.GetService<SecurityMeshHost>();
@@ -12589,12 +12600,14 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 if (envelopeOverride is null && string.IsNullOrWhiteSpace(rawAuthorizationHeaderOverride))
                 {
-                    string? observedUserId = await ResolveAndCacheCallerUserIdFromJwtAndDbAsync(
-                            state,
-                            persona,
-                            appliedAuthHeader,
-                            cancellationToken)
-                        .ConfigureAwait(false);
+                    string? observedUserId = skipCallerIdentityDbLookup
+                        ? state.GetCachedOrExtractCallerUserId(appliedAuthHeader)
+                        : await ResolveAndCacheCallerUserIdFromJwtAndDbAsync(
+                                state,
+                                persona,
+                                appliedAuthHeader,
+                                cancellationToken)
+                            .ConfigureAwait(false);
                     string? observedTenantId = !string.IsNullOrWhiteSpace(appliedTenantHeader)
                         ? appliedTenantHeader
                         : ExtractJwtClaimValue(appliedAuthHeader, "tenant_id")
@@ -15997,25 +16010,17 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
 
             using IServiceScope scope = scopeFactory.CreateScope();
-            using IDisposable? tenantScope = FlowDataStateOracle.ApplyAmbientTenantScope(scope.ServiceProvider);
+            using IDisposable? tenantScope = FlowDataStateOracle.ApplyAmbientTenantScope(scope.ServiceProvider, logger: logger);
             foreach (Type dbCtxType in dbContextTypes)
             {
-                DbContext? dbContext;
-                try
-                {
-                    dbContext = scope.ServiceProvider.GetService(dbCtxType) as DbContext;
-                }
-                catch (Exception ex)
-                {
-                    logger.LogDebug(
-                        ex,
-                        "[CombinatorialFlowMatrixRunner] Could not resolve DbContext '{DbContextType}' for EF property-to-column mapping: {Message}",
-                        dbCtxType.FullName,
-                        ex.Message);
-                    continue;
-                }
-
-                if (dbContext is null || !dbContext.Database.IsRelational())
+                if (!TryResolveRelationalDbContext(
+                        scope.ServiceProvider,
+                        dbCtxType,
+                        logger,
+                        "EF property-to-column mapping",
+                        out DbContext? dbContext,
+                        out _)
+                    || dbContext is null)
                 {
                     continue;
                 }
@@ -16599,22 +16604,14 @@ public sealed class CombinatorialFlowMatrixRunner(
             using IServiceScope scope = scopeFactory.CreateScope();
             foreach (Type dbCtxType in DiscoverLoadedDbContextTypes(state.Logger))
             {
-                DbContext? dbContext;
-                try
-                {
-                    dbContext = scope.ServiceProvider.GetService(dbCtxType) as DbContext;
-                }
-                catch (Exception ex)
-                {
-                    state.Logger.LogDebug(
-                        ex,
-                        "[CombinatorialFlowMatrixRunner] Could not resolve DbContext '{DbContextType}' while building C8c privilege catalog: {Message}",
-                        dbCtxType.FullName,
-                        ex.Message);
-                    continue;
-                }
-
-                if (dbContext is null || !dbContext.Database.IsRelational())
+                if (!TryResolveRelationalDbContext(
+                        scope.ServiceProvider,
+                        dbCtxType,
+                        state.Logger,
+                        "C8c privilege catalog discovery",
+                        out DbContext? dbContext,
+                        out _)
+                    || dbContext is null)
                 {
                     continue;
                 }
@@ -17102,22 +17099,14 @@ public sealed class CombinatorialFlowMatrixRunner(
             using IDisposable? tenantScope = FlowDataStateOracle.ApplyAmbientTenantScope(scope.ServiceProvider);
             foreach (Type dbCtxType in DiscoverLoadedDbContextTypes(logger))
             {
-                DbContext? dbContext;
-                try
-                {
-                    dbContext = scope.ServiceProvider.GetService(dbCtxType) as DbContext;
-                }
-                catch (Exception ex)
-                {
-                    logger.LogDebug(
-                        ex,
-                        "[CombinatorialFlowMatrixRunner] Could not resolve DbContext '{DbContextType}' during C7 privilege entity lookup: {Message}",
-                        dbCtxType.FullName,
-                        ex.Message);
-                    continue;
-                }
-
-                if (dbContext is null || !dbContext.Database.IsRelational())
+                if (!TryResolveRelationalDbContext(
+                        scope.ServiceProvider,
+                        dbCtxType,
+                        logger,
+                        "C7 privilege entity lookup",
+                        out DbContext? dbContext,
+                        out _)
+                    || dbContext is null)
                 {
                     continue;
                 }
@@ -18336,7 +18325,8 @@ public sealed class CombinatorialFlowMatrixRunner(
             state.Logger,
             cancellationToken,
             callerTenantId: callerTenantId,
-            nonDiscriminatingClaimValues: sharedPeerClaimValues).ConfigureAwait(false);
+            nonDiscriminatingClaimValues: sharedPeerClaimValues,
+            onDbLookupError: err => state.RecordCallerIdentityDbLookupFailure(persona, err)).ConfigureAwait(false);
     }
 
     internal static async Task<(string? RoleId, string InferenceSource)> ResolveCallerRoleIdCoreAsync(
@@ -18348,7 +18338,8 @@ public sealed class CombinatorialFlowMatrixRunner(
         ILogger logger,
         CancellationToken cancellationToken = default,
         string? callerTenantId = null,
-        IReadOnlySet<string>? nonDiscriminatingClaimValues = null)
+        IReadOnlySet<string>? nonDiscriminatingClaimValues = null,
+        Action<string>? onDbLookupError = null)
     {
         // Priority 1: Explicit harness declaration PersonaRoleIds[persona] (DeclaredRequirement).
         if (explicitPersonaRoleIds is not null
@@ -18375,13 +18366,17 @@ public sealed class CombinatorialFlowMatrixRunner(
                 claimIdentityCandidates,
                 callerTenantId,
                 nonDiscriminatingClaimValues);
-            string? dbRoleId = await ResolvePersonaRoleIdFromUserRoleTablesAsync(
+            (string? dbRoleId, bool roleDbLookupFailed, string? roleDbError) = await ResolvePersonaRoleIdFromUserRoleTablesAsync(
                     hostServices,
                     primaryCandidates,
                     secondaryCandidates,
                     logger,
                     cancellationToken)
                 .ConfigureAwait(false);
+            if (roleDbLookupFailed)
+            {
+                onDbLookupError?.Invoke(roleDbError ?? "Database error during caller role lookup.");
+            }
             if (!string.IsNullOrWhiteSpace(dbRoleId))
             {
                 return (dbRoleId, SecurityFlowInferenceSources.EfModelAndSql);
@@ -18465,22 +18460,14 @@ public sealed class CombinatorialFlowMatrixRunner(
             using IServiceScope scope = scopeFactory.CreateScope();
             foreach (Type dbCtxType in DiscoverLoadedDbContextTypes(logger))
             {
-                DbContext? dbContext;
-                try
-                {
-                    dbContext = scope.ServiceProvider.GetService(dbCtxType) as DbContext;
-                }
-                catch (Exception ex)
-                {
-                    logger.LogDebug(
-                        ex,
-                        "[CombinatorialFlowMatrixRunner] Could not resolve DbContext '{DbContextType}' while collecting known role IDs: {Message}",
-                        dbCtxType.FullName,
-                        ex.Message);
-                    continue;
-                }
-
-                if (dbContext is null || !dbContext.Database.IsRelational())
+                if (!TryResolveRelationalDbContext(
+                        scope.ServiceProvider,
+                        dbCtxType,
+                        logger,
+                        "known role ID collection",
+                        out DbContext? dbContext,
+                        out _)
+                    || dbContext is null)
                 {
                     continue;
                 }
@@ -18852,6 +18839,108 @@ public sealed class CombinatorialFlowMatrixRunner(
         return (primary, secondary);
     }
 
+    private static bool TryResolveRelationalDbContext(
+        IServiceProvider serviceProvider,
+        Type dbCtxType,
+        ILogger logger,
+        string operation,
+        out DbContext? dbContext,
+        out string? errorMessage)
+    {
+        dbContext = null;
+        errorMessage = null;
+        try
+        {
+            DbContext? candidate = serviceProvider.GetService(dbCtxType) as DbContext;
+            if (candidate is null || !candidate.Database.IsRelational())
+            {
+                return false;
+            }
+
+            // Force model initialization inside the guarded block so lazy OnModelCreating or
+            // connection initialization failures (such as SQLite contention) never abort the scan.
+            _ = candidate.Model.GetEntityTypes();
+            dbContext = candidate;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            errorMessage = ex.Message;
+            logger.LogWarning(
+                ex,
+                "[CombinatorialFlowMatrixRunner] Could not initialize relational DbContext '{DbContextType}' during {Operation}: {Message}",
+                dbCtxType.FullName,
+                operation,
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static async Task PrewarmPersonaCallerIdentityAsync(
+        SimulationExecutionState state,
+        MApiSecurityEndpointNode endpoint,
+        string relativeUri,
+        SecurityPersonaDescriptor persona,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            HttpMethod method = new(endpoint.Transport.HttpMethod);
+            using HttpRequestMessage? probeRequest = await CreateStepRequestMessageAsync(
+                    state,
+                    endpoint,
+                    method,
+                    relativeUri,
+                    persona,
+                    jsonBody: null,
+                    rawAuthorizationHeaderOverride: null,
+                    rawTenantHeaderOverride: null,
+                    envelopeOverride: null,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            if (probeRequest is null)
+            {
+                return;
+            }
+
+            string? authHeader = probeRequest.Headers.Authorization?.ToString();
+            string? tenantHeader = probeRequest.Headers.TryGetValues("X-Tenant-Id", out IEnumerable<string>? tenantVals)
+                ? tenantVals.FirstOrDefault()
+                : null;
+            if (!string.IsNullOrWhiteSpace(authHeader)
+                && authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            {
+                state.MarkObservedBearerAuthHeader();
+                state.RecordPersonaAuthHeader(persona, authHeader);
+            }
+
+            string? observedUserId = await ResolveAndCacheCallerUserIdFromJwtAndDbAsync(
+                    state,
+                    persona,
+                    authHeader,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            string? observedTenantId = !string.IsNullOrWhiteSpace(tenantHeader)
+                ? tenantHeader
+                : ExtractJwtClaimValue(authHeader, "tenant_id")
+                    ?? ExtractJwtClaimValue(authHeader, "tenantId");
+            state.RecordPersonaIdentity(persona, observedTenantId, observedUserId);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            state.RecordCallerIdentityDbLookupFailure(persona, ex.Message);
+            state.Logger.LogWarning(
+                ex,
+                "[CombinatorialFlowMatrixRunner] Pre-warm caller identity resolution failed for persona '{Persona}': {Message}",
+                persona,
+                ex.Message);
+        }
+    }
+
     private static async Task<string?> ResolveAndCacheCallerUserIdFromJwtAndDbAsync(
         SimulationExecutionState state,
         SecurityPersonaDescriptor persona,
@@ -18868,35 +18957,71 @@ public sealed class CombinatorialFlowMatrixRunner(
             return cached;
         }
 
-        List<(string ClaimName, string Value)> jwtClaims = ExtractAllJwtClaimValues(authorizationHeader);
-        HashSet<string> candidates = BuildClaimIdentityCandidates(authorizationHeader, jwtClaims);
-        string? resolved = null;
-
-        if (candidates.Count > 0 && state.HasObservableDbContext)
+        // W1: Serialize DB-backed caller identity resolution per run so concurrent requests never
+        // contend on a shared DbContext/SqliteConnection on cache miss.
+        await state.WaitCallerUserIdLookupGateAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            (string? callerTenantId, _) = state.GetPersonaIdentity(persona);
-            HashSet<string> sharedPeerValues = state.GetSharedClaimValuesWithOtherPersonas(persona, authorizationHeader);
-            (HashSet<string> primary, HashSet<string> secondary) = PartitionClaimIdentityCandidates(
-                candidates,
-                callerTenantId,
-                sharedPeerValues);
+            if (state.TryGetCachedCallerUserId(authorizationHeader, out cached))
+            {
+                return cached;
+            }
 
-            (string? canonicalPk, bool _) = await ResolveCanonicalUserIdFromDbClaimsAsync(
-                    state.Context.HostContext.Services,
-                    primary,
-                    secondary,
-                    state.Logger,
-                    cancellationToken)
-                .ConfigureAwait(false);
-            resolved = canonicalPk;
+            List<(string ClaimName, string Value)> jwtClaims = ExtractAllJwtClaimValues(authorizationHeader);
+            HashSet<string> candidates = BuildClaimIdentityCandidates(authorizationHeader, jwtClaims);
+            string? resolved = null;
+
+            if (candidates.Count > 0 && state.HasObservableDbContext)
+            {
+                try
+                {
+                    (string? callerTenantId, _) = state.GetPersonaIdentity(persona);
+                    HashSet<string> sharedPeerValues = state.GetSharedClaimValuesWithOtherPersonas(persona, authorizationHeader);
+                    (HashSet<string> primary, HashSet<string> secondary) = PartitionClaimIdentityCandidates(
+                        candidates,
+                        callerTenantId,
+                        sharedPeerValues);
+
+                    (string? canonicalPk, bool _, bool dbLookupFailed, string? dbError) = await ResolveCanonicalUserIdFromDbClaimsAsync(
+                            state.Context.HostContext.Services,
+                            primary,
+                            secondary,
+                            state.Logger,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    if (dbLookupFailed)
+                    {
+                        state.RecordCallerIdentityDbLookupFailure(persona, dbError ?? "Database error during caller identity lookup.");
+                    }
+
+                    resolved = canonicalPk;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    state.RecordCallerIdentityDbLookupFailure(persona, ex.Message);
+                    state.Logger.LogWarning(
+                        ex,
+                        "[CombinatorialFlowMatrixRunner] Caller identity DB lookup failed for persona '{Persona}'; falling back without aborting scan: {Message}",
+                        persona,
+                        ex.Message);
+                }
+            }
+
+            resolved ??= ExtractCallerUserIdFromAuthHeader(authorizationHeader);
+            state.CacheCallerUserId(authorizationHeader, resolved);
+            return resolved;
         }
-
-        resolved ??= ExtractCallerUserIdFromAuthHeader(authorizationHeader);
-        state.CacheCallerUserId(authorizationHeader, resolved);
-        return resolved;
+        finally
+        {
+            state.ReleaseCallerUserIdLookupGate();
+        }
     }
 
-    private static async Task<(string? CanonicalUserId, bool IsAmbiguous)> ResolveCanonicalUserIdFromDbClaimsAsync(
+    private static async Task<(string? CanonicalUserId, bool IsAmbiguous, bool DbLookupFailed, string? DbError)> ResolveCanonicalUserIdFromDbClaimsAsync(
         IServiceProvider hostServices,
         HashSet<string> primaryCandidates,
         HashSet<string> secondaryCandidates,
@@ -18905,7 +19030,7 @@ public sealed class CombinatorialFlowMatrixRunner(
     {
         if (primaryCandidates.Count == 0 && secondaryCandidates.Count == 0)
         {
-            return (null, false);
+            return (null, false, false, null);
         }
 
         // V4: Only accept claims that match EXACTLY ONE user row (unique match); prioritize
@@ -18919,6 +19044,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                 : [secondaryCandidates];
 
         List<IServiceProvider> providers = CollectHostAndPeerServiceProviders(hostServices);
+        bool encounteredDbError = false;
+        string? firstDbError = null;
 
         foreach (HashSet<string> bucket in buckets)
         {
@@ -18939,151 +19066,172 @@ public sealed class CombinatorialFlowMatrixRunner(
                     using IDisposable? tenantScope = FlowDataStateOracle.ApplyAmbientTenantScope(scope.ServiceProvider, logger: logger);
                     foreach (Type dbCtxType in DiscoverLoadedDbContextTypes(logger))
                     {
-                        DbContext? dbContext;
+                        if (!TryResolveRelationalDbContext(
+                                scope.ServiceProvider,
+                                dbCtxType,
+                                logger,
+                                "DB-backed caller identity match",
+                                out DbContext? dbContext,
+                                out string? ctxError)
+                            || dbContext is null)
+                        {
+                            if (!string.IsNullOrWhiteSpace(ctxError))
+                            {
+                                encounteredDbError = true;
+                                firstDbError ??= ctxError;
+                            }
+
+                            continue;
+                        }
+
                         try
                         {
-                            dbContext = scope.ServiceProvider.GetService(dbCtxType) as DbContext;
+                            foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
+                            {
+                                string? tableName = entityType.GetTableName();
+                                if (string.IsNullOrWhiteSpace(tableName))
+                                {
+                                    continue;
+                                }
+
+                                string clrName = entityType.ClrType.Name;
+                                bool looksLikeUserTable =
+                                    (tableName.Contains("user", StringComparison.OrdinalIgnoreCase)
+                                        || clrName.Contains("user", StringComparison.OrdinalIgnoreCase))
+                                    && !tableName.Contains("role", StringComparison.OrdinalIgnoreCase)
+                                    && !clrName.Contains("role", StringComparison.OrdinalIgnoreCase)
+                                    && !tableName.Contains("token", StringComparison.OrdinalIgnoreCase)
+                                    && !tableName.Contains("log", StringComparison.OrdinalIgnoreCase)
+                                    && !tableName.Contains("tenant", StringComparison.OrdinalIgnoreCase);
+
+                                if (!looksLikeUserTable)
+                                {
+                                    continue;
+                                }
+
+                                IKey? pk = entityType.FindPrimaryKey();
+                                if (pk is null || pk.Properties.Count != 1)
+                                {
+                                    continue;
+                                }
+
+                                StoreObjectIdentifier storeObject = StoreObjectIdentifier.Table(tableName, entityType.GetSchema());
+                                IProperty pkProp = pk.Properties[0];
+                                string? pkCol = pkProp.GetColumnName(storeObject) ?? pkProp.GetColumnName();
+                                if (string.IsNullOrWhiteSpace(pkCol))
+                                {
+                                    continue;
+                                }
+
+                                HashSet<IProperty> uniqueProps = [];
+                                foreach (IKey key in entityType.GetKeys())
+                                {
+                                    if (key.Properties.Count == 1 && !ReferenceEquals(key, pk))
+                                    {
+                                        uniqueProps.Add(key.Properties[0]);
+                                    }
+                                }
+
+                                foreach (IIndex idx in entityType.GetIndexes())
+                                {
+                                    if (idx.IsUnique && idx.Properties.Count == 1)
+                                    {
+                                        uniqueProps.Add(idx.Properties[0]);
+                                    }
+                                }
+
+                                List<(string ColumnName, Type ClrType)> tierCols = [];
+                                if (tier == 0)
+                                {
+                                    Type pkEffType = Nullable.GetUnderlyingType(pkProp.ClrType) ?? pkProp.ClrType;
+                                    tierCols.Add((pkCol, pkEffType));
+                                }
+                                else
+                                {
+                                    HashSet<string> addedCols = new(StringComparer.OrdinalIgnoreCase) { pkCol };
+                                    foreach (IProperty prop in entityType.GetProperties())
+                                    {
+                                        if (ReferenceEquals(prop, pkProp))
+                                        {
+                                            continue;
+                                        }
+
+                                        bool isUniqueCol = uniqueProps.Contains(prop);
+                                        if ((tier == 1 && !isUniqueCol) || (tier == 2 && isUniqueCol))
+                                        {
+                                            continue;
+                                        }
+
+                                        Type effType = Nullable.GetUnderlyingType(prop.ClrType) ?? prop.ClrType;
+                                        if (effType != typeof(string) && effType != typeof(Guid) && effType != typeof(int) && effType != typeof(long))
+                                        {
+                                            continue;
+                                        }
+
+                                        string? colName = prop.GetColumnName(storeObject) ?? prop.GetColumnName();
+                                        if (string.IsNullOrWhiteSpace(colName)
+                                            || !addedCols.Add(colName)
+                                            || CrossTenantOwnershipResolver.IsTenantColumnNameHint(prop.Name)
+                                            || CrossTenantOwnershipResolver.IsAuditActorColumnName(prop.Name)
+                                            || prop.Name.Contains("password", StringComparison.OrdinalIgnoreCase)
+                                            || prop.Name.Contains("hash", StringComparison.OrdinalIgnoreCase)
+                                            || prop.Name.Contains("salt", StringComparison.OrdinalIgnoreCase)
+                                            || prop.Name.Contains("stamp", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            continue;
+                                        }
+
+                                        tierCols.Add((colName, effType));
+                                    }
+                                }
+
+                                if (tierCols.Count == 0)
+                                {
+                                    continue;
+                                }
+
+                                (HashSet<string> uniqueMatches, string? queryError) = await QueryUniqueColumnRowKeysAsync(
+                                        dbContext,
+                                        tableName,
+                                        entityType.GetSchema(),
+                                        pkCol,
+                                        tierCols,
+                                        bucket,
+                                        logger,
+                                        cancellationToken)
+                                    .ConfigureAwait(false);
+                                if (!string.IsNullOrWhiteSpace(queryError))
+                                {
+                                    encounteredDbError = true;
+                                    firstDbError ??= queryError;
+                                }
+
+                                foreach (string m in uniqueMatches)
+                                {
+                                    matchedUsersInTier.Add(m);
+                                }
+                            }
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
                         }
                         catch (Exception ex)
                         {
-                            logger.LogDebug(
+                            encounteredDbError = true;
+                            firstDbError ??= ex.Message;
+                            logger.LogWarning(
                                 ex,
-                                "[CombinatorialFlowMatrixRunner] Could not resolve DbContext '{DbContextType}' during DB-backed caller identity match: {Message}",
+                                "[CombinatorialFlowMatrixRunner] Unexpected DB error inspecting '{DbContextType}' during caller identity match: {Message}",
                                 dbCtxType.FullName,
                                 ex.Message);
-                            continue;
-                        }
-
-                        if (dbContext is null || !dbContext.Database.IsRelational())
-                        {
-                            continue;
-                        }
-
-                        foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
-                        {
-                            string? tableName = entityType.GetTableName();
-                            if (string.IsNullOrWhiteSpace(tableName))
-                            {
-                                continue;
-                            }
-
-                            string clrName = entityType.ClrType.Name;
-                            bool looksLikeUserTable =
-                                (tableName.Contains("user", StringComparison.OrdinalIgnoreCase)
-                                    || clrName.Contains("user", StringComparison.OrdinalIgnoreCase))
-                                && !tableName.Contains("role", StringComparison.OrdinalIgnoreCase)
-                                && !clrName.Contains("role", StringComparison.OrdinalIgnoreCase)
-                                && !tableName.Contains("token", StringComparison.OrdinalIgnoreCase)
-                                && !tableName.Contains("log", StringComparison.OrdinalIgnoreCase)
-                                && !tableName.Contains("tenant", StringComparison.OrdinalIgnoreCase);
-
-                            if (!looksLikeUserTable)
-                            {
-                                continue;
-                            }
-
-                            IKey? pk = entityType.FindPrimaryKey();
-                            if (pk is null || pk.Properties.Count != 1)
-                            {
-                                continue;
-                            }
-
-                            StoreObjectIdentifier storeObject = StoreObjectIdentifier.Table(tableName, entityType.GetSchema());
-                            IProperty pkProp = pk.Properties[0];
-                            string? pkCol = pkProp.GetColumnName(storeObject) ?? pkProp.GetColumnName();
-                            if (string.IsNullOrWhiteSpace(pkCol))
-                            {
-                                continue;
-                            }
-
-                            HashSet<IProperty> uniqueProps = [];
-                            foreach (IKey key in entityType.GetKeys())
-                            {
-                                if (key.Properties.Count == 1 && !ReferenceEquals(key, pk))
-                                {
-                                    uniqueProps.Add(key.Properties[0]);
-                                }
-                            }
-
-                            foreach (IIndex idx in entityType.GetIndexes())
-                            {
-                                if (idx.IsUnique && idx.Properties.Count == 1)
-                                {
-                                    uniqueProps.Add(idx.Properties[0]);
-                                }
-                            }
-
-                            List<(string ColumnName, Type ClrType)> tierCols = [];
-                            if (tier == 0)
-                            {
-                                Type pkEffType = Nullable.GetUnderlyingType(pkProp.ClrType) ?? pkProp.ClrType;
-                                tierCols.Add((pkCol, pkEffType));
-                            }
-                            else
-                            {
-                                HashSet<string> addedCols = new(StringComparer.OrdinalIgnoreCase) { pkCol };
-                                foreach (IProperty prop in entityType.GetProperties())
-                                {
-                                    if (ReferenceEquals(prop, pkProp))
-                                    {
-                                        continue;
-                                    }
-
-                                    bool isUniqueCol = uniqueProps.Contains(prop);
-                                    if ((tier == 1 && !isUniqueCol) || (tier == 2 && isUniqueCol))
-                                    {
-                                        continue;
-                                    }
-
-                                    Type effType = Nullable.GetUnderlyingType(prop.ClrType) ?? prop.ClrType;
-                                    if (effType != typeof(string) && effType != typeof(Guid) && effType != typeof(int) && effType != typeof(long))
-                                    {
-                                        continue;
-                                    }
-
-                                    string? colName = prop.GetColumnName(storeObject) ?? prop.GetColumnName();
-                                    if (string.IsNullOrWhiteSpace(colName)
-                                        || !addedCols.Add(colName)
-                                        || CrossTenantOwnershipResolver.IsTenantColumnNameHint(prop.Name)
-                                        || CrossTenantOwnershipResolver.IsAuditActorColumnName(prop.Name)
-                                        || prop.Name.Contains("password", StringComparison.OrdinalIgnoreCase)
-                                        || prop.Name.Contains("hash", StringComparison.OrdinalIgnoreCase)
-                                        || prop.Name.Contains("salt", StringComparison.OrdinalIgnoreCase)
-                                        || prop.Name.Contains("stamp", StringComparison.OrdinalIgnoreCase))
-                                    {
-                                        continue;
-                                    }
-
-                                    tierCols.Add((colName, effType));
-                                }
-                            }
-
-                            if (tierCols.Count == 0)
-                            {
-                                continue;
-                            }
-
-                            HashSet<string> uniqueMatches = await QueryUniqueColumnRowKeysAsync(
-                                    dbContext,
-                                    tableName,
-                                    entityType.GetSchema(),
-                                    pkCol,
-                                    tierCols,
-                                    bucket,
-                                    logger,
-                                    cancellationToken)
-                                .ConfigureAwait(false);
-                            foreach (string m in uniqueMatches)
-                            {
-                                matchedUsersInTier.Add(m);
-                            }
                         }
                     }
                 }
 
                 if (matchedUsersInTier.Count == 1)
                 {
-                    return (matchedUsersInTier.First(), false);
+                    return (matchedUsersInTier.First(), false, false, null);
                 }
 
                 if (matchedUsersInTier.Count > 1)
@@ -19092,15 +19240,15 @@ public sealed class CombinatorialFlowMatrixRunner(
                         "[CombinatorialFlowMatrixRunner] Ambiguous caller identity resolution at tier {Tier}: multiple distinct user PKs matched [{MatchedPks}]. Refusing arbitrary selection.",
                         tier,
                         string.Join(",", matchedUsersInTier));
-                    return (null, true);
+                    return (null, true, false, null);
                 }
             }
         }
 
-        return (null, false);
+        return (null, false, encounteredDbError, firstDbError);
     }
 
-    private static async Task<HashSet<string>> QueryUniqueColumnRowKeysAsync(
+    private static async Task<(HashSet<string> Matches, string? ErrorMessage)> QueryUniqueColumnRowKeysAsync(
         DbContext dbContext,
         string tableName,
         string? schema,
@@ -19111,6 +19259,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         CancellationToken cancellationToken)
     {
         HashSet<string> uniquelyResolvedPks = new(StringComparer.OrdinalIgnoreCase);
+        string? firstError = null;
 
         try
         {
@@ -19210,6 +19359,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         }
                         catch (Exception ex)
                         {
+                            firstError ??= ex.Message;
                             logger.LogDebug(
                                 ex,
                                 "[CombinatorialFlowMatrixRunner] Unique user identity query failed on '{TableName}.{Column}' for candidate '{Candidate}': {Message}",
@@ -19231,14 +19381,15 @@ public sealed class CombinatorialFlowMatrixRunner(
         }
         catch (Exception ex)
         {
-            logger.LogDebug(
+            firstError ??= ex.Message;
+            logger.LogWarning(
                 ex,
                 "[CombinatorialFlowMatrixRunner] Unique user lookup query failed on table '{TableName}': {Message}",
                 tableName,
                 ex.Message);
         }
 
-        return uniquelyResolvedPks;
+        return (uniquelyResolvedPks, firstError);
     }
 
     private static List<IServiceProvider> CollectHostAndPeerServiceProviders(IServiceProvider hostServices)
@@ -19313,7 +19464,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         return userMatchCols;
     }
 
-    private static async Task<string?> ResolvePersonaRoleIdFromUserRoleTablesAsync(
+    private static async Task<(string? RoleId, bool DbLookupFailed, string? DbError)> ResolvePersonaRoleIdFromUserRoleTablesAsync(
         IServiceProvider hostServices,
         HashSet<string> primaryCandidates,
         HashSet<string> secondaryCandidates,
@@ -19322,10 +19473,10 @@ public sealed class CombinatorialFlowMatrixRunner(
     {
         if (primaryCandidates.Count == 0 && secondaryCandidates.Count == 0)
         {
-            return null;
+            return (null, false, null);
         }
 
-        (string? canonicalUserPk, bool isAmbiguous) = await ResolveCanonicalUserIdFromDbClaimsAsync(
+        (string? canonicalUserPk, bool isAmbiguous, bool userDbLookupFailed, string? userDbError) = await ResolveCanonicalUserIdFromDbClaimsAsync(
                 hostServices,
                 primaryCandidates,
                 secondaryCandidates,
@@ -19336,7 +19487,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         if (isAmbiguous)
         {
             // V4: Multiple claims resolved to different users -> refuse arbitrary selection.
-            return null;
+            return (null, false, null);
         }
 
         // V4: When the canonical user PK was uniquely resolved from the Users table, query UserRoles ONLY by
@@ -19350,6 +19501,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                     : [secondaryCandidates];
 
         List<IServiceProvider> providers = CollectHostAndPeerServiceProviders(hostServices);
+        bool encounteredDbError = userDbLookupFailed;
+        string? firstDbError = userDbError;
 
         foreach (HashSet<string> stageCandidates in lookupStages)
         {
@@ -19367,91 +19520,106 @@ public sealed class CombinatorialFlowMatrixRunner(
                 using IDisposable? tenantScope = FlowDataStateOracle.ApplyAmbientTenantScope(scope.ServiceProvider, logger: logger);
                 foreach (Type dbCtxType in DiscoverLoadedDbContextTypes(logger))
                 {
-                    DbContext? dbContext;
+                    if (!TryResolveRelationalDbContext(
+                            scope.ServiceProvider,
+                            dbCtxType,
+                            logger,
+                            "C7 user-role lookup",
+                            out DbContext? dbContext,
+                            out string? ctxError)
+                        || dbContext is null)
+                    {
+                        if (!string.IsNullOrWhiteSpace(ctxError))
+                        {
+                            encounteredDbError = true;
+                            firstDbError ??= ctxError;
+                        }
+
+                        continue;
+                    }
+
                     try
                     {
-                        dbContext = scope.ServiceProvider.GetService(dbCtxType) as DbContext;
+                        foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
+                        {
+                            string? tableName = entityType.GetTableName();
+                            if (string.IsNullOrWhiteSpace(tableName))
+                            {
+                                continue;
+                            }
+
+                            string clrName = entityType.ClrType.Name;
+                            bool looksLikeUserRoleTable =
+                                (tableName.Contains("user", StringComparison.OrdinalIgnoreCase)
+                                    && tableName.Contains("role", StringComparison.OrdinalIgnoreCase))
+                                || (clrName.Contains("user", StringComparison.OrdinalIgnoreCase)
+                                    && clrName.Contains("role", StringComparison.OrdinalIgnoreCase));
+
+                            if (!looksLikeUserRoleTable)
+                            {
+                                continue;
+                            }
+
+                            StoreObjectIdentifier storeObject = StoreObjectIdentifier.Table(tableName, entityType.GetSchema());
+                            List<(string ColumnName, Type ClrType)> userMatchCols = DiscoverUserRoleUserColumns(entityType, storeObject, out string? roleCol);
+
+                            if (string.IsNullOrWhiteSpace(roleCol) || userMatchCols.Count == 0)
+                            {
+                                continue;
+                            }
+
+                            string? foundRole = await QueryRoleIdForUserAsync(
+                                    dbContext,
+                                    tableName,
+                                    entityType.GetSchema(),
+                                    roleCol,
+                                    userMatchCols,
+                                    stageCandidates,
+                                    logger,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+                            if (!string.IsNullOrWhiteSpace(foundRole))
+                            {
+                                matchedRolesInStage.Add(foundRole);
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
                     }
                     catch (Exception ex)
                     {
-                        logger.LogDebug(
+                        encounteredDbError = true;
+                        firstDbError ??= ex.Message;
+                        logger.LogWarning(
                             ex,
-                            "[CombinatorialFlowMatrixRunner] Could not resolve DbContext '{DbContextType}' during C7 user-role lookup: {Message}",
+                            "[CombinatorialFlowMatrixRunner] Unexpected DB error inspecting '{DbContextType}' during C7 user-role lookup: {Message}",
                             dbCtxType.FullName,
                             ex.Message);
-                        continue;
-                    }
-
-                    if (dbContext is null || !dbContext.Database.IsRelational())
-                    {
-                        continue;
-                    }
-
-                    foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
-                    {
-                        string? tableName = entityType.GetTableName();
-                        if (string.IsNullOrWhiteSpace(tableName))
-                        {
-                            continue;
-                        }
-
-                        string clrName = entityType.ClrType.Name;
-                        bool looksLikeUserRoleTable =
-                            (tableName.Contains("user", StringComparison.OrdinalIgnoreCase)
-                                && tableName.Contains("role", StringComparison.OrdinalIgnoreCase))
-                            || (clrName.Contains("user", StringComparison.OrdinalIgnoreCase)
-                                && clrName.Contains("role", StringComparison.OrdinalIgnoreCase));
-
-                        if (!looksLikeUserRoleTable)
-                        {
-                            continue;
-                        }
-
-                        StoreObjectIdentifier storeObject = StoreObjectIdentifier.Table(tableName, entityType.GetSchema());
-                        List<(string ColumnName, Type ClrType)> userMatchCols = DiscoverUserRoleUserColumns(entityType, storeObject, out string? roleCol);
-
-                        if (string.IsNullOrWhiteSpace(roleCol) || userMatchCols.Count == 0)
-                        {
-                            continue;
-                        }
-
-                        string? foundRole = await QueryRoleIdForUserAsync(
-                                dbContext,
-                                tableName,
-                                entityType.GetSchema(),
-                                roleCol,
-                                userMatchCols,
-                                stageCandidates,
-                                logger,
-                                cancellationToken)
-                            .ConfigureAwait(false);
-                        if (!string.IsNullOrWhiteSpace(foundRole))
-                        {
-                            matchedRolesInStage.Add(foundRole);
-                        }
                     }
                 }
             }
 
             if (matchedRolesInStage.Count == 1)
             {
-                return matchedRolesInStage.First();
+                return (matchedRolesInStage.First(), false, null);
             }
 
             if (matchedRolesInStage.Count > 1 && string.IsNullOrWhiteSpace(canonicalUserPk))
             {
                 // Ambiguous across multiple candidate identities in user_roles without a canonical user PK -> refuse.
-                return null;
+                return (null, false, null);
             }
 
             if (matchedRolesInStage.Count > 1)
             {
                 // Single canonical user has multiple assigned roles; return deterministic first role.
-                return matchedRolesInStage.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase).First();
+                return (matchedRolesInStage.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase).First(), false, null);
             }
         }
 
-        return null;
+        return (null, encounteredDbError, firstDbError);
     }
 
     private static async Task<string?> QueryRoleIdForUserAsync(
@@ -21777,22 +21945,14 @@ public sealed class CombinatorialFlowMatrixRunner(
             using IDisposable? tenantScope = FlowDataStateOracle.ApplyAmbientTenantScope(scope.ServiceProvider, explicitTenantId);
             foreach (Type dbCtxType in DiscoverLoadedDbContextTypes(logger))
             {
-                DbContext? dbContext;
-                try
-                {
-                    dbContext = scope.ServiceProvider.GetService(dbCtxType) as DbContext;
-                }
-                catch (Exception ex)
-                {
-                    logger.LogDebug(
-                        ex,
-                        "[CombinatorialFlowMatrixRunner] Could not resolve DbContext '{DbContextType}' while snapshotting table primary keys: {Message}",
-                        dbCtxType.FullName,
-                        ex.Message);
-                    continue;
-                }
-
-                if (dbContext is null || !dbContext.Database.IsRelational())
+                if (!TryResolveRelationalDbContext(
+                        scope.ServiceProvider,
+                        dbCtxType,
+                        logger,
+                        "table primary key snapshotting",
+                        out DbContext? dbContext,
+                        out _)
+                    || dbContext is null)
                 {
                     continue;
                 }
@@ -24395,7 +24555,36 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         private readonly Dictionary<string, HashSet<string>> _observedSqlTablesByEndpoint = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string?> _resolvedCallerUserIdByAuthHeader = new(StringComparer.Ordinal);
+        private readonly Dictionary<SecurityPersonaDescriptor, string> _callerIdentityDbLookupErrorsByPersona = [];
         private readonly object _callerIdentityCacheLock = new();
+        private readonly SemaphoreSlim _callerUserIdLookupGate = new(1, 1);
+
+        public Task WaitCallerUserIdLookupGateAsync(CancellationToken cancellationToken)
+            => _callerUserIdLookupGate.WaitAsync(cancellationToken);
+
+        public void ReleaseCallerUserIdLookupGate()
+            => _callerUserIdLookupGate.Release();
+
+        public void RecordCallerIdentityDbLookupFailure(SecurityPersonaDescriptor persona, string errorMessage)
+        {
+            if (string.IsNullOrWhiteSpace(errorMessage))
+            {
+                return;
+            }
+
+            lock (_callerIdentityCacheLock)
+            {
+                _callerIdentityDbLookupErrorsByPersona[persona] = errorMessage.Trim();
+            }
+        }
+
+        public bool TryGetCallerIdentityDbLookupFailure(SecurityPersonaDescriptor persona, out string? errorMessage)
+        {
+            lock (_callerIdentityCacheLock)
+            {
+                return _callerIdentityDbLookupErrorsByPersona.TryGetValue(persona, out errorMessage);
+            }
+        }
 
         public bool TryGetCachedCallerUserId(string authorizationHeader, out string? userId)
         {

@@ -4058,7 +4058,7 @@ public sealed class StatefulCrudAttackRunner
 
                 if (persona == SecurityPersonaKind.TenantHeaderClaimMismatch)
                 {
-                    EvaluateTenantHeaderClaimMismatch(
+                    await EvaluateTenantHeaderClaimMismatchAsync(
                         endpoint,
                         cfg,
                         ownerBaseline,
@@ -4067,7 +4067,22 @@ public sealed class StatefulCrudAttackRunner
                         baseEvidence,
                         dbObservation,
                         runState.OracleVerifications,
-                        findings);
+                        findings,
+                        ownerControlReprobeAsync: ct => SendProbeAsync(
+                            client,
+                            hostServices,
+                            endpoint,
+                            SecurityPersonaKind.AuthorizedOwner,
+                            authAdapter,
+                            effectiveProfile,
+                            cfg,
+                            runState,
+                            targetEntityId: effectiveTargetEntityId,
+                            tenantRouteOverride: cfg.TenantAId,
+                            parameterOverrides: concurrencyQueryOverrides,
+                            propertyOverrides: probePropertyOverrides,
+                            cancellationToken: ct),
+                        cancellationToken: cancellationToken);
                     continue;
                 }
 
@@ -4326,7 +4341,7 @@ public sealed class StatefulCrudAttackRunner
             OwnerDataState: ownerDataState));
     }
 
-    private void EvaluateTenantHeaderClaimMismatch(
+    private async Task EvaluateTenantHeaderClaimMismatchAsync(
         MApiSecurityEndpointNode endpoint,
         EnterpriseSecurityAuditOptions cfg,
         OwnerBaselineCapture? ownerBaseline,
@@ -4335,7 +4350,9 @@ public sealed class StatefulCrudAttackRunner
         string baseEvidence,
         string dbObservation,
         List<SecurityOracleVerificationRecord> oracleVerifications,
-        List<MSecurityFinding> findings)
+        List<MSecurityFinding> findings,
+        Func<CancellationToken, Task<ProbeExecutionOutcome>>? ownerControlReprobeAsync = null,
+        CancellationToken cancellationToken = default)
     {
         int? ownerStatusCode = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
         string ownerDataState = ResolveOwnerDataState(ownerBaseline);
@@ -4647,17 +4664,19 @@ public sealed class StatefulCrudAttackRunner
 
             if (ownerWas2xx)
             {
-                string normalizedOwner = NormalizeResponseBodyForComparison(
+                // W2: First compare Owner baseline vs TenantHeaderClaimMismatch WITHOUT heuristic creation-field
+                // masking so generated IDs/numbers on unobservable creates never produce unverified Pass verdicts.
+                string normalizedOwnerStrict = NormalizeResponseBodyForComparison(
                     ownerBaseline.ResponseBody,
-                    maskGeneratedCreationFields: isMutatingMethod,
+                    maskGeneratedCreationFields: false,
                     protectedToken: spoofedTenantId);
-                string normalizedMismatch = NormalizeResponseBodyForComparison(
+                string normalizedMismatchStrict = NormalizeResponseBodyForComparison(
                     outcome.ResponseBody,
-                    maskGeneratedCreationFields: isMutatingMethod,
+                    maskGeneratedCreationFields: false,
                     protectedToken: spoofedTenantId);
 
-                bool normalizedMatchesOwner = string.Equals(normalizedOwner, normalizedMismatch, StringComparison.Ordinal);
-                if (normalizedMatchesOwner && !introducedSpoofedTenant && !writeTargetedSpoofedTenant)
+                bool strictMatchesOwner = string.Equals(normalizedOwnerStrict, normalizedMismatchStrict, StringComparison.Ordinal);
+                if (strictMatchesOwner && !introducedSpoofedTenant && !writeTargetedSpoofedTenant)
                 {
                     if (IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out string? ownerErrorSummary, _logger))
                     {
@@ -4689,34 +4708,248 @@ public sealed class StatefulCrudAttackRunner
                     return;
                 }
 
-                // V3: Never emit Pass on a diverging POST/PUT/PATCH response when database observation is unavailable
-                // (for example POST /orders/search leaking another tenant's rows without naming the tenant in JSON).
-                // Require direct DB write telemetry proving the mutating endpoint actually executed SQL writes
-                // targeting only the owner's tenant (never the spoofed tenant).
                 int observedOwnerSqlWrites = outcome.Scope?.ExecutedWriteSqlCommands.Count ?? 0;
                 bool hasObservedOwnerDbWrite = outcome.Scope is not null
                     && outcome.Scope.HasObservedSqlCommand
                     && observedOwnerSqlWrites > 0
                     && !writeTargetedSpoofedTenant;
 
-                if (isMutatingMethod &&
-                    hasObservedOwnerDbWrite &&
-                    mismatchStatus is >= 200 and < 300 &&
-                    !introducedSpoofedTenant &&
-                    !writeTargetedSpoofedTenant &&
-                    !IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out _, _logger))
+                // W2: A response difference alone is not proof of tenant spoofing when the endpoint legitimately
+                // emits fresh per-request fields (auto-increment numbers, GUIDs, sequence tokens) and DB writes
+                // are not directly observable. Send a second AuthorizedOwner control request (without the spoofed
+                // header) and compare O1 vs O2 to discover volatile JSON paths empirically without hardcoded field lists:
+                // - O1 == O2 != M -> deterministic owner, only spoofed call diverged -> Critical.
+                // - O1 != O2, masking differing paths leaves O1 != M -> non-volatile divergence -> Critical.
+                // - O1 != O2, masking differing paths makes O1 == M -> only volatile fields differed:
+                //     * with observed owner-only DB writes -> Pass;
+                //     * without DB proof on a mutating endpoint -> NotEvaluated (zero false Critical, zero unverified Pass).
+                // - Second owner call fails -> with observed owner DB writes -> Pass; else NotEvaluated.
+                if (mismatchStatus is >= 200 and < 300
+                    && !introducedSpoofedTenant
+                    && !writeTargetedSpoofedTenant)
                 {
-                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
-                        RuleId: MSecurityRuleIds.MSEC101,
-                        Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
-                        EndpointId: endpoint.EndpointId,
-                        Outcome: "Pass",
-                        StatusCode: mismatchStatus,
-                        Reason: "NoSpoofedTenantEffectObserved",
-                        Details: $"OwnerStatus={ownerStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}; ObservedOwnerSqlWrites={observedOwnerSqlWrites}{auditSuffix}",
-                        OwnerStatusCode: ownerStatusCode,
-                        OwnerDataState: ownerDataState));
-                    return;
+                    ProbeExecutionOutcome? ownerControl2 = null;
+                    if (ownerControlReprobeAsync is not null)
+                    {
+                        try
+                        {
+                            ownerControl2 = await ownerControlReprobeAsync(cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger?.LogWarning(
+                                ex,
+                                "[StatefulCrudAttackRunner] MSEC101 owner control reprobe failed on '{EndpointId}': {Message}",
+                                endpoint.EndpointId,
+                                ex.Message);
+                        }
+                    }
+
+                    using (ownerControl2?.Response)
+                    {
+                        int? controlStatus = ownerControl2?.Response is not null ? (int)ownerControl2.Response.StatusCode : null;
+                        bool controlWas2xx = controlStatus is >= 200 and < 300;
+
+                        if (!controlWas2xx || ownerControl2 is null)
+                        {
+                            if (isMutatingMethod
+                                && hasObservedOwnerDbWrite
+                                && !IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out _, _logger))
+                            {
+                                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC101,
+                                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "Pass",
+                                    StatusCode: mismatchStatus,
+                                    Reason: "NoSpoofedTenantEffectObserved",
+                                    Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={(controlStatus?.ToString(CultureInfo.InvariantCulture) ?? "None")}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}; ObservedOwnerSqlWrites={observedOwnerSqlWrites}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                                return;
+                            }
+
+                            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC101,
+                                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: mismatchStatus,
+                                Reason: "OwnerControlReprobeUnavailable",
+                                Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={(controlStatus?.ToString(CultureInfo.InvariantCulture) ?? "None")}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}{auditSuffix}",
+                                OwnerStatusCode: ownerStatusCode,
+                                OwnerDataState: ownerDataState));
+                            return;
+                        }
+
+                        string normalizedOwnerControl2Strict = NormalizeResponseBodyForComparison(
+                            ownerControl2.ResponseBody,
+                            maskGeneratedCreationFields: false,
+                            protectedToken: spoofedTenantId);
+
+                        bool ownerControlDeterministic = string.Equals(
+                            normalizedOwnerStrict,
+                            normalizedOwnerControl2Strict,
+                            StringComparison.Ordinal);
+
+                        if (!ownerControlDeterministic)
+                        {
+                            if (TryCollectDifferingJsonPaths(
+                                    normalizedOwnerStrict,
+                                    normalizedOwnerControl2Strict,
+                                    out HashSet<string> volatilePaths,
+                                    _logger)
+                                && volatilePaths.Count > 0)
+                            {
+                                string maskedOwner = MaskVolatileJsonPathsForComparison(
+                                    normalizedOwnerStrict,
+                                    volatilePaths,
+                                    protectedToken: spoofedTenantId,
+                                    logger: _logger);
+                                string maskedMismatch = MaskVolatileJsonPathsForComparison(
+                                    normalizedMismatchStrict,
+                                    volatilePaths,
+                                    protectedToken: spoofedTenantId,
+                                    logger: _logger);
+
+                                bool maskedMatchesOwner = string.Equals(maskedOwner, maskedMismatch, StringComparison.Ordinal);
+                                if (maskedMatchesOwner)
+                                {
+                                    string volatilePathsLabel = string.Join(",", volatilePaths.OrderBy(static p => p, StringComparer.Ordinal).Take(8));
+                                    if (IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out string? ownerErrorSummary, _logger))
+                                    {
+                                        string ownerBaselineQualitySegment = ResolveOwnerBaselineQualitySegment(ownerStatusCode, ownerDataState, ownerErrorSummary);
+                                        oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                            RuleId: MSecurityRuleIds.MSEC101,
+                                            Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                            EndpointId: endpoint.EndpointId,
+                                            Outcome: "NotEvaluated",
+                                            StatusCode: mismatchStatus,
+                                            Reason: "OwnerBaselineErrorEnvelope",
+                                            Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}{ownerBaselineQualitySegment}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                                            OwnerStatusCode: ownerStatusCode,
+                                            OwnerDataState: ownerDataState));
+                                        return;
+                                    }
+
+                                    if (hasObservedOwnerDbWrite)
+                                    {
+                                        oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                            RuleId: MSecurityRuleIds.MSEC101,
+                                            Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                            EndpointId: endpoint.EndpointId,
+                                            Outcome: "Pass",
+                                            StatusCode: mismatchStatus,
+                                            Reason: "MatchedOwnerAfterVolatileControlMasking",
+                                            Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}; ObservedOwnerSqlWrites={observedOwnerSqlWrites}{auditSuffix}",
+                                            OwnerStatusCode: ownerStatusCode,
+                                            OwnerDataState: ownerDataState));
+                                        return;
+                                    }
+
+                                    bool responseExplicitlyConfirmsOwnerTenant =
+                                        !string.IsNullOrWhiteSpace(ownerTenantId)
+                                        && !string.Equals(ownerTenantId, spoofedTenantId, StringComparison.OrdinalIgnoreCase)
+                                        && JsonContainsExactScalarToken(maskedMismatch, ownerTenantId, _logger)
+                                        && (string.IsNullOrWhiteSpace(spoofedTenantId)
+                                            || !JsonContainsExactScalarToken(maskedMismatch, spoofedTenantId, _logger));
+
+                                    if (responseExplicitlyConfirmsOwnerTenant)
+                                    {
+                                        oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                            RuleId: MSecurityRuleIds.MSEC101,
+                                            Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                            EndpointId: endpoint.EndpointId,
+                                            Outcome: "Pass",
+                                            StatusCode: mismatchStatus,
+                                            Reason: "MatchedAuthorizedOwnerBaseline",
+                                            Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; OwnerTenantConfirmedInResponse=True; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                                            OwnerStatusCode: ownerStatusCode,
+                                            OwnerDataState: ownerDataState));
+                                        return;
+                                    }
+
+                                    bool rootWasEntirelyVolatile = volatilePaths.Contains("$");
+                                    if (!isMutatingMethod && !rootWasEntirelyVolatile)
+                                    {
+                                        oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                            RuleId: MSecurityRuleIds.MSEC101,
+                                            Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                            EndpointId: endpoint.EndpointId,
+                                            Outcome: "Pass",
+                                            StatusCode: mismatchStatus,
+                                            Reason: "MatchedOwnerAfterVolatileControlMasking",
+                                            Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                                            OwnerStatusCode: ownerStatusCode,
+                                            OwnerDataState: ownerDataState));
+                                        return;
+                                    }
+
+                                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                        RuleId: MSecurityRuleIds.MSEC101,
+                                        Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                        EndpointId: endpoint.EndpointId,
+                                        Outcome: "NotEvaluated",
+                                        StatusCode: mismatchStatus,
+                                        Reason: "VolatileOwnerControlFieldsOnlyDbUnobservable",
+                                        Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                                        OwnerStatusCode: ownerStatusCode,
+                                        OwnerDataState: ownerDataState));
+                                    return;
+                                }
+
+                                // Non-volatile fields still diverged even after masking all owner-control volatile paths -> Critical!
+                                string nonVolatilePathsLabel = string.Join(",", volatilePaths.OrderBy(static p => p, StringComparer.Ordinal).Take(8));
+                                findings.Add(new MSecurityFinding
+                                {
+                                    RuleId = MSecurityRuleIds.MSEC101,
+                                    Severity = MSecuritySeverity.Critical,
+                                    OwaspApiCategory = "API2:2023",
+                                    OwaspTop10Category = "A07:2025",
+                                    CweId = "CWE-287",
+                                    EndpointId = endpoint.EndpointId,
+                                    LocationType = endpoint.Transport.ControllerTypeName,
+                                    LocationMember = endpoint.Transport.ActionMethodName,
+                                    Message = $"Broken Authentication on '{endpoint.EndpointId}': endpoint accepted persona 'TenantHeaderClaimMismatch' with HTTP {mismatchStatus} ({verdict.StatusCode}) and diverged from AuthorizedOwner baseline on non-volatile fields.",
+                                    Evidence = $"{baseEvidence}; Comparison=DivergedFromOwnerOnNonVolatileFields; OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; MismatchStatus={mismatchStatus}; VolatileOwnerControlPaths=[{nonVolatilePathsLabel}]; SpoofedTenantIntroduced={introducedSpoofedTenant}{targetIdSegment}{headersSegment}; ResponseExcerpt={excerpt}",
+                                    IsRuntimeFinding = true
+                                });
+                                return;
+                            }
+
+                            // Non-JSON non-deterministic owner response: cannot isolate volatile fields without DB write proof.
+                            if (isMutatingMethod && hasObservedOwnerDbWrite)
+                            {
+                                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC101,
+                                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "Pass",
+                                    StatusCode: mismatchStatus,
+                                    Reason: "NoSpoofedTenantEffectObserved",
+                                    Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}; ObservedOwnerSqlWrites={observedOwnerSqlWrites}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                                return;
+                            }
+
+                            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC101,
+                                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: mismatchStatus,
+                                Reason: "VolatileOwnerControlResponseUnverifiable",
+                                Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}{auditSuffix}",
+                                OwnerStatusCode: ownerStatusCode,
+                                OwnerDataState: ownerDataState));
+                            return;
+                        }
+                    }
                 }
             }
 
@@ -9127,6 +9360,250 @@ public sealed class StatefulCrudAttackRunner
         }
 
         return false;
+    }
+
+    internal static bool TryCollectDifferingJsonPaths(
+        string? normalizedJsonA,
+        string? normalizedJsonB,
+        out HashSet<string> differingPaths,
+        ILogger? logger = null)
+    {
+        differingPaths = new HashSet<string>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(normalizedJsonA) || string.IsNullOrWhiteSpace(normalizedJsonB))
+        {
+            return false;
+        }
+
+        try
+        {
+            JsonNode? nodeA = JsonNode.Parse(normalizedJsonA);
+            JsonNode? nodeB = JsonNode.Parse(normalizedJsonB);
+            CollectDifferingJsonPathsRecursive(nodeA, nodeB, "$", differingPaths);
+            return true;
+        }
+        catch (JsonException ex)
+        {
+            logger?.LogDebug(
+                ex,
+                "[StatefulCrudAttackRunner] Response body is not valid JSON during owner-control volatile path diff: {Message}",
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static void CollectDifferingJsonPathsRecursive(
+        JsonNode? nodeA,
+        JsonNode? nodeB,
+        string currentPath,
+        HashSet<string> differingPaths)
+    {
+        if (nodeA is null && nodeB is null)
+        {
+            return;
+        }
+
+        if (nodeA is null || nodeB is null)
+        {
+            differingPaths.Add(currentPath);
+            return;
+        }
+
+        if (nodeA is JsonObject objA && nodeB is JsonObject objB)
+        {
+            HashSet<string> allKeys = new(StringComparer.Ordinal);
+            foreach (KeyValuePair<string, JsonNode?> kvp in objA)
+            {
+                allKeys.Add(kvp.Key);
+            }
+
+            foreach (KeyValuePair<string, JsonNode?> kvp in objB)
+            {
+                allKeys.Add(kvp.Key);
+            }
+
+            foreach (string key in allKeys)
+            {
+                string childPath = $"{currentPath}.{key}";
+                bool hasA = objA.TryGetPropertyValue(key, out JsonNode? valA);
+                bool hasB = objB.TryGetPropertyValue(key, out JsonNode? valB);
+                if (!hasA || !hasB)
+                {
+                    differingPaths.Add(childPath);
+                    continue;
+                }
+
+                CollectDifferingJsonPathsRecursive(valA, valB, childPath, differingPaths);
+            }
+
+            return;
+        }
+
+        if (nodeA is JsonArray arrA && nodeB is JsonArray arrB)
+        {
+            if (arrA.Count != arrB.Count)
+            {
+                differingPaths.Add(currentPath);
+                return;
+            }
+
+            for (int i = 0; i < arrA.Count; i++)
+            {
+                CollectDifferingJsonPathsRecursive(arrA[i], arrB[i], $"{currentPath}[{i}]", differingPaths);
+            }
+
+            return;
+        }
+
+        if (!string.Equals(nodeA.ToJsonString(), nodeB.ToJsonString(), StringComparison.Ordinal))
+        {
+            differingPaths.Add(currentPath);
+        }
+    }
+
+    private static bool JsonContainsExactScalarToken(
+        string? normalizedJson,
+        string expectedToken,
+        ILogger? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(normalizedJson) || string.IsNullOrWhiteSpace(expectedToken))
+        {
+            return false;
+        }
+
+        try
+        {
+            JsonNode? root = JsonNode.Parse(normalizedJson);
+            return JsonNodeContainsExactScalarToken(root, expectedToken.Trim());
+        }
+        catch (JsonException ex)
+        {
+            logger?.LogDebug(
+                ex,
+                "[StatefulCrudAttackRunner] Response body is not valid JSON during owner-tenant scalar confirmation: {Message}",
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static bool JsonNodeContainsExactScalarToken(JsonNode? node, string expectedToken)
+    {
+        if (node is null)
+        {
+            return false;
+        }
+
+        if (node is JsonValue val)
+        {
+            if (val.TryGetValue(out string? strVal) && string.Equals(strVal?.Trim(), expectedToken, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            string raw = val.ToJsonString().Trim('"');
+            return string.Equals(raw, expectedToken, StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (node is JsonObject obj)
+        {
+            foreach (KeyValuePair<string, JsonNode?> kvp in obj)
+            {
+                if (JsonNodeContainsExactScalarToken(kvp.Value, expectedToken))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if (node is JsonArray arr)
+        {
+            foreach (JsonNode? item in arr)
+            {
+                if (JsonNodeContainsExactScalarToken(item, expectedToken))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    internal static string MaskVolatileJsonPathsForComparison(
+        string? normalizedJson,
+        IReadOnlySet<string> volatilePaths,
+        string? protectedToken = null,
+        ILogger? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(normalizedJson) || volatilePaths.Count == 0)
+        {
+            return normalizedJson ?? string.Empty;
+        }
+
+        try
+        {
+            JsonNode? parsed = JsonNode.Parse(normalizedJson);
+            JsonNode? masked = MaskVolatileJsonNodeRecursive(parsed, "$", volatilePaths, protectedToken);
+            return masked?.ToJsonString() ?? "null";
+        }
+        catch (JsonException ex)
+        {
+            logger?.LogDebug(
+                ex,
+                "[StatefulCrudAttackRunner] Response body is not valid JSON during owner-control volatile path masking: {Message}",
+                ex.Message);
+            return normalizedJson;
+        }
+    }
+
+    private static JsonNode? MaskVolatileJsonNodeRecursive(
+        JsonNode? node,
+        string currentPath,
+        IReadOnlySet<string> volatilePaths,
+        string? protectedToken)
+    {
+        if (volatilePaths.Contains(currentPath))
+        {
+            string rawText = node?.ToJsonString() ?? string.Empty;
+            bool containsProtected = !string.IsNullOrWhiteSpace(protectedToken)
+                && rawText.Contains(protectedToken, StringComparison.OrdinalIgnoreCase);
+            if (!containsProtected)
+            {
+                return JsonValue.Create("<VOLATILE_OWNER_CONTROL>");
+            }
+
+            return node?.DeepClone();
+        }
+
+        if (node is null)
+        {
+            return null;
+        }
+
+        if (node is JsonObject obj)
+        {
+            JsonObject result = new();
+            foreach (KeyValuePair<string, JsonNode?> kvp in obj)
+            {
+                result[kvp.Key] = MaskVolatileJsonNodeRecursive(kvp.Value, $"{currentPath}.{kvp.Key}", volatilePaths, protectedToken);
+            }
+
+            return result;
+        }
+
+        if (node is JsonArray arr)
+        {
+            JsonArray result = [];
+            for (int i = 0; i < arr.Count; i++)
+            {
+                result.Add(MaskVolatileJsonNodeRecursive(arr[i], $"{currentPath}[{i}]", volatilePaths, protectedToken));
+            }
+
+            return result;
+        }
+
+        return node.DeepClone();
     }
 
     internal static string NormalizeResponseBodyForComparison(

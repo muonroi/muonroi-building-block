@@ -24,7 +24,7 @@ using Muonroi.SecurityTesting.Simulation;
 namespace Muonroi.SecurityTesting.Tests;
 
 /// <summary>
-/// Frozen Law 2 regression table locking Reviewer probes P1â€“P10 together with W1, X1, A1/A2 positive-proof DB lookup,
+/// Frozen Law 2 regression table locking Reviewer probes P1–P10 together with W1, X1, A1/A2 positive-proof DB lookup,
 /// DB-driven column uniqueness via SQLite, hyphen-free compact tag fallback,
 /// and end-to-end Z1 / Z4 regression tests.
 /// </summary>
@@ -1038,7 +1038,7 @@ public sealed class Law2FixedRegressionTableTests
             resourceFamilyHint: "items",
             includeTableUniqueness: false);
 
-        // Case 1: NESTEDOWN leaky â€” nested `related` object belongs to victim's tenant -> ConfirmedFail: ForeignTenantRowDisclosed.
+        // Case 1: NESTEDOWN leaky — nested `related` object belongs to victim's tenant -> ConfirmedFail: ForeignTenantRowDisclosed.
         string leakyNestedBody = $$"""
             {
               "isSuccess": true,
