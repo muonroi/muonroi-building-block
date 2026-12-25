@@ -6,23 +6,104 @@ namespace Muonroi.SecurityTesting.Simulation;
 public enum RowOwnershipKind
 {
     /// <summary>
-    /// The row has a verified tenant discriminator value read directly from the row itself or from a parent row
-    /// traversed via a required, non-audit structural foreign key.
+    /// The row has a verified tenant discriminator value read directly from the row itself, from a value-verified
+    /// incoming link/join table, or from a parent row traversed via a required, non-audit structural foreign key.
     /// </summary>
     Tenant,
 
     /// <summary>
     /// The row is explicitly non-tenant-isolated (single-tenant audit profile, declared shared tenant resource,
-    /// or a tenant-scoped table row whose stored tenant discriminator is null/empty or a system sentinel).
+    /// shared across multiple tenants in a verified link table, or a tenant-scoped table row whose stored tenant
+    /// discriminator is null/empty or a system sentinel).
     /// </summary>
     Shared,
 
     /// <summary>
-    /// Tenant ownership could not be positively proven (no direct tenant column and no required structural parent FK
-    /// leading to a tenant-scoped entity, unobservable row, or conflicting tenant attribution).
+    /// Tenant ownership could not be positively proven (no direct tenant column, no verified incoming link table,
+    /// and no required structural parent FK leading to a tenant-scoped entity, unobservable row, or conflicting tenant attribution).
     /// </summary>
     Unknown
 }
+
+/// <summary>
+/// Provenance classification describing how a row's tenant ownership was proven by <see cref="CrossTenantOwnershipResolver"/>.
+/// </summary>
+public enum RowOwnershipProofSource
+{
+    /// <summary>
+    /// No tenant ownership proof was established (non-tenant or unresolved row).
+    /// </summary>
+    None = 0,
+
+    /// <summary>
+    /// Tenant value was read directly from a verified tenant discriminator column on the target row itself.
+    /// </summary>
+    DirectColumn = 1,
+
+    /// <summary>
+    /// Tenant value was read from an incoming link/join table positively verified by distinct owner and attacker values.
+    /// </summary>
+    VerifiedLinkTable = 2,
+
+    /// <summary>
+    /// Tenant value was inferred solely through an outgoing required non-audit foreign key to a parent table,
+    /// with neither an observed application SQL parent-tenant filter nor a user declaration confirming ownership.
+    /// Findings using this proof source are capped at <see cref="MSecuritySeverity.High"/> and labeled as needing ownership confirmation.
+    /// </summary>
+    ParentFkUnconfirmed = 3,
+
+    /// <summary>
+    /// Tenant value was inferred through an outgoing required non-audit foreign key to a parent table AND
+    /// positively confirmed either by an observed application SQL query filtering by that parent's tenant column
+    /// or by an explicit user declaration in <c>DeclaredParentTenantOwnershipPaths</c>.
+    /// </summary>
+    ParentFkConfirmedByAppOrUser = 4
+}
+
+/// <summary>
+/// Represents a single traversed outgoing required non-audit foreign-key path from a target row to a parent row.
+/// </summary>
+/// <param name="FkKey">Deterministic path key identifying the foreign-key chain (for example <c>ParentId-&gt;ParentTable</c>).</param>
+/// <param name="PathDescription">Human-readable diagnostic path description (for example <c>RequiredFk:ChildTable.ParentId-&gt;ParentTable</c>).</param>
+/// <param name="PrincipalTableName">Database table name (or entity name) of the reached principal/parent table.</param>
+/// <param name="TenantColumnName">Matched canonical tenant hint column name on the parent row, if any.</param>
+/// <param name="ResolvedTenantValue">Trimmed stored tenant value read from <paramref name="TenantColumnName"/> on the parent row, if any.</param>
+/// <param name="ParentRowValues">Raw column values of the parent row (enables value-first renamed tenant column matching with multi-row corroboration).</param>
+public sealed record ResolvedParentFkPath(
+    string FkKey,
+    string PathDescription,
+    string PrincipalTableName,
+    string? TenantColumnName,
+    string? ResolvedTenantValue,
+    IReadOnlyDictionary<string, string?>? ParentRowValues);
+
+/// <summary>
+/// Represents live database evidence gathered from a candidate incoming link/join table that references rows in a target table.
+/// </summary>
+/// <param name="LinkTableName">Database table name (or entity name) of the candidate link/join table.</param>
+/// <param name="RefColumnName">Column/property name in the link table referencing the target table's primary key.</param>
+/// <param name="TenantColumnName">Candidate tenant column/property name in the link table.</param>
+/// <param name="TargetActiveTenants">Distinct non-empty active (non-soft-deleted) tenant values linked to the specific target row.</param>
+/// <param name="ActiveTargetEntityLinks">Sample of active <c>(RefKey, TenantValue)</c> pairs whose <c>RefKey</c> was verified via <c>INNER JOIN</c> to exist as a real PK in the target table.</param>
+public sealed record CandidateIncomingLinkEvidence(
+    string LinkTableName,
+    string RefColumnName,
+    string TenantColumnName,
+    IReadOnlyList<string> TargetActiveTenants,
+    IReadOnlyList<KeyValuePair<string, string>> ActiveTargetEntityLinks);
+
+/// <summary>
+/// Captures runtime SQL proof that the application itself queries or filters a child table by a joined parent table's tenant column.
+/// </summary>
+/// <param name="ChildTableName">Child table name observed in the SQL <c>FROM</c>/<c>UPDATE</c>/<c>DELETE</c> clause.</param>
+/// <param name="ParentTableName">Joined parent table name observed in the SQL <c>JOIN</c> clause.</param>
+/// <param name="ParentTenantColumnName">Parent table column filtered against a caller tenant value in <c>WHERE</c>/<c>ON</c>.</param>
+/// <param name="SqlExcerpt">Normalized, truncated excerpt of the observed application SQL query.</param>
+public sealed record ObservedParentTenantFilterProof(
+    string ChildTableName,
+    string ParentTableName,
+    string ParentTenantColumnName,
+    string SqlExcerpt);
 
 /// <summary>
 /// Result of resolving a single database row's tenant ownership via <see cref="CrossTenantOwnershipResolver"/>.
@@ -31,15 +112,19 @@ public enum RowOwnershipKind
 /// <param name="TenantId">Resolved stored tenant identifier when <paramref name="Kind"/> is <see cref="RowOwnershipKind.Tenant"/>; otherwise <see langword="null"/>.</param>
 /// <param name="OwnerUserId">Optional non-audit owner user identifier read directly from the row when present.</param>
 /// <param name="Reason">Machine-readable reason code describing how ownership was resolved or why it could not be proven.</param>
-/// <param name="ResolutionPath">Diagnostic path showing which column or required foreign-key chain produced the resolution.</param>
+/// <param name="ResolutionPath">Diagnostic path showing which column, verified link table, or required foreign-key chain produced the resolution.</param>
 /// <param name="InferenceSource">Provenance source (<see cref="SecurityFlowInferenceSources.DeclaredRequirement"/>, <see cref="SecurityFlowInferenceSources.EfModelAndSql"/>, or <see cref="SecurityFlowInferenceSources.ObservedRuntime"/>).</param>
+/// <param name="ProofSource">Provenance tier indicating whether ownership was proven directly, via a verified link table, via an unconfirmed parent FK, or via a confirmed parent FK.</param>
+/// <param name="ConfirmationEvidence">Optional confirmation or warning evidence string (for example app SQL excerpt, user declaration, or unconfirmed parent FK label).</param>
 public sealed record RowOwnershipResolution(
     RowOwnershipKind Kind,
     string? TenantId,
     string? OwnerUserId,
     string Reason,
     string ResolutionPath,
-    string InferenceSource)
+    string InferenceSource,
+    RowOwnershipProofSource ProofSource = RowOwnershipProofSource.None,
+    string? ConfirmationEvidence = null)
 {
     /// <summary>
     /// Returns <see langword="true"/> when this resolution proves <see cref="RowOwnershipKind.Tenant"/> ownership
@@ -56,8 +141,9 @@ public sealed record RowOwnershipResolution(
 
 /// <summary>
 /// Single authoritative row ownership resolver for cross-tenant security evaluation across OSS and Enterprise modules.
-/// Ownership is determined strictly from real stored tenant values read from the row itself or from a live parent row
-/// reachable through a required, non-audit structural foreign key. Column names act only as read hints, never as proof.
+/// Ownership is determined strictly from real stored tenant values read from the row itself, from a value-verified
+/// incoming link/join table, or from live parent rows reachable through required, non-audit structural foreign keys.
+/// Column names act only as read hints, never as proof.
 /// </summary>
 [SuppressMessage(
     "Muonroi.CodeStandards",
@@ -69,6 +155,12 @@ public sealed record RowOwnershipResolution(
     Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 public static class CrossTenantOwnershipResolver
 {
+    /// <summary>
+    /// Standard confirmation evidence emitted when tenant ownership was inferred solely through an unconfirmed parent FK.
+    /// </summary>
+    internal const string UnconfirmedParentFkEvidence =
+        "OwnershipConfirmationRequired=True; Label=needs ownership confirmation (cần xác nhận quan hệ sở hữu)";
+
     private static readonly HashSet<string> TenantColumnNameHintSet = new(StringComparer.OrdinalIgnoreCase)
     {
         "tenantid",
@@ -332,24 +424,28 @@ public static class CrossTenantOwnershipResolver
     /// <param name="snapshotPkColumnName">Normalized primary key column name to exclude from matching.</param>
     /// <param name="expectedTenantValue">Optional expected tenant value used for value-first column detection.</param>
     /// <param name="excludedUserValue">Optional user value to avoid confusing with a renamed tenant column.</param>
+    /// <param name="scannerWrittenColumns">Optional set of column/property names written by the scanner (excluded from non-hint value matching).</param>
     /// <returns>The matched column name in <paramref name="snapshot"/>, or <see langword="null"/> if none found.</returns>
     public static string? ResolveDirectTenantColumnName(
         FlowEntityRowSnapshot? snapshot,
         string? snapshotPkColumnName,
         string? expectedTenantValue = null,
-        string? excludedUserValue = null)
+        string? excludedUserValue = null,
+        IReadOnlySet<string>? scannerWrittenColumns = null)
     {
         if (snapshot is not { Found: true } || snapshot.ColumnValues.Count == 0)
         {
             return null;
         }
 
+        HashSet<string>? excludedCols = MergeNormalizedColumnSet(scannerWrittenColumns, snapshot.ScannerWrittenColumns);
         return ResolveTenantColumnNameFromValues(
             snapshot.ColumnValues,
             snapshot.KeyValue,
             snapshotPkColumnName,
             expectedTenantValue,
-            excludedUserValue);
+            excludedUserValue,
+            excludedCols);
     }
 
     /// <summary>
@@ -447,20 +543,26 @@ public static class CrossTenantOwnershipResolver
 
     /// <summary>
     /// Attempts to read the effective stored tenant value for a captured row snapshot, checking a direct tenant column
-    /// first and falling back to a live-DB-verified required structural parent FK tenant value.
+    /// first, then verified incoming link tables, then multi-path or legacy required structural parent FK paths.
     /// </summary>
     /// <param name="snapshot">Captured row snapshot.</param>
     /// <param name="preferredDirectTenantColumn">Optional already-resolved direct tenant column name.</param>
     /// <param name="expectedTenantValue">Optional expected tenant value used for value-first renamed column lookup.</param>
     /// <param name="excludedUserValue">Optional user value to avoid matching as a renamed tenant column.</param>
     /// <param name="resolvedTenantValue">Outputs the trimmed stored tenant value (or <see langword="null"/> when empty/null).</param>
-    /// <returns><see langword="true"/> when the row has a direct tenant column or a verified required parent FK tenant column; otherwise <see langword="false"/>.</returns>
+    /// <param name="preferredParentFkKey">Optional preferred parent FK key (from owner resolution) used to disambiguate multi-parent snapshots.</param>
+    /// <param name="preferredLinkTableName">Optional preferred verified link table name (from owner resolution).</param>
+    /// <param name="scannerWrittenColumns">Optional set of scanner-written columns to exclude from non-hint direct value matching.</param>
+    /// <returns><see langword="true"/> when the row has a direct tenant column, a verified incoming link tenant, or a non-conflicting required parent FK tenant column; otherwise <see langword="false"/>.</returns>
     public static bool TryReadEffectiveRowTenant(
         FlowEntityRowSnapshot? snapshot,
         string? preferredDirectTenantColumn,
         string? expectedTenantValue,
         string? excludedUserValue,
-        out string? resolvedTenantValue)
+        out string? resolvedTenantValue,
+        string? preferredParentFkKey = null,
+        string? preferredLinkTableName = null,
+        IReadOnlySet<string>? scannerWrittenColumns = null)
     {
         resolvedTenantValue = null;
         if (snapshot is not { Found: true })
@@ -468,6 +570,7 @@ public static class CrossTenantOwnershipResolver
             return false;
         }
 
+        // 1. Explicit preferred direct column.
         if (!string.IsNullOrWhiteSpace(preferredDirectTenantColumn)
             && snapshot.ColumnValues.TryGetValue(preferredDirectTenantColumn, out string? prefVal))
         {
@@ -475,11 +578,82 @@ public static class CrossTenantOwnershipResolver
             return true;
         }
 
+        // 2. Explicit preferred incoming link table (from owner resolution).
+        if (!string.IsNullOrWhiteSpace(preferredLinkTableName)
+            && snapshot.CandidateIncomingLinks is { Count: > 0 })
+        {
+            foreach (CandidateIncomingLinkEvidence link in snapshot.CandidateIncomingLinks)
+            {
+                if (!string.Equals(link.LinkTableName, preferredLinkTableName, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                List<string> distinctTenants = link.TargetActiveTenants
+                    .Where(static t => !string.IsNullOrWhiteSpace(t))
+                    .Select(static t => t.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                if (distinctTenants.Count == 1)
+                {
+                    resolvedTenantValue = distinctTenants[0];
+                    return true;
+                }
+
+                if (distinctTenants.Count > 1)
+                {
+                    // Shared across multiple tenants -> null (not single-tenant owned).
+                    resolvedTenantValue = null;
+                    return true;
+                }
+            }
+        }
+
+        // 3. Explicit preferred parent FK key (from owner resolution).
+        if (!string.IsNullOrWhiteSpace(preferredParentFkKey)
+            && snapshot.ResolvedParentFkPaths is { Count: > 0 })
+        {
+            foreach (ResolvedParentFkPath path in snapshot.ResolvedParentFkPaths)
+            {
+                if (!string.Equals(path.FkKey, preferredParentFkKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(path.TenantColumnName))
+                {
+                    resolvedTenantValue = string.IsNullOrWhiteSpace(path.ResolvedTenantValue)
+                        ? null
+                        : path.ResolvedTenantValue.Trim();
+                    return true;
+                }
+
+                if (path.ParentRowValues is { Count: > 0 })
+                {
+                    string? parentCol = ResolveTenantColumnNameFromValues(
+                        path.ParentRowValues,
+                        keyValue: null,
+                        snapshotPkColumnName: null,
+                        expectedTenantValue: expectedTenantValue,
+                        excludedUserValue: excludedUserValue,
+                        excludedColumns: null);
+                    if (!string.IsNullOrWhiteSpace(parentCol)
+                        && path.ParentRowValues.TryGetValue(parentCol, out string? parentVal))
+                    {
+                        resolvedTenantValue = string.IsNullOrWhiteSpace(parentVal) ? null : parentVal.Trim();
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 4. Direct tenant column on snapshot.
         string? directCol = ResolveDirectTenantColumnName(
             snapshot,
             snapshotPkColumnName: null,
             expectedTenantValue: expectedTenantValue,
-            excludedUserValue: excludedUserValue);
+            excludedUserValue: excludedUserValue,
+            scannerWrittenColumns: scannerWrittenColumns);
         if (!string.IsNullOrWhiteSpace(directCol)
             && snapshot.ColumnValues.TryGetValue(directCol, out string? directVal))
         {
@@ -487,6 +661,91 @@ public static class CrossTenantOwnershipResolver
             return true;
         }
 
+        // 5. Unambiguous single-tenant incoming link table when no preferred link was specified.
+        if (snapshot.CandidateIncomingLinks is { Count: > 0 })
+        {
+            HashSet<string> linkTenants = new(StringComparer.OrdinalIgnoreCase);
+            bool anyShared = false;
+            foreach (CandidateIncomingLinkEvidence link in snapshot.CandidateIncomingLinks)
+            {
+                List<string> distinctTenants = link.TargetActiveTenants
+                    .Where(static t => !string.IsNullOrWhiteSpace(t))
+                    .Select(static t => t.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                if (distinctTenants.Count > 1)
+                {
+                    anyShared = true;
+                }
+                else if (distinctTenants.Count == 1)
+                {
+                    linkTenants.Add(distinctTenants[0]);
+                }
+            }
+
+            if (!anyShared && linkTenants.Count == 1)
+            {
+                resolvedTenantValue = linkTenants.First();
+                return true;
+            }
+        }
+
+        // 6. Multi-path ResolvedParentFkPaths (only when unambiguous / non-conflicting).
+        if (snapshot.ResolvedParentFkPaths is { Count: > 0 })
+        {
+            HashSet<string> distinctParentTenants = new(StringComparer.OrdinalIgnoreCase);
+            bool anyHadTenantCol = false;
+            foreach (ResolvedParentFkPath path in snapshot.ResolvedParentFkPaths)
+            {
+                if (!string.IsNullOrWhiteSpace(path.TenantColumnName))
+                {
+                    anyHadTenantCol = true;
+                    if (!string.IsNullOrWhiteSpace(path.ResolvedTenantValue))
+                    {
+                        distinctParentTenants.Add(path.ResolvedTenantValue.Trim());
+                    }
+                }
+                else if (path.ParentRowValues is { Count: > 0 })
+                {
+                    string? parentCol = ResolveTenantColumnNameFromValues(
+                        path.ParentRowValues,
+                        keyValue: null,
+                        snapshotPkColumnName: null,
+                        expectedTenantValue: expectedTenantValue,
+                        excludedUserValue: excludedUserValue,
+                        excludedColumns: null);
+                    if (!string.IsNullOrWhiteSpace(parentCol)
+                        && path.ParentRowValues.TryGetValue(parentCol, out string? parentVal))
+                    {
+                        anyHadTenantCol = true;
+                        if (!string.IsNullOrWhiteSpace(parentVal))
+                        {
+                            distinctParentTenants.Add(parentVal.Trim());
+                        }
+                    }
+                }
+            }
+
+            if (distinctParentTenants.Count == 1)
+            {
+                resolvedTenantValue = distinctParentTenants.First();
+                return true;
+            }
+
+            if (distinctParentTenants.Count > 1)
+            {
+                // Conflicting parent FK paths without a preferred FK key -> refuse to guess!
+                return false;
+            }
+
+            if (anyHadTenantCol)
+            {
+                resolvedTenantValue = null;
+                return true;
+            }
+        }
+
+        // 7. Legacy single-path fallback fields (for unit tests constructing snapshots directly).
         if (!string.IsNullOrWhiteSpace(snapshot.ResolvedParentTenantId))
         {
             resolvedTenantValue = snapshot.ResolvedParentTenantId.Trim();
@@ -500,7 +759,8 @@ public static class CrossTenantOwnershipResolver
                 keyValue: null,
                 snapshotPkColumnName: null,
                 expectedTenantValue: expectedTenantValue,
-                excludedUserValue: excludedUserValue);
+                excludedUserValue: excludedUserValue,
+                excludedColumns: null);
             if (!string.IsNullOrWhiteSpace(parentCol)
                 && snapshot.ResolvedParentRowValues.TryGetValue(parentCol, out string? parentVal))
             {
@@ -511,7 +771,6 @@ public static class CrossTenantOwnershipResolver
 
         if (snapshot.HasDbTenantScopePath && !string.IsNullOrWhiteSpace(snapshot.TenantOwnershipPath))
         {
-            // Parent row had a tenant column whose value was null/empty.
             resolvedTenantValue = null;
             return true;
         }
@@ -520,20 +779,75 @@ public static class CrossTenantOwnershipResolver
     }
 
     /// <summary>
-    /// Resolves tenant ownership for a single target database row snapshot using real stored values from the row itself
-    /// or from a live parent row reached via a required, non-audit structural foreign key.
+    /// Extracts the winning parent FK key from a <see cref="RowOwnershipResolution"/> when ownership resolved via a parent FK path.
     /// </summary>
-    /// <param name="ownerSnapshot">Database snapshot of the target victim row.</param>
-    /// <param name="victimTenantId">Optional victim persona tenant identifier from auth token/context.</param>
-    /// <param name="ownerCreatedStoredTenant">Optional stored tenant value observed on a baseline row created by the owner.</param>
-    /// <param name="attackerTenantId">Optional attacker persona tenant identifier from auth token/context.</param>
-    /// <param name="isSingleTenantProfile">Whether the audit runs under <see cref="SecurityAuditProfile.SingleTenant"/>.</param>
-    /// <param name="isDeclaredSharedTenantResource">Whether the resource family is explicitly declared as a shared multi-tenant resource.</param>
-    /// <param name="ownerCreatedBaselineSnapshot">Optional snapshot of a baseline row created by the owner in the same table.</param>
-    /// <param name="attackerBaselineSnapshot">Optional snapshot of a baseline row created by the attacker in the same table.</param>
-    /// <param name="victimUserId">Optional victim user identifier used only to prevent confusing user columns with renamed tenant columns.</param>
-    /// <param name="targetEntityId">Optional target primary key value used to exclude PK columns from value-first matching.</param>
-    /// <returns>The authoritative <see cref="RowOwnershipResolution"/> for the row.</returns>
+    internal static string? TryExtractResolvedParentFkKey(
+        RowOwnershipResolution? resolution,
+        FlowEntityRowSnapshot? ownerSnapshot)
+    {
+        if (resolution is null
+            || resolution.Kind != RowOwnershipKind.Tenant
+            || resolution.ProofSource is not (RowOwnershipProofSource.ParentFkUnconfirmed or RowOwnershipProofSource.ParentFkConfirmedByAppOrUser)
+            || ownerSnapshot?.ResolvedParentFkPaths is not { Count: > 0 })
+        {
+            return null;
+        }
+
+        string pathText = resolution.ResolutionPath ?? string.Empty;
+        foreach (ResolvedParentFkPath path in ownerSnapshot.ResolvedParentFkPaths)
+        {
+            if (!string.IsNullOrWhiteSpace(path.PathDescription)
+                && pathText.StartsWith(path.PathDescription, StringComparison.OrdinalIgnoreCase))
+            {
+                return path.FkKey;
+            }
+        }
+
+        foreach (ResolvedParentFkPath path in ownerSnapshot.ResolvedParentFkPaths)
+        {
+            if (!string.IsNullOrWhiteSpace(path.FkKey)
+                && pathText.Contains(path.FkKey, StringComparison.OrdinalIgnoreCase))
+            {
+                return path.FkKey;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Extracts the winning verified link table name from a <see cref="RowOwnershipResolution"/> when ownership resolved via an incoming link table.
+    /// </summary>
+    internal static string? TryExtractResolvedLinkTableName(RowOwnershipResolution? resolution)
+    {
+        if (resolution is null
+            || resolution.Kind != RowOwnershipKind.Tenant
+            || resolution.ProofSource != RowOwnershipProofSource.VerifiedLinkTable
+            || string.IsNullOrWhiteSpace(resolution.ResolutionPath))
+        {
+            return null;
+        }
+
+        const string prefix = "VerifiedLinkTable:";
+        string pathText = resolution.ResolutionPath;
+        if (!pathText.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        int openParen = pathText.IndexOf('(', prefix.Length);
+        return openParen > prefix.Length
+            ? pathText[prefix.Length..openParen].Trim()
+            : pathText[prefix.Length..].Trim();
+    }
+
+    /// <summary>
+    /// Resolves tenant ownership for a single target database row snapshot using the 3-priority pipeline:
+    /// (1) direct tenant column on the row itself (with scanner-written exclusion and multi-row corroboration for non-hint columns),
+    /// (2) incoming link/join table verified by distinct owner and attacker values, and
+    /// (3) outgoing required non-audit structural parent FK paths (order-independent, conflict-checked, and classified into
+    /// <see cref="RowOwnershipProofSource.ParentFkConfirmedByAppOrUser"/> vs <see cref="RowOwnershipProofSource.ParentFkUnconfirmed"/>).
+    /// </summary>
     public static RowOwnershipResolution ResolveRowOwnership(
         FlowEntityRowSnapshot? ownerSnapshot,
         string? victimTenantId = null,
@@ -544,7 +858,12 @@ public static class CrossTenantOwnershipResolver
         FlowEntityRowSnapshot? ownerCreatedBaselineSnapshot = null,
         FlowEntityRowSnapshot? attackerBaselineSnapshot = null,
         string? victimUserId = null,
-        string? targetEntityId = null)
+        string? targetEntityId = null,
+        IReadOnlySet<string>? scannerWrittenColumns = null,
+        IReadOnlyList<ObservedParentTenantFilterProof>? appProvenParentTenantFilters = null,
+        IReadOnlySet<string>? declaredParentTenantOwnershipPaths = null,
+        string? attackerUserId = null,
+        string? attackerBaselineEntityId = null)
     {
         if (isSingleTenantProfile)
         {
@@ -554,7 +873,8 @@ public static class CrossTenantOwnershipResolver
                 OwnerUserId: null,
                 Reason: "SingleTenantProfile",
                 ResolutionPath: "Profile:SingleTenant",
-                InferenceSource: SecurityFlowInferenceSources.DeclaredRequirement);
+                InferenceSource: SecurityFlowInferenceSources.DeclaredRequirement,
+                ProofSource: RowOwnershipProofSource.None);
         }
 
         if (ownerSnapshot is not { Found: true })
@@ -567,7 +887,8 @@ public static class CrossTenantOwnershipResolver
                     OwnerUserId: null,
                     Reason: "DeclaredSharedTenantResource",
                     ResolutionPath: "Declared:SharedTenantResource",
-                    InferenceSource: SecurityFlowInferenceSources.DeclaredRequirement);
+                    InferenceSource: SecurityFlowInferenceSources.DeclaredRequirement,
+                    ProofSource: RowOwnershipProofSource.None);
             }
 
             return new RowOwnershipResolution(
@@ -576,50 +897,48 @@ public static class CrossTenantOwnershipResolver
                 OwnerUserId: null,
                 Reason: "RowOwnershipUnproven",
                 ResolutionPath: $"Snapshot:{ownerSnapshot?.ObservationSource ?? "Null"}:NotFound",
-                InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+                InferenceSource: SecurityFlowInferenceSources.ObservedRuntime,
+                ProofSource: RowOwnershipProofSource.None);
         }
 
         string? normalizedVictimTenant = string.IsNullOrWhiteSpace(victimTenantId) ? null : victimTenantId.Trim();
         string? normalizedAttackerTenant = string.IsNullOrWhiteSpace(attackerTenantId) ? null : attackerTenantId.Trim();
         string? normalizedVictimUser = string.IsNullOrWhiteSpace(victimUserId) ? null : victimUserId.Trim();
+        string? normalizedAttackerUser = string.IsNullOrWhiteSpace(attackerUserId) ? null : attackerUserId.Trim();
         string? explicitOwnerCreatedStoredTenant = string.IsNullOrWhiteSpace(ownerCreatedStoredTenant)
             ? null
             : ownerCreatedStoredTenant.Trim();
+        string? expectedVictimValueForLookup = explicitOwnerCreatedStoredTenant ?? normalizedVictimTenant;
+
+        bool hasDistinctCallerTenants = !string.IsNullOrWhiteSpace(normalizedAttackerTenant)
+            && !string.IsNullOrWhiteSpace(expectedVictimValueForLookup)
+            && !string.Equals(normalizedAttackerTenant, expectedVictimValueForLookup, StringComparison.OrdinalIgnoreCase);
 
         string? pkCol = ResolvePrimaryKeyColumnName(ownerSnapshot, targetEntityId);
+        HashSet<string>? mergedScannerWritten = MergeNormalizedColumnSet(
+            scannerWrittenColumns,
+            ownerSnapshot.ScannerWrittenColumns);
+        string tableLabel = ownerSnapshot.TableName ?? ownerSnapshot.EntityTypeName ?? "unknown";
 
-        // Locate direct tenant column (value-first, then canonical read hints).
-        string? expectedVictimValueForLookup = explicitOwnerCreatedStoredTenant ?? normalizedVictimTenant;
-        string? tableTenantColumn = ResolveDirectTenantColumnName(
+        // =========================================================================
+        // Priority 1: Direct tenant column on the target row (K2 Req 3)
+        // =========================================================================
+        DirectTenantColumnDetection directDetection = DetectDirectTenantColumns(
             ownerSnapshot,
             pkCol,
             expectedVictimValueForLookup,
-            normalizedVictimUser);
-
-        if (string.IsNullOrWhiteSpace(tableTenantColumn) && ownerCreatedBaselineSnapshot is { Found: true })
-        {
-            string? baselinePk = ResolvePrimaryKeyColumnName(ownerCreatedBaselineSnapshot, ownerCreatedBaselineSnapshot.KeyValue);
-            tableTenantColumn = ResolveDirectTenantColumnName(
-                ownerCreatedBaselineSnapshot,
-                baselinePk,
-                expectedVictimValueForLookup,
-                normalizedVictimUser);
-        }
-
-        if (string.IsNullOrWhiteSpace(tableTenantColumn) && attackerBaselineSnapshot is { Found: true })
-        {
-            string? attackerPk = ResolvePrimaryKeyColumnName(attackerBaselineSnapshot, attackerBaselineSnapshot.KeyValue);
-            tableTenantColumn = ResolveDirectTenantColumnName(
-                attackerBaselineSnapshot,
-                attackerPk,
-                normalizedAttackerTenant,
-                excludedUserValue: null);
-        }
+            normalizedAttackerTenant,
+            normalizedVictimUser,
+            normalizedAttackerUser,
+            hasDistinctCallerTenants,
+            mergedScannerWritten,
+            ownerCreatedBaselineSnapshot,
+            attackerBaselineSnapshot);
 
         string? ownerUserCol = ResolveDirectOwnerUserColumnName(
             ownerSnapshot,
             pkCol,
-            tableTenantColumn,
+            directDetection.SelectedColumnName,
             normalizedVictimUser,
             normalizedVictimTenant);
         string? resolvedOwnerUserId = !string.IsNullOrWhiteSpace(ownerUserCol)
@@ -628,123 +947,113 @@ public static class CrossTenantOwnershipResolver
             ? rawOwnerUser.Trim()
             : null;
 
-        bool hasDirectTenantColumn = !string.IsNullOrWhiteSpace(tableTenantColumn)
-            && ownerSnapshot.ColumnValues.ContainsKey(tableTenantColumn);
-
-        string? effectiveOwnerCreatedTenant = explicitOwnerCreatedStoredTenant;
-        if (string.IsNullOrWhiteSpace(effectiveOwnerCreatedTenant) && ownerCreatedBaselineSnapshot is { Found: true })
+        if (directDetection.HasConflict)
         {
-            if (TryReadEffectiveRowTenant(
-                    ownerCreatedBaselineSnapshot,
-                    tableTenantColumn,
-                    normalizedVictimTenant,
-                    normalizedVictimUser,
-                    out string? baselineOwnerTenant)
-                && !string.IsNullOrWhiteSpace(baselineOwnerTenant))
-            {
-                effectiveOwnerCreatedTenant = baselineOwnerTenant;
-            }
+            return new RowOwnershipResolution(
+                Kind: RowOwnershipKind.Unknown,
+                TenantId: null,
+                OwnerUserId: resolvedOwnerUserId,
+                Reason: "ConflictingTenantPaths",
+                ResolutionPath: $"ConflictingDirectColumns:{tableLabel}[{directDetection.ConflictSummary}]",
+                InferenceSource: SecurityFlowInferenceSources.EfModelAndSql,
+                ProofSource: RowOwnershipProofSource.None);
         }
 
-        string? attackerBaselineStoredTenant = null;
-        if (attackerBaselineSnapshot is { Found: true }
-            && TryReadEffectiveRowTenant(
-                attackerBaselineSnapshot,
-                tableTenantColumn,
-                normalizedAttackerTenant,
-                excludedUserValue: null,
-                out string? baselineAttackerTenant)
-            && !string.IsNullOrWhiteSpace(baselineAttackerTenant))
+        if (!string.IsNullOrWhiteSpace(directDetection.SelectedColumnName))
         {
-            attackerBaselineStoredTenant = baselineAttackerTenant;
-        }
-
-        string tableLabel = ownerSnapshot.TableName ?? ownerSnapshot.EntityTypeName ?? "unknown";
-
-        // 1. Direct tenant column on the target row.
-        if (hasDirectTenantColumn && !string.IsNullOrWhiteSpace(tableTenantColumn))
-        {
-            string? storedTenant = ownerSnapshot.ColumnValues.TryGetValue(tableTenantColumn, out string? rawStored)
+            string directCol = directDetection.SelectedColumnName;
+            string? storedTenant = ownerSnapshot.ColumnValues.TryGetValue(directCol, out string? rawStored)
                 && !string.IsNullOrWhiteSpace(rawStored)
                 ? rawStored.Trim()
                 : null;
-            string directPath = $"DirectColumn:{tableLabel}.{tableTenantColumn}";
 
+            string? directOwnerCreatedTenant = explicitOwnerCreatedStoredTenant;
+            if (string.IsNullOrWhiteSpace(directOwnerCreatedTenant)
+                && ownerCreatedBaselineSnapshot is { Found: true }
+                && ownerCreatedBaselineSnapshot.ColumnValues.TryGetValue(directCol, out string? rawOwnerCreated)
+                && !string.IsNullOrWhiteSpace(rawOwnerCreated))
+            {
+                directOwnerCreatedTenant = rawOwnerCreated.Trim();
+            }
+
+            string? directAttackerBaselineTenant = null;
+            if (attackerBaselineSnapshot is { Found: true }
+                && attackerBaselineSnapshot.ColumnValues.TryGetValue(directCol, out string? rawAttackerBaseline)
+                && !string.IsNullOrWhiteSpace(rawAttackerBaseline))
+            {
+                directAttackerBaselineTenant = rawAttackerBaseline.Trim();
+            }
+
+            string directPath = $"DirectColumn:{tableLabel}.{directCol}";
             return ClassifyResolvedStoredTenant(
                 storedTenant,
                 resolvedOwnerUserId,
-                effectiveOwnerCreatedTenant,
+                directOwnerCreatedTenant,
                 normalizedVictimTenant,
                 normalizedAttackerTenant,
-                attackerBaselineStoredTenant,
+                directAttackerBaselineTenant,
                 successReason: "DirectTenantColumn",
-                resolutionPath: directPath);
+                resolutionPath: directPath,
+                successProofSource: RowOwnershipProofSource.DirectColumn);
         }
 
-        // 2. Live-DB-verified required non-audit structural parent FK path.
-        if (!string.IsNullOrWhiteSpace(ownerSnapshot.ResolvedParentTenantId))
+        // =========================================================================
+        // Priority 2: Incoming link/join tables verified by values (K3)
+        // =========================================================================
+        if (ownerSnapshot.CandidateIncomingLinks is { Count: > 0 })
         {
-            string parentPath = !string.IsNullOrWhiteSpace(ownerSnapshot.TenantOwnershipPath)
-                ? ownerSnapshot.TenantOwnershipPath
-                : $"RequiredFk:{tableLabel}->Parent";
-
-            return ClassifyResolvedStoredTenant(
-                ownerSnapshot.ResolvedParentTenantId.Trim(),
+            RowOwnershipResolution? linkResolution = ResolveFromCandidateIncomingLinks(
+                ownerSnapshot,
+                tableLabel,
                 resolvedOwnerUserId,
-                effectiveOwnerCreatedTenant,
+                expectedVictimValueForLookup,
+                explicitOwnerCreatedStoredTenant,
                 normalizedVictimTenant,
                 normalizedAttackerTenant,
-                attackerBaselineStoredTenant,
-                successReason: "RequiredParentFkTenant",
-                resolutionPath: parentPath);
-        }
+                normalizedVictimUser,
+                normalizedAttackerUser,
+                targetEntityId,
+                ownerCreatedBaselineSnapshot,
+                attackerBaselineSnapshot,
+                attackerBaselineEntityId);
 
-        // 2b. Live-DB-verified required non-audit structural parent FK where the parent has a renamed tenant column
-        //     (matched strictly value-first against expected victim/owner tenant, never by guess).
-        if (ownerSnapshot.ResolvedParentRowValues is { Count: > 0 }
-            && !string.IsNullOrWhiteSpace(expectedVictimValueForLookup))
-        {
-            string? parentRenamedCol = ResolveTenantColumnNameFromValues(
-                ownerSnapshot.ResolvedParentRowValues,
-                keyValue: null,
-                snapshotPkColumnName: null,
-                expectedTenantValue: expectedVictimValueForLookup,
-                excludedUserValue: normalizedVictimUser);
-
-            if (!string.IsNullOrWhiteSpace(parentRenamedCol)
-                && ownerSnapshot.ResolvedParentRowValues.TryGetValue(parentRenamedCol, out string? rawParentTenant))
+            if (linkResolution is not null)
             {
-                string? trimmedParentTenant = string.IsNullOrWhiteSpace(rawParentTenant) ? null : rawParentTenant.Trim();
-                string parentPath = !string.IsNullOrWhiteSpace(ownerSnapshot.TenantOwnershipPath)
-                    ? $"{ownerSnapshot.TenantOwnershipPath}.{parentRenamedCol}"
-                    : $"RequiredFk:{tableLabel}->Parent.{parentRenamedCol}";
-
-                return ClassifyResolvedStoredTenant(
-                    trimmedParentTenant,
-                    resolvedOwnerUserId,
-                    effectiveOwnerCreatedTenant,
-                    normalizedVictimTenant,
-                    normalizedAttackerTenant,
-                    attackerBaselineStoredTenant,
-                    successReason: "RequiredParentFkTenant",
-                    resolutionPath: parentPath);
+                return linkResolution;
             }
         }
 
-        // 2c. Live-DB-verified required non-audit structural parent FK where the parent table had a tenant column,
-        //     but its stored value on the victim's parent row was null/empty.
-        if (ownerSnapshot.HasDbTenantScopePath && !string.IsNullOrWhiteSpace(ownerSnapshot.TenantOwnershipPath))
+        // =========================================================================
+        // Priority 3: Outgoing required non-audit parent FK paths (K1 + K2)
+        // =========================================================================
+        List<ResolvedParentFkPath> parentPaths = CollectEffectiveParentFkPaths(ownerSnapshot, tableLabel);
+        if (parentPaths.Count > 0)
         {
-            return new RowOwnershipResolution(
-                Kind: RowOwnershipKind.Shared,
-                TenantId: null,
-                OwnerUserId: resolvedOwnerUserId,
-                Reason: "VictimRowNotTenantOwned",
-                ResolutionPath: $"{ownerSnapshot.TenantOwnershipPath}=null",
-                InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
+            RowOwnershipResolution? parentResolution = ResolveFromParentFkPaths(
+                ownerSnapshot,
+                parentPaths,
+                tableLabel,
+                resolvedOwnerUserId,
+                expectedVictimValueForLookup,
+                explicitOwnerCreatedStoredTenant,
+                normalizedVictimTenant,
+                normalizedAttackerTenant,
+                normalizedVictimUser,
+                hasDistinctCallerTenants,
+                ownerCreatedBaselineSnapshot,
+                attackerBaselineSnapshot,
+                appProvenParentTenantFilters,
+                declaredParentTenantOwnershipPaths);
+
+            if (parentResolution is not null)
+            {
+                return parentResolution;
+            }
         }
 
-        // 3. No direct tenant discriminator and no verified required structural parent FK path.
+        // =========================================================================
+        // Priority 4: No direct tenant column, no verified link table, no parent FK path
+        // =========================================================================
         if (isDeclaredSharedTenantResource)
         {
             return new RowOwnershipResolution(
@@ -753,7 +1062,8 @@ public static class CrossTenantOwnershipResolver
                 OwnerUserId: resolvedOwnerUserId,
                 Reason: "DeclaredSharedTenantResource",
                 ResolutionPath: $"Declared:SharedTenantResource:{tableLabel}",
-                InferenceSource: SecurityFlowInferenceSources.DeclaredRequirement);
+                InferenceSource: SecurityFlowInferenceSources.DeclaredRequirement,
+                ProofSource: RowOwnershipProofSource.None);
         }
 
         if (ownerSnapshot.TenantScopeEvaluatedFromModel)
@@ -764,7 +1074,8 @@ public static class CrossTenantOwnershipResolver
                 OwnerUserId: resolvedOwnerUserId,
                 Reason: "NoTenantDiscriminator",
                 ResolutionPath: $"ModelEvaluated:{tableLabel}:NoTenantPath",
-                InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
+                InferenceSource: SecurityFlowInferenceSources.EfModelAndSql,
+                ProofSource: RowOwnershipProofSource.None);
         }
 
         return new RowOwnershipResolution(
@@ -773,7 +1084,1112 @@ public static class CrossTenantOwnershipResolver
             OwnerUserId: resolvedOwnerUserId,
             Reason: "RowOwnershipUnproven",
             ResolutionPath: $"Snapshot:{tableLabel}:NoTenantColumn",
-            InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+            InferenceSource: SecurityFlowInferenceSources.ObservedRuntime,
+            ProofSource: RowOwnershipProofSource.None);
+    }
+
+    private readonly record struct DirectTenantColumnDetection(
+        string? SelectedColumnName,
+        bool HasConflict,
+        string? ConflictSummary);
+
+    private static DirectTenantColumnDetection DetectDirectTenantColumns(
+        FlowEntityRowSnapshot ownerSnapshot,
+        string? pkCol,
+        string? expectedVictimValueForLookup,
+        string? normalizedAttackerTenant,
+        string? normalizedVictimUser,
+        string? normalizedAttackerUser,
+        bool hasDistinctCallerTenants,
+        HashSet<string>? mergedScannerWritten,
+        FlowEntityRowSnapshot? ownerCreatedBaselineSnapshot,
+        FlowEntityRowSnapshot? attackerBaselineSnapshot)
+    {
+        // 1a. Canonical hint columns are always eligible (unless audit actor, already excluded by IsTenantColumnNameHint).
+        List<(string ColName, string? Value)> hintColumns = [];
+        foreach ((string colName, string? rawVal) in ownerSnapshot.ColumnValues.OrderBy(static kvp => kvp.Key, StringComparer.Ordinal))
+        {
+            if (IsTenantColumnNameHint(colName))
+            {
+                string? trimmedVal = string.IsNullOrWhiteSpace(rawVal) ? null : rawVal.Trim();
+                hintColumns.Add((colName, trimmedVal));
+            }
+        }
+
+        if (hintColumns.Count > 0)
+        {
+            List<(string ColName, string Value)> nonEmptyHints = hintColumns
+                .Where(static h => !string.IsNullOrWhiteSpace(h.Value))
+                .Select(static h => (h.ColName, h.Value ?? string.Empty))
+                .ToList();
+
+            List<string> distinctValues = nonEmptyHints
+                .Select(static h => h.Value)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (distinctValues.Count > 1)
+            {
+                string summary = string.Join(",", nonEmptyHints.Select(static h => $"{h.ColName}={h.Value}"));
+                return new DirectTenantColumnDetection(null, HasConflict: true, ConflictSummary: summary);
+            }
+
+            if (nonEmptyHints.Count > 0)
+            {
+                return new DirectTenantColumnDetection(nonEmptyHints[0].ColName, HasConflict: false, ConflictSummary: null);
+            }
+
+            return new DirectTenantColumnDetection(hintColumns[0].ColName, HasConflict: false, ConflictSummary: null);
+        }
+
+        // 1b. Non-hint value-matched columns (renamed or obfuscated tenant discriminator columns).
+        // Must NEVER be PK, audit actor, or scanner-written, and when an attacker baseline snapshot is available
+        // with distinct caller tenants, MUST corroborate across BOTH owner and attacker rows!
+        List<(string ColName, string? OwnerValue)> qualifiedNonHintCols = [];
+        HashSet<string> seenCandidateCols = new(StringComparer.OrdinalIgnoreCase);
+
+        void InspectCandidateColumn(string colName, string? ownerRawVal, bool matchedByValueOnAnyRow)
+        {
+            if (!matchedByValueOnAnyRow || !seenCandidateCols.Add(colName))
+            {
+                return;
+            }
+
+            if (IsAuditActorColumnName(colName))
+            {
+                return;
+            }
+
+            string normalizedCol = NormalizeColumnIdentifier(colName);
+            if (mergedScannerWritten is not null && mergedScannerWritten.Contains(normalizedCol))
+            {
+                return;
+            }
+
+            string? trimmedOwnerVal = string.IsNullOrWhiteSpace(ownerRawVal) ? null : ownerRawVal.Trim();
+            string? trimmedKey = string.IsNullOrWhiteSpace(ownerSnapshot.KeyValue) ? null : ownerSnapshot.KeyValue.Trim();
+            bool isPkColumn = (!string.IsNullOrWhiteSpace(pkCol)
+                    && string.Equals(normalizedCol, pkCol, StringComparison.OrdinalIgnoreCase))
+                || (PrimaryIdColumnNameHintSet.Contains(normalizedCol)
+                    && !string.IsNullOrWhiteSpace(trimmedKey)
+                    && !string.IsNullOrWhiteSpace(trimmedOwnerVal)
+                    && string.Equals(trimmedOwnerVal, trimmedKey, StringComparison.OrdinalIgnoreCase));
+            if (isPkColumn)
+            {
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(normalizedVictimUser)
+                && !string.IsNullOrWhiteSpace(trimmedOwnerVal)
+                && string.Equals(trimmedOwnerVal, normalizedVictimUser, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(normalizedAttackerUser)
+                && !string.IsNullOrWhiteSpace(trimmedOwnerVal)
+                && string.Equals(trimmedOwnerVal, normalizedAttackerUser, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            // Multi-row corroboration when attacker baseline snapshot is available with distinct caller tenants.
+            if (attackerBaselineSnapshot is { Found: true } && hasDistinctCallerTenants)
+            {
+                if (!attackerBaselineSnapshot.ColumnValues.TryGetValue(colName, out string? rawAtkVal)
+                    || string.IsNullOrWhiteSpace(rawAtkVal))
+                {
+                    return;
+                }
+
+                string trimmedAtkVal = rawAtkVal.Trim();
+                if (!string.Equals(trimmedAtkVal, normalizedAttackerTenant, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(trimmedAtkVal, expectedVictimValueForLookup, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                if (ownerCreatedBaselineSnapshot is { Found: true })
+                {
+                    if (!ownerCreatedBaselineSnapshot.ColumnValues.TryGetValue(colName, out string? rawOwnBaseVal)
+                        || string.IsNullOrWhiteSpace(rawOwnBaseVal)
+                        || !string.Equals(rawOwnBaseVal.Trim(), expectedVictimValueForLookup, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
+                }
+            }
+
+            qualifiedNonHintCols.Add((colName, trimmedOwnerVal));
+        }
+
+        if (!string.IsNullOrWhiteSpace(expectedVictimValueForLookup))
+        {
+            foreach ((string colName, string? rawVal) in ownerSnapshot.ColumnValues.OrderBy(static kvp => kvp.Key, StringComparer.Ordinal))
+            {
+                bool matchesOwnerRow = !string.IsNullOrWhiteSpace(rawVal)
+                    && string.Equals(rawVal.Trim(), expectedVictimValueForLookup, StringComparison.OrdinalIgnoreCase);
+                InspectCandidateColumn(colName, rawVal, matchesOwnerRow);
+            }
+        }
+
+        if (qualifiedNonHintCols.Count == 0
+            && ownerCreatedBaselineSnapshot is { Found: true }
+            && !string.IsNullOrWhiteSpace(expectedVictimValueForLookup))
+        {
+            foreach ((string colName, string? rawBaseVal) in ownerCreatedBaselineSnapshot.ColumnValues.OrderBy(static kvp => kvp.Key, StringComparer.Ordinal))
+            {
+                if (!ownerSnapshot.ColumnValues.TryGetValue(colName, out string? ownerRawVal))
+                {
+                    continue;
+                }
+
+                bool matchesBaseline = !string.IsNullOrWhiteSpace(rawBaseVal)
+                    && string.Equals(rawBaseVal.Trim(), expectedVictimValueForLookup, StringComparison.OrdinalIgnoreCase);
+                InspectCandidateColumn(colName, ownerRawVal, matchesBaseline);
+            }
+        }
+
+        if (qualifiedNonHintCols.Count == 0
+            && attackerBaselineSnapshot is { Found: true }
+            && !string.IsNullOrWhiteSpace(normalizedAttackerTenant))
+        {
+            foreach ((string colName, string? rawAtkVal) in attackerBaselineSnapshot.ColumnValues.OrderBy(static kvp => kvp.Key, StringComparer.Ordinal))
+            {
+                if (!ownerSnapshot.ColumnValues.TryGetValue(colName, out string? ownerRawVal))
+                {
+                    continue;
+                }
+
+                bool matchesAttackerBaseline = !string.IsNullOrWhiteSpace(rawAtkVal)
+                    && string.Equals(rawAtkVal.Trim(), normalizedAttackerTenant, StringComparison.OrdinalIgnoreCase);
+                InspectCandidateColumn(colName, ownerRawVal, matchesAttackerBaseline);
+            }
+        }
+
+        if (qualifiedNonHintCols.Count == 0)
+        {
+            return new DirectTenantColumnDetection(null, HasConflict: false, ConflictSummary: null);
+        }
+
+        List<(string ColName, string Value)> nonEmptyQualified = qualifiedNonHintCols
+            .Where(static c => !string.IsNullOrWhiteSpace(c.OwnerValue))
+            .Select(static c => (c.ColName, c.OwnerValue ?? string.Empty))
+            .ToList();
+        List<string> distinctNonHintVals = nonEmptyQualified
+            .Select(static c => c.Value)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (distinctNonHintVals.Count > 1)
+        {
+            string summary = string.Join(",", nonEmptyQualified.Select(static c => $"{c.ColName}={c.Value}"));
+            return new DirectTenantColumnDetection(null, HasConflict: true, ConflictSummary: summary);
+        }
+
+        return new DirectTenantColumnDetection(qualifiedNonHintCols[0].ColName, HasConflict: false, ConflictSummary: null);
+    }
+
+    private static RowOwnershipResolution? ResolveFromCandidateIncomingLinks(
+        FlowEntityRowSnapshot ownerSnapshot,
+        string tableLabel,
+        string? resolvedOwnerUserId,
+        string? expectedVictim,
+        string? explicitOwnerCreatedStoredTenant,
+        string? normalizedVictimTenant,
+        string? normalizedAttackerTenant,
+        string? normalizedVictimUser,
+        string? normalizedAttackerUser,
+        string? targetEntityId,
+        FlowEntityRowSnapshot? ownerCreatedBaselineSnapshot,
+        FlowEntityRowSnapshot? attackerBaselineSnapshot,
+        string? attackerBaselineEntityId)
+    {
+        if (ownerSnapshot.CandidateIncomingLinks is not { Count: > 0 })
+        {
+            return null;
+        }
+
+        bool hasDistinctTenants = !string.IsNullOrWhiteSpace(expectedVictim)
+            && !string.IsNullOrWhiteSpace(normalizedAttackerTenant)
+            && !string.Equals(expectedVictim, normalizedAttackerTenant, StringComparison.OrdinalIgnoreCase);
+
+        if (!hasDistinctTenants
+            || string.IsNullOrWhiteSpace(expectedVictim)
+            || string.IsNullOrWhiteSpace(normalizedAttackerTenant))
+        {
+            return null;
+        }
+
+        string? primaryTargetKey = !string.IsNullOrWhiteSpace(targetEntityId)
+            ? targetEntityId.Trim()
+            : !string.IsNullOrWhiteSpace(ownerSnapshot.KeyValue)
+                ? ownerSnapshot.KeyValue.Trim()
+                : null;
+
+        HashSet<string> ownerPkHints = new(StringComparer.OrdinalIgnoreCase);
+        AddIfNonEmpty(ownerPkHints, targetEntityId);
+        AddIfNonEmpty(ownerPkHints, ownerSnapshot.KeyValue);
+        AddIfNonEmpty(ownerPkHints, ownerCreatedBaselineSnapshot?.KeyValue);
+        AddIfNonEmpty(ownerPkHints, normalizedVictimUser);
+
+        HashSet<string> attackerPkHints = new(StringComparer.OrdinalIgnoreCase);
+        AddIfNonEmpty(attackerPkHints, attackerBaselineEntityId);
+        AddIfNonEmpty(attackerPkHints, attackerBaselineSnapshot?.KeyValue);
+        AddIfNonEmpty(attackerPkHints, normalizedAttackerUser);
+
+        bool sharedAcrossBoth = false;
+        List<(string TenantVal, string LinkPath)> verifiedLinkResolutions = [];
+
+        foreach (CandidateIncomingLinkEvidence link in ownerSnapshot.CandidateIncomingLinks)
+        {
+            HashSet<string> targetActiveSet = new(StringComparer.OrdinalIgnoreCase);
+            if (link.TargetActiveTenants is not null)
+            {
+                foreach (string t in link.TargetActiveTenants)
+                {
+                    if (!string.IsNullOrWhiteSpace(t))
+                    {
+                        targetActiveSet.Add(t.Trim());
+                    }
+                }
+            }
+
+            bool targetHasVictim = targetActiveSet.Contains(expectedVictim);
+            bool targetHasAttacker = targetActiveSet.Contains(normalizedAttackerTenant);
+            if (targetHasVictim && targetHasAttacker)
+            {
+                sharedAcrossBoth = true;
+                continue;
+            }
+
+            Dictionary<string, HashSet<string>> tenantsByRefKey = new(StringComparer.OrdinalIgnoreCase);
+            if (link.ActiveTargetEntityLinks is not null)
+            {
+                foreach (KeyValuePair<string, string> pair in link.ActiveTargetEntityLinks)
+                {
+                    if (string.IsNullOrWhiteSpace(pair.Key) || string.IsNullOrWhiteSpace(pair.Value))
+                    {
+                        continue;
+                    }
+
+                    string refKey = pair.Key.Trim();
+                    string tenantVal = pair.Value.Trim();
+                    if (!tenantsByRefKey.TryGetValue(refKey, out HashSet<string>? set))
+                    {
+                        set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        tenantsByRefKey[refKey] = set;
+                    }
+
+                    set.Add(tenantVal);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(primaryTargetKey) && targetActiveSet.Count > 0)
+            {
+                if (!tenantsByRefKey.TryGetValue(primaryTargetKey, out HashSet<string>? targetSet))
+                {
+                    targetSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    tenantsByRefKey[primaryTargetKey] = targetSet;
+                }
+
+                foreach (string t in targetActiveSet)
+                {
+                    targetSet.Add(t);
+                }
+            }
+
+            // Owner-side value proof: at least one verified target PK maps exclusively to expectedVictim.
+            List<string> exclusiveOwnerKeys = [];
+            foreach ((string refKey, HashSet<string> tenants) in tenantsByRefKey)
+            {
+                if (tenants.Contains(expectedVictim) && !tenants.Contains(normalizedAttackerTenant))
+                {
+                    exclusiveOwnerKeys.Add(refKey);
+                }
+            }
+
+            if (exclusiveOwnerKeys.Count == 0)
+            {
+                continue;
+            }
+
+            string chosenOwnerProofKey = exclusiveOwnerKeys.FirstOrDefault(k => ownerPkHints.Contains(k))
+                ?? exclusiveOwnerKeys[0];
+
+            // Attacker-side value proof: at least one DISTINCT verified target PK maps exclusively to normalizedAttackerTenant.
+            List<string> exclusiveAttackerKeys = [];
+            foreach ((string refKey, HashSet<string> tenants) in tenantsByRefKey)
+            {
+                if (string.Equals(refKey, chosenOwnerProofKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(primaryTargetKey)
+                    && string.Equals(refKey, primaryTargetKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (tenants.Contains(normalizedAttackerTenant) && !tenants.Contains(expectedVictim))
+                {
+                    exclusiveAttackerKeys.Add(refKey);
+                }
+            }
+
+            if (exclusiveAttackerKeys.Count == 0)
+            {
+                continue;
+            }
+
+            // Both owner-side and attacker-side value proofs passed! Inspect THIS target row's active tenants.
+            _ = exclusiveAttackerKeys.FirstOrDefault(k => attackerPkHints.Contains(k));
+            if (targetActiveSet.Contains(normalizedAttackerTenant))
+            {
+                sharedAcrossBoth = true;
+                continue;
+            }
+
+            if (targetActiveSet.Count == 0)
+            {
+                continue;
+            }
+
+            string linkPath = $"VerifiedLinkTable:{link.LinkTableName}({link.RefColumnName}->{link.TenantColumnName})";
+            if (targetActiveSet.Count == 1)
+            {
+                verifiedLinkResolutions.Add((targetActiveSet.First(), linkPath));
+            }
+            else
+            {
+                foreach (string distinctTenant in targetActiveSet.OrderBy(static t => t, StringComparer.Ordinal))
+                {
+                    verifiedLinkResolutions.Add((distinctTenant, linkPath));
+                }
+            }
+        }
+
+        if (sharedAcrossBoth)
+        {
+            return new RowOwnershipResolution(
+                Kind: RowOwnershipKind.Shared,
+                TenantId: null,
+                OwnerUserId: resolvedOwnerUserId,
+                Reason: "SharedAcrossMultipleTenants",
+                ResolutionPath: $"SharedLinkTable:{tableLabel}",
+                InferenceSource: SecurityFlowInferenceSources.EfModelAndSql,
+                ProofSource: RowOwnershipProofSource.None);
+        }
+
+        if (verifiedLinkResolutions.Count == 0)
+        {
+            return null;
+        }
+
+        List<string> distinctLinkTenants = verifiedLinkResolutions
+            .Select(static r => r.TenantVal)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (distinctLinkTenants.Count > 1)
+        {
+            string summary = string.Join(",", verifiedLinkResolutions.Select(static r => $"{r.LinkPath}={r.TenantVal}"));
+            return new RowOwnershipResolution(
+                Kind: RowOwnershipKind.Unknown,
+                TenantId: null,
+                OwnerUserId: resolvedOwnerUserId,
+                Reason: "ConflictingTenantPaths",
+                ResolutionPath: $"ConflictingLinkTables:[{summary}]",
+                InferenceSource: SecurityFlowInferenceSources.EfModelAndSql,
+                ProofSource: RowOwnershipProofSource.None);
+        }
+
+        return ClassifyResolvedStoredTenant(
+            storedTenant: distinctLinkTenants[0],
+            ownerUserId: resolvedOwnerUserId,
+            effectiveOwnerCreatedTenant: explicitOwnerCreatedStoredTenant,
+            normalizedVictimTenant: normalizedVictimTenant,
+            normalizedAttackerTenant: normalizedAttackerTenant,
+            attackerBaselineStoredTenant: normalizedAttackerTenant,
+            successReason: "VerifiedLinkTableTenant",
+            resolutionPath: verifiedLinkResolutions[0].LinkPath,
+            successProofSource: RowOwnershipProofSource.VerifiedLinkTable);
+    }
+
+    private static List<ResolvedParentFkPath> CollectEffectiveParentFkPaths(
+        FlowEntityRowSnapshot ownerSnapshot,
+        string tableLabel)
+    {
+        if (ownerSnapshot.ResolvedParentFkPaths is { Count: > 0 })
+        {
+            return ownerSnapshot.ResolvedParentFkPaths
+                .OrderBy(static p => p.FkKey, StringComparer.Ordinal)
+                .ToList();
+        }
+
+        // Legacy backward compatibility for direct unit tests constructing FlowEntityRowSnapshot with legacy fields.
+        if (!string.IsNullOrWhiteSpace(ownerSnapshot.ResolvedParentTenantId)
+            || ownerSnapshot.ResolvedParentRowValues is { Count: > 0 }
+            || (ownerSnapshot.HasDbTenantScopePath && !string.IsNullOrWhiteSpace(ownerSnapshot.TenantOwnershipPath)))
+        {
+            string rawPath = !string.IsNullOrWhiteSpace(ownerSnapshot.TenantOwnershipPath)
+                ? ownerSnapshot.TenantOwnershipPath.Trim()
+                : $"RequiredFk:{tableLabel}->Parent";
+
+            string principalTable = ExtractPrincipalTableFromLegacyPath(rawPath);
+            string? tenantCol = null;
+            string pathDesc = rawPath;
+
+            if (!string.IsNullOrWhiteSpace(ownerSnapshot.ResolvedParentTenantId)
+                || (ownerSnapshot.HasDbTenantScopePath && ownerSnapshot.ResolvedParentRowValues is null))
+            {
+                int arrowIdx = rawPath.LastIndexOf("->", StringComparison.Ordinal);
+                int lastDot = rawPath.LastIndexOf('.');
+                if (lastDot > arrowIdx && lastDot + 1 < rawPath.Length)
+                {
+                    string suffix = rawPath[(lastDot + 1)..].Trim();
+                    if (IsTenantColumnNameHint(suffix))
+                    {
+                        tenantCol = suffix;
+                        pathDesc = rawPath[..lastDot];
+                    }
+                }
+
+                tenantCol ??= "TenantId";
+            }
+
+            string fkKey = ExtractFkKeyFromLegacyPath(pathDesc);
+            return
+            [
+                new ResolvedParentFkPath(
+                    FkKey: fkKey,
+                    PathDescription: pathDesc,
+                    PrincipalTableName: principalTable,
+                    TenantColumnName: tenantCol,
+                    ResolvedTenantValue: ownerSnapshot.ResolvedParentTenantId,
+                    ParentRowValues: ownerSnapshot.ResolvedParentRowValues)
+            ];
+        }
+
+        return [];
+    }
+
+    private static RowOwnershipResolution? ResolveFromParentFkPaths(
+        FlowEntityRowSnapshot ownerSnapshot,
+        List<ResolvedParentFkPath> parentPaths,
+        string tableLabel,
+        string? resolvedOwnerUserId,
+        string? expectedVictimValueForLookup,
+        string? explicitOwnerCreatedStoredTenant,
+        string? normalizedVictimTenant,
+        string? normalizedAttackerTenant,
+        string? normalizedVictimUser,
+        bool hasDistinctCallerTenants,
+        FlowEntityRowSnapshot? ownerCreatedBaselineSnapshot,
+        FlowEntityRowSnapshot? attackerBaselineSnapshot,
+        IReadOnlyList<ObservedParentTenantFilterProof>? appProvenParentTenantFilters,
+        IReadOnlySet<string>? declaredParentTenantOwnershipPaths)
+    {
+        Dictionary<string, ResolvedParentFkPath> attackerPathByKey = BuildParentPathMap(attackerBaselineSnapshot);
+        Dictionary<string, ResolvedParentFkPath> ownerCreatedPathByKey = BuildParentPathMap(ownerCreatedBaselineSnapshot);
+
+        List<(ResolvedParentFkPath Path, string TenantVal, string TenantCol, string FullPath)> resolvedEntries = [];
+        string? firstNullTenantPath = null;
+
+        foreach (ResolvedParentFkPath path in parentPaths)
+        {
+            string? resolvedVal = null;
+            string? tenantColName = null;
+            bool hadTenantColumn = false;
+
+            if (!string.IsNullOrWhiteSpace(path.TenantColumnName))
+            {
+                hadTenantColumn = true;
+                tenantColName = path.TenantColumnName.Trim();
+                resolvedVal = string.IsNullOrWhiteSpace(path.ResolvedTenantValue)
+                    ? null
+                    : path.ResolvedTenantValue.Trim();
+            }
+            else if (path.ParentRowValues is { Count: > 0 }
+                && !string.IsNullOrWhiteSpace(expectedVictimValueForLookup))
+            {
+                attackerPathByKey.TryGetValue(path.FkKey, out ResolvedParentFkPath? atkPathForRenamed);
+                string? matchedRenamedCol = ResolveCorroboratedParentRenamedTenantColumn(
+                    path.ParentRowValues,
+                    expectedVictimValueForLookup,
+                    normalizedAttackerTenant,
+                    normalizedVictimUser,
+                    hasDistinctCallerTenants,
+                    atkPathForRenamed?.ParentRowValues);
+
+                if (!string.IsNullOrWhiteSpace(matchedRenamedCol)
+                    && path.ParentRowValues.TryGetValue(matchedRenamedCol, out string? rawParentVal))
+                {
+                    hadTenantColumn = true;
+                    tenantColName = matchedRenamedCol;
+                    resolvedVal = string.IsNullOrWhiteSpace(rawParentVal) ? null : rawParentVal.Trim();
+                }
+            }
+
+            if (!hadTenantColumn || string.IsNullOrWhiteSpace(tenantColName))
+            {
+                continue;
+            }
+
+            string fullPath = path.PathDescription.EndsWith($".{tenantColName}", StringComparison.OrdinalIgnoreCase)
+                ? path.PathDescription
+                : $"{path.PathDescription}.{tenantColName}";
+
+            if (string.IsNullOrWhiteSpace(resolvedVal))
+            {
+                firstNullTenantPath ??= fullPath;
+                continue;
+            }
+
+            resolvedEntries.Add((path, resolvedVal, tenantColName, fullPath));
+        }
+
+        if (resolvedEntries.Count == 0)
+        {
+            if (!string.IsNullOrWhiteSpace(firstNullTenantPath))
+            {
+                return new RowOwnershipResolution(
+                    Kind: RowOwnershipKind.Shared,
+                    TenantId: null,
+                    OwnerUserId: resolvedOwnerUserId,
+                    Reason: "VictimRowNotTenantOwned",
+                    ResolutionPath: $"{firstNullTenantPath}=null",
+                    InferenceSource: SecurityFlowInferenceSources.EfModelAndSql,
+                    ProofSource: RowOwnershipProofSource.None);
+            }
+
+            return null;
+        }
+
+        // Deterministic sort by FkKey (already sorted, enforce explicitly).
+        resolvedEntries.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Path.FkKey, b.Path.FkKey));
+
+        List<string> distinctTenantValues = resolvedEntries
+            .Select(static r => r.TenantVal)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        (ResolvedParentFkPath Path, string TenantVal, string TenantCol, string FullPath) chosen;
+        string? chosenAttackerBaselineTenant = null;
+        string? chosenOwnerCreatedBaselineTenant = null;
+
+        if (distinctTenantValues.Count > 1)
+        {
+            // K2 Req 1: Conflicting parent FK paths — disambiguate ONLY via attacker baseline tracking caller tenant across BOTH rows.
+            if (attackerBaselineSnapshot is { Found: true } && hasDistinctCallerTenants && !string.IsNullOrWhiteSpace(normalizedAttackerTenant))
+            {
+                List<(
+                    (ResolvedParentFkPath Path, string TenantVal, string TenantCol, string FullPath) Entry,
+                    string AttackerTenantVal,
+                    string? OwnerCreatedTenantVal)> trackingCandidates = [];
+
+                foreach (var entry in resolvedEntries)
+                {
+                    if (!attackerPathByKey.TryGetValue(entry.Path.FkKey, out ResolvedParentFkPath? atkPath))
+                    {
+                        continue;
+                    }
+
+                    string? atkVal = ReadTenantValueFromParentPath(atkPath, entry.TenantCol);
+                    if (string.IsNullOrWhiteSpace(atkVal)
+                        || !string.Equals(atkVal, normalizedAttackerTenant, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(entry.TenantVal, atkVal, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    string? ownBaseVal = ownerCreatedPathByKey.TryGetValue(entry.Path.FkKey, out ResolvedParentFkPath? ownBasePath)
+                        ? ReadTenantValueFromParentPath(ownBasePath, entry.TenantCol)
+                        : null;
+
+                    bool matchesExpectedVictim = (!string.IsNullOrWhiteSpace(expectedVictimValueForLookup)
+                            && string.Equals(entry.TenantVal, expectedVictimValueForLookup, StringComparison.OrdinalIgnoreCase))
+                        || (!string.IsNullOrWhiteSpace(ownBaseVal)
+                            && string.Equals(entry.TenantVal, ownBaseVal, StringComparison.OrdinalIgnoreCase));
+
+                    if (matchesExpectedVictim)
+                    {
+                        trackingCandidates.Add((entry, atkVal, ownBaseVal));
+                    }
+                }
+
+                List<string> distinctTrackingTenants = trackingCandidates
+                    .Select(static c => c.Entry.TenantVal)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                if (trackingCandidates.Count > 0 && distinctTrackingTenants.Count == 1)
+                {
+                    // Prefer a candidate confirmed by app SQL or user declaration if multiple agree on the same value.
+                    var preferredTracking = SelectBestConfirmedCandidate(
+                        trackingCandidates,
+                        ownerSnapshot,
+                        tableLabel,
+                        appProvenParentTenantFilters,
+                        declaredParentTenantOwnershipPaths);
+                    chosen = preferredTracking.Entry;
+                    chosenAttackerBaselineTenant = preferredTracking.AttackerTenantVal;
+                    chosenOwnerCreatedBaselineTenant = preferredTracking.OwnerCreatedTenantVal;
+                }
+                else
+                {
+                    string conflictSummary = string.Join(",", resolvedEntries.Select(static r => $"{r.Path.FkKey}={r.TenantVal}"));
+                    return new RowOwnershipResolution(
+                        Kind: RowOwnershipKind.Unknown,
+                        TenantId: null,
+                        OwnerUserId: resolvedOwnerUserId,
+                        Reason: "ConflictingTenantPaths",
+                        ResolutionPath: $"ConflictingFkPaths:[{conflictSummary}]",
+                        InferenceSource: SecurityFlowInferenceSources.EfModelAndSql,
+                        ProofSource: RowOwnershipProofSource.None);
+                }
+            }
+            else
+            {
+                string conflictSummary = string.Join(",", resolvedEntries.Select(static r => $"{r.Path.FkKey}={r.TenantVal}"));
+                return new RowOwnershipResolution(
+                    Kind: RowOwnershipKind.Unknown,
+                    TenantId: null,
+                    OwnerUserId: resolvedOwnerUserId,
+                    Reason: "ConflictingTenantPaths",
+                    ResolutionPath: $"ConflictingFkPaths:[{conflictSummary}]",
+                    InferenceSource: SecurityFlowInferenceSources.EfModelAndSql,
+                    ProofSource: RowOwnershipProofSource.None);
+            }
+        }
+        else
+        {
+            // All resolved parent FK paths agree on a single tenant value; prefer a confirmed path if any.
+            chosen = resolvedEntries[0];
+            foreach (var candidate in resolvedEntries)
+            {
+                if (TryMatchAppProvenParentFilter(
+                        ownerSnapshot,
+                        tableLabel,
+                        candidate.Path,
+                        candidate.TenantCol,
+                        appProvenParentTenantFilters,
+                        out _)
+                    || TryMatchDeclaredParentOwnership(
+                        ownerSnapshot,
+                        tableLabel,
+                        candidate.Path,
+                        candidate.TenantCol,
+                        declaredParentTenantOwnershipPaths,
+                        out _))
+                {
+                    chosen = candidate;
+                    break;
+                }
+            }
+
+            if (attackerPathByKey.TryGetValue(chosen.Path.FkKey, out ResolvedParentFkPath? atkPath))
+            {
+                chosenAttackerBaselineTenant = ReadTenantValueFromParentPath(atkPath, chosen.TenantCol);
+            }
+
+            if (ownerCreatedPathByKey.TryGetValue(chosen.Path.FkKey, out ResolvedParentFkPath? ownBasePath))
+            {
+                chosenOwnerCreatedBaselineTenant = ReadTenantValueFromParentPath(ownBasePath, chosen.TenantCol);
+            }
+        }
+
+        // Determine K1 confirmation status BEFORE classification.
+        RowOwnershipProofSource parentProofSource = RowOwnershipProofSource.ParentFkUnconfirmed;
+        string confirmationEvidence = UnconfirmedParentFkEvidence;
+
+        if (TryMatchAppProvenParentFilter(
+                ownerSnapshot,
+                tableLabel,
+                chosen.Path,
+                chosen.TenantCol,
+                appProvenParentTenantFilters,
+                out ObservedParentTenantFilterProof? matchedSqlProof)
+            && matchedSqlProof is not null)
+        {
+            parentProofSource = RowOwnershipProofSource.ParentFkConfirmedByAppOrUser;
+            confirmationEvidence = $"AppProvenParentTenantSql={matchedSqlProof.SqlExcerpt}";
+        }
+        else if (TryMatchDeclaredParentOwnership(
+                ownerSnapshot,
+                tableLabel,
+                chosen.Path,
+                chosen.TenantCol,
+                declaredParentTenantOwnershipPaths,
+                out string? matchedDecl)
+            && !string.IsNullOrWhiteSpace(matchedDecl))
+        {
+            parentProofSource = RowOwnershipProofSource.ParentFkConfirmedByAppOrUser;
+            confirmationEvidence = $"UserDeclaredParentOwnership={matchedDecl}";
+        }
+
+        string? effectiveOwnerCreatedForPath = !string.IsNullOrWhiteSpace(chosenOwnerCreatedBaselineTenant)
+            ? chosenOwnerCreatedBaselineTenant
+            : explicitOwnerCreatedStoredTenant;
+
+        return ClassifyResolvedStoredTenant(
+            storedTenant: chosen.TenantVal,
+            ownerUserId: resolvedOwnerUserId,
+            effectiveOwnerCreatedTenant: effectiveOwnerCreatedForPath,
+            normalizedVictimTenant: normalizedVictimTenant,
+            normalizedAttackerTenant: normalizedAttackerTenant,
+            attackerBaselineStoredTenant: chosenAttackerBaselineTenant,
+            successReason: "RequiredParentFkTenant",
+            resolutionPath: chosen.FullPath,
+            successProofSource: parentProofSource,
+            successConfirmationEvidence: confirmationEvidence);
+    }
+
+    private static (
+        (ResolvedParentFkPath Path, string TenantVal, string TenantCol, string FullPath) Entry,
+        string AttackerTenantVal,
+        string? OwnerCreatedTenantVal)
+        SelectBestConfirmedCandidate(
+            List<(
+                (ResolvedParentFkPath Path, string TenantVal, string TenantCol, string FullPath) Entry,
+                string AttackerTenantVal,
+                string? OwnerCreatedTenantVal)> candidates,
+            FlowEntityRowSnapshot ownerSnapshot,
+            string tableLabel,
+            IReadOnlyList<ObservedParentTenantFilterProof>? appProvenParentTenantFilters,
+            IReadOnlySet<string>? declaredParentTenantOwnershipPaths)
+    {
+        foreach (var candidate in candidates)
+        {
+            if (TryMatchAppProvenParentFilter(
+                    ownerSnapshot,
+                    tableLabel,
+                    candidate.Entry.Path,
+                    candidate.Entry.TenantCol,
+                    appProvenParentTenantFilters,
+                    out _)
+                || TryMatchDeclaredParentOwnership(
+                    ownerSnapshot,
+                    tableLabel,
+                    candidate.Entry.Path,
+                    candidate.Entry.TenantCol,
+                    declaredParentTenantOwnershipPaths,
+                    out _))
+            {
+                return candidate;
+            }
+        }
+
+        return candidates[0];
+    }
+
+    private static bool TryMatchAppProvenParentFilter(
+        FlowEntityRowSnapshot ownerSnapshot,
+        string tableLabel,
+        ResolvedParentFkPath path,
+        string tenantCol,
+        IReadOnlyList<ObservedParentTenantFilterProof>? proofs,
+        out ObservedParentTenantFilterProof? matched)
+    {
+        matched = null;
+        if (proofs is not { Count: > 0 } || string.IsNullOrWhiteSpace(path.PrincipalTableName))
+        {
+            return false;
+        }
+
+        string normChildTable = NormalizeTableOrEntityName(ownerSnapshot.TableName ?? tableLabel);
+        string normChildEntity = NormalizeTableOrEntityName(ownerSnapshot.EntityTypeName);
+        string normParentTable = NormalizeTableOrEntityName(path.PrincipalTableName);
+        string normTenantCol = NormalizeColumnIdentifier(tenantCol);
+
+        foreach (ObservedParentTenantFilterProof proof in proofs)
+        {
+            string proofChild = NormalizeTableOrEntityName(proof.ChildTableName);
+            string proofParent = NormalizeTableOrEntityName(proof.ParentTableName);
+            string proofCol = NormalizeColumnIdentifier(proof.ParentTenantColumnName);
+
+            bool childMatches = (!string.IsNullOrEmpty(normChildTable)
+                    && string.Equals(proofChild, normChildTable, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrEmpty(normChildEntity)
+                    && string.Equals(proofChild, normChildEntity, StringComparison.OrdinalIgnoreCase));
+            bool parentMatches = !string.IsNullOrEmpty(normParentTable)
+                && string.Equals(proofParent, normParentTable, StringComparison.OrdinalIgnoreCase);
+            bool colMatches = !string.IsNullOrEmpty(normTenantCol)
+                && string.Equals(proofCol, normTenantCol, StringComparison.OrdinalIgnoreCase);
+
+            if (childMatches && parentMatches && colMatches)
+            {
+                matched = proof;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryMatchDeclaredParentOwnership(
+        FlowEntityRowSnapshot ownerSnapshot,
+        string tableLabel,
+        ResolvedParentFkPath path,
+        string tenantCol,
+        IReadOnlySet<string>? declaredPaths,
+        out string? matchedDecl)
+    {
+        matchedDecl = null;
+        if (declaredPaths is not { Count: > 0 })
+        {
+            return false;
+        }
+
+        string fkCol = path.FkKey;
+        int arrowIdx = fkCol.IndexOf("->", StringComparison.Ordinal);
+        string firstFkCol = arrowIdx > 0 ? fkCol[..arrowIdx].Trim() : fkCol.Trim();
+
+        HashSet<string> candidateTokens = new(StringComparer.OrdinalIgnoreCase);
+        AddNormalizedDeclarationToken(candidateTokens, path.FkKey);
+        AddNormalizedDeclarationToken(candidateTokens, path.PathDescription);
+        AddNormalizedDeclarationToken(candidateTokens, $"{path.PathDescription}.{tenantCol}");
+        if (!string.IsNullOrWhiteSpace(tableLabel) && !string.IsNullOrWhiteSpace(firstFkCol))
+        {
+            AddNormalizedDeclarationToken(candidateTokens, $"{tableLabel}.{firstFkCol}");
+            AddNormalizedDeclarationToken(candidateTokens, $"{tableLabel}.{firstFkCol}->{path.PrincipalTableName}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(ownerSnapshot.EntityTypeName) && !string.IsNullOrWhiteSpace(firstFkCol))
+        {
+            AddNormalizedDeclarationToken(candidateTokens, $"{ownerSnapshot.EntityTypeName}.{firstFkCol}");
+            AddNormalizedDeclarationToken(candidateTokens, $"{ownerSnapshot.EntityTypeName}.{firstFkCol}->{path.PrincipalTableName}");
+        }
+
+        foreach (string decl in declaredPaths)
+        {
+            if (string.IsNullOrWhiteSpace(decl))
+            {
+                continue;
+            }
+
+            string normalizedDecl = NormalizeDeclarationToken(decl);
+            if (!string.IsNullOrEmpty(normalizedDecl) && candidateTokens.Contains(normalizedDecl))
+            {
+                matchedDecl = decl.Trim();
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void AddNormalizedDeclarationToken(HashSet<string> set, string? raw)
+    {
+        string norm = NormalizeDeclarationToken(raw);
+        if (!string.IsNullOrEmpty(norm))
+        {
+            set.Add(norm);
+        }
+    }
+
+    private static string NormalizeDeclarationToken(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = raw.Trim();
+        const string requiredFkPrefix = "RequiredFk:";
+        if (trimmed.StartsWith(requiredFkPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[requiredFkPrefix.Length..].Trim();
+        }
+
+        return trimmed.Replace(" ", string.Empty, StringComparison.Ordinal);
+    }
+
+    private static string NormalizeTableOrEntityName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = name.Trim().Trim('"', '`', '[', ']');
+        int dotIdx = trimmed.LastIndexOf('.');
+        if (dotIdx >= 0 && dotIdx + 1 < trimmed.Length)
+        {
+            trimmed = trimmed[(dotIdx + 1)..].Trim('"', '`', '[', ']');
+        }
+
+        return trimmed;
+    }
+
+    private static Dictionary<string, ResolvedParentFkPath> BuildParentPathMap(FlowEntityRowSnapshot? snapshot)
+    {
+        Dictionary<string, ResolvedParentFkPath> map = new(StringComparer.OrdinalIgnoreCase);
+        if (snapshot is not { Found: true } || snapshot.ResolvedParentFkPaths is not { Count: > 0 })
+        {
+            return map;
+        }
+
+        foreach (ResolvedParentFkPath p in snapshot.ResolvedParentFkPaths)
+        {
+            if (!string.IsNullOrWhiteSpace(p.FkKey) && !map.ContainsKey(p.FkKey))
+            {
+                map[p.FkKey] = p;
+            }
+        }
+
+        return map;
+    }
+
+    private static string? ReadTenantValueFromParentPath(ResolvedParentFkPath path, string tenantCol)
+    {
+        if (!string.IsNullOrWhiteSpace(path.TenantColumnName)
+            && string.Equals(path.TenantColumnName, tenantCol, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(path.ResolvedTenantValue))
+        {
+            return path.ResolvedTenantValue.Trim();
+        }
+
+        if (path.ParentRowValues is { Count: > 0 }
+            && path.ParentRowValues.TryGetValue(tenantCol, out string? rawVal)
+            && !string.IsNullOrWhiteSpace(rawVal))
+        {
+            return rawVal.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(path.ResolvedTenantValue))
+        {
+            return path.ResolvedTenantValue.Trim();
+        }
+
+        return null;
+    }
+
+    private static string? ResolveCorroboratedParentRenamedTenantColumn(
+        IReadOnlyDictionary<string, string?> ownerParentRow,
+        string expectedVictimValue,
+        string? normalizedAttackerTenant,
+        string? normalizedVictimUser,
+        bool hasDistinctCallerTenants,
+        IReadOnlyDictionary<string, string?>? attackerParentRow)
+    {
+        foreach ((string colName, string? rawVal) in ownerParentRow.OrderBy(static kvp => kvp.Key, StringComparer.Ordinal))
+        {
+            if (string.IsNullOrWhiteSpace(rawVal) || IsAuditActorColumnName(colName))
+            {
+                continue;
+            }
+
+            string normalizedCol = NormalizeColumnIdentifier(colName);
+            if (PrimaryIdColumnNameHintSet.Contains(normalizedCol))
+            {
+                continue;
+            }
+
+            string trimmedVal = rawVal.Trim();
+            if (!string.Equals(trimmedVal, expectedVictimValue, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(normalizedVictimUser)
+                && string.Equals(trimmedVal, normalizedVictimUser, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (attackerParentRow is { Count: > 0 } && hasDistinctCallerTenants)
+            {
+                if (!attackerParentRow.TryGetValue(colName, out string? rawAtkVal)
+                    || string.IsNullOrWhiteSpace(rawAtkVal))
+                {
+                    continue;
+                }
+
+                string trimmedAtkVal = rawAtkVal.Trim();
+                if (!string.Equals(trimmedAtkVal, normalizedAttackerTenant, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(trimmedAtkVal, expectedVictimValue, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+            }
+
+            return colName;
+        }
+
+        return null;
+    }
+
+    private static string ExtractPrincipalTableFromLegacyPath(string rawPath)
+    {
+        int arrowIdx = rawPath.LastIndexOf("->", StringComparison.Ordinal);
+        if (arrowIdx < 0 || arrowIdx + 2 >= rawPath.Length)
+        {
+            return string.Empty;
+        }
+
+        string tail = rawPath[(arrowIdx + 2)..].Trim();
+        int dotIdx = tail.IndexOf('.');
+        return dotIdx > 0 ? tail[..dotIdx].Trim() : tail;
+    }
+
+    private static string ExtractFkKeyFromLegacyPath(string pathDesc)
+    {
+        string stripped = NormalizeDeclarationToken(pathDesc);
+        int dotIdx = stripped.IndexOf('.');
+        int arrowIdx = stripped.IndexOf("->", StringComparison.Ordinal);
+        if (dotIdx >= 0 && (arrowIdx < 0 || dotIdx < arrowIdx) && dotIdx + 1 < stripped.Length)
+        {
+            return stripped[(dotIdx + 1)..];
+        }
+
+        return string.IsNullOrWhiteSpace(stripped) ? "LegacyParentFk" : stripped;
+    }
+
+    private static void AddIfNonEmpty(HashSet<string> target, string? value)
+    {
+        if (!string.IsNullOrWhiteSpace(value))
+        {
+            target.Add(value.Trim());
+        }
+    }
+
+    private static HashSet<string>? MergeNormalizedColumnSet(
+        IReadOnlySet<string>? primary,
+        IReadOnlySet<string>? secondary)
+    {
+        if ((primary is null || primary.Count == 0) && (secondary is null || secondary.Count == 0))
+        {
+            return null;
+        }
+
+        HashSet<string> merged = new(StringComparer.OrdinalIgnoreCase);
+        if (primary is not null)
+        {
+            foreach (string col in primary)
+            {
+                string norm = NormalizeColumnIdentifier(col);
+                if (!string.IsNullOrEmpty(norm))
+                {
+                    merged.Add(norm);
+                }
+            }
+        }
+
+        if (secondary is not null)
+        {
+            foreach (string col in secondary)
+            {
+                string norm = NormalizeColumnIdentifier(col);
+                if (!string.IsNullOrEmpty(norm))
+                {
+                    merged.Add(norm);
+                }
+            }
+        }
+
+        return merged.Count > 0 ? merged : null;
     }
 
     private static RowOwnershipResolution ClassifyResolvedStoredTenant(
@@ -784,7 +2200,9 @@ public static class CrossTenantOwnershipResolver
         string? normalizedAttackerTenant,
         string? attackerBaselineStoredTenant,
         string successReason,
-        string resolutionPath)
+        string resolutionPath,
+        RowOwnershipProofSource successProofSource,
+        string? successConfirmationEvidence = null)
     {
         if (string.IsNullOrWhiteSpace(storedTenant))
         {
@@ -794,17 +2212,19 @@ public static class CrossTenantOwnershipResolver
                 OwnerUserId: ownerUserId,
                 Reason: "VictimRowNotTenantOwned",
                 ResolutionPath: $"{resolutionPath}=null",
-                InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
+                InferenceSource: SecurityFlowInferenceSources.EfModelAndSql,
+                ProofSource: RowOwnershipProofSource.None);
         }
 
+        string trimmedStored = storedTenant.Trim();
         string? expectedVictim = !string.IsNullOrWhiteSpace(effectiveOwnerCreatedTenant)
             ? effectiveOwnerCreatedTenant
             : normalizedVictimTenant;
 
-        bool isSystemSentinel = Guid.TryParse(storedTenant, out Guid parsedStoredGuid)
+        bool isSystemSentinel = Guid.TryParse(trimmedStored, out Guid parsedStoredGuid)
             && parsedStoredGuid == Guid.Empty
             && (string.IsNullOrWhiteSpace(expectedVictim)
-                || !string.Equals(expectedVictim, storedTenant, StringComparison.OrdinalIgnoreCase));
+                || !string.Equals(expectedVictim, trimmedStored, StringComparison.OrdinalIgnoreCase));
         if (isSystemSentinel)
         {
             return new RowOwnershipResolution(
@@ -813,43 +2233,80 @@ public static class CrossTenantOwnershipResolver
                 OwnerUserId: ownerUserId,
                 Reason: "VictimRowNotTenantOwned",
                 ResolutionPath: $"{resolutionPath}=SystemSentinel",
-                InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
+                InferenceSource: SecurityFlowInferenceSources.EfModelAndSql,
+                ProofSource: RowOwnershipProofSource.None);
         }
-
-        bool mismatchesOwnerCreatedBaseline = !string.IsNullOrWhiteSpace(effectiveOwnerCreatedTenant)
-            && !string.Equals(storedTenant, effectiveOwnerCreatedTenant, StringComparison.OrdinalIgnoreCase);
-
-        bool mismatchesVictimWhenAttackerBaselineAligned = string.IsNullOrWhiteSpace(effectiveOwnerCreatedTenant)
-            && !string.IsNullOrWhiteSpace(normalizedVictimTenant)
-            && !string.IsNullOrWhiteSpace(attackerBaselineStoredTenant)
-            && !string.Equals(storedTenant, normalizedVictimTenant, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(attackerBaselineStoredTenant, normalizedAttackerTenant, StringComparison.OrdinalIgnoreCase);
 
         bool matchesAttackerInsteadOfVictim = !string.IsNullOrWhiteSpace(normalizedAttackerTenant)
             && !string.IsNullOrWhiteSpace(normalizedVictimTenant)
             && !string.Equals(normalizedAttackerTenant, normalizedVictimTenant, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(storedTenant, normalizedAttackerTenant, StringComparison.OrdinalIgnoreCase);
+            && string.Equals(trimmedStored, normalizedAttackerTenant, StringComparison.OrdinalIgnoreCase);
 
-        if (mismatchesOwnerCreatedBaseline
-            || mismatchesVictimWhenAttackerBaselineAligned
-            || matchesAttackerInsteadOfVictim)
+        if (matchesAttackerInsteadOfVictim)
         {
             return new RowOwnershipResolution(
                 Kind: RowOwnershipKind.Unknown,
                 TenantId: null,
                 OwnerUserId: ownerUserId,
                 Reason: "VictimRowNotTenantOwned",
-                ResolutionPath: $"{resolutionPath}={storedTenant}",
-                InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
+                ResolutionPath: $"{resolutionPath}={trimmedStored}",
+                InferenceSource: SecurityFlowInferenceSources.EfModelAndSql,
+                ProofSource: RowOwnershipProofSource.None);
+        }
+
+        // K2 Req 2: A stored tenant value V that does NOT equal normalizedVictimTenant may ONLY be accepted
+        // as a mapped internal tenant key if:
+        // (a) effectiveOwnerCreatedTenant == V AND attackerBaselineStoredTenant != V, OR
+        // (b) effectiveOwnerCreatedTenant is absent AND attackerBaselineStoredTenant proves a mapped internal
+        //     key space (non-empty, differs from normalizedAttackerTenant, and differs from V).
+        if (!string.IsNullOrWhiteSpace(normalizedVictimTenant)
+            && !string.Equals(trimmedStored, normalizedVictimTenant, StringComparison.OrdinalIgnoreCase))
+        {
+            bool provenMappedByOwnerBaseline = !string.IsNullOrWhiteSpace(effectiveOwnerCreatedTenant)
+                && string.Equals(trimmedStored, effectiveOwnerCreatedTenant, StringComparison.OrdinalIgnoreCase)
+                && (string.IsNullOrWhiteSpace(attackerBaselineStoredTenant)
+                    || !string.Equals(attackerBaselineStoredTenant, trimmedStored, StringComparison.OrdinalIgnoreCase));
+
+            bool provenMappedByAttackerBaseline = string.IsNullOrWhiteSpace(effectiveOwnerCreatedTenant)
+                && !string.IsNullOrWhiteSpace(attackerBaselineStoredTenant)
+                && !string.IsNullOrWhiteSpace(normalizedAttackerTenant)
+                && !string.Equals(attackerBaselineStoredTenant, normalizedAttackerTenant, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(attackerBaselineStoredTenant, trimmedStored, StringComparison.OrdinalIgnoreCase);
+
+            if (!provenMappedByOwnerBaseline && !provenMappedByAttackerBaseline)
+            {
+                return new RowOwnershipResolution(
+                    Kind: RowOwnershipKind.Unknown,
+                    TenantId: null,
+                    OwnerUserId: ownerUserId,
+                    Reason: "VictimRowNotTenantOwned",
+                    ResolutionPath: $"{resolutionPath}={trimmedStored}",
+                    InferenceSource: SecurityFlowInferenceSources.EfModelAndSql,
+                    ProofSource: RowOwnershipProofSource.None);
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(effectiveOwnerCreatedTenant)
+            && !string.Equals(trimmedStored, effectiveOwnerCreatedTenant, StringComparison.OrdinalIgnoreCase))
+        {
+            return new RowOwnershipResolution(
+                Kind: RowOwnershipKind.Unknown,
+                TenantId: null,
+                OwnerUserId: ownerUserId,
+                Reason: "VictimRowNotTenantOwned",
+                ResolutionPath: $"{resolutionPath}={trimmedStored}",
+                InferenceSource: SecurityFlowInferenceSources.EfModelAndSql,
+                ProofSource: RowOwnershipProofSource.None);
         }
 
         return new RowOwnershipResolution(
             Kind: RowOwnershipKind.Tenant,
-            TenantId: storedTenant,
+            TenantId: trimmedStored,
             OwnerUserId: ownerUserId,
             Reason: successReason,
             ResolutionPath: resolutionPath,
-            InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
+            InferenceSource: SecurityFlowInferenceSources.EfModelAndSql,
+            ProofSource: successProofSource,
+            ConfirmationEvidence: successConfirmationEvidence);
     }
 
     private static string? ResolveTenantColumnNameFromValues(
@@ -857,7 +2314,8 @@ public static class CrossTenantOwnershipResolver
         string? keyValue,
         string? snapshotPkColumnName,
         string? expectedTenantValue,
-        string? excludedUserValue)
+        string? excludedUserValue,
+        HashSet<string>? excludedColumns)
     {
         string? normalizedTenant = string.IsNullOrWhiteSpace(expectedTenantValue) ? null : expectedTenantValue.Trim();
         string? normalizedUser = string.IsNullOrWhiteSpace(excludedUserValue) ? null : excludedUserValue.Trim();
@@ -866,7 +2324,7 @@ public static class CrossTenantOwnershipResolver
         if (!string.IsNullOrWhiteSpace(normalizedTenant))
         {
             string? dataMatchedColumn = null;
-            foreach ((string colName, string? colVal) in columnValues)
+            foreach ((string colName, string? colVal) in columnValues.OrderBy(static kvp => kvp.Key, StringComparer.Ordinal))
             {
                 if (string.IsNullOrWhiteSpace(colVal) || IsAuditActorColumnName(colName))
                 {
@@ -891,6 +2349,11 @@ public static class CrossTenantOwnershipResolver
                 }
 
                 bool isTenantNamedColumn = IsTenantColumnNameHint(colName);
+                if (!isTenantNamedColumn && excludedColumns is not null && excludedColumns.Contains(normalizedCol))
+                {
+                    continue;
+                }
+
                 if (!string.IsNullOrWhiteSpace(normalizedUser)
                     && string.Equals(trimmedVal, normalizedUser, StringComparison.OrdinalIgnoreCase)
                     && !isTenantNamedColumn)
@@ -912,7 +2375,7 @@ public static class CrossTenantOwnershipResolver
             }
         }
 
-        foreach ((string colName, _) in columnValues)
+        foreach ((string colName, _) in columnValues.OrderBy(static kvp => kvp.Key, StringComparer.Ordinal))
         {
             if (IsTenantColumnNameHint(colName))
             {

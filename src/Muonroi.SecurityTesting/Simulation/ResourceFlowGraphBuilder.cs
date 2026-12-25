@@ -318,9 +318,13 @@ public sealed class ResourceValuePool(ILogger? logger = null)
                 return null;
             }
 
+            // Record candidates from lowest to highest priority so the primary entity identifier
+            // (candidates[0], e.g. "id") is always the most recent entry returned by GetLatestOwnedId / GetLatestId,
+            // while secondary keys (e.g. "orgKey", "tenantCode") remain queryable by explicit propertyName.
             HashSet<string> recordedPairs = new(StringComparer.OrdinalIgnoreCase);
-            foreach ((string propName, string val, int _) in candidates)
+            for (int i = candidates.Count - 1; i >= 0; i--)
             {
+                (string propName, string val, int _) = candidates[i];
                 string pairKey = $"{propName}={val}";
                 if (recordedPairs.Add(pairKey))
                 {

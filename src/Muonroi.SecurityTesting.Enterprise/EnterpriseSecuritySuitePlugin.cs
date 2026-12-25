@@ -472,7 +472,8 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
 
                         bool hasTenantProp = CrossTenantOwnershipResolver.EntityHasDirectOrRequiredStructuralTenantPath(
                             entityType,
-                            isRelational);
+                            isRelational)
+                            || EntityHasCandidateIncomingTenantLinkTable(db.Model, entityType, isRelational);
                         if (score > bestScore || (score == bestScore && hasTenantProp))
                         {
                             bestScore = score;
@@ -495,6 +496,271 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         }
 
         return bestScore > 0 && !bestHasTenantColumn;
+    }
+
+    private static readonly HashSet<string> SharedCatalogLinkMetadataPropertyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "createdat",
+        "createddate",
+        "createdon",
+        "creationtime",
+        "creationtimets",
+        "updatedat",
+        "updateddate",
+        "updatedon",
+        "lastmodificationtime",
+        "lastmodificationtimets",
+        "lastmodifiedat",
+        "lastmodifieddate",
+        "modifiedat",
+        "modifieddate",
+        "modifiedon",
+        "rowversion",
+        "concurrencystamp",
+        "isactive",
+        "active",
+        "status",
+        "isdeleted",
+        "deleted",
+        "isarchived",
+        "deletedat",
+        "deleteddate",
+        "deletedon",
+        "deletedutc",
+        "deletiontime",
+        "deletiontimets"
+    };
+
+    private static bool EntityHasCandidateIncomingTenantLinkTable(IModel model, IEntityType targetEntityType, bool isRelational)
+    {
+        IKey? targetPk = targetEntityType.FindPrimaryKey();
+        if (targetPk is null || targetPk.Properties.Count != 1)
+        {
+            return false;
+        }
+
+        IProperty targetPkProp = targetPk.Properties[0];
+        Type targetPkUnwrapped = Nullable.GetUnderlyingType(targetPkProp.ClrType) ?? targetPkProp.ClrType;
+        string? targetTable = isRelational ? targetEntityType.GetTableName() : null;
+
+        foreach (IEntityType candidate in model.GetEntityTypes())
+        {
+            if (candidate == targetEntityType)
+            {
+                continue;
+            }
+
+            string? candidateTable = isRelational ? candidate.GetTableName() : null;
+            if (!string.IsNullOrWhiteSpace(targetTable)
+                && !string.IsNullOrWhiteSpace(candidateTable)
+                && string.Equals(targetTable, candidateTable, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            IKey? candidatePk = candidate.FindPrimaryKey();
+            HashSet<IProperty> singleSurrogatePk = [];
+            if (candidatePk is not null && candidatePk.Properties.Count == 1)
+            {
+                singleSurrogatePk.Add(candidatePk.Properties[0]);
+            }
+
+            List<IProperty> domainProps = [];
+            foreach (IProperty prop in candidate.GetProperties())
+            {
+                if (singleSurrogatePk.Contains(prop)
+                    || prop.IsConcurrencyToken
+                    || CrossTenantOwnershipResolver.IsAuditActorColumnName(prop.Name))
+                {
+                    continue;
+                }
+
+                string normalized = CrossTenantOwnershipResolver.NormalizeColumnIdentifier(prop.Name);
+                if (SharedCatalogLinkMetadataPropertyNames.Contains(normalized))
+                {
+                    continue;
+                }
+
+                domainProps.Add(prop);
+            }
+
+            if (domainProps.Count < 2 || domainProps.Count > 4)
+            {
+                continue;
+            }
+
+            HashSet<IProperty> explicitFkPropsToTarget = [];
+            foreach (IForeignKey fk in candidate.GetForeignKeys())
+            {
+                if (fk.PrincipalEntityType == targetEntityType && fk.Properties.Count == 1)
+                {
+                    explicitFkPropsToTarget.Add(fk.Properties[0]);
+                }
+            }
+
+            foreach (IProperty refProp in domainProps)
+            {
+                Type refUnwrapped = Nullable.GetUnderlyingType(refProp.ClrType) ?? refProp.ClrType;
+                if (refUnwrapped != targetPkUnwrapped)
+                {
+                    continue;
+                }
+
+                bool matchesTargetEntity = explicitFkPropsToTarget.Contains(refProp)
+                    || DoesLinkReferencePropertyMatchTargetEntity(refProp.Name, targetEntityType, targetTable);
+                if (!matchesTargetEntity)
+                {
+                    continue;
+                }
+
+                foreach (IProperty tenantProp in domainProps)
+                {
+                    if (ReferenceEquals(refProp, tenantProp))
+                    {
+                        continue;
+                    }
+
+                    Type tenantUnwrapped = Nullable.GetUnderlyingType(tenantProp.ClrType) ?? tenantProp.ClrType;
+                    bool isEligibleTenantType = tenantUnwrapped == typeof(string)
+                        || tenantUnwrapped == typeof(Guid)
+                        || tenantUnwrapped == typeof(int)
+                        || tenantUnwrapped == typeof(long);
+                    if (!isEligibleTenantType)
+                    {
+                        continue;
+                    }
+
+                    if (CrossTenantOwnershipResolver.IsTenantColumnNameHint(tenantProp.Name)
+                        || explicitFkPropsToTarget.Contains(refProp))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool DoesLinkReferencePropertyMatchTargetEntity(
+        string refPropertyName,
+        IEntityType targetEntityType,
+        string? targetTable)
+    {
+        string normalizedRef = CrossTenantOwnershipResolver.NormalizeColumnIdentifier(refPropertyName);
+        if (string.IsNullOrWhiteSpace(normalizedRef))
+        {
+            return false;
+        }
+
+        string refStem = normalizedRef;
+        if (refStem.EndsWith("id", StringComparison.OrdinalIgnoreCase) && refStem.Length > 2)
+        {
+            refStem = refStem[..^2];
+        }
+        else if (refStem.EndsWith("key", StringComparison.OrdinalIgnoreCase) && refStem.Length > 3)
+        {
+            refStem = refStem[..^3];
+        }
+
+        if (refStem.Length < 2)
+        {
+            return false;
+        }
+
+        string singularRefStem = SingularizeLinkToken(refStem);
+        HashSet<string> targetTokens = CollectTargetEntityNameTokens(targetEntityType.ClrType.Name, targetTable);
+        return targetTokens.Contains(refStem) || targetTokens.Contains(singularRefStem);
+    }
+
+    private static HashSet<string> CollectTargetEntityNameTokens(string clrTypeName, string? tableName)
+    {
+        HashSet<string> tokens = new(StringComparer.OrdinalIgnoreCase);
+
+        void AddIdentifier(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return;
+            }
+
+            string normalized = CrossTenantOwnershipResolver.NormalizeColumnIdentifier(raw);
+            if (!string.IsNullOrWhiteSpace(normalized))
+            {
+                tokens.Add(normalized);
+                tokens.Add(SingularizeLinkToken(normalized));
+            }
+
+            foreach (string part in SplitCamelOrDelimitedTokens(raw))
+            {
+                if (part.Length >= 2)
+                {
+                    tokens.Add(part);
+                    tokens.Add(SingularizeLinkToken(part));
+                }
+            }
+        }
+
+        AddIdentifier(clrTypeName);
+        AddIdentifier(tableName);
+        return tokens;
+    }
+
+    private static List<string> SplitCamelOrDelimitedTokens(string raw)
+    {
+        List<string> parts = [];
+        StringBuilder current = new();
+        for (int i = 0; i < raw.Length; i++)
+        {
+            char ch = raw[i];
+            if (!char.IsLetterOrDigit(ch))
+            {
+                if (current.Length > 0)
+                {
+                    parts.Add(current.ToString());
+                    current.Clear();
+                }
+
+                continue;
+            }
+
+            if (current.Length > 0 && char.IsUpper(ch) && char.IsLower(raw[i - 1]))
+            {
+                parts.Add(current.ToString());
+                current.Clear();
+            }
+
+            current.Append(ch);
+        }
+
+        if (current.Length > 0)
+        {
+            parts.Add(current.ToString());
+        }
+
+        return parts;
+    }
+
+    private static string SingularizeLinkToken(string token)
+    {
+        if (token.Length <= 3)
+        {
+            return token;
+        }
+
+        if (token.EndsWith("ies", StringComparison.OrdinalIgnoreCase) && token.Length > 4)
+        {
+            return token[..^3] + "y";
+        }
+
+        if (token.EndsWith("s", StringComparison.OrdinalIgnoreCase)
+            && !token.EndsWith("ss", StringComparison.OrdinalIgnoreCase)
+            && !token.EndsWith("us", StringComparison.OrdinalIgnoreCase))
+        {
+            return token[..^1];
+        }
+
+        return token;
     }
 
     internal static List<MSecurityFinding> ConsolidateSharedCatalogFindings(

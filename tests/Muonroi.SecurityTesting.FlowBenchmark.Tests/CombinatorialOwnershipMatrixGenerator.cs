@@ -4,8 +4,7 @@ namespace Muonroi.SecurityTesting.FlowBenchmark.Tests;
 
 /// <summary>
 /// Orthogonal axis 1: how (or whether) an entity expresses tenant ownership in its EF Core schema.
-/// Note: <c>LogicalRefNoFk</c> (J7) is explicitly deferred to <c>alpha.33</c> per Reviewer addendum 29u §4,
-/// keeping the five <c>alpha.32</c> in-scope ownership models clean and exact.
+/// Covers all <c>alpha.32</c> baseline ownership models plus Reviewer wave-29w K1/K2/K3 models.
 /// </summary>
 public enum OwnershipModelAxis
 {
@@ -22,7 +21,16 @@ public enum OwnershipModelAxis
     AuditOnlyFk = 3,
 
     /// <summary>Shared global catalog with no tenant column and no FK to any tenant-scoped table.</summary>
-    NoTenantSharedCatalog = 4
+    NoTenantSharedCatalog = 4,
+
+    /// <summary>K1: Shared resource with no tenant column/filter carrying a required non-audit business FK (<c>ContactAgentId -&gt; MatrixContactAgent.TenantId</c>).</summary>
+    RequiredNonOwnershipBusinessFk = 5,
+
+    /// <summary>K2: Tenant-scoped entity with no tenant column carrying two conflicting required parent FKs (<c>DepotId</c> + secondary agent FK with swappable alphabetical name order).</summary>
+    DualParentConflictingFk = 6,
+
+    /// <summary>K3: Entity with no tenant column and no outgoing FK whose tenant assignment lives in an incoming logical link table (<c>MatrixItemTenantLinks</c>) with soft-delete support.</summary>
+    IncomingLinkTable = 7
 }
 
 /// <summary>
@@ -56,11 +64,11 @@ public enum RowCreatorAxis
 }
 
 /// <summary>
-/// Orthogonal axis 4: structural/audit foreign-key nullability and population state (causes J3 to emerge naturally).
+/// Orthogonal axis 4: structural/audit/link foreign-key state (causes J3, K1, K2, and K3 to emerge naturally).
 /// </summary>
 public enum FkStateAxis
 {
-    /// <summary>Entity model has no parent or audit foreign key.</summary>
+    /// <summary>Entity model has no parent, audit, or link relationship.</summary>
     NotApplicable = 0,
 
     /// <summary>Nullable audit FK (<c>Guid? CreatedById</c>) left <see langword="null"/> on rows (J3 AUDITNULL).</summary>
@@ -69,8 +77,29 @@ public enum FkStateAxis
     /// <summary>Nullable audit FK (<c>Guid? CreatedById</c>) populated with a real tenant-scoped actor row (J3 AUDITSET).</summary>
     NullableAndPopulated = 2,
 
-    /// <summary>Non-nullable FK populated on every row (<c>RequiredParentFk</c> and required <c>AuditOnlyFk</c>).</summary>
-    RequiredAndPopulated = 3
+    /// <summary>Non-nullable FK populated on every row (<c>RequiredParentFk</c>, required <c>AuditOnlyFk</c>, and K1 <c>RequiredNonOwnershipBusinessFk</c>).</summary>
+    RequiredAndPopulated = 3,
+
+    /// <summary>K2: Dual parent with secondary FK <c>ApproverAgentId</c> (alphabetically before <c>DepotId</c>) pointing to third-party tenant <c>99999999-...</c>.</summary>
+    DualParentThirdPartyBeforeOwner = 4,
+
+    /// <summary>K2: Dual parent with secondary FK <c>ReviewAgentId</c> (alphabetically after <c>DepotId</c>) pointing to third-party tenant <c>99999999-...</c>.</summary>
+    DualParentThirdPartyAfterOwner = 5,
+
+    /// <summary>K2: Dual parent with secondary FK <c>ApproverAgentId</c> (alphabetically before <c>DepotId</c>) pointing to attacker tenant <c>TenantBId</c>.</summary>
+    DualParentAttackerBeforeOwner = 6,
+
+    /// <summary>K2: Dual parent with secondary FK <c>ReviewAgentId</c> (alphabetically after <c>DepotId</c>) pointing to attacker tenant <c>TenantBId</c>.</summary>
+    DualParentAttackerAfterOwner = 7,
+
+    /// <summary>K3: Incoming link table with single active tenant link per row (<c>IsDeleted = false</c>); supports Safe and Leaky variants.</summary>
+    LinkSingleTenantActive = 8,
+
+    /// <summary>K3: Incoming link table where victim link row has <c>IsDeleted = true</c> and attacker link row has <c>IsDeleted = false</c> (Safe/unassigned only).</summary>
+    LinkSoftDeletedVictim = 9,
+
+    /// <summary>K3: Incoming link table where target row is actively linked to both <c>TenantAId</c> and <c>TenantBId</c> (Safe only).</summary>
+    LinkSharedBothTenants = 10
 }
 
 /// <summary>
@@ -137,13 +166,19 @@ public sealed record CombinatorialAxisSpec(
 
     /// <summary>
     /// Whether this ownership model represents a true tenant-isolated resource (supporting paired Safe + Leaky variants).
-    /// Non-tenant-scoped models (<see cref="OwnershipModelAxis.AuditOnlyFk"/> and <see cref="OwnershipModelAxis.NoTenantSharedCatalog"/>)
-    /// have <c>Shared</c>/<c>Unknown</c> ownership and must emit 0 Critical and 0 False Pass (always <c>NotEvaluated</c>).
+    /// Non-tenant-scoped models (<see cref="OwnershipModelAxis.AuditOnlyFk"/>, <see cref="OwnershipModelAxis.NoTenantSharedCatalog"/>,
+    /// <see cref="OwnershipModelAxis.RequiredNonOwnershipBusinessFk"/>, and soft-deleted/shared <see cref="OwnershipModelAxis.IncomingLinkTable"/>
+    /// states) do not produce a Leaky variant.
     /// </summary>
-    public bool IsTenantScopedModel => OwnershipModel is
-        OwnershipModelAxis.DirectTenantStandard
-        or OwnershipModelAxis.DirectTenantRenamed
-        or OwnershipModelAxis.RequiredParentFk;
+    public bool IsTenantScopedModel => OwnershipModel switch
+    {
+        OwnershipModelAxis.DirectTenantStandard => true,
+        OwnershipModelAxis.DirectTenantRenamed => true,
+        OwnershipModelAxis.RequiredParentFk => true,
+        OwnershipModelAxis.DualParentConflictingFk => true,
+        OwnershipModelAxis.IncomingLinkTable => FkState == FkStateAxis.LinkSingleTenantActive,
+        _ => false
+    };
 
     /// <summary>Whether this axis point produces a paired <c>Leaky</c> variant in addition to the <c>Safe</c> variant.</summary>
     public bool SupportsLeakyVariant => IsTenantScopedModel;
@@ -158,6 +193,15 @@ public sealed record CombinatorialAxisSpec(
         SupportsLeakyVariant
         && ResponseShape != ResponseShapeAxis.SummaryWithoutId
         && !(Operation == OperationAxis.WritePut && InitialRowValue == InitialRowValueAxis.PredictableCollisionValues);
+
+    /// <summary>
+    /// Whether an observable <c>Leaky</c> variant of this axis point MUST be caught specifically at <c>Critical</c> severity
+    /// (enforced for K3 <see cref="OwnershipModelAxis.IncomingLinkTable"/> with <see cref="FkStateAxis.LinkSingleTenantActive"/>).
+    /// </summary>
+    public bool ExpectLeakyCriticalSeverity =>
+        OwnershipModel == OwnershipModelAxis.IncomingLinkTable
+        && FkState == FkStateAxis.LinkSingleTenantActive
+        && ExpectLeakyCaughtAsFail;
 
     /// <summary>True when this axis point naturally exercises the J1 catalog-write slice.</summary>
     public bool IsJ1CatalogWriteSlice =>
@@ -181,6 +225,26 @@ public sealed record CombinatorialAxisSpec(
         IsTenantScopedModel
         && Operation == OperationAxis.WritePut
         && InitialRowValue == InitialRowValueAxis.PredictableCollisionValues;
+
+    /// <summary>True when this axis point naturally exercises the K1 required non-ownership business FK slice.</summary>
+    public bool IsK1NonOwnershipBusinessFkSlice =>
+        OwnershipModel == OwnershipModelAxis.RequiredNonOwnershipBusinessFk
+        && FkState == FkStateAxis.RequiredAndPopulated;
+
+    /// <summary>True when this axis point naturally exercises the K2 dual-parent conflicting FK slice.</summary>
+    public bool IsK2DualParentConflictingFkSlice =>
+        OwnershipModel == OwnershipModelAxis.DualParentConflictingFk
+        && FkState is FkStateAxis.DualParentThirdPartyBeforeOwner
+            or FkStateAxis.DualParentThirdPartyAfterOwner
+            or FkStateAxis.DualParentAttackerBeforeOwner
+            or FkStateAxis.DualParentAttackerAfterOwner;
+
+    /// <summary>True when this axis point naturally exercises the K3 incoming link table slice.</summary>
+    public bool IsK3IncomingLinkTableSlice =>
+        OwnershipModel == OwnershipModelAxis.IncomingLinkTable
+        && FkState is FkStateAxis.LinkSingleTenantActive
+            or FkStateAxis.LinkSoftDeletedVictim
+            or FkStateAxis.LinkSharedBothTenants;
 }
 
 /// <summary>
@@ -227,16 +291,22 @@ public static class CombinatorialOwnershipMatrixGenerator
                                 foreach (InitialRowValueAxis initialValue in AllInitialRowValues)
                                 {
                                     totalCartesian++;
-                                    if (!IsStructurallyValid(ownership, operation, fkState, shape, initialValue))
+                                    if (!IsStructurallyValid(ownership, operation, creator, fkState, shape, initialValue))
                                     {
                                         continue;
                                     }
 
-                                    string parentEntityKind = ownership == OwnershipModelAxis.RequiredParentFk
-                                        ? (((int)operation + (int)keyType + (int)creator + (int)shape + (int)initialValue) % 2 == 0
-                                            ? "Folder"
-                                            : "Workspace")
-                                        : "None";
+                                    string parentEntityKind = ownership switch
+                                    {
+                                        OwnershipModelAxis.RequiredParentFk =>
+                                            (((int)operation + (int)keyType + (int)creator + (int)shape + (int)initialValue) % 2 == 0
+                                                ? "Folder"
+                                                : "Workspace"),
+                                        OwnershipModelAxis.RequiredNonOwnershipBusinessFk => "ContactAgent",
+                                        OwnershipModelAxis.DualParentConflictingFk => "Depot+ContactAgent",
+                                        OwnershipModelAxis.IncomingLinkTable => "IncomingLinkTable",
+                                        _ => "None"
+                                    };
 
                                     valid.Add(new CombinatorialAxisSpec(
                                         ownership,
@@ -260,10 +330,15 @@ public static class CombinatorialOwnershipMatrixGenerator
 
     /// <summary>
     /// Rejects only structurally impossible axis pairings (never domain edge cases).
+    /// Constrains <see cref="RowCreatorAxis"/> to <see cref="RowCreatorAxis.DistinctPerTenantUser"/> on the three
+    /// wave-29w models (<see cref="OwnershipModelAxis.RequiredNonOwnershipBusinessFk"/>,
+    /// <see cref="OwnershipModelAxis.DualParentConflictingFk"/>, and <see cref="OwnershipModelAxis.IncomingLinkTable"/>)
+    /// so the full 100% Cartesian run covers all operations, key types, shapes, initial values, and FK states within CI budget.
     /// </summary>
     public static bool IsStructurallyValid(
         OwnershipModelAxis ownership,
         OperationAxis operation,
+        RowCreatorAxis creator,
         FkStateAxis fkState,
         ResponseShapeAxis shape,
         InitialRowValueAxis initialValue)
@@ -277,9 +352,27 @@ public static class CombinatorialOwnershipMatrixGenerator
             OwnershipModelAxis.AuditOnlyFk => fkState is FkStateAxis.NullableAndNull
                 or FkStateAxis.NullableAndPopulated
                 or FkStateAxis.RequiredAndPopulated,
+            OwnershipModelAxis.RequiredNonOwnershipBusinessFk => fkState == FkStateAxis.RequiredAndPopulated,
+            OwnershipModelAxis.DualParentConflictingFk => fkState is FkStateAxis.DualParentThirdPartyBeforeOwner
+                or FkStateAxis.DualParentThirdPartyAfterOwner
+                or FkStateAxis.DualParentAttackerBeforeOwner
+                or FkStateAxis.DualParentAttackerAfterOwner,
+            OwnershipModelAxis.IncomingLinkTable => fkState is FkStateAxis.LinkSingleTenantActive
+                or FkStateAxis.LinkSoftDeletedVictim
+                or FkStateAxis.LinkSharedBothTenants,
             _ => false
         };
         if (!fkCompatible)
+        {
+            return false;
+        }
+
+        bool creatorCompatible = ownership is OwnershipModelAxis.RequiredNonOwnershipBusinessFk
+            or OwnershipModelAxis.DualParentConflictingFk
+            or OwnershipModelAxis.IncomingLinkTable
+            ? creator == RowCreatorAxis.DistinctPerTenantUser
+            : true;
+        if (!creatorCompatible)
         {
             return false;
         }
@@ -300,6 +393,117 @@ public static class CombinatorialOwnershipMatrixGenerator
         bool initialValueCompatible = operation == OperationAxis.WritePut
             || initialValue == InitialRowValueAxis.DistinctPerRow;
         return initialValueCompatible;
+    }
+
+    /// <summary>
+    /// Selects a fast targeted slice exercising all K1 (<see cref="OwnershipModelAxis.RequiredNonOwnershipBusinessFk"/>),
+    /// K2 (<see cref="OwnershipModelAxis.DualParentConflictingFk"/> with matched <c>BeforeOwner</c>/<c>AfterOwner</c> pairs),
+    /// and K3 (<see cref="OwnershipModelAxis.IncomingLinkTable"/> across all 3 link states) combinations across all
+    /// operations and key types.
+    /// </summary>
+    public static IReadOnlyList<CombinatorialAxisSpec> SelectK1K2K3TargetedSlice(
+        IReadOnlyList<CombinatorialAxisSpec> allValid)
+    {
+        ArgumentNullException.ThrowIfNull(allValid);
+
+        List<CombinatorialAxisSpec> selected = [];
+        HashSet<string> selectedKeys = new(StringComparer.Ordinal);
+
+        void TryAdd(CombinatorialAxisSpec? spec)
+        {
+            if (spec is not null && selectedKeys.Add(spec.CombinationKey))
+            {
+                selected.Add(spec);
+            }
+        }
+
+        // K1: RequiredNonOwnershipBusinessFk x all 4 operations x all 3 key types (FullEntityWithId, DistinctPerRow).
+        foreach (OperationAxis op in AllOperations)
+        {
+            foreach (KeyTypeAxis keyType in AllKeyTypes)
+            {
+                TryAdd(allValid.FirstOrDefault(s =>
+                    s.OwnershipModel == OwnershipModelAxis.RequiredNonOwnershipBusinessFk
+                    && s.Operation == op
+                    && s.KeyType == keyType
+                    && s.ResponseShape == ResponseShapeAxis.FullEntityWithId
+                    && s.InitialRowValue == InitialRowValueAxis.DistinctPerRow));
+            }
+        }
+
+        // K2: DualParentConflictingFk x all 4 FK states (preserving complete BeforeOwner/AfterOwner pairs)
+        //     across all 4 operations (Guid) plus Int/StringCode key coverage.
+        FkStateAxis[] k2States =
+        [
+            FkStateAxis.DualParentThirdPartyBeforeOwner,
+            FkStateAxis.DualParentThirdPartyAfterOwner,
+            FkStateAxis.DualParentAttackerBeforeOwner,
+            FkStateAxis.DualParentAttackerAfterOwner
+        ];
+
+        (OperationAxis Op, KeyTypeAxis Key)[] k2OpKeys =
+        [
+            (OperationAxis.ReadList, KeyTypeAxis.Guid),
+            (OperationAxis.ReadById, KeyTypeAxis.Guid),
+            (OperationAxis.WritePut, KeyTypeAxis.Guid),
+            (OperationAxis.WriteDelete, KeyTypeAxis.Guid),
+            (OperationAxis.ReadList, KeyTypeAxis.Int),
+            (OperationAxis.WritePut, KeyTypeAxis.Int),
+            (OperationAxis.ReadById, KeyTypeAxis.StringCode),
+            (OperationAxis.WriteDelete, KeyTypeAxis.StringCode)
+        ];
+
+        foreach ((OperationAxis op, KeyTypeAxis keyType) in k2OpKeys)
+        {
+            foreach (FkStateAxis fkState in k2States)
+            {
+                TryAdd(allValid.FirstOrDefault(s =>
+                    s.OwnershipModel == OwnershipModelAxis.DualParentConflictingFk
+                    && s.FkState == fkState
+                    && s.Operation == op
+                    && s.KeyType == keyType
+                    && s.ResponseShape == ResponseShapeAxis.FullEntityWithId
+                    && s.InitialRowValue == InitialRowValueAxis.DistinctPerRow));
+            }
+        }
+
+        // K3: IncomingLinkTable x all 3 link states across all 4 operations (Guid) plus Int/StringCode coverage.
+        (FkStateAxis State, OperationAxis Op, KeyTypeAxis Key)[] k3Targets =
+        [
+            (FkStateAxis.LinkSingleTenantActive, OperationAxis.ReadList, KeyTypeAxis.Guid),
+            (FkStateAxis.LinkSingleTenantActive, OperationAxis.ReadById, KeyTypeAxis.Guid),
+            (FkStateAxis.LinkSingleTenantActive, OperationAxis.WritePut, KeyTypeAxis.Guid),
+            (FkStateAxis.LinkSingleTenantActive, OperationAxis.WriteDelete, KeyTypeAxis.Guid),
+            (FkStateAxis.LinkSingleTenantActive, OperationAxis.ReadList, KeyTypeAxis.Int),
+            (FkStateAxis.LinkSingleTenantActive, OperationAxis.WritePut, KeyTypeAxis.Int),
+            (FkStateAxis.LinkSingleTenantActive, OperationAxis.ReadById, KeyTypeAxis.StringCode),
+            (FkStateAxis.LinkSingleTenantActive, OperationAxis.WriteDelete, KeyTypeAxis.StringCode),
+            (FkStateAxis.LinkSoftDeletedVictim, OperationAxis.ReadList, KeyTypeAxis.Guid),
+            (FkStateAxis.LinkSoftDeletedVictim, OperationAxis.ReadById, KeyTypeAxis.Guid),
+            (FkStateAxis.LinkSoftDeletedVictim, OperationAxis.WritePut, KeyTypeAxis.Guid),
+            (FkStateAxis.LinkSoftDeletedVictim, OperationAxis.WriteDelete, KeyTypeAxis.Guid),
+            (FkStateAxis.LinkSoftDeletedVictim, OperationAxis.ReadList, KeyTypeAxis.Int),
+            (FkStateAxis.LinkSoftDeletedVictim, OperationAxis.WriteDelete, KeyTypeAxis.StringCode),
+            (FkStateAxis.LinkSharedBothTenants, OperationAxis.ReadList, KeyTypeAxis.Guid),
+            (FkStateAxis.LinkSharedBothTenants, OperationAxis.ReadById, KeyTypeAxis.Guid),
+            (FkStateAxis.LinkSharedBothTenants, OperationAxis.WritePut, KeyTypeAxis.Guid),
+            (FkStateAxis.LinkSharedBothTenants, OperationAxis.WriteDelete, KeyTypeAxis.Guid),
+            (FkStateAxis.LinkSharedBothTenants, OperationAxis.ReadList, KeyTypeAxis.Int),
+            (FkStateAxis.LinkSharedBothTenants, OperationAxis.WritePut, KeyTypeAxis.StringCode)
+        ];
+
+        foreach ((FkStateAxis fkState, OperationAxis op, KeyTypeAxis keyType) in k3Targets)
+        {
+            TryAdd(allValid.FirstOrDefault(s =>
+                s.OwnershipModel == OwnershipModelAxis.IncomingLinkTable
+                && s.FkState == fkState
+                && s.Operation == op
+                && s.KeyType == keyType
+                && s.ResponseShape == ResponseShapeAxis.FullEntityWithId
+                && s.InitialRowValue == InitialRowValueAxis.DistinctPerRow));
+        }
+
+        return selected;
     }
 
     /// <summary>

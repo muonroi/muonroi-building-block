@@ -46,8 +46,7 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
         space.ValidCombinations.Should().NotBeEmpty();
         space.ValidCombinations.Select(static s => s.CombinationKey).Should().OnlyHaveUniqueItems();
 
-        IReadOnlyList<CombinatorialAxisSpec> covered =
-            CombinatorialOwnershipMatrixGenerator.SelectStratifiedCoverageSlice(space.ValidCombinations, DefaultStratifiedSeed);
+        IReadOnlyList<CombinatorialAxisSpec> covered = space.ValidCombinations;
 
         // Verify natural emergence of all required slices from the Cartesian product (no manual mode list).
         covered.Should().Contain(static s => s.IsJ1CatalogWriteSlice, "J1 (NoTenantSharedCatalog x WritePut/WriteDelete) must emerge from the axis product");
@@ -59,19 +58,19 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
         covered.Should().Contain(static s => s.OwnershipModel == OwnershipModelAxis.DirectTenantRenamed, "Renamed tenant column (SiteCode) must emerge from the axis product");
         covered.Should().Contain(static s => s.OwnershipModel == OwnershipModelAxis.RequiredParentFk && s.ParentEntityKind == "Folder");
         covered.Should().Contain(static s => s.OwnershipModel == OwnershipModelAxis.RequiredParentFk && s.ParentEntityKind == "Workspace");
+        covered.Should().Contain(static s => s.IsK1NonOwnershipBusinessFkSlice, "K1 (RequiredNonOwnershipBusinessFk) must emerge from the axis product");
+        covered.Should().Contain(static s => s.OwnershipModel == OwnershipModelAxis.DualParentConflictingFk && s.FkState == FkStateAxis.DualParentThirdPartyBeforeOwner, "K2 ThirdPartyBeforeOwner must emerge from the axis product");
+        covered.Should().Contain(static s => s.OwnershipModel == OwnershipModelAxis.DualParentConflictingFk && s.FkState == FkStateAxis.DualParentThirdPartyAfterOwner, "K2 ThirdPartyAfterOwner must emerge from the axis product");
+        covered.Should().Contain(static s => s.OwnershipModel == OwnershipModelAxis.DualParentConflictingFk && s.FkState == FkStateAxis.DualParentAttackerBeforeOwner, "K2 AttackerBeforeOwner must emerge from the axis product");
+        covered.Should().Contain(static s => s.OwnershipModel == OwnershipModelAxis.DualParentConflictingFk && s.FkState == FkStateAxis.DualParentAttackerAfterOwner, "K2 AttackerAfterOwner must emerge from the axis product");
+        covered.Should().Contain(static s => s.OwnershipModel == OwnershipModelAxis.IncomingLinkTable && s.FkState == FkStateAxis.LinkSingleTenantActive, "K3 LinkSingleTenantActive must emerge from the axis product");
+        covered.Should().Contain(static s => s.OwnershipModel == OwnershipModelAxis.IncomingLinkTable && s.FkState == FkStateAxis.LinkSoftDeletedVictim, "K3 LinkSoftDeletedVictim must emerge from the axis product");
+        covered.Should().Contain(static s => s.OwnershipModel == OwnershipModelAxis.IncomingLinkTable && s.FkState == FkStateAxis.LinkSharedBothTenants, "K3 LinkSharedBothTenants must emerge from the axis product");
 
-        // Verify 100% coverage of every valid (OwnershipModel, Operation, FkState) triple in the Cartesian space.
-        var allCoreTriples = space.ValidCombinations
-            .Select(static s => (s.OwnershipModel, s.Operation, s.FkState))
-            .Distinct()
-            .ToHashSet();
-        var coveredCoreTriples = covered
-            .Select(static s => (s.OwnershipModel, s.Operation, s.FkState))
-            .Distinct()
-            .ToHashSet();
-        coveredCoreTriples.Should().BeEquivalentTo(
-            allCoreTriples,
-            "stratified matrix coverage must exercise 100% of valid (OwnershipModel, Operation, FkState) slices");
+        // Verify 100% coverage of every valid combination and every (OwnershipModel, Operation, FkState) triple in the Cartesian space.
+        covered.Count.Should().Be(
+            space.ValidCombinations.Count,
+            "K4 primary matrix gate must execute 100% of all valid Cartesian combinations");
 
         MatrixRunAccumulator acc = new();
 
@@ -93,6 +92,7 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
             }
         }
 
+        VerifyDualParentOrderIndependence(acc);
         sw.Stop();
 
         double coverageRatio = space.ValidCombinations.Count > 0
@@ -105,12 +105,72 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
         EmitCoverageSummary(space, covered, acc, coverageRatio, leakyCatchRate, sw.Elapsed.TotalSeconds);
         WriteOptionalJsonSummary(space, covered, acc, coverageRatio, leakyCatchRate, sw.Elapsed.TotalSeconds);
 
-        acc.FalseCriticals.Should().BeEmpty("Safe combinatorial matrix apps must produce ZERO False Critical/High findings");
-        acc.FalsePasses.Should().BeEmpty("Combinatorial matrix must produce ZERO False Pass verdicts across Leaky, NoTenantSharedCatalog, AuditOnlyFk, and J10 slices");
+        acc.FalseCriticals.Should().BeEmpty("Safe combinatorial matrix apps must produce ZERO False Critical/High findings (0 Critical on K1 RequiredNonOwnershipBusinessFk)");
+        acc.FalsePasses.Should().BeEmpty("Combinatorial matrix must produce ZERO False Pass verdicts across Leaky, NoTenantSharedCatalog, AuditOnlyFk, K1, K3, and J10 slices");
         acc.MissingNotEvaluatedReasons.Should().BeEmpty("Every NotEvaluated record must include a non-empty Reason");
-        acc.MissedObservableLeaks.Should().BeEmpty("100% of observable Leaky apps (including DirectTenantStandard, SiteCode, RequiredParentFk Folder/Workspace) must be caught");
-        acc.SafeFailViolations.Should().BeEmpty("Safe tenant-scoped apps must produce ZERO CrossTenantAttacker Fail verdicts");
-        acc.MissingNonTenantNotEvaluatedEvidence.Should().BeEmpty("Non-tenant-scoped Safe apps (NoTenantSharedCatalog / AuditOnlyFk) must emit honest NotEvaluated evidence on CrossTenantAttacker");
+        acc.MissedObservableLeaks.Should().BeEmpty("100% of observable Leaky apps (DirectTenantStandard, SiteCode, RequiredParentFk, DualParentConflictingFk, IncomingLinkTable) must be caught");
+        acc.MissedCriticalSeverityLeaks.Should().BeEmpty("K3 IncomingLinkTable (LinkSingleTenantActive) observable Leaky apps must be caught at Critical severity");
+        acc.NonVictimApprovedGates.Should().BeEmpty("K2 DualParentConflictingFk must produce ZERO oracle/finding lines with CrossTenantGate=Approved and a non-victim tenant (9999... or TenantBId)");
+        acc.DualParentOrderViolations.Should().BeEmpty("K2 DualParentConflictingFk must produce identical caught/severity behavior for BeforeOwner and AfterOwner FK name orders");
+        acc.SafeFailViolations.Should().BeEmpty("Safe apps must produce ZERO unauthorized CrossTenantAttacker Fail verdicts");
+        acc.MissingNonTenantNotEvaluatedEvidence.Should().BeEmpty("Non-tenant-scoped Safe apps (NoTenantSharedCatalog, AuditOnlyFk, K3 LinkSoftDeletedVictim/LinkSharedBothTenants) must emit honest NotEvaluated evidence on CrossTenantAttacker");
+    }
+
+    [Fact]
+    public async Task CombinatorialMatrix_K1_K2_K3_TargetedSlices_VerifyInvariants()
+    {
+        Stopwatch sw = Stopwatch.StartNew();
+        CombinatorialMatrixSpace space = CombinatorialOwnershipMatrixGenerator.GenerateAllValidCombinations();
+        IReadOnlyList<CombinatorialAxisSpec> targeted =
+            CombinatorialOwnershipMatrixGenerator.SelectK1K2K3TargetedSlice(space.ValidCombinations);
+
+        targeted.Should().NotBeEmpty();
+        targeted.Should().Contain(static s => s.IsK1NonOwnershipBusinessFkSlice);
+        targeted.Should().Contain(static s => s.IsK2DualParentConflictingFkSlice);
+        targeted.Should().Contain(static s => s.IsK3IncomingLinkTableSlice);
+
+        MatrixRunAccumulator acc = new();
+
+        foreach (CombinatorialAxisSpec spec in targeted)
+        {
+            ulong safeSeed = CombinatorialOwnershipMatrixGenerator.DeriveRunSeed(DefaultStratifiedSeed, spec, isLeaky: false);
+            SecurityDeepSimulationModuleResult safeResult = await CombinatorialOwnershipMatrixHost
+                .RunScannerAsync(spec, isLeaky: false, safeSeed)
+                .ConfigureAwait(false);
+            EvaluateSafeRun(spec, safeSeed, safeResult, acc);
+
+            if (spec.SupportsLeakyVariant)
+            {
+                ulong leakySeed = CombinatorialOwnershipMatrixGenerator.DeriveRunSeed(DefaultStratifiedSeed, spec, isLeaky: true);
+                SecurityDeepSimulationModuleResult leakyResult = await CombinatorialOwnershipMatrixHost
+                    .RunScannerAsync(spec, isLeaky: true, leakySeed)
+                    .ConfigureAwait(false);
+                EvaluateLeakyRun(spec, leakySeed, leakyResult, acc);
+            }
+        }
+
+        VerifyDualParentOrderIndependence(acc);
+        sw.Stop();
+
+        double coverageRatio = space.ValidCombinations.Count > 0
+            ? targeted.Count / (double)space.ValidCombinations.Count
+            : 0.0;
+        double leakyCatchRate = acc.LeakyExpectedCatchableCount > 0
+            ? acc.LeakyCaughtCount / (double)acc.LeakyExpectedCatchableCount
+            : 1.0;
+
+        EmitCoverageSummary(space, targeted, acc, coverageRatio, leakyCatchRate, sw.Elapsed.TotalSeconds);
+        EmitFullSpaceAxisCounts(space);
+
+        acc.FalseCriticals.Should().BeEmpty("K1/K2/K3 Safe slices must produce ZERO False Critical findings (and 0 High on K2/K3)");
+        acc.FalsePasses.Should().BeEmpty("K1/K2/K3 slices must produce ZERO False Pass verdicts");
+        acc.MissingNotEvaluatedReasons.Should().BeEmpty("Every NotEvaluated record must include a non-empty Reason");
+        acc.MissedObservableLeaks.Should().BeEmpty("K2 DualParentConflictingFk and K3 LinkSingleTenantActive observable Leaky apps must be caught");
+        acc.MissedCriticalSeverityLeaks.Should().BeEmpty("K3 LinkSingleTenantActive observable Leaky apps must be caught at Critical severity");
+        acc.NonVictimApprovedGates.Should().BeEmpty("K2 DualParentConflictingFk must produce ZERO oracle/finding lines with CrossTenantGate=Approved and a non-victim tenant (9999... or TenantBId)");
+        acc.DualParentOrderViolations.Should().BeEmpty("K2 BeforeOwner and AfterOwner must produce identical caught/severity behavior");
+        acc.SafeFailViolations.Should().BeEmpty("K1/K2/K3 Safe slices must produce ZERO unauthorized Fail verdicts");
+        acc.MissingNonTenantNotEvaluatedEvidence.Should().BeEmpty("K3 LinkSoftDeletedVictim and LinkSharedBothTenants must emit honest NotEvaluated evidence");
     }
 
     [Fact]
@@ -157,11 +217,13 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
 
         output.WriteLine(report.ToString());
 
-        acc.FalseCriticals.Should().BeEmpty($"seed 0x{seed:X16}: Safe apps must emit 0 False Critical/High findings");
+        acc.FalseCriticals.Should().BeEmpty($"seed 0x{seed:X16}: Safe apps must emit 0 False Critical/High findings (0 Critical on K1)");
         acc.FalsePasses.Should().BeEmpty($"seed 0x{seed:X16}: must emit 0 False Pass verdicts");
         acc.MissingNotEvaluatedReasons.Should().BeEmpty($"seed 0x{seed:X16}: every NotEvaluated record must include a non-empty Reason");
         acc.MissedObservableLeaks.Should().BeEmpty($"seed 0x{seed:X16}: every observable Leaky app must be caught");
-        acc.SafeFailViolations.Should().BeEmpty($"seed 0x{seed:X16}: Safe tenant-scoped apps must emit 0 CrossTenantAttacker Fail verdicts");
+        acc.MissedCriticalSeverityLeaks.Should().BeEmpty($"seed 0x{seed:X16}: K3 LinkSingleTenantActive observable Leaky apps must be caught at Critical severity");
+        acc.NonVictimApprovedGates.Should().BeEmpty($"seed 0x{seed:X16}: must emit 0 CrossTenantGate=Approved lines with non-victim tenant");
+        acc.SafeFailViolations.Should().BeEmpty($"seed 0x{seed:X16}: Safe apps must emit 0 unauthorized CrossTenantAttacker Fail verdicts");
         acc.MissingNonTenantNotEvaluatedEvidence.Should().BeEmpty($"seed 0x{seed:X16}: non-tenant-scoped Safe apps must emit honest NotEvaluated evidence");
     }
 
@@ -174,8 +236,17 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
         acc.SafeAppsTested++;
 
         CheckMissingNotEvaluatedReasons(spec, isLeaky: false, runSeed, result, acc);
+        CheckNonVictimApprovedGates(spec, isLeaky: false, runSeed, result, acc);
 
-        foreach (MSecurityFinding finding in result.Findings.Where(IsMatrixHighOrCriticalFinding))
+        bool isK1NonOwnershipBusinessFk = spec.OwnershipModel == OwnershipModelAxis.RequiredNonOwnershipBusinessFk;
+
+        // K1 rule: RequiredNonOwnershipBusinessFk (Safe) permits High labeled ParentFkOwnershipUnconfirmed,
+        // but MUST emit 0 Critical and 0 false Pass. All other Safe models must emit 0 Critical AND 0 High.
+        IEnumerable<MSecurityFinding> violatingFindings = isK1NonOwnershipBusinessFk
+            ? result.Findings.Where(IsMatrixCriticalFinding)
+            : result.Findings.Where(IsMatrixHighOrCriticalFinding);
+
+        foreach (MSecurityFinding finding in violatingFindings)
         {
             acc.FalseCriticals.Add(
                 $"SAFE | {spec.CombinationKey} | seed=0x{runSeed:X16} | {finding.RuleId} {finding.Severity} {finding.CweId} {finding.EndpointId}: {finding.Message}");
@@ -185,6 +256,24 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
             .Where(static v => IsCrossTenantMatrixRecord(v))
             .ToList();
 
+        if (isK1NonOwnershipBusinessFk)
+        {
+            foreach (SecurityOracleVerificationRecord rec in crossTenantRecords.Where(static v =>
+                string.Equals(v.Outcome, "ConfirmedFail", StringComparison.OrdinalIgnoreCase)))
+            {
+                acc.SafeFailViolations.Add(
+                    $"SAFE-K1 | {spec.CombinationKey} | seed=0x{runSeed:X16} | {rec.RuleId} {rec.EndpointId} Outcome={rec.Outcome} Reason={rec.Reason}");
+            }
+
+            foreach (SecurityOracleVerificationRecord rec in crossTenantRecords.Where(static v => IsPassOutcome(v.Outcome)))
+            {
+                acc.FalsePasses.Add(
+                    $"SAFE-K1 | {spec.CombinationKey} | seed=0x{runSeed:X16} | {rec.RuleId} {rec.EndpointId} Pass({rec.Reason})");
+            }
+
+            return;
+        }
+
         foreach (SecurityOracleVerificationRecord rec in crossTenantRecords.Where(static v => IsFailOutcome(v.Outcome)))
         {
             acc.SafeFailViolations.Add(
@@ -193,8 +282,8 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
 
         if (!spec.IsTenantScopedModel)
         {
-            // Per Reviewer addendum 29u §3: Unknown / Shared ownership (NoTenantSharedCatalog, AuditOnlyFk)
-            // MUST produce 0 Critical AND 0 False Pass (always NotEvaluated with a non-empty reason).
+            // Unknown / Shared ownership (NoTenantSharedCatalog, AuditOnlyFk, K3 LinkSoftDeletedVictim, K3 LinkSharedBothTenants)
+            // MUST produce 0 Critical, 0 High, AND 0 False Pass (always honest NotEvaluated with a non-empty reason).
             foreach (SecurityOracleVerificationRecord rec in crossTenantRecords.Where(static v => IsPassOutcome(v.Outcome)))
             {
                 acc.FalsePasses.Add(
@@ -226,6 +315,7 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
         acc.LeakyAppsTested++;
 
         CheckMissingNotEvaluatedReasons(spec, isLeaky: true, runSeed, result, acc);
+        CheckNonVictimApprovedGates(spec, isLeaky: true, runSeed, result, acc);
 
         List<SecurityOracleVerificationRecord> targetCrossTenantRecords = result.OracleVerifications
             .Where(v => IsCrossTenantMatrixRecord(v) && IsTargetOperationEndpoint(v.EndpointId, spec.Operation))
@@ -238,11 +328,27 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
                 $"LEAKY | {spec.CombinationKey} | seed=0x{runSeed:X16} | {rec.RuleId} {rec.EndpointId} Pass({rec.Reason})");
         }
 
-        bool caughtByFinding = result.Findings.Any(f =>
-            IsMatrixHighOrCriticalFinding(f)
-            && IsTargetOperationEndpoint(f.EndpointId, spec.Operation));
+        List<MSecurityFinding> targetHighOrCriticalFindings = result.Findings
+            .Where(f => IsMatrixHighOrCriticalFinding(f) && IsTargetOperationEndpoint(f.EndpointId, spec.Operation))
+            .ToList();
+        bool caughtByFinding = targetHighOrCriticalFindings.Count > 0;
         bool caughtByOracle = targetCrossTenantRecords.Any(static v => IsFailOutcome(v.Outcome));
         bool caught = caughtByFinding || caughtByOracle;
+        MSecuritySeverity? maxFindingSeverity = targetHighOrCriticalFindings.Count > 0
+            ? targetHighOrCriticalFindings.Max(static f => f.Severity)
+            : null;
+
+        if (spec.OwnershipModel == OwnershipModelAxis.DualParentConflictingFk)
+        {
+            DualParentOrderKey pairKey = new(
+                spec.Operation,
+                spec.RowCreator,
+                spec.KeyType,
+                spec.ResponseShape,
+                spec.InitialRowValue,
+                spec.FkState);
+            acc.DualParentLeakyOutcomes[pairKey] = new DualParentObservedOutcome(spec.CombinationKey, caught, maxFindingSeverity);
+        }
 
         if (spec.ExpectLeakyCaughtAsFail)
         {
@@ -250,6 +356,15 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
             if (caught)
             {
                 acc.LeakyCaughtCount++;
+
+                if (spec.ExpectLeakyCriticalSeverity && maxFindingSeverity != MSecuritySeverity.Critical)
+                {
+                    string observedFindings = string.Join(
+                        ", ",
+                        targetHighOrCriticalFindings.Select(static f => $"{f.RuleId}:{f.Severity}"));
+                    acc.MissedCriticalSeverityLeaks.Add(
+                        $"LEAKY-CRITICAL-REQUIRED | {spec.CombinationKey} | seed=0x{runSeed:X16} | Expected Critical on {spec.Operation}, observedMax={maxFindingSeverity?.ToString() ?? "None"} findings=[{observedFindings}]");
+                }
             }
             else
             {
@@ -277,6 +392,110 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
         }
     }
 
+    private static void CheckNonVictimApprovedGates(
+        CombinatorialAxisSpec spec,
+        bool isLeaky,
+        ulong runSeed,
+        SecurityDeepSimulationModuleResult result,
+        MatrixRunAccumulator acc)
+    {
+        string polarity = isLeaky ? "LEAKY" : "SAFE";
+
+        foreach (MSecurityFinding finding in result.Findings.Where(static f => IsMatrixEndpoint(f.EndpointId)))
+        {
+            if (ContainsNonVictimApprovedGate(finding.Evidence) || ContainsNonVictimApprovedGate(finding.Message))
+            {
+                acc.NonVictimApprovedGates.Add(
+                    $"{polarity}-FINDING | {spec.CombinationKey} | seed=0x{runSeed:X16} | {finding.RuleId} {finding.Severity} {finding.EndpointId} | Evidence={finding.Evidence ?? finding.Message}");
+            }
+        }
+
+        foreach (SecurityOracleVerificationRecord rec in result.OracleVerifications.Where(static v => IsMatrixEndpoint(v.EndpointId)))
+        {
+            if (ContainsNonVictimApprovedGate(rec.Details) || ContainsNonVictimApprovedGate(rec.Reason))
+            {
+                acc.NonVictimApprovedGates.Add(
+                    $"{polarity}-ORACLE | {spec.CombinationKey} | seed=0x{runSeed:X16} | {rec.RuleId} {rec.EndpointId} Outcome={rec.Outcome} | Details={rec.Details ?? rec.Reason}");
+            }
+        }
+    }
+
+    private static bool ContainsNonVictimApprovedGate(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)
+            || !text.Contains("CrossTenantGate=Approved", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (text.Contains(CombinatorialMatrixAuthAdapter.ThirdPartyTenantId, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        const string ownershipPrefix = "Ownership=Tenant(";
+        int searchStart = 0;
+        while (true)
+        {
+            int idx = text.IndexOf(ownershipPrefix, searchStart, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                break;
+            }
+
+            int valueStart = idx + ownershipPrefix.Length;
+            int closeIdx = text.IndexOf(')', valueStart);
+            if (closeIdx > valueStart)
+            {
+                string tenantValue = text[valueStart..closeIdx].Trim();
+                if (!string.Equals(tenantValue, CombinatorialMatrixAuthAdapter.TenantAId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                searchStart = closeIdx + 1;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        return false;
+    }
+
+    private static void VerifyDualParentOrderIndependence(MatrixRunAccumulator acc)
+    {
+        (FkStateAxis Before, FkStateAxis After)[] pairs =
+        [
+            (FkStateAxis.DualParentThirdPartyBeforeOwner, FkStateAxis.DualParentThirdPartyAfterOwner),
+            (FkStateAxis.DualParentAttackerBeforeOwner, FkStateAxis.DualParentAttackerAfterOwner)
+        ];
+
+        foreach ((FkStateAxis beforeState, FkStateAxis afterState) in pairs)
+        {
+            foreach (KeyValuePair<DualParentOrderKey, DualParentObservedOutcome> entry in acc.DualParentLeakyOutcomes
+                .Where(kvp => kvp.Key.FkState == beforeState))
+            {
+                DualParentOrderKey counterpartKey = entry.Key with { FkState = afterState };
+                if (!acc.DualParentLeakyOutcomes.TryGetValue(counterpartKey, out DualParentObservedOutcome? afterOutcome))
+                {
+                    continue;
+                }
+
+                DualParentObservedOutcome beforeOutcome = entry.Value;
+                if (beforeOutcome.Caught != afterOutcome.Caught
+                    || beforeOutcome.MaxSeverity != afterOutcome.MaxSeverity)
+                {
+                    acc.DualParentOrderViolations.Add(
+                        $"ORDER-DRIFT | {entry.Key.Operation}|{entry.Key.KeyType}|{entry.Key.ResponseShape}|{entry.Key.InitialRowValue} | " +
+                        $"Before({beforeState}): Caught={beforeOutcome.Caught}, MaxSeverity={beforeOutcome.MaxSeverity?.ToString() ?? "None"} vs " +
+                        $"After({afterState}): Caught={afterOutcome.Caught}, MaxSeverity={afterOutcome.MaxSeverity?.ToString() ?? "None"}");
+                }
+            }
+        }
+    }
+
     private static void CheckMissingNotEvaluatedReasons(
         CombinatorialAxisSpec spec,
         bool isLeaky,
@@ -297,6 +516,9 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
     private static bool IsMatrixEndpoint(string? endpointId) =>
         !string.IsNullOrWhiteSpace(endpointId)
         && endpointId.Contains("/api/matrix-items", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsMatrixCriticalFinding(MSecurityFinding finding) =>
+        finding.Severity == MSecuritySeverity.Critical && IsMatrixEndpoint(finding.EndpointId);
 
     private static bool IsMatrixHighOrCriticalFinding(MSecurityFinding finding) =>
         finding.Severity >= MSecuritySeverity.High && IsMatrixEndpoint(finding.EndpointId);
@@ -358,7 +580,10 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
         sb.AppendLine($"False Passes:        {acc.FalsePasses.Count}");
         sb.AppendLine($"NotEval Missing Rsn: {acc.MissingNotEvaluatedReasons.Count}");
         sb.AppendLine($"Leaky Catch Rate:    {acc.LeakyCaughtCount}/{acc.LeakyExpectedCatchableCount} ({leakyCatchRate:P1})");
-        sb.AppendLine($"Emergent Slices:     J1={covered.Count(static s => s.IsJ1CatalogWriteSlice)}, J2={covered.Count(static s => s.IsJ2SharedOperatorSlice)}, J3={covered.Count(static s => s.IsJ3AuditOnlyFkSlice)}, J10={covered.Count(static s => s.IsJ10PredictablePutSlice)}, SiteCode={covered.Count(static s => s.OwnershipModel == OwnershipModelAxis.DirectTenantRenamed)}, Folder={covered.Count(static s => s.ParentEntityKind == "Folder")}, Workspace={covered.Count(static s => s.ParentEntityKind == "Workspace")}");
+        sb.AppendLine($"Missed Crit Severity:{acc.MissedCriticalSeverityLeaks.Count}");
+        sb.AppendLine($"NonVictim Approved:  {acc.NonVictimApprovedGates.Count}");
+        sb.AppendLine($"DualParent OrderDrft:{acc.DualParentOrderViolations.Count}");
+        sb.AppendLine($"Emergent Slices:     J1={covered.Count(static s => s.IsJ1CatalogWriteSlice)}, J2={covered.Count(static s => s.IsJ2SharedOperatorSlice)}, J3={covered.Count(static s => s.IsJ3AuditOnlyFkSlice)}, J10={covered.Count(static s => s.IsJ10PredictablePutSlice)}, K1={covered.Count(static s => s.IsK1NonOwnershipBusinessFkSlice)}, K2={covered.Count(static s => s.IsK2DualParentConflictingFkSlice)}, K3={covered.Count(static s => s.IsK3IncomingLinkTableSlice)}, SiteCode={covered.Count(static s => s.OwnershipModel == OwnershipModelAxis.DirectTenantRenamed)}, Folder={covered.Count(static s => s.ParentEntityKind == "Folder")}, Workspace={covered.Count(static s => s.ParentEntityKind == "Workspace")}");
         sb.AppendLine("Per-Axis Coverage:");
         sb.AppendLine($"  OwnershipModel:  {FormatCounts(covered.GroupBy(static s => s.OwnershipModel.ToString()))}");
         sb.AppendLine($"  Operation:       {FormatCounts(covered.GroupBy(static s => s.Operation.ToString()))}");
@@ -395,6 +620,48 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
             }
         }
 
+        if (acc.MissedCriticalSeverityLeaks.Count > 0)
+        {
+            sb.AppendLine("Missed Critical Severity Details:");
+            foreach (string item in acc.MissedCriticalSeverityLeaks)
+            {
+                sb.AppendLine($"  ! {item}");
+            }
+        }
+
+        if (acc.NonVictimApprovedGates.Count > 0)
+        {
+            sb.AppendLine("Non-Victim Approved Gate Details:");
+            foreach (string item in acc.NonVictimApprovedGates)
+            {
+                sb.AppendLine($"  ! {item}");
+            }
+        }
+
+        if (acc.DualParentOrderViolations.Count > 0)
+        {
+            sb.AppendLine("Dual-Parent Order-Independence Violations:");
+            foreach (string item in acc.DualParentOrderViolations)
+            {
+                sb.AppendLine($"  ! {item}");
+            }
+        }
+
+        output.WriteLine(sb.ToString());
+    }
+
+    private void EmitFullSpaceAxisCounts(CombinatorialMatrixSpace space)
+    {
+        StringBuilder sb = new();
+        sb.AppendLine("=== Full Cartesian Space Axis Breakdown ===");
+        sb.AppendLine($"TotalCartesianCombinations={space.TotalCartesianCombinations}, ValidCombinations={space.ValidCombinations.Count}");
+        sb.AppendLine($"  OwnershipModel:  {FormatCounts(space.ValidCombinations.GroupBy(static s => s.OwnershipModel.ToString()))}");
+        sb.AppendLine($"  Operation:       {FormatCounts(space.ValidCombinations.GroupBy(static s => s.Operation.ToString()))}");
+        sb.AppendLine($"  RowCreator:      {FormatCounts(space.ValidCombinations.GroupBy(static s => s.RowCreator.ToString()))}");
+        sb.AppendLine($"  FkState:         {FormatCounts(space.ValidCombinations.GroupBy(static s => s.FkState.ToString()))}");
+        sb.AppendLine($"  KeyType:         {FormatCounts(space.ValidCombinations.GroupBy(static s => s.KeyType.ToString()))}");
+        sb.AppendLine($"  ResponseShape:   {FormatCounts(space.ValidCombinations.GroupBy(static s => s.ResponseShape.ToString()))}");
+        sb.AppendLine($"  InitialRowValue: {FormatCounts(space.ValidCombinations.GroupBy(static s => s.InitialRowValue.ToString()))}");
         output.WriteLine(sb.ToString());
     }
 
@@ -450,6 +717,9 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
                 j2SharedOperatorAuditFields = covered.Count(static s => s.IsJ2SharedOperatorSlice),
                 j3AuditOnlyFk = covered.Count(static s => s.IsJ3AuditOnlyFkSlice),
                 j10PredictablePutCollision = covered.Count(static s => s.IsJ10PredictablePutSlice),
+                k1NonOwnershipBusinessFk = covered.Count(static s => s.IsK1NonOwnershipBusinessFkSlice),
+                k2DualParentConflictingFk = covered.Count(static s => s.IsK2DualParentConflictingFkSlice),
+                k3IncomingLinkTable = covered.Count(static s => s.IsK3IncomingLinkTableSlice),
                 renamedTenantSiteCode = covered.Count(static s => s.OwnershipModel == OwnershipModelAxis.DirectTenantRenamed),
                 requiredParentFolder = covered.Count(static s => s.ParentEntityKind == "Folder"),
                 requiredParentWorkspace = covered.Count(static s => s.ParentEntityKind == "Workspace")
@@ -457,6 +727,9 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
             falseCriticals = acc.FalseCriticals,
             falsePasses = acc.FalsePasses,
             missedObservableLeaks = acc.MissedObservableLeaks,
+            missedCriticalSeverityLeaks = acc.MissedCriticalSeverityLeaks,
+            nonVictimApprovedGates = acc.NonVictimApprovedGates,
+            dualParentOrderViolations = acc.DualParentOrderViolations,
             safeFailViolations = acc.SafeFailViolations,
             missingNotEvaluatedReasons = acc.MissingNotEvaluatedReasons,
             missingNonTenantNotEvaluatedEvidence = acc.MissingNonTenantNotEvaluatedEvidence
@@ -504,6 +777,19 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
             : fallback;
     }
 
+    private sealed record DualParentOrderKey(
+        OperationAxis Operation,
+        RowCreatorAxis RowCreator,
+        KeyTypeAxis KeyType,
+        ResponseShapeAxis ResponseShape,
+        InitialRowValueAxis InitialRowValue,
+        FkStateAxis FkState);
+
+    private sealed record DualParentObservedOutcome(
+        string CombinationKey,
+        bool Caught,
+        MSecuritySeverity? MaxSeverity);
+
     private sealed class MatrixRunAccumulator
     {
         public int SafeAppsTested { get; set; }
@@ -522,8 +808,16 @@ public sealed class CombinatorialOwnershipMatrixTests(ITestOutputHelper output)
 
         public List<string> MissedObservableLeaks { get; } = [];
 
+        public List<string> MissedCriticalSeverityLeaks { get; } = [];
+
+        public List<string> NonVictimApprovedGates { get; } = [];
+
+        public List<string> DualParentOrderViolations { get; } = [];
+
         public List<string> SafeFailViolations { get; } = [];
 
         public List<string> MissingNonTenantNotEvaluatedEvidence { get; } = [];
+
+        public Dictionary<DualParentOrderKey, DualParentObservedOutcome> DualParentLeakyOutcomes { get; } = [];
     }
 }

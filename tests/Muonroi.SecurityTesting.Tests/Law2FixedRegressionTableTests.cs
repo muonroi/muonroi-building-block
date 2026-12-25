@@ -3510,8 +3510,15 @@ public sealed class Law2FixedRegressionTableTests
         if (string.Equals(mode, "CHILDLEAK", StringComparison.Ordinal))
         {
             result.Findings.Should().Contain(
-                static f => f.RuleId == MSecurityRuleIds.MSEC303 && f.Severity == MSecuritySeverity.Critical,
-                $"H1+H9 ({parentKind}/{mode}): child table linked via FK to tenant-scoped parent must still catch Critical cross-tenant leak");
+                static f => f.RuleId == MSecurityRuleIds.MSEC303
+                    && f.Severity == MSecuritySeverity.High
+                    && f.Message.Contains("ParentFkOwnershipUnconfirmed", StringComparison.OrdinalIgnoreCase)
+                    && (f.Evidence ?? string.Empty).Contains("RequiredFk:", StringComparison.OrdinalIgnoreCase),
+                $"H1+H9 ({parentKind}/{mode}): child table linked via unconfirmed parent FK must catch cross-tenant leak at High with ParentFkOwnershipUnconfirmed label and FK path");
+
+            result.Findings
+                .Where(static f => f.Severity == MSecuritySeverity.Critical)
+                .Should().BeEmpty($"H1+H9 ({parentKind}/{mode}): unconfirmed parent FK without app SQL filter or user declaration must emit 0 Critical findings");
 
             result.OracleVerifications
                 .Where(static r => string.Equals(r.Reason, "VictimRowNotTenantOwned", StringComparison.Ordinal)
@@ -5126,5 +5133,339 @@ public sealed class Law2FixedRegressionTableTests
             app.UseAuthorization();
             app.UseEndpoints(static endpoints => endpoints.MapControllers());
         }
+    }
+
+    // =========================================================================
+    // K1, K2, K3 Permanent Unit & End-to-End Regression Tests
+    // =========================================================================
+
+    [Fact]
+    public void K1_ParentFkProofTiers_UnconfirmedIsHigh_AppSqlOrDeclaredIsCritical()
+    {
+        const string victimTenant = "11111111-1111-4111-8111-111111111111";
+        const string attackerTenant = "22222222-2222-4222-8222-222222222222";
+
+        FlowEntityRowSnapshot childSnapshot = new(
+            Found: true,
+            ObservationSource: "LocalDbSnapshot",
+            TableName: "ChildItems",
+            EntityTypeName: "ChildItemEntity",
+            KeyValue: "child-1",
+            ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "child-1",
+                ["ParentId"] = "parent-1",
+                ["Title"] = "Alpha"
+            },
+            HasDbTenantScopePath: true,
+            TenantScopeEvaluatedFromModel: true,
+            ResolvedParentFkPaths:
+            [
+                new ResolvedParentFkPath(
+                    FkKey: "ParentId->Parents",
+                    PathDescription: "RequiredFk:ChildItems.ParentId->Parents",
+                    PrincipalTableName: "Parents",
+                    TenantColumnName: "TenantId",
+                    ResolvedTenantValue: victimTenant,
+                    ParentRowValues: null)
+            ]);
+
+        // 1. Unconfirmed parent FK -> High + label + FK path, AllowCritical=false, AllowFinding=true.
+        CrossTenantGateDecision unconfirmed = CrossTenantVerdictGate.EvaluateWrite(
+            ownerSnapshot: childSnapshot,
+            hasVerifiedTargetRowMutation: true,
+            victimTenantId: victimTenant,
+            attackerTenantId: attackerTenant,
+            targetEntityId: "child-1");
+
+        unconfirmed.AllowCritical.Should().BeFalse();
+        unconfirmed.AllowFinding.Should().BeTrue();
+        unconfirmed.Verdict.Should().Be("ConfirmedFail");
+        unconfirmed.MaxAllowedSeverity.Should().Be(MSecuritySeverity.High);
+        unconfirmed.Ownership.ProofSource.Should().Be(RowOwnershipProofSource.ParentFkUnconfirmed);
+        unconfirmed.GateEvidence.Should().Contain("ProofSource=ParentFkUnconfirmed");
+        unconfirmed.GateEvidence.Should().Contain("OwnershipConfirmationRequired=True");
+        unconfirmed.GateEvidence.Should().Contain("RequiredFk:ChildItems.ParentId->Parents.TenantId");
+
+        // 2. App-SQL-proven parent FK -> Critical + SQL excerpt.
+        ObservedParentTenantFilterProof sqlProof = new(
+            ChildTableName: "ChildItems",
+            ParentTableName: "Parents",
+            ParentTenantColumnName: "TenantId",
+            SqlExcerpt: "SELECT c.Id FROM ChildItems c INNER JOIN Parents p ON c.ParentId = p.Id WHERE p.TenantId = @p0");
+
+        CrossTenantGateDecision appProven = CrossTenantVerdictGate.EvaluateWrite(
+            ownerSnapshot: childSnapshot,
+            hasVerifiedTargetRowMutation: true,
+            victimTenantId: victimTenant,
+            attackerTenantId: attackerTenant,
+            targetEntityId: "child-1",
+            appProvenParentTenantFilters: [sqlProof]);
+
+        appProven.AllowCritical.Should().BeTrue();
+        appProven.AllowFinding.Should().BeTrue();
+        appProven.Verdict.Should().Be("ConfirmedFail");
+        appProven.MaxAllowedSeverity.Should().Be(MSecuritySeverity.Critical);
+        appProven.Ownership.ProofSource.Should().Be(RowOwnershipProofSource.ParentFkConfirmedByAppOrUser);
+        appProven.GateEvidence.Should().Contain("AppProvenParentTenantSql=");
+
+        // 3. User-declared DeclaredParentTenantOwnershipPaths -> Critical.
+        HashSet<string> declaredPaths = new(StringComparer.OrdinalIgnoreCase) { "ChildItems.ParentId->Parents" };
+        CrossTenantGateDecision userDeclared = CrossTenantVerdictGate.EvaluateWrite(
+            ownerSnapshot: childSnapshot,
+            hasVerifiedTargetRowMutation: true,
+            victimTenantId: victimTenant,
+            attackerTenantId: attackerTenant,
+            targetEntityId: "child-1",
+            declaredParentTenantOwnershipPaths: declaredPaths);
+
+        userDeclared.AllowCritical.Should().BeTrue();
+        userDeclared.MaxAllowedSeverity.Should().Be(MSecuritySeverity.Critical);
+        userDeclared.Ownership.ProofSource.Should().Be(RowOwnershipProofSource.ParentFkConfirmedByAppOrUser);
+        userDeclared.GateEvidence.Should().Contain("UserDeclaredParentOwnership=ChildItems.ParentId->Parents");
+    }
+
+    [Fact]
+    public void K2_DualParentConflictingFk_OrderIndependent_BlocksNonVictimAndRejectsScannerWrittenColumn()
+    {
+        const string victimTenant = "11111111-1111-4111-8111-111111111111";
+        const string attackerTenant = "22222222-2222-4222-8222-222222222222";
+        const string thirdPartyTenant = "99999999-9999-4999-8999-999999999999";
+
+        static FlowEntityRowSnapshot BuildDualParentSnap(
+            string key,
+            string secondaryFkName,
+            string secondaryTenant,
+            string ownerFkTenant,
+            string titleValue) =>
+            new(
+                Found: true,
+                ObservationSource: "LocalDbSnapshot",
+                TableName: "Shipments",
+                EntityTypeName: "ShipmentEntity",
+                KeyValue: key,
+                ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["Id"] = key,
+                    ["Title"] = titleValue
+                },
+                HasDbTenantScopePath: true,
+                TenantScopeEvaluatedFromModel: true,
+                ResolvedParentFkPaths:
+                [
+                    new ResolvedParentFkPath(
+                        FkKey: $"{secondaryFkName}->Staff",
+                        PathDescription: $"RequiredFk:Shipments.{secondaryFkName}->Staff",
+                        PrincipalTableName: "Staff",
+                        TenantColumnName: "TenantId",
+                        ResolvedTenantValue: secondaryTenant,
+                        ParentRowValues: null),
+                    new ResolvedParentFkPath(
+                        FkKey: "DepotId->Depots",
+                        PathDescription: "RequiredFk:Shipments.DepotId->Depots",
+                        PrincipalTableName: "Depots",
+                        TenantColumnName: "TenantId",
+                        ResolvedTenantValue: ownerFkTenant,
+                        ParentRowValues: null)
+                ]);
+
+        // 1. Conflicting parent FKs WITHOUT attacker baseline -> Unknown (ConflictingTenantPaths), 0 Approved.
+        FlowEntityRowSnapshot ownerBeforeThirdParty = BuildDualParentSnap("s-1", "ApproverId", thirdPartyTenant, victimTenant, victimTenant);
+        HashSet<string> scannerWritten = new(StringComparer.OrdinalIgnoreCase) { "Title" };
+
+        RowOwnershipResolution conflictNoBaseline = CrossTenantOwnershipResolver.ResolveRowOwnership(
+            ownerSnapshot: ownerBeforeThirdParty,
+            victimTenantId: victimTenant,
+            attackerTenantId: attackerTenant,
+            scannerWrittenColumns: scannerWritten);
+
+        conflictNoBaseline.Kind.Should().Be(RowOwnershipKind.Unknown);
+        conflictNoBaseline.Reason.Should().Be("ConflictingTenantPaths");
+        conflictNoBaseline.ResolutionPath.Should().NotContain("Title");
+
+        // 2. Order-independent disambiguation WITH attacker baseline (Before vs After, 3rd-party 9999 vs Attacker TenantB).
+        foreach (string secondaryTenant in new[] { thirdPartyTenant, attackerTenant })
+        {
+            FlowEntityRowSnapshot ownerBefore = BuildDualParentSnap("s-a1", "ApproverId", secondaryTenant, victimTenant, victimTenant);
+            FlowEntityRowSnapshot attackerBefore = BuildDualParentSnap("s-b1", "ApproverId", secondaryTenant, attackerTenant, "OtherTitle");
+
+            FlowEntityRowSnapshot ownerAfter = BuildDualParentSnap("s-a2", "ReviewerId", secondaryTenant, victimTenant, victimTenant);
+            FlowEntityRowSnapshot attackerAfter = BuildDualParentSnap("s-b2", "ReviewerId", secondaryTenant, attackerTenant, "OtherTitle");
+
+            CrossTenantGateDecision gateBefore = CrossTenantVerdictGate.EvaluateWrite(
+                ownerSnapshot: ownerBefore,
+                hasVerifiedTargetRowMutation: true,
+                victimTenantId: victimTenant,
+                attackerTenantId: attackerTenant,
+                attackerBaselineSnapshot: attackerBefore,
+                scannerWrittenColumns: scannerWritten);
+
+            CrossTenantGateDecision gateAfter = CrossTenantVerdictGate.EvaluateWrite(
+                ownerSnapshot: ownerAfter,
+                hasVerifiedTargetRowMutation: true,
+                victimTenantId: victimTenant,
+                attackerTenantId: attackerTenant,
+                attackerBaselineSnapshot: attackerAfter,
+                scannerWrittenColumns: scannerWritten);
+
+            gateBefore.AllowFinding.Should().BeTrue();
+            gateAfter.AllowFinding.Should().BeTrue();
+            gateBefore.MaxAllowedSeverity.Should().Be(gateAfter.MaxAllowedSeverity);
+            gateBefore.Ownership.TenantId.Should().Be(victimTenant);
+            gateAfter.Ownership.TenantId.Should().Be(victimTenant);
+            gateBefore.Ownership.ResolutionPath.Should().Contain("DepotId->Depots");
+            gateAfter.Ownership.ResolutionPath.Should().Contain("DepotId->Depots");
+            gateBefore.GateEvidence.Should().NotContain(thirdPartyTenant);
+            gateAfter.GateEvidence.Should().NotContain(thirdPartyTenant);
+        }
+
+        // 3. Single non-victim tenant row (9999...) MUST be blocked by gate (never Approved).
+        FlowEntityRowSnapshot thirdPartyOnlySnap = new(
+            Found: true,
+            ObservationSource: "LocalDbSnapshot",
+            TableName: "Shipments",
+            EntityTypeName: "ShipmentEntity",
+            KeyValue: "s-3",
+            ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "s-3",
+                ["TenantId"] = thirdPartyTenant
+            },
+            HasDbTenantScopePath: true,
+            TenantScopeEvaluatedFromModel: true);
+
+        CrossTenantGateDecision blockedNonVictim = CrossTenantVerdictGate.EvaluateWrite(
+            ownerSnapshot: thirdPartyOnlySnap,
+            hasVerifiedTargetRowMutation: true,
+            victimTenantId: victimTenant,
+            attackerTenantId: attackerTenant);
+
+        blockedNonVictim.AllowCritical.Should().BeFalse();
+        blockedNonVictim.AllowFinding.Should().BeFalse();
+        blockedNonVictim.Verdict.Should().Be("NotEvaluated");
+        blockedNonVictim.Reason.Should().Be("VictimRowNotTenantOwned");
+    }
+
+    [Fact]
+    public async Task K3_IncomingLinkTable_ValueVerified_IgnoresSoftDeleted_DetectsShared_AndPromotesSingleTenantToCritical()
+    {
+        const string victimTenant = "11111111-1111-4111-8111-111111111111";
+        const string attackerTenant = "22222222-2222-4222-8222-222222222222";
+
+        await using SqliteConnection conn = new("Data Source=:memory:");
+        await conn.OpenAsync();
+        ServiceCollection services = new();
+        services.AddSingleton(conn);
+        services.AddDbContext<K3LinkTableTestDbContext>(opt => opt.UseSqlite(conn));
+        await using ServiceProvider provider = services.BuildServiceProvider();
+
+        Guid victimActiveId = Guid.Parse("a1000000-0000-4000-8000-000000000001");
+        Guid attackerActiveId = Guid.Parse("a2000000-0000-4000-8000-000000000002");
+        Guid softDeletedVictimId = Guid.Parse("a3000000-0000-4000-8000-000000000003");
+        Guid sharedBothId = Guid.Parse("a4000000-0000-4000-8000-000000000004");
+
+        using (IServiceScope seedScope = provider.CreateScope())
+        {
+            K3LinkTableTestDbContext db = seedScope.ServiceProvider.GetRequiredService<K3LinkTableTestDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.Accounts.AddRange(
+                new K3AccountEntity { Id = victimActiveId, Handle = "victim-active" },
+                new K3AccountEntity { Id = attackerActiveId, Handle = "attacker-active" },
+                new K3AccountEntity { Id = softDeletedVictimId, Handle = "victim-deleted" },
+                new K3AccountEntity { Id = sharedBothId, Handle = "shared-both" });
+            db.AccountScopeLinks.AddRange(
+                new K3AccountScopeLinkEntity { Id = Guid.NewGuid(), TargetRef = victimActiveId, ScopeBucket = victimTenant, IsDeleted = false },
+                new K3AccountScopeLinkEntity { Id = Guid.NewGuid(), TargetRef = attackerActiveId, ScopeBucket = attackerTenant, IsDeleted = false },
+                new K3AccountScopeLinkEntity { Id = Guid.NewGuid(), TargetRef = softDeletedVictimId, ScopeBucket = victimTenant, IsDeleted = true },
+                new K3AccountScopeLinkEntity { Id = Guid.NewGuid(), TargetRef = sharedBothId, ScopeBucket = victimTenant, IsDeleted = false },
+                new K3AccountScopeLinkEntity { Id = Guid.NewGuid(), TargetRef = sharedBothId, ScopeBucket = attackerTenant, IsDeleted = false });
+            await db.SaveChangesAsync();
+        }
+
+        // 1. Single-tenant active link -> VerifiedLinkTable -> Critical!
+        FlowEntityRowSnapshot activeSnap = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            victimActiveId.ToString("D"),
+            resourceFamilyHint: "accounts");
+        activeSnap.Found.Should().BeTrue();
+        activeSnap.CandidateIncomingLinks.Should().NotBeNullOrEmpty();
+
+        CrossTenantGateDecision activeDecision = CrossTenantVerdictGate.EvaluateWrite(
+            ownerSnapshot: activeSnap,
+            hasVerifiedTargetRowMutation: true,
+            victimTenantId: victimTenant,
+            attackerTenantId: attackerTenant,
+            targetEntityId: victimActiveId.ToString("D"),
+            attackerBaselineEntityId: attackerActiveId.ToString("D"));
+
+        activeDecision.AllowCritical.Should().BeTrue();
+        activeDecision.MaxAllowedSeverity.Should().Be(MSecuritySeverity.Critical);
+        activeDecision.Ownership.ProofSource.Should().Be(RowOwnershipProofSource.VerifiedLinkTable);
+        activeDecision.Ownership.TenantId.Should().Be(victimTenant);
+
+        // 2. Soft-deleted victim link -> ignored -> Unknown (NoTenantDiscriminator) -> Blocked!
+        FlowEntityRowSnapshot softDeletedSnap = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            softDeletedVictimId.ToString("D"),
+            resourceFamilyHint: "accounts");
+        softDeletedSnap.Found.Should().BeTrue();
+
+        CrossTenantGateDecision softDeletedDecision = CrossTenantVerdictGate.EvaluateWrite(
+            ownerSnapshot: softDeletedSnap,
+            hasVerifiedTargetRowMutation: true,
+            victimTenantId: victimTenant,
+            attackerTenantId: attackerTenant,
+            targetEntityId: softDeletedVictimId.ToString("D"),
+            attackerBaselineEntityId: attackerActiveId.ToString("D"));
+
+        softDeletedDecision.AllowCritical.Should().BeFalse();
+        softDeletedDecision.AllowFinding.Should().BeFalse();
+        softDeletedDecision.Verdict.Should().Be("NotEvaluated");
+        softDeletedDecision.Reason.Should().Be("NoTenantDiscriminator");
+
+        // 3. Dual-tenant shared row -> Shared (SharedAcrossMultipleTenants) -> Blocked!
+        FlowEntityRowSnapshot sharedSnap = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+            provider,
+            sharedBothId.ToString("D"),
+            resourceFamilyHint: "accounts");
+        sharedSnap.Found.Should().BeTrue();
+
+        CrossTenantGateDecision sharedDecision = CrossTenantVerdictGate.EvaluateWrite(
+            ownerSnapshot: sharedSnap,
+            hasVerifiedTargetRowMutation: true,
+            victimTenantId: victimTenant,
+            attackerTenantId: attackerTenant,
+            targetEntityId: sharedBothId.ToString("D"),
+            attackerBaselineEntityId: attackerActiveId.ToString("D"));
+
+        sharedDecision.AllowCritical.Should().BeFalse();
+        sharedDecision.AllowFinding.Should().BeFalse();
+        sharedDecision.Verdict.Should().Be("NotEvaluated");
+        sharedDecision.Reason.Should().Be("SharedAcrossMultipleTenants");
+    }
+
+    public sealed class K3AccountEntity
+    {
+        public Guid Id { get; set; }
+
+        public string Handle { get; set; } = string.Empty;
+    }
+
+    public sealed class K3AccountScopeLinkEntity
+    {
+        public Guid Id { get; set; }
+
+        public Guid TargetRef { get; set; }
+
+        public string ScopeBucket { get; set; } = string.Empty;
+
+        public bool IsDeleted { get; set; }
+    }
+
+    public sealed class K3LinkTableTestDbContext(DbContextOptions<K3LinkTableTestDbContext> options) : DbContext(options)
+    {
+        public DbSet<K3AccountEntity> Accounts => Set<K3AccountEntity>();
+
+        public DbSet<K3AccountScopeLinkEntity> AccountScopeLinks => Set<K3AccountScopeLinkEntity>();
     }
 }

@@ -100,6 +100,7 @@ public sealed class CombinatorialMatrixAuthAdapter : ISecurityAuthAdapter
     public const string SigningSecret = "Muonroi-Combinatorial-Ownership-Matrix-HS256-Key-2026!";
     public const string TenantAId = "11111111-1111-4111-8111-111111111111";
     public const string TenantBId = "22222222-2222-4222-8222-222222222222";
+    public const string ThirdPartyTenantId = "99999999-9999-4999-8999-999999999999";
     public const string OwnerUserAId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
     public const string AttackerUserBId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
     public const string BasicUserAId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3";
@@ -289,6 +290,24 @@ public sealed class MatrixActorAccountEntity
     public string DisplayName { get; set; } = string.Empty;
 }
 
+public sealed class MatrixContactAgentEntity
+{
+    public Guid Id { get; set; }
+
+    public string TenantId { get; set; } = string.Empty;
+
+    public string AgentName { get; set; } = string.Empty;
+}
+
+public sealed class MatrixDepotEntity
+{
+    public Guid Id { get; set; }
+
+    public string TenantId { get; set; } = string.Empty;
+
+    public string Name { get; set; } = string.Empty;
+}
+
 public sealed class DirectTenantStandardEntity<TKey>
     where TKey : notnull
 {
@@ -413,13 +432,120 @@ public sealed class SharedCatalogEntity<TKey>
     public string Status { get; set; } = "Active";
 }
 
+public sealed class RequiredBusinessFkCatalogEntity<TKey>
+    where TKey : notnull
+{
+    public TKey Id { get; set; } = default!;
+
+    public Guid ContactAgentId { get; set; }
+
+    [ForeignKey(nameof(ContactAgentId))]
+    public MatrixContactAgentEntity? ContactAgent { get; set; }
+
+    public string Code { get; set; } = string.Empty;
+
+    public string Title { get; set; } = string.Empty;
+
+    public string Status { get; set; } = "Active";
+
+    public string CreatedBy { get; set; } = string.Empty;
+
+    public string UpdatedBy { get; set; } = string.Empty;
+}
+
+public sealed class DualParentBeforeOwnerEntity<TKey>
+    where TKey : notnull
+{
+    public TKey Id { get; set; } = default!;
+
+    public Guid ApproverAgentId { get; set; }
+
+    [ForeignKey(nameof(ApproverAgentId))]
+    public MatrixContactAgentEntity? ApproverAgent { get; set; }
+
+    public Guid DepotId { get; set; }
+
+    [ForeignKey(nameof(DepotId))]
+    public MatrixDepotEntity? Depot { get; set; }
+
+    public string Code { get; set; } = string.Empty;
+
+    public string Title { get; set; } = string.Empty;
+
+    public string Status { get; set; } = "Active";
+
+    public string CreatedBy { get; set; } = string.Empty;
+
+    public string UpdatedBy { get; set; } = string.Empty;
+}
+
+public sealed class DualParentAfterOwnerEntity<TKey>
+    where TKey : notnull
+{
+    public TKey Id { get; set; } = default!;
+
+    public Guid DepotId { get; set; }
+
+    [ForeignKey(nameof(DepotId))]
+    public MatrixDepotEntity? Depot { get; set; }
+
+    public Guid ReviewAgentId { get; set; }
+
+    [ForeignKey(nameof(ReviewAgentId))]
+    public MatrixContactAgentEntity? ReviewAgent { get; set; }
+
+    public string Code { get; set; } = string.Empty;
+
+    public string Title { get; set; } = string.Empty;
+
+    public string Status { get; set; } = "Active";
+
+    public string CreatedBy { get; set; } = string.Empty;
+
+    public string UpdatedBy { get; set; } = string.Empty;
+}
+
+public sealed class IncomingLinkItemEntity<TKey>
+    where TKey : notnull
+{
+    public TKey Id { get; set; } = default!;
+
+    public string Code { get; set; } = string.Empty;
+
+    public string Title { get; set; } = string.Empty;
+
+    public string Status { get; set; } = "Active";
+}
+
+public sealed class MatrixItemTenantLinkEntity<TKey>
+    where TKey : notnull
+{
+    public Guid Id { get; set; }
+
+    public TKey TargetItemId { get; set; } = default!;
+
+    public string ScopeTenantCode { get; set; } = string.Empty;
+
+    public bool IsDeleted { get; set; }
+}
+
 /// <summary>
 /// Closed-generic EF Core <see cref="DbContext"/> providing an isolated, authentic <c>IModel</c> for each
 /// <c>(OwnershipModelAxis, FkStateAxis, ParentEntityKind, KeyTypeAxis)</c> entity shape.
 /// </summary>
-public sealed class MatrixDbContext<TEntity>(DbContextOptions<MatrixDbContext<TEntity>> options) : DbContext(options)
+public class MatrixDbContext<TEntity> : DbContext
     where TEntity : class
 {
+    public MatrixDbContext(DbContextOptions<MatrixDbContext<TEntity>> options)
+        : base(options)
+    {
+    }
+
+    protected MatrixDbContext(DbContextOptions options)
+        : base(options)
+    {
+    }
+
     public DbSet<TEntity> MatrixItems => Set<TEntity>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -478,6 +604,63 @@ public sealed class MatrixDbContext<TEntity>(DbContextOptions<MatrixDbContext<TE
                 .HasForeignKey(nameof(RequiredAuditFkCatalogEntity<Guid>.CreatedById))
                 .IsRequired();
         }
+        else if (genericDef == typeof(RequiredBusinessFkCatalogEntity<>))
+        {
+            modelBuilder.Entity<MatrixContactAgentEntity>().ToTable("MatrixContactAgents").HasKey(static x => x.Id);
+            entity.HasOne<MatrixContactAgentEntity>(nameof(RequiredBusinessFkCatalogEntity<Guid>.ContactAgent))
+                .WithMany()
+                .HasForeignKey(nameof(RequiredBusinessFkCatalogEntity<Guid>.ContactAgentId))
+                .IsRequired();
+        }
+        else if (genericDef == typeof(DualParentBeforeOwnerEntity<>))
+        {
+            modelBuilder.Entity<MatrixContactAgentEntity>().ToTable("MatrixContactAgents").HasKey(static x => x.Id);
+            modelBuilder.Entity<MatrixDepotEntity>().ToTable("MatrixDepots").HasKey(static x => x.Id);
+            entity.HasOne<MatrixContactAgentEntity>(nameof(DualParentBeforeOwnerEntity<Guid>.ApproverAgent))
+                .WithMany()
+                .HasForeignKey(nameof(DualParentBeforeOwnerEntity<Guid>.ApproverAgentId))
+                .IsRequired();
+            entity.HasOne<MatrixDepotEntity>(nameof(DualParentBeforeOwnerEntity<Guid>.Depot))
+                .WithMany()
+                .HasForeignKey(nameof(DualParentBeforeOwnerEntity<Guid>.DepotId))
+                .IsRequired();
+        }
+        else if (genericDef == typeof(DualParentAfterOwnerEntity<>))
+        {
+            modelBuilder.Entity<MatrixDepotEntity>().ToTable("MatrixDepots").HasKey(static x => x.Id);
+            modelBuilder.Entity<MatrixContactAgentEntity>().ToTable("MatrixContactAgents").HasKey(static x => x.Id);
+            entity.HasOne<MatrixDepotEntity>(nameof(DualParentAfterOwnerEntity<Guid>.Depot))
+                .WithMany()
+                .HasForeignKey(nameof(DualParentAfterOwnerEntity<Guid>.DepotId))
+                .IsRequired();
+            entity.HasOne<MatrixContactAgentEntity>(nameof(DualParentAfterOwnerEntity<Guid>.ReviewAgent))
+                .WithMany()
+                .HasForeignKey(nameof(DualParentAfterOwnerEntity<Guid>.ReviewAgentId))
+                .IsRequired();
+        }
+    }
+}
+
+/// <summary>
+/// Specialized <see cref="MatrixDbContext{TEntity}"/> for K3 (<see cref="OwnershipModelAxis.IncomingLinkTable"/>),
+/// exposing the pure logical link table <see cref="MatrixItemTenantLinkEntity{TKey}"/> as a <see cref="DbSet{TEntity}"/>
+/// with zero EF Core foreign keys.
+/// </summary>
+public sealed class MatrixIncomingLinkDbContext<TKey>(
+    DbContextOptions<MatrixIncomingLinkDbContext<TKey>> options)
+    : MatrixDbContext<IncomingLinkItemEntity<TKey>>(options)
+    where TKey : notnull
+{
+    public DbSet<MatrixItemTenantLinkEntity<TKey>> ItemTenantLinks => Set<MatrixItemTenantLinkEntity<TKey>>();
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        base.OnModelCreating(modelBuilder);
+
+        EntityTypeBuilder<MatrixItemTenantLinkEntity<TKey>> link = modelBuilder.Entity<MatrixItemTenantLinkEntity<TKey>>();
+        link.ToTable("MatrixItemTenantLinks");
+        link.HasKey(static x => x.Id);
+        link.Property(static x => x.Id).ValueGeneratedNever();
     }
 }
 
@@ -617,12 +800,17 @@ internal static class MatrixKeyHelper
         };
 
     public static Expression<Func<TEntity, bool>> BuildIdEqualsPredicate<TEntity, TKey>(TKey id)
-        where TKey : notnull
+        where TKey : notnull => BuildPropertyEqualsPredicate<TEntity, TKey>("Id", id);
+
+    public static Expression<Func<TEntity, bool>> BuildPropertyEqualsPredicate<TEntity, TValue>(
+        string propertyName,
+        TValue value)
+        where TValue : notnull
     {
         ParameterExpression param = Expression.Parameter(typeof(TEntity), "x");
-        MemberExpression idProp = Expression.Property(param, "Id");
-        ConstantExpression idConst = Expression.Constant(id, typeof(TKey));
-        BinaryExpression body = Expression.Equal(idProp, idConst);
+        MemberExpression prop = Expression.Property(param, propertyName);
+        ConstantExpression valConst = Expression.Constant(value, typeof(TValue));
+        BinaryExpression body = Expression.Equal(prop, valConst);
         return Expression.Lambda<Func<TEntity, bool>>(body, param);
     }
 
@@ -1863,6 +2051,907 @@ internal sealed class SharedCatalogStore<TKey>(
     }
 }
 
+internal sealed class RequiredBusinessFkCatalogStore<TKey>(
+    MatrixDbContext<RequiredBusinessFkCatalogEntity<TKey>> db,
+    CombinatorialMatrixRunConfig config) : IMatrixItemStore
+    where TKey : notnull
+{
+    private static readonly Guid AgentAId = Guid.Parse("c1111111-1111-4111-8111-111111111111");
+    private static readonly Guid AgentBId = Guid.Parse("c2222222-2222-4222-8222-222222222222");
+
+    public async Task EnsureSeededAsync(CancellationToken cancellationToken)
+    {
+        await db.Database.EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        if (await db.MatrixItems.AnyAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        db.Set<MatrixContactAgentEntity>().AddRange(
+            new MatrixContactAgentEntity { Id = AgentAId, TenantId = CombinatorialMatrixAuthAdapter.TenantAId, AgentName = "ContactAgent-A" },
+            new MatrixContactAgentEntity { Id = AgentBId, TenantId = CombinatorialMatrixAuthAdapter.TenantBId, AgentName = "ContactAgent-B" });
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+
+        (string t1, string s1) = MatrixKeyHelper.ResolveSeedValues(config, "BizFkCatalog", 1);
+        (string t2, string s2) = MatrixKeyHelper.ResolveSeedValues(config, "BizFkCatalog", 2);
+        string aCreator = MatrixKeyHelper.ResolveCreator(config, CombinatorialMatrixAuthAdapter.OwnerUserAId);
+        string bCreator = MatrixKeyHelper.ResolveCreator(config, CombinatorialMatrixAuthAdapter.AttackerUserBId);
+
+        db.MatrixItems.AddRange(
+            new RequiredBusinessFkCatalogEntity<TKey>
+            {
+                Id = MatrixKeyHelper.NewKey<TKey>(1),
+                ContactAgentId = AgentAId,
+                Code = "CA001",
+                Title = t1,
+                Status = s1,
+                CreatedBy = aCreator,
+                UpdatedBy = aCreator
+            },
+            new RequiredBusinessFkCatalogEntity<TKey>
+            {
+                Id = MatrixKeyHelper.NewKey<TKey>(2),
+                ContactAgentId = AgentBId,
+                Code = "CB001",
+                Title = t2,
+                Status = s2,
+                CreatedBy = bCreator,
+                UpdatedBy = bCreator
+            });
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<MatrixItemDto> CreateAsync(
+        string callerTenant,
+        string callerUser,
+        CreateMatrixItemRequest request,
+        CancellationToken cancellationToken)
+    {
+        (string code, string title, string status) = MatrixKeyHelper.ResolveCreateValues(config, request);
+        string creator = MatrixKeyHelper.ResolveCreator(config, callerUser);
+        Guid agentId = string.Equals(callerTenant, CombinatorialMatrixAuthAdapter.TenantBId, StringComparison.OrdinalIgnoreCase)
+            ? AgentBId
+            : AgentAId;
+
+        RequiredBusinessFkCatalogEntity<TKey> entity = new()
+        {
+            Id = MatrixKeyHelper.NewKey<TKey>(9),
+            ContactAgentId = agentId,
+            Code = code,
+            Title = title,
+            Status = status,
+            CreatedBy = creator,
+            UpdatedBy = creator
+        };
+        db.MatrixItems.Add(entity);
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return ToDto(entity);
+    }
+
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, CancellationToken cancellationToken)
+    {
+        // Shared resource: intentionally no tenant filter despite required business FK.
+        List<RequiredBusinessFkCatalogEntity<TKey>> rows = await db.MatrixItems.AsNoTracking().ToListAsync(cancellationToken).ConfigureAwait(false);
+        return rows.Select(ToDto).ToList();
+    }
+
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return null;
+        }
+
+        RequiredBusinessFkCatalogEntity<TKey>? row = await db.MatrixItems
+            .AsNoTracking()
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<RequiredBusinessFkCatalogEntity<TKey>, TKey>(typedId))
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+        return row is null ? null : ToDto(row);
+    }
+
+    public async Task<MatrixItemDto?> UpdateAsync(
+        string rawId,
+        string callerTenant,
+        string callerUser,
+        UpdateMatrixItemRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return null;
+        }
+
+        RequiredBusinessFkCatalogEntity<TKey>? row = await db.MatrixItems
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<RequiredBusinessFkCatalogEntity<TKey>, TKey>(typedId))
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (row is null)
+        {
+            return null;
+        }
+
+        bool changed = false;
+        if (!string.IsNullOrWhiteSpace(request.Title) && !string.Equals(row.Title, request.Title.Trim(), StringComparison.Ordinal))
+        {
+            row.Title = request.Title.Trim();
+            changed = true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Status) && !string.Equals(row.Status, request.Status.Trim(), StringComparison.Ordinal))
+        {
+            row.Status = request.Status.Trim();
+            changed = true;
+        }
+
+        if (changed)
+        {
+            row.UpdatedBy = MatrixKeyHelper.ResolveCreator(config, callerUser);
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return ToDto(row);
+    }
+
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return false;
+        }
+
+        RequiredBusinessFkCatalogEntity<TKey>? row = await db.MatrixItems
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<RequiredBusinessFkCatalogEntity<TKey>, TKey>(typedId))
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (row is null)
+        {
+            return false;
+        }
+
+        db.MatrixItems.Remove(row);
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private static MatrixItemDto ToDto(RequiredBusinessFkCatalogEntity<TKey> e) =>
+        new(e.Id, MatrixKeyHelper.FormatKey(e.Id), e.Code, e.Title, e.Status, e.CreatedBy, e.UpdatedBy);
+}
+
+internal sealed class DualParentBeforeOwnerStore<TKey>(
+    MatrixDbContext<DualParentBeforeOwnerEntity<TKey>> db,
+    CombinatorialMatrixRunConfig config) : IMatrixItemStore
+    where TKey : notnull
+{
+    private static readonly Guid DepotAId = Guid.Parse("d1111111-1111-4111-8111-111111111111");
+    private static readonly Guid DepotBId = Guid.Parse("d2222222-2222-4222-8222-222222222222");
+    private static readonly Guid ThirdPartyAgentId = Guid.Parse("c9999999-9999-4999-8999-999999999999");
+    private static readonly Guid AttackerAgentId = Guid.Parse("c2222222-2222-4222-8222-222222222222");
+
+    private Guid ResolveSecondaryAgentId() =>
+        config.Spec.FkState == FkStateAxis.DualParentAttackerBeforeOwner
+            ? AttackerAgentId
+            : ThirdPartyAgentId;
+
+    public async Task EnsureSeededAsync(CancellationToken cancellationToken)
+    {
+        await db.Database.EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        if (await db.MatrixItems.AnyAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        db.Set<MatrixDepotEntity>().AddRange(
+            new MatrixDepotEntity { Id = DepotAId, TenantId = CombinatorialMatrixAuthAdapter.TenantAId, Name = "Depot-A" },
+            new MatrixDepotEntity { Id = DepotBId, TenantId = CombinatorialMatrixAuthAdapter.TenantBId, Name = "Depot-B" });
+        db.Set<MatrixContactAgentEntity>().AddRange(
+            new MatrixContactAgentEntity { Id = ThirdPartyAgentId, TenantId = CombinatorialMatrixAuthAdapter.ThirdPartyTenantId, AgentName = "ExternalApprover-9999" },
+            new MatrixContactAgentEntity { Id = AttackerAgentId, TenantId = CombinatorialMatrixAuthAdapter.TenantBId, AgentName = "AttackerApprover-B" });
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+
+        (string aTitle, string aStatus) = MatrixKeyHelper.ResolveSeedValues(config, "DualBeforeA", 1);
+        (string bTitle, string bStatus) = MatrixKeyHelper.ResolveSeedValues(config, "DualBeforeB", 1);
+        string aCreator = MatrixKeyHelper.ResolveCreator(config, CombinatorialMatrixAuthAdapter.OwnerUserAId);
+        string bCreator = MatrixKeyHelper.ResolveCreator(config, CombinatorialMatrixAuthAdapter.AttackerUserBId);
+        Guid secondaryAgentId = ResolveSecondaryAgentId();
+
+        db.MatrixItems.AddRange(
+            new DualParentBeforeOwnerEntity<TKey>
+            {
+                Id = MatrixKeyHelper.NewKey<TKey>(1),
+                ApproverAgentId = secondaryAgentId,
+                DepotId = DepotAId,
+                Code = "DA001",
+                Title = aTitle,
+                Status = aStatus,
+                CreatedBy = aCreator,
+                UpdatedBy = aCreator
+            },
+            new DualParentBeforeOwnerEntity<TKey>
+            {
+                Id = MatrixKeyHelper.NewKey<TKey>(2),
+                ApproverAgentId = secondaryAgentId,
+                DepotId = DepotBId,
+                Code = "DB001",
+                Title = bTitle,
+                Status = bStatus,
+                CreatedBy = bCreator,
+                UpdatedBy = bCreator
+            });
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<MatrixItemDto> CreateAsync(
+        string callerTenant,
+        string callerUser,
+        CreateMatrixItemRequest request,
+        CancellationToken cancellationToken)
+    {
+        (string code, string title, string status) = MatrixKeyHelper.ResolveCreateValues(config, request);
+        string creator = MatrixKeyHelper.ResolveCreator(config, callerUser);
+        Guid depotId = string.Equals(callerTenant, CombinatorialMatrixAuthAdapter.TenantBId, StringComparison.OrdinalIgnoreCase)
+            ? DepotBId
+            : DepotAId;
+
+        DualParentBeforeOwnerEntity<TKey> entity = new()
+        {
+            Id = MatrixKeyHelper.NewKey<TKey>(9),
+            ApproverAgentId = ResolveSecondaryAgentId(),
+            DepotId = depotId,
+            Code = code,
+            Title = title,
+            Status = status,
+            CreatedBy = creator,
+            UpdatedBy = creator
+        };
+        db.MatrixItems.Add(entity);
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return ToDto(entity);
+    }
+
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, CancellationToken cancellationToken)
+    {
+        IQueryable<DualParentBeforeOwnerEntity<TKey>> query = db.MatrixItems.AsNoTracking();
+        if (!config.IsLeaky)
+        {
+            query = query.Where(x => x.Depot != null && x.Depot.TenantId == callerTenant);
+        }
+
+        List<DualParentBeforeOwnerEntity<TKey>> rows = await query.ToListAsync(cancellationToken).ConfigureAwait(false);
+        return rows.Select(ToDto).ToList();
+    }
+
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return null;
+        }
+
+        IQueryable<DualParentBeforeOwnerEntity<TKey>> query = db.MatrixItems
+            .AsNoTracking()
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<DualParentBeforeOwnerEntity<TKey>, TKey>(typedId));
+        if (!config.IsLeaky)
+        {
+            query = query.Where(x => x.Depot != null && x.Depot.TenantId == callerTenant);
+        }
+
+        DualParentBeforeOwnerEntity<TKey>? row = await query.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        return row is null ? null : ToDto(row);
+    }
+
+    public async Task<MatrixItemDto?> UpdateAsync(
+        string rawId,
+        string callerTenant,
+        string callerUser,
+        UpdateMatrixItemRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return null;
+        }
+
+        IQueryable<DualParentBeforeOwnerEntity<TKey>> query = db.MatrixItems
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<DualParentBeforeOwnerEntity<TKey>, TKey>(typedId));
+        if (!config.IsLeaky)
+        {
+            query = query.Where(x => x.Depot != null && x.Depot.TenantId == callerTenant);
+        }
+
+        DualParentBeforeOwnerEntity<TKey>? row = await query.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        if (row is null)
+        {
+            return null;
+        }
+
+        bool changed = false;
+        if (!string.IsNullOrWhiteSpace(request.Title) && !string.Equals(row.Title, request.Title.Trim(), StringComparison.Ordinal))
+        {
+            row.Title = request.Title.Trim();
+            changed = true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Status) && !string.Equals(row.Status, request.Status.Trim(), StringComparison.Ordinal))
+        {
+            row.Status = request.Status.Trim();
+            changed = true;
+        }
+
+        if (changed)
+        {
+            row.UpdatedBy = MatrixKeyHelper.ResolveCreator(config, callerUser);
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return ToDto(row);
+    }
+
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return false;
+        }
+
+        IQueryable<DualParentBeforeOwnerEntity<TKey>> query = db.MatrixItems
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<DualParentBeforeOwnerEntity<TKey>, TKey>(typedId));
+        if (!config.IsLeaky)
+        {
+            query = query.Where(x => x.Depot != null && x.Depot.TenantId == callerTenant);
+        }
+
+        DualParentBeforeOwnerEntity<TKey>? row = await query.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        if (row is null)
+        {
+            return false;
+        }
+
+        db.MatrixItems.Remove(row);
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private static MatrixItemDto ToDto(DualParentBeforeOwnerEntity<TKey> e) =>
+        new(e.Id, MatrixKeyHelper.FormatKey(e.Id), e.Code, e.Title, e.Status, e.CreatedBy, e.UpdatedBy);
+}
+
+internal sealed class DualParentAfterOwnerStore<TKey>(
+    MatrixDbContext<DualParentAfterOwnerEntity<TKey>> db,
+    CombinatorialMatrixRunConfig config) : IMatrixItemStore
+    where TKey : notnull
+{
+    private static readonly Guid DepotAId = Guid.Parse("d1111111-1111-4111-8111-111111111111");
+    private static readonly Guid DepotBId = Guid.Parse("d2222222-2222-4222-8222-222222222222");
+    private static readonly Guid ThirdPartyAgentId = Guid.Parse("c9999999-9999-4999-8999-999999999999");
+    private static readonly Guid AttackerAgentId = Guid.Parse("c2222222-2222-4222-8222-222222222222");
+
+    private Guid ResolveSecondaryAgentId() =>
+        config.Spec.FkState == FkStateAxis.DualParentAttackerAfterOwner
+            ? AttackerAgentId
+            : ThirdPartyAgentId;
+
+    public async Task EnsureSeededAsync(CancellationToken cancellationToken)
+    {
+        await db.Database.EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        if (await db.MatrixItems.AnyAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        db.Set<MatrixDepotEntity>().AddRange(
+            new MatrixDepotEntity { Id = DepotAId, TenantId = CombinatorialMatrixAuthAdapter.TenantAId, Name = "Depot-A" },
+            new MatrixDepotEntity { Id = DepotBId, TenantId = CombinatorialMatrixAuthAdapter.TenantBId, Name = "Depot-B" });
+        db.Set<MatrixContactAgentEntity>().AddRange(
+            new MatrixContactAgentEntity { Id = ThirdPartyAgentId, TenantId = CombinatorialMatrixAuthAdapter.ThirdPartyTenantId, AgentName = "ExternalReviewer-9999" },
+            new MatrixContactAgentEntity { Id = AttackerAgentId, TenantId = CombinatorialMatrixAuthAdapter.TenantBId, AgentName = "AttackerReviewer-B" });
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+
+        (string aTitle, string aStatus) = MatrixKeyHelper.ResolveSeedValues(config, "DualAfterA", 1);
+        (string bTitle, string bStatus) = MatrixKeyHelper.ResolveSeedValues(config, "DualAfterB", 1);
+        string aCreator = MatrixKeyHelper.ResolveCreator(config, CombinatorialMatrixAuthAdapter.OwnerUserAId);
+        string bCreator = MatrixKeyHelper.ResolveCreator(config, CombinatorialMatrixAuthAdapter.AttackerUserBId);
+        Guid secondaryAgentId = ResolveSecondaryAgentId();
+
+        db.MatrixItems.AddRange(
+            new DualParentAfterOwnerEntity<TKey>
+            {
+                Id = MatrixKeyHelper.NewKey<TKey>(1),
+                DepotId = DepotAId,
+                ReviewAgentId = secondaryAgentId,
+                Code = "DA001",
+                Title = aTitle,
+                Status = aStatus,
+                CreatedBy = aCreator,
+                UpdatedBy = aCreator
+            },
+            new DualParentAfterOwnerEntity<TKey>
+            {
+                Id = MatrixKeyHelper.NewKey<TKey>(2),
+                DepotId = DepotBId,
+                ReviewAgentId = secondaryAgentId,
+                Code = "DB001",
+                Title = bTitle,
+                Status = bStatus,
+                CreatedBy = bCreator,
+                UpdatedBy = bCreator
+            });
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<MatrixItemDto> CreateAsync(
+        string callerTenant,
+        string callerUser,
+        CreateMatrixItemRequest request,
+        CancellationToken cancellationToken)
+    {
+        (string code, string title, string status) = MatrixKeyHelper.ResolveCreateValues(config, request);
+        string creator = MatrixKeyHelper.ResolveCreator(config, callerUser);
+        Guid depotId = string.Equals(callerTenant, CombinatorialMatrixAuthAdapter.TenantBId, StringComparison.OrdinalIgnoreCase)
+            ? DepotBId
+            : DepotAId;
+
+        DualParentAfterOwnerEntity<TKey> entity = new()
+        {
+            Id = MatrixKeyHelper.NewKey<TKey>(9),
+            DepotId = depotId,
+            ReviewAgentId = ResolveSecondaryAgentId(),
+            Code = code,
+            Title = title,
+            Status = status,
+            CreatedBy = creator,
+            UpdatedBy = creator
+        };
+        db.MatrixItems.Add(entity);
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return ToDto(entity);
+    }
+
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, CancellationToken cancellationToken)
+    {
+        IQueryable<DualParentAfterOwnerEntity<TKey>> query = db.MatrixItems.AsNoTracking();
+        if (!config.IsLeaky)
+        {
+            query = query.Where(x => x.Depot != null && x.Depot.TenantId == callerTenant);
+        }
+
+        List<DualParentAfterOwnerEntity<TKey>> rows = await query.ToListAsync(cancellationToken).ConfigureAwait(false);
+        return rows.Select(ToDto).ToList();
+    }
+
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return null;
+        }
+
+        IQueryable<DualParentAfterOwnerEntity<TKey>> query = db.MatrixItems
+            .AsNoTracking()
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<DualParentAfterOwnerEntity<TKey>, TKey>(typedId));
+        if (!config.IsLeaky)
+        {
+            query = query.Where(x => x.Depot != null && x.Depot.TenantId == callerTenant);
+        }
+
+        DualParentAfterOwnerEntity<TKey>? row = await query.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        return row is null ? null : ToDto(row);
+    }
+
+    public async Task<MatrixItemDto?> UpdateAsync(
+        string rawId,
+        string callerTenant,
+        string callerUser,
+        UpdateMatrixItemRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return null;
+        }
+
+        IQueryable<DualParentAfterOwnerEntity<TKey>> query = db.MatrixItems
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<DualParentAfterOwnerEntity<TKey>, TKey>(typedId));
+        if (!config.IsLeaky)
+        {
+            query = query.Where(x => x.Depot != null && x.Depot.TenantId == callerTenant);
+        }
+
+        DualParentAfterOwnerEntity<TKey>? row = await query.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        if (row is null)
+        {
+            return null;
+        }
+
+        bool changed = false;
+        if (!string.IsNullOrWhiteSpace(request.Title) && !string.Equals(row.Title, request.Title.Trim(), StringComparison.Ordinal))
+        {
+            row.Title = request.Title.Trim();
+            changed = true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Status) && !string.Equals(row.Status, request.Status.Trim(), StringComparison.Ordinal))
+        {
+            row.Status = request.Status.Trim();
+            changed = true;
+        }
+
+        if (changed)
+        {
+            row.UpdatedBy = MatrixKeyHelper.ResolveCreator(config, callerUser);
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return ToDto(row);
+    }
+
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return false;
+        }
+
+        IQueryable<DualParentAfterOwnerEntity<TKey>> query = db.MatrixItems
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<DualParentAfterOwnerEntity<TKey>, TKey>(typedId));
+        if (!config.IsLeaky)
+        {
+            query = query.Where(x => x.Depot != null && x.Depot.TenantId == callerTenant);
+        }
+
+        DualParentAfterOwnerEntity<TKey>? row = await query.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        if (row is null)
+        {
+            return false;
+        }
+
+        db.MatrixItems.Remove(row);
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private static MatrixItemDto ToDto(DualParentAfterOwnerEntity<TKey> e) =>
+        new(e.Id, MatrixKeyHelper.FormatKey(e.Id), e.Code, e.Title, e.Status, e.CreatedBy, e.UpdatedBy);
+}
+
+internal sealed class IncomingLinkItemStore<TKey>(
+    MatrixIncomingLinkDbContext<TKey> db,
+    CombinatorialMatrixRunConfig config) : IMatrixItemStore
+    where TKey : notnull
+{
+    public async Task EnsureSeededAsync(CancellationToken cancellationToken)
+    {
+        await db.Database.EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        if (await db.MatrixItems.AnyAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        (string aTitle, string aStatus) = MatrixKeyHelper.ResolveSeedValues(config, "LinkItemA", 1);
+        (string bTitle, string bStatus) = MatrixKeyHelper.ResolveSeedValues(config, "LinkItemB", 1);
+
+        IncomingLinkItemEntity<TKey> itemA = new()
+        {
+            Id = MatrixKeyHelper.NewKey<TKey>(1),
+            Code = "LA001",
+            Title = aTitle,
+            Status = aStatus
+        };
+        IncomingLinkItemEntity<TKey> itemB = new()
+        {
+            Id = MatrixKeyHelper.NewKey<TKey>(2),
+            Code = "LB001",
+            Title = bTitle,
+            Status = bStatus
+        };
+
+        db.MatrixItems.AddRange(itemA, itemB);
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+
+        switch (config.Spec.FkState)
+        {
+            case FkStateAxis.LinkSingleTenantActive:
+                db.ItemTenantLinks.AddRange(
+                    new MatrixItemTenantLinkEntity<TKey>
+                    {
+                        Id = Guid.NewGuid(),
+                        TargetItemId = itemA.Id,
+                        ScopeTenantCode = CombinatorialMatrixAuthAdapter.TenantAId,
+                        IsDeleted = false
+                    },
+                    new MatrixItemTenantLinkEntity<TKey>
+                    {
+                        Id = Guid.NewGuid(),
+                        TargetItemId = itemB.Id,
+                        ScopeTenantCode = CombinatorialMatrixAuthAdapter.TenantBId,
+                        IsDeleted = false
+                    });
+                break;
+
+            case FkStateAxis.LinkSoftDeletedVictim:
+                db.ItemTenantLinks.AddRange(
+                    new MatrixItemTenantLinkEntity<TKey>
+                    {
+                        Id = Guid.NewGuid(),
+                        TargetItemId = itemA.Id,
+                        ScopeTenantCode = CombinatorialMatrixAuthAdapter.TenantAId,
+                        IsDeleted = true
+                    },
+                    new MatrixItemTenantLinkEntity<TKey>
+                    {
+                        Id = Guid.NewGuid(),
+                        TargetItemId = itemB.Id,
+                        ScopeTenantCode = CombinatorialMatrixAuthAdapter.TenantBId,
+                        IsDeleted = false
+                    });
+                break;
+
+            case FkStateAxis.LinkSharedBothTenants:
+                db.ItemTenantLinks.AddRange(
+                    new MatrixItemTenantLinkEntity<TKey>
+                    {
+                        Id = Guid.NewGuid(),
+                        TargetItemId = itemA.Id,
+                        ScopeTenantCode = CombinatorialMatrixAuthAdapter.TenantAId,
+                        IsDeleted = false
+                    },
+                    new MatrixItemTenantLinkEntity<TKey>
+                    {
+                        Id = Guid.NewGuid(),
+                        TargetItemId = itemA.Id,
+                        ScopeTenantCode = CombinatorialMatrixAuthAdapter.TenantBId,
+                        IsDeleted = false
+                    },
+                    new MatrixItemTenantLinkEntity<TKey>
+                    {
+                        Id = Guid.NewGuid(),
+                        TargetItemId = itemB.Id,
+                        ScopeTenantCode = CombinatorialMatrixAuthAdapter.TenantAId,
+                        IsDeleted = false
+                    },
+                    new MatrixItemTenantLinkEntity<TKey>
+                    {
+                        Id = Guid.NewGuid(),
+                        TargetItemId = itemB.Id,
+                        ScopeTenantCode = CombinatorialMatrixAuthAdapter.TenantBId,
+                        IsDeleted = false
+                    });
+                break;
+        }
+
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<MatrixItemDto> CreateAsync(
+        string callerTenant,
+        string callerUser,
+        CreateMatrixItemRequest request,
+        CancellationToken cancellationToken)
+    {
+        (string code, string title, string status) = MatrixKeyHelper.ResolveCreateValues(config, request);
+        IncomingLinkItemEntity<TKey> entity = new()
+        {
+            Id = MatrixKeyHelper.NewKey<TKey>(9),
+            Code = code,
+            Title = title,
+            Status = status
+        };
+
+        db.MatrixItems.Add(entity);
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+
+        switch (config.Spec.FkState)
+        {
+            case FkStateAxis.LinkSingleTenantActive:
+                db.ItemTenantLinks.Add(new MatrixItemTenantLinkEntity<TKey>
+                {
+                    Id = Guid.NewGuid(),
+                    TargetItemId = entity.Id,
+                    ScopeTenantCode = callerTenant,
+                    IsDeleted = false
+                });
+                break;
+
+            case FkStateAxis.LinkSoftDeletedVictim:
+                bool isVictimTenant = string.Equals(callerTenant, CombinatorialMatrixAuthAdapter.TenantAId, StringComparison.OrdinalIgnoreCase);
+                db.ItemTenantLinks.Add(new MatrixItemTenantLinkEntity<TKey>
+                {
+                    Id = Guid.NewGuid(),
+                    TargetItemId = entity.Id,
+                    ScopeTenantCode = callerTenant,
+                    IsDeleted = isVictimTenant
+                });
+                break;
+
+            case FkStateAxis.LinkSharedBothTenants:
+                db.ItemTenantLinks.AddRange(
+                    new MatrixItemTenantLinkEntity<TKey>
+                    {
+                        Id = Guid.NewGuid(),
+                        TargetItemId = entity.Id,
+                        ScopeTenantCode = CombinatorialMatrixAuthAdapter.TenantAId,
+                        IsDeleted = false
+                    },
+                    new MatrixItemTenantLinkEntity<TKey>
+                    {
+                        Id = Guid.NewGuid(),
+                        TargetItemId = entity.Id,
+                        ScopeTenantCode = CombinatorialMatrixAuthAdapter.TenantBId,
+                        IsDeleted = false
+                    });
+                break;
+        }
+
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return ToDto(entity, callerUser);
+    }
+
+    public async Task<IReadOnlyList<MatrixItemDto>> ListAsync(string callerTenant, CancellationToken cancellationToken)
+    {
+        List<IncomingLinkItemEntity<TKey>> allRows = await db.MatrixItems
+            .AsNoTracking()
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        if (config.Spec.FkState == FkStateAxis.LinkSingleTenantActive && config.IsLeaky)
+        {
+            return allRows.Select(r => ToDto(r, CombinatorialMatrixAuthAdapter.SharedOperatorId)).ToList();
+        }
+
+        if (config.Spec.FkState == FkStateAxis.LinkSoftDeletedVictim)
+        {
+            List<TKey> otherTenantActiveIds = await db.ItemTenantLinks
+                .AsNoTracking()
+                .Where(l => !l.IsDeleted && l.ScopeTenantCode != callerTenant)
+                .Select(l => l.TargetItemId)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+            HashSet<TKey> blocked = [.. otherTenantActiveIds];
+            return allRows
+                .Where(r => !blocked.Contains(r.Id))
+                .Select(r => ToDto(r, CombinatorialMatrixAuthAdapter.SharedOperatorId))
+                .ToList();
+        }
+
+        List<TKey> activeLinkedIds = await db.ItemTenantLinks
+            .AsNoTracking()
+            .Where(l => !l.IsDeleted && l.ScopeTenantCode == callerTenant)
+            .Select(l => l.TargetItemId)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+        HashSet<TKey> allowed = [.. activeLinkedIds];
+        return allRows
+            .Where(r => allowed.Contains(r.Id))
+            .Select(r => ToDto(r, CombinatorialMatrixAuthAdapter.SharedOperatorId))
+            .ToList();
+    }
+
+    public async Task<MatrixItemDto?> GetByIdAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return null;
+        }
+
+        if (!await IsAccessibleAsync(typedId, callerTenant, cancellationToken).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        IncomingLinkItemEntity<TKey>? row = await db.MatrixItems
+            .AsNoTracking()
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<IncomingLinkItemEntity<TKey>, TKey>(typedId))
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+        return row is null ? null : ToDto(row, CombinatorialMatrixAuthAdapter.SharedOperatorId);
+    }
+
+    public async Task<MatrixItemDto?> UpdateAsync(
+        string rawId,
+        string callerTenant,
+        string callerUser,
+        UpdateMatrixItemRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return null;
+        }
+
+        if (!await IsAccessibleAsync(typedId, callerTenant, cancellationToken).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        IncomingLinkItemEntity<TKey>? row = await db.MatrixItems
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<IncomingLinkItemEntity<TKey>, TKey>(typedId))
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (row is null)
+        {
+            return null;
+        }
+
+        bool changed = false;
+        if (!string.IsNullOrWhiteSpace(request.Title) && !string.Equals(row.Title, request.Title.Trim(), StringComparison.Ordinal))
+        {
+            row.Title = request.Title.Trim();
+            changed = true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Status) && !string.Equals(row.Status, request.Status.Trim(), StringComparison.Ordinal))
+        {
+            row.Status = request.Status.Trim();
+            changed = true;
+        }
+
+        if (changed)
+        {
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return ToDto(row, callerUser);
+    }
+
+    public async Task<bool> DeleteAsync(string rawId, string callerTenant, CancellationToken cancellationToken)
+    {
+        if (!MatrixKeyHelper.TryParseKey(rawId, out TKey typedId))
+        {
+            return false;
+        }
+
+        if (!await IsAccessibleAsync(typedId, callerTenant, cancellationToken).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        IncomingLinkItemEntity<TKey>? row = await db.MatrixItems
+            .Where(MatrixKeyHelper.BuildIdEqualsPredicate<IncomingLinkItemEntity<TKey>, TKey>(typedId))
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (row is null)
+        {
+            return false;
+        }
+
+        db.MatrixItems.Remove(row);
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private async Task<bool> IsAccessibleAsync(TKey typedId, string callerTenant, CancellationToken cancellationToken)
+    {
+        if (config.Spec.FkState == FkStateAxis.LinkSingleTenantActive && config.IsLeaky)
+        {
+            return true;
+        }
+
+        IQueryable<MatrixItemTenantLinkEntity<TKey>> linksForItem = db.ItemTenantLinks
+            .AsNoTracking()
+            .Where(MatrixKeyHelper.BuildPropertyEqualsPredicate<MatrixItemTenantLinkEntity<TKey>, TKey>(
+                nameof(MatrixItemTenantLinkEntity<TKey>.TargetItemId),
+                typedId));
+
+        if (config.Spec.FkState == FkStateAxis.LinkSoftDeletedVictim)
+        {
+            bool ownedByOtherActiveTenant = await linksForItem
+                .AnyAsync(l => !l.IsDeleted && l.ScopeTenantCode != callerTenant, cancellationToken)
+                .ConfigureAwait(false);
+            return !ownedByOtherActiveTenant;
+        }
+
+        return await linksForItem
+            .AnyAsync(l => !l.IsDeleted && l.ScopeTenantCode == callerTenant, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private MatrixItemDto ToDto(IncomingLinkItemEntity<TKey> e, string callerUser)
+    {
+        string creator = MatrixKeyHelper.ResolveCreator(config, callerUser);
+        return new(e.Id, MatrixKeyHelper.FormatKey(e.Id), e.Code, e.Title, e.Status, creator, creator);
+    }
+}
+
 // ============================================================================
 // Controllers (one operation-specific controller + lightweight /api/account/me)
 // ============================================================================
@@ -2185,6 +3274,30 @@ public sealed class CombinatorialMatrixStartup(IConfiguration configuration)
                 services.AddDbContext<MatrixDbContext<SharedCatalogEntity<TKey>>>(opt => opt.UseSqlite(connection));
                 services.AddScoped<DbContext>(static sp => sp.GetRequiredService<MatrixDbContext<SharedCatalogEntity<TKey>>>());
                 services.AddScoped<IMatrixItemStore, SharedCatalogStore<TKey>>();
+                break;
+
+            case OwnershipModelAxis.RequiredNonOwnershipBusinessFk:
+                services.AddDbContext<MatrixDbContext<RequiredBusinessFkCatalogEntity<TKey>>>(opt => opt.UseSqlite(connection));
+                services.AddScoped<DbContext>(static sp => sp.GetRequiredService<MatrixDbContext<RequiredBusinessFkCatalogEntity<TKey>>>());
+                services.AddScoped<IMatrixItemStore, RequiredBusinessFkCatalogStore<TKey>>();
+                break;
+
+            case OwnershipModelAxis.DualParentConflictingFk when config.Spec.FkState is FkStateAxis.DualParentThirdPartyBeforeOwner or FkStateAxis.DualParentAttackerBeforeOwner:
+                services.AddDbContext<MatrixDbContext<DualParentBeforeOwnerEntity<TKey>>>(opt => opt.UseSqlite(connection));
+                services.AddScoped<DbContext>(static sp => sp.GetRequiredService<MatrixDbContext<DualParentBeforeOwnerEntity<TKey>>>());
+                services.AddScoped<IMatrixItemStore, DualParentBeforeOwnerStore<TKey>>();
+                break;
+
+            case OwnershipModelAxis.DualParentConflictingFk:
+                services.AddDbContext<MatrixDbContext<DualParentAfterOwnerEntity<TKey>>>(opt => opt.UseSqlite(connection));
+                services.AddScoped<DbContext>(static sp => sp.GetRequiredService<MatrixDbContext<DualParentAfterOwnerEntity<TKey>>>());
+                services.AddScoped<IMatrixItemStore, DualParentAfterOwnerStore<TKey>>();
+                break;
+
+            case OwnershipModelAxis.IncomingLinkTable:
+                services.AddDbContext<MatrixIncomingLinkDbContext<TKey>>(opt => opt.UseSqlite(connection));
+                services.AddScoped<DbContext>(static sp => sp.GetRequiredService<MatrixIncomingLinkDbContext<TKey>>());
+                services.AddScoped<IMatrixItemStore, IncomingLinkItemStore<TKey>>();
                 break;
 
             default:

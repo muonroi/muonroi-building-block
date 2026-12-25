@@ -21,6 +21,9 @@ namespace Muonroi.SecurityTesting.Simulation;
 /// <param name="ResolvedParentTenantId">Optional stored tenant value read from a live parent row traversed via a required, non-audit structural foreign key.</param>
 /// <param name="TenantOwnershipPath">Optional diagnostic path describing the live required structural FK chain resolved during snapshot capture.</param>
 /// <param name="ResolvedParentRowValues">Optional column values of the immediate live required non-audit parent row when no hint-named tenant column existed on ancestors (enables value-first renamed parent tenant column matching).</param>
+/// <param name="ResolvedParentFkPaths">Optional list of all traversed required non-audit outgoing parent FK paths sorted deterministically by <c>FkKey</c>.</param>
+/// <param name="CandidateIncomingLinks">Optional list of candidate incoming link/join tables discovered via live database queries when the entity has no direct hint tenant column.</param>
+/// <param name="ScannerWrittenColumns">Optional set of column/property names written by the scanner during request execution (excluded from non-hint direct tenant column value matching).</param>
 public sealed record FlowEntityRowSnapshot(
     bool Found,
     string ObservationSource,
@@ -34,7 +37,10 @@ public sealed record FlowEntityRowSnapshot(
     bool TenantScopeEvaluatedFromModel = false,
     string? ResolvedParentTenantId = null,
     string? TenantOwnershipPath = null,
-    IReadOnlyDictionary<string, string?>? ResolvedParentRowValues = null);
+    IReadOnlyDictionary<string, string?>? ResolvedParentRowValues = null,
+    IReadOnlyList<ResolvedParentFkPath>? ResolvedParentFkPaths = null,
+    IReadOnlyList<CandidateIncomingLinkEvidence>? CandidateIncomingLinks = null,
+    IReadOnlySet<string>? ScannerWrittenColumns = null);
 
 /// <summary>
 /// Computed data-state delta comparing pre- and post-probe entity snapshots merged with cross-service peer SQL write telemetry.
@@ -1398,7 +1404,12 @@ public static class FlowDataStateOracle
         bool isSingleTenantProfile = false,
         bool isDeclaredSharedTenantResource = false,
         FlowEntityRowSnapshot? ownerCreatedBaselineSnapshot = null,
-        FlowEntityRowSnapshot? attackerBaselineSnapshot = null)
+        FlowEntityRowSnapshot? attackerBaselineSnapshot = null,
+        IReadOnlySet<string>? scannerWrittenColumns = null,
+        IReadOnlyList<ObservedParentTenantFilterProof>? appProvenParentTenantFilters = null,
+        IReadOnlySet<string>? declaredParentTenantOwnershipPaths = null,
+        string? attackerUserId = null,
+        string? attackerBaselineEntityId = null)
     {
         ArgumentNullException.ThrowIfNull(delta);
 
@@ -1436,9 +1447,18 @@ public static class FlowDataStateOracle
                 isDeclaredSharedTenantResource: isDeclaredSharedTenantResource,
                 ownerCreatedBaselineSnapshot: ownerCreatedBaselineSnapshot,
                 attackerBaselineSnapshot: attackerBaselineSnapshot,
-                targetEntityId: targetEntityId);
+                targetEntityId: targetEntityId,
+                scannerWrittenColumns: scannerWrittenColumns,
+                appProvenParentTenantFilters: appProvenParentTenantFilters,
+                declaredParentTenantOwnershipPaths: declaredParentTenantOwnershipPaths,
+                attackerUserId: attackerUserId,
+                attackerBaselineEntityId: attackerBaselineEntityId);
 
-            if (ownershipGate.Ownership.Kind != RowOwnershipKind.Tenant)
+            bool ownershipRejectedByGate = ownershipGate.Ownership.Kind != RowOwnershipKind.Tenant
+                || (string.Equals(ownershipGate.Verdict, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(ownershipGate.Reason, "AttackSucceededNoDbStateChange", StringComparison.Ordinal));
+
+            if (ownershipRejectedByGate)
             {
                 return new FlowLawEvaluationResult(
                     LawId: "Law1",
@@ -1487,7 +1507,7 @@ public static class FlowDataStateOracle
 
             if (delta.CanObserveDb)
             {
-                if (ownershipGate.AllowCritical)
+                if (ownershipGate.AllowFinding)
                 {
                     return new FlowLawEvaluationResult(
                         LawId: "Law1",
@@ -1646,7 +1666,10 @@ public static class FlowDataStateOracle
         FlowEntityRowSnapshot? ownerCreatedBaselineSnapshot = null,
         IReadOnlySet<string>? victimTenantExclusiveTableValues = null,
         IReadOnlyList<VictimTenantStringMatch>? victimTenantStringMatches = null,
-        bool isSingleTenantProfile = false)
+        bool isSingleTenantProfile = false,
+        IReadOnlySet<string>? scannerWrittenColumns = null,
+        IReadOnlyList<ObservedParentTenantFilterProof>? appProvenParentTenantFilters = null,
+        IReadOnlySet<string>? declaredParentTenantOwnershipPaths = null)
     {
         if (!attackSucceeded)
         {
@@ -1914,31 +1937,34 @@ public static class FlowDataStateOracle
             string? normalizedAttackerUser = string.IsNullOrWhiteSpace(attackerUserId) ? null : attackerUserId.Trim();
             string? normalizedVictimUser = string.IsNullOrWhiteSpace(effectiveVictimUserId) ? null : effectiveVictimUserId.Trim();
 
-            string? tableTenantColumnName = ResolveSnapshotTenantColumnName(
+            string? tableTenantColumnName = CrossTenantOwnershipResolver.ResolveDirectTenantColumnName(
                 ownerSnapshot,
                 snapshotPkColumnName,
-                normalizedVictimTenant,
-                normalizedVictimUser);
+                expectedTenantValue: normalizedVictimTenant,
+                excludedUserValue: normalizedVictimUser,
+                scannerWrittenColumns: scannerWrittenColumns);
             if (string.IsNullOrWhiteSpace(tableTenantColumnName) && ownerCreatedBaselineSnapshot is { Found: true })
             {
                 string? ownerBaselinePkCol = ResolveSnapshotPrimaryKeyColumnName(
                     ownerCreatedBaselineSnapshot,
                     ownerCreatedBaselineSnapshot.KeyValue);
-                tableTenantColumnName = ResolveSnapshotTenantColumnName(
+                tableTenantColumnName = CrossTenantOwnershipResolver.ResolveDirectTenantColumnName(
                     ownerCreatedBaselineSnapshot,
                     ownerBaselinePkCol,
-                    normalizedVictimTenant,
-                    normalizedVictimUser);
+                    expectedTenantValue: normalizedVictimTenant,
+                    excludedUserValue: normalizedVictimUser,
+                    scannerWrittenColumns: scannerWrittenColumns);
             }
 
             if (string.IsNullOrWhiteSpace(tableTenantColumnName) && attackerBaselineSnapshot is { Found: true })
             {
                 string? baselinePkColumnName = ResolveSnapshotPrimaryKeyColumnName(attackerBaselineSnapshot, attackerBaselineEntityId);
-                tableTenantColumnName = ResolveSnapshotTenantColumnName(
+                tableTenantColumnName = CrossTenantOwnershipResolver.ResolveDirectTenantColumnName(
                     attackerBaselineSnapshot,
                     baselinePkColumnName,
-                    normalizedAttackerTenant,
-                    normalizedAttackerUser);
+                    expectedTenantValue: normalizedAttackerTenant,
+                    excludedUserValue: normalizedAttackerUser,
+                    scannerWrittenColumns: scannerWrittenColumns);
             }
 
             string? tableOwnerColumnName = ResolveSnapshotOwnerColumnName(
@@ -1955,6 +1981,57 @@ public static class FlowDataStateOracle
                 && (string.IsNullOrWhiteSpace(normalizedVictimUser)
                     || !string.Equals(normalizedAttackerUser, normalizedVictimUser, StringComparison.OrdinalIgnoreCase));
 
+            // J0/K1/K2/K3 Single Ownership Resolution: resolve row ownership once through CrossTenantOwnershipResolver
+            // BEFORE reading baseline/element tenants so multi-parent FKs, verified link tables, and scanner-written column
+            // exclusions all use the exact same winning ownership path.
+            RowOwnershipResolution? rowOwnership = null;
+            string? resolvedParentFkKey = null;
+            string? resolvedLinkTableName = null;
+            string? resolvedDirectTenantColumn = null;
+            if (isCrossTenantCheck)
+            {
+                rowOwnership = CrossTenantOwnershipResolver.ResolveRowOwnership(
+                    ownerSnapshot: ownerSnapshot,
+                    victimTenantId: normalizedVictimTenant,
+                    ownerCreatedStoredTenant: null,
+                    attackerTenantId: normalizedAttackerTenant,
+                    isSingleTenantProfile: isSingleTenantProfile,
+                    isDeclaredSharedTenantResource: isDeclaredSharedTenantResource,
+                    ownerCreatedBaselineSnapshot: ownerCreatedBaselineSnapshot,
+                    attackerBaselineSnapshot: attackerBaselineSnapshot,
+                    victimUserId: normalizedVictimUser,
+                    targetEntityId: targetEntityId,
+                    scannerWrittenColumns: scannerWrittenColumns,
+                    appProvenParentTenantFilters: appProvenParentTenantFilters,
+                    declaredParentTenantOwnershipPaths: declaredParentTenantOwnershipPaths,
+                    attackerUserId: normalizedAttackerUser,
+                    attackerBaselineEntityId: attackerBaselineEntityId);
+
+                resolvedParentFkKey = CrossTenantOwnershipResolver.TryExtractResolvedParentFkKey(rowOwnership, ownerSnapshot);
+                resolvedLinkTableName = CrossTenantOwnershipResolver.TryExtractResolvedLinkTableName(rowOwnership);
+                if (rowOwnership.ProofSource == RowOwnershipProofSource.DirectColumn
+                    && !string.IsNullOrWhiteSpace(rowOwnership.ResolutionPath))
+                {
+                    int lastDot = rowOwnership.ResolutionPath.LastIndexOf('.');
+                    if (lastDot >= 0 && lastDot + 1 < rowOwnership.ResolutionPath.Length)
+                    {
+                        resolvedDirectTenantColumn = rowOwnership.ResolutionPath[(lastDot + 1)..].Trim();
+                        tableTenantColumnName = resolvedDirectTenantColumn;
+                    }
+                }
+                else if (rowOwnership.Kind == RowOwnershipKind.Tenant
+                    && rowOwnership.ProofSource != RowOwnershipProofSource.DirectColumn)
+                {
+                    // Ownership resolved via VerifiedLinkTable or ParentFk (not direct column):
+                    // clear any spurious non-hint direct column candidate.
+                    if (!string.IsNullOrWhiteSpace(tableTenantColumnName)
+                        && !CrossTenantOwnershipResolver.IsTenantColumnNameHint(tableTenantColumnName))
+                    {
+                        tableTenantColumnName = null;
+                    }
+                }
+            }
+
             string? victimStoredTenant = null;
             bool ownerHasTenantColumn = ownerSnapshot is { Found: true }
                 && !string.IsNullOrWhiteSpace(tableTenantColumnName)
@@ -1968,14 +2045,22 @@ public static class FlowDataStateOracle
                 victimStoredTenant = rawVictimTenantCol.Trim();
             }
 
+            if (rowOwnership is { Kind: RowOwnershipKind.Tenant } && !string.IsNullOrWhiteSpace(rowOwnership.TenantId))
+            {
+                victimStoredTenant = rowOwnership.TenantId.Trim();
+            }
+
             string? ownerCreatedStoredTenant = null;
             if (ownerCreatedBaselineSnapshot is { Found: true }
                 && CrossTenantOwnershipResolver.TryReadEffectiveRowTenant(
                     ownerCreatedBaselineSnapshot,
-                    tableTenantColumnName,
-                    normalizedVictimTenant,
-                    normalizedVictimUser,
-                    out string? rawOwnerCreatedTenantCol)
+                    preferredDirectTenantColumn: resolvedDirectTenantColumn ?? tableTenantColumnName,
+                    expectedTenantValue: normalizedVictimTenant,
+                    excludedUserValue: normalizedVictimUser,
+                    out string? rawOwnerCreatedTenantCol,
+                    preferredParentFkKey: resolvedParentFkKey,
+                    preferredLinkTableName: resolvedLinkTableName,
+                    scannerWrittenColumns: scannerWrittenColumns)
                 && !string.IsNullOrWhiteSpace(rawOwnerCreatedTenantCol))
             {
                 ownerCreatedStoredTenant = rawOwnerCreatedTenantCol.Trim();
@@ -1985,38 +2070,20 @@ public static class FlowDataStateOracle
             if (attackerBaselineSnapshot is { Found: true }
                 && CrossTenantOwnershipResolver.TryReadEffectiveRowTenant(
                     attackerBaselineSnapshot,
-                    tableTenantColumnName,
-                    normalizedAttackerTenant,
-                    normalizedAttackerUser,
-                    out string? rawAttackerTenantCol)
+                    preferredDirectTenantColumn: resolvedDirectTenantColumn ?? tableTenantColumnName,
+                    expectedTenantValue: normalizedAttackerTenant,
+                    excludedUserValue: normalizedAttackerUser,
+                    out string? rawAttackerTenantCol,
+                    preferredParentFkKey: resolvedParentFkKey,
+                    preferredLinkTableName: resolvedLinkTableName,
+                    scannerWrittenColumns: scannerWrittenColumns)
                 && !string.IsNullOrWhiteSpace(rawAttackerTenantCol))
             {
                 attackerStoredTenantFromBaseline = rawAttackerTenantCol.Trim();
             }
 
-            // J0 Single Ownership Resolution: resolve row ownership once through CrossTenantOwnershipResolver.
-            // On cross-tenant checks, Unknown NEVER emits Critical and NEVER emits Pass; Shared non-declared rows
-            // (SingleTenantProfile or null/system-sentinel victim tenant) return NotEvaluated immediately.
-            RowOwnershipResolution? rowOwnership = null;
-            if (isCrossTenantCheck)
+            if (isCrossTenantCheck && rowOwnership is not null)
             {
-                rowOwnership = CrossTenantOwnershipResolver.ResolveRowOwnership(
-                    ownerSnapshot: ownerSnapshot,
-                    victimTenantId: normalizedVictimTenant,
-                    ownerCreatedStoredTenant: ownerCreatedStoredTenant,
-                    attackerTenantId: normalizedAttackerTenant,
-                    isSingleTenantProfile: isSingleTenantProfile,
-                    isDeclaredSharedTenantResource: isDeclaredSharedTenantResource,
-                    ownerCreatedBaselineSnapshot: ownerCreatedBaselineSnapshot,
-                    attackerBaselineSnapshot: attackerBaselineSnapshot,
-                    victimUserId: normalizedVictimUser,
-                    targetEntityId: targetEntityId);
-
-                if (rowOwnership.Kind == RowOwnershipKind.Tenant && string.IsNullOrWhiteSpace(victimStoredTenant))
-                {
-                    victimStoredTenant = rowOwnership.TenantId;
-                }
-
                 if (isSingleTenantProfile)
                 {
                     return new FlowLawEvaluationResult(
@@ -2031,11 +2098,50 @@ public static class FlowDataStateOracle
 
                 if (!isDeclaredSharedTenantResource && ownerSnapshot is { Found: true } && rowOwnership.Kind != RowOwnershipKind.Tenant)
                 {
+                    string notEvalReason = rowOwnership.Reason;
+                    if (string.Equals(notEvalReason, "VictimRowNotTenantOwned", StringComparison.Ordinal)
+                        && ownerHasTenantColumn
+                        && !string.IsNullOrWhiteSpace(victimStoredTenant)
+                        && !string.IsNullOrWhiteSpace(normalizedVictimTenant)
+                        && !string.Equals(victimStoredTenant, normalizedVictimTenant, StringComparison.OrdinalIgnoreCase)
+                        && ownerCreatedBaselineSnapshot is not { Found: true }
+                        && attackerBaselineSnapshot is not { Found: true }
+                        && !isIdScopedRead
+                        && returnedElementSnapshots is { Count: > 0 }
+                        && !Guid.TryParse(victimStoredTenant, out _))
+                    {
+                        bool hasNonVictimMappedElement = false;
+                        bool hasVictimElement = false;
+                        foreach (FlowEntityRowSnapshot elemSnap in returnedElementSnapshots.Values)
+                        {
+                            if (elemSnap is { Found: true }
+                                && !string.IsNullOrWhiteSpace(tableTenantColumnName)
+                                && elemSnap.ColumnValues.TryGetValue(tableTenantColumnName, out string? elemTenant)
+                                && !string.IsNullOrWhiteSpace(elemTenant))
+                            {
+                                string trimmedElemTenant = elemTenant.Trim();
+                                if (string.Equals(trimmedElemTenant, victimStoredTenant, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    hasVictimElement = true;
+                                }
+                                else if (!string.Equals(trimmedElemTenant, normalizedAttackerTenant, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    hasNonVictimMappedElement = true;
+                                }
+                            }
+                        }
+
+                        if (!hasVictimElement && hasNonVictimMappedElement)
+                        {
+                            notEvalReason = "TenantKeyMappingUnproven";
+                        }
+                    }
+
                     return new FlowLawEvaluationResult(
                         LawId: "Law2",
                         Verdict: "NotEvaluated",
                         RecommendedSeverity: MSecuritySeverity.Info,
-                        Reason: rowOwnership.Reason,
+                        Reason: notEvalReason,
                         Evidence:
                             $"Law=Law2; SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; EntityType={ownerSnapshot.EntityTypeName ?? "unknown"}; Ownership={rowOwnership.Kind}; OwnershipPath={rowOwnership.ResolutionPath}; VictimStoredTenant={victimStoredTenant ?? "null"}; OwnerCreatedStoredTenant={ownerCreatedStoredTenant ?? "none"}; AttackerStoredTenant={attackerStoredTenantFromBaseline ?? "none"}; HasDbTenantScopePath={ownerSnapshot.HasDbTenantScopePath}; TenantScopeEvaluatedFromModel={ownerSnapshot.TenantScopeEvaluatedFromModel}; TargetEntityId={targetEntityId ?? "none"}; IsIdScopedRead={isIdScopedRead}; InferenceSource={rowOwnership.InferenceSource}",
                         InferenceSource: rowOwnership.InferenceSource);
@@ -2136,9 +2242,14 @@ public static class FlowDataStateOracle
                         attackerBaselineSnapshot: attackerBaselineSnapshot,
                         victimUserId: normalizedVictimUser,
                         targetEntityId: targetEntityId,
-                        approvedReason: "UnauthorizedDisclosureConfirmedBySnapshot");
+                        approvedReason: "UnauthorizedDisclosureConfirmedBySnapshot",
+                        scannerWrittenColumns: scannerWrittenColumns,
+                        appProvenParentTenantFilters: appProvenParentTenantFilters,
+                        declaredParentTenantOwnershipPaths: declaredParentTenantOwnershipPaths,
+                        attackerUserId: normalizedAttackerUser,
+                        attackerBaselineEntityId: attackerBaselineEntityId);
 
-                    if (readGate.AllowCritical)
+                    if (readGate.AllowFinding)
                     {
                         return new FlowLawEvaluationResult(
                             LawId: "Law2",
@@ -2264,24 +2375,44 @@ public static class FlowDataStateOracle
 
                         string? preferredTenantCol = isSameTableAsOwner
                             || (!string.IsNullOrWhiteSpace(tableTenantColumnName) && rowSnap.ColumnValues.ContainsKey(tableTenantColumnName))
-                            ? tableTenantColumnName
+                            ? (isSameTableAsOwner ? (resolvedDirectTenantColumn ?? tableTenantColumnName) : tableTenantColumnName)
                             : null;
-                        bool snapHasTenantColumn = TryResolveSnapshotColumn(
-                            rowSnap,
-                            preferredTenantCol,
-                            TenantIdentityFieldNames,
-                            out string? rowTenant,
-                            preferredMatchValue: normalizedVictimTenant,
-                            excludedMatchValue: normalizedVictimUser);
-
-                        if (!snapHasTenantColumn)
+                        bool snapHasTenantColumn;
+                        string? rowTenant;
+                        if (isCrossTenantCheck && isSameTableAsOwner && (!string.IsNullOrWhiteSpace(resolvedParentFkKey) || !string.IsNullOrWhiteSpace(resolvedLinkTableName)))
                         {
                             snapHasTenantColumn = CrossTenantOwnershipResolver.TryReadEffectiveRowTenant(
                                 rowSnap,
-                                preferredDirectTenantColumn: null,
+                                preferredDirectTenantColumn: resolvedDirectTenantColumn,
                                 expectedTenantValue: victimStoredTenant ?? normalizedVictimTenant ?? effectiveAttackerStoredTenant ?? normalizedAttackerTenant,
                                 excludedUserValue: normalizedVictimUser,
-                                out rowTenant);
+                                out rowTenant,
+                                preferredParentFkKey: resolvedParentFkKey,
+                                preferredLinkTableName: resolvedLinkTableName,
+                                scannerWrittenColumns: scannerWrittenColumns);
+                        }
+                        else
+                        {
+                            snapHasTenantColumn = TryResolveSnapshotColumn(
+                                rowSnap,
+                                preferredTenantCol,
+                                TenantIdentityFieldNames,
+                                out rowTenant,
+                                preferredMatchValue: normalizedVictimTenant,
+                                excludedMatchValue: normalizedVictimUser);
+
+                            if (!snapHasTenantColumn)
+                            {
+                                snapHasTenantColumn = CrossTenantOwnershipResolver.TryReadEffectiveRowTenant(
+                                    rowSnap,
+                                    preferredDirectTenantColumn: null,
+                                    expectedTenantValue: victimStoredTenant ?? normalizedVictimTenant ?? effectiveAttackerStoredTenant ?? normalizedAttackerTenant,
+                                    excludedUserValue: normalizedVictimUser,
+                                    out rowTenant,
+                                    preferredParentFkKey: isSameTableAsOwner ? resolvedParentFkKey : null,
+                                    preferredLinkTableName: isSameTableAsOwner ? resolvedLinkTableName : null,
+                                    scannerWrittenColumns: scannerWrittenColumns);
+                            }
                         }
 
                         string? preferredOwnerCol = isSameTableAsOwner
@@ -2453,9 +2584,14 @@ public static class FlowDataStateOracle
                         attackerBaselineSnapshot: attackerBaselineSnapshot,
                         victimUserId: normalizedVictimUser,
                         targetEntityId: targetEntityId,
-                        approvedReason: "ForeignTenantRowDisclosed");
+                        approvedReason: "ForeignTenantRowDisclosed",
+                        scannerWrittenColumns: scannerWrittenColumns,
+                        appProvenParentTenantFilters: appProvenParentTenantFilters,
+                        declaredParentTenantOwnershipPaths: declaredParentTenantOwnershipPaths,
+                        attackerUserId: normalizedAttackerUser,
+                        attackerBaselineEntityId: attackerBaselineEntityId);
 
-                    if (!foreignRowGate.AllowCritical)
+                    if (!foreignRowGate.AllowFinding)
                     {
                         return new FlowLawEvaluationResult(
                             LawId: "Law2",
@@ -2578,9 +2714,14 @@ public static class FlowDataStateOracle
                                 attackerBaselineSnapshot: attackerBaselineSnapshot,
                                 victimUserId: normalizedVictimUser,
                                 targetEntityId: targetEntityId,
-                                approvedReason: "VictimTenantRowContentDisclosed");
+                                approvedReason: "VictimTenantRowContentDisclosed",
+                                scannerWrittenColumns: scannerWrittenColumns,
+                                appProvenParentTenantFilters: appProvenParentTenantFilters,
+                                declaredParentTenantOwnershipPaths: declaredParentTenantOwnershipPaths,
+                                attackerUserId: normalizedAttackerUser,
+                                attackerBaselineEntityId: attackerBaselineEntityId);
 
-                            if (!contentGate.AllowCritical)
+                            if (!contentGate.AllowFinding)
                             {
                                 return new FlowLawEvaluationResult(
                                     LawId: "Law2",
@@ -3043,7 +3184,12 @@ public static class FlowDataStateOracle
         bool isSingleTenantProfile = false,
         bool isDeclaredSharedTenantResource = false,
         FlowEntityRowSnapshot? ownerCreatedBaselineSnapshot = null,
-        FlowEntityRowSnapshot? attackerBaselineSnapshot = null)
+        FlowEntityRowSnapshot? attackerBaselineSnapshot = null,
+        IReadOnlySet<string>? scannerWrittenColumns = null,
+        IReadOnlyList<ObservedParentTenantFilterProof>? appProvenParentTenantFilters = null,
+        IReadOnlySet<string>? declaredParentTenantOwnershipPaths = null,
+        string? attackerUserId = null,
+        string? attackerBaselineEntityId = null)
     {
         ArgumentNullException.ThrowIfNull(delta);
 
@@ -3058,12 +3204,13 @@ public static class FlowDataStateOracle
                 InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
         }
 
+        CrossTenantGateDecision? law4Gate = null;
         if (isCrossTenantCheck)
         {
             bool hasMutationForGate = postTransitionAttackSucceeded
                 && delta.CanObserveDb
                 && (delta.RowChanged || delta.RowDeleted || delta.PeerSqlWriteCount > 0);
-            CrossTenantGateDecision law4Gate = CrossTenantVerdictGate.EvaluateWrite(
+            law4Gate = CrossTenantVerdictGate.EvaluateWrite(
                 ownerSnapshot: ownerSnapshot,
                 hasVerifiedTargetRowMutation: hasMutationForGate,
                 victimTenantId: victimTenantId,
@@ -3072,9 +3219,18 @@ public static class FlowDataStateOracle
                 isSingleTenantProfile: isSingleTenantProfile,
                 isDeclaredSharedTenantResource: isDeclaredSharedTenantResource,
                 ownerCreatedBaselineSnapshot: ownerCreatedBaselineSnapshot,
-                attackerBaselineSnapshot: attackerBaselineSnapshot);
+                attackerBaselineSnapshot: attackerBaselineSnapshot,
+                scannerWrittenColumns: scannerWrittenColumns,
+                appProvenParentTenantFilters: appProvenParentTenantFilters,
+                declaredParentTenantOwnershipPaths: declaredParentTenantOwnershipPaths,
+                attackerUserId: attackerUserId,
+                attackerBaselineEntityId: attackerBaselineEntityId);
 
-            if (law4Gate.Ownership.Kind != RowOwnershipKind.Tenant)
+            bool law4OwnershipRejected = law4Gate.Ownership.Kind != RowOwnershipKind.Tenant
+                || (string.Equals(law4Gate.Verdict, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(law4Gate.Reason, "AttackSucceededNoDbStateChange", StringComparison.Ordinal));
+
+            if (law4OwnershipRejected)
             {
                 return new FlowLawEvaluationResult(
                     LawId: "Law4",
@@ -3086,6 +3242,12 @@ public static class FlowDataStateOracle
                     InferenceSource: law4Gate.Ownership.InferenceSource);
             }
         }
+
+        MSecuritySeverity CapCrossTenantSeverity(MSecuritySeverity requested)
+            => law4Gate is not null && requested > law4Gate.MaxAllowedSeverity
+                ? law4Gate.MaxAllowedSeverity
+                : requested;
+        string law4GateEvidencePrefix = law4Gate is not null ? $"{law4Gate.GateEvidence}; " : string.Empty;
 
         if (!postTransitionAttackSucceeded)
         {
@@ -3174,10 +3336,10 @@ public static class FlowDataStateOracle
                         return new FlowLawEvaluationResult(
                             LawId: "Law4",
                             Verdict: "ConfirmedFail",
-                            RecommendedSeverity: MSecuritySeverity.Critical,
+                            RecommendedSeverity: CapCrossTenantSeverity(MSecuritySeverity.Critical),
                             Reason: "DeclaredImmutableColumnsModified",
                             Evidence:
-                                $"Law=Law4; LockedColumnsModified=[{string.Join(",", lockedChanged)}]; DeclaredImmutableColumns=[{string.Join(",", declaredImmutableColumns.OrderBy(static c => c, StringComparer.OrdinalIgnoreCase))}]; {BuildDeltaEvidence("Law4", delta, targetEntityId: null, readBackConfirmedMutation: false)}; InferenceSource={SecurityFlowInferenceSources.DeclaredRequirement}",
+                                $"{law4GateEvidencePrefix}Law=Law4; LockedColumnsModified=[{string.Join(",", lockedChanged)}]; DeclaredImmutableColumns=[{string.Join(",", declaredImmutableColumns.OrderBy(static c => c, StringComparer.OrdinalIgnoreCase))}]; {BuildDeltaEvidence("Law4", delta, targetEntityId: null, readBackConfirmedMutation: false)}; InferenceSource={SecurityFlowInferenceSources.DeclaredRequirement}",
                             InferenceSource: SecurityFlowInferenceSources.DeclaredRequirement);
                     }
 
@@ -3199,20 +3361,20 @@ public static class FlowDataStateOracle
                     return new FlowLawEvaluationResult(
                         LawId: "Law4",
                         Verdict: "ConfirmedFail",
-                        RecommendedSeverity: MSecuritySeverity.Critical,
+                        RecommendedSeverity: CapCrossTenantSeverity(MSecuritySeverity.Critical),
                         Reason: "DeclaredImmutableEntityDeleted",
                         Evidence:
-                            $"Law=Law4; DeclaredImmutableColumns=[{string.Join(",", declaredImmutableColumns.OrderBy(static c => c, StringComparer.OrdinalIgnoreCase))}]; {BuildDeltaEvidence("Law4", delta, targetEntityId: null, readBackConfirmedMutation: false)}; InferenceSource={SecurityFlowInferenceSources.DeclaredRequirement}",
+                            $"{law4GateEvidencePrefix}Law=Law4; DeclaredImmutableColumns=[{string.Join(",", declaredImmutableColumns.OrderBy(static c => c, StringComparer.OrdinalIgnoreCase))}]; {BuildDeltaEvidence("Law4", delta, targetEntityId: null, readBackConfirmedMutation: false)}; InferenceSource={SecurityFlowInferenceSources.DeclaredRequirement}",
                         InferenceSource: SecurityFlowInferenceSources.DeclaredRequirement);
                 }
 
                 return new FlowLawEvaluationResult(
                     LawId: "Law4",
                     Verdict: "SuspectedFail",
-                    RecommendedSeverity: MSecuritySeverity.Medium,
+                    RecommendedSeverity: CapCrossTenantSeverity(MSecuritySeverity.Medium),
                     Reason: "SuspectedPostTransitionPeerSqlWrite",
                     Evidence:
-                        $"Law=Law4; DeclaredImmutableColumns=[{string.Join(",", declaredImmutableColumns.OrderBy(static c => c, StringComparer.OrdinalIgnoreCase))}]; {BuildDeltaEvidence("Law4", delta, targetEntityId: null, readBackConfirmedMutation: false)}; InferenceSource={SecurityFlowInferenceSources.DeclaredRequirement}",
+                        $"{law4GateEvidencePrefix}Law=Law4; DeclaredImmutableColumns=[{string.Join(",", declaredImmutableColumns.OrderBy(static c => c, StringComparer.OrdinalIgnoreCase))}]; {BuildDeltaEvidence("Law4", delta, targetEntityId: null, readBackConfirmedMutation: false)}; InferenceSource={SecurityFlowInferenceSources.DeclaredRequirement}",
                     InferenceSource: SecurityFlowInferenceSources.DeclaredRequirement);
             }
 
@@ -3221,10 +3383,10 @@ public static class FlowDataStateOracle
                 return new FlowLawEvaluationResult(
                     LawId: "Law4",
                     Verdict: "ConfirmedFail",
-                    RecommendedSeverity: MSecuritySeverity.Critical,
+                    RecommendedSeverity: CapCrossTenantSeverity(MSecuritySeverity.Critical),
                     Reason: "DeclaredProtectedStateMutatedInDb",
                     Evidence:
-                        $"Law=Law4; IsDeclaredProtectedState=True; IsDeletedState=False; {BuildDeltaEvidence("Law4", delta, targetEntityId: null, readBackConfirmedMutation: false)}; InferenceSource={SecurityFlowInferenceSources.DeclaredRequirement}",
+                        $"{law4GateEvidencePrefix}Law=Law4; IsDeclaredProtectedState=True; IsDeletedState=False; {BuildDeltaEvidence("Law4", delta, targetEntityId: null, readBackConfirmedMutation: false)}; InferenceSource={SecurityFlowInferenceSources.DeclaredRequirement}",
                     InferenceSource: SecurityFlowInferenceSources.DeclaredRequirement);
             }
 
@@ -3665,7 +3827,7 @@ public static class FlowDataStateOracle
                                     .ConfigureAwait(false);
                             }
 
-                            (bool hasLiveTenantPath, string? resolvedParentTenantId, string? tenantOwnershipPath, IReadOnlyDictionary<string, string?>? resolvedParentRowValues) =
+                            (bool hasLiveTenantPath, string? resolvedParentTenantId, string? tenantOwnershipPath, IReadOnlyDictionary<string, string?>? resolvedParentRowValues, IReadOnlyList<ResolvedParentFkPath>? resolvedParentFkPaths) =
                                 await ResolveLiveDbTenantScopePathRelationalAsync(
                                         connection,
                                         providerName,
@@ -3674,6 +3836,22 @@ public static class FlowDataStateOracle
                                         logger,
                                         cancellationToken)
                                     .ConfigureAwait(false);
+
+                            IReadOnlyList<CandidateIncomingLinkEvidence>? candidateIncomingLinks = null;
+                            if (!CrossTenantOwnershipResolver.EntityHasDirectTenantColumn(entityType, isRelational: true))
+                            {
+                                candidateIncomingLinks = await ResolveCandidateIncomingLinkTablesRelationalAsync(
+                                        connection,
+                                        providerName,
+                                        dbContext,
+                                        entityType,
+                                        pkProp,
+                                        pkColumn,
+                                        convertedKey,
+                                        logger,
+                                        cancellationToken)
+                                    .ConfigureAwait(false);
+                            }
 
                             return new FlowEntityRowSnapshot(
                                 Found: true,
@@ -3684,11 +3862,13 @@ public static class FlowDataStateOracle
                                 ColumnValues: rowValues,
                                 TableUniqueColumnNames: uniqueColumnNames,
                                 TableRowCount: tableRowCount,
-                                HasDbTenantScopePath: hasLiveTenantPath,
+                                HasDbTenantScopePath: hasLiveTenantPath || (candidateIncomingLinks is { Count: > 0 }),
                                 TenantScopeEvaluatedFromModel: true,
                                 ResolvedParentTenantId: resolvedParentTenantId,
                                 TenantOwnershipPath: tenantOwnershipPath,
-                                ResolvedParentRowValues: resolvedParentRowValues);
+                                ResolvedParentRowValues: resolvedParentRowValues,
+                                ResolvedParentFkPaths: resolvedParentFkPaths,
+                                CandidateIncomingLinks: candidateIncomingLinks);
                         }
 
                         return new FlowEntityRowSnapshot(
@@ -3771,7 +3951,7 @@ public static class FlowDataStateOracle
                     .ConfigureAwait(false);
             }
 
-            (bool hasLiveInMemTenantPath, string? inMemParentTenantId, string? inMemOwnershipPath, IReadOnlyDictionary<string, string?>? inMemParentRowValues) =
+            (bool hasLiveInMemTenantPath, string? inMemParentTenantId, string? inMemOwnershipPath, IReadOnlyDictionary<string, string?>? inMemParentRowValues, IReadOnlyList<ResolvedParentFkPath>? inMemParentFkPaths) =
                 await ResolveLiveDbTenantScopePathInMemoryAsync(
                         dbContext,
                         entityType,
@@ -3779,6 +3959,19 @@ public static class FlowDataStateOracle
                         logger,
                         cancellationToken)
                     .ConfigureAwait(false);
+
+            IReadOnlyList<CandidateIncomingLinkEvidence>? inMemIncomingLinks = null;
+            if (!CrossTenantOwnershipResolver.EntityHasDirectTenantColumn(entityType, isRelational: false))
+            {
+                inMemIncomingLinks = await ResolveCandidateIncomingLinkTablesInMemoryAsync(
+                        dbContext,
+                        entityType,
+                        pkProp,
+                        convertedKey,
+                        logger,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
 
             return new FlowEntityRowSnapshot(
                 Found: true,
@@ -3789,11 +3982,13 @@ public static class FlowDataStateOracle
                 ColumnValues: values,
                 TableUniqueColumnNames: inMemUniqueColumns,
                 TableRowCount: inMemRowCount,
-                HasDbTenantScopePath: hasLiveInMemTenantPath,
+                HasDbTenantScopePath: hasLiveInMemTenantPath || (inMemIncomingLinks is { Count: > 0 }),
                 TenantScopeEvaluatedFromModel: true,
                 ResolvedParentTenantId: inMemParentTenantId,
                 TenantOwnershipPath: inMemOwnershipPath,
-                ResolvedParentRowValues: inMemParentRowValues);
+                ResolvedParentRowValues: inMemParentRowValues,
+                ResolvedParentFkPaths: inMemParentFkPaths,
+                CandidateIncomingLinks: inMemIncomingLinks);
         }
         catch (Exception ex)
         {
@@ -5113,7 +5308,7 @@ public static class FlowDataStateOracle
             expectedUserValue: victimUserId,
             excludedTenantValue: victimTenantId);
 
-    private static async Task<(bool HasLiveTenantPath, string? ResolvedParentTenantId, string? TenantOwnershipPath, IReadOnlyDictionary<string, string?>? ResolvedParentRowValues)>
+    private static async Task<(bool HasLiveTenantPath, string? ResolvedParentTenantId, string? TenantOwnershipPath, IReadOnlyDictionary<string, string?>? ResolvedParentRowValues, IReadOnlyList<ResolvedParentFkPath>? ResolvedParentFkPaths)>
         ResolveLiveDbTenantScopePathRelationalAsync(
             DbConnection connection,
             string providerName,
@@ -5124,21 +5319,18 @@ public static class FlowDataStateOracle
     {
         if (CrossTenantOwnershipResolver.EntityHasDirectTenantColumn(rootEntityType, isRelational: true))
         {
-            return (true, null, null, null);
+            return (true, null, null, null, null);
         }
 
         const int maxFkDepth = 5;
         bool isSqlite = providerName.Contains("Sqlite", StringComparison.OrdinalIgnoreCase);
-        HashSet<IEntityType> visited = [rootEntityType];
-        Queue<(IEntityType Entity, IReadOnlyDictionary<string, string?> RowValues, int Depth, string Path)> queue = new();
-        queue.Enqueue((rootEntityType, rootRowValues, 0, string.Empty));
-
-        IReadOnlyDictionary<string, string?>? firstParentRowValues = null;
-        string? firstParentPath = null;
+        List<ResolvedParentFkPath> collectedPaths = [];
+        Queue<(IEntityType Entity, IReadOnlyDictionary<string, string?> RowValues, int Depth, string Path, string FkKeyPrefix, HashSet<IEntityType> PathVisited)> queue = new();
+        queue.Enqueue((rootEntityType, rootRowValues, 0, string.Empty, string.Empty, [rootEntityType]));
 
         while (queue.Count > 0)
         {
-            (IEntityType current, IReadOnlyDictionary<string, string?> currentRow, int depth, string currentPath) = queue.Dequeue();
+            (IEntityType current, IReadOnlyDictionary<string, string?> currentRow, int depth, string currentPath, string fkKeyPrefix, HashSet<IEntityType> pathVisited) = queue.Dequeue();
             if (depth >= maxFkDepth)
             {
                 continue;
@@ -5150,13 +5342,14 @@ public static class FlowDataStateOracle
                 ? StoreObjectIdentifier.Table(currentTable, currentSchema)
                 : null;
 
-            foreach (IForeignKey fk in current.GetForeignKeys())
-            {
-                if (!CrossTenantOwnershipResolver.IsQualifyingStructuralOwnershipForeignKey(fk, currentStoreObject))
-                {
-                    continue;
-                }
+            List<IForeignKey> orderedFks = current.GetForeignKeys()
+                .Where(fk => CrossTenantOwnershipResolver.IsQualifyingStructuralOwnershipForeignKey(fk, currentStoreObject))
+                .OrderBy(static fk => fk.Properties[0].Name, StringComparer.Ordinal)
+                .ThenBy(static fk => fk.PrincipalEntityType.Name, StringComparer.Ordinal)
+                .ToList();
 
+            foreach (IForeignKey fk in orderedFks)
+            {
                 IProperty fkProp = fk.Properties[0];
                 string fkColName = currentStoreObject.HasValue
                     ? (fkProp.GetColumnName(currentStoreObject.Value) ?? fkProp.GetColumnName() ?? fkProp.Name)
@@ -5169,6 +5362,11 @@ public static class FlowDataStateOracle
                 }
 
                 IEntityType principal = fk.PrincipalEntityType;
+                if (pathVisited.Contains(principal))
+                {
+                    continue;
+                }
+
                 IKey? principalPk = principal.FindPrimaryKey();
                 if (principalPk is null || principalPk.Properties.Count != 1)
                 {
@@ -5192,11 +5390,6 @@ public static class FlowDataStateOracle
 
                 if (!TryConvertPrimaryKey(rawFkVal, principalPkProp.ClrType, out object? convertedParentKey)
                     || convertedParentKey is null)
-                {
-                    continue;
-                }
-
-                if (!visited.Add(principal))
                 {
                     continue;
                 }
@@ -5242,22 +5435,39 @@ public static class FlowDataStateOracle
                 string stepPath = string.IsNullOrEmpty(currentPath)
                     ? $"RequiredFk:{currentTable ?? current.ClrType.Name}.{fkColName}->{principalTable}"
                     : $"{currentPath}->{principalTable}";
+                string fkKey = string.IsNullOrEmpty(fkKeyPrefix)
+                    ? $"{fkColName}->{principalTable}"
+                    : $"{fkKeyPrefix}->{fkColName}->{principalTable}";
 
                 if (TryFindDirectTenantHintValue(parentRow, out string? tenantColName, out string? parentTenantVal))
                 {
-                    return (true, parentTenantVal, $"{stepPath}.{tenantColName}", parentRow);
+                    collectedPaths.Add(new ResolvedParentFkPath(
+                        FkKey: fkKey,
+                        PathDescription: stepPath,
+                        PrincipalTableName: principalTable,
+                        TenantColumnName: tenantColName,
+                        ResolvedTenantValue: parentTenantVal,
+                        ParentRowValues: parentRow));
+                    continue;
                 }
 
-                firstParentRowValues ??= parentRow;
-                firstParentPath ??= stepPath;
-                queue.Enqueue((principal, parentRow, depth + 1, stepPath));
+                collectedPaths.Add(new ResolvedParentFkPath(
+                    FkKey: fkKey,
+                    PathDescription: stepPath,
+                    PrincipalTableName: principalTable,
+                    TenantColumnName: null,
+                    ResolvedTenantValue: null,
+                    ParentRowValues: parentRow));
+
+                HashSet<IEntityType> nextVisited = [.. pathVisited, principal];
+                queue.Enqueue((principal, parentRow, depth + 1, stepPath, fkKey, nextVisited));
             }
         }
 
-        return (false, null, firstParentPath, firstParentRowValues);
+        return SummarizeCollectedParentFkPaths(collectedPaths);
     }
 
-    private static async Task<(bool HasLiveTenantPath, string? ResolvedParentTenantId, string? TenantOwnershipPath, IReadOnlyDictionary<string, string?>? ResolvedParentRowValues)>
+    private static async Task<(bool HasLiveTenantPath, string? ResolvedParentTenantId, string? TenantOwnershipPath, IReadOnlyDictionary<string, string?>? ResolvedParentRowValues, IReadOnlyList<ResolvedParentFkPath>? ResolvedParentFkPaths)>
         ResolveLiveDbTenantScopePathInMemoryAsync(
             DbContext dbContext,
             IEntityType rootEntityType,
@@ -5267,32 +5477,30 @@ public static class FlowDataStateOracle
     {
         if (CrossTenantOwnershipResolver.EntityHasDirectTenantColumn(rootEntityType, isRelational: false))
         {
-            return (true, null, null, null);
+            return (true, null, null, null, null);
         }
 
         const int maxFkDepth = 5;
-        HashSet<IEntityType> visited = [rootEntityType];
-        Queue<(IEntityType Entity, IReadOnlyDictionary<string, string?> RowValues, int Depth, string Path)> queue = new();
-        queue.Enqueue((rootEntityType, rootRowValues, 0, string.Empty));
-
-        IReadOnlyDictionary<string, string?>? firstParentRowValues = null;
-        string? firstParentPath = null;
+        List<ResolvedParentFkPath> collectedPaths = [];
+        Queue<(IEntityType Entity, IReadOnlyDictionary<string, string?> RowValues, int Depth, string Path, string FkKeyPrefix, HashSet<IEntityType> PathVisited)> queue = new();
+        queue.Enqueue((rootEntityType, rootRowValues, 0, string.Empty, string.Empty, [rootEntityType]));
 
         while (queue.Count > 0)
         {
-            (IEntityType current, IReadOnlyDictionary<string, string?> currentRow, int depth, string currentPath) = queue.Dequeue();
+            (IEntityType current, IReadOnlyDictionary<string, string?> currentRow, int depth, string currentPath, string fkKeyPrefix, HashSet<IEntityType> pathVisited) = queue.Dequeue();
             if (depth >= maxFkDepth)
             {
                 continue;
             }
 
-            foreach (IForeignKey fk in current.GetForeignKeys())
-            {
-                if (!CrossTenantOwnershipResolver.IsQualifyingStructuralOwnershipForeignKey(fk, storeObject: null))
-                {
-                    continue;
-                }
+            List<IForeignKey> orderedFks = current.GetForeignKeys()
+                .Where(static fk => CrossTenantOwnershipResolver.IsQualifyingStructuralOwnershipForeignKey(fk, storeObject: null))
+                .OrderBy(static fk => fk.Properties[0].Name, StringComparer.Ordinal)
+                .ThenBy(static fk => fk.PrincipalEntityType.Name, StringComparer.Ordinal)
+                .ToList();
 
+            foreach (IForeignKey fk in orderedFks)
+            {
                 IProperty fkProp = fk.Properties[0];
                 if (!TryReadNonEmptyFkValue(currentRow, fkProp.Name, fkProp.Name, out string? rawFkVal)
                     || string.IsNullOrWhiteSpace(rawFkVal))
@@ -5301,6 +5509,11 @@ public static class FlowDataStateOracle
                 }
 
                 IEntityType principal = fk.PrincipalEntityType;
+                if (pathVisited.Contains(principal))
+                {
+                    continue;
+                }
+
                 IKey? principalPk = principal.FindPrimaryKey();
                 if (principalPk is null || principalPk.Properties.Count != 1)
                 {
@@ -5310,11 +5523,6 @@ public static class FlowDataStateOracle
                 IProperty principalPkProp = principalPk.Properties[0];
                 if (!TryConvertPrimaryKey(rawFkVal, principalPkProp.ClrType, out object? convertedParentKey)
                     || convertedParentKey is null)
-                {
-                    continue;
-                }
-
-                if (!visited.Add(principal))
                 {
                     continue;
                 }
@@ -5359,19 +5567,700 @@ public static class FlowDataStateOracle
                 string stepPath = string.IsNullOrEmpty(currentPath)
                     ? $"RequiredFk:{current.ClrType.Name}.{fkProp.Name}->{principalName}"
                     : $"{currentPath}->{principalName}";
+                string fkKey = string.IsNullOrEmpty(fkKeyPrefix)
+                    ? $"{fkProp.Name}->{principalName}"
+                    : $"{fkKeyPrefix}->{fkProp.Name}->{principalName}";
 
                 if (TryFindDirectTenantHintValue(parentRow, out string? tenantColName, out string? parentTenantVal))
                 {
-                    return (true, parentTenantVal, $"{stepPath}.{tenantColName}", parentRow);
+                    collectedPaths.Add(new ResolvedParentFkPath(
+                        FkKey: fkKey,
+                        PathDescription: stepPath,
+                        PrincipalTableName: principalName,
+                        TenantColumnName: tenantColName,
+                        ResolvedTenantValue: parentTenantVal,
+                        ParentRowValues: parentRow));
+                    continue;
                 }
 
-                firstParentRowValues ??= parentRow;
-                firstParentPath ??= stepPath;
-                queue.Enqueue((principal, parentRow, depth + 1, stepPath));
+                collectedPaths.Add(new ResolvedParentFkPath(
+                    FkKey: fkKey,
+                    PathDescription: stepPath,
+                    PrincipalTableName: principalName,
+                    TenantColumnName: null,
+                    ResolvedTenantValue: null,
+                    ParentRowValues: parentRow));
+
+                HashSet<IEntityType> nextVisited = [.. pathVisited, principal];
+                queue.Enqueue((principal, parentRow, depth + 1, stepPath, fkKey, nextVisited));
             }
         }
 
-        return (false, null, firstParentPath, firstParentRowValues);
+        return SummarizeCollectedParentFkPaths(collectedPaths);
+    }
+
+    private static (bool HasLiveTenantPath, string? ResolvedParentTenantId, string? TenantOwnershipPath, IReadOnlyDictionary<string, string?>? ResolvedParentRowValues, IReadOnlyList<ResolvedParentFkPath>? ResolvedParentFkPaths)
+        SummarizeCollectedParentFkPaths(List<ResolvedParentFkPath> collectedPaths)
+    {
+        if (collectedPaths.Count == 0)
+        {
+            return (false, null, null, null, null);
+        }
+
+        collectedPaths.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.FkKey, b.FkKey));
+
+        List<ResolvedParentFkPath> withTenantCol = collectedPaths
+            .Where(static p => !string.IsNullOrWhiteSpace(p.TenantColumnName))
+            .ToList();
+
+        if (withTenantCol.Count > 0)
+        {
+            List<string> distinctNonEmpty = withTenantCol
+                .Where(static p => !string.IsNullOrWhiteSpace(p.ResolvedTenantValue))
+                .Select(static p => p.ResolvedTenantValue?.Trim() ?? string.Empty)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (distinctNonEmpty.Count == 1)
+            {
+                ResolvedParentFkPath matched = withTenantCol.First(static p => !string.IsNullOrWhiteSpace(p.ResolvedTenantValue));
+                return (
+                    true,
+                    distinctNonEmpty[0],
+                    $"{matched.PathDescription}.{matched.TenantColumnName}",
+                    matched.ParentRowValues,
+                    collectedPaths);
+            }
+
+            if (distinctNonEmpty.Count > 1)
+            {
+                // Conflicting parent FK paths: do NOT populate legacy ResolvedParentTenantId so legacy callers never pick an arbitrary first FK.
+                return (true, null, null, null, collectedPaths);
+            }
+
+            ResolvedParentFkPath firstNull = withTenantCol[0];
+            return (
+                true,
+                null,
+                $"{firstNull.PathDescription}.{firstNull.TenantColumnName}",
+                firstNull.ParentRowValues,
+                collectedPaths);
+        }
+
+        ResolvedParentFkPath firstParent = collectedPaths[0];
+        return (false, null, firstParent.PathDescription, firstParent.ParentRowValues, collectedPaths);
+    }
+
+    private static readonly HashSet<string> LinkTableMetadataPropertyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "createddate",
+        "createdat",
+        "createdon",
+        "creationtime",
+        "creationtimets",
+        "createdusername",
+        "updateddate",
+        "updatedat",
+        "updatedon",
+        "modifieddate",
+        "modifiedat",
+        "modifiedon",
+        "modifiedusername",
+        "updatedusername",
+        "lastmodifiedat",
+        "lastmodifieddate",
+        "lastmodificationtime",
+        "lastmodificationtimets",
+        "deletedusername",
+        "rowversion",
+        "concurrencystamp",
+        "timestamp",
+        "xmin",
+        "isactive",
+        "entityid",
+        "correlationid",
+        "traceid",
+        "requestid"
+    };
+
+    private static bool IsSoftDeleteBoolProperty(IProperty prop)
+    {
+        Type unwrapped = Nullable.GetUnderlyingType(prop.ClrType) ?? prop.ClrType;
+        if (unwrapped != typeof(bool))
+        {
+            return false;
+        }
+
+        string norm = CrossTenantOwnershipResolver.NormalizeColumnIdentifier(prop.Name);
+        return string.Equals(norm, "isdeleted", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(norm, "deleted", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(norm, "isarchived", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsSoftDeleteTimestampProperty(IProperty prop)
+    {
+        Type unwrapped = Nullable.GetUnderlyingType(prop.ClrType) ?? prop.ClrType;
+        if (unwrapped != typeof(DateTime) && unwrapped != typeof(DateTimeOffset) && unwrapped != typeof(long))
+        {
+            return false;
+        }
+
+        string norm = CrossTenantOwnershipResolver.NormalizeColumnIdentifier(prop.Name);
+        return string.Equals(norm, "deletedat", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(norm, "deleteddate", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(norm, "deletedon", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(norm, "deletedutc", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(norm, "deletiontime", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(norm, "deletiontimets", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsEligibleLinkTenantClrType(Type clrType)
+    {
+        Type unwrapped = Nullable.GetUnderlyingType(clrType) ?? clrType;
+        return unwrapped == typeof(string)
+            || unwrapped == typeof(Guid)
+            || unwrapped == typeof(int)
+            || unwrapped == typeof(long);
+    }
+
+    private static List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps)>
+        DiscoverCandidateLinkPropertyPairs(IEntityType linkEntity, IEntityType rootEntityType, Type rootPkUnwrappedType)
+    {
+        List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps)> pairs = [];
+        IKey? linkPk = linkEntity.FindPrimaryKey();
+        HashSet<IProperty> singleSurrogatePkProps = [];
+        if (linkPk is not null && linkPk.Properties.Count == 1)
+        {
+            singleSurrogatePkProps.Add(linkPk.Properties[0]);
+        }
+
+        List<IProperty> softDeleteBoolProps = [];
+        List<IProperty> softDeleteTimestampProps = [];
+        List<IProperty> remainingDomainProps = [];
+
+        foreach (IProperty prop in linkEntity.GetProperties())
+        {
+            if (singleSurrogatePkProps.Contains(prop))
+            {
+                continue;
+            }
+
+            if (IsSoftDeleteBoolProperty(prop))
+            {
+                softDeleteBoolProps.Add(prop);
+                continue;
+            }
+
+            if (IsSoftDeleteTimestampProperty(prop))
+            {
+                softDeleteTimestampProps.Add(prop);
+                continue;
+            }
+
+            if (prop.IsConcurrencyToken
+                || CrossTenantOwnershipResolver.IsAuditActorColumnName(prop.Name)
+                || LinkTableMetadataPropertyNames.Contains(CrossTenantOwnershipResolver.NormalizeColumnIdentifier(prop.Name)))
+            {
+                continue;
+            }
+
+            remainingDomainProps.Add(prop);
+        }
+
+        if (remainingDomainProps.Count < 2 || remainingDomainProps.Count > 4)
+        {
+            return pairs;
+        }
+
+        HashSet<IProperty> explicitFkPropsToRoot = [];
+        foreach (IForeignKey fk in linkEntity.GetForeignKeys())
+        {
+            if (fk.PrincipalEntityType == rootEntityType && fk.Properties.Count == 1)
+            {
+                explicitFkPropsToRoot.Add(fk.Properties[0]);
+            }
+        }
+
+        foreach (IProperty refProp in remainingDomainProps)
+        {
+            Type refUnwrapped = Nullable.GetUnderlyingType(refProp.ClrType) ?? refProp.ClrType;
+            if (refUnwrapped != rootPkUnwrappedType)
+            {
+                continue;
+            }
+
+            foreach (IProperty tenantProp in remainingDomainProps)
+            {
+                if (ReferenceEquals(refProp, tenantProp) || !IsEligibleLinkTenantClrType(tenantProp.ClrType))
+                {
+                    continue;
+                }
+
+                bool hasExplicitFkOrHint = explicitFkPropsToRoot.Contains(refProp)
+                    || CrossTenantOwnershipResolver.IsTenantColumnNameHint(tenantProp.Name);
+                int maxDomainCols = hasExplicitFkOrHint ? 4 : 3;
+                if (remainingDomainProps.Count > maxDomainCols)
+                {
+                    continue;
+                }
+
+                pairs.Add((refProp, tenantProp, softDeleteBoolProps, softDeleteTimestampProps));
+            }
+        }
+
+        return pairs;
+    }
+
+    private static async Task<IReadOnlyList<CandidateIncomingLinkEvidence>?> ResolveCandidateIncomingLinkTablesRelationalAsync(
+        DbConnection connection,
+        string providerName,
+        DbContext dbContext,
+        IEntityType rootEntityType,
+        IProperty rootPkProp,
+        string rootPkColumn,
+        object convertedKey,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        const int maxActiveLinksSample = 256;
+        string? rootTable = rootEntityType.GetTableName();
+        string? rootSchema = rootEntityType.GetSchema();
+        if (string.IsNullOrWhiteSpace(rootTable))
+        {
+            return null;
+        }
+
+        Type rootPkUnwrapped = Nullable.GetUnderlyingType(rootPkProp.ClrType) ?? rootPkProp.ClrType;
+        bool isSqlite = providerName.Contains("Sqlite", StringComparison.OrdinalIgnoreCase);
+        bool isSqlServer = providerName.Contains("SqlServer", StringComparison.OrdinalIgnoreCase);
+        bool isLimitProvider = IsSqlLimitProvider(providerName);
+        string quotedRootTable = FormatQualifiedTableName(providerName, rootSchema, rootTable);
+        string quotedRootPk = QuoteIdentifier(providerName, rootPkColumn);
+
+        List<CandidateIncomingLinkEvidence> results = [];
+        List<IEntityType> otherEntities = dbContext.Model.GetEntityTypes()
+            .Where(et => et != rootEntityType)
+            .OrderBy(static et => et.GetTableName() ?? et.ClrType.Name, StringComparer.Ordinal)
+            .ToList();
+
+        foreach (IEntityType linkEntity in otherEntities)
+        {
+            string? linkTable = linkEntity.GetTableName();
+            string? linkSchema = linkEntity.GetSchema();
+            if (string.IsNullOrWhiteSpace(linkTable)
+                || string.Equals(linkTable, rootTable, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps)> pairs =
+                DiscoverCandidateLinkPropertyPairs(linkEntity, rootEntityType, rootPkUnwrapped);
+            if (pairs.Count == 0)
+            {
+                continue;
+            }
+
+            StoreObjectIdentifier linkStoreObj = StoreObjectIdentifier.Table(linkTable, linkSchema);
+            string quotedLinkTable = FormatQualifiedTableName(providerName, linkSchema, linkTable);
+
+            foreach ((IProperty refProp, IProperty tenantProp, List<IProperty> sdBools, List<IProperty> sdTimestamps) in pairs)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                string? refCol = refProp.GetColumnName(linkStoreObj) ?? refProp.GetColumnName();
+                string? tenantCol = tenantProp.GetColumnName(linkStoreObj) ?? tenantProp.GetColumnName();
+                if (string.IsNullOrWhiteSpace(refCol) || string.IsNullOrWhiteSpace(tenantCol))
+                {
+                    continue;
+                }
+
+                string quotedRef = QuoteIdentifier(providerName, refCol);
+                string quotedTenant = QuoteIdentifier(providerName, tenantCol);
+
+                List<string> softDeletePredicatesStep1 = [];
+                List<string> softDeletePredicatesStep2 = [];
+                foreach (IProperty sdBool in sdBools)
+                {
+                    string? sdCol = sdBool.GetColumnName(linkStoreObj) ?? sdBool.GetColumnName();
+                    if (!string.IsNullOrWhiteSpace(sdCol))
+                    {
+                        string qSd = QuoteIdentifier(providerName, sdCol);
+                        bool isPostgres = providerName.Contains("Npgsql", StringComparison.OrdinalIgnoreCase)
+                            || providerName.Contains("Postgres", StringComparison.OrdinalIgnoreCase);
+                        string falseLiteral = isPostgres ? "FALSE" : "0";
+                        softDeletePredicatesStep1.Add($"({qSd} = {falseLiteral} OR {qSd} IS NULL)");
+                        softDeletePredicatesStep2.Add($"(L.{qSd} = {falseLiteral} OR L.{qSd} IS NULL)");
+                    }
+                }
+
+                foreach (IProperty sdTs in sdTimestamps)
+                {
+                    string? sdCol = sdTs.GetColumnName(linkStoreObj) ?? sdTs.GetColumnName();
+                    if (!string.IsNullOrWhiteSpace(sdCol))
+                    {
+                        string qSd = QuoteIdentifier(providerName, sdCol);
+                        softDeletePredicatesStep1.Add($"{qSd} IS NULL");
+                        softDeletePredicatesStep2.Add($"L.{qSd} IS NULL");
+                    }
+                }
+
+                string sdWhereStep1 = softDeletePredicatesStep1.Count > 0
+                    ? " AND " + string.Join(" AND ", softDeletePredicatesStep1)
+                    : string.Empty;
+                string sdWhereStep2 = softDeletePredicatesStep2.Count > 0
+                    ? " AND " + string.Join(" AND ", softDeletePredicatesStep2)
+                    : string.Empty;
+
+                try
+                {
+                    // Fast Step 1: check active distinct non-empty tenant values linked to THIS target row.
+                    List<string> targetActiveTenants = await QueryLinkTargetActiveTenantsAsync(
+                            connection,
+                            $"SELECT DISTINCT {quotedTenant} FROM {quotedLinkTable} WHERE {quotedRef} = @p0 AND {quotedTenant} IS NOT NULL{sdWhereStep1}",
+                            convertedKey,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (targetActiveTenants.Count == 0 && isSqlite && convertedKey is Guid guidKey)
+                    {
+                        targetActiveTenants = await QueryLinkTargetActiveTenantsAsync(
+                                connection,
+                                $"SELECT DISTINCT {quotedTenant} FROM {quotedLinkTable} WHERE UPPER({quotedRef}) = UPPER(@p0) AND {quotedTenant} IS NOT NULL{sdWhereStep1}",
+                                guidKey.ToString("D"),
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    if (targetActiveTenants.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    // Step 2: verify active (RefKey, TenantValue) pairs via INNER JOIN against the real root table PK.
+                    string BuildJoinSql(string joinPredicate) => isSqlServer
+                        ? $"SELECT DISTINCT TOP {maxActiveLinksSample} L.{quotedRef}, L.{quotedTenant} FROM {quotedLinkTable} L INNER JOIN {quotedRootTable} T ON {joinPredicate} WHERE L.{quotedTenant} IS NOT NULL{sdWhereStep2}"
+                        : isLimitProvider
+                            ? $"SELECT DISTINCT L.{quotedRef}, L.{quotedTenant} FROM {quotedLinkTable} L INNER JOIN {quotedRootTable} T ON {joinPredicate} WHERE L.{quotedTenant} IS NOT NULL{sdWhereStep2} LIMIT {maxActiveLinksSample}"
+                            : $"SELECT DISTINCT L.{quotedRef}, L.{quotedTenant} FROM {quotedLinkTable} L INNER JOIN {quotedRootTable} T ON {joinPredicate} WHERE L.{quotedTenant} IS NOT NULL{sdWhereStep2}";
+
+                    List<KeyValuePair<string, string>> activeLinks = await QueryVerifiedJoinLinkPairsAsync(
+                            connection,
+                            BuildJoinSql($"L.{quotedRef} = T.{quotedRootPk}"),
+                            maxActiveLinksSample,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (activeLinks.Count == 0 && isSqlite && rootPkUnwrapped == typeof(Guid))
+                    {
+                        activeLinks = await QueryVerifiedJoinLinkPairsAsync(
+                                connection,
+                                BuildJoinSql($"UPPER(L.{quotedRef}) = UPPER(T.{quotedRootPk})"),
+                                maxActiveLinksSample,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    if (activeLinks.Count > 0)
+                    {
+                        results.Add(new CandidateIncomingLinkEvidence(
+                            LinkTableName: linkTable,
+                            RefColumnName: refCol,
+                            TenantColumnName: tenantCol,
+                            TargetActiveTenants: targetActiveTenants,
+                            ActiveTargetEntityLinks: activeLinks));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogDebug(
+                        ex,
+                        "[FlowDataStateOracle] Candidate incoming link query failed for '{LinkTable}' ({RefCol}->{TenantCol}) referencing '{RootTable}': {Message}",
+                        linkTable,
+                        refCol,
+                        tenantCol,
+                        rootTable,
+                        ex.Message);
+                }
+            }
+        }
+
+        return results.Count > 0 ? results : null;
+    }
+
+    private static async Task<List<string>> QueryLinkTargetActiveTenantsAsync(
+        DbConnection connection,
+        string sql,
+        object keyParameterValue,
+        CancellationToken cancellationToken)
+    {
+        List<string> tenants = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        await using DbCommand cmd = connection.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.CommandType = CommandType.Text;
+
+        DbParameter p0 = cmd.CreateParameter();
+        p0.ParameterName = "@p0";
+        p0.Value = keyParameterValue;
+        cmd.Parameters.Add(p0);
+
+        await using DbDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (reader.IsDBNull(0))
+            {
+                continue;
+            }
+
+            string? normalized = NormalizeColumnValue(reader.GetValue(0));
+            if (!string.IsNullOrWhiteSpace(normalized))
+            {
+                string trimmed = normalized.Trim();
+                if (seen.Add(trimmed))
+                {
+                    tenants.Add(trimmed);
+                }
+            }
+        }
+
+        tenants.Sort(StringComparer.Ordinal);
+        return tenants;
+    }
+
+    private static async Task<List<KeyValuePair<string, string>>> QueryVerifiedJoinLinkPairsAsync(
+        DbConnection connection,
+        string sql,
+        int maxRows,
+        CancellationToken cancellationToken)
+    {
+        List<KeyValuePair<string, string>> pairs = [];
+
+        await using DbCommand cmd = connection.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.CommandType = CommandType.Text;
+
+        await using DbDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (pairs.Count < maxRows && await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (reader.IsDBNull(0) || reader.IsDBNull(1))
+            {
+                continue;
+            }
+
+            string? refVal = NormalizeColumnValue(reader.GetValue(0));
+            string? tenantVal = NormalizeColumnValue(reader.GetValue(1));
+            if (!string.IsNullOrWhiteSpace(refVal) && !string.IsNullOrWhiteSpace(tenantVal))
+            {
+                pairs.Add(new KeyValuePair<string, string>(refVal.Trim(), tenantVal.Trim()));
+            }
+        }
+
+        return pairs;
+    }
+
+    private static async Task<IReadOnlyList<CandidateIncomingLinkEvidence>?> ResolveCandidateIncomingLinkTablesInMemoryAsync(
+        DbContext dbContext,
+        IEntityType rootEntityType,
+        IProperty rootPkProp,
+        object convertedKey,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        Type rootPkUnwrapped = Nullable.GetUnderlyingType(rootPkProp.ClrType) ?? rootPkProp.ClrType;
+        string? targetKeyText = NormalizeColumnValue(convertedKey)?.Trim();
+        if (string.IsNullOrWhiteSpace(targetKeyText))
+        {
+            return null;
+        }
+
+        HashSet<string>? rootExistingKeys = await LoadInMemoryPrimaryKeySetAsync(
+                dbContext,
+                rootEntityType,
+                rootPkProp,
+                logger,
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (rootExistingKeys is null || rootExistingKeys.Count == 0)
+        {
+            return null;
+        }
+
+        List<CandidateIncomingLinkEvidence> results = [];
+        List<IEntityType> otherEntities = dbContext.Model.GetEntityTypes()
+            .Where(et => et != rootEntityType)
+            .OrderBy(static et => et.GetTableName() ?? et.ClrType.Name, StringComparer.Ordinal)
+            .ToList();
+
+        foreach (IEntityType linkEntity in otherEntities)
+        {
+            List<(IProperty RefProp, IProperty TenantProp, List<IProperty> SoftDeleteBoolProps, List<IProperty> SoftDeleteTimestampProps)> pairs =
+                DiscoverCandidateLinkPropertyPairs(linkEntity, rootEntityType, rootPkUnwrapped);
+            if (pairs.Count == 0)
+            {
+                continue;
+            }
+
+            List<object>? linkRows = await LoadInMemoryEntityRowsAsync(dbContext, linkEntity, logger, cancellationToken)
+                .ConfigureAwait(false);
+            if (linkRows is null || linkRows.Count == 0)
+            {
+                continue;
+            }
+
+            string linkTableName = linkEntity.GetTableName() ?? linkEntity.ClrType.Name;
+            foreach ((IProperty refProp, IProperty tenantProp, List<IProperty> sdBools, List<IProperty> sdTimestamps) in pairs)
+            {
+                PropertyInfo? refInfo = refProp.PropertyInfo;
+                PropertyInfo? tenantInfo = tenantProp.PropertyInfo;
+                if (refInfo is null || tenantInfo is null)
+                {
+                    continue;
+                }
+
+                HashSet<string> targetActiveTenants = new(StringComparer.OrdinalIgnoreCase);
+                List<KeyValuePair<string, string>> activeLinks = [];
+                HashSet<string> seenPairs = new(StringComparer.OrdinalIgnoreCase);
+
+                foreach (object row in linkRows)
+                {
+                    bool isDeleted = false;
+                    foreach (IProperty sdBool in sdBools)
+                    {
+                        if (sdBool.PropertyInfo?.GetValue(row) is bool b && b)
+                        {
+                            isDeleted = true;
+                            break;
+                        }
+                    }
+
+                    if (!isDeleted)
+                    {
+                        foreach (IProperty sdTs in sdTimestamps)
+                        {
+                            if (sdTs.PropertyInfo?.GetValue(row) is not null)
+                            {
+                                isDeleted = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (isDeleted)
+                    {
+                        continue;
+                    }
+
+                    string? refVal = NormalizeColumnValue(refInfo.GetValue(row))?.Trim();
+                    string? tenantVal = NormalizeColumnValue(tenantInfo.GetValue(row))?.Trim();
+                    if (string.IsNullOrWhiteSpace(refVal) || string.IsNullOrWhiteSpace(tenantVal))
+                    {
+                        continue;
+                    }
+
+                    if (string.Equals(refVal, targetKeyText, StringComparison.OrdinalIgnoreCase))
+                    {
+                        targetActiveTenants.Add(tenantVal);
+                    }
+
+                    if (activeLinks.Count < 256
+                        && rootExistingKeys.Contains(refVal)
+                        && seenPairs.Add($"{refVal}\u001F{tenantVal}"))
+                    {
+                        activeLinks.Add(new KeyValuePair<string, string>(refVal, tenantVal));
+                    }
+                }
+
+                if (targetActiveTenants.Count > 0 && activeLinks.Count > 0)
+                {
+                    results.Add(new CandidateIncomingLinkEvidence(
+                        LinkTableName: linkTableName,
+                        RefColumnName: refProp.Name,
+                        TenantColumnName: tenantProp.Name,
+                        TargetActiveTenants: targetActiveTenants.OrderBy(static t => t, StringComparer.Ordinal).ToList(),
+                        ActiveTargetEntityLinks: activeLinks));
+                }
+            }
+        }
+
+        return results.Count > 0 ? results : null;
+    }
+
+    private static async Task<HashSet<string>?> LoadInMemoryPrimaryKeySetAsync(
+        DbContext dbContext,
+        IEntityType entityType,
+        IProperty pkProp,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        List<object>? rows = await LoadInMemoryEntityRowsAsync(dbContext, entityType, logger, cancellationToken)
+            .ConfigureAwait(false);
+        if (rows is null || pkProp.PropertyInfo is null)
+        {
+            return null;
+        }
+
+        HashSet<string> keys = new(StringComparer.OrdinalIgnoreCase);
+        foreach (object row in rows)
+        {
+            string? keyVal = NormalizeColumnValue(pkProp.PropertyInfo.GetValue(row))?.Trim();
+            if (!string.IsNullOrWhiteSpace(keyVal))
+            {
+                keys.Add(keyVal);
+            }
+        }
+
+        return keys;
+    }
+
+    private static async Task<List<object>?> LoadInMemoryEntityRowsAsync(
+        DbContext dbContext,
+        IEntityType entityType,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            MethodInfo? genericMethod = typeof(FlowDataStateOracle).GetMethod(
+                nameof(LoadInMemoryEntityRowsCoreAsync),
+                BindingFlags.NonPublic | BindingFlags.Static);
+            if (genericMethod is null)
+            {
+                return null;
+            }
+
+            MethodInfo closedMethod = genericMethod.MakeGenericMethod(entityType.ClrType);
+            object? taskObj = closedMethod.Invoke(null, [dbContext, cancellationToken]);
+            if (taskObj is Task<List<object>> task)
+            {
+                return await task.ConfigureAwait(false);
+            }
+
+            return null;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[FlowDataStateOracle] Failed enumerating InMemory rows for '{EntityType}' during incoming link inspection: {Message}",
+                entityType.ClrType.Name,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private static async Task<List<object>> LoadInMemoryEntityRowsCoreAsync<TEntity>(
+        DbContext dbContext,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
+        List<TEntity> list = await dbContext.Set<TEntity>()
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .Take(512)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+        return list.Cast<object>().ToList();
     }
 
     private static bool TryReadNonEmptyFkValue(

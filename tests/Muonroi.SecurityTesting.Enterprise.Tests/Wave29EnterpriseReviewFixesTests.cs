@@ -6,6 +6,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.IdentityModel.Tokens;
@@ -1986,6 +1987,560 @@ public sealed class Wave29EnterpriseReviewFixesTests
     }
 
     // =========================================================================
+    // Wave 29q: K1 (Parent-FK High Cap & Label) + K2 (Conflict & Victim Match) + K3 (Verified Incoming Link Table)
+    // =========================================================================
+
+    [Fact]
+    public async Task K3_EnterpriseStatefulRunner_IncomingLinkTableSqlite_CatchesActiveLinkedAccount_AndBlocksSharedUnlinkedModulesAndSoftDeleted()
+    {
+        Guid activeAccountAId = Guid.Parse("10000001-2930-4930-8930-000000000001");
+        Guid activeAccountBId = Guid.Parse("10000002-2930-4930-8930-000000000002");
+        Guid softDeletedAccountId = Guid.Parse("10000003-2930-4930-8930-000000000003");
+        Guid sharedFeatureId = Guid.Parse("20000001-2930-4930-8930-000000000001");
+        Guid unlinkedFeatureId = Guid.Parse("20000002-2930-4930-8930-000000000002");
+        Guid globalModuleId = Guid.Parse("30000001-2930-4930-8930-000000000001");
+
+        await using SqliteConnection sqliteConn = new("Data Source=:memory:");
+        await sqliteConn.OpenAsync();
+
+        ServiceCollection services = new();
+        services.AddDbContext<K3EnterpriseSqliteDbContext>(o => o.UseSqlite(sqliteConn));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        using (IServiceScope initScope = sp.CreateScope())
+        {
+            K3EnterpriseSqliteDbContext db = initScope.ServiceProvider.GetRequiredService<K3EnterpriseSqliteDbContext>();
+            await db.Database.EnsureCreatedAsync();
+
+            db.Accounts.AddRange(
+                new K3AccountRecord { Id = activeAccountAId, DisplayName = "Tenant A Active Account", IsLocked = false },
+                new K3AccountRecord { Id = activeAccountBId, DisplayName = "Tenant B Active Account", IsLocked = false },
+                new K3AccountRecord { Id = softDeletedAccountId, DisplayName = "Soft-Deleted Unassigned Account", IsLocked = false });
+
+            db.AccountTenantMemberships.AddRange(
+                new K3AccountTenantMembership { Id = Guid.NewGuid(), AccountId = activeAccountAId, TenantId = TenantA, IsDeleted = false },
+                new K3AccountTenantMembership { Id = Guid.NewGuid(), AccountId = activeAccountBId, TenantId = TenantB, IsDeleted = false },
+                new K3AccountTenantMembership { Id = Guid.NewGuid(), AccountId = softDeletedAccountId, TenantId = TenantA, IsDeleted = true });
+
+            db.CatalogFeatures.AddRange(
+                new K3CatalogFeature { Id = sharedFeatureId, Code = "FEAT_SHARED", Title = "Shared Across Tenants" },
+                new K3CatalogFeature { Id = unlinkedFeatureId, Code = "FEAT_UNLINKED", Title = "Unlinked Feature" });
+
+            db.TenantFeatureLinks.AddRange(
+                new K3TenantFeatureLink { Id = Guid.NewGuid(), FeatureId = sharedFeatureId, TenantId = TenantA, IsDeleted = false },
+                new K3TenantFeatureLink { Id = Guid.NewGuid(), FeatureId = sharedFeatureId, TenantId = TenantB, IsDeleted = false });
+
+            db.GlobalModules.Add(new K3GlobalModule { Id = globalModuleId, Code = "MOD_GLOBAL", Name = "Global Module" });
+            await db.SaveChangesAsync();
+        }
+
+        // Enterprise shared-catalog helper recognizes GlobalModule as tenantless catalog,
+        // while NOT prematurely declaring AccountRecord (which has an incoming tenant link table) as shared catalog.
+        Assert.True(EnterpriseSecuritySuitePlugin.IsSharedCatalogEntityWithoutTenantId(sp, "/api/modules/{id}", null));
+        Assert.False(EnterpriseSecuritySuitePlugin.IsSharedCatalogEntityWithoutTenantId(sp, "/api/accounts/{id}", null));
+
+        Wave29AuthAdapter adapter = new(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId, supportIntraTenant: false);
+        EnterpriseSecurityAuditOptions options = CreateOptions(adapter);
+        options.SeededResourceIds["accounts"] = [activeAccountAId.ToString("D")];
+        options.SeededResourceIds["accounts-deleted"] = [softDeletedAccountId.ToString("D")];
+        options.SeededResourceIds["features"] = [sharedFeatureId.ToString("D")];
+        options.SeededResourceIds["features-unlinked"] = [unlinkedFeatureId.ToString("D")];
+        options.SeededResourceIds["modules"] = [globalModuleId.ToString("D")];
+        options.OwnerBaselinePayloadOverrides["POST /api/accounts/upsert"] =
+            $$"""{"id":"{{activeAccountAId:D}}","name":"Tenant A Updated Account"}""";
+
+        StatefulCrudAttackRunner runner = CreateRunner(options);
+
+        StubHostContext hostCtx = new(sp, () => new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            if (req.Headers.Authorization is null)
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            bool isAttacker = string.Equals(req.Headers.Authorization.Parameter, "attacker-token", StringComparison.Ordinal);
+
+            if (path.Equals("/api/accounts/upsert", StringComparison.OrdinalIgnoreCase))
+            {
+                if (isAttacker)
+                {
+                    using IServiceScope mutScope = sp.CreateScope();
+                    K3EnterpriseSqliteDbContext db = mutScope.ServiceProvider.GetRequiredService<K3EnterpriseSqliteDbContext>();
+                    K3AccountRecord? acc = await db.Accounts.FindAsync([activeAccountAId], ct);
+                    if (acc is not null)
+                    {
+                        acc.DisplayName = "Mutated By Cross-Tenant Attacker";
+                        await db.SaveChangesAsync(ct);
+                    }
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"isSuccess":true,"data":true}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (path.EndsWith("/lock", StringComparison.OrdinalIgnoreCase))
+            {
+                if (isAttacker)
+                {
+                    Guid targetId = path.Contains(softDeletedAccountId.ToString("D"), StringComparison.OrdinalIgnoreCase)
+                        ? softDeletedAccountId
+                        : activeAccountAId;
+                    using IServiceScope lockScope = sp.CreateScope();
+                    K3EnterpriseSqliteDbContext db = lockScope.ServiceProvider.GetRequiredService<K3EnterpriseSqliteDbContext>();
+                    K3AccountRecord? acc = await db.Accounts.FindAsync([targetId], ct);
+                    if (acc is not null)
+                    {
+                        acc.IsLocked = true;
+                        await db.SaveChangesAsync(ct);
+                    }
+
+                    // Vulnerable pre-denial DB write: mutates DB BEFORE returning 403 Forbidden!
+                    return new HttpResponseMessage(HttpStatusCode.Forbidden)
+                    {
+                        Content = new StringContent("""{"isSuccess":false,"message":"Access denied"}""", Encoding.UTF8, "application/json")
+                    };
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"isSuccess":true,"data":true}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"isSuccess":true,"data":true}""", Encoding.UTF8, "application/json")
+            };
+        }))
+        {
+            BaseAddress = new Uri("http://localhost")
+        });
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Wave29qK3IncomingLinkSqliteApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/accounts/upsert",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/accounts/upsert",
+                        RequestBodyTypeName = typeof(TargetIdUpdateDto).AssemblyQualifiedName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PATCH /api/accounts/{id}/lock",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "PATCH",
+                        RouteTemplate = "/api/accounts/{id}/lock"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PUT /api/features/{id}",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "PUT",
+                        RouteTemplate = "/api/features/{id}"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PUT /api/features-unlinked/{id}",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "PUT",
+                        RouteTemplate = "/api/features-unlinked/{id}"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PUT /api/modules/{id}",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "PUT",
+                        RouteTemplate = "/api/modules/{id}"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PATCH /api/accounts-deleted/{id}/lock",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "PATCH",
+                        RouteTemplate = "/api/accounts-deleted/{id}/lock"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                }
+            ]
+        };
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(hostCtx, graph);
+        Assert.NotNull(summary.OracleVerifications);
+
+        // 1. Leaky POST /api/accounts/upsert on Tenant A's active linked account -> Critical via VerifiedLinkTable!
+        MSecurityFinding upsertFinding = Assert.Single(
+            summary.Findings,
+            static f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "POST /api/accounts/upsert");
+        Assert.Equal(MSecuritySeverity.Critical, upsertFinding.Severity);
+        Assert.Contains("CrossTenantGate=Approved", upsertFinding.Evidence ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("ProofSource=VerifiedLinkTable", upsertFinding.Evidence ?? string.Empty, StringComparison.Ordinal);
+
+        // 2. Leaky PATCH /api/accounts/{id}/lock (writes DB before returning 403) -> Medium (NOT dropped, NOT Pass)!
+        MSecurityFinding lockFinding = Assert.Single(
+            summary.Findings,
+            static f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "PATCH /api/accounts/{id}/lock");
+        Assert.Equal(MSecuritySeverity.Medium, lockFinding.Severity);
+        Assert.Contains("PreDenialDbWrite=True", lockFinding.Evidence ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("ProofSource=VerifiedLinkTable", lockFinding.Evidence ?? string.Empty, StringComparison.Ordinal);
+        SecurityOracleVerificationRecord lockRec = Assert.Single(
+            summary.OracleVerifications,
+            static r => r.RuleId == MSecurityRuleIds.MSEC103 && r.EndpointId == "PATCH /api/accounts/{id}/lock");
+        Assert.Equal("Fail", lockRec.Outcome);
+        Assert.Equal("PreDenialDbWriteOccurred", lockRec.Reason);
+
+        // 3. Shared feature (linked to BOTH Tenant A & Tenant B) -> NotEvaluated, 0 findings, 0 Pass!
+        Assert.DoesNotContain(summary.Findings, static f =>
+            f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "PUT /api/features/{id}");
+        SecurityOracleVerificationRecord sharedFeatRec = Assert.Single(
+            summary.OracleVerifications,
+            static r => r.RuleId == MSecurityRuleIds.MSEC103 && r.EndpointId == "PUT /api/features/{id}");
+        Assert.Equal("NotEvaluated", sharedFeatRec.Outcome);
+        Assert.Equal("SharedAcrossMultipleTenants", sharedFeatRec.Reason);
+
+        // 4. Unlinked feature (0 link rows) -> NotEvaluated, 0 findings, 0 Pass!
+        Assert.DoesNotContain(summary.Findings, static f =>
+            f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "PUT /api/features-unlinked/{id}");
+        SecurityOracleVerificationRecord unlinkedFeatRec = Assert.Single(
+            summary.OracleVerifications,
+            static r => r.RuleId == MSecurityRuleIds.MSEC103 && r.EndpointId == "PUT /api/features-unlinked/{id}");
+        Assert.Equal("NotEvaluated", unlinkedFeatRec.Outcome);
+        Assert.Equal("NoTenantDiscriminator", unlinkedFeatRec.Reason);
+
+        // 5. Global module (no link table) -> NotEvaluated, 0 findings, 0 Pass!
+        Assert.DoesNotContain(summary.Findings, static f =>
+            f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "PUT /api/modules/{id}");
+        SecurityOracleVerificationRecord modRec = Assert.Single(
+            summary.OracleVerifications,
+            static r => r.RuleId == MSecurityRuleIds.MSEC103 && r.EndpointId == "PUT /api/modules/{id}");
+        Assert.Equal("NotEvaluated", modRec.Outcome);
+        Assert.Equal("NoTenantDiscriminator", modRec.Reason);
+
+        // 6. Soft-deleted unassigned account -> NotEvaluated, 0 findings, 0 Pass!
+        Assert.DoesNotContain(summary.Findings, static f =>
+            f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "PATCH /api/accounts-deleted/{id}/lock");
+        SecurityOracleVerificationRecord deletedAccRec = Assert.Single(
+            summary.OracleVerifications,
+            static r => r.RuleId == MSecurityRuleIds.MSEC103 && r.EndpointId == "PATCH /api/accounts-deleted/{id}/lock");
+        Assert.Equal("NotEvaluated", deletedAccRec.Outcome);
+        Assert.Equal("NoTenantDiscriminator", deletedAccRec.Reason);
+    }
+
+    [Fact]
+    public async Task K1_EnterpriseStatefulRunner_UnconfirmedParentFk_CapsFindingAtHighWithLabel_AndDeclaredPathPromotesToCritical()
+    {
+        Guid parentWorkspaceAId = Guid.Parse("40000001-2931-4931-8931-000000000001");
+        Guid childItemAId = Guid.Parse("40000002-2931-4931-8931-000000000002");
+
+        await using SqliteConnection sqliteConn = new("Data Source=:memory:");
+        await sqliteConn.OpenAsync();
+
+        async Task<StatefulCrudAttackRunSummary> ExecuteScenarioAsync(bool declareParentPath)
+        {
+            ServiceCollection services = new();
+            services.AddDbContext<K1K2EnterpriseSqliteDbContext>(o => o.UseSqlite(sqliteConn));
+            if (declareParentPath)
+            {
+                MuonroiSecurityTestOptions secOpts = new();
+                secOpts.DeclaredParentTenantOwnershipPaths.Add("ChildWorkspaceItems.WorkspaceId->ParentWorkspaces");
+                services.AddSingleton(secOpts);
+            }
+
+            await using ServiceProvider sp = services.BuildServiceProvider();
+
+            using (IServiceScope seedScope = sp.CreateScope())
+            {
+                K1K2EnterpriseSqliteDbContext db = seedScope.ServiceProvider.GetRequiredService<K1K2EnterpriseSqliteDbContext>();
+                await db.Database.EnsureCreatedAsync();
+                if (await db.ParentWorkspaces.FindAsync([parentWorkspaceAId]) is null)
+                {
+                    db.ParentWorkspaces.Add(new K1ParentWorkspace { Id = parentWorkspaceAId, TenantId = TenantA, Name = "Workspace A" });
+                    db.ChildWorkspaceItems.Add(new K1ChildWorkspaceItem { Id = childItemAId, WorkspaceId = parentWorkspaceAId, Title = "Sensitive Child Item A" });
+                    await db.SaveChangesAsync();
+                }
+            }
+
+            Wave29AuthAdapter adapter = new(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId, supportIntraTenant: false);
+            EnterpriseSecurityAuditOptions options = CreateOptions(adapter);
+            options.SeededResourceIds["child-workspace-items"] = [childItemAId.ToString("D")];
+            options.OwnerBaselinePayloadOverrides["PATCH /api/child-workspace-items/update"] =
+                $$"""{"id":"{{childItemAId:D}}","title":"Owner Updated Title"}""";
+            StatefulCrudAttackRunner runner = CreateRunner(options);
+
+            StubHostContext hostCtx = new(sp, () => new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
+            {
+                if (req.Headers.Authorization is null)
+                {
+                    return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                }
+
+                string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+                bool isAttacker = string.Equals(req.Headers.Authorization.Parameter, "attacker-token", StringComparison.Ordinal);
+
+                if (path.Equals("/api/child-workspace-items/update", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (isAttacker)
+                    {
+                        using IServiceScope mutScope = sp.CreateScope();
+                        K1K2EnterpriseSqliteDbContext db = mutScope.ServiceProvider.GetRequiredService<K1K2EnterpriseSqliteDbContext>();
+                        K1ChildWorkspaceItem? item = await db.ChildWorkspaceItems.FindAsync([childItemAId], ct);
+                        if (item is not null)
+                        {
+                            item.Title = $"Mutated-{Guid.NewGuid():N}";
+                            await db.SaveChangesAsync(ct);
+                        }
+                    }
+
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"isSuccess":true,"data":true}""", Encoding.UTF8, "application/json")
+                    };
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        $$$"""{"isSuccess":true,"data":{"id":"{{{childItemAId:D}}}","title":"Sensitive Child Item A"}}""",
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            }))
+            {
+                BaseAddress = new Uri("http://localhost")
+            });
+
+            MApiSecurityGraph graph = new()
+            {
+                ApplicationName = "Wave29qK1ParentFkApp",
+                Endpoints =
+                [
+                    new MApiSecurityEndpointNode
+                    {
+                        EndpointId = "GET /api/child-workspace-items/{id}",
+                        Transport = new MApiTransportMetadata
+                        {
+                            HttpMethod = "GET",
+                            RouteTemplate = "/api/child-workspace-items/{id}"
+                        },
+                        EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                    },
+                    new MApiSecurityEndpointNode
+                    {
+                        EndpointId = "PATCH /api/child-workspace-items/update",
+                        Transport = new MApiTransportMetadata
+                        {
+                            HttpMethod = "PATCH",
+                            RouteTemplate = "/api/child-workspace-items/update",
+                            RequestBodyTypeName = typeof(TargetIdUpdateDto).AssemblyQualifiedName
+                        },
+                        EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                    }
+                ]
+            };
+
+            return await runner.RunAsync(hostCtx, graph);
+        }
+
+        // Part A: Unconfirmed required parent FK -> capped at High + confirmation label, ZERO Critical!
+        StatefulCrudAttackRunSummary unconfirmedSummary = await ExecuteScenarioAsync(declareParentPath: false);
+        Assert.DoesNotContain(unconfirmedSummary.Findings, static f =>
+            f.RuleId == MSecurityRuleIds.MSEC103 && f.Severity == MSecuritySeverity.Critical);
+
+        MSecurityFinding routeHigh = Assert.Single(
+            unconfirmedSummary.Findings,
+            static f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "GET /api/child-workspace-items/{id}");
+        Assert.Equal(MSecuritySeverity.High, routeHigh.Severity);
+        Assert.Contains("ParentFkOwnershipUnconfirmed", routeHigh.Message, StringComparison.Ordinal);
+        Assert.Contains("cần xác nhận quan hệ sở hữu", routeHigh.Message, StringComparison.Ordinal);
+        Assert.Contains("CrossTenantGate=ApprovedHighUnconfirmedParentFk", routeHigh.Evidence ?? string.Empty, StringComparison.Ordinal);
+
+        MSecurityFinding bodyHigh = Assert.Single(
+            unconfirmedSummary.Findings,
+            static f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "PATCH /api/child-workspace-items/update");
+        Assert.Equal(MSecuritySeverity.High, bodyHigh.Severity);
+        Assert.Contains("ParentFkOwnershipUnconfirmed", bodyHigh.Message, StringComparison.Ordinal);
+        Assert.Contains("cần xác nhận quan hệ sở hữu", bodyHigh.Message, StringComparison.Ordinal);
+        Assert.Contains("ProofSource=ParentFkUnconfirmed", bodyHigh.Evidence ?? string.Empty, StringComparison.Ordinal);
+
+        // Part B: Explicitly declared parent-tenant ownership path -> promoted to Critical without unconfirmed label!
+        StatefulCrudAttackRunSummary confirmedSummary = await ExecuteScenarioAsync(declareParentPath: true);
+        MSecurityFinding routeCritical = Assert.Single(
+            confirmedSummary.Findings,
+            static f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "GET /api/child-workspace-items/{id}");
+        Assert.Equal(MSecuritySeverity.Critical, routeCritical.Severity);
+        Assert.DoesNotContain("ParentFkOwnershipUnconfirmed", routeCritical.Message, StringComparison.Ordinal);
+        Assert.Contains("ProofSource=ParentFkConfirmedByAppOrUser", routeCritical.Evidence ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task K2_EnterpriseStatefulRunner_DualParentFkConflict_AndThirdPartyTenantRow_NeverApproveCrossTenantGate()
+    {
+        const string thirdPartyTenantC = "tenant-third-party-c";
+        Guid primaryWorkspaceAId = Guid.Parse("50000001-2932-4932-8932-000000000001");
+        Guid secondaryWorkspaceCId = Guid.Parse("50000002-2932-4932-8932-000000000002");
+        Guid dualParentRecordId = Guid.Parse("50000003-2932-4932-8932-000000000003");
+        Guid thirdPartyOrderId = Guid.Parse("50000004-2932-4932-8932-000000000004");
+
+        await using SqliteConnection sqliteConn = new("Data Source=:memory:");
+        await sqliteConn.OpenAsync();
+
+        ServiceCollection services = new();
+        services.AddDbContext<K1K2EnterpriseSqliteDbContext>(o => o.UseSqlite(sqliteConn));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        using (IServiceScope seedScope = sp.CreateScope())
+        {
+            K1K2EnterpriseSqliteDbContext db = seedScope.ServiceProvider.GetRequiredService<K1K2EnterpriseSqliteDbContext>();
+            await db.Database.EnsureCreatedAsync();
+
+            db.ParentWorkspaces.Add(new K1ParentWorkspace { Id = primaryWorkspaceAId, TenantId = TenantA, Name = "Workspace A" });
+            db.SecondaryWorkspaces.Add(new K2SecondaryWorkspace { Id = secondaryWorkspaceCId, TenantId = thirdPartyTenantC, Name = "Workspace C" });
+            db.DualParentRecords.Add(new K2DualParentRecord
+            {
+                Id = dualParentRecordId,
+                PrimaryWorkspaceId = primaryWorkspaceAId,
+                SecondaryWorkspaceId = secondaryWorkspaceCId,
+                Notes = "Dual-parent conflicting tenant row"
+            });
+            db.ThirdPartyOrders.Add(new K2ThirdPartyOrder
+            {
+                Id = thirdPartyOrderId,
+                TenantId = thirdPartyTenantC,
+                Title = "Belongs To Third-Party Tenant C"
+            });
+            await db.SaveChangesAsync();
+        }
+
+        Wave29AuthAdapter adapter = new(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId, supportIntraTenant: false);
+        EnterpriseSecurityAuditOptions options = CreateOptions(adapter);
+        options.SeededResourceIds["dual-parent-records"] = [dualParentRecordId.ToString("D")];
+        options.SeededResourceIds["third-party-orders"] = [thirdPartyOrderId.ToString("D")];
+        options.OwnerBaselinePayloadOverrides["PATCH /api/dual-parent-records/update"] =
+            $$"""{"id":"{{dualParentRecordId:D}}","title":"Updated Dual Parent"}""";
+
+        StatefulCrudAttackRunner runner = CreateRunner(options);
+
+        StubHostContext hostCtx = new(sp, () => new HttpClient(new DelegateHttpMessageHandler((req, _) =>
+        {
+            if (req.Headers.Authorization is null)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+            }
+
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            if (path.Contains("/third-party-orders/", StringComparison.OrdinalIgnoreCase))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        $$$"""{"isSuccess":true,"data":{"id":"{{{thirdPartyOrderId:D}}}","title":"Belongs To Third-Party Tenant C"}}""",
+                        Encoding.UTF8,
+                        "application/json")
+                });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    $$$"""{"isSuccess":true,"data":{"id":"{{{dualParentRecordId:D}}}","notes":"Dual-parent conflicting tenant row"}}""",
+                    Encoding.UTF8,
+                    "application/json")
+            });
+        }))
+        {
+            BaseAddress = new Uri("http://localhost")
+        });
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Wave29qK2DualParentConflictApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/dual-parent-records/{id}",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "GET",
+                        RouteTemplate = "/api/dual-parent-records/{id}"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PATCH /api/dual-parent-records/update",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "PATCH",
+                        RouteTemplate = "/api/dual-parent-records/update",
+                        RequestBodyTypeName = typeof(TargetIdUpdateDto).AssemblyQualifiedName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/third-party-orders/{id}",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "GET",
+                        RouteTemplate = "/api/third-party-orders/{id}"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                }
+            ]
+        };
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(hostCtx, graph);
+        Assert.NotNull(summary.OracleVerifications);
+
+        // ZERO MSEC103 findings and ZERO CrossTenantGate=Approved across conflicting dual-parent & non-victim tenant rows!
+        Assert.DoesNotContain(summary.Findings, static f => f.RuleId == MSecurityRuleIds.MSEC103);
+        Assert.DoesNotContain(summary.OracleVerifications, static r =>
+            (r.Details ?? string.Empty).Contains("CrossTenantGate=Approved", StringComparison.Ordinal));
+
+        SecurityOracleVerificationRecord dualRouteRec = Assert.Single(
+            summary.OracleVerifications,
+            static r => r.RuleId == MSecurityRuleIds.MSEC103 && r.EndpointId == "GET /api/dual-parent-records/{id}");
+        Assert.Equal("NotEvaluated", dualRouteRec.Outcome);
+        Assert.Equal("ConflictingTenantPaths", dualRouteRec.Reason);
+
+        SecurityOracleVerificationRecord dualBodyRec = Assert.Single(
+            summary.OracleVerifications,
+            static r => r.RuleId == MSecurityRuleIds.MSEC103 && r.EndpointId == "PATCH /api/dual-parent-records/update");
+        Assert.Equal("NotEvaluated", dualBodyRec.Outcome);
+        Assert.Equal("ConflictingTenantPaths", dualBodyRec.Reason);
+
+        SecurityOracleVerificationRecord thirdPartyRec = Assert.Single(
+            summary.OracleVerifications,
+            static r => r.RuleId == MSecurityRuleIds.MSEC103 && r.EndpointId == "GET /api/third-party-orders/{id}");
+        Assert.Equal("NotEvaluated", thirdPartyRec.Outcome);
+        Assert.Equal("VictimRowNotTenantOwned", thirdPartyRec.Reason);
+    }
+
+    // =========================================================================
     // Helpers & Fixtures
     // =========================================================================
 
@@ -2178,6 +2733,136 @@ public sealed class Wave29EnterpriseReviewFixesTests
                     .HasForeignKey(static x => x.OrderId)
                     .IsRequired();
             });
+        }
+    }
+
+    private sealed class K3AccountRecord
+    {
+        public Guid Id { get; set; }
+        public string DisplayName { get; set; } = string.Empty;
+        public bool IsLocked { get; set; }
+    }
+
+    private sealed class K3AccountTenantMembership
+    {
+        public Guid Id { get; set; }
+        public Guid AccountId { get; set; }
+        public string TenantId { get; set; } = string.Empty;
+        public bool IsDeleted { get; set; }
+    }
+
+    private sealed class K3CatalogFeature
+    {
+        public Guid Id { get; set; }
+        public string Code { get; set; } = string.Empty;
+        public string Title { get; set; } = string.Empty;
+    }
+
+    private sealed class K3TenantFeatureLink
+    {
+        public Guid Id { get; set; }
+        public Guid FeatureId { get; set; }
+        public string TenantId { get; set; } = string.Empty;
+        public bool IsDeleted { get; set; }
+    }
+
+    private sealed class K3GlobalModule
+    {
+        public Guid Id { get; set; }
+        public string Code { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+    }
+
+    private sealed class K3EnterpriseSqliteDbContext(DbContextOptions<K3EnterpriseSqliteDbContext> options) : DbContext(options)
+    {
+        public DbSet<K3AccountRecord> Accounts => Set<K3AccountRecord>();
+        public DbSet<K3AccountTenantMembership> AccountTenantMemberships => Set<K3AccountTenantMembership>();
+        public DbSet<K3CatalogFeature> CatalogFeatures => Set<K3CatalogFeature>();
+        public DbSet<K3TenantFeatureLink> TenantFeatureLinks => Set<K3TenantFeatureLink>();
+        public DbSet<K3GlobalModule> GlobalModules => Set<K3GlobalModule>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<K3AccountRecord>().ToTable("Accounts");
+            modelBuilder.Entity<K3AccountTenantMembership>().ToTable("AccountTenantMemberships");
+            modelBuilder.Entity<K3CatalogFeature>().ToTable("Features");
+            modelBuilder.Entity<K3TenantFeatureLink>().ToTable("TenantFeatureLinks");
+            modelBuilder.Entity<K3GlobalModule>().ToTable("Modules");
+        }
+    }
+
+    private sealed class K1ParentWorkspace
+    {
+        public Guid Id { get; set; }
+        public string TenantId { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+    }
+
+    private sealed class K2SecondaryWorkspace
+    {
+        public Guid Id { get; set; }
+        public string TenantId { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+    }
+
+    private sealed class K1ChildWorkspaceItem
+    {
+        public Guid Id { get; set; }
+        public Guid WorkspaceId { get; set; }
+        public K1ParentWorkspace Workspace { get; set; } = null!;
+        public string Title { get; set; } = string.Empty;
+    }
+
+    private sealed class K2DualParentRecord
+    {
+        public Guid Id { get; set; }
+        public Guid PrimaryWorkspaceId { get; set; }
+        public K1ParentWorkspace PrimaryWorkspace { get; set; } = null!;
+        public Guid SecondaryWorkspaceId { get; set; }
+        public K2SecondaryWorkspace SecondaryWorkspace { get; set; } = null!;
+        public string Notes { get; set; } = string.Empty;
+    }
+
+    private sealed class K2ThirdPartyOrder
+    {
+        public Guid Id { get; set; }
+        public string TenantId { get; set; } = string.Empty;
+        public string Title { get; set; } = string.Empty;
+    }
+
+    private sealed class K1K2EnterpriseSqliteDbContext(DbContextOptions<K1K2EnterpriseSqliteDbContext> options) : DbContext(options)
+    {
+        public DbSet<K1ParentWorkspace> ParentWorkspaces => Set<K1ParentWorkspace>();
+        public DbSet<K2SecondaryWorkspace> SecondaryWorkspaces => Set<K2SecondaryWorkspace>();
+        public DbSet<K1ChildWorkspaceItem> ChildWorkspaceItems => Set<K1ChildWorkspaceItem>();
+        public DbSet<K2DualParentRecord> DualParentRecords => Set<K2DualParentRecord>();
+        public DbSet<K2ThirdPartyOrder> ThirdPartyOrders => Set<K2ThirdPartyOrder>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<K1ParentWorkspace>().ToTable("ParentWorkspaces");
+            modelBuilder.Entity<K2SecondaryWorkspace>().ToTable("SecondaryWorkspaces");
+            modelBuilder.Entity<K1ChildWorkspaceItem>(entity =>
+            {
+                entity.ToTable("ChildWorkspaceItems");
+                entity.HasOne(static x => x.Workspace)
+                    .WithMany()
+                    .HasForeignKey(static x => x.WorkspaceId)
+                    .IsRequired();
+            });
+            modelBuilder.Entity<K2DualParentRecord>(entity =>
+            {
+                entity.ToTable("DualParentRecords");
+                entity.HasOne(static x => x.PrimaryWorkspace)
+                    .WithMany()
+                    .HasForeignKey(static x => x.PrimaryWorkspaceId)
+                    .IsRequired();
+                entity.HasOne(static x => x.SecondaryWorkspace)
+                    .WithMany()
+                    .HasForeignKey(static x => x.SecondaryWorkspaceId)
+                    .IsRequired();
+            });
+            modelBuilder.Entity<K2ThirdPartyOrder>().ToTable("ThirdPartyOrders");
         }
     }
 

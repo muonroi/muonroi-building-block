@@ -17,11 +17,11 @@ public enum CrossTenantOperationKind
 }
 
 /// <summary>
-/// Authoritative gate decision produced by <see cref="CrossTenantVerdictGate"/> for every cross-tenant Critical finding candidate.
+/// Authoritative gate decision produced by <see cref="CrossTenantVerdictGate"/> for every cross-tenant finding candidate.
 /// </summary>
-/// <param name="AllowCritical">Whether both ownership and exact operation proof passed, permitting a <see cref="MSecuritySeverity.Critical"/> <c>ConfirmedFail</c>.</param>
+/// <param name="AllowCritical">Whether ownership was strongly proven (<c>DirectColumn</c>, <c>VerifiedLinkTable</c>, or <c>ParentFkConfirmedByAppOrUser</c>) AND operation proof passed, permitting a <see cref="MSecuritySeverity.Critical"/> <c>ConfirmedFail</c>.</param>
 /// <param name="Verdict">Recommended verdict (<c>ConfirmedFail</c> when approved, or <c>NotEvaluated</c> when blocked).</param>
-/// <param name="MaxAllowedSeverity">Maximum severity permitted by the gate (<see cref="MSecuritySeverity.Critical"/> when approved, <see cref="MSecuritySeverity.Info"/> when blocked).</param>
+/// <param name="MaxAllowedSeverity">Maximum severity permitted by the gate (<see cref="MSecuritySeverity.Critical"/> when strongly proven, <see cref="MSecuritySeverity.High"/> when inferred via an unconfirmed parent FK, or <see cref="MSecuritySeverity.Info"/> when blocked).</param>
 /// <param name="Reason">Machine-readable verdict reason code.</param>
 /// <param name="Ownership">Underlying row ownership resolution from <see cref="CrossTenantOwnershipResolver"/>.</param>
 /// <param name="GateEvidence">Structured diagnostic evidence string suitable for audit findings and verification records.</param>
@@ -31,14 +31,25 @@ public sealed record CrossTenantGateDecision(
     MSecuritySeverity MaxAllowedSeverity,
     string Reason,
     RowOwnershipResolution Ownership,
-    string GateEvidence);
+    string GateEvidence)
+{
+    /// <summary>
+    /// Returns <see langword="true"/> when the gate approves emitting a finding at either
+    /// <see cref="MSecuritySeverity.Critical"/> or <see cref="MSecuritySeverity.High"/> (for example unconfirmed parent FK).
+    /// </summary>
+    public bool AllowFinding =>
+        AllowCritical
+        || (string.Equals(Verdict, "ConfirmedFail", StringComparison.OrdinalIgnoreCase)
+            && MaxAllowedSeverity >= MSecuritySeverity.High);
+}
 
 /// <summary>
-/// Single authoritative gate controlling every cross-tenant <see cref="MSecuritySeverity.Critical"/> verdict
-/// across Law 1, Law 2, Law 4, Tier A, C3, C8a/C8b/C8d, and Enterprise simulation runners.
-/// A cross-tenant Critical requires BOTH:
-/// (1) <see cref="CrossTenantOwnershipResolver"/> resolving the target row to <see cref="RowOwnershipKind.Tenant"/> (victim tenant), AND
+/// Single authoritative gate controlling every cross-tenant <see cref="MSecuritySeverity.Critical"/> and
+/// <see cref="MSecuritySeverity.High"/> verdict across Law 1, Law 2, Law 4, Tier A, C3, C8a/C8b/C8d, and Enterprise simulation runners.
+/// A cross-tenant finding requires BOTH:
+/// (1) <see cref="CrossTenantOwnershipResolver"/> resolving the target row to <see cref="RowOwnershipKind.Tenant"/> matching the victim tenant, AND
 /// (2) exact row identity/canary disclosure proof (for reads) or verified target-row database mutation (for writes/deletes).
+/// Unconfirmed parent-FK inferences are capped at <see cref="MSecuritySeverity.High"/> with explicit confirmation labels.
 /// Missing either requirement forces <c>NotEvaluated</c> with an explicit reason and never emits Critical or false Pass.
 /// </summary>
 [SuppressMessage(
@@ -52,21 +63,8 @@ public sealed record CrossTenantGateDecision(
 public static class CrossTenantVerdictGate
 {
     /// <summary>
-    /// Evaluates whether a cross-tenant read/disclosure check may emit a <see cref="MSecuritySeverity.Critical"/> <c>ConfirmedFail</c>.
+    /// Evaluates whether a cross-tenant read/disclosure check may emit a <c>ConfirmedFail</c> finding.
     /// </summary>
-    /// <param name="ownerSnapshot">Captured database snapshot of the victim target row.</param>
-    /// <param name="hasExactRowIdentityOrCanaryProof">Whether the attacker response contains verified exact victim row identity, a PK-backed foreign-tenant row, a scanner-generated victim canary, or a DB-proven non-audit exclusive field match.</param>
-    /// <param name="victimTenantId">Optional victim persona tenant identifier.</param>
-    /// <param name="ownerCreatedStoredTenant">Optional stored tenant value captured from an owner-created baseline row.</param>
-    /// <param name="attackerTenantId">Optional attacker persona tenant identifier.</param>
-    /// <param name="isSingleTenantProfile">Whether the audit runs under <see cref="SecurityAuditProfile.SingleTenant"/>.</param>
-    /// <param name="isDeclaredSharedTenantResource">Whether the resource family is explicitly declared shared across tenants.</param>
-    /// <param name="ownerCreatedBaselineSnapshot">Optional snapshot of an owner-created baseline row in the same table.</param>
-    /// <param name="attackerBaselineSnapshot">Optional snapshot of an attacker-created baseline row in the same table.</param>
-    /// <param name="victimUserId">Optional victim user identifier.</param>
-    /// <param name="targetEntityId">Optional target primary key value.</param>
-    /// <param name="approvedReason">Reason code emitted when the gate approves Critical.</param>
-    /// <returns>The <see cref="CrossTenantGateDecision"/>.</returns>
     public static CrossTenantGateDecision EvaluateRead(
         FlowEntityRowSnapshot? ownerSnapshot,
         bool hasExactRowIdentityOrCanaryProof,
@@ -79,7 +77,12 @@ public static class CrossTenantVerdictGate
         FlowEntityRowSnapshot? attackerBaselineSnapshot = null,
         string? victimUserId = null,
         string? targetEntityId = null,
-        string approvedReason = "UnauthorizedDisclosureConfirmedBySnapshot")
+        string approvedReason = "UnauthorizedDisclosureConfirmedBySnapshot",
+        IReadOnlySet<string>? scannerWrittenColumns = null,
+        IReadOnlyList<ObservedParentTenantFilterProof>? appProvenParentTenantFilters = null,
+        IReadOnlySet<string>? declaredParentTenantOwnershipPaths = null,
+        string? attackerUserId = null,
+        string? attackerBaselineEntityId = null)
         => Evaluate(
             CrossTenantOperationKind.Read,
             ownerSnapshot,
@@ -93,24 +96,16 @@ public static class CrossTenantVerdictGate
             attackerBaselineSnapshot: attackerBaselineSnapshot,
             victimUserId: victimUserId,
             targetEntityId: targetEntityId,
-            approvedReason: approvedReason);
+            approvedReason: approvedReason,
+            scannerWrittenColumns: scannerWrittenColumns,
+            appProvenParentTenantFilters: appProvenParentTenantFilters,
+            declaredParentTenantOwnershipPaths: declaredParentTenantOwnershipPaths,
+            attackerUserId: attackerUserId,
+            attackerBaselineEntityId: attackerBaselineEntityId);
 
     /// <summary>
-    /// Evaluates whether a cross-tenant write or delete check may emit a <see cref="MSecuritySeverity.Critical"/> <c>ConfirmedFail</c>.
+    /// Evaluates whether a cross-tenant write or delete check may emit a <c>ConfirmedFail</c> finding.
     /// </summary>
-    /// <param name="ownerSnapshot">Captured database snapshot of the victim target row before mutation.</param>
-    /// <param name="hasVerifiedTargetRowMutation">Whether database observation proved the target row was changed, deleted, or mutated via peer SQL write.</param>
-    /// <param name="victimTenantId">Optional victim persona tenant identifier.</param>
-    /// <param name="ownerCreatedStoredTenant">Optional stored tenant value captured from an owner-created baseline row.</param>
-    /// <param name="attackerTenantId">Optional attacker persona tenant identifier.</param>
-    /// <param name="isSingleTenantProfile">Whether the audit runs under <see cref="SecurityAuditProfile.SingleTenant"/>.</param>
-    /// <param name="isDeclaredSharedTenantResource">Whether the resource family is explicitly declared shared across tenants.</param>
-    /// <param name="ownerCreatedBaselineSnapshot">Optional snapshot of an owner-created baseline row in the same table.</param>
-    /// <param name="attackerBaselineSnapshot">Optional snapshot of an attacker-created baseline row in the same table.</param>
-    /// <param name="victimUserId">Optional victim user identifier.</param>
-    /// <param name="targetEntityId">Optional target primary key value.</param>
-    /// <param name="approvedReason">Reason code emitted when the gate approves Critical.</param>
-    /// <returns>The <see cref="CrossTenantGateDecision"/>.</returns>
     public static CrossTenantGateDecision EvaluateWrite(
         FlowEntityRowSnapshot? ownerSnapshot,
         bool hasVerifiedTargetRowMutation,
@@ -123,7 +118,12 @@ public static class CrossTenantVerdictGate
         FlowEntityRowSnapshot? attackerBaselineSnapshot = null,
         string? victimUserId = null,
         string? targetEntityId = null,
-        string approvedReason = "UnauthorizedDbMutationConfirmed")
+        string approvedReason = "UnauthorizedDbMutationConfirmed",
+        IReadOnlySet<string>? scannerWrittenColumns = null,
+        IReadOnlyList<ObservedParentTenantFilterProof>? appProvenParentTenantFilters = null,
+        IReadOnlySet<string>? declaredParentTenantOwnershipPaths = null,
+        string? attackerUserId = null,
+        string? attackerBaselineEntityId = null)
         => Evaluate(
             CrossTenantOperationKind.WriteOrDelete,
             ownerSnapshot,
@@ -137,25 +137,16 @@ public static class CrossTenantVerdictGate
             attackerBaselineSnapshot: attackerBaselineSnapshot,
             victimUserId: victimUserId,
             targetEntityId: targetEntityId,
-            approvedReason: approvedReason);
+            approvedReason: approvedReason,
+            scannerWrittenColumns: scannerWrittenColumns,
+            appProvenParentTenantFilters: appProvenParentTenantFilters,
+            declaredParentTenantOwnershipPaths: declaredParentTenantOwnershipPaths,
+            attackerUserId: attackerUserId,
+            attackerBaselineEntityId: attackerBaselineEntityId);
 
     /// <summary>
-    /// Evaluates the single cross-tenant Critical verdict gate for the specified <paramref name="operationKind"/>.
+    /// Evaluates the single cross-tenant verdict gate for the specified <paramref name="operationKind"/>.
     /// </summary>
-    /// <param name="operationKind">Whether the operation is a read or write/delete.</param>
-    /// <param name="ownerSnapshot">Captured database snapshot of the victim target row.</param>
-    /// <param name="hasOperationProof">Whether operation-specific proof (exact row/canary disclosure or verified target row mutation) holds.</param>
-    /// <param name="victimTenantId">Optional victim persona tenant identifier.</param>
-    /// <param name="ownerCreatedStoredTenant">Optional stored tenant value captured from an owner-created baseline row.</param>
-    /// <param name="attackerTenantId">Optional attacker persona tenant identifier.</param>
-    /// <param name="isSingleTenantProfile">Whether the audit runs under <see cref="SecurityAuditProfile.SingleTenant"/>.</param>
-    /// <param name="isDeclaredSharedTenantResource">Whether the resource family is explicitly declared shared across tenants.</param>
-    /// <param name="ownerCreatedBaselineSnapshot">Optional snapshot of an owner-created baseline row in the same table.</param>
-    /// <param name="attackerBaselineSnapshot">Optional snapshot of an attacker-created baseline row in the same table.</param>
-    /// <param name="victimUserId">Optional victim user identifier.</param>
-    /// <param name="targetEntityId">Optional target primary key value.</param>
-    /// <param name="approvedReason">Optional override reason code when approved.</param>
-    /// <returns>The <see cref="CrossTenantGateDecision"/>.</returns>
     public static CrossTenantGateDecision Evaluate(
         CrossTenantOperationKind operationKind,
         FlowEntityRowSnapshot? ownerSnapshot,
@@ -169,7 +160,12 @@ public static class CrossTenantVerdictGate
         FlowEntityRowSnapshot? attackerBaselineSnapshot = null,
         string? victimUserId = null,
         string? targetEntityId = null,
-        string? approvedReason = null)
+        string? approvedReason = null,
+        IReadOnlySet<string>? scannerWrittenColumns = null,
+        IReadOnlyList<ObservedParentTenantFilterProof>? appProvenParentTenantFilters = null,
+        IReadOnlySet<string>? declaredParentTenantOwnershipPaths = null,
+        string? attackerUserId = null,
+        string? attackerBaselineEntityId = null)
     {
         RowOwnershipResolution ownership = CrossTenantOwnershipResolver.ResolveRowOwnership(
             ownerSnapshot: ownerSnapshot,
@@ -181,18 +177,38 @@ public static class CrossTenantVerdictGate
             ownerCreatedBaselineSnapshot: ownerCreatedBaselineSnapshot,
             attackerBaselineSnapshot: attackerBaselineSnapshot,
             victimUserId: victimUserId,
-            targetEntityId: targetEntityId);
+            targetEntityId: targetEntityId,
+            scannerWrittenColumns: scannerWrittenColumns,
+            appProvenParentTenantFilters: appProvenParentTenantFilters,
+            declaredParentTenantOwnershipPaths: declaredParentTenantOwnershipPaths,
+            attackerUserId: attackerUserId,
+            attackerBaselineEntityId: attackerBaselineEntityId);
 
-        if (ownership.Kind != RowOwnershipKind.Tenant)
+        // K2 Req 2: Enforce victim tenant match directly in CrossTenantVerdictGate.Evaluate.
+        string? expectedVictim = ResolveExpectedVictimTenantForGate(
+            ownership,
+            ownerSnapshot,
+            victimTenantId,
+            ownerCreatedStoredTenant,
+            attackerTenantId,
+            ownerCreatedBaselineSnapshot,
+            attackerBaselineSnapshot,
+            victimUserId,
+            scannerWrittenColumns);
+
+        if (ownership.Kind != RowOwnershipKind.Tenant || !ownership.IsOwnedByVictimTenant(expectedVictim))
         {
+            string blockReason = ownership.Kind != RowOwnershipKind.Tenant
+                ? ownership.Reason
+                : "VictimRowNotTenantOwned";
             return new CrossTenantGateDecision(
                 AllowCritical: false,
                 Verdict: "NotEvaluated",
                 MaxAllowedSeverity: MSecuritySeverity.Info,
-                Reason: ownership.Reason,
+                Reason: blockReason,
                 Ownership: ownership,
                 GateEvidence:
-                    $"CrossTenantGate=Blocked; Operation={operationKind}; Ownership={ownership.Kind}; OwnershipReason={ownership.Reason}; OwnershipPath={ownership.ResolutionPath}");
+                    $"CrossTenantGate=Blocked; Operation={operationKind}; Ownership={ownership.Kind}; OwnershipTenant={ownership.TenantId ?? "null"}; ExpectedVictimTenant={expectedVictim ?? "none"}; OwnershipReason={blockReason}; OwnershipPath={ownership.ResolutionPath}");
         }
 
         if (!hasOperationProof)
@@ -207,7 +223,7 @@ public static class CrossTenantVerdictGate
                 Reason: proofReason,
                 Ownership: ownership,
                 GateEvidence:
-                    $"CrossTenantGate=Blocked; Operation={operationKind}; Ownership=Tenant({ownership.TenantId}); OwnershipPath={ownership.ResolutionPath}; Proof=False; Reason={proofReason}");
+                    $"CrossTenantGate=Blocked; Operation={operationKind}; Ownership=Tenant({ownership.TenantId}); ProofSource={ownership.ProofSource}; OwnershipPath={ownership.ResolutionPath}; Proof=False; Reason={proofReason}");
         }
 
         string effectiveApprovedReason = !string.IsNullOrWhiteSpace(approvedReason)
@@ -216,6 +232,23 @@ public static class CrossTenantVerdictGate
                 ? "UnauthorizedDisclosureConfirmedBySnapshot"
                 : "UnauthorizedDbMutationConfirmed";
 
+        // K1: Unconfirmed parent FK inference is capped at High and explicitly labeled for confirmation.
+        if (ownership.ProofSource == RowOwnershipProofSource.ParentFkUnconfirmed)
+        {
+            return new CrossTenantGateDecision(
+                AllowCritical: false,
+                Verdict: "ConfirmedFail",
+                MaxAllowedSeverity: MSecuritySeverity.High,
+                Reason: effectiveApprovedReason,
+                Ownership: ownership,
+                GateEvidence:
+                    $"CrossTenantGate=ApprovedHighUnconfirmedParentFk; Operation={operationKind}; Ownership=Tenant({ownership.TenantId}); ProofSource=ParentFkUnconfirmed; {CrossTenantOwnershipResolver.UnconfirmedParentFkEvidence}; Path={ownership.ResolutionPath}");
+        }
+
+        string confirmationSuffix = string.IsNullOrWhiteSpace(ownership.ConfirmationEvidence)
+            ? string.Empty
+            : $"; {ownership.ConfirmationEvidence}";
+
         return new CrossTenantGateDecision(
             AllowCritical: true,
             Verdict: "ConfirmedFail",
@@ -223,6 +256,90 @@ public static class CrossTenantVerdictGate
             Reason: effectiveApprovedReason,
             Ownership: ownership,
             GateEvidence:
-                $"CrossTenantGate=Approved; Operation={operationKind}; Ownership=Tenant({ownership.TenantId}); Path={ownership.ResolutionPath}");
+                $"CrossTenantGate=Approved; Operation={operationKind}; Ownership=Tenant({ownership.TenantId}); ProofSource={ownership.ProofSource}; Path={ownership.ResolutionPath}{confirmationSuffix}");
+    }
+
+    private static string? ResolveExpectedVictimTenantForGate(
+        RowOwnershipResolution ownership,
+        FlowEntityRowSnapshot? ownerSnapshot,
+        string? victimTenantId,
+        string? ownerCreatedStoredTenant,
+        string? attackerTenantId,
+        FlowEntityRowSnapshot? ownerCreatedBaselineSnapshot,
+        FlowEntityRowSnapshot? attackerBaselineSnapshot,
+        string? victimUserId,
+        IReadOnlySet<string>? scannerWrittenColumns)
+    {
+        string? preferredFkKey = CrossTenantOwnershipResolver.TryExtractResolvedParentFkKey(ownership, ownerSnapshot);
+        string? preferredLinkTable = CrossTenantOwnershipResolver.TryExtractResolvedLinkTableName(ownership);
+        string? preferredDirectCol = null;
+        if (ownership.ProofSource == RowOwnershipProofSource.DirectColumn
+            && !string.IsNullOrWhiteSpace(ownership.ResolutionPath))
+        {
+            int lastDot = ownership.ResolutionPath.LastIndexOf('.');
+            if (lastDot >= 0 && lastDot + 1 < ownership.ResolutionPath.Length)
+            {
+                preferredDirectCol = ownership.ResolutionPath[(lastDot + 1)..].Trim();
+            }
+        }
+
+        string? attackerBaselineStored = null;
+        if (attackerBaselineSnapshot is { Found: true }
+            && CrossTenantOwnershipResolver.TryReadEffectiveRowTenant(
+                attackerBaselineSnapshot,
+                preferredDirectTenantColumn: preferredDirectCol,
+                expectedTenantValue: attackerTenantId,
+                excludedUserValue: null,
+                out string? rawAtkStored,
+                preferredParentFkKey: preferredFkKey,
+                preferredLinkTableName: preferredLinkTable,
+                scannerWrittenColumns: scannerWrittenColumns)
+            && !string.IsNullOrWhiteSpace(rawAtkStored))
+        {
+            attackerBaselineStored = rawAtkStored.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(ownerCreatedStoredTenant))
+        {
+            string trimmed = ownerCreatedStoredTenant.Trim();
+            if (string.IsNullOrWhiteSpace(attackerBaselineStored)
+                || !string.Equals(trimmed, attackerBaselineStored, StringComparison.OrdinalIgnoreCase))
+            {
+                return trimmed;
+            }
+        }
+
+        if (ownerCreatedBaselineSnapshot is { Found: true }
+            && CrossTenantOwnershipResolver.TryReadEffectiveRowTenant(
+                ownerCreatedBaselineSnapshot,
+                preferredDirectTenantColumn: preferredDirectCol,
+                expectedTenantValue: victimTenantId,
+                excludedUserValue: victimUserId,
+                out string? rawOwnStored,
+                preferredParentFkKey: preferredFkKey,
+                preferredLinkTableName: preferredLinkTable,
+                scannerWrittenColumns: scannerWrittenColumns)
+            && !string.IsNullOrWhiteSpace(rawOwnStored))
+        {
+            string trimmedOwn = rawOwnStored.Trim();
+            if (string.IsNullOrWhiteSpace(attackerBaselineStored)
+                || !string.Equals(trimmedOwn, attackerBaselineStored, StringComparison.OrdinalIgnoreCase))
+            {
+                return trimmedOwn;
+            }
+        }
+
+        // Mapped internal tenant key space proven by attacker baseline (e.g. "T-1111" vs "T-2222" while JWTs carry GUIDs).
+        if (ownership.Kind == RowOwnershipKind.Tenant
+            && !string.IsNullOrWhiteSpace(ownership.TenantId)
+            && !string.IsNullOrWhiteSpace(attackerBaselineStored)
+            && !string.IsNullOrWhiteSpace(attackerTenantId)
+            && !string.Equals(attackerBaselineStored, attackerTenantId.Trim(), StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(attackerBaselineStored, ownership.TenantId.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return ownership.TenantId.Trim();
+        }
+
+        return string.IsNullOrWhiteSpace(victimTenantId) ? null : victimTenantId.Trim();
     }
 }

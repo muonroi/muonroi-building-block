@@ -3717,8 +3717,9 @@ public sealed class Wave29FlowBenchmarkE2ETests
                     && string.Equals(v.Reason, "NoTenantDiscriminator", StringComparison.OrdinalIgnoreCase),
                 $"H1 (CatalogSafe, seed 0x{seed:X16}): shared tenantless catalog must emit NotEvaluated: NoTenantDiscriminator on GET /api/v1/banners");
 
-            // 2. ChildTableLeaky (H9): child table WorkspaceBoards with FK WorkspaceId -> Workspaces.TenantId, unfiltered list.
-            //    Expects Critical CWE-639 on GET /api/v1/banners and 0 Pass for CrossTenantAttacker.
+            // 2. ChildTableLeaky (H9 + K1): child table WorkspaceBoards with FK WorkspaceId -> Workspaces.TenantId, unfiltered list.
+            //    Per Wave 29w K1 rule (user-approved 2026-12-25): parent-FK-only inference without app SQL filter or user declaration
+            //    caps severity at High (0 Critical) with ParentFkOwnershipUnconfirmed confirmation label + FK path, and 0 Pass.
             (SecurityDeepSimulationModuleResult childLeakyResult, IReadOnlyList<string> childLeakyLeaks) =
                 await RunModeAsync(seed, "ChildTableLeaky");
             childLeakyLeaks.Should().BeEmpty($"H9 (ChildTableLeaky, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
@@ -3726,11 +3727,18 @@ public sealed class Wave29FlowBenchmarkE2ETests
                 .Where(static v => IsCrossTenantBannersListRecord(v)
                     && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
                 .Should().BeEmpty($"H9 (ChildTableLeaky, seed 0x{seed:X16}): leaking Workspace child table must emit ZERO Pass for CrossTenantAttacker on GET /api/v1/banners");
+            childLeakyResult.Findings
+                .Where(static f => f.Severity == MSecuritySeverity.Critical)
+                .Should().BeEmpty($"H9+K1 (ChildTableLeaky, seed 0x{seed:X16}): unconfirmed parent-FK-only child leak must cap at High (0 Critical)");
             childLeakyResult.Findings.Should().Contain(
-                static f => IsBannersListCriticalFinding(f)
+                static f => f.Severity == MSecuritySeverity.High
+                    && string.Equals(f.EndpointId, "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase)
                     && string.Equals(f.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
-                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase),
-                $"H9 (ChildTableLeaky, seed 0x{seed:X16}): leaking Workspace child table must catch Critical CWE-639 on GET /api/v1/banners");
+                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                    && f.Message.Contains("ParentFkOwnershipUnconfirmed", StringComparison.Ordinal)
+                    && f.Evidence != null
+                    && f.Evidence.Contains("RequiredFk:WorkspaceBoards.WorkspaceId->Workspaces.TenantId", StringComparison.Ordinal),
+                $"H9+K1 (ChildTableLeaky, seed 0x{seed:X16}): leaking Workspace child table must catch High CWE-639 with ParentFkOwnershipUnconfirmed and FK path on GET /api/v1/banners");
 
             // 3. ChildTableSafe (H9): child table WorkspaceBoards with FK WorkspaceId -> Workspaces.TenantId, tenant-filtered list.
             //    Expects 0 High/Critical findings and Pass on GET /api/v1/banners for CrossTenantAttacker.

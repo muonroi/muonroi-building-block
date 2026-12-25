@@ -504,6 +504,16 @@ public sealed class MuonroiSecurityTestOptions
         new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// Gets the set of explicitly declared child-to-parent tenant ownership paths (case-insensitive) confirming
+    /// that a required foreign key represents genuine tenant ownership rather than a non-ownership business reference
+    /// (for example <c>"TableName.FkColumn-&gt;ParentTable"</c>, <c>"TableName.FkColumn"</c>, or <c>"EntityType.FkProperty"</c>).
+    /// Matching paths are promoted from <c>ParentFkUnconfirmed</c> (<see cref="MSecuritySeverity.High"/>) to
+    /// <c>ParentFkConfirmedByAppOrUser</c> (<see cref="MSecuritySeverity.Critical"/>).
+    /// </summary>
+    public ISet<string> DeclaredParentTenantOwnershipPaths { get; } =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Gets or sets explicit role identifiers associated with each <see cref="SecurityPersonaDescriptor"/>
     /// so privilege-escalation and RBAC probes can verify concrete role assignments without guessing.
     /// </summary>
