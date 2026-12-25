@@ -890,12 +890,12 @@ public sealed class Wave29EnterpriseReviewFixesTests
             graph,
             sp);
 
-        // Shared catalog entity (no TenantId) -> consolidated into 1 MSEC202 finding with Critical severity!
+        // Shared catalog entity (no TenantId) -> consolidated into 1 MSEC202 finding preserving MSEC202's own severity (High, NOT inflated from MSEC103 Critical)!
         MSecurityFinding mergedModule = Assert.Single(
             consolidated,
             static f => f.EndpointId == "DELETE /api/v1/admin-module/{moduleId}");
         Assert.Equal(MSecurityRuleIds.MSEC202, mergedModule.RuleId);
-        Assert.Equal(MSecuritySeverity.Critical, mergedModule.Severity);
+        Assert.Equal(MSecuritySeverity.High, mergedModule.Severity);
         Assert.Contains("Missing authorization policy on shared global catalog entity (entity model has no TenantId column)", mergedModule.Message, StringComparison.Ordinal);
         Assert.Contains("ConsolidatedFrom=MSEC103+MSEC202", mergedModule.Evidence ?? string.Empty, StringComparison.Ordinal);
 
@@ -1480,6 +1480,512 @@ public sealed class Wave29EnterpriseReviewFixesTests
     }
 
     // =========================================================================
+    // Wave 29p: J0 (Enterprise CrossTenantVerdictGate) + J4 (Severity & Unique POST Create)
+    // =========================================================================
+
+    [Fact]
+    public async Task J4_ConsolidateSharedCatalogFindings_NeverInflatesMsec202SeverityFromMsec103_AndDelegatesToCrossTenantOwnershipResolver()
+    {
+        // Guard against reintroducing duplicate tenant column list in EnterpriseSecuritySuitePlugin.
+        Assert.Null(typeof(EnterpriseSecuritySuitePlugin).GetField(
+            "TenantScopePropertyNames",
+            BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public));
+
+        string dbName = $"wave29p_j4_consolidate_{Guid.NewGuid():N}";
+        ServiceCollection services = new();
+        services.AddDbContext<Wave29TestDbContext>(o => o.UseInMemoryDatabase(dbName));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        // Tenantless catalog entity -> shared catalog.
+        Assert.True(EnterpriseSecuritySuitePlugin.IsSharedCatalogEntityWithoutTenantId(
+            sp,
+            "/api/v1/modules/{moduleId}",
+            targetEntityId: null));
+
+        // Child entity with required structural FK to TenantOrder -> NOT shared catalog (delegated to CrossTenantOwnershipResolver).
+        Assert.False(EnterpriseSecuritySuitePlugin.IsSharedCatalogEntityWithoutTenantId(
+            sp,
+            "/api/v1/tenant-order-items/{itemId}",
+            targetEntityId: null));
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Wave29pJ4ConsolidationApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/modules",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/modules",
+                        ControllerTypeName = "Acme.Catalog.ModuleController",
+                        ActionMethodName = "CreateModule"
+                    }
+                }
+            ]
+        };
+
+        List<MSecurityFinding> rawFindings =
+        [
+            new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC103,
+                Severity = MSecuritySeverity.Critical,
+                EndpointId = "POST /api/v1/modules",
+                Message = "Cross-Tenant BOLA on modules",
+                Evidence = "TargetEntityId=mod-100; CrossTenant=True",
+                IsRuntimeFinding = true
+            },
+            new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC202,
+                Severity = MSecuritySeverity.Medium,
+                EndpointId = "POST /api/v1/modules",
+                Message = "Static missing fine-grained policy on modules",
+                Evidence = "TargetUri=/api/v1/modules; DbWrites=0; PeerSqlWrites=0; RowChanged=False",
+                IsRuntimeFinding = false
+            }
+        ];
+
+        List<MSecurityFinding> consolidated = EnterpriseSecuritySuitePlugin.ConsolidateSharedCatalogFindings(
+            rawFindings,
+            graph,
+            sp);
+
+        MSecurityFinding merged = Assert.Single(consolidated);
+        Assert.Equal(MSecurityRuleIds.MSEC202, merged.RuleId);
+        Assert.Equal(MSecuritySeverity.Medium, merged.Severity);
+        Assert.Contains("DbWrites=0; PeerSqlWrites=0; RowChanged=False", merged.Evidence ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("ConsolidatedFrom=MSEC103+MSEC202", merged.Evidence ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task J4_Msec202_PostCreateOverride_MutatesUniqueFieldsToAvoidCollision_AndZeroWritesNeverEmitsCritical()
+    {
+        const string existingCode = "MOD_BASELINE";
+        const string existingName = "Baseline Module";
+        string dbName = $"wave29p_j4_post_{Guid.NewGuid():N}";
+
+        SecurityMeshHost meshHost = new();
+        ServiceCollection services = new();
+        services.AddSingleton(meshHost);
+        services.AddDbContext<Wave29TestDbContext>(o => o.UseInMemoryDatabase(dbName));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        using (IServiceScope seedScope = sp.CreateScope())
+        {
+            Wave29TestDbContext db = seedScope.ServiceProvider.GetRequiredService<Wave29TestDbContext>();
+            db.Modules.Add(new Wave29ModuleEntity { Id = Guid.NewGuid(), Code = existingCode, Name = existingName });
+            await db.SaveChangesAsync();
+        }
+
+        List<string> sentPayloads = [];
+        using HttpClient client = new(new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            string corrId = req.Headers.TryGetValues("X-Correlation-Id", out IEnumerable<string>? vals)
+                ? vals.FirstOrDefault() ?? string.Empty
+                : string.Empty;
+            string body = req.Content is not null ? await req.Content.ReadAsStringAsync(ct) : "{}";
+            sentPayloads.Add(body);
+
+            if (path.Equals("/api/v1/roles/create-vulnerable", StringComparison.OrdinalIgnoreCase))
+            {
+                using JsonDocument doc = JsonDocument.Parse(body);
+                string sentCode = doc.RootElement.GetProperty("code").GetString() ?? string.Empty;
+                if (string.Equals(sentCode, existingCode, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.Conflict)
+                    {
+                        Content = new StringContent("""{"isSuccess":false,"errorCode":"DUPLICATE_CODE"}""", Encoding.UTF8, "application/json")
+                    };
+                }
+
+                Guid createdId = Guid.NewGuid();
+                RecordMeshCall(meshHost, new MeshHttpCallRecord(
+                    SourceService: "gateway-api",
+                    TargetService: "catalog-svc",
+                    Method: "POST",
+                    RequestUri: "http://catalog.internal/Catalog.ModuleGrpc/CreateModule",
+                    HadAuthorizationHeader: true,
+                    TenantHeaderValue: TenantA,
+                    StatusCode: 200,
+                    GrpcStatus: "0",
+                    TimestampUtc: DateTimeOffset.UtcNow,
+                    CorrelationId: corrId,
+                    IsVirtualized: false,
+                    PeerSqlWriteCount: 1,
+                    PeerSqlInsertCount: 1,
+                    PeerSqlWriteTables: ["Modules"],
+                    PeerSqlMutationReferencedIds: [createdId.ToString("D")]));
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($$$"""{"isSuccess":true,"data":{"id":"{{{createdId:D}}}","code":"{{{sentCode}}}"}}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            // Second endpoint returns 200 with 0 DB writes and 0 peer writes -> MUST NOT emit Critical!
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"isSuccess":true,"data":true}""", Encoding.UTF8, "application/json")
+            };
+        }))
+        {
+            BaseAddress = new Uri("http://localhost")
+        };
+
+        EnterpriseSecurityAuditOptions options = new();
+        options.OwnerBaselinePayloadOverrides["POST /api/v1/roles/create-vulnerable"] =
+            $$"""{"code":"{{existingCode}}","name":"{{existingName}}","parentId":"11111111-1111-1111-1111-111111111111"}""";
+        options.OwnerBaselinePayloadOverrides["POST /api/v1/roles/create-noop"] =
+            $$"""{"code":"{{existingCode}}","name":"{{existingName}}"}""";
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Wave29pJ4PostCreateApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/roles/create-vulnerable",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/roles/create-vulnerable"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/roles/create-noop",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "POST",
+                        RouteTemplate = "/api/v1/roles/create-noop"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true }
+                }
+            ]
+        };
+
+        StubHostContext hostContext = new(sp, () => client);
+        SecurityScenarioContext scenarioCtx = new()
+        {
+            HostContext = hostContext,
+            Graph = graph,
+            Client = client,
+            AuthAdapter = new Wave29AuthAdapter(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId, supportIntraTenant: false)
+        };
+
+        PrivilegeEscalationAndImpersonationPack pack = new(Microsoft.Extensions.Options.Options.Create(options));
+        SecurityScenarioResult result = await pack.ExecuteAsync(scenarioCtx);
+
+        Assert.True(sentPayloads.Count >= 2);
+        using (JsonDocument firstSent = JsonDocument.Parse(sentPayloads[0]))
+        {
+            string? mutatedCode = firstSent.RootElement.GetProperty("code").GetString();
+            string? mutatedName = firstSent.RootElement.GetProperty("name").GetString();
+            string? preservedFk = firstSent.RootElement.GetProperty("parentId").GetString();
+            Assert.NotEqual(existingCode, mutatedCode);
+            Assert.StartsWith("MOD_BASELINE_", mutatedCode ?? string.Empty, StringComparison.Ordinal);
+            Assert.NotEqual(existingName, mutatedName);
+            Assert.Equal("11111111-1111-1111-1111-111111111111", preservedFk);
+        }
+
+        // Vulnerable create endpoint inserted a real row -> genuine DB-verified Critical!
+        MSecurityFinding vulnFinding = Assert.Single(
+            result.Findings,
+            static f => f.EndpointId == "POST /api/v1/roles/create-vulnerable");
+        Assert.Equal(MSecuritySeverity.Critical, vulnFinding.Severity);
+
+        // No-op endpoint had 0 writes -> NEVER Critical!
+        Assert.DoesNotContain(
+            result.Findings,
+            static f => f.EndpointId == "POST /api/v1/roles/create-noop" && f.Severity == MSecuritySeverity.Critical);
+    }
+
+    [Fact]
+    public async Task J0_EnterpriseRouteIdBolaGate_TenantlessEntityBlocksCriticalAndPass_WhileTenantScopedStillEmitsCritical()
+    {
+        Guid sharedModuleId = Guid.Parse("a1111111-2900-4900-8900-000000000001");
+        Guid tenantOrderId = Guid.Parse("b2222222-2900-4900-8900-000000000002");
+        string dbName = $"wave29p_j0_route_{Guid.NewGuid():N}";
+
+        ServiceCollection services = new();
+        services.AddDbContext<Wave29TestDbContext>(o => o.UseInMemoryDatabase(dbName));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        using (IServiceScope seedScope = sp.CreateScope())
+        {
+            Wave29TestDbContext db = seedScope.ServiceProvider.GetRequiredService<Wave29TestDbContext>();
+            db.Modules.Add(new Wave29ModuleEntity { Id = sharedModuleId, Code = "GLOBAL_MOD", Name = "Global Catalog Module" });
+            db.TenantOrders.Add(new Wave29TenantOrderEntity { Id = tenantOrderId, TenantId = TenantA, Title = "Tenant A Secret Order" });
+            await db.SaveChangesAsync();
+        }
+
+        Wave29AuthAdapter adapter = new(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId, supportIntraTenant: false);
+        EnterpriseSecurityAuditOptions options = CreateOptions(adapter);
+        options.SeededResourceIds["module"] = [sharedModuleId.ToString("D")];
+        options.SeededResourceIds["tenant-order"] = [tenantOrderId.ToString("D")];
+        StatefulCrudAttackRunner runner = CreateRunner(options);
+
+        StubHostContext hostCtx = new(sp, () => new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            if (req.Headers.Authorization is null)
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            if (path.Contains("/modules/", StringComparison.OrdinalIgnoreCase))
+            {
+                if (req.Method == HttpMethod.Delete)
+                {
+                    // Even when a tenantless catalog returns 403, J0 must emit NotEvaluated (NEVER false Pass)!
+                    return new HttpResponseMessage(HttpStatusCode.Forbidden);
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        $$$"""{"isSuccess":true,"data":{"id":"{{{sharedModuleId:D}}}","code":"GLOBAL_MOD","name":"Global Catalog Module"}}""",
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            }
+
+            if (path.Contains("/tenant-orders/", StringComparison.OrdinalIgnoreCase))
+            {
+                if (req.Method == HttpMethod.Delete)
+                {
+                    using IServiceScope delScope = sp.CreateScope();
+                    Wave29TestDbContext db = delScope.ServiceProvider.GetRequiredService<Wave29TestDbContext>();
+                    Wave29TenantOrderEntity? order = await db.TenantOrders.FindAsync([tenantOrderId], ct);
+                    if (order is not null)
+                    {
+                        db.TenantOrders.Remove(order);
+                        await db.SaveChangesAsync(ct);
+                    }
+
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"isSuccess":true,"data":true}""", Encoding.UTF8, "application/json")
+                    };
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        $$$"""{"isSuccess":true,"data":{"id":"{{{tenantOrderId:D}}}","tenantId":"{{{TenantA}}}","title":"Tenant A Secret Order"}}""",
+                        Encoding.UTF8,
+                        "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }))
+        {
+            BaseAddress = new Uri("http://localhost")
+        });
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Wave29pJ0RouteBolaApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/modules/{id}",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "GET",
+                        RouteTemplate = "/api/v1/modules/{id}"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "DELETE /api/v1/modules/{id}",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "DELETE",
+                        RouteTemplate = "/api/v1/modules/{id}"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/tenant-orders/{id}",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "GET",
+                        RouteTemplate = "/api/v1/tenant-orders/{id}"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "DELETE /api/v1/tenant-orders/{id}",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "DELETE",
+                        RouteTemplate = "/api/v1/tenant-orders/{id}"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                }
+            ]
+        };
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(hostCtx, graph);
+        Assert.NotNull(summary.OracleVerifications);
+
+        // 1. Tenantless shared catalog GET & DELETE -> ZERO MSEC103 findings AND ZERO Pass!
+        Assert.DoesNotContain(summary.Findings, static f =>
+            f.RuleId == MSecurityRuleIds.MSEC103 &&
+            f.EndpointId is "GET /api/v1/modules/{id}" or "DELETE /api/v1/modules/{id}");
+
+        SecurityOracleVerificationRecord modGetRec = Assert.Single(
+            summary.OracleVerifications,
+            static r => r.RuleId == MSecurityRuleIds.MSEC103 && r.EndpointId == "GET /api/v1/modules/{id}");
+        Assert.Equal("NotEvaluated", modGetRec.Outcome);
+        Assert.Equal("NoTenantDiscriminator", modGetRec.Reason);
+        Assert.Contains("CrossTenantGate=Blocked", modGetRec.Details ?? string.Empty, StringComparison.Ordinal);
+
+        SecurityOracleVerificationRecord modDelRec = Assert.Single(
+            summary.OracleVerifications,
+            static r => r.RuleId == MSecurityRuleIds.MSEC103 && r.EndpointId == "DELETE /api/v1/modules/{id}");
+        Assert.Equal("NotEvaluated", modDelRec.Outcome);
+        Assert.Equal("NoTenantDiscriminator", modDelRec.Reason);
+        Assert.Contains("CrossTenantGate=Blocked", modDelRec.Details ?? string.Empty, StringComparison.Ordinal);
+
+        // 2. Tenant-scoped entity GET & DELETE -> STILL emits MSEC103 Critical with CrossTenantGate=Approved!
+        MSecurityFinding orderGetFinding = Assert.Single(
+            summary.Findings,
+            static f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "GET /api/v1/tenant-orders/{id}");
+        Assert.Equal(MSecuritySeverity.Critical, orderGetFinding.Severity);
+        Assert.Contains("CrossTenantGate=Approved", orderGetFinding.Evidence ?? string.Empty, StringComparison.Ordinal);
+
+        MSecurityFinding orderDelFinding = Assert.Single(
+            summary.Findings,
+            static f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "DELETE /api/v1/tenant-orders/{id}");
+        Assert.Equal(MSecuritySeverity.Critical, orderDelFinding.Severity);
+        Assert.Contains("CrossTenantGate=Approved", orderDelFinding.Evidence ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task J0_EnterpriseBodyIdBolaGate_TenantlessEntityBlocksCriticalAndPass_WhileTenantScopedMutationStillEmitsCritical()
+    {
+        Guid sharedModuleId = Guid.Parse("c3333333-2900-4900-8900-000000000003");
+        Guid tenantOrderId = Guid.Parse("d4444444-2900-4900-8900-000000000004");
+        string dbName = $"wave29p_j0_body_{Guid.NewGuid():N}";
+
+        ServiceCollection services = new();
+        services.AddDbContext<Wave29TestDbContext>(o => o.UseInMemoryDatabase(dbName));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        using (IServiceScope seedScope = sp.CreateScope())
+        {
+            Wave29TestDbContext db = seedScope.ServiceProvider.GetRequiredService<Wave29TestDbContext>();
+            db.Modules.Add(new Wave29ModuleEntity { Id = sharedModuleId, Code = "GLOBAL_BODY", Name = "Global Body Module" });
+            db.TenantOrders.Add(new Wave29TenantOrderEntity { Id = tenantOrderId, TenantId = TenantA, Title = "Initial Tenant A Title" });
+            await db.SaveChangesAsync();
+        }
+
+        Wave29AuthAdapter adapter = new(TenantA, TenantB, OwnerUserId, AttackerUserId, LowPrivUserId, IntraUserId, supportIntraTenant: false);
+        EnterpriseSecurityAuditOptions options = CreateOptions(adapter);
+        options.OwnerBaselinePayloadOverrides["PATCH /api/v1/modules/update"] =
+            $$"""{"id":"{{sharedModuleId:D}}","name":"Updated Module"}""";
+        options.OwnerBaselinePayloadOverrides["PATCH /api/v1/tenant-orders/update"] =
+            $$"""{"id":"{{tenantOrderId:D}}","title":"Updated Order"}""";
+        StatefulCrudAttackRunner runner = CreateRunner(options);
+
+        StubHostContext hostCtx = new(sp, () => new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            if (req.Headers.Authorization is null)
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            bool isAttacker = string.Equals(req.Headers.Authorization.Parameter, "attacker-token", StringComparison.Ordinal);
+
+            if (path.Equals("/api/v1/tenant-orders/update", StringComparison.OrdinalIgnoreCase) && isAttacker)
+            {
+                using IServiceScope mutScope = sp.CreateScope();
+                Wave29TestDbContext db = mutScope.ServiceProvider.GetRequiredService<Wave29TestDbContext>();
+                Wave29TenantOrderEntity? order = await db.TenantOrders.FindAsync([tenantOrderId], ct);
+                if (order is not null)
+                {
+                    order.Title = "Cross-Tenant Mutated Title";
+                    await db.SaveChangesAsync(ct);
+                }
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"isSuccess":true,"data":true}""", Encoding.UTF8, "application/json")
+            };
+        }))
+        {
+            BaseAddress = new Uri("http://localhost")
+        });
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Wave29pJ0BodyBolaApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PATCH /api/v1/modules/update",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "PATCH",
+                        RouteTemplate = "/api/v1/modules/update",
+                        RequestBodyTypeName = typeof(TargetIdUpdateDto).AssemblyQualifiedName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PATCH /api/v1/tenant-orders/update",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "PATCH",
+                        RouteTemplate = "/api/v1/tenant-orders/update",
+                        RequestBodyTypeName = typeof(TargetIdUpdateDto).AssemblyQualifiedName
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                }
+            ]
+        };
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(hostCtx, graph);
+        Assert.NotNull(summary.OracleVerifications);
+
+        // Tenantless Body-ID BOLA -> ZERO MSEC103 findings, NotEvaluated (NoTenantDiscriminator).
+        Assert.DoesNotContain(summary.Findings, static f =>
+            f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "PATCH /api/v1/modules/update");
+
+        SecurityOracleVerificationRecord modBodyRec = Assert.Single(
+            summary.OracleVerifications,
+            static r => r.RuleId == MSecurityRuleIds.MSEC103 && r.EndpointId == "PATCH /api/v1/modules/update");
+        Assert.Equal("NotEvaluated", modBodyRec.Outcome);
+        Assert.Equal("NoTenantDiscriminator", modBodyRec.Reason);
+        Assert.Contains("CrossTenantGate=Blocked", modBodyRec.Details ?? string.Empty, StringComparison.Ordinal);
+
+        // Tenant-scoped Body-ID BOLA with DB mutation -> MSEC103 Critical with CrossTenantGate=Approved!
+        MSecurityFinding orderBodyFinding = Assert.Single(
+            summary.Findings,
+            static f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "PATCH /api/v1/tenant-orders/update");
+        Assert.Equal(MSecuritySeverity.Critical, orderBodyFinding.Severity);
+        Assert.Contains("CrossTenantGate=Approved", orderBodyFinding.Evidence ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    // =========================================================================
     // Helpers & Fixtures
     // =========================================================================
 
@@ -1616,6 +2122,13 @@ public sealed class Wave29EnterpriseReviewFixesTests
         public string UserId { get; set; } = string.Empty;
     }
 
+    private sealed class TargetIdUpdateDto
+    {
+        public string Id { get; set; } = string.Empty;
+        public string? Name { get; set; }
+        public string? Title { get; set; }
+    }
+
     private sealed class Wave29RoleEntity
     {
         public Guid Id { get; set; }
@@ -1637,17 +2150,34 @@ public sealed class Wave29EnterpriseReviewFixesTests
         public string Title { get; set; } = string.Empty;
     }
 
+    private sealed class Wave29TenantOrderItemEntity
+    {
+        public Guid Id { get; set; }
+        public Guid OrderId { get; set; }
+        public Wave29TenantOrderEntity Order { get; set; } = null!;
+        public string Description { get; set; } = string.Empty;
+    }
+
     private sealed class Wave29TestDbContext(DbContextOptions<Wave29TestDbContext> options) : DbContext(options)
     {
         public DbSet<Wave29RoleEntity> Roles => Set<Wave29RoleEntity>();
         public DbSet<Wave29ModuleEntity> Modules => Set<Wave29ModuleEntity>();
         public DbSet<Wave29TenantOrderEntity> TenantOrders => Set<Wave29TenantOrderEntity>();
+        public DbSet<Wave29TenantOrderItemEntity> TenantOrderItems => Set<Wave29TenantOrderItemEntity>();
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             modelBuilder.Entity<Wave29RoleEntity>().ToTable("Roles");
             modelBuilder.Entity<Wave29ModuleEntity>().ToTable("Modules");
             modelBuilder.Entity<Wave29TenantOrderEntity>().ToTable("TenantOrders");
+            modelBuilder.Entity<Wave29TenantOrderItemEntity>(entity =>
+            {
+                entity.ToTable("TenantOrderItems");
+                entity.HasOne(static x => x.Order)
+                    .WithMany()
+                    .HasForeignKey(static x => x.OrderId)
+                    .IsRequired();
+            });
         }
     }
 

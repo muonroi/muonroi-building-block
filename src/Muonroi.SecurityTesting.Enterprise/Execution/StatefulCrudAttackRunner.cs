@@ -4,6 +4,7 @@ using Muonroi.SecurityTesting.Enterprise.Auth;
 using Muonroi.SecurityTesting.Enterprise.Iast;
 using Muonroi.SecurityTesting.Enterprise.Options;
 using Muonroi.SecurityTesting.Mesh;
+using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Execution;
@@ -3800,6 +3801,19 @@ public sealed class StatefulCrudAttackRunner
         if (endpoint.EndpointAuth.RequiresTenantIsolation &&
             !ShouldSkipPersona(SecurityPersonaDescriptor.CrossTenantAttacker, effectiveProfile, authAdapter, runState))
         {
+            string? crossTenantResourceHint = ExtractSnapshotResourceHint(endpoint, seededEntityId, runState);
+            FlowEntityRowSnapshot? crossTenantBeforeSnapshot = null;
+            if (!string.IsNullOrWhiteSpace(seededEntityId))
+            {
+                crossTenantBeforeSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+                    hostServices,
+                    seededEntityId,
+                    crossTenantResourceHint,
+                    logger: null,
+                    cancellationToken: cancellationToken,
+                    includeTableUniqueness: false);
+            }
+
             ProbeExecutionOutcome crossTenantOutcome = await SendProbeAsync(
                 client,
                 hostServices,
@@ -3846,205 +3860,337 @@ public sealed class StatefulCrudAttackRunner
                             }
                         }
 
-                        bool bolaHit = isReadMethod
-                            ? (is2xx && dataState == ResponseDataState.NonEmptyData) || crossTenantOutcome.Scope.HasSideEffects
-                            : EndpointPayloadSynthesizer.IsMeaningfulBolaResponse(
-                                endpoint.Transport.HttpMethod,
-                                crossTenantOutcome.Response.StatusCode,
-                                crossTenantOutcome.ResponseBody) || crossTenantOutcome.Scope.HasSideEffects;
+                        OwnerBaselineCapture? preGateCachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
+                        (string preGateOwnerTenant, _) = ResolveOwnerIdentityLabel(
+                            preGateCachedOwner?.Envelope,
+                            runState.ActiveOwnerEnvelope,
+                            cfg,
+                            _logger);
+                        (string preGateAttackerTenant, _) = ResolveEnvelopeIdentityLabel(
+                            crossTenantOutcome.Envelope,
+                            cfg.TenantBId,
+                            cfg.UserBId,
+                            _logger);
 
-                        IReadOnlyList<MeshHttpCallRecord> crossTenantRealMeshCalls = InspectCorrelatedRealPeerMeshCalls(
-                            hostServices,
-                            crossTenantOutcome.ProbeCorrelationId);
-
-                        int crossTenantLocalDbWrites = crossTenantOutcome.Scope.ExecutedWriteSqlCommands.Count;
-                        int crossTenantPeerSqlWrites = SumPeerSqlWrites(crossTenantRealMeshCalls);
-
-                        if (bolaHit && crossTenantOutcome.HitVirtualGrpcDownstream && !crossTenantOutcome.Scope.HasObservedSqlCommand && crossTenantRealMeshCalls.Count == 0)
-                        {
-                            OwnerBaselineCapture? cachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
-                            int? cachedOwnerStatus = cachedOwner is not null ? (int)cachedOwner.StatusCode : null;
-                            string ownerDataState = ResolveOwnerDataState(cachedOwner);
-                            string ownerStatusSegment = cachedOwnerStatus.HasValue
-                                ? $"; OwnerStatus={cachedOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
-                                : string.Empty;
-                            string stubAuditSuffix = FormatProbeAuditSuffix(
-                                crossTenantOutcome.ResolvedRoute,
-                                crossTenantOutcome.ProbeCorrelationId,
-                                cachedOwner,
-                                probedEndpoint: endpoint,
-                                hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
-                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
-                                RuleId: MSecurityRuleIds.MSEC103,
-                                Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
-                                EndpointId: endpoint.EndpointId,
-                                Outcome: "NotEvaluated",
-                                StatusCode: (int)crossTenantOutcome.Response.StatusCode,
-                                Reason: "ResponseSourcedFromVirtualDownstreamStub",
-                                Details: $"TargetEntityId={seededEntityId}; Status={(int)crossTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}; VirtualGrpcStub=True{stubAuditSuffix}",
-                                OwnerStatusCode: cachedOwnerStatus,
-                                OwnerDataState: ownerDataState));
-                        }
-                        else if (bolaHit &&
-                                 !isReadMethod &&
-                                 crossTenantLocalDbWrites == 0 &&
-                                 crossTenantPeerSqlWrites == 0 &&
-                                 FlowDataStateOracle.HasZeroEffectResponseCounter(crossTenantOutcome.ResponseBody))
-                        {
-                            OwnerBaselineCapture? cachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
-                            int? cachedOwnerStatus = cachedOwner is not null ? (int)cachedOwner.StatusCode : null;
-                            string ownerDataState = ResolveOwnerDataState(cachedOwner);
-                            string ownerStatusSegment = cachedOwnerStatus.HasValue
-                                ? $"; OwnerStatus={cachedOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
-                                : string.Empty;
-                            string zeroEffectAuditSuffix = FormatProbeAuditSuffix(
-                                crossTenantOutcome.ResolvedRoute,
-                                crossTenantOutcome.ProbeCorrelationId,
-                                cachedOwner,
-                                probedEndpoint: endpoint,
-                                hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
-                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
-                                RuleId: MSecurityRuleIds.MSEC103,
-                                Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
-                                EndpointId: endpoint.EndpointId,
-                                Outcome: "NotEvaluated",
-                                StatusCode: (int)crossTenantOutcome.Response.StatusCode,
-                                Reason: "NoObservableEffect",
-                                Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={(int)crossTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; LocalDbWrites=0; PeerSqlWrites=0; ZeroEffectResponseCounter=True; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}{zeroEffectAuditSuffix}",
-                                OwnerStatusCode: cachedOwnerStatus,
-                                OwnerDataState: ownerDataState));
-                        }
-                        else if (bolaHit)
-                        {
-                            OwnerBaselineCapture? ownerBaseline = runState.OwnerBaselines.TryGetValue(ownerCacheKey, out OwnerBaselineCapture? cachedOwner)
-                                ? cachedOwner
-                                : (isReadMethod
-                                    ? await EnsureOwnerBaselineAsync(
-                                        client,
-                                        hostServices,
-                                        endpoint,
-                                        seededEntityId,
-                                        authAdapter,
-                                        effectiveProfile,
-                                        cfg,
-                                        runState,
-                                        allowDestructiveDelete: false,
-                                        cancellationToken)
-                                    : null);
-
-                            LayerOracleVerdict verdict = _layerOracle.Evaluate(crossTenantOutcome.Response, crossTenantOutcome.Scope);
-                            string baseEvidence = FormatEvidenceWithDbObservation(verdict.DiagnosticEvidence, crossTenantOutcome.Scope, endpoint);
-                            string ownerBaselineMatched = EvaluateOwnerBaselineMatch(ownerBaseline, crossTenantOutcome.ResponseBody, seededEntityId);
-
-                            (string attackerTenant, string attackerUser) = ResolveEnvelopeIdentityLabel(
-                                crossTenantOutcome.Envelope,
-                                cfg.TenantBId,
-                                cfg.UserBId,
-                                _logger);
-                            (string ownerTenant, string ownerUser) = ResolveOwnerIdentityLabel(
-                                ownerBaseline?.Envelope,
-                                runState.ActiveOwnerEnvelope,
-                                cfg,
-                                _logger);
-
-                            string headersSegment = !string.IsNullOrWhiteSpace(crossTenantOutcome.AppliedHeaders)
-                                ? $"; AppliedHeaders={crossTenantOutcome.AppliedHeaders}"
-                                : string.Empty;
-                            string realPeerEvidenceSegment = FormatRealPeerCallsEvidenceSegment(
-                                crossTenantRealMeshCalls,
-                                crossTenantOutcome.HitVirtualGrpcDownstream);
-                            MSecuritySeverity severity = CalibrateBolaFindingSeverity(
+                        if (IsCrossTenantOwnershipBlockedByGate(
+                                crossTenantBeforeSnapshot,
+                                hostServices,
                                 endpoint,
-                                crossTenantOutcome,
-                                crossTenantRealMeshCalls,
-                                _logger,
-                                out bool isActionOnlyPeerHit);
-                            string? testDoubleType = TryDetectEndpointTestDouble(endpoint, hostServices, _logger);
-                            bool handledByTestDouble = !string.IsNullOrWhiteSpace(testDoubleType);
-                            bool hasVerifiedRealDbEvidence = HasVerifiedRealDbOrPeerEvidence(
-                                crossTenantOutcome,
-                                crossTenantRealMeshCalls,
-                                isReadMethod,
-                                _logger);
-                            bool downgradeForTestDouble = handledByTestDouble && !hasVerifiedRealDbEvidence;
-                            if (downgradeForTestDouble && severity > MSecuritySeverity.Medium)
-                            {
-                                severity = MSecuritySeverity.Medium;
-                            }
-
-                            string testDoubleSegment = handledByTestDouble
-                                ? $"; HandledByTestDouble={testDoubleType}"
+                                seededEntityId,
+                                preGateOwnerTenant,
+                                preGateAttackerTenant,
+                                effectiveProfile,
+                                runState,
+                                out string ownershipBlockedReason,
+                                out string ownershipBlockedEvidence))
+                        {
+                            int? blockedOwnerStatus = preGateCachedOwner is not null ? (int)preGateCachedOwner.StatusCode : null;
+                            string blockedOwnerDataState = ResolveOwnerDataState(preGateCachedOwner);
+                            string blockedOwnerStatusSegment = blockedOwnerStatus.HasValue
+                                ? $"; OwnerStatus={blockedOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
                                 : string.Empty;
-                            int crossTenantStatus = (int)crossTenantOutcome.Response.StatusCode;
-                            string message = downgradeForTestDouble
-                                ? $"Suspected Cross-Tenant BOLA (HandledByTestDouble={testDoubleType}) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' received HTTP {crossTenantStatus.ToString(CultureInfo.InvariantCulture)} for entity '{seededEntityId}' owned by '{ownerTenant}/{ownerUser}', but endpoint depends on test-double service '{testDoubleType}'."
-                                : isActionOnlyPeerHit
-                                    ? $"Cross-Tenant BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' invoked real peer call(s) [{FormatRealPeerCallsShortSummary(crossTenantRealMeshCalls)}] for Tenant-A entity '{seededEntityId}' and received HTTP {crossTenantStatus.ToString(CultureInfo.InvariantCulture)} success, triggering the cross-tenant operation without authorization rejection. No target credentials, tokens, or entity record fields were observed in the HTTP response."
-                                    : $"Cross-Tenant BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' accessed or mutated entity '{seededEntityId}' owned by '{ownerTenant}/{ownerUser}'.";
-
-                            findings.Add(new MSecurityFinding
-                            {
-                                RuleId = MSecurityRuleIds.MSEC103,
-                                Severity = severity,
-                                OwaspApiCategory = "API1:2023",
-                                OwaspTop10Category = "A01:2025",
-                                CweId = "CWE-639",
-                                EndpointId = endpoint.EndpointId,
-                                LocationType = endpoint.Transport.ControllerTypeName,
-                                LocationMember = endpoint.Transport.ActionMethodName,
-                                Message = message,
-                                Evidence = $"{baseEvidence}; ResponseDataState={dataState}; TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; OwnerBaselineMatched={ownerBaselineMatched}{headersSegment}{realPeerEvidenceSegment}{testDoubleSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(crossTenantOutcome.ResponseBody)}",
-                                IsRuntimeFinding = true
-                            });
-
-                            int? failOwnerStatus = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
-                            string failOwnerDataState = ResolveOwnerDataState(ownerBaseline);
-                            string failDbObservation = ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint);
-                            string failAuditSuffix = FormatProbeAuditSuffix(
+                            string blockedAuditSuffix = FormatProbeAuditSuffix(
                                 crossTenantOutcome.ResolvedRoute,
                                 crossTenantOutcome.ProbeCorrelationId,
-                                ownerBaseline,
+                                preGateCachedOwner,
                                 probedEndpoint: endpoint,
                                 hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
-                            string failOwnerStatusSegment = failOwnerStatus.HasValue
-                                ? $"; OwnerStatus={failOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
-                                : string.Empty;
-                            string oracleFailReason = downgradeForTestDouble
-                                ? "SuspectedBolaHandledByTestDouble"
-                                : crossTenantRealMeshCalls.Count > 0
-                                    ? "CrossTenantBolaConfirmedViaRealPeer"
-                                    : "CrossTenantBolaConfirmed";
                             runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                                 RuleId: MSecurityRuleIds.MSEC103,
                                 Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
                                 EndpointId: endpoint.EndpointId,
-                                Outcome: "Fail",
-                                StatusCode: crossTenantStatus,
-                                Reason: oracleFailReason,
-                                Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={crossTenantStatus}{failOwnerStatusSegment}; OwnerDataState={failOwnerDataState}; DbObservation={failDbObservation}{realPeerEvidenceSegment}{testDoubleSegment}{failAuditSuffix}",
-                                OwnerStatusCode: failOwnerStatus,
-                                OwnerDataState: failOwnerDataState));
+                                Outcome: "NotEvaluated",
+                                StatusCode: (int)crossTenantOutcome.Response.StatusCode,
+                                Reason: ownershipBlockedReason,
+                                Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={(int)crossTenantOutcome.Response.StatusCode}{blockedOwnerStatusSegment}; OwnerDataState={blockedOwnerDataState}; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}; {ownershipBlockedEvidence}{blockedAuditSuffix}",
+                                OwnerStatusCode: blockedOwnerStatus,
+                                OwnerDataState: blockedOwnerDataState));
                         }
                         else
                         {
-                            await RecordBolaPassVerificationAsync(
-                                client,
+                            bool bolaHit = isReadMethod
+                                ? (is2xx && dataState == ResponseDataState.NonEmptyData) || crossTenantOutcome.Scope.HasSideEffects
+                                : EndpointPayloadSynthesizer.IsMeaningfulBolaResponse(
+                                    endpoint.Transport.HttpMethod,
+                                    crossTenantOutcome.Response.StatusCode,
+                                    crossTenantOutcome.ResponseBody) || crossTenantOutcome.Scope.HasSideEffects;
+
+                            IReadOnlyList<MeshHttpCallRecord> crossTenantRealMeshCalls = InspectCorrelatedRealPeerMeshCalls(
                                 hostServices,
-                                graph,
-                                endpoint,
-                                nameof(SecurityPersonaKind.CrossTenantAttacker),
-                                seededEntityId,
-                                isReadMethod,
-                                seedSource,
-                                crossTenantOutcome,
-                                crossTenantOutcome.Response.StatusCode,
-                                dataState,
-                                crossTenantOutcome.Scope,
-                                authAdapter,
-                                effectiveProfile,
-                                cfg,
-                                runState,
-                                cancellationToken);
+                                crossTenantOutcome.ProbeCorrelationId);
+
+                            int crossTenantLocalDbWrites = crossTenantOutcome.Scope.ExecutedWriteSqlCommands.Count;
+                            int crossTenantPeerSqlWrites = SumPeerSqlWrites(crossTenantRealMeshCalls);
+
+                            if (bolaHit && crossTenantOutcome.HitVirtualGrpcDownstream && !crossTenantOutcome.Scope.HasObservedSqlCommand && crossTenantRealMeshCalls.Count == 0)
+                            {
+                                OwnerBaselineCapture? cachedOwner = preGateCachedOwner;
+                                int? cachedOwnerStatus = cachedOwner is not null ? (int)cachedOwner.StatusCode : null;
+                                string ownerDataState = ResolveOwnerDataState(cachedOwner);
+                                string ownerStatusSegment = cachedOwnerStatus.HasValue
+                                    ? $"; OwnerStatus={cachedOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
+                                    : string.Empty;
+                                string stubAuditSuffix = FormatProbeAuditSuffix(
+                                    crossTenantOutcome.ResolvedRoute,
+                                    crossTenantOutcome.ProbeCorrelationId,
+                                    cachedOwner,
+                                    probedEndpoint: endpoint,
+                                    hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
+                                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC103,
+                                    Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: (int)crossTenantOutcome.Response.StatusCode,
+                                    Reason: "ResponseSourcedFromVirtualDownstreamStub",
+                                    Details: $"TargetEntityId={seededEntityId}; Status={(int)crossTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}; VirtualGrpcStub=True{stubAuditSuffix}",
+                                    OwnerStatusCode: cachedOwnerStatus,
+                                    OwnerDataState: ownerDataState));
+                            }
+                            else if (bolaHit &&
+                                     !isReadMethod &&
+                                     crossTenantLocalDbWrites == 0 &&
+                                     crossTenantPeerSqlWrites == 0 &&
+                                     FlowDataStateOracle.HasZeroEffectResponseCounter(crossTenantOutcome.ResponseBody))
+                            {
+                                OwnerBaselineCapture? cachedOwner = preGateCachedOwner;
+                                int? cachedOwnerStatus = cachedOwner is not null ? (int)cachedOwner.StatusCode : null;
+                                string ownerDataState = ResolveOwnerDataState(cachedOwner);
+                                string ownerStatusSegment = cachedOwnerStatus.HasValue
+                                    ? $"; OwnerStatus={cachedOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
+                                    : string.Empty;
+                                string zeroEffectAuditSuffix = FormatProbeAuditSuffix(
+                                    crossTenantOutcome.ResolvedRoute,
+                                    crossTenantOutcome.ProbeCorrelationId,
+                                    cachedOwner,
+                                    probedEndpoint: endpoint,
+                                    hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
+                                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC103,
+                                    Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: (int)crossTenantOutcome.Response.StatusCode,
+                                    Reason: "NoObservableEffect",
+                                    Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={(int)crossTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; LocalDbWrites=0; PeerSqlWrites=0; ZeroEffectResponseCounter=True; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}{zeroEffectAuditSuffix}",
+                                    OwnerStatusCode: cachedOwnerStatus,
+                                    OwnerDataState: ownerDataState));
+                            }
+                            else if (bolaHit)
+                            {
+                                OwnerBaselineCapture? ownerBaseline = runState.OwnerBaselines.TryGetValue(ownerCacheKey, out OwnerBaselineCapture? cachedOwner)
+                                    ? cachedOwner
+                                    : (isReadMethod
+                                        ? await EnsureOwnerBaselineAsync(
+                                            client,
+                                            hostServices,
+                                            endpoint,
+                                            seededEntityId,
+                                            authAdapter,
+                                            effectiveProfile,
+                                            cfg,
+                                            runState,
+                                            allowDestructiveDelete: false,
+                                            cancellationToken)
+                                        : null);
+
+                                LayerOracleVerdict verdict = _layerOracle.Evaluate(crossTenantOutcome.Response, crossTenantOutcome.Scope);
+                                string baseEvidence = FormatEvidenceWithDbObservation(verdict.DiagnosticEvidence, crossTenantOutcome.Scope, endpoint);
+                                string ownerBaselineMatched = EvaluateOwnerBaselineMatch(ownerBaseline, crossTenantOutcome.ResponseBody, seededEntityId);
+
+                                (string attackerTenant, string attackerUser) = ResolveEnvelopeIdentityLabel(
+                                    crossTenantOutcome.Envelope,
+                                    cfg.TenantBId,
+                                    cfg.UserBId,
+                                    _logger);
+                                (string ownerTenant, string ownerUser) = ResolveOwnerIdentityLabel(
+                                    ownerBaseline?.Envelope,
+                                    runState.ActiveOwnerEnvelope,
+                                    cfg,
+                                    _logger);
+
+                                CrossTenantGateDecision? crossTenantGateDecision = null;
+                                if (crossTenantBeforeSnapshot is { Found: true, TenantScopeEvaluatedFromModel: true })
+                                {
+                                    bool hasGateOperationProof;
+                                    if (isReadMethod)
+                                    {
+                                        hasGateOperationProof = HasCrossTenantReadProof(
+                                            crossTenantOutcome.ResponseBody,
+                                            seededEntityId,
+                                            crossTenantBeforeSnapshot,
+                                            crossTenantOutcome,
+                                            crossTenantRealMeshCalls,
+                                            _logger);
+                                    }
+                                    else
+                                    {
+                                        hasGateOperationProof = crossTenantLocalDbWrites > 0
+                                            || crossTenantPeerSqlWrites > 0
+                                            || crossTenantOutcome.Scope.HasSideEffects;
+                                        if (!hasGateOperationProof)
+                                        {
+                                            FlowEntityRowSnapshot afterSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+                                                hostServices,
+                                                seededEntityId,
+                                                crossTenantResourceHint,
+                                                logger: null,
+                                                cancellationToken: cancellationToken,
+                                                includeTableUniqueness: false);
+                                            FlowDataDelta delta = FlowDataStateOracle.CompareSnapshots(
+                                                crossTenantBeforeSnapshot,
+                                                afterSnapshot,
+                                                crossTenantRealMeshCalls,
+                                                seededEntityId);
+                                            hasGateOperationProof = delta.RowChanged || delta.RowDeleted;
+                                        }
+                                    }
+
+                                    crossTenantGateDecision = CrossTenantVerdictGate.Evaluate(
+                                        isReadMethod ? CrossTenantOperationKind.Read : CrossTenantOperationKind.WriteOrDelete,
+                                        crossTenantBeforeSnapshot,
+                                        hasGateOperationProof,
+                                        victimTenantId: ownerTenant,
+                                        attackerTenantId: attackerTenant,
+                                        isSingleTenantProfile: effectiveProfile == SecurityAuditProfile.SingleTenant,
+                                        isDeclaredSharedTenantResource: IsDeclaredSharedTenantResource(hostServices, runState, endpoint),
+                                        targetEntityId: seededEntityId);
+                                }
+
+                                if (crossTenantGateDecision is not null && crossTenantGateDecision.Ownership.Kind != RowOwnershipKind.Tenant)
+                                {
+                                    int? gateBlockedOwnerStatus = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
+                                    string gateBlockedOwnerDataState = ResolveOwnerDataState(ownerBaseline);
+                                    string gateBlockedOwnerStatusSegment = gateBlockedOwnerStatus.HasValue
+                                        ? $"; OwnerStatus={gateBlockedOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
+                                        : string.Empty;
+                                    string gateBlockedAuditSuffix = FormatProbeAuditSuffix(
+                                        crossTenantOutcome.ResolvedRoute,
+                                        crossTenantOutcome.ProbeCorrelationId,
+                                        ownerBaseline,
+                                        probedEndpoint: endpoint,
+                                        hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
+                                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                        RuleId: MSecurityRuleIds.MSEC103,
+                                        Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                        EndpointId: endpoint.EndpointId,
+                                        Outcome: "NotEvaluated",
+                                        StatusCode: (int)crossTenantOutcome.Response.StatusCode,
+                                        Reason: crossTenantGateDecision.Reason,
+                                        Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={(int)crossTenantOutcome.Response.StatusCode}{gateBlockedOwnerStatusSegment}; OwnerDataState={gateBlockedOwnerDataState}; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}; {crossTenantGateDecision.GateEvidence}{gateBlockedAuditSuffix}",
+                                        OwnerStatusCode: gateBlockedOwnerStatus,
+                                        OwnerDataState: gateBlockedOwnerDataState));
+                                }
+                                else
+                                {
+                                    string headersSegment = !string.IsNullOrWhiteSpace(crossTenantOutcome.AppliedHeaders)
+                                        ? $"; AppliedHeaders={crossTenantOutcome.AppliedHeaders}"
+                                        : string.Empty;
+                                    string realPeerEvidenceSegment = FormatRealPeerCallsEvidenceSegment(
+                                        crossTenantRealMeshCalls,
+                                        crossTenantOutcome.HitVirtualGrpcDownstream);
+                                    MSecuritySeverity severity = CalibrateBolaFindingSeverity(
+                                        endpoint,
+                                        crossTenantOutcome,
+                                        crossTenantRealMeshCalls,
+                                        _logger,
+                                        out bool isActionOnlyPeerHit);
+                                    string? testDoubleType = TryDetectEndpointTestDouble(endpoint, hostServices, _logger);
+                                    bool handledByTestDouble = !string.IsNullOrWhiteSpace(testDoubleType);
+                                    bool hasVerifiedRealDbEvidence = HasVerifiedRealDbOrPeerEvidence(
+                                        crossTenantOutcome,
+                                        crossTenantRealMeshCalls,
+                                        isReadMethod,
+                                        _logger);
+                                    bool downgradeForTestDouble = handledByTestDouble && !hasVerifiedRealDbEvidence;
+                                    if (downgradeForTestDouble && severity > MSecuritySeverity.Medium)
+                                    {
+                                        severity = MSecuritySeverity.Medium;
+                                    }
+
+                                    if (crossTenantGateDecision is not null && !crossTenantGateDecision.AllowCritical && severity >= MSecuritySeverity.Critical)
+                                    {
+                                        severity = MSecuritySeverity.High;
+                                    }
+
+                                    string gateEvidenceSegment = crossTenantGateDecision is not null
+                                        ? $"; {crossTenantGateDecision.GateEvidence}"
+                                        : string.Empty;
+                                    string testDoubleSegment = handledByTestDouble
+                                        ? $"; HandledByTestDouble={testDoubleType}"
+                                        : string.Empty;
+                                    int crossTenantStatus = (int)crossTenantOutcome.Response.StatusCode;
+                                    string message = downgradeForTestDouble
+                                        ? $"Suspected Cross-Tenant BOLA (HandledByTestDouble={testDoubleType}) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' received HTTP {crossTenantStatus.ToString(CultureInfo.InvariantCulture)} for entity '{seededEntityId}' owned by '{ownerTenant}/{ownerUser}', but endpoint depends on test-double service '{testDoubleType}'."
+                                        : isActionOnlyPeerHit
+                                            ? $"Cross-Tenant BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' invoked real peer call(s) [{FormatRealPeerCallsShortSummary(crossTenantRealMeshCalls)}] for Tenant-A entity '{seededEntityId}' and received HTTP {crossTenantStatus.ToString(CultureInfo.InvariantCulture)} success, triggering the cross-tenant operation without authorization rejection. No target credentials, tokens, or entity record fields were observed in the HTTP response."
+                                            : $"Cross-Tenant BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' accessed or mutated entity '{seededEntityId}' owned by '{ownerTenant}/{ownerUser}'.";
+
+                                    findings.Add(new MSecurityFinding
+                                    {
+                                        RuleId = MSecurityRuleIds.MSEC103,
+                                        Severity = severity,
+                                        OwaspApiCategory = "API1:2023",
+                                        OwaspTop10Category = "A01:2025",
+                                        CweId = "CWE-639",
+                                        EndpointId = endpoint.EndpointId,
+                                        LocationType = endpoint.Transport.ControllerTypeName,
+                                        LocationMember = endpoint.Transport.ActionMethodName,
+                                        Message = message,
+                                        Evidence = $"{baseEvidence}; ResponseDataState={dataState}; TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; OwnerBaselineMatched={ownerBaselineMatched}{headersSegment}{realPeerEvidenceSegment}{testDoubleSegment}{gateEvidenceSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(crossTenantOutcome.ResponseBody)}",
+                                        IsRuntimeFinding = true
+                                    });
+
+                                    int? failOwnerStatus = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
+                                    string failOwnerDataState = ResolveOwnerDataState(ownerBaseline);
+                                    string failDbObservation = ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint);
+                                    string failAuditSuffix = FormatProbeAuditSuffix(
+                                        crossTenantOutcome.ResolvedRoute,
+                                        crossTenantOutcome.ProbeCorrelationId,
+                                        ownerBaseline,
+                                        probedEndpoint: endpoint,
+                                        hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
+                                    string failOwnerStatusSegment = failOwnerStatus.HasValue
+                                        ? $"; OwnerStatus={failOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
+                                        : string.Empty;
+                                    string oracleFailReason = downgradeForTestDouble
+                                        ? "SuspectedBolaHandledByTestDouble"
+                                        : crossTenantRealMeshCalls.Count > 0
+                                            ? "CrossTenantBolaConfirmedViaRealPeer"
+                                            : "CrossTenantBolaConfirmed";
+                                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                        RuleId: MSecurityRuleIds.MSEC103,
+                                        Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                        EndpointId: endpoint.EndpointId,
+                                        Outcome: "Fail",
+                                        StatusCode: crossTenantStatus,
+                                        Reason: oracleFailReason,
+                                        Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={crossTenantStatus}{failOwnerStatusSegment}; OwnerDataState={failOwnerDataState}; DbObservation={failDbObservation}{realPeerEvidenceSegment}{testDoubleSegment}{gateEvidenceSegment}{failAuditSuffix}",
+                                        OwnerStatusCode: failOwnerStatus,
+                                        OwnerDataState: failOwnerDataState));
+                                }
+                            }
+                            else
+                            {
+                                await RecordBolaPassVerificationAsync(
+                                    client,
+                                    hostServices,
+                                    graph,
+                                    endpoint,
+                                    nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                    seededEntityId,
+                                    isReadMethod,
+                                    seedSource,
+                                    crossTenantOutcome,
+                                    crossTenantOutcome.Response.StatusCode,
+                                    dataState,
+                                    crossTenantOutcome.Scope,
+                                    authAdapter,
+                                    effectiveProfile,
+                                    cfg,
+                                    runState,
+                                    cancellationToken);
+                            }
                         }
                     }
                 }
@@ -4436,6 +4582,19 @@ public sealed class StatefulCrudAttackRunner
             return 0;
         }
 
+        string? bodyResourceHint = ExtractSnapshotResourceHint(endpoint, targetEntityId, runState, bodyFieldName);
+        FlowEntityRowSnapshot? bodyBeforeSnapshot = null;
+        if (!string.IsNullOrWhiteSpace(targetEntityId))
+        {
+            bodyBeforeSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+                hostServices,
+                targetEntityId,
+                bodyResourceHint,
+                logger: null,
+                cancellationToken: cancellationToken,
+                includeTableUniqueness: false);
+        }
+
         // Step 2: Send the verified (or upsert-injected) Tenant-A JSON body authenticated as CrossTenantAttacker (Tenant B).
         ProbeExecutionOutcome crossTenantOutcome = await SendProbeAsync(
             client,
@@ -4493,6 +4652,42 @@ public sealed class StatefulCrudAttackRunner
                         ownerBaseline,
                         probedEndpoint: endpoint,
                         hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
+
+                    (string bodyPreGateOwnerTenant, _) = ResolveOwnerIdentityLabel(
+                        ownerBaseline.Envelope,
+                        runState.ActiveOwnerEnvelope,
+                        cfg,
+                        _logger);
+                    (string bodyPreGateAttackerTenant, _) = ResolveEnvelopeIdentityLabel(
+                        crossTenantOutcome.Envelope,
+                        cfg.TenantBId,
+                        cfg.UserBId,
+                        _logger);
+
+                    if (IsCrossTenantOwnershipBlockedByGate(
+                            bodyBeforeSnapshot,
+                            hostServices,
+                            endpoint,
+                            targetEntityId,
+                            bodyPreGateOwnerTenant,
+                            bodyPreGateAttackerTenant,
+                            effectiveProfile,
+                            runState,
+                            out string bodyOwnershipBlockedReason,
+                            out string bodyOwnershipBlockedEvidence))
+                    {
+                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC103,
+                            Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: status,
+                            Reason: bodyOwnershipBlockedReason,
+                            Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {bodyOwnershipBlockedEvidence}{auditSuffix}",
+                            OwnerStatusCode: ownerStatusCode,
+                            OwnerDataState: ownerDataState));
+                        return executed;
+                    }
 
                     IReadOnlyList<MeshHttpCallRecord> allNonPlumbingRealCalls = InspectCorrelatedAllNonPlumbingRealPeerMeshCalls(
                         hostServices,
@@ -4571,7 +4766,6 @@ public sealed class StatefulCrudAttackRunner
                     }
                     else if (bolaHit)
                     {
-                        runState.BodyIdBolaEvaluatedEndpoints.Add(endpoint.EndpointId);
                         LayerOracleVerdict verdict = _layerOracle.Evaluate(crossTenantOutcome.Response, crossTenantOutcome.Scope);
                         string baseEvidence = FormatEvidenceWithDbObservation(verdict.DiagnosticEvidence, crossTenantOutcome.Scope, endpoint);
                         (string attackerTenant, string attackerUser) = ResolveEnvelopeIdentityLabel(
@@ -4584,70 +4778,146 @@ public sealed class StatefulCrudAttackRunner
                             runState.ActiveOwnerEnvelope,
                             cfg,
                             _logger);
-                        string headersSegment = !string.IsNullOrWhiteSpace(crossTenantOutcome.AppliedHeaders)
-                            ? $"; AppliedHeaders={crossTenantOutcome.AppliedHeaders}"
-                            : string.Empty;
-                        string realPeerEvidenceSegment = FormatRealPeerCallsEvidenceSegment(
-                            realBusinessMeshCalls,
-                            crossTenantOutcome.HitVirtualGrpcDownstream);
-                        MSecuritySeverity severity = CalibrateBolaFindingSeverity(
-                            endpoint,
-                            crossTenantOutcome,
-                            realBusinessMeshCalls,
-                            _logger,
-                            out bool isActionOnlyPeerHit);
-                        string? testDoubleType = TryDetectEndpointTestDouble(endpoint, hostServices, _logger);
-                        bool handledByTestDouble = !string.IsNullOrWhiteSpace(testDoubleType);
-                        bool hasVerifiedRealDbEvidence = HasVerifiedRealDbOrPeerEvidence(
-                            crossTenantOutcome,
-                            realBusinessMeshCalls,
-                            isReadMethod: false,
-                            _logger);
-                        bool downgradeForTestDouble = handledByTestDouble && !hasVerifiedRealDbEvidence;
-                        if (downgradeForTestDouble && severity > MSecuritySeverity.Medium)
+
+                        CrossTenantGateDecision? bodyGateDecision = null;
+                        if (bodyBeforeSnapshot is { Found: true, TenantScopeEvaluatedFromModel: true })
                         {
-                            severity = MSecuritySeverity.Medium;
+                            bool isBodyReadLike = string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                                || IsReadLikePostEndpoint(endpoint);
+                            bool hasBodyGateProof;
+                            if (isBodyReadLike)
+                            {
+                                hasBodyGateProof = HasCrossTenantReadProof(
+                                    crossTenantOutcome.ResponseBody,
+                                    targetEntityId,
+                                    bodyBeforeSnapshot,
+                                    crossTenantOutcome,
+                                    realBusinessMeshCalls,
+                                    _logger);
+                            }
+                            else
+                            {
+                                hasBodyGateProof = bodyBolaLocalDbWrites > 0
+                                    || bodyBolaPeerSqlWrites > 0
+                                    || hasSideEffects;
+                                if (!hasBodyGateProof)
+                                {
+                                    FlowEntityRowSnapshot bodyAfterSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+                                        hostServices,
+                                        targetEntityId,
+                                        bodyResourceHint,
+                                        logger: null,
+                                        cancellationToken: cancellationToken,
+                                        includeTableUniqueness: false);
+                                    FlowDataDelta bodyDelta = FlowDataStateOracle.CompareSnapshots(
+                                        bodyBeforeSnapshot,
+                                        bodyAfterSnapshot,
+                                        realBusinessMeshCalls,
+                                        targetEntityId);
+                                    hasBodyGateProof = bodyDelta.RowChanged || bodyDelta.RowDeleted;
+                                }
+                            }
+
+                            bodyGateDecision = CrossTenantVerdictGate.Evaluate(
+                                isBodyReadLike ? CrossTenantOperationKind.Read : CrossTenantOperationKind.WriteOrDelete,
+                                bodyBeforeSnapshot,
+                                hasBodyGateProof,
+                                victimTenantId: ownerTenant,
+                                attackerTenantId: attackerTenant,
+                                isSingleTenantProfile: effectiveProfile == SecurityAuditProfile.SingleTenant,
+                                isDeclaredSharedTenantResource: IsDeclaredSharedTenantResource(hostServices, runState, endpoint),
+                                targetEntityId: targetEntityId);
                         }
 
-                        string testDoubleSegment = handledByTestDouble
-                            ? $"; HandledByTestDouble={testDoubleType}"
-                            : string.Empty;
-                        string message = downgradeForTestDouble
-                            ? $"Suspected Cross-Tenant Body-ID BOLA (HandledByTestDouble={testDoubleType}) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' received HTTP {status.ToString(CultureInfo.InvariantCulture)} for entity '{targetEntityId}' (body field '{bodyFieldName}') owned by '{ownerTenant}/{ownerUser}', but endpoint depends on test-double service '{testDoubleType}'."
-                            : isActionOnlyPeerHit
-                                ? $"Cross-Tenant Body-ID BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' invoked real peer call(s) [{FormatRealPeerCallsShortSummary(realBusinessMeshCalls)}] for entity '{targetEntityId}' (body field '{bodyFieldName}') and received HTTP {status.ToString(CultureInfo.InvariantCulture)} success, triggering the operation without authorization rejection. No target credentials, tokens, or entity record fields were observed in the HTTP response."
-                                : $"Cross-Tenant Body-ID BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' modified or accessed entity '{targetEntityId}' (body field '{bodyFieldName}') owned by '{ownerTenant}/{ownerUser}'.";
-
-                        findings.Add(new MSecurityFinding
+                        if (bodyGateDecision is not null && bodyGateDecision.Ownership.Kind != RowOwnershipKind.Tenant)
                         {
-                            RuleId = MSecurityRuleIds.MSEC103,
-                            Severity = severity,
-                            OwaspApiCategory = "API1:2023",
-                            OwaspTop10Category = "A01:2025",
-                            CweId = "CWE-639",
-                            EndpointId = endpoint.EndpointId,
-                            LocationType = endpoint.Transport.ControllerTypeName,
-                            LocationMember = endpoint.Transport.ActionMethodName,
-                            Message = message,
-                            Evidence = $"{baseEvidence}; BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; OwnerStatus={ownerStatusCode}{headersSegment}{realPeerEvidenceSegment}{testDoubleSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(crossTenantOutcome.ResponseBody)}",
-                            IsRuntimeFinding = true
-                        });
+                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC103,
+                                Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: status,
+                                Reason: bodyGateDecision.Reason,
+                                Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {bodyGateDecision.GateEvidence}{auditSuffix}",
+                                OwnerStatusCode: ownerStatusCode,
+                                OwnerDataState: ownerDataState));
+                        }
+                        else
+                        {
+                            runState.BodyIdBolaEvaluatedEndpoints.Add(endpoint.EndpointId);
+                            string headersSegment = !string.IsNullOrWhiteSpace(crossTenantOutcome.AppliedHeaders)
+                                ? $"; AppliedHeaders={crossTenantOutcome.AppliedHeaders}"
+                                : string.Empty;
+                            string realPeerEvidenceSegment = FormatRealPeerCallsEvidenceSegment(
+                                realBusinessMeshCalls,
+                                crossTenantOutcome.HitVirtualGrpcDownstream);
+                            MSecuritySeverity severity = CalibrateBolaFindingSeverity(
+                                endpoint,
+                                crossTenantOutcome,
+                                realBusinessMeshCalls,
+                                _logger,
+                                out bool isActionOnlyPeerHit);
+                            string? testDoubleType = TryDetectEndpointTestDouble(endpoint, hostServices, _logger);
+                            bool handledByTestDouble = !string.IsNullOrWhiteSpace(testDoubleType);
+                            bool hasVerifiedRealDbEvidence = HasVerifiedRealDbOrPeerEvidence(
+                                crossTenantOutcome,
+                                realBusinessMeshCalls,
+                                isReadMethod: false,
+                                _logger);
+                            bool downgradeForTestDouble = handledByTestDouble && !hasVerifiedRealDbEvidence;
+                            if (downgradeForTestDouble && severity > MSecuritySeverity.Medium)
+                            {
+                                severity = MSecuritySeverity.Medium;
+                            }
 
-                        string oracleFailReason = downgradeForTestDouble
-                            ? "SuspectedBolaHandledByTestDouble"
-                            : realBusinessMeshCalls.Count > 0
-                                ? "CrossTenantBodyIdBolaConfirmedViaRealPeer"
-                                : "CrossTenantBodyIdBolaConfirmed";
-                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
-                            RuleId: MSecurityRuleIds.MSEC103,
-                            Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
-                            EndpointId: endpoint.EndpointId,
-                            Outcome: "Fail",
-                            StatusCode: status,
-                            Reason: oracleFailReason,
-                            Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{realPeerEvidenceSegment}{testDoubleSegment}{auditSuffix}",
-                            OwnerStatusCode: ownerStatusCode,
-                            OwnerDataState: ownerDataState));
+                            if (bodyGateDecision is not null && !bodyGateDecision.AllowCritical && severity >= MSecuritySeverity.Critical)
+                            {
+                                severity = MSecuritySeverity.High;
+                            }
+
+                            string gateEvidenceSegment = bodyGateDecision is not null
+                                ? $"; {bodyGateDecision.GateEvidence}"
+                                : string.Empty;
+                            string testDoubleSegment = handledByTestDouble
+                                ? $"; HandledByTestDouble={testDoubleType}"
+                                : string.Empty;
+                            string message = downgradeForTestDouble
+                                ? $"Suspected Cross-Tenant Body-ID BOLA (HandledByTestDouble={testDoubleType}) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' received HTTP {status.ToString(CultureInfo.InvariantCulture)} for entity '{targetEntityId}' (body field '{bodyFieldName}') owned by '{ownerTenant}/{ownerUser}', but endpoint depends on test-double service '{testDoubleType}'."
+                                : isActionOnlyPeerHit
+                                    ? $"Cross-Tenant Body-ID BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' invoked real peer call(s) [{FormatRealPeerCallsShortSummary(realBusinessMeshCalls)}] for entity '{targetEntityId}' (body field '{bodyFieldName}') and received HTTP {status.ToString(CultureInfo.InvariantCulture)} success, triggering the operation without authorization rejection. No target credentials, tokens, or entity record fields were observed in the HTTP response."
+                                    : $"Cross-Tenant Body-ID BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' modified or accessed entity '{targetEntityId}' (body field '{bodyFieldName}') owned by '{ownerTenant}/{ownerUser}'.";
+
+                            findings.Add(new MSecurityFinding
+                            {
+                                RuleId = MSecurityRuleIds.MSEC103,
+                                Severity = severity,
+                                OwaspApiCategory = "API1:2023",
+                                OwaspTop10Category = "A01:2025",
+                                CweId = "CWE-639",
+                                EndpointId = endpoint.EndpointId,
+                                LocationType = endpoint.Transport.ControllerTypeName,
+                                LocationMember = endpoint.Transport.ActionMethodName,
+                                Message = message,
+                                Evidence = $"{baseEvidence}; BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; OwnerStatus={ownerStatusCode}{headersSegment}{realPeerEvidenceSegment}{testDoubleSegment}{gateEvidenceSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(crossTenantOutcome.ResponseBody)}",
+                                IsRuntimeFinding = true
+                            });
+
+                            string oracleFailReason = downgradeForTestDouble
+                                ? "SuspectedBolaHandledByTestDouble"
+                                : realBusinessMeshCalls.Count > 0
+                                    ? "CrossTenantBodyIdBolaConfirmedViaRealPeer"
+                                    : "CrossTenantBodyIdBolaConfirmed";
+                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC103,
+                                Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "Fail",
+                                StatusCode: status,
+                                Reason: oracleFailReason,
+                                Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{realPeerEvidenceSegment}{testDoubleSegment}{gateEvidenceSegment}{auditSuffix}",
+                                OwnerStatusCode: ownerStatusCode,
+                                OwnerDataState: ownerDataState));
+                        }
                     }
                     else if (statusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                     {
@@ -16617,6 +16887,327 @@ public sealed class StatefulCrudAttackRunner
         }
 
         return false;
+    }
+
+    private bool IsCrossTenantOwnershipBlockedByGate(
+        FlowEntityRowSnapshot? beforeSnapshot,
+        IServiceProvider hostServices,
+        MApiSecurityEndpointNode endpoint,
+        string? targetEntityId,
+        string? ownerTenant,
+        string? attackerTenant,
+        SecurityAuditProfile effectiveProfile,
+        RunTrackingState runState,
+        out string blockedReason,
+        out string blockedEvidence)
+    {
+        blockedReason = string.Empty;
+        blockedEvidence = string.Empty;
+
+        bool isSingleTenant = effectiveProfile == SecurityAuditProfile.SingleTenant;
+        bool isDeclaredShared = IsDeclaredSharedTenantResource(hostServices, runState, endpoint);
+
+        if (isSingleTenant)
+        {
+            CrossTenantGateDecision declaredDecision = CrossTenantVerdictGate.Evaluate(
+                CrossTenantOperationKind.Read,
+                beforeSnapshot,
+                hasOperationProof: false,
+                victimTenantId: ownerTenant,
+                attackerTenantId: attackerTenant,
+                isSingleTenantProfile: true,
+                isDeclaredSharedTenantResource: isDeclaredShared,
+                targetEntityId: targetEntityId);
+            blockedReason = declaredDecision.Reason;
+            blockedEvidence = declaredDecision.GateEvidence;
+            return true;
+        }
+
+        if (beforeSnapshot is { Found: true, TenantScopeEvaluatedFromModel: true })
+        {
+            CrossTenantGateDecision ownershipDecision = CrossTenantVerdictGate.Evaluate(
+                CrossTenantOperationKind.Read,
+                beforeSnapshot,
+                hasOperationProof: true,
+                victimTenantId: ownerTenant,
+                attackerTenantId: attackerTenant,
+                isSingleTenantProfile: false,
+                isDeclaredSharedTenantResource: isDeclaredShared,
+                targetEntityId: targetEntityId);
+            if (ownershipDecision.Ownership.Kind != RowOwnershipKind.Tenant)
+            {
+                blockedReason = ownershipDecision.Reason;
+                blockedEvidence = ownershipDecision.GateEvidence;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (beforeSnapshot is { TenantScopeEvaluatedFromModel: true, HasDbTenantScopePath: false })
+        {
+            string tableLabel = beforeSnapshot.TableName ?? beforeSnapshot.EntityTypeName ?? "unknown";
+            blockedReason = "NoTenantDiscriminator";
+            blockedEvidence = $"CrossTenantGate=Blocked; Ownership=Unknown; OwnershipReason=NoTenantDiscriminator; OwnershipPath=ModelEvaluated:{tableLabel}:NoTenantPath";
+            return true;
+        }
+
+        if (EnterpriseSecuritySuitePlugin.IsSharedCatalogEntityWithoutTenantId(
+                hostServices,
+                endpoint.Transport.RouteTemplate,
+                targetEntityId,
+                _logger))
+        {
+            string routeLabel = endpoint.Transport.RouteTemplate ?? endpoint.EndpointId;
+            blockedReason = "NoTenantDiscriminator";
+            blockedEvidence = $"CrossTenantGate=Blocked; Ownership=Unknown; OwnershipReason=NoTenantDiscriminator; OwnershipPath=ModelEvaluated:{routeLabel}:NoTenantPath";
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string? ExtractSnapshotResourceHint(
+        MApiSecurityEndpointNode endpoint,
+        string? targetEntityId,
+        RunTrackingState runState,
+        string? bodyFieldName = null)
+    {
+        if (!string.IsNullOrWhiteSpace(targetEntityId)
+            && runState.EntityResourceFamilies.TryGetValue(targetEntityId, out string? mappedFamily)
+            && !string.IsNullOrWhiteSpace(mappedFamily))
+        {
+            string[] familySegments = mappedFamily.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+            for (int i = familySegments.Length - 1; i >= 0; i--)
+            {
+                string seg = familySegments[i].Trim();
+                if (!string.IsNullOrWhiteSpace(seg) && !seg.StartsWith('{'))
+                {
+                    return seg;
+                }
+            }
+        }
+
+        string route = (endpoint.Transport.RouteTemplate ?? string.Empty).Trim('/');
+        string[] segments = route.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        string? lastResourceSegment = null;
+        foreach (string rawSeg in segments)
+        {
+            string seg = rawSeg.Trim();
+            if (string.IsNullOrWhiteSpace(seg) || (seg.StartsWith('{') && seg.EndsWith('}')))
+            {
+                continue;
+            }
+
+            string lower = seg.ToLowerInvariant();
+            if (lower is "api" or "v1" or "v2" or "v3" or "v4" or "v5" or "administrator" or "admin")
+            {
+                continue;
+            }
+
+            if (lastResourceSegment is not null && IsLikelyActionRouteSegment(lower))
+            {
+                continue;
+            }
+
+            lastResourceSegment = seg;
+        }
+
+        if (!string.IsNullOrWhiteSpace(lastResourceSegment))
+        {
+            return lastResourceSegment;
+        }
+
+        if (!string.IsNullOrWhiteSpace(endpoint.ValidationAndStorage.MappedEntityTypeName))
+        {
+            return endpoint.ValidationAndStorage.MappedEntityTypeName;
+        }
+
+        if (!string.IsNullOrWhiteSpace(bodyFieldName)
+            && bodyFieldName.Length > 2
+            && bodyFieldName.EndsWith("Id", StringComparison.OrdinalIgnoreCase))
+        {
+            return bodyFieldName[..^2];
+        }
+
+        return null;
+    }
+
+    private static bool IsLikelyActionRouteSegment(string lowerSegment)
+        => lowerSegment is "create" or "add" or "update" or "edit" or "patch" or "delete" or "remove"
+            or "get" or "list" or "search" or "find" or "detail" or "details" or "export" or "import"
+            or "approve" or "reject" or "cancel" or "archive" or "restore" or "enable" or "disable"
+            or "lock" or "unlock" or "activate" or "deactivate";
+
+    private static bool IsReadLikePostEndpoint(MApiSecurityEndpointNode endpoint)
+    {
+        string route = (endpoint.Transport.RouteTemplate ?? string.Empty).Trim('/');
+        string[] segments = route.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0)
+        {
+            return false;
+        }
+
+        string last = segments[^1].Trim().ToLowerInvariant();
+        return last is "search" or "query" or "filter" or "list" or "find" or "get" or "detail" or "details" or "lookup"
+            || last.StartsWith("get-", StringComparison.Ordinal)
+            || last.StartsWith("find-", StringComparison.Ordinal)
+            || last.StartsWith("search-", StringComparison.Ordinal);
+    }
+
+    private static bool IsDeclaredSharedTenantResource(
+        IServiceProvider hostServices,
+        RunTrackingState runState,
+        MApiSecurityEndpointNode endpoint)
+    {
+        HashSet<string> declared = new(StringComparer.OrdinalIgnoreCase);
+
+        MuonroiSecurityTestOptions? securityOptions = hostServices.GetService<MuonroiSecurityTestOptions>();
+        if (securityOptions?.SharedTenantResources is { Count: > 0 })
+        {
+            foreach (string entry in securityOptions.SharedTenantResources)
+            {
+                string norm = NormalizeSharedResourceToken(entry);
+                if (!string.IsNullOrEmpty(norm))
+                {
+                    declared.Add(norm);
+                }
+            }
+        }
+
+        if (runState.HostContext is not null
+            && runState.HostContext.Properties.TryGetValue(SimulationPropertyKeys.SharedTenantResources, out object? rawProp)
+            && rawProp is IEnumerable<string> propEntries)
+        {
+            foreach (string entry in propEntries)
+            {
+                string norm = NormalizeSharedResourceToken(entry);
+                if (!string.IsNullOrEmpty(norm))
+                {
+                    declared.Add(norm);
+                }
+            }
+        }
+
+        if (declared.Count == 0)
+        {
+            return false;
+        }
+
+        string route = (endpoint.Transport.RouteTemplate ?? string.Empty).Trim('/');
+        foreach (string rawSeg in route.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (rawSeg.StartsWith('{') && rawSeg.EndsWith('}'))
+            {
+                continue;
+            }
+
+            string norm = NormalizeSharedResourceToken(rawSeg);
+            if (!string.IsNullOrEmpty(norm))
+            {
+                if (declared.Contains(norm) || declared.Contains(SingularizeSharedResourceToken(norm)))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(endpoint.ValidationAndStorage.MappedEntityTypeName))
+        {
+            string normEntity = NormalizeSharedResourceToken(endpoint.ValidationAndStorage.MappedEntityTypeName);
+            if (!string.IsNullOrEmpty(normEntity)
+                && (declared.Contains(normEntity) || declared.Contains(SingularizeSharedResourceToken(normEntity))))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string NormalizeSharedResourceToken(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        StringBuilder sb = new(raw.Length);
+        foreach (char c in raw)
+        {
+            if (char.IsLetterOrDigit(c))
+            {
+                sb.Append(char.ToLowerInvariant(c));
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static string SingularizeSharedResourceToken(string token)
+    {
+        if (token.Length <= 3)
+        {
+            return token;
+        }
+
+        if (token.EndsWith("ies", StringComparison.OrdinalIgnoreCase) && token.Length > 4)
+        {
+            return token[..^3] + "y";
+        }
+
+        if (token.EndsWith("s", StringComparison.OrdinalIgnoreCase)
+            && !token.EndsWith("ss", StringComparison.OrdinalIgnoreCase)
+            && !token.EndsWith("us", StringComparison.OrdinalIgnoreCase))
+        {
+            return token[..^1];
+        }
+
+        return token;
+    }
+
+    private static bool HasCrossTenantReadProof(
+        string? responseBody,
+        string? targetEntityId,
+        FlowEntityRowSnapshot beforeSnapshot,
+        ProbeExecutionOutcome outcome,
+        IReadOnlyList<MeshHttpCallRecord> realMeshCalls,
+        IMLog<StatefulCrudAttackRunner>? logger)
+    {
+        if (!string.IsNullOrWhiteSpace(responseBody))
+        {
+            if (!string.IsNullOrWhiteSpace(targetEntityId)
+                && responseBody.Contains(targetEntityId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            foreach ((string colName, string? colVal) in beforeSnapshot.ColumnValues)
+            {
+                if (string.IsNullOrWhiteSpace(colVal)
+                    || CrossTenantOwnershipResolver.IsAuditActorColumnName(colName)
+                    || CrossTenantOwnershipResolver.IsTenantColumnNameHint(colName))
+                {
+                    continue;
+                }
+
+                string trimmedVal = colVal.Trim();
+                if (trimmedVal.Length < 4
+                    || string.Equals(trimmedVal, "true", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(trimmedVal, "false", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(trimmedVal, "null", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (responseBody.Contains(trimmedVal, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return HasVerifiedRealDbOrPeerEvidence(outcome, realMeshCalls, isReadMethod: true, logger);
     }
 
     private static MSecuritySeverity CalibrateBolaFindingSeverity(

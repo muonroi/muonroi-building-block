@@ -170,8 +170,9 @@ public sealed class Wave29Phase2OracleGraphAndOssFixesTests
         law1Confirmed.Verdict.Should().Be("ConfirmedFail");
         law1Confirmed.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
 
-        FlowLawEvaluationResult law1NoOpPass = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(true, dbUnchanged, false, "ord-1");
-        law1NoOpPass.Verdict.Should().Be("Pass");
+        FlowLawEvaluationResult law1NoOpNotEval = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(true, dbUnchanged, false, "ord-1");
+        law1NoOpNotEval.Verdict.Should().Be("NotEvaluated");
+        law1NoOpNotEval.Reason.Should().Be("AttackSucceededNoDbStateChange");
 
         FlowLawEvaluationResult law1UnobsReadBack = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(true, dbUnobservable, readBackConfirmedMutation: true, "ord-1");
         law1UnobsReadBack.Verdict.Should().Be("SuspectedFail");

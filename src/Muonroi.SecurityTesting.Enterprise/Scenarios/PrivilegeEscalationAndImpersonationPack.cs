@@ -368,8 +368,10 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 if (hasPayloadOverride)
                 {
                     seedTracker.UsedOwnerBaselineOverride = true;
-                    payloadJson = overridePayloadJson;
-                    requestBody = overridePayloadJson;
+                    payloadJson = method == HttpMethod.Post && IsPostCreateProbeEndpoint(endpoint)
+                        ? MutateUniqueFieldsForPostCreateProbe(overridePayloadJson, endpoint, _logger)
+                        : overridePayloadJson;
+                    requestBody = payloadJson;
                 }
                 else if (method == HttpMethod.Delete)
                 {
@@ -1190,6 +1192,282 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             RowDelta: rowDelta,
             PrimaryTargetEntityId: primaryTargetEntityId,
             ResourceFamilyHint: resourceFamilyHint);
+    }
+
+    private static readonly string[] NonCreatePostActionPrefixes =
+    [
+        "lock",
+        "unlock",
+        "reset",
+        "renew",
+        "revoke",
+        "delete",
+        "remove",
+        "send",
+        "notify",
+        "impersonate",
+        "act-as",
+        "actas",
+        "assign",
+        "unassign",
+        "grant",
+        "switch",
+        "delegate",
+        "verify",
+        "confirm",
+        "login",
+        "logout",
+        "signin",
+        "sign-in",
+        "signout",
+        "sign-out",
+        "refresh",
+        "deactivate",
+        "activate",
+        "disable",
+        "enable",
+        "archive",
+        "cancel",
+        "approve",
+        "reject",
+        "export",
+        "import",
+        "search",
+        "query",
+        "filter",
+        "list",
+        "get",
+        "check",
+        "validate",
+        "promote"
+    ];
+
+    private static readonly HashSet<string> ExcludedNonUniquePostCreateFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "countryCode",
+        "siteCode",
+        "currencyCode",
+        "languageCode",
+        "statusCode",
+        "errorCode",
+        "postalCode",
+        "zipCode",
+        "phoneCode",
+        "areaCode",
+        "timeZoneCode",
+        "localeCode",
+        "tenantName",
+        "parentName",
+        "groupName",
+        "categoryName",
+        "typeName",
+        "providerName",
+        "fileName",
+        "parentKey",
+        "tenantKey"
+    };
+
+    internal static bool IsPostCreateProbeEndpoint(MApiSecurityEndpointNode endpoint)
+    {
+        if (!string.Equals(endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string route = (endpoint.Transport.RouteTemplate ?? string.Empty).Trim('/');
+        string[] segments = route.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0)
+        {
+            return true;
+        }
+
+        string lastSegment = segments[^1].Trim();
+        if (lastSegment.StartsWith('{') && lastSegment.EndsWith('}'))
+        {
+            return false;
+        }
+
+        string lowerLast = lastSegment.ToLowerInvariant();
+        if (lowerLast.StartsWith("create", StringComparison.Ordinal)
+            || lowerLast.StartsWith("add", StringComparison.Ordinal)
+            || lowerLast.StartsWith("new", StringComparison.Ordinal)
+            || lowerLast.StartsWith("upsert", StringComparison.Ordinal)
+            || lowerLast.StartsWith("register", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        foreach (string actionPrefix in NonCreatePostActionPrefixes)
+        {
+            if (string.Equals(lowerLast, actionPrefix, StringComparison.Ordinal)
+                || lowerLast.StartsWith(actionPrefix + "-", StringComparison.Ordinal)
+                || lowerLast.StartsWith(actionPrefix + "_", StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    internal static string MutateUniqueFieldsForPostCreateProbe(
+        string payloadJson,
+        MApiSecurityEndpointNode endpoint,
+        IMLog<PrivilegeEscalationAndImpersonationPack>? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(payloadJson))
+        {
+            return payloadJson;
+        }
+
+        try
+        {
+            JsonNode? parsed = JsonNode.Parse(payloadJson);
+            if (parsed is not JsonObject obj)
+            {
+                return payloadJson;
+            }
+
+            Dictionary<string, int> maxLengths = new(StringComparer.OrdinalIgnoreCase);
+            foreach (MFieldConstraintDescriptor constraint in endpoint.ValidationAndStorage.FieldConstraints)
+            {
+                if (constraint.MaxLength is int maxLen && maxLen > 0)
+                {
+                    string leaf = constraint.FieldPath.Split('.').LastOrDefault() ?? string.Empty;
+                    if (!string.IsNullOrWhiteSpace(leaf) && !maxLengths.ContainsKey(leaf))
+                    {
+                        maxLengths[leaf] = maxLen;
+                    }
+                }
+            }
+
+            string suffix = Guid.NewGuid().ToString("N")[..6];
+            bool mutated = false;
+            List<string> keys = [.. obj.Select(static kvp => kvp.Key)];
+
+            foreach (string key in keys)
+            {
+                if (!IsUniqueIdentifierStringPropertyForPostCreate(key))
+                {
+                    continue;
+                }
+
+                if (obj[key] is not JsonValue val || !val.TryGetValue(out string? original) || string.IsNullOrWhiteSpace(original))
+                {
+                    continue;
+                }
+
+                string trimmed = original.Trim();
+                if (Guid.TryParse(trimmed, out _)
+                    || trimmed.StartsWith('/')
+                    || trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                    || trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                int maxLen = maxLengths.TryGetValue(key, out int constraintMax) && constraintMax > 0
+                    ? constraintMax
+                    : (key.Contains("code", StringComparison.OrdinalIgnoreCase) || key.Contains("key", StringComparison.OrdinalIgnoreCase) ? 48 : 64);
+
+                string updated = BuildFreshUniqueStringValue(key, trimmed, suffix, maxLen);
+                if (!string.Equals(updated, original, StringComparison.Ordinal))
+                {
+                    obj[key] = JsonValue.Create(updated);
+                    mutated = true;
+                }
+            }
+
+            return mutated ? obj.ToJsonString() : payloadJson;
+        }
+        catch (JsonException ex)
+        {
+            logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Could not parse POST override payload JSON for unique-field mutation on '{EndpointId}': {Message}",
+                endpoint.EndpointId,
+                ex.Message);
+            return payloadJson;
+        }
+    }
+
+    private static bool IsUniqueIdentifierStringPropertyForPostCreate(string propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(propertyName))
+        {
+            return false;
+        }
+
+        string trimmed = propertyName.Trim();
+        if (ExcludedNonUniquePostCreateFields.Contains(trimmed)
+            || trimmed.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("Ids", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return string.Equals(trimmed, "code", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("Code", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "key", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("Key", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "name", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("Name", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "slug", StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith("Slug", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "username", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "email", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "emailAddress", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "taxNo", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "serialNumber", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "sku", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "referenceNo", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string BuildFreshUniqueStringValue(string propertyName, string original, string suffix, int maxLen)
+    {
+        if (maxLen <= 0)
+        {
+            maxLen = 48;
+        }
+
+        if ((string.Equals(propertyName, "email", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(propertyName, "emailAddress", StringComparison.OrdinalIgnoreCase))
+            && original.Contains('@', StringComparison.Ordinal))
+        {
+            int atIndex = original.IndexOf('@');
+            string local = original[..atIndex];
+            string domain = original[atIndex..];
+            int maxLocalLen = Math.Max(1, maxLen - domain.Length - suffix.Length - 1);
+            string trimmedLocal = local.Length > maxLocalLen ? local[..maxLocalLen] : local;
+            string emailCandidate = $"{trimmedLocal}-{suffix}{domain}";
+            return emailCandidate.Length <= maxLen ? emailCandidate : $"{suffix}{domain}"[..Math.Min(maxLen, suffix.Length + domain.Length)];
+        }
+
+        bool isCodeOrKey = string.Equals(propertyName, "code", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("Code", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propertyName, "key", StringComparison.OrdinalIgnoreCase)
+            || propertyName.EndsWith("Key", StringComparison.OrdinalIgnoreCase);
+        bool isUsername = string.Equals(propertyName, "username", StringComparison.OrdinalIgnoreCase);
+
+        bool allUpperStyle = isCodeOrKey && !original.Any(char.IsLower);
+        string effectiveSuffix = allUpperStyle ? suffix.ToUpperInvariant() : suffix;
+        char separator = allUpperStyle || isUsername ? '_' : '-';
+
+        if (maxLen <= effectiveSuffix.Length)
+        {
+            return effectiveSuffix[..maxLen];
+        }
+
+        int maxPrefixLen = Math.Max(0, maxLen - effectiveSuffix.Length - 1);
+        if (maxPrefixLen == 0)
+        {
+            return effectiveSuffix[..Math.Min(maxLen, effectiveSuffix.Length)];
+        }
+
+        string prefix = original.Length > maxPrefixLen ? original[..maxPrefixLen] : original;
+        prefix = prefix.TrimEnd('-', '_');
+        return string.IsNullOrEmpty(prefix)
+            ? effectiveSuffix
+            : $"{prefix}{separator}{effectiveSuffix}";
     }
 
     internal static string? BuildMinimalChangePayload(
@@ -5024,10 +5302,13 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         if (string.Equals(propName, "Name", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(propName, "DisplayName", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(propName, "Code", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "Key", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "Slug", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(propName, "FullName", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(propName, "FirstName", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(propName, "LastName", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(propName, "Surname", StringComparison.OrdinalIgnoreCase))
+            string.Equals(propName, "Surname", StringComparison.OrdinalIgnoreCase) ||
+            IsUniqueIdentifierStringPropertyForPostCreate(propName))
         {
             return $"msec-audit-{Guid.NewGuid():N}"[..20];
         }

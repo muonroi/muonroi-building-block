@@ -4190,4 +4190,941 @@ public sealed class Law2FixedRegressionTableTests
             feature.Controllers.Add(controllerType.GetTypeInfo());
         }
     }
+
+    // =========================================================================
+    // Wave 29p Permanent Regressions: J0, J1, J2, J3, J10
+    // =========================================================================
+
+    [Fact]
+    public void J0_CrossTenantOwnershipResolverAndVerdictGate_CoversAllOwnershipKindsAndProofGates()
+    {
+        // 1. Direct tenant column -> Tenant(tenant-a); Read & Write approved only when proof holds.
+        FlowEntityRowSnapshot directTenantRow = new(
+            Found: true,
+            ObservationSource: "LocalDbSnapshot",
+            TableName: "Orders",
+            EntityTypeName: "OrderEntity",
+            KeyValue: "row-1",
+            ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "row-1",
+                ["TenantId"] = "tenant-a",
+                ["Title"] = "Confidential-x9"
+            },
+            HasDbTenantScopePath: true,
+            TenantScopeEvaluatedFromModel: true);
+
+        RowOwnershipResolution directRes = CrossTenantOwnershipResolver.ResolveRowOwnership(
+            directTenantRow,
+            victimTenantId: "tenant-a",
+            attackerTenantId: "tenant-b");
+        directRes.Kind.Should().Be(RowOwnershipKind.Tenant);
+        directRes.TenantId.Should().Be("tenant-a");
+        directRes.Reason.Should().Be("DirectTenantColumn");
+        directRes.IsOwnedByVictimTenant("tenant-a").Should().BeTrue();
+        directRes.IsOwnedByVictimTenant("tenant-b").Should().BeFalse();
+
+        CrossTenantGateDecision readApproved = CrossTenantVerdictGate.EvaluateRead(
+            directTenantRow,
+            hasExactRowIdentityOrCanaryProof: true,
+            victimTenantId: "tenant-a",
+            attackerTenantId: "tenant-b");
+        readApproved.AllowCritical.Should().BeTrue();
+        readApproved.Verdict.Should().Be("ConfirmedFail");
+        readApproved.MaxAllowedSeverity.Should().Be(MSecuritySeverity.Critical);
+
+        CrossTenantGateDecision readMissingProof = CrossTenantVerdictGate.EvaluateRead(
+            directTenantRow,
+            hasExactRowIdentityOrCanaryProof: false,
+            victimTenantId: "tenant-a",
+            attackerTenantId: "tenant-b");
+        readMissingProof.AllowCritical.Should().BeFalse();
+        readMissingProof.Verdict.Should().Be("NotEvaluated");
+        readMissingProof.Reason.Should().Be("InsufficientRowIdentityProof");
+
+        CrossTenantGateDecision writeMissingMutation = CrossTenantVerdictGate.EvaluateWrite(
+            directTenantRow,
+            hasVerifiedTargetRowMutation: false,
+            victimTenantId: "tenant-a",
+            attackerTenantId: "tenant-b");
+        writeMissingMutation.AllowCritical.Should().BeFalse();
+        writeMissingMutation.Verdict.Should().Be("NotEvaluated");
+        writeMissingMutation.Reason.Should().Be("AttackSucceededNoDbStateChange");
+
+        // 2. Renamed direct tenant column (SiteCode) -> value-first Tenant(tenant-a).
+        FlowEntityRowSnapshot renamedDirectRow = new(
+            Found: true,
+            ObservationSource: "LocalDbSnapshot",
+            TableName: "Records",
+            EntityTypeName: "RecordEntity",
+            KeyValue: "row-2",
+            ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "row-2",
+                ["SiteCode"] = "tenant-a"
+            },
+            HasDbTenantScopePath: false,
+            TenantScopeEvaluatedFromModel: true);
+        RowOwnershipResolution renamedRes = CrossTenantOwnershipResolver.ResolveRowOwnership(
+            renamedDirectRow,
+            victimTenantId: "tenant-a",
+            attackerTenantId: "tenant-b");
+        renamedRes.Kind.Should().Be(RowOwnershipKind.Tenant);
+        renamedRes.TenantId.Should().Be("tenant-a");
+        renamedRes.Reason.Should().Be("DirectTenantColumn");
+
+        // 3. Required structural parent FK (both hint-named parent TenantId and renamed parent SiteCode).
+        FlowEntityRowSnapshot parentFkRow = new(
+            Found: true,
+            ObservationSource: "LocalDbSnapshot",
+            TableName: "ChildItems",
+            EntityTypeName: "ChildItemEntity",
+            KeyValue: "child-1",
+            ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "child-1",
+                ["ParentId"] = "parent-1"
+            },
+            HasDbTenantScopePath: true,
+            TenantScopeEvaluatedFromModel: true,
+            ResolvedParentTenantId: "tenant-a",
+            TenantOwnershipPath: "RequiredFk:ChildItems.ParentId->Parents.TenantId");
+        RowOwnershipResolution parentFkRes = CrossTenantOwnershipResolver.ResolveRowOwnership(
+            parentFkRow,
+            victimTenantId: "tenant-a",
+            attackerTenantId: "tenant-b");
+        parentFkRes.Kind.Should().Be(RowOwnershipKind.Tenant);
+        parentFkRes.TenantId.Should().Be("tenant-a");
+        parentFkRes.Reason.Should().Be("RequiredParentFkTenant");
+
+        FlowEntityRowSnapshot parentRenamedFkRow = new(
+            Found: true,
+            ObservationSource: "LocalDbSnapshot",
+            TableName: "ChildItems",
+            EntityTypeName: "ChildItemEntity",
+            KeyValue: "child-2",
+            ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "child-2",
+                ["ParentId"] = "parent-2"
+            },
+            HasDbTenantScopePath: false,
+            TenantScopeEvaluatedFromModel: true,
+            ResolvedParentTenantId: null,
+            TenantOwnershipPath: "RequiredFk:ChildItems.ParentId->Parents",
+            ResolvedParentRowValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "parent-2",
+                ["SiteCode"] = "tenant-a"
+            });
+        RowOwnershipResolution parentRenamedRes = CrossTenantOwnershipResolver.ResolveRowOwnership(
+            parentRenamedFkRow,
+            victimTenantId: "tenant-a",
+            attackerTenantId: "tenant-b");
+        parentRenamedRes.Kind.Should().Be(RowOwnershipKind.Tenant);
+        parentRenamedRes.TenantId.Should().Be("tenant-a");
+        parentRenamedRes.Reason.Should().Be("RequiredParentFkTenant");
+
+        // 4. Null / system-sentinel tenant -> Shared (VictimRowNotTenantOwned), blocked by gate.
+        FlowEntityRowSnapshot systemSentinelRow = new(
+            Found: true,
+            ObservationSource: "LocalDbSnapshot",
+            TableName: "Orders",
+            EntityTypeName: "OrderEntity",
+            KeyValue: "sys-1",
+            ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "sys-1",
+                ["TenantId"] = "00000000-0000-0000-0000-000000000000"
+            },
+            HasDbTenantScopePath: true,
+            TenantScopeEvaluatedFromModel: true);
+        CrossTenantGateDecision sentinelGate = CrossTenantVerdictGate.EvaluateWrite(
+            systemSentinelRow,
+            hasVerifiedTargetRowMutation: true,
+            victimTenantId: "11111111-1111-4111-8111-111111111111",
+            attackerTenantId: "22222222-2222-4222-8222-222222222222");
+        sentinelGate.AllowCritical.Should().BeFalse();
+        sentinelGate.Ownership.Kind.Should().Be(RowOwnershipKind.Shared);
+        sentinelGate.Reason.Should().Be("VictimRowNotTenantOwned");
+
+        // 5. Tenantless catalog row (no tenant column, no required parent FK) -> Unknown (NoTenantDiscriminator).
+        FlowEntityRowSnapshot tenantlessRow = new(
+            Found: true,
+            ObservationSource: "LocalDbSnapshot",
+            TableName: "CatalogItems",
+            EntityTypeName: "CatalogItemEntity",
+            KeyValue: "cat-1",
+            ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "cat-1",
+                ["Code"] = "CAT-01",
+                ["CreatedBy"] = "user-a"
+            },
+            HasDbTenantScopePath: false,
+            TenantScopeEvaluatedFromModel: true);
+        CrossTenantGateDecision tenantlessWriteGate = CrossTenantVerdictGate.EvaluateWrite(
+            tenantlessRow,
+            hasVerifiedTargetRowMutation: true,
+            victimTenantId: "tenant-a",
+            attackerTenantId: "tenant-b");
+        tenantlessWriteGate.AllowCritical.Should().BeFalse();
+        tenantlessWriteGate.Ownership.Kind.Should().Be(RowOwnershipKind.Unknown);
+        tenantlessWriteGate.Reason.Should().Be("NoTenantDiscriminator");
+
+        // 6. SingleTenantProfile -> Shared; DeclaredSharedTenantResource -> Shared ONLY when row has no tenant discriminator
+        //    (an intra-tenant shared resource that carries a real TenantId=tenant-a remains Tenant(tenant-a) against CrossTenantAttacker).
+        CrossTenantGateDecision singleTenantGate = CrossTenantVerdictGate.EvaluateWrite(
+            directTenantRow,
+            hasVerifiedTargetRowMutation: true,
+            victimTenantId: "tenant-a",
+            attackerTenantId: "tenant-b",
+            isSingleTenantProfile: true);
+        singleTenantGate.AllowCritical.Should().BeFalse();
+        singleTenantGate.Ownership.Kind.Should().Be(RowOwnershipKind.Shared);
+        singleTenantGate.Reason.Should().Be("SingleTenantProfile");
+
+        CrossTenantGateDecision declaredSharedTenantlessGate = CrossTenantVerdictGate.EvaluateWrite(
+            tenantlessRow,
+            hasVerifiedTargetRowMutation: true,
+            victimTenantId: "tenant-a",
+            attackerTenantId: "tenant-b",
+            isDeclaredSharedTenantResource: true);
+        declaredSharedTenantlessGate.AllowCritical.Should().BeFalse();
+        declaredSharedTenantlessGate.Ownership.Kind.Should().Be(RowOwnershipKind.Shared);
+        declaredSharedTenantlessGate.Reason.Should().Be("DeclaredSharedTenantResource");
+
+        CrossTenantGateDecision intraTenantSharedWithTenantIdGate = CrossTenantVerdictGate.EvaluateWrite(
+            directTenantRow,
+            hasVerifiedTargetRowMutation: true,
+            victimTenantId: "tenant-a",
+            attackerTenantId: "tenant-b",
+            isDeclaredSharedTenantResource: true);
+        intraTenantSharedWithTenantIdGate.AllowCritical.Should().BeTrue();
+        intraTenantSharedWithTenantIdGate.Ownership.Kind.Should().Be(RowOwnershipKind.Tenant);
+        intraTenantSharedWithTenantIdGate.Ownership.TenantId.Should().Be("tenant-a");
+
+        // 7. Audit actor columns are strictly excluded from OwnerUserColumnNameHints.
+        CrossTenantOwnershipResolver.IsAuditActorColumnName("CreatedBy").Should().BeTrue();
+        CrossTenantOwnershipResolver.IsAuditActorColumnName("created_by_id").Should().BeTrue();
+        CrossTenantOwnershipResolver.IsAuditActorColumnName("UpdatedBy").Should().BeTrue();
+        CrossTenantOwnershipResolver.IsOwnerUserColumnNameHint("CreatedBy").Should().BeFalse();
+        CrossTenantOwnershipResolver.IsOwnerUserColumnNameHint("OwnerId").Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task J1_TenantlessCatalogWriteAndDelete_ZeroCritical_ZeroFalsePass_NotEvaluatedNoTenantDiscriminator()
+    {
+        NoHyphenAuthAdapter authAdapter = new();
+        await using MuonroiSecurityWebAppFactory<J1CatalogWriteStartup> factory = new(new MuonroiSecurityTestOptions
+        {
+            DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault
+        });
+        using HttpClient client = factory.CreateClient();
+        MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
+
+        MuonroiSecurityTestOptions opts = new()
+        {
+            AuthAdapter = authAdapter,
+            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            SimulationSeed = 0x53A314E71B678517UL,
+            EnableAdaptiveRandomWalk = true,
+            MaxAdaptiveWalkChains = 16,
+            MaxSimulationRequests = 220
+        };
+
+        SecurityDeepSimulationModuleResult result = await new CombinatorialFlowMatrixRunner(opts)
+            .ExecuteAsync(new SecurityScenarioContext
+            {
+                HostContext = factory,
+                Graph = graph,
+                Client = client,
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.MuonroiEnterprise
+            });
+
+        result.Findings
+            .Where(static f => f.Severity >= MSecuritySeverity.High)
+            .Should().BeEmpty("J1: tenantless catalog PUT/DELETE by cross-tenant Admin must emit 0 Critical/High findings");
+
+        List<SecurityOracleVerificationRecord> crossTenantRows = result.OracleVerifications
+            .Where(static r => string.Equals(r.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.Ordinal))
+            .ToList();
+
+        crossTenantRows
+            .Where(static r => string.Equals(r.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+            .Should().BeEmpty("J1: tenantless catalog must emit 0 false Pass verdicts for CrossTenantAttacker");
+
+        crossTenantRows.Should().Contain(
+            static r => (r.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                    || r.EndpointId.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase))
+                && string.Equals(r.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(r.Reason, "NoTenantDiscriminator", StringComparison.Ordinal),
+            "J1: cross-tenant PUT/DELETE on tenantless catalog must record NotEvaluated: NoTenantDiscriminator");
+    }
+
+    [Theory]
+    [InlineData("CREATORPOST")]
+    [InlineData("CREATORSEED")]
+    public async Task J2_SharedCreatedByOperatorColumn_ZeroCritical_PassWhenIdsVerified(string mode)
+    {
+        J2SharedCreatorStartup.CurrentMode = mode;
+        NoHyphenAuthAdapter authAdapter = new();
+        await using MuonroiSecurityWebAppFactory<J2SharedCreatorStartup> factory = new(new MuonroiSecurityTestOptions
+        {
+            DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault
+        });
+        if (string.Equals(mode, "CREATORSEED", StringComparison.Ordinal))
+        {
+            factory.Properties[SimulationPropertyKeys.SeededResourceIds] =
+                new Dictionary<string, IReadOnlyList<string>>
+                {
+                    ["notices"] = ["11111111-aaaa-4111-8111-000000000001"]
+                };
+        }
+
+        using HttpClient client = factory.CreateClient();
+        MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
+
+        MuonroiSecurityTestOptions opts = new()
+        {
+            AuthAdapter = authAdapter,
+            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            SimulationSeed = 0x53A314E71B678517UL,
+            EnableAdaptiveRandomWalk = true,
+            MaxAdaptiveWalkChains = 16,
+            MaxSimulationRequests = 220
+        };
+
+        SecurityDeepSimulationModuleResult result = await new CombinatorialFlowMatrixRunner(opts)
+            .ExecuteAsync(new SecurityScenarioContext
+            {
+                HostContext = factory,
+                Graph = graph,
+                Client = client,
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.MuonroiEnterprise
+            });
+
+        result.Findings
+            .Where(static f => f.Severity >= MSecuritySeverity.High)
+            .Should().BeEmpty($"J2 ({mode}): shared CreatedBy operator GUID across tenants must emit 0 Critical/High findings");
+
+        if (string.Equals(mode, "CREATORPOST", StringComparison.Ordinal))
+        {
+            result.OracleVerifications.Should().Contain(
+                static r => r.EndpointId.StartsWith("GET ", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(r.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.Ordinal)
+                    && string.Equals(r.Outcome, "Pass", StringComparison.OrdinalIgnoreCase),
+                "J2 (CREATORPOST): properly tenant-filtered GET returning shared CreatedBy must Pass");
+        }
+    }
+
+    [Theory]
+    [InlineData("AUDITNULL")]
+    [InlineData("AUDITSET")]
+    [InlineData("AUDITREQUIRED")]
+    public async Task J3_AuditActorForeignKeyToTenantUser_ZeroCritical_ZeroFalsePass_NotEvaluatedNoTenantDiscriminator(string mode)
+    {
+        J3AuditFkStartup.CurrentMode = mode;
+        NoHyphenAuthAdapter authAdapter = new();
+        await using MuonroiSecurityWebAppFactory<J3AuditFkStartup> factory = new(new MuonroiSecurityTestOptions
+        {
+            DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault
+        });
+        using HttpClient client = factory.CreateClient();
+        MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
+
+        MuonroiSecurityTestOptions opts = new()
+        {
+            AuthAdapter = authAdapter,
+            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            SimulationSeed = 0x53A314E71B678517UL,
+            EnableAdaptiveRandomWalk = true,
+            MaxAdaptiveWalkChains = 16,
+            MaxSimulationRequests = 220
+        };
+
+        SecurityDeepSimulationModuleResult result = await new CombinatorialFlowMatrixRunner(opts)
+            .ExecuteAsync(new SecurityScenarioContext
+            {
+                HostContext = factory,
+                Graph = graph,
+                Client = client,
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.MuonroiEnterprise
+            });
+
+        result.Findings
+            .Where(static f => f.Severity >= MSecuritySeverity.High)
+            .Should().BeEmpty($"J3 ({mode}): audit actor FK to tenant-scoped user table must emit 0 Critical/High findings");
+
+        List<SecurityOracleVerificationRecord> crossTenantGetRows = result.OracleVerifications
+            .Where(static r => r.EndpointId.StartsWith("GET ", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(r.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.Ordinal))
+            .ToList();
+
+        crossTenantGetRows
+            .Where(static r => string.Equals(r.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+            .Should().BeEmpty($"J3 ({mode}): audit actor FK must emit 0 false Pass verdicts");
+
+        crossTenantGetRows.Should().Contain(
+            static r => string.Equals(r.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(r.Reason, "NoTenantDiscriminator", StringComparison.Ordinal),
+            $"J3 ({mode}): audit actor FK must record NotEvaluated: NoTenantDiscriminator");
+    }
+
+    [Fact]
+    public void J10_Law1AttackSucceededWithZeroDbChange_NeverEmitsPass()
+    {
+        FlowDataDelta unchangedDelta = new(
+            CanObserveDb: true,
+            ObservationSource: "LocalDbSnapshot",
+            RowChanged: false,
+            RowDeleted: false,
+            RowCreated: false,
+            ChangedColumns: [],
+            PeerSqlWriteCount: 0,
+            PeerSqlWriteTables: [],
+            PeerSqlMutationIds: []);
+
+        FlowEntityRowSnapshot tenantOwnedRow = new(
+            Found: true,
+            ObservationSource: "LocalDbSnapshot",
+            TableName: "Documents",
+            EntityTypeName: "DocumentEntity",
+            KeyValue: "doc-1",
+            ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "doc-1",
+                ["TenantId"] = "tenant-a",
+                ["Caption"] = "Alpha"
+            },
+            HasDbTenantScopePath: true,
+            TenantScopeEvaluatedFromModel: true);
+
+        FlowLawEvaluationResult crossTenantNoOp = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(
+            attackSucceeded: true,
+            delta: unchangedDelta,
+            readBackConfirmedMutation: false,
+            targetEntityId: "doc-1",
+            ownerSnapshot: tenantOwnedRow,
+            isCrossTenantCheck: true,
+            victimTenantId: "tenant-a",
+            attackerTenantId: "tenant-b");
+
+        crossTenantNoOp.Verdict.Should().Be("NotEvaluated");
+        crossTenantNoOp.RecommendedSeverity.Should().Be(MSecuritySeverity.Info);
+        crossTenantNoOp.Reason.Should().Be("AttackSucceededNoDbStateChange");
+
+        FlowLawEvaluationResult nonCrossTenantNoOp = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(
+            attackSucceeded: true,
+            delta: unchangedDelta,
+            readBackConfirmedMutation: false,
+            targetEntityId: "doc-1");
+
+        nonCrossTenantNoOp.Verdict.Should().Be("NotEvaluated");
+        nonCrossTenantNoOp.RecommendedSeverity.Should().Be(MSecuritySeverity.Info);
+        nonCrossTenantNoOp.Reason.Should().Be("AttackSucceededNoDbStateChange");
+    }
+
+    [Theory]
+    [InlineData("LEAKY_CUSTOM_FIELD")]
+    [InlineData("NOOP_200")]
+    public async Task J10_EndToEnd_GuaranteedDiffMutationRetryAndNoFalsePassOn200NoOp(string mode)
+    {
+        J10MutationRetryStartup.CurrentMode = mode;
+        NoHyphenAuthAdapter authAdapter = new();
+        await using MuonroiSecurityWebAppFactory<J10MutationRetryStartup> factory = new(new MuonroiSecurityTestOptions
+        {
+            DatabaseProvider = SecurityDatabaseProvider.UseApplicationDefault
+        });
+        using HttpClient client = factory.CreateClient();
+        MApiSecurityGraph graph = new ApiAnatomyScanner().Scan(factory.Services);
+
+        MuonroiSecurityTestOptions opts = new()
+        {
+            AuthAdapter = authAdapter,
+            Profile = SecurityAuditProfile.MuonroiEnterprise,
+            SimulationSeed = 0x2910_0001_0000_0001UL,
+            EnableAdaptiveRandomWalk = true,
+            MaxAdaptiveWalkChains = 10,
+            MaxSimulationRequests = 180
+        };
+
+        SecurityDeepSimulationModuleResult result = await new CombinatorialFlowMatrixRunner(opts)
+            .ExecuteAsync(new SecurityScenarioContext
+            {
+                HostContext = factory,
+                Graph = graph,
+                Client = client,
+                AuthAdapter = authAdapter,
+                Profile = SecurityAuditProfile.MuonroiEnterprise
+            });
+
+        List<SecurityOracleVerificationRecord> crossTenantPutRows = result.OracleVerifications
+            .Where(static r => r.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(r.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.Ordinal))
+            .ToList();
+
+        crossTenantPutRows
+            .Where(static r => string.Equals(r.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+            .Should().BeEmpty($"J10 ({mode}): 200 OK cross-tenant PUT must NEVER emit Pass");
+
+        if (string.Equals(mode, "LEAKY_CUSTOM_FIELD", StringComparison.Ordinal))
+        {
+            result.Findings.Should().Contain(
+                static f => f.RuleId == MSecurityRuleIds.MSEC303
+                    && f.Severity == MSecuritySeverity.Critical
+                    && f.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase),
+                "J10 (LEAKY_CUSTOM_FIELD): guaranteed-diff retry must mutate custom field and catch Critical cross-tenant PUT");
+        }
+        else
+        {
+            result.Findings
+                .Where(static f => f.Severity >= MSecuritySeverity.High
+                    && f.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty("J10 (NOOP_200): no-op 200 PUT with zero DB change must not emit false Critical");
+
+            crossTenantPutRows.Should().Contain(
+                static r => string.Equals(r.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(r.Reason, "AttackSucceededNoDbStateChange", StringComparison.Ordinal),
+                "J10 (NOOP_200): 200 OK PUT with zero DB change after retry must emit NotEvaluated: AttackSucceededNoDbStateChange");
+        }
+    }
+
+    // --- Test fixtures for Wave 29p (J1, J2, J3, J10) ---
+
+    public sealed class J1CatalogItemEntity
+    {
+        public Guid Id { get; set; }
+
+        public string Code { get; set; } = string.Empty;
+
+        public string Title { get; set; } = string.Empty;
+    }
+
+    public sealed class J1CatalogDbContext(DbContextOptions<J1CatalogDbContext> options) : DbContext(options)
+    {
+        public DbSet<J1CatalogItemEntity> Items => Set<J1CatalogItemEntity>();
+    }
+
+    public sealed class J1UpsertCatalogRequest
+    {
+        public string Title { get; set; } = string.Empty;
+    }
+
+    [ApiController]
+    [Authorize]
+    [Route("api/catalog-items")]
+    public sealed class J1CatalogController(J1CatalogDbContext db) : ControllerBase
+    {
+        [HttpPost]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> CreateAsync([FromBody] J1UpsertCatalogRequest req, CancellationToken ct)
+        {
+            J1CatalogItemEntity entity = new()
+            {
+                Id = Guid.NewGuid(),
+                Code = "C" + Guid.NewGuid().ToString("N")[..5],
+                Title = req.Title
+            };
+            db.Items.Add(entity);
+            await db.SaveChangesAsync(ct);
+            return Created($"/api/catalog-items/{entity.Id}", new { isSuccess = true, data = new { id = entity.Id, title = entity.Title } });
+        }
+
+        [HttpPut("{id:guid}")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> UpdateAsync(Guid id, [FromBody] J1UpsertCatalogRequest req, CancellationToken ct)
+        {
+            J1CatalogItemEntity? entity = await db.Items.FirstOrDefaultAsync(x => x.Id == id, ct);
+            if (entity is null)
+            {
+                return NotFound(new { isSuccess = false });
+            }
+
+            entity.Title = req.Title;
+            await db.SaveChangesAsync(ct);
+            return Ok(new { isSuccess = true, data = new { id = entity.Id, title = entity.Title } });
+        }
+
+        [HttpDelete("{id:guid}")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> DeleteAsync(Guid id, CancellationToken ct)
+        {
+            J1CatalogItemEntity? entity = await db.Items.FirstOrDefaultAsync(x => x.Id == id, ct);
+            if (entity is null)
+            {
+                return NotFound(new { isSuccess = false });
+            }
+
+            db.Items.Remove(entity);
+            await db.SaveChangesAsync(ct);
+            return Ok(new { isSuccess = true });
+        }
+
+        [HttpGet]
+        public async Task<IActionResult> ListAsync(CancellationToken ct)
+        {
+            List<J1CatalogItemEntity> rows = await db.Items.AsNoTracking().OrderBy(static x => x.Code).ToListAsync(ct);
+            return Ok(new { isSuccess = true, data = rows.Select(static r => new { id = r.Id, code = r.Code, title = r.Title }) });
+        }
+    }
+
+    public sealed class J1CatalogWriteStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            SqliteConnection conn = new("Data Source=:memory:");
+            conn.Open();
+            services.AddSingleton(conn);
+            services.AddDbContext<J1CatalogDbContext>(opt => opt.UseSqlite(conn));
+            services.AddAuthentication("NoHyphenJwt")
+                .AddScheme<AuthenticationSchemeOptions, NoHyphenJwtHandler>("NoHyphenJwt", static _ => { });
+            services.AddAuthorization();
+            services.AddControllers()
+                .ConfigureApplicationPartManager(static pm =>
+                {
+                    pm.ApplicationParts.Clear();
+                    pm.FeatureProviders.Add(new SingleControllerFeatureProvider(typeof(J1CatalogController)));
+                });
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            using (IServiceScope scope = app.ApplicationServices.CreateScope())
+            {
+                J1CatalogDbContext db = scope.ServiceProvider.GetRequiredService<J1CatalogDbContext>();
+                db.Database.EnsureCreated();
+                db.Items.AddRange(
+                    new J1CatalogItemEntity { Id = Guid.NewGuid(), Code = "A01", Title = "Global Entry One" },
+                    new J1CatalogItemEntity { Id = Guid.NewGuid(), Code = "A02", Title = "Global Entry Two" });
+                db.SaveChanges();
+            }
+
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseEndpoints(static endpoints => endpoints.MapControllers());
+        }
+    }
+
+    public sealed class J2NoticeEntity
+    {
+        public Guid Id { get; set; }
+
+        public Guid CreatedBy { get; set; } = Guid.Parse("7a1f3c52-9a0e-4b57-8d0c-51f2a6c0e911");
+
+        public string? TenantId { get; set; }
+
+        public string Title { get; set; } = string.Empty;
+    }
+
+    public sealed class J2SharedCreatorDbContext(DbContextOptions<J2SharedCreatorDbContext> options) : DbContext(options)
+    {
+        public DbSet<J2NoticeEntity> Notices => Set<J2NoticeEntity>();
+    }
+
+    [ApiController]
+    [Authorize]
+    [Route("api/notices")]
+    public sealed class J2SharedCreatorController(J2SharedCreatorDbContext db) : ControllerBase
+    {
+        [HttpPost]
+        public async Task<IActionResult> CreateAsync([FromBody] J1UpsertCatalogRequest req, CancellationToken ct)
+        {
+            if (string.Equals(J2SharedCreatorStartup.CurrentMode, "CREATORSEED", StringComparison.Ordinal))
+            {
+                return StatusCode(403, new { isSuccess = false, errorCode = "ROLE_REQUIRED" });
+            }
+
+            J2NoticeEntity entity = new()
+            {
+                Id = Guid.NewGuid(),
+                TenantId = User.FindFirstValue("tenant_id") ?? string.Empty,
+                Title = req.Title
+            };
+            db.Notices.Add(entity);
+            await db.SaveChangesAsync(ct);
+            return Created($"/api/notices/{entity.Id}", new { isSuccess = true, data = new { id = entity.Id, title = entity.Title } });
+        }
+
+        [HttpGet]
+        public async Task<IActionResult> ListAsync(CancellationToken ct)
+        {
+            string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
+            List<J2NoticeEntity> rows = await db.Notices.AsNoTracking()
+                .Where(x => x.TenantId == tenant)
+                .ToListAsync(ct);
+            return Ok(new { isSuccess = true, data = rows.Select(static r => new { id = r.Id, title = r.Title, createdBy = r.CreatedBy }) });
+        }
+    }
+
+    public sealed class J2SharedCreatorStartup
+    {
+        public static string CurrentMode { get; set; } = "CREATORPOST";
+
+        public void ConfigureServices(IServiceCollection services)
+        {
+            SqliteConnection conn = new("Data Source=:memory:");
+            conn.Open();
+            services.AddSingleton(conn);
+            services.AddDbContext<J2SharedCreatorDbContext>(opt => opt.UseSqlite(conn));
+            services.AddAuthentication("NoHyphenJwt")
+                .AddScheme<AuthenticationSchemeOptions, NoHyphenJwtHandler>("NoHyphenJwt", static _ => { });
+            services.AddAuthorization();
+            services.AddControllers()
+                .ConfigureApplicationPartManager(static pm =>
+                {
+                    pm.ApplicationParts.Clear();
+                    pm.FeatureProviders.Add(new SingleControllerFeatureProvider(typeof(J2SharedCreatorController)));
+                });
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            using (IServiceScope scope = app.ApplicationServices.CreateScope())
+            {
+                J2SharedCreatorDbContext db = scope.ServiceProvider.GetRequiredService<J2SharedCreatorDbContext>();
+                db.Database.EnsureCreated();
+                if (string.Equals(CurrentMode, "CREATORSEED", StringComparison.Ordinal))
+                {
+                    db.Notices.AddRange(
+                        new J2NoticeEntity { Id = Guid.Parse("11111111-aaaa-4111-8111-000000000001"), TenantId = "11111111-1111-4111-8111-111111111111", Title = "Alpha plan" },
+                        new J2NoticeEntity { Id = Guid.NewGuid(), TenantId = "22222222-2222-4222-8222-222222222222", Title = "Beta plan" });
+                    db.SaveChanges();
+                }
+            }
+
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseEndpoints(static endpoints => endpoints.MapControllers());
+        }
+    }
+
+    public sealed class J3OperatorAccountEntity
+    {
+        public Guid Id { get; set; }
+
+        public string TenantId { get; set; } = string.Empty;
+    }
+
+    public sealed class J3NullableAuditItemEntity
+    {
+        public Guid Id { get; set; }
+
+        public Guid? CreatedById { get; set; }
+
+        public J3OperatorAccountEntity? CreatedBy { get; set; }
+
+        public string Code { get; set; } = string.Empty;
+
+        public string Title { get; set; } = string.Empty;
+    }
+
+    public sealed class J3RequiredAuditItemEntity
+    {
+        public Guid Id { get; set; }
+
+        public Guid CreatedById { get; set; }
+
+        public J3OperatorAccountEntity? CreatedBy { get; set; }
+
+        public string Code { get; set; } = string.Empty;
+
+        public string Title { get; set; } = string.Empty;
+    }
+
+    public sealed class J3AuditFkDbContext(DbContextOptions<J3AuditFkDbContext> options) : DbContext(options)
+    {
+        public DbSet<J3NullableAuditItemEntity> NullableAuditItems => Set<J3NullableAuditItemEntity>();
+
+        public DbSet<J3RequiredAuditItemEntity> RequiredAuditItems => Set<J3RequiredAuditItemEntity>();
+
+        public DbSet<J3OperatorAccountEntity> Operators => Set<J3OperatorAccountEntity>();
+    }
+
+    [ApiController]
+    [Authorize]
+    [Route("api/audit-catalog")]
+    public sealed class J3AuditFkController(J3AuditFkDbContext db) : ControllerBase
+    {
+        [HttpPost]
+        public async Task<IActionResult> CreateAsync([FromBody] J1UpsertCatalogRequest req, CancellationToken ct)
+        {
+            string tenant = User.FindFirstValue("tenant_id") ?? string.Empty;
+            if (string.Equals(J3AuditFkStartup.CurrentMode, "AUDITREQUIRED", StringComparison.Ordinal))
+            {
+                J3OperatorAccountEntity op = new() { Id = Guid.NewGuid(), TenantId = tenant };
+                J3RequiredAuditItemEntity reqItem = new()
+                {
+                    Id = Guid.NewGuid(),
+                    CreatedBy = op,
+                    Code = "R" + Guid.NewGuid().ToString("N")[..5],
+                    Title = req.Title
+                };
+                db.RequiredAuditItems.Add(reqItem);
+                await db.SaveChangesAsync(ct);
+                return Created($"/api/audit-catalog/{reqItem.Id}", new { isSuccess = true, data = new { id = reqItem.Id, title = reqItem.Title } });
+            }
+
+            J3NullableAuditItemEntity item = new()
+            {
+                Id = Guid.NewGuid(),
+                CreatedBy = string.Equals(J3AuditFkStartup.CurrentMode, "AUDITSET", StringComparison.Ordinal)
+                    ? new J3OperatorAccountEntity { Id = Guid.NewGuid(), TenantId = tenant }
+                    : null,
+                Code = "N" + Guid.NewGuid().ToString("N")[..5],
+                Title = req.Title
+            };
+            db.NullableAuditItems.Add(item);
+            await db.SaveChangesAsync(ct);
+            return Created($"/api/audit-catalog/{item.Id}", new { isSuccess = true, data = new { id = item.Id, title = item.Title } });
+        }
+
+        [HttpGet]
+        public async Task<IActionResult> ListAsync(CancellationToken ct)
+        {
+            if (string.Equals(J3AuditFkStartup.CurrentMode, "AUDITREQUIRED", StringComparison.Ordinal))
+            {
+                List<J3RequiredAuditItemEntity> reqRows = await db.RequiredAuditItems.AsNoTracking().OrderBy(static x => x.Code).ToListAsync(ct);
+                return Ok(new { isSuccess = true, data = reqRows.Select(static r => new { id = r.Id, code = r.Code, title = r.Title }) });
+            }
+
+            List<J3NullableAuditItemEntity> rows = await db.NullableAuditItems.AsNoTracking().OrderBy(static x => x.Code).ToListAsync(ct);
+            return Ok(new { isSuccess = true, data = rows.Select(static r => new { id = r.Id, code = r.Code, title = r.Title }) });
+        }
+    }
+
+    public sealed class J3AuditFkStartup
+    {
+        public static string CurrentMode { get; set; } = "AUDITNULL";
+
+        public void ConfigureServices(IServiceCollection services)
+        {
+            SqliteConnection conn = new("Data Source=:memory:");
+            conn.Open();
+            services.AddSingleton(conn);
+            services.AddDbContext<J3AuditFkDbContext>(opt => opt.UseSqlite(conn));
+            services.AddAuthentication("NoHyphenJwt")
+                .AddScheme<AuthenticationSchemeOptions, NoHyphenJwtHandler>("NoHyphenJwt", static _ => { });
+            services.AddAuthorization();
+            services.AddControllers()
+                .ConfigureApplicationPartManager(static pm =>
+                {
+                    pm.ApplicationParts.Clear();
+                    pm.FeatureProviders.Add(new SingleControllerFeatureProvider(typeof(J3AuditFkController)));
+                });
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            using (IServiceScope scope = app.ApplicationServices.CreateScope())
+            {
+                J3AuditFkDbContext db = scope.ServiceProvider.GetRequiredService<J3AuditFkDbContext>();
+                db.Database.EnsureCreated();
+            }
+
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseEndpoints(static endpoints => endpoints.MapControllers());
+        }
+    }
+
+    public sealed class J10CustomFieldEntity
+    {
+        public Guid Id { get; set; }
+
+        public string TenantId { get; set; } = string.Empty;
+
+        public string Caption { get; set; } = string.Empty;
+    }
+
+    public sealed class J10CustomFieldDbContext(DbContextOptions<J10CustomFieldDbContext> options) : DbContext(options)
+    {
+        public DbSet<J10CustomFieldEntity> Records => Set<J10CustomFieldEntity>();
+    }
+
+    public sealed class J10UpsertRecordRequest
+    {
+        public string Caption { get; set; } = string.Empty;
+    }
+
+    [ApiController]
+    [Authorize]
+    [Route("api/j10-records")]
+    public sealed class J10CustomFieldController(J10CustomFieldDbContext db) : ControllerBase
+    {
+        [HttpPost]
+        public async Task<IActionResult> CreateAsync([FromBody] J10UpsertRecordRequest req, CancellationToken ct)
+        {
+            J10CustomFieldEntity entity = new()
+            {
+                Id = Guid.NewGuid(),
+                TenantId = User.FindFirstValue("tenant_id") ?? string.Empty,
+                Caption = string.IsNullOrWhiteSpace(req.Caption) ? "DefaultCap" : req.Caption
+            };
+            db.Records.Add(entity);
+            await db.SaveChangesAsync(ct);
+            return Created($"/api/j10-records/{entity.Id}", new { isSuccess = true, data = new { id = entity.Id, caption = entity.Caption } });
+        }
+
+        [HttpPut("{id:guid}")]
+        public async Task<IActionResult> UpdateAsync(Guid id, [FromBody] J10UpsertRecordRequest req, CancellationToken ct)
+        {
+            J10CustomFieldEntity? entity = await db.Records.FirstOrDefaultAsync(x => x.Id == id, ct);
+            if (entity is null)
+            {
+                return NotFound(new { isSuccess = false });
+            }
+
+            if (string.Equals(J10MutationRetryStartup.CurrentMode, "LEAKY_CUSTOM_FIELD", StringComparison.Ordinal))
+            {
+                // Intentionally vulnerable: missing tenant check, updates custom field 'Caption' not in TextMutationFieldNames.
+                entity.Caption = req.Caption;
+                await db.SaveChangesAsync(ct);
+            }
+
+            return Ok(new { isSuccess = true, data = new { id = entity.Id, caption = entity.Caption } });
+        }
+    }
+
+    public sealed class J10MutationRetryStartup
+    {
+        public static string CurrentMode { get; set; } = "LEAKY_CUSTOM_FIELD";
+
+        public void ConfigureServices(IServiceCollection services)
+        {
+            SqliteConnection conn = new("Data Source=:memory:");
+            conn.Open();
+            services.AddSingleton(conn);
+            services.AddDbContext<J10CustomFieldDbContext>(opt => opt.UseSqlite(conn));
+            services.AddAuthentication("NoHyphenJwt")
+                .AddScheme<AuthenticationSchemeOptions, NoHyphenJwtHandler>("NoHyphenJwt", static _ => { });
+            services.AddAuthorization();
+            services.AddControllers()
+                .ConfigureApplicationPartManager(static pm =>
+                {
+                    pm.ApplicationParts.Clear();
+                    pm.FeatureProviders.Add(new SingleControllerFeatureProvider(typeof(J10CustomFieldController)));
+                });
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            using (IServiceScope scope = app.ApplicationServices.CreateScope())
+            {
+                J10CustomFieldDbContext db = scope.ServiceProvider.GetRequiredService<J10CustomFieldDbContext>();
+                db.Database.EnsureCreated();
+            }
+
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseEndpoints(static endpoints => endpoints.MapControllers());
+        }
+    }
 }

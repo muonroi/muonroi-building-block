@@ -6,6 +6,7 @@ using Muonroi.SecurityTesting.Enterprise.License;
 using Muonroi.SecurityTesting.Enterprise.Options;
 using Muonroi.SecurityTesting.Enterprise.Scenarios;
 using Muonroi.SecurityTesting.Mesh;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise;
 
@@ -385,22 +386,11 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         }
     }
 
-    private static readonly HashSet<string> TenantScopePropertyNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "TenantId",
-        "OrganizationId",
-        "SiteId",
-        "CompanyId",
-        "tenant_id",
-        "organization_id",
-        "site_id",
-        "company_id"
-    };
-
     /// <summary>
     /// Inspects host and active mesh peer EF Core models to determine whether the entity type matching
-    /// <paramref name="routeTemplate"/> exists in the EF model and defines no tenant-scoping column
-    /// (<c>TenantId</c>, <c>OrganizationId</c>, <c>SiteId</c>, or <c>CompanyId</c>), indicating a shared global catalog entity.
+    /// <paramref name="routeTemplate"/> exists in the EF model and defines no direct or required non-audit
+    /// structural tenant path via <see cref="CrossTenantOwnershipResolver.EntityHasDirectOrRequiredStructuralTenantPath"/>,
+    /// indicating a shared global catalog entity.
     /// </summary>
     internal static bool IsSharedCatalogEntityWithoutTenantId(
         IServiceProvider hostServices,
@@ -471,6 +461,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
                         continue;
                     }
 
+                    bool isRelational = db.Database.IsRelational();
                     foreach (IEntityType entityType in entityTypes)
                     {
                         int score = ScoreEntityTypeForSharedCatalogRoute(entityType, candidateTokens);
@@ -479,7 +470,9 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
                             continue;
                         }
 
-                        bool hasTenantProp = EntityTypeHasTenantScopeProperty(entityType);
+                        bool hasTenantProp = CrossTenantOwnershipResolver.EntityHasDirectOrRequiredStructuralTenantPath(
+                            entityType,
+                            isRelational);
                         if (score > bestScore || (score == bestScore && hasTenantProp))
                         {
                             bestScore = score;
@@ -591,8 +584,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             MSecurityFinding primary202 = endpointMsec202
                 .OrderByDescending(static f => f.Severity)
                 .First();
-            MSecuritySeverity highestSeverity = endpointMsec202
-                .Concat(endpointMsec103)
+            MSecuritySeverity consolidatedSeverity = endpointMsec202
                 .Max(static f => f.Severity);
 
             string crossTenantSummary = string.Join(
@@ -605,7 +597,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             result.Add(new MSecurityFinding
             {
                 RuleId = MSecurityRuleIds.MSEC202,
-                Severity = highestSeverity,
+                Severity = consolidatedSeverity,
                 OwaspApiCategory = primary202.OwaspApiCategory,
                 OwaspTop10Category = primary202.OwaspTop10Category,
                 CweId = primary202.CweId,
@@ -619,27 +611,6 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         }
 
         return result;
-    }
-
-    private static bool EntityTypeHasTenantScopeProperty(IEntityType entityType)
-    {
-        foreach (IProperty efProp in entityType.GetProperties())
-        {
-            if (TenantScopePropertyNames.Contains(efProp.Name))
-            {
-                return true;
-            }
-        }
-
-        foreach (PropertyInfo clrProp in entityType.ClrType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
-        {
-            if (TenantScopePropertyNames.Contains(clrProp.Name))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private static List<string> ExtractSharedCatalogRouteTokens(string routeTemplate)
