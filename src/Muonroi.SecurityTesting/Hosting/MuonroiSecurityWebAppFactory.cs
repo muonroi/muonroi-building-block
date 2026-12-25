@@ -367,7 +367,10 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             ApplyHostCustomizers(services);
             if (SecurityOptions.AutoVirtualizeExternalDependencies)
             {
-                _ = ExternalDependencyAutoVirtualizer.VirtualizeExternalDependencies(services, _properties);
+                _ = ExternalDependencyAutoVirtualizer.VirtualizeExternalDependencies(
+                    services,
+                    _properties,
+                    SecurityOptions.HostConfigurationOverrides);
             }
 
             ReconfigureDatabaseProviders(services, catalog.DbContextTypes);

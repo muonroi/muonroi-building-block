@@ -685,10 +685,14 @@ internal static class ExternalDependencyAutoVirtualizer
 
     public static int VirtualizeExternalDependencies(
         IServiceCollection services,
-        IDictionary<string, object?> hostProperties)
+        IDictionary<string, object?> hostProperties,
+        IEnumerable<KeyValuePair<string, string?>>? hostConfigurationOverrides = null)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(hostProperties);
+
+        bool hasLiveLoopbackKafka = HasLiveLoopbackConfigOverride(hostConfigurationOverrides, isKafka: true);
+        bool hasLiveLoopbackRedis = HasLiveLoopbackConfigOverride(hostConfigurationOverrides, isKafka: false);
 
         ConcurrentQueue<ExternalProxyCallRecord> callLog = new();
         hostProperties[ExternalProxyCallsPropertyKey] = callLog;
@@ -751,7 +755,8 @@ internal static class ExternalDependencyAutoVirtualizer
             string? implName = desc.ImplementationType?.FullName
                 ?? desc.ImplementationInstance?.GetType().FullName;
 
-            if (!MatchesExternalInterfaceToken(serviceType.FullName) && !MatchesExternalInterfaceToken(implName))
+            if (!MatchesExternalInterfaceToken(serviceType.FullName, hasLiveLoopbackKafka, hasLiveLoopbackRedis)
+                && !MatchesExternalInterfaceToken(implName, hasLiveLoopbackKafka, hasLiveLoopbackRedis))
             {
                 continue;
             }
@@ -775,6 +780,106 @@ internal static class ExternalDependencyAutoVirtualizer
         }
 
         return virtualizedCount;
+    }
+
+    private static bool HasLiveLoopbackConfigOverride(
+        IEnumerable<KeyValuePair<string, string?>>? configOverrides,
+        bool isKafka)
+    {
+        if (configOverrides is null)
+        {
+            return false;
+        }
+
+        bool sawLoopbackHost = false;
+        bool sawPort = false;
+        bool sawDirectLoopbackEndpoint = false;
+
+        foreach (KeyValuePair<string, string?> kvp in configOverrides)
+        {
+            if (string.IsNullOrWhiteSpace(kvp.Key) || string.IsNullOrWhiteSpace(kvp.Value))
+            {
+                continue;
+            }
+
+            string key = kvp.Key;
+            string val = kvp.Value.Trim();
+
+            if (isKafka)
+            {
+                if (key.Contains("Kafka", StringComparison.OrdinalIgnoreCase) &&
+                    (key.EndsWith(":Enable", StringComparison.OrdinalIgnoreCase) ||
+                     key.EndsWith(":Enabled", StringComparison.OrdinalIgnoreCase)) &&
+                    string.Equals(val, "false", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                bool isKafkaKey = key.Contains("BootstrapServers", StringComparison.OrdinalIgnoreCase)
+                    || key.Contains("Kafka", StringComparison.OrdinalIgnoreCase);
+                if (isKafkaKey && IsLoopbackAddressWithPort(val))
+                {
+                    sawDirectLoopbackEndpoint = true;
+                }
+            }
+            else
+            {
+                if (!key.Contains("Redis", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if ((key.EndsWith(":Enable", StringComparison.OrdinalIgnoreCase) ||
+                     key.EndsWith(":Enabled", StringComparison.OrdinalIgnoreCase)) &&
+                    string.Equals(val, "false", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                if (IsLoopbackAddressWithPort(val))
+                {
+                    sawDirectLoopbackEndpoint = true;
+                }
+
+                if (key.EndsWith(":Host", StringComparison.OrdinalIgnoreCase) &&
+                    (string.Equals(val, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(val, "localhost", StringComparison.OrdinalIgnoreCase)))
+                {
+                    sawLoopbackHost = true;
+                }
+                else if (key.EndsWith(":Port", StringComparison.OrdinalIgnoreCase) &&
+                         int.TryParse(val, out int port) &&
+                         port > 0)
+                {
+                    sawPort = true;
+                }
+            }
+        }
+
+        return sawDirectLoopbackEndpoint || (!isKafka && sawLoopbackHost && sawPort);
+    }
+
+    private static bool IsLoopbackAddressWithPort(string value)
+    {
+        foreach (string part in value.Split(',', ';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string normalized = part;
+            int schemeIdx = normalized.IndexOf("://", StringComparison.Ordinal);
+            if (schemeIdx >= 0)
+            {
+                normalized = normalized[(schemeIdx + 3)..];
+            }
+
+            if ((normalized.StartsWith("127.0.0.1:", StringComparison.OrdinalIgnoreCase) ||
+                 normalized.StartsWith("localhost:", StringComparison.OrdinalIgnoreCase)) &&
+                int.TryParse(normalized[(normalized.IndexOf(':') + 1)..].Split('/')[0], out int port) &&
+                port > 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool IsExternalHostedService(string? typeName)
@@ -844,7 +949,10 @@ internal static class ExternalDependencyAutoVirtualizer
             || name.Contains("DbContext", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool MatchesExternalInterfaceToken(string? fullName)
+    private static bool MatchesExternalInterfaceToken(
+        string? fullName,
+        bool hasLiveLoopbackKafka = false,
+        bool hasLiveLoopbackRedis = false)
     {
         if (string.IsNullOrWhiteSpace(fullName))
         {
@@ -853,6 +961,19 @@ internal static class ExternalDependencyAutoVirtualizer
 
         foreach (string token in ExternalInterfaceTokens)
         {
+            if (hasLiveLoopbackKafka &&
+                string.Equals(token, "Kafka", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (hasLiveLoopbackRedis &&
+                (string.Equals(token, "Redis", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(token, "CacheProvider", StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
             if (fullName.Contains(token, StringComparison.OrdinalIgnoreCase))
             {
                 return true;

@@ -113,7 +113,13 @@ internal static class EndpointPayloadSynthesizer
         "publish-",
         "unpublish-",
         "activate-",
-        "deactivate-"
+        "deactivate-",
+        "send-",
+        "notify-",
+        "dispatch-",
+        "trigger-",
+        "setup-",
+        "configure-"
     ];
 
     private static readonly HashSet<string> RouteStandaloneActionSegments = new(StringComparer.OrdinalIgnoreCase)
@@ -168,6 +174,12 @@ internal static class EndpointPayloadSynthesizer
         "revoke",
         "enable",
         "disable",
+        "setup",
+        "send",
+        "notify",
+        "dispatch",
+        "trigger",
+        "configure",
         "create-or-update",
         "add-or-update",
         "bulk-delete",
@@ -321,7 +333,12 @@ internal static class EndpointPayloadSynthesizer
         EnterpriseSecurityAuditOptions options,
         string? targetEntityId = null,
         string? tenantRouteOverride = null,
-        IReadOnlyDictionary<string, string>? parameterOverrides = null)
+        IReadOnlyDictionary<string, string>? parameterOverrides = null,
+        IReadOnlyDictionary<string, string>? disposableTargetEntityIds = null,
+        IReadOnlySet<string>? protectedPersonaIds = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
+        string? effectiveTenantAId = null)
     {
         string template = string.IsNullOrWhiteSpace(endpoint.Transport.RouteTemplate)
             ? "/"
@@ -363,7 +380,11 @@ internal static class EndpointPayloadSynthesizer
                 options,
                 targetEntityId,
                 tenantRouteOverride,
-                parameterOverrides);
+                parameterOverrides,
+                disposableTargetEntityIds,
+                protectedPersonaIds,
+                harvestedFieldValues,
+                discoveredResourceIds);
 
             if (isCatchAll && replacement.Contains('/', StringComparison.Ordinal))
             {
@@ -385,10 +406,17 @@ internal static class EndpointPayloadSynthesizer
 
         List<string> queryPairs = [];
         HashSet<string> emittedQueryNames = new(StringComparer.OrdinalIgnoreCase);
+        DateTimeOffset baseUtc = DateTimeOffset.UtcNow;
 
         foreach (MApiParameterDescriptor param in endpoint.Transport.Parameters)
         {
             if (!string.Equals(param.Source, "Query", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            // Skip complex [FromQuery] wrapper DTO parameters (their scalar properties are expanded individually).
+            if (IsComplexQueryWrapperType(param.TypeName))
             {
                 continue;
             }
@@ -400,15 +428,17 @@ internal static class EndpointPayloadSynthesizer
             }
             else if (!param.IsOptional)
             {
-                string defaultVal = TryResolveTypedResourceId(
-                        param.Name,
-                        endpoint.Transport.RouteTemplate,
-                        options,
-                        disposableTargetEntityIds: null,
-                        protectedPersonaIds: null,
-                        out string seededQueryId)
-                    ? seededQueryId
-                    : SynthesizeScalarString(param.Name, param.TypeName);
+                string defaultVal = ResolveQueryParameterValue(
+                    param.Name,
+                    param.TypeName,
+                    endpoint.Transport.RouteTemplate,
+                    options,
+                    disposableTargetEntityIds,
+                    protectedPersonaIds,
+                    harvestedFieldValues,
+                    discoveredResourceIds,
+                    baseUtc,
+                    effectiveTenantAId);
                 queryPairs.Add($"{Uri.EscapeDataString(param.Name)}={Uri.EscapeDataString(defaultVal)}");
                 emittedQueryNames.Add(param.Name);
             }
@@ -431,6 +461,267 @@ internal static class EndpointPayloadSynthesizer
             : $"{builtPath}?{string.Join("&", queryPairs)}";
     }
 
+    public static bool IsFormEndpoint(MApiSecurityEndpointNode endpoint) =>
+        endpoint.Transport.Parameters.Any(static p => string.Equals(p.Source, "Form", StringComparison.OrdinalIgnoreCase));
+
+    public static MultipartFormDataContent BuildMultipartFormContent(
+        MApiSecurityEndpointNode endpoint,
+        JsonObject? payload)
+    {
+        MultipartFormDataContent form = new();
+        HashSet<string> addedFields = new(StringComparer.OrdinalIgnoreCase);
+
+        if (payload is not null)
+        {
+            foreach (KeyValuePair<string, JsonNode?> kvp in payload)
+            {
+                if (kvp.Value is null)
+                {
+                    continue;
+                }
+
+                if (kvp.Value is JsonArray arr)
+                {
+                    foreach (JsonNode? elem in arr)
+                    {
+                        if (elem is JsonValue elemVal)
+                        {
+                            string text = FormatJsonValueForForm(elemVal);
+                            form.Add(new StringContent(text, Encoding.UTF8), kvp.Key);
+                            addedFields.Add(kvp.Key);
+                        }
+                    }
+
+                    continue;
+                }
+
+                if (kvp.Value is JsonValue scalarVal)
+                {
+                    string text = FormatJsonValueForForm(scalarVal);
+                    form.Add(new StringContent(text, Encoding.UTF8), kvp.Key);
+                    addedFields.Add(kvp.Key);
+                }
+            }
+        }
+
+        Type? bodyType = ResolveClrType(endpoint.Transport.RequestBodyTypeName);
+        if (bodyType is not null)
+        {
+            foreach (PropertyInfo prop in bodyType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (!IsFormFilePropertyType(prop.PropertyType))
+                {
+                    continue;
+                }
+
+                string fieldName = JsonNamingPolicy.CamelCase.ConvertName(prop.Name);
+                if (addedFields.Contains(fieldName) || addedFields.Contains(prop.Name))
+                {
+                    continue;
+                }
+
+                bool looksLikeImage = prop.Name.Contains("image", StringComparison.OrdinalIgnoreCase)
+                    || prop.Name.Contains("thumb", StringComparison.OrdinalIgnoreCase)
+                    || prop.Name.Contains("avatar", StringComparison.OrdinalIgnoreCase)
+                    || prop.Name.Contains("photo", StringComparison.OrdinalIgnoreCase)
+                    || prop.Name.Contains("logo", StringComparison.OrdinalIgnoreCase)
+                    || prop.Name.Contains("banner", StringComparison.OrdinalIgnoreCase)
+                    || prop.Name.Contains("icon", StringComparison.OrdinalIgnoreCase);
+
+                byte[] bytes = looksLikeImage
+                    ? MinimalValidPngBytes
+                    : Encoding.UTF8.GetBytes("muonroi-security-probe-file");
+                string fileName = looksLikeImage ? "probe.png" : "probe.txt";
+                string contentType = looksLikeImage ? "image/png" : "text/plain";
+
+                ByteArrayContent fileContent = new(bytes);
+                fileContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
+                form.Add(fileContent, fieldName, fileName);
+                addedFields.Add(fieldName);
+            }
+        }
+
+        return form;
+    }
+
+    private static readonly byte[] MinimalValidPngBytes =
+    [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+        0x42, 0x60, 0x82
+    ];
+
+    private static bool IsFormFilePropertyType(Type propType)
+    {
+        Type unwrapped = Nullable.GetUnderlyingType(propType) ?? propType;
+        string? fullName = unwrapped.FullName;
+        if (string.Equals(fullName, "Microsoft.AspNetCore.Http.IFormFile", StringComparison.Ordinal) ||
+            string.Equals(fullName, "Microsoft.AspNetCore.Http.IFormFileCollection", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (unwrapped.GetInterfaces().Any(static i =>
+                string.Equals(i.FullName, "Microsoft.AspNetCore.Http.IFormFile", StringComparison.Ordinal) ||
+                string.Equals(i.FullName, "Microsoft.AspNetCore.Http.IFormFileCollection", StringComparison.Ordinal)))
+        {
+            return true;
+        }
+
+        Type? elemType = ResolveEnumerableElementType(unwrapped);
+        return elemType is not null && IsFormFilePropertyType(elemType);
+    }
+
+    private static string FormatJsonValueForForm(JsonValue val)
+    {
+        if (val.TryGetValue(out string? s))
+        {
+            return s;
+        }
+
+        if (val.TryGetValue(out bool b))
+        {
+            return b ? "true" : "false";
+        }
+
+        return val.ToJsonString().Trim('"');
+    }
+
+    internal static bool IsComplexQueryWrapperType(string? typeName)
+    {
+        if (string.IsNullOrWhiteSpace(typeName))
+        {
+            return false;
+        }
+
+        Type? clrType = ResolveClrType(typeName);
+        if (clrType is null)
+        {
+            return false;
+        }
+
+        Type unwrapped = Nullable.GetUnderlyingType(clrType) ?? clrType;
+        if (unwrapped.IsPrimitive ||
+            unwrapped.IsEnum ||
+            unwrapped == typeof(string) ||
+            unwrapped == typeof(decimal) ||
+            unwrapped == typeof(Guid) ||
+            unwrapped == typeof(DateTime) ||
+            unwrapped == typeof(DateTimeOffset) ||
+            unwrapped == typeof(DateOnly) ||
+            unwrapped == typeof(TimeOnly) ||
+            unwrapped == typeof(TimeSpan) ||
+            unwrapped == typeof(Uri))
+        {
+            return false;
+        }
+
+        if (typeof(System.Collections.IEnumerable).IsAssignableFrom(unwrapped))
+        {
+            return false;
+        }
+
+        return unwrapped.IsClass;
+    }
+
+    internal static string ResolveQueryParameterValue(
+        string paramName,
+        string? typeName,
+        string? routeTemplate,
+        EnterpriseSecurityAuditOptions options,
+        IReadOnlyDictionary<string, string>? disposableTargetEntityIds,
+        IReadOnlySet<string>? protectedPersonaIds,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds,
+        DateTimeOffset baseUtc,
+        string? effectiveTenantAId = null)
+    {
+        if (string.Equals(paramName, "tenantId", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(paramName, "tenant", StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(effectiveTenantAId) ? effectiveTenantAId : options.TenantAId;
+        }
+
+        if (paramName.Contains("pageSize", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(paramName, "limit", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(paramName, "take", StringComparison.OrdinalIgnoreCase))
+        {
+            return "20";
+        }
+
+        if (paramName.Contains("page", StringComparison.OrdinalIgnoreCase))
+        {
+            return "1";
+        }
+
+        if (TryResolveTypedResourceId(
+                paramName,
+                routeTemplate,
+                options,
+                disposableTargetEntityIds,
+                protectedPersonaIds,
+                out string seededQueryId,
+                discoveredResourceIds))
+        {
+            return seededQueryId;
+        }
+
+        if (TryResolveHarvestedFieldValue(
+                paramName,
+                routeTemplate,
+                harvestedFieldValues,
+                protectedPersonaIds,
+                out string harvestedVal))
+        {
+            return harvestedVal;
+        }
+
+        if (!string.IsNullOrWhiteSpace(typeName))
+        {
+            if (typeName.Contains("DateTime", StringComparison.OrdinalIgnoreCase))
+            {
+                DateTimeOffset value = ClassifyRangeBound(paramName) == RangeBoundKind.End
+                    ? baseUtc.AddDays(7)
+                    : baseUtc.AddDays(-7);
+                return value.ToString("O", CultureInfo.InvariantCulture);
+            }
+
+            if (typeName.Contains("DateOnly", StringComparison.OrdinalIgnoreCase))
+            {
+                DateTimeOffset value = ClassifyRangeBound(paramName) == RangeBoundKind.End
+                    ? baseUtc.AddDays(7)
+                    : baseUtc.AddDays(-7);
+                return DateOnly.FromDateTime(value.UtcDateTime).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            }
+
+            if ((typeName.Contains("Int64", StringComparison.OrdinalIgnoreCase) ||
+                 typeName.Contains("long", StringComparison.OrdinalIgnoreCase)) &&
+                ClassifyRangeBound(paramName) != RangeBoundKind.None)
+            {
+                bool looksLikeEpochMs = paramName.EndsWith("Ms", StringComparison.OrdinalIgnoreCase)
+                    || paramName.Contains("Epoch", StringComparison.OrdinalIgnoreCase)
+                    || paramName.Contains("Timestamp", StringComparison.OrdinalIgnoreCase);
+                if (looksLikeEpochMs)
+                {
+                    DateTimeOffset boundTime = ClassifyRangeBound(paramName) == RangeBoundKind.End
+                        ? baseUtc.AddDays(365)
+                        : baseUtc.AddDays(-365);
+                    return boundTime.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture);
+                }
+
+                return ClassifyRangeBound(paramName) == RangeBoundKind.End ? "2000" : "1000";
+            }
+        }
+
+        return SynthesizeScalarString(paramName, typeName);
+    }
+
     public static bool MethodSupportsBody(string httpMethod) =>
         string.Equals(httpMethod, "POST", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(httpMethod, "PUT", StringComparison.OrdinalIgnoreCase) ||
@@ -442,7 +733,11 @@ internal static class EndpointPayloadSynthesizer
         SensitiveLeakLogSpy leakSpy,
         IReadOnlyDictionary<string, JsonNode?>? propertyOverrides = null,
         IReadOnlyDictionary<string, string>? disposableTargetEntityIds = null,
-        IReadOnlySet<string>? protectedPersonaIds = null)
+        IReadOnlySet<string>? protectedPersonaIds = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
+        IMLog? logger = null,
+        string? effectiveTenantAId = null)
     {
         if (!MethodSupportsBody(endpoint.Transport.HttpMethod))
         {
@@ -453,15 +748,38 @@ internal static class EndpointPayloadSynthesizer
         if (bodyType is null &&
             endpoint.ValidationAndStorage.FieldConstraints.Count == 0 &&
             propertyOverrides is null &&
-            !endpoint.Transport.Parameters.Any(static p => string.Equals(p.Source, "Body", StringComparison.OrdinalIgnoreCase)))
+            !endpoint.Transport.Parameters.Any(static p =>
+                string.Equals(p.Source, "Body", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(p.Source, "Form", StringComparison.OrdinalIgnoreCase)))
         {
             return new JsonObject();
         }
 
         HashSet<string> sensitiveNames = CollectSensitivePropertyNames(endpoint, bodyType);
         JsonObject root = bodyType is not null
-            ? BuildJsonObjectForType(bodyType, endpoint, options, leakSpy, sensitiveNames, depth: 0, disposableTargetEntityIds, protectedPersonaIds)
-            : BuildJsonObjectFromMetadata(endpoint, options, leakSpy, sensitiveNames, disposableTargetEntityIds, protectedPersonaIds);
+            ? BuildJsonObjectForType(
+                bodyType,
+                endpoint,
+                options,
+                leakSpy,
+                sensitiveNames,
+                depth: 0,
+                disposableTargetEntityIds,
+                protectedPersonaIds,
+                harvestedFieldValues,
+                discoveredResourceIds,
+                logger,
+                effectiveTenantAId)
+            : BuildJsonObjectFromMetadata(
+                endpoint,
+                options,
+                leakSpy,
+                sensitiveNames,
+                disposableTargetEntityIds,
+                protectedPersonaIds,
+                harvestedFieldValues,
+                discoveredResourceIds,
+                effectiveTenantAId);
 
         if (propertyOverrides is not null)
         {
@@ -908,7 +1226,11 @@ internal static class EndpointPayloadSynthesizer
         HashSet<string> sensitiveNames,
         int depth,
         IReadOnlyDictionary<string, string>? disposableTargetEntityIds,
-        IReadOnlySet<string>? protectedPersonaIds)
+        IReadOnlySet<string>? protectedPersonaIds,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
+        IMLog? logger = null,
+        string? effectiveTenantAId = null)
     {
         JsonObject obj = new();
         if (depth > 2)
@@ -916,6 +1238,7 @@ internal static class EndpointPayloadSynthesizer
             return obj;
         }
 
+        object? defaultInstance = TryCreateDefaultDtoInstance(type, logger);
         DateTimeOffset baseUtc = DateTimeOffset.UtcNow;
         Dictionary<string, MFieldConstraintDescriptor> constraintsByJsonName = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, Type> propTypesByJsonName = new(StringComparer.OrdinalIgnoreCase);
@@ -923,6 +1246,16 @@ internal static class EndpointPayloadSynthesizer
         foreach (PropertyInfo prop in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
         {
             if (!prop.CanRead || prop.GetIndexParameters().Length > 0)
+            {
+                continue;
+            }
+
+            if (prop.GetCustomAttribute<System.Text.Json.Serialization.JsonIgnoreAttribute>(inherit: true) is not null)
+            {
+                continue;
+            }
+
+            if (IsFormFilePropertyType(prop.PropertyType))
             {
                 continue;
             }
@@ -937,8 +1270,9 @@ internal static class EndpointPayloadSynthesizer
                 continue;
             }
 
-            // Skip Id/EntityId on POST so database identity / server generation runs cleanly.
-            if (string.Equals(endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) &&
+            // Skip top-level Id/EntityId on POST so database identity / server generation runs cleanly.
+            if (depth == 0 &&
+                string.Equals(endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) &&
                 (string.Equals(prop.Name, "Id", StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(prop.Name, "EntityId", StringComparison.OrdinalIgnoreCase)))
             {
@@ -963,6 +1297,7 @@ internal static class EndpointPayloadSynthesizer
                 continue;
             }
 
+            object? dtoDefaultVal = TryReadDefaultPropertyValue(defaultInstance, prop, logger);
             JsonNode? synthesized = SynthesizePropertyNode(
                 prop.Name,
                 prop.PropertyType,
@@ -974,7 +1309,12 @@ internal static class EndpointPayloadSynthesizer
                 depth,
                 baseUtc,
                 disposableTargetEntityIds,
-                protectedPersonaIds);
+                protectedPersonaIds,
+                harvestedFieldValues,
+                discoveredResourceIds,
+                dtoDefaultVal,
+                logger,
+                effectiveTenantAId);
             if (synthesized is not null)
             {
                 obj[jsonName] = synthesized;
@@ -985,13 +1325,64 @@ internal static class EndpointPayloadSynthesizer
         return obj;
     }
 
+    private static object? TryCreateDefaultDtoInstance(Type type, IMLog? logger)
+    {
+        if (type.IsAbstract || type.IsInterface || type.ContainsGenericParameters)
+        {
+            return null;
+        }
+
+        if (type.GetConstructor(BindingFlags.Public | BindingFlags.Instance, binder: null, Type.EmptyTypes, modifiers: null) is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return Activator.CreateInstance(type);
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[EndpointPayloadSynthesizer] Could not instantiate default DTO '{DtoType}': {Message}",
+                type.Name,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private static object? TryReadDefaultPropertyValue(object? defaultInstance, PropertyInfo prop, IMLog? logger)
+    {
+        if (defaultInstance is null || !prop.CanRead)
+        {
+            return null;
+        }
+
+        try
+        {
+            return prop.GetValue(defaultInstance);
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[EndpointPayloadSynthesizer] Could not read default value of '{TypeName}.{PropName}': {Message}",
+                defaultInstance.GetType().Name,
+                prop.Name,
+                ex.Message);
+            return null;
+        }
+    }
+
     private static JsonObject BuildJsonObjectFromMetadata(
         MApiSecurityEndpointNode endpoint,
         EnterpriseSecurityAuditOptions options,
         SensitiveLeakLogSpy leakSpy,
         HashSet<string> sensitiveNames,
         IReadOnlyDictionary<string, string>? disposableTargetEntityIds,
-        IReadOnlySet<string>? protectedPersonaIds)
+        IReadOnlySet<string>? protectedPersonaIds,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
+        string? effectiveTenantAId = null)
     {
         JsonObject obj = new();
         DateTimeOffset baseUtc = DateTimeOffset.UtcNow;
@@ -1021,7 +1412,10 @@ internal static class EndpointPayloadSynthesizer
                 options,
                 baseUtc,
                 disposableTargetEntityIds,
-                protectedPersonaIds);
+                protectedPersonaIds,
+                harvestedFieldValues,
+                discoveredResourceIds,
+                effectiveTenantAId);
         }
 
         ReconcileRangePairs(obj, constraintsByJsonName, propTypesByJsonName: null);
@@ -1039,15 +1433,29 @@ internal static class EndpointPayloadSynthesizer
         int depth,
         DateTimeOffset baseUtc,
         IReadOnlyDictionary<string, string>? disposableTargetEntityIds,
-        IReadOnlySet<string>? protectedPersonaIds)
+        IReadOnlySet<string>? protectedPersonaIds,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
+        object? dtoDefaultVal = null,
+        IMLog? logger = null,
+        string? effectiveTenantAId = null)
     {
         Type propType = Nullable.GetUnderlyingType(rawType) ?? rawType;
 
         if (propType == typeof(string))
         {
-            if (string.Equals(propName, "TenantId", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(propName, "TenantId", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(propName, "TargetTenantId", StringComparison.OrdinalIgnoreCase))
             {
-                return options.TenantAId;
+                return !string.IsNullOrWhiteSpace(effectiveTenantAId) ? effectiveTenantAId : options.TenantAId;
+            }
+
+            if (dtoDefaultVal is string nonEmptyDefault &&
+                !string.IsNullOrWhiteSpace(nonEmptyDefault) &&
+                !IsEntityIdStringPropertyName(propName) &&
+                !LooksLikePasswordField(propName))
+            {
+                return nonEmptyDefault;
             }
 
             return SynthesizeStringValue(
@@ -1056,24 +1464,32 @@ internal static class EndpointPayloadSynthesizer
                 disposableTargetEntityIds,
                 protectedPersonaIds,
                 endpoint.Transport.RouteTemplate,
-                options);
+                options,
+                harvestedFieldValues,
+                discoveredResourceIds,
+                endpoint.Transport.HttpMethod,
+                depth);
         }
 
         if (propType == typeof(bool))
         {
-            return false;
+            return dtoDefaultVal is bool defaultBool ? defaultBool : false;
         }
 
         if (propType == typeof(int) || propType == typeof(long) || propType == typeof(short) || propType == typeof(byte))
         {
-            decimal defaultValue = ResolveDefaultNumericValue(propName, isByte: propType == typeof(byte));
+            decimal defaultValue = TryReadNonZeroNumericDefault(dtoDefaultVal, out decimal dtoNum)
+                ? dtoNum
+                : ResolveDefaultNumericValue(propName, isByte: propType == typeof(byte));
             decimal computed = ClampToClrNumericRange(ComputeValidDecimal(constraint, defaultValue), propType);
             return (long)computed;
         }
 
         if (propType == typeof(decimal) || propType == typeof(double) || propType == typeof(float))
         {
-            decimal defaultValue = ResolveDefaultNumericValue(propName, isByte: false);
+            decimal defaultValue = TryReadNonZeroNumericDefault(dtoDefaultVal, out decimal dtoNum)
+                ? dtoNum
+                : ResolveDefaultNumericValue(propName, isByte: false);
             decimal dec = ComputeValidDecimal(constraint, defaultValue);
             return dec;
         }
@@ -1094,7 +1510,8 @@ internal static class EndpointPayloadSynthesizer
                         options,
                         disposableTargetEntityIds,
                         protectedPersonaIds,
-                        out string typedId) &&
+                        out string typedId,
+                        discoveredResourceIds) &&
                     Guid.TryParse(typedId, out Guid typedGuid) &&
                     typedGuid != Guid.Empty)
                 {
@@ -1139,8 +1556,18 @@ internal static class EndpointPayloadSynthesizer
 
         if (propType.IsEnum)
         {
+            if (dtoDefaultVal is not null && Enum.IsDefined(propType, dtoDefaultVal))
+            {
+                return Convert.ToInt32(dtoDefaultVal, CultureInfo.InvariantCulture);
+            }
+
             Array values = Enum.GetValues(propType);
             return values.Length > 0 ? Convert.ToInt32(values.GetValue(0), CultureInfo.InvariantCulture) : 0;
+        }
+
+        if (IsDictionaryType(propType))
+        {
+            return new JsonObject();
         }
 
         if (typeof(System.Collections.IEnumerable).IsAssignableFrom(propType) && propType != typeof(string))
@@ -1148,18 +1575,96 @@ internal static class EndpointPayloadSynthesizer
             return SynthesizeCollectionNode(
                 propName,
                 propType,
-                endpoint.Transport.RouteTemplate,
+                constraint,
+                endpoint,
                 options,
+                leakSpy,
+                sensitiveNames,
+                depth,
                 disposableTargetEntityIds,
-                protectedPersonaIds);
+                protectedPersonaIds,
+                harvestedFieldValues,
+                discoveredResourceIds,
+                logger,
+                effectiveTenantAId);
         }
 
         if (propType.IsClass && propType != typeof(object))
         {
-            return BuildJsonObjectForType(propType, endpoint, options, leakSpy, sensitiveNames, depth + 1, disposableTargetEntityIds, protectedPersonaIds);
+            return BuildJsonObjectForType(
+                propType,
+                endpoint,
+                options,
+                leakSpy,
+                sensitiveNames,
+                depth + 1,
+                disposableTargetEntityIds,
+                protectedPersonaIds,
+                harvestedFieldValues,
+                discoveredResourceIds,
+                logger,
+                effectiveTenantAId);
         }
 
         return null;
+    }
+
+    private static bool TryReadNonZeroNumericDefault(object? rawDefault, out decimal result)
+    {
+        result = 0m;
+        if (rawDefault is null)
+        {
+            return false;
+        }
+
+        switch (rawDefault)
+        {
+            case byte b when b > 0:
+                result = b;
+                return true;
+            case short s when s > 0:
+                result = s;
+                return true;
+            case int i when i > 0:
+                result = i;
+                return true;
+            case long l when l > 0:
+                result = l;
+                return true;
+            case decimal d when d > 0m:
+                result = d;
+                return true;
+            case double dbl when dbl > 0d && !double.IsNaN(dbl) && !double.IsInfinity(dbl):
+                result = (decimal)dbl;
+                return true;
+            case float flt when flt > 0f && !float.IsNaN(flt) && !float.IsInfinity(flt):
+                result = (decimal)flt;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsDictionaryType(Type type)
+    {
+        if (typeof(System.Collections.IDictionary).IsAssignableFrom(type))
+        {
+            return true;
+        }
+
+        if (type.IsGenericType)
+        {
+            Type def = type.GetGenericTypeDefinition();
+            if (def == typeof(IDictionary<,>) || def == typeof(IReadOnlyDictionary<,>) || def == typeof(Dictionary<,>))
+            {
+                return true;
+            }
+        }
+
+        return type.GetInterfaces().Any(static iface =>
+            iface.IsGenericType &&
+            (iface.GetGenericTypeDefinition() == typeof(IDictionary<,>) ||
+             iface.GetGenericTypeDefinition() == typeof(IReadOnlyDictionary<,>)));
     }
 
     private static JsonNode SynthesizeConstrainedStringOrNumber(
@@ -1169,7 +1674,10 @@ internal static class EndpointPayloadSynthesizer
         EnterpriseSecurityAuditOptions options,
         DateTimeOffset baseUtc,
         IReadOnlyDictionary<string, string>? disposableTargetEntityIds,
-        IReadOnlySet<string>? protectedPersonaIds)
+        IReadOnlySet<string>? protectedPersonaIds,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
+        string? effectiveTenantAId = null)
     {
         if (constraint.TypeName.Contains("Int", StringComparison.OrdinalIgnoreCase) ||
             constraint.TypeName.Contains("Decimal", StringComparison.OrdinalIgnoreCase) ||
@@ -1203,9 +1711,10 @@ internal static class EndpointPayloadSynthesizer
             return false;
         }
 
-        if (string.Equals(propName, "TenantId", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(propName, "TenantId", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(propName, "TargetTenantId", StringComparison.OrdinalIgnoreCase))
         {
-            return options.TenantAId;
+            return !string.IsNullOrWhiteSpace(effectiveTenantAId) ? effectiveTenantAId : options.TenantAId;
         }
 
         return SynthesizeStringValue(
@@ -1214,68 +1723,205 @@ internal static class EndpointPayloadSynthesizer
             disposableTargetEntityIds,
             protectedPersonaIds,
             endpoint.Transport.RouteTemplate,
-            options);
+            options,
+            harvestedFieldValues,
+            discoveredResourceIds,
+            endpoint.Transport.HttpMethod,
+            depth: 0);
     }
 
     private static JsonArray SynthesizeCollectionNode(
         string propName,
         Type collectionType,
-        string? routeTemplate,
+        MFieldConstraintDescriptor? constraint,
+        MApiSecurityEndpointNode endpoint,
         EnterpriseSecurityAuditOptions options,
+        SensitiveLeakLogSpy leakSpy,
+        HashSet<string> sensitiveNames,
+        int depth,
         IReadOnlyDictionary<string, string>? disposableTargetEntityIds,
-        IReadOnlySet<string>? protectedPersonaIds)
+        IReadOnlySet<string>? protectedPersonaIds,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds,
+        IMLog? logger,
+        string? effectiveTenantAId = null)
     {
         JsonArray arr = [];
-        if (!IsEntityIdCollectionPropertyName(propName))
-        {
-            return arr;
-        }
-
         Type? elemType = ResolveEnumerableElementType(collectionType);
         Type? unwrappedElem = elemType is not null ? (Nullable.GetUnderlyingType(elemType) ?? elemType) : null;
-        if (unwrappedElem is null ||
-            (unwrappedElem != typeof(string) &&
-             unwrappedElem != typeof(Guid) &&
-             unwrappedElem != typeof(int) &&
-             unwrappedElem != typeof(long)))
+        if (unwrappedElem is null)
         {
             return arr;
         }
 
-        if (!TryResolveTypedResourceIds(
+        // Case 1: Complex DTO collection (e.g., List<ConfigItemDto> Configs, IReadOnlyList<ApprovalItem> Items)
+        // — synthesize 1 hydrated element so NotEmpty collection validators pass generically.
+        if (unwrappedElem.IsClass &&
+            unwrappedElem != typeof(string) &&
+            unwrappedElem != typeof(object) &&
+            !IsFormFilePropertyType(unwrappedElem) &&
+            !IsDictionaryType(unwrappedElem) &&
+            !typeof(System.Collections.IEnumerable).IsAssignableFrom(unwrappedElem))
+        {
+            if (depth <= 2)
+            {
+                JsonObject childItem = BuildJsonObjectForType(
+                    unwrappedElem,
+                    endpoint,
+                    options,
+                    leakSpy,
+                    sensitiveNames,
+                    depth + 1,
+                    disposableTargetEntityIds,
+                    protectedPersonaIds,
+                    harvestedFieldValues,
+                    discoveredResourceIds,
+                    logger,
+                    effectiveTenantAId);
+                if (childItem.Count > 0)
+                {
+                    arr.Add(childItem);
+                }
+            }
+
+            return arr;
+        }
+
+        if (unwrappedElem != typeof(string) &&
+            unwrappedElem != typeof(Guid) &&
+            unwrappedElem != typeof(int) &&
+            unwrappedElem != typeof(long))
+        {
+            return arr;
+        }
+
+        // Skip removal/exclusion ID lists during baseline synthesis so we don't accidentally detach roles/users.
+        if (propName.StartsWith("remove", StringComparison.OrdinalIgnoreCase) ||
+            propName.StartsWith("unassign", StringComparison.OrdinalIgnoreCase) ||
+            propName.StartsWith("revoke", StringComparison.OrdinalIgnoreCase) ||
+            propName.StartsWith("exclude", StringComparison.OrdinalIgnoreCase))
+        {
+            return arr;
+        }
+
+        // Case 2: Entity-ID or resource-reference collection (e.g., ids, featureIds, selectedVisitIds, assignRoles, features).
+        bool looksLikeIdOrResourceCollection =
+            IsEntityIdCollectionPropertyName(propName) ||
+            unwrappedElem == typeof(Guid) ||
+            LooksLikeResourceReferenceCollectionPropertyName(propName);
+
+        if (looksLikeIdOrResourceCollection &&
+            TryResolveTypedResourceIds(
                 propName,
-                routeTemplate,
+                endpoint.Transport.RouteTemplate,
                 options,
                 disposableTargetEntityIds,
                 protectedPersonaIds,
-                out IReadOnlyList<string> ids))
+                out IReadOnlyList<string> ids,
+                discoveredResourceIds))
         {
+            foreach (string id in ids.Take(2))
+            {
+                if (unwrappedElem == typeof(Guid))
+                {
+                    if (Guid.TryParse(id, out Guid parsedGuid) && parsedGuid != Guid.Empty)
+                    {
+                        arr.Add(JsonValue.Create(parsedGuid.ToString()));
+                    }
+                }
+                else if (unwrappedElem == typeof(int) || unwrappedElem == typeof(long))
+                {
+                    if (long.TryParse(id, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedNum) && parsedNum > 0)
+                    {
+                        arr.Add(JsonValue.Create(parsedNum));
+                    }
+                }
+                else
+                {
+                    arr.Add(JsonValue.Create(id));
+                }
+            }
+
+            if (arr.Count > 0)
+            {
+                return arr;
+            }
+        }
+
+        // Case 3: Scalar value collection (e.g., keys, codes, usernames) — hydrate from GET/DB harvested values.
+        if (unwrappedElem == typeof(string) &&
+            TryResolveHarvestedFieldValue(
+                propName,
+                endpoint.Transport.RouteTemplate,
+                harvestedFieldValues,
+                protectedPersonaIds,
+                out string harvestedElem))
+        {
+            arr.Add(JsonValue.Create(harvestedElem));
             return arr;
         }
 
-        foreach (string id in ids)
+        // Case 4: Required non-empty scalar collection fallback.
+        if (constraint is not null && (constraint.IsNotEmpty || constraint.IsNotNull))
         {
             if (unwrappedElem == typeof(Guid))
             {
-                if (Guid.TryParse(id, out Guid parsedGuid) && parsedGuid != Guid.Empty)
-                {
-                    arr.Add(JsonValue.Create(parsedGuid.ToString()));
-                }
+                arr.Add(JsonValue.Create(DefaultDisposableEntityGuid));
             }
             else if (unwrappedElem == typeof(int) || unwrappedElem == typeof(long))
             {
-                if (long.TryParse(id, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedNum) && parsedNum > 0)
-                {
-                    arr.Add(JsonValue.Create(parsedNum));
-                }
+                arr.Add(JsonValue.Create(1L));
             }
             else
             {
-                arr.Add(JsonValue.Create(id));
+                arr.Add(JsonValue.Create(SynthesizeStringValue(
+                    SingularizeResourceWord(propName),
+                    constraint: null,
+                    disposableTargetEntityIds,
+                    protectedPersonaIds,
+                    endpoint.Transport.RouteTemplate,
+                    options,
+                    harvestedFieldValues,
+                    discoveredResourceIds,
+                    endpoint.Transport.HttpMethod,
+                    depth + 1)));
             }
         }
 
         return arr;
+    }
+
+    private static bool LooksLikeResourceReferenceCollectionPropertyName(string propName)
+    {
+        if (string.IsNullOrWhiteSpace(propName))
+        {
+            return false;
+        }
+
+        string trimmed = propName.Trim();
+        if (ExcludedEntityIdCollectionPropertyNames.Contains(trimmed) ||
+            ExcludedEntityIdStringPropertyNames.Contains(trimmed))
+        {
+            return false;
+        }
+
+        List<string> tokens = SplitIdentifierTokens(trimmed);
+        if (tokens.Count == 0)
+        {
+            return false;
+        }
+
+        string last = SingularizeResourceWord(tokens[^1]);
+        return string.Equals(last, "role", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(last, "feature", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(last, "permission", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(last, "module", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(last, "visit", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(last, "user", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(last, "member", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(last, "customer", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(last, "berth", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(last, "terminal", StringComparison.OrdinalIgnoreCase);
     }
 
     private static Type? ResolveEnumerableElementType(Type collectionType)
@@ -1505,6 +2151,26 @@ internal static class EndpointPayloadSynthesizer
         return false;
     }
 
+    private static readonly HashSet<string> NonDomainRelationPrefixes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "target",
+        "new",
+        "dest",
+        "destination",
+        "source",
+        "parent",
+        "next",
+        "prev",
+        "previous",
+        "current",
+        "primary",
+        "secondary",
+        "assigned",
+        "selected",
+        "default",
+        "original"
+    };
+
     internal static IReadOnlyList<string> ResolveResourceFamilyCandidates(
         string? fieldOrParamName,
         string? routeTemplate)
@@ -1548,7 +2214,21 @@ internal static class EndpointPayloadSynthesizer
             return results;
         }
 
-        // Compound field stem already specifies qualifier (e.g. "adminRoleId" -> "admin-role").
+        // Strip directional/relational modifier prefixes (e.g. "target-module" -> "module", "new-role" -> "role")
+        // while keeping the literal compound name first so route-qualified families ("eport-module") can still resolve.
+        int firstDashIdx = fieldStem.IndexOf('-');
+        if (firstDashIdx > 0 && firstDashIdx + 1 < fieldStem.Length)
+        {
+            string leadingPrefix = fieldStem[..firstDashIdx];
+            string remainder = fieldStem[(firstDashIdx + 1)..];
+            if (NonDomainRelationPrefixes.Contains(leadingPrefix) && !string.IsNullOrWhiteSpace(remainder))
+            {
+                AddCandidate(fieldStem);
+                fieldStem = remainder;
+            }
+        }
+
+        // Compound field stem already specifies domain qualifier (e.g. "adminRoleId" -> "admin-role").
         if (fieldStem.Contains('-', StringComparison.Ordinal))
         {
             AddCandidate(fieldStem);
@@ -1783,7 +2463,8 @@ internal static class EndpointPayloadSynthesizer
         EnterpriseSecurityAuditOptions? options,
         IReadOnlyDictionary<string, string>? disposableTargetEntityIds,
         IReadOnlySet<string>? protectedPersonaIds,
-        out string resolvedId)
+        out string resolvedId,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null)
     {
         if (TryResolveTypedResourceIds(
                 propOrParamName,
@@ -1791,7 +2472,8 @@ internal static class EndpointPayloadSynthesizer
                 options,
                 disposableTargetEntityIds,
                 protectedPersonaIds,
-                out IReadOnlyList<string> ids) &&
+                out IReadOnlyList<string> ids,
+                discoveredResourceIds) &&
             ids.Count > 0)
         {
             resolvedId = ids[0];
@@ -1808,52 +2490,42 @@ internal static class EndpointPayloadSynthesizer
         EnterpriseSecurityAuditOptions? options,
         IReadOnlyDictionary<string, string>? disposableTargetEntityIds,
         IReadOnlySet<string>? protectedPersonaIds,
-        out IReadOnlyList<string> resolvedIds)
+        out IReadOnlyList<string> resolvedIds,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null)
     {
         IReadOnlyList<string> familyCandidates = ResolveResourceFamilyCandidates(propOrParamName, routeTemplate);
 
-        // Priority 1: EnterpriseSecurityAuditOptions.SeededResourceIds (strict compound-before-broad family order).
-        if (options is not null && options.SeededResourceIds.Count > 0)
+        // Priority 1a: Exact family match in EnterpriseSecurityAuditOptions.SeededResourceIds.
+        // Append any additional non-duplicate exact-matched DB/GET discoveredResourceIds after the explicit seed IDs
+        // so Attempt 0 preserves explicit precedence while retry rotation can traverse other live entities of the same family.
+        if (options is not null && options.SeededResourceIds.Count > 0 &&
+            TryMatchResourceIdDictionary(options.SeededResourceIds, familyCandidates, protectedPersonaIds, allowCompatibleFallback: false, out IReadOnlyList<string> explicitIds))
         {
-            foreach (string family in familyCandidates)
+            if (discoveredResourceIds is not null && discoveredResourceIds.Count > 0 &&
+                TryMatchResourceIdDictionary(discoveredResourceIds, familyCandidates, protectedPersonaIds, allowCompatibleFallback: false, out IReadOnlyList<string> extraDiscovered))
             {
-                string? targetCompact = NormalizeCompactResourceKey(family);
-                if (string.IsNullOrWhiteSpace(targetCompact))
+                List<string> merged = [.. explicitIds];
+                foreach (string discoveredId in extraDiscovered)
                 {
-                    continue;
-                }
-
-                List<string> matched = [];
-                foreach (KeyValuePair<string, IReadOnlyList<string>> entry in options.SeededResourceIds)
-                {
-                    if (entry.Value is null || entry.Value.Count == 0)
+                    if (!merged.Contains(discoveredId, StringComparer.OrdinalIgnoreCase))
                     {
-                        continue;
-                    }
-
-                    string? entryCompact = NormalizeSeededDictionaryKeyToCompactFamily(entry.Key);
-                    if (!string.Equals(entryCompact, targetCompact, StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-
-                    foreach (string rawVal in entry.Value)
-                    {
-                        string candidate = rawVal?.Trim() ?? string.Empty;
-                        if (IsValidResolvedResourceId(candidate, protectedPersonaIds) &&
-                            !matched.Contains(candidate, StringComparer.OrdinalIgnoreCase))
-                        {
-                            matched.Add(candidate);
-                        }
+                        merged.Add(discoveredId);
                     }
                 }
 
-                if (matched.Count > 0)
-                {
-                    resolvedIds = matched;
-                    return true;
-                }
+                resolvedIds = merged;
+                return true;
             }
+
+            resolvedIds = explicitIds;
+            return true;
+        }
+
+        // Priority 1b: Exact family match in runtime DB/GET discoveredResourceIds.
+        if (discoveredResourceIds is not null && discoveredResourceIds.Count > 0 &&
+            TryMatchResourceIdDictionary(discoveredResourceIds, familyCandidates, protectedPersonaIds, allowCompatibleFallback: false, out resolvedIds))
+        {
+            return true;
         }
 
         // Priority 2: Typed disposable/seeded target entity IDs (NEVER wildcards "*" or cross-family "id" fallback).
@@ -1868,7 +2540,191 @@ internal static class EndpointPayloadSynthesizer
             return true;
         }
 
+        // Priority 3a: Compatible family match (e.g. broad stem "visit" -> "vessel-visit", "role" -> "eport-role", "feature" -> "admin-feature")
+        // in SeededResourceIds, then discoveredResourceIds. Differently qualified families ("admin-role" vs "eport-role") NEVER match.
+        if (options is not null && options.SeededResourceIds.Count > 0 &&
+            TryMatchResourceIdDictionary(options.SeededResourceIds, familyCandidates, protectedPersonaIds, allowCompatibleFallback: true, out resolvedIds))
+        {
+            return true;
+        }
+
+        if (discoveredResourceIds is not null && discoveredResourceIds.Count > 0 &&
+            TryMatchResourceIdDictionary(discoveredResourceIds, familyCandidates, protectedPersonaIds, allowCompatibleFallback: true, out resolvedIds))
+        {
+            return true;
+        }
+
         resolvedIds = [];
+        return false;
+    }
+
+    private static bool TryMatchResourceIdDictionary(
+        IReadOnlyDictionary<string, IReadOnlyList<string>> source,
+        IReadOnlyList<string> familyCandidates,
+        IReadOnlySet<string>? protectedPersonaIds,
+        bool allowCompatibleFallback,
+        out IReadOnlyList<string> resolvedIds)
+    {
+        // When a candidate specifies a domain-qualified compound family (e.g. "eport-module"),
+        // never let a compatible fallback steal a differently qualified family (e.g. "admin-module")
+        // via the unqualified broad stem ("module"). Ignore purely relational prefixes like "target-module".
+        string? primaryQualifiedFamily = null;
+        foreach (string candidate in familyCandidates)
+        {
+            int dashIdx = candidate.IndexOf('-');
+            if (dashIdx > 0 && !NonDomainRelationPrefixes.Contains(candidate[..dashIdx]))
+            {
+                primaryQualifiedFamily = candidate;
+                break;
+            }
+        }
+
+        foreach (string family in familyCandidates)
+        {
+            string? targetCompact = NormalizeCompactResourceKey(family);
+            if (string.IsNullOrWhiteSpace(targetCompact))
+            {
+                continue;
+            }
+
+            List<string> matched = [];
+            foreach (KeyValuePair<string, IReadOnlyList<string>> entry in source)
+            {
+                if (entry.Value is null || entry.Value.Count == 0)
+                {
+                    continue;
+                }
+
+                string? entryCompact = NormalizeSeededDictionaryKeyToCompactFamily(entry.Key);
+                if (string.IsNullOrWhiteSpace(entryCompact))
+                {
+                    continue;
+                }
+
+                bool isMatch = string.Equals(entryCompact, targetCompact, StringComparison.OrdinalIgnoreCase);
+                if (!isMatch && allowCompatibleFallback)
+                {
+                    string? entryFamily = NormalizeResourceFamilyKey(entry.Key);
+                    string compatibilityTarget = primaryQualifiedFamily ?? family;
+                    isMatch = AreResourceFamiliesCompatible(entryFamily, compatibilityTarget);
+                }
+
+                if (!isMatch)
+                {
+                    continue;
+                }
+
+                foreach (string rawVal in entry.Value)
+                {
+                    string candidate = rawVal?.Trim() ?? string.Empty;
+                    if (IsValidResolvedResourceId(candidate, protectedPersonaIds) &&
+                        !matched.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+                    {
+                        matched.Add(candidate);
+                    }
+                }
+            }
+
+            if (matched.Count > 0)
+            {
+                resolvedIds = matched;
+                return true;
+            }
+        }
+
+        resolvedIds = [];
+        return false;
+    }
+
+    internal static bool TryResolveHarvestedFieldValue(
+        string propOrParamName,
+        string? routeTemplate,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues,
+        IReadOnlySet<string>? protectedPersonaIds,
+        out string resolvedValue,
+        int candidateIndex = 0)
+    {
+        resolvedValue = string.Empty;
+        if (harvestedFieldValues is null || harvestedFieldValues.Count == 0 || string.IsNullOrWhiteSpace(propOrParamName))
+        {
+            return false;
+        }
+
+        string trimmed = propOrParamName.Trim();
+        string singular = SingularizeResourceWord(trimmed);
+        string? endpointFamily = InferEndpointResourceFamily(routeTemplate);
+
+        List<string> lookupKeys = [];
+        if (!string.IsNullOrWhiteSpace(endpointFamily))
+        {
+            lookupKeys.Add($"{endpointFamily}:{trimmed}");
+            if (!string.Equals(singular, trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                lookupKeys.Add($"{endpointFamily}:{singular}");
+            }
+        }
+
+        // Handle target-prefixed fields like targetType -> type, targetKey -> key.
+        if (trimmed.StartsWith("target", StringComparison.OrdinalIgnoreCase) && trimmed.Length > 6)
+        {
+            string afterTarget = trimmed[6..].TrimStart('_', '-');
+            if (!string.IsNullOrWhiteSpace(afterTarget))
+            {
+                if (!string.IsNullOrWhiteSpace(endpointFamily))
+                {
+                    lookupKeys.Add($"{endpointFamily}:{afterTarget}");
+                }
+
+                lookupKeys.Add(afterTarget);
+            }
+        }
+
+        lookupKeys.Add(trimmed);
+        if (!string.Equals(singular, trimmed, StringComparison.OrdinalIgnoreCase))
+        {
+            lookupKeys.Add(singular);
+        }
+
+        // For single-word route-key params like {code}/{listKey}/{linerCode}/{vesCd}, also try "{family}:code" or stripping family prefix.
+        if (!string.IsNullOrWhiteSpace(endpointFamily))
+        {
+            string compactFamily = endpointFamily.Replace("-", string.Empty, StringComparison.Ordinal);
+            if (trimmed.StartsWith(compactFamily, StringComparison.OrdinalIgnoreCase) && trimmed.Length > compactFamily.Length)
+            {
+                string stripped = trimmed[compactFamily.Length..].TrimStart('_', '-');
+                if (!string.IsNullOrWhiteSpace(stripped))
+                {
+                    lookupKeys.Add($"{endpointFamily}:{stripped}");
+                    lookupKeys.Add(stripped);
+                }
+            }
+        }
+
+        foreach (string key in lookupKeys)
+        {
+            if (!harvestedFieldValues.TryGetValue(key, out IReadOnlyList<string>? values) || values is null || values.Count == 0)
+            {
+                continue;
+            }
+
+            List<string> validValues = [];
+            foreach (string raw in values)
+            {
+                string trimmedVal = raw?.Trim() ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(trimmedVal) && !IsProtectedPersonaId(trimmedVal, protectedPersonaIds))
+                {
+                    validValues.Add(trimmedVal);
+                }
+            }
+
+            if (validValues.Count > 0)
+            {
+                int slot = Math.Abs(candidateIndex) % validValues.Count;
+                resolvedValue = validValues[slot];
+                return true;
+            }
+        }
+
         return false;
     }
 
@@ -2092,10 +2948,19 @@ internal static class EndpointPayloadSynthesizer
         IReadOnlyDictionary<string, string>? disposableTargetEntityIds = null,
         IReadOnlySet<string>? protectedPersonaIds = null,
         string? routeTemplate = null,
-        EnterpriseSecurityAuditOptions? options = null)
+        EnterpriseSecurityAuditOptions? options = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
+        string? httpMethod = null,
+        int depth = 0)
     {
         string candidate;
         bool isSemanticValue = true;
+        bool isCreateLikeRoute = string.Equals(httpMethod, "POST", StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(routeTemplate) &&
+            (routeTemplate.Contains("create", StringComparison.OrdinalIgnoreCase) ||
+             routeTemplate.Contains("register", StringComparison.OrdinalIgnoreCase) ||
+             !HasRouteActionSegment(routeTemplate));
 
         if (constraint?.IsEmail == true || LooksLikeEmailField(propName))
         {
@@ -2121,17 +2986,42 @@ internal static class EndpointPayloadSynthesizer
                     options,
                     disposableTargetEntityIds,
                     protectedPersonaIds,
-                    out string typedId)
+                    out string typedId,
+                    discoveredResourceIds)
                 ? typedId
                 : DefaultDisposableEntityGuid;
         }
         else if (LooksLikeUsernameField(propName))
         {
-            candidate = DefaultProbeUsername;
+            // On non-create action endpoints (e.g. send-notification, two-factor/setup, lookup), prefer a real non-persona harvested username.
+            if (!isCreateLikeRoute &&
+                TryResolveHarvestedFieldValue(propName, routeTemplate, harvestedFieldValues, protectedPersonaIds, out string harvestedUsername))
+            {
+                candidate = harvestedUsername;
+            }
+            else
+            {
+                candidate = DefaultProbeUsername;
+            }
         }
         else if (LooksLikeDisplayNameField(propName))
         {
-            candidate = DefaultProbeDisplayName;
+            // Keep clean lowercase-hyphenated names for topic/queue/slug-like *Name fields (e.g. topicName).
+            if (propName.Contains("topic", StringComparison.OrdinalIgnoreCase) ||
+                propName.Contains("queue", StringComparison.OrdinalIgnoreCase) ||
+                propName.Contains("channel", StringComparison.OrdinalIgnoreCase))
+            {
+                candidate = "muonroi-probe-topic";
+            }
+            else
+            {
+                candidate = DefaultProbeDisplayName;
+            }
+        }
+        else if (ShouldPreferHarvestedFieldValue(propName, isCreateLikeRoute, depth) &&
+                 TryResolveHarvestedFieldValue(propName, routeTemplate, harvestedFieldValues, protectedPersonaIds, out string harvestedVal))
+        {
+            candidate = harvestedVal;
         }
         else
         {
@@ -2172,6 +3062,56 @@ internal static class EndpointPayloadSynthesizer
 
         candidate = ApplyStringLengthBounds(candidate, constraint, preserveHyphenTrim: !isSemanticValue);
         return candidate;
+    }
+
+    private static bool HasRouteActionSegment(string routeTemplate)
+    {
+        string path = routeTemplate.Split('?')[0];
+        foreach (string seg in path.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string? kebab = NormalizeKebabTokensWithoutSingularizing(seg);
+            if (!string.IsNullOrWhiteSpace(kebab) &&
+                (RouteStandaloneActionSegments.Contains(kebab) ||
+                 RouteActionVerbPrefixes.Any(p => kebab.StartsWith(p, StringComparison.OrdinalIgnoreCase))))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ShouldPreferHarvestedFieldValue(string propName, bool isCreateLikeRoute, int depth)
+    {
+        // Never overwrite free-form text/description/title/content/note fields with arbitrary harvested strings.
+        if (propName.Contains("description", StringComparison.OrdinalIgnoreCase) ||
+            propName.Contains("title", StringComparison.OrdinalIgnoreCase) ||
+            propName.Contains("content", StringComparison.OrdinalIgnoreCase) ||
+            propName.Contains("summary", StringComparison.OrdinalIgnoreCase) ||
+            propName.Contains("note", StringComparison.OrdinalIgnoreCase) ||
+            propName.Contains("remark", StringComparison.OrdinalIgnoreCase) ||
+            propName.Contains("reason", StringComparison.OrdinalIgnoreCase) ||
+            propName.Contains("message", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // Inside nested collection/wrapper DTOs (e.g. TenantConfigItemDto.Type/Key, ServiceRotationDto.PortCode/LinerCode),
+        // or on non-create endpoints (GET/PUT/PATCH/action POSTs), harvested domain keys/codes/types are ideal!
+        if (depth > 0 || !isCreateLikeRoute)
+        {
+            return true;
+        }
+
+        // On top-level POST create, only hydrate foreign-key/reference codes & types (never primary unique identifiers like taxNo/code/slug).
+        return propName.Contains("type", StringComparison.OrdinalIgnoreCase) ||
+            propName.Contains("key", StringComparison.OrdinalIgnoreCase) ||
+            propName.Contains("prefix", StringComparison.OrdinalIgnoreCase) ||
+            propName.Contains("liner", StringComparison.OrdinalIgnoreCase) ||
+            propName.Contains("port", StringComparison.OrdinalIgnoreCase) ||
+            propName.Contains("terminal", StringComparison.OrdinalIgnoreCase) ||
+            propName.Contains("operator", StringComparison.OrdinalIgnoreCase) ||
+            propName.Contains("ves", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static string EnsureMatchesRegexConstraint(
@@ -2598,7 +3538,11 @@ internal static class EndpointPayloadSynthesizer
         EnterpriseSecurityAuditOptions options,
         string? targetEntityId,
         string? tenantRouteOverride,
-        IReadOnlyDictionary<string, string>? parameterOverrides)
+        IReadOnlyDictionary<string, string>? parameterOverrides,
+        IReadOnlyDictionary<string, string>? disposableTargetEntityIds = null,
+        IReadOnlySet<string>? protectedPersonaIds = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null)
     {
         if (TryGetParameterOverrideCaseInsensitive(parameterOverrides, paramName, out string customVal))
         {
@@ -2611,13 +3555,41 @@ internal static class EndpointPayloadSynthesizer
             return tenantRouteOverride ?? options.TenantAId;
         }
 
+        if (string.Equals(paramName, "version", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(paramName, "apiVersion", StringComparison.OrdinalIgnoreCase) ||
+            (!string.IsNullOrWhiteSpace(constraint) &&
+             constraint.Contains("apiVersion", StringComparison.OrdinalIgnoreCase)))
+        {
+            return "1";
+        }
+
+        bool paramExpectsGuid =
+            (!string.IsNullOrWhiteSpace(constraint) && constraint.Contains("guid", StringComparison.OrdinalIgnoreCase)) ||
+            IsGuidLikeStringParameterName(paramName);
+
+        // For non-GUID natural-key route parameters (e.g. {code}, {listKey}, {linerCode}, {vesCd}, {topicName}, {username}),
+        // prefer a real harvested natural key matching the parameter name before falling back to a surrogate GUID targetEntityId.
+        if (!paramExpectsGuid &&
+            TryResolveHarvestedFieldValue(
+                paramName,
+                endpoint.Transport.RouteTemplate,
+                harvestedFieldValues,
+                protectedPersonaIds,
+                out string harvestedNaturalKey))
+        {
+            return harvestedNaturalKey;
+        }
+
         if (!string.IsNullOrWhiteSpace(targetEntityId))
         {
             string ownerParam = endpoint.EndpointAuth.OwnerRouteParameterName ?? "id";
+            bool isSingleNonInfraRouteParam = CountNonInfrastructureRouteParams(endpoint.Transport.RouteTemplate) == 1;
+            bool targetMatchesParamFormat = paramExpectsGuid || !Guid.TryParse(targetEntityId, out _);
             if (string.Equals(paramName, ownerParam, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(paramName, "id", StringComparison.OrdinalIgnoreCase) ||
                 paramName.EndsWith("Id", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(paramName, "userIdentifier", StringComparison.OrdinalIgnoreCase))
+                string.Equals(paramName, "userIdentifier", StringComparison.OrdinalIgnoreCase) ||
+                (isSingleNonInfraRouteParam && targetMatchesParamFormat))
             {
                 return targetEntityId;
             }
@@ -2627,17 +3599,51 @@ internal static class EndpointPayloadSynthesizer
                 paramName,
                 endpoint.Transport.RouteTemplate,
                 options,
-                disposableTargetEntityIds: null,
-                protectedPersonaIds: null,
-                out string seededRouteId))
+                disposableTargetEntityIds,
+                protectedPersonaIds,
+                out string seededRouteId,
+                discoveredResourceIds))
         {
             return seededRouteId;
+        }
+
+        if (TryResolveHarvestedFieldValue(
+                paramName,
+                endpoint.Transport.RouteTemplate,
+                harvestedFieldValues,
+                protectedPersonaIds,
+                out string harvestedRouteVal))
+        {
+            return harvestedRouteVal;
         }
 
         MApiParameterDescriptor? descriptor = endpoint.Transport.Parameters
             .FirstOrDefault(p => string.Equals(p.Name, paramName, StringComparison.OrdinalIgnoreCase));
 
         return SynthesizeScalarString(paramName, constraint ?? descriptor?.TypeName);
+    }
+
+    private static int CountNonInfrastructureRouteParams(string? routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return 0;
+        }
+
+        int count = 0;
+        foreach (string rawToken in ExtractRouteTokens(routeTemplate))
+        {
+            string name = ExtractTokenName(rawToken);
+            if (!string.Equals(name, "tenantId", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(name, "tenant", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(name, "version", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(name, "apiVersion", StringComparison.OrdinalIgnoreCase))
+            {
+                count++;
+            }
+        }
+
+        return count;
     }
 
     private static bool TryGetParameterOverrideCaseInsensitive(

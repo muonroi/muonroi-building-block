@@ -244,7 +244,9 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             string rawRoute = routeEndpoint.RoutePattern.RawText ?? "/";
             string normalizedRoute = NormalizeRouteTemplate(rawRoute);
 
-            if (IsInfrastructureSwaggerRoute(normalizedRoute) || IsGrpcServerRoute(routeEndpoint, normalizedRoute))
+            if (IsInfrastructureSwaggerRoute(normalizedRoute)
+                || IsGrpcServerRoute(routeEndpoint, normalizedRoute)
+                || IsSignalRTransportRoute(routeEndpoint))
             {
                 continue;
             }
@@ -1222,7 +1224,10 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                     continue;
                 }
 
-                if (string.Equals(source, "Body", StringComparison.OrdinalIgnoreCase) && requestBodyType is null)
+                if ((string.Equals(source, "Body", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(source, "Form", StringComparison.OrdinalIgnoreCase))
+                    && requestBodyType is null
+                    && IsComplexDtoType(paramType))
                 {
                     requestBodyType = paramType;
                 }
@@ -1259,10 +1264,11 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                     parameterPairs.Add((paramInfo, apiParam));
                 }
 
-                // Expand complex [FromQuery] filter DTO pagination properties if present
+                // Expand complex [FromQuery] DTO properties (both pagination and query filter/lookup fields)
+                // so FluentValidation constraint discovery and owner-baseline synthesis see the real query contract.
                 if (string.Equals(source, "Query", StringComparison.OrdinalIgnoreCase) && IsComplexDtoType(paramType))
                 {
-                    ExpandComplexQueryProperties(paramType, parameters);
+                    ExpandComplexQueryProperties(paramType, parameters, logger);
                 }
             }
         }
@@ -1283,7 +1289,10 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                     continue;
                 }
 
-                if (string.Equals(source, "Body", StringComparison.OrdinalIgnoreCase) && requestBodyType is null)
+                if ((string.Equals(source, "Body", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(source, "Form", StringComparison.OrdinalIgnoreCase))
+                    && requestBodyType is null
+                    && IsComplexDtoType(paramType))
                 {
                     requestBodyType = paramType;
                 }
@@ -1316,6 +1325,11 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
                 parameters.Add(apiParam);
                 parameterPairs.Add((paramInfo, apiParam));
+
+                if (string.Equals(source, "Query", StringComparison.OrdinalIgnoreCase) && IsComplexDtoType(paramType))
+                {
+                    ExpandComplexQueryProperties(paramType, parameters, logger);
+                }
             }
         }
 
@@ -1363,11 +1377,44 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         return (transport, requestBodyType, unwrappedResponseType, parameterPairs);
     }
 
-    private static void ExpandComplexQueryProperties(Type queryDtoType, List<MApiParameterDescriptor> parameters)
+    private static void ExpandComplexQueryProperties(
+        Type queryDtoType,
+        List<MApiParameterDescriptor> parameters,
+        ILogger<ApiAnatomyScanner> logger)
     {
+        NullabilityInfoContext nullabilityCtx = new();
+        object? defaultInstance = null;
+        try
+        {
+            if (queryDtoType.GetConstructor(Type.EmptyTypes) is not null)
+            {
+                defaultInstance = Activator.CreateInstance(queryDtoType);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Could not instantiate default [FromQuery] DTO '{DtoType}' while inspecting property defaults: {Message}",
+                queryDtoType.FullName,
+                ex.Message);
+            defaultInstance = null;
+        }
+
         foreach (PropertyInfo prop in queryDtoType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
         {
-            if (!prop.CanWrite || !PaginationParamNames.Contains(prop.Name))
+            if (!prop.CanWrite || prop.GetIndexParameters().Length > 0)
+            {
+                continue;
+            }
+
+            if (HasAttributeByName(prop, "JsonIgnoreAttribute") || HasAttributeByName(prop, "BindNeverAttribute"))
+            {
+                continue;
+            }
+
+            Type unwrapped = UnwrapCollectionAndNullable(prop.PropertyType);
+            if (IsComplexDtoType(unwrapped) && !unwrapped.IsEnum && unwrapped != typeof(string))
             {
                 continue;
             }
@@ -1377,13 +1424,55 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 continue;
             }
 
+            bool isPagination = PaginationParamNames.Contains(prop.Name);
+            bool hasRequiredAttribute = HasAttributeByName(prop, "RequiredAttribute")
+                || HasAttributeByName(prop, "BindRequiredAttribute")
+                || HasAttributeByName(prop, "RequiredMemberAttribute");
+
+            bool isNullableType = Nullable.GetUnderlyingType(prop.PropertyType) is not null
+                || (!prop.PropertyType.IsValueType && nullabilityCtx.Create(prop).ReadState == NullabilityState.Nullable);
+
+            bool hasNonEmptyDefault = false;
+            if (defaultInstance is not null && prop.CanRead)
+            {
+                try
+                {
+                    object? rawDefault = prop.GetValue(defaultInstance);
+                    hasNonEmptyDefault = rawDefault switch
+                    {
+                        string s => !string.IsNullOrWhiteSpace(s),
+                        int i => i != 0,
+                        long l => l != 0,
+                        short sh => sh != 0,
+                        decimal d => d != 0m,
+                        double db => db != 0d,
+                        float fl => fl != 0f,
+                        Guid g => g != Guid.Empty,
+                        bool b => b,
+                        _ => false
+                    };
+                }
+                catch (Exception ex)
+                {
+                    logger.LogDebug(
+                        ex,
+                        "[ApiAnatomyScanner] Could not read default value for [FromQuery] property '{DtoType}.{PropName}': {Message}",
+                        queryDtoType.Name,
+                        prop.Name,
+                        ex.Message);
+                    hasNonEmptyDefault = false;
+                }
+            }
+
+            bool isOptional = !hasRequiredAttribute && (isNullableType || isPagination || hasNonEmptyDefault || prop.PropertyType == typeof(bool));
+
             parameters.Add(new MApiParameterDescriptor
             {
                 Name = prop.Name,
                 Source = "Query",
                 TypeName = prop.PropertyType.FullName ?? prop.PropertyType.Name,
-                IsOptional = true,
-                IsPaginationParameter = true,
+                IsOptional = isOptional,
+                IsPaginationParameter = isPagination,
                 IsSensitive = HasAttributeByName(prop, "MTraceSensitiveAttribute")
             });
         }
@@ -2544,6 +2633,35 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         {
             if (!string.Equals(paramDesc.Source, "Query", StringComparison.OrdinalIgnoreCase))
             {
+                continue;
+            }
+
+            if (IsComplexDtoType(paramInfo.ParameterType))
+            {
+                PopulateDtoPropertyConstraints(paramInfo.ParameterType, constraintsByPath);
+                openValidatorInterface ??= ResolveFluentValidatorOpenGenericType(logger);
+                if (openValidatorInterface is not null)
+                {
+                    try
+                    {
+                        Type queryValidatorType = openValidatorInterface.MakeGenericType(paramInfo.ParameterType);
+                        object? queryValidator = scopedProvider.GetService(queryValidatorType);
+                        if (queryValidator is not null)
+                        {
+                            validatorTypeName ??= queryValidator.GetType().FullName;
+                            MergeFluentValidationConstraints(queryValidator, paramInfo.ParameterType, constraintsByPath);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogDebug(
+                            ex,
+                            "[ApiAnatomyScanner] Failed resolving [FromQuery] IValidator<{QueryType}>: {Message}",
+                            paramInfo.ParameterType.FullName,
+                            ex.Message);
+                    }
+                }
+
                 continue;
             }
 
@@ -4262,6 +4380,11 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 return "Body";
             }
 
+            if (mvcSource == BindingSource.Form || mvcSource == BindingSource.FormFile)
+            {
+                return "Form";
+            }
+
             if (mvcSource == BindingSource.Header)
             {
                 return "Header";
@@ -4288,6 +4411,13 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             if (paramInfo.IsDefined(typeof(FromBodyAttribute), inherit: true))
             {
                 return "Body";
+            }
+
+            if (paramInfo.IsDefined(typeof(FromFormAttribute), inherit: true)
+                || typeof(IFormFile).IsAssignableFrom(paramType)
+                || typeof(IFormFileCollection).IsAssignableFrom(paramType))
+            {
+                return "Form";
             }
 
             if (paramInfo.IsDefined(typeof(FromRouteAttribute), inherit: true))
@@ -4848,6 +4978,21 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         foreach (object meta in routeEndpoint.Metadata)
         {
             if (string.Equals(meta.GetType().Name, "GrpcMethodMetadata", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsSignalRTransportRoute(RouteEndpoint routeEndpoint)
+    {
+        foreach (object meta in routeEndpoint.Metadata)
+        {
+            string? fullName = meta.GetType().FullName;
+            if (string.Equals(fullName, "Microsoft.AspNetCore.SignalR.HubMetadata", StringComparison.Ordinal)
+                || string.Equals(fullName, "Microsoft.AspNetCore.Http.Connections.NegotiateMetadata", StringComparison.Ordinal))
             {
                 return true;
             }
