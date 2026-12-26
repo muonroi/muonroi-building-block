@@ -312,7 +312,8 @@ public static class CrossTenantVerdictGate
         IReadOnlyList<ObservedUserOwnershipFilterProof>? appProvenUserFilters = null,
         string? targetEntityId = null,
         SecurityEntityOwnershipResolver? entityOwnershipResolver = null,
-        IReadOnlyList<SqlStatementEvidenceRecord>? attackerSqlStatements = null)
+        IReadOnlyList<SqlStatementEvidenceRecord>? attackerSqlStatements = null,
+        IReadOnlyList<FlowEntityRowSnapshot>? additionalLeakedRowSnapshots = null)
     {
         string? normalizedVictimUser = string.IsNullOrWhiteSpace(victimUserId) ? null : victimUserId.Trim();
         string? normalizedAttackerUser = string.IsNullOrWhiteSpace(attackerUserId) ? null : attackerUserId.Trim();
@@ -383,7 +384,9 @@ public static class CrossTenantVerdictGate
                     && entityOwnershipResolver.HasCallerOwnershipFilterWithSharedVisibilityBranch(
                         ownerSnapshot.TableName ?? ownerSnapshot.EntityTypeName,
                         attackerSqlStatements,
-                        normalizedAttackerUser))
+                        normalizedAttackerUser,
+                        leakedRowSnapshot: ownerSnapshot,
+                        additionalLeakedRowSnapshots: additionalLeakedRowSnapshots))
                 {
                     return new SameTenantGateDecision(
                         HasOwnershipOrAuthProof: false,

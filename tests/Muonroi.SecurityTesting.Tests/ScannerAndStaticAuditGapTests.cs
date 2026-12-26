@@ -78,7 +78,7 @@ public sealed class ScannerAndStaticAuditGapTests
         findings.Should().ContainSingle(f =>
             f.RuleId == MSecurityRuleIds.MSEC202
             && f.EndpointId == "POST /api/v1/roles"
-            && f.Severity == MSecuritySeverity.High
+            && f.Severity == MSecuritySeverity.Medium
             && f.OwaspApiCategory == "API5:2023"
             && f.OwaspTop10Category == "A01:2025"
             && f.CweId == "CWE-862"
@@ -87,7 +87,7 @@ public sealed class ScannerAndStaticAuditGapTests
         findings.Should().ContainSingle(f =>
             f.RuleId == MSecurityRuleIds.MSEC202
             && f.EndpointId == "DELETE /api/v1/users/{id:guid}"
-            && f.Severity == MSecuritySeverity.High
+            && f.Severity == MSecuritySeverity.Medium
             && f.CweId == "CWE-862");
 
         findings.Should().NotContain(f =>
@@ -138,7 +138,7 @@ public sealed class ScannerAndStaticAuditGapTests
         findings.Should().ContainSingle(f =>
             f.RuleId == MSecurityRuleIds.MSEC202
             && f.EndpointId == "GET /api/v1/auth/users"
-            && f.Severity == MSecuritySeverity.High
+            && f.Severity == MSecuritySeverity.Medium
             && f.OwaspApiCategory == "API5:2023"
             && f.OwaspTop10Category == "A01:2025"
             && f.CweId == "CWE-862"
@@ -147,14 +147,14 @@ public sealed class ScannerAndStaticAuditGapTests
         findings.Should().ContainSingle(f =>
             f.RuleId == MSecurityRuleIds.MSEC202
             && f.EndpointId == "GET /api/v1/auth/users/{id}"
-            && f.Severity == MSecuritySeverity.High
+            && f.Severity == MSecuritySeverity.Medium
             && f.CweId == "CWE-862"
             && !f.IsRuntimeFinding);
 
         findings.Should().ContainSingle(f =>
             f.RuleId == MSecurityRuleIds.MSEC202
             && f.EndpointId == "GET /api/v1/auth/roles"
-            && f.Severity == MSecuritySeverity.High
+            && f.Severity == MSecuritySeverity.Medium
             && f.CweId == "CWE-862");
 
         string[] excludedEndpoints =
@@ -271,14 +271,14 @@ public sealed class ScannerAndStaticAuditGapTests
         criticalFinding.Evidence.Should().Contain("IsActive");
         criticalFinding.Evidence.Should().Contain("DirectTokenResponse=True");
 
-        MSecurityFinding highFinding = findings.Single(f =>
+        MSecurityFinding mediumFinding = findings.Single(f =>
             f.RuleId == MSecurityRuleIds.MSEC202
             && f.EndpointId == "POST /api/v1/accounts/register");
-        highFinding.Severity.Should().Be(MSecuritySeverity.High);
-        highFinding.OwaspApiCategory.Should().Be("API6:2023");
-        highFinding.OwaspTop10Category.Should().Be("A07:2025");
-        highFinding.CweId.Should().Be("CWE-306");
-        highFinding.IsRuntimeFinding.Should().BeFalse();
+        mediumFinding.Severity.Should().Be(MSecuritySeverity.Medium);
+        mediumFinding.OwaspApiCategory.Should().Be("API6:2023");
+        mediumFinding.OwaspTop10Category.Should().Be("A07:2025");
+        mediumFinding.CweId.Should().Be("CWE-306");
+        mediumFinding.IsRuntimeFinding.Should().BeFalse();
 
         findings.Should().NotContain(f =>
             f.RuleId == MSecurityRuleIds.MSEC202

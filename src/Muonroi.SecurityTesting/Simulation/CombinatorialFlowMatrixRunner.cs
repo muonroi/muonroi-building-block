@@ -11101,8 +11101,12 @@ public sealed class CombinatorialFlowMatrixRunner(
                 string exceptionMeta = string.IsNullOrWhiteSpace(probeDiagnostics) ? string.Empty : $"; {probeDiagnostics}";
                 bool isDownstreamMethodUnimplemented = !failureLeakedStackTrace
                     && RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(probeDiagnostics, failureResponseBody);
+                bool isServerError5xx = minimalSteps[^1].StatusCode >= 500;
                 string causeMeta = isDownstreamMethodUnimplemented ? "Cause=DownstreamMethodUnimplemented; " : string.Empty;
-                MSecuritySeverity replaySeverity = isDownstreamMethodUnimplemented
+                // Aspect 2 Step 2b: HTTP 5xx in the adaptive random walk is never an MSEC303 authorization proof
+                // (never MSEC303 High) and belongs to MSEC307 so cross-rule crash deduplication avoids double-reporting.
+                string replayRuleId = isServerError5xx ? MSecurityRuleIds.MSEC307 : MSecurityRuleIds.MSEC303;
+                MSecuritySeverity replaySeverity = isServerError5xx || isDownstreamMethodUnimplemented
                     ? MSecuritySeverity.Medium
                     : (failureLeakedStackTrace || failureEndpointIsAnonymous)
                         ? MSecuritySeverity.High
@@ -11112,7 +11116,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     : $"{failureEndpointId}: {failureReason} (reproduced in {minimalSteps.Count} minimal step(s) from seed 0x{state.Seed:X16}).";
                 state.AddFindingIfUnique(dedupKey, new MSecurityFinding
                 {
-                    RuleId = MSecurityRuleIds.MSEC303,
+                    RuleId = replayRuleId,
                     Severity = replaySeverity,
                     OwaspApiCategory = "API8:2023",
                     OwaspTop10Category = "A10:2025",
@@ -11130,7 +11134,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 {
                     Seed = state.Seed,
                     ChainName = $"TierA:AdaptiveWalk:{walkIndex + 1}:{failureEndpointId}",
-                    RuleId = MSecurityRuleIds.MSEC303,
+                    RuleId = replayRuleId,
                     EndpointId = failureEndpointId,
                     OriginalSteps = steps,
                     MinimalShrunkSteps = minimalSteps
@@ -11139,12 +11143,12 @@ public sealed class CombinatorialFlowMatrixRunner(
                 state.RecordChainOutcome(
                     "TierA_RandomWalk",
                     completed: true,
-                    MSecurityRuleIds.MSEC303,
+                    replayRuleId,
                     steps[^1].Persona,
                     failureEndpointId,
-                    "Fail",
+                    isServerError5xx ? "NotEvaluated" : "Fail",
                     minimalSteps[^1].StatusCode,
-                    "AdaptiveWalkCrashOrStackLeak",
+                    isServerError5xx ? "AdaptiveWalkServerError5xx" : "AdaptiveWalkCrashOrStackLeak",
                     $"ChainType=TierA_RandomWalk; WalkIndex={walkIndex + 1}; ShrunkSteps={minimalSteps.Count}");
             }
             else if (!chainFoundAuthViolation && steps.Count > 0)
@@ -23083,7 +23087,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 dedupKey: $"TierA|DownstreamMethodUnimplemented|{current.Endpoint.EndpointId}",
                 new MSecurityFinding
                 {
-                    RuleId = MSecurityRuleIds.MSEC303,
+                    RuleId = MSecurityRuleIds.MSEC307,
                     Severity = MSecuritySeverity.Medium,
                     OwaspApiCategory = "API8:2023",
                     OwaspTop10Category = "A10:2025",

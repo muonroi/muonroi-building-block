@@ -207,14 +207,14 @@ public sealed class Wave22ClassifierAndUnimplementedTests
         coverageFinding.Evidence.Should().Contain("Cause=ApplicationUnhandledError");
         coverageFinding.Evidence.Should().NotContain("VirtualDownstreamContractArtifact");
 
-        // 3. CombinatorialFlowMatrixRunner -> MSEC303 High (NOT VirtualDownstreamContractArtifact Info)
+        // 3. CombinatorialFlowMatrixRunner -> MSEC307 Medium (NOT MSEC303 High and NOT VirtualDownstreamContractArtifact Info)
         CombinatorialFlowMatrixRunner flowRunner = new(factory.SecurityOptions);
         SecurityDeepSimulationModuleResult flowResult = await flowRunner.ExecuteAsync(context);
 
         flowResult.Findings.Should().Contain(f =>
-            f.RuleId == MSecurityRuleIds.MSEC303
+            f.RuleId == MSecurityRuleIds.MSEC307
             && f.EndpointId == "POST /api/w22/challenge-token"
-            && f.Severity == MSecuritySeverity.High);
+            && f.Severity == MSecuritySeverity.Medium);
         flowResult.Findings.Should().NotContain(f =>
             f.EndpointId == "POST /api/w22/challenge-token"
             && f.Evidence != null
@@ -315,20 +315,20 @@ public sealed class Wave22ClassifierAndUnimplementedTests
         CombinatorialFlowMatrixRunner runner = new(factory.SecurityOptions);
         SecurityDeepSimulationModuleResult result = await runner.ExecuteAsync(context);
 
-        // 1. Clean 500 caused by RpcException StatusCode="Unimplemented" -> MSEC303 Medium + Cause=DownstreamMethodUnimplemented
+        // 1. Clean 500 caused by RpcException StatusCode="Unimplemented" -> MSEC307 Medium + Cause=DownstreamMethodUnimplemented
         MSecurityFinding unimplementedFinding = result.Findings.Should().ContainSingle(f =>
-            f.RuleId == MSecurityRuleIds.MSEC303
+            f.RuleId == MSecurityRuleIds.MSEC307
             && f.EndpointId == "POST /api/w22/generate-challenge").Subject;
         unimplementedFinding.Severity.Should().Be(MSecuritySeverity.Medium);
         unimplementedFinding.Message.Should().Be(
             "POST /api/w22/generate-challenge: Downstream gRPC method is unimplemented (StatusCode=Unimplemented), causing HTTP 500 instead of 501/503.");
         unimplementedFinding.Evidence.Should().Contain("Cause=DownstreamMethodUnimplemented");
 
-        // 2. Same unimplemented RPC BUT leaking raw stack trace -> MUST keep High (CWE-209)
+        // 2. Same unimplemented RPC leaking raw stack trace on HTTP 500 -> MSEC307 Medium (CWE-209, never MSEC303 High)
         MSecurityFinding leakyFinding = result.Findings.Should().ContainSingle(f =>
-            f.RuleId == MSecurityRuleIds.MSEC303
+            f.RuleId == MSecurityRuleIds.MSEC307
             && f.EndpointId == "POST /api/w22/generate-challenge-leaky").Subject;
-        leakyFinding.Severity.Should().Be(MSecuritySeverity.High);
+        leakyFinding.Severity.Should().Be(MSecuritySeverity.Medium);
         leakyFinding.CweId.Should().Be("CWE-209");
     }
 

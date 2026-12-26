@@ -510,14 +510,14 @@ public sealed class StaticPolicyAuditor
             findings.Add(new MSecurityFinding
             {
                 RuleId = MSecurityRuleIds.MSEC202,
-                Severity = MSecuritySeverity.High,
+                Severity = MSecuritySeverity.Medium,
                 OwaspApiCategory = "API5:2023",
                 OwaspTop10Category = "A01:2025",
                 CweId = "CWE-862",
                 EndpointId = endpoint.EndpointId,
                 LocationType = endpoint.Transport.ControllerTypeName,
                 LocationMember = endpoint.Transport.ActionMethodName,
-                Message = $"{endpoint.EndpointId} is a sensitive identity/RBAC directory read endpoint guarded solely by bare [Authorize] with no role, policy, or permission requirement, allowing any authenticated user to enumerate users, roles, or permissions.",
+                Message = $"{endpoint.EndpointId} is a sensitive identity/RBAC directory read endpoint guarded solely by bare [Authorize] with no role, policy, or permission requirement (static candidate; requires runtime proof of foreign account or RBAC disclosure for High).",
                 Evidence = $"HttpMethod={endpoint.Transport.HttpMethod}; MatchedSegment={matchedDirectorySegment}; HasAuthorize=true; Roles=0; Policies=0; Permissions=0; MediatorHasMAuthorize=false",
                 IsRuntimeFinding = false
             });
@@ -548,14 +548,14 @@ public sealed class StaticPolicyAuditor
         findings.Add(new MSecurityFinding
         {
             RuleId = MSecurityRuleIds.MSEC202,
-            Severity = MSecuritySeverity.High,
+            Severity = MSecuritySeverity.Medium,
             OwaspApiCategory = "API5:2023",
             OwaspTop10Category = "A01:2025",
             CweId = "CWE-862",
             EndpointId = endpoint.EndpointId,
             LocationType = endpoint.Transport.ControllerTypeName,
             LocationMember = endpoint.Transport.ActionMethodName,
-            Message = $"{endpoint.EndpointId} is a mutating identity or privilege-management endpoint guarded only by bare [Authorize] with no role, policy, or permission requirement, allowing any authenticated user to invoke it.",
+            Message = $"{endpoint.EndpointId} is a mutating identity or privilege-management endpoint guarded only by bare [Authorize] with no role, policy, or permission requirement (static candidate; requires runtime proof of foreign-row or RBAC mutation for High/Critical).",
             Evidence = $"HttpMethod={endpoint.Transport.HttpMethod}; MatchedSegment={matchedSegment}; HasAuthorize=true; Roles=0; Policies=0; Permissions=0; MediatorHasMAuthorize=false",
             IsRuntimeFinding = false
         });
@@ -626,7 +626,7 @@ public sealed class StaticPolicyAuditor
         findings.Add(new MSecurityFinding
         {
             RuleId = MSecurityRuleIds.MSEC202,
-            Severity = hasPrivilegedFields ? MSecuritySeverity.Critical : MSecuritySeverity.High,
+            Severity = hasPrivilegedFields ? MSecuritySeverity.Critical : MSecuritySeverity.Medium,
             OwaspApiCategory = "API6:2023",
             OwaspTop10Category = hasPrivilegedFields ? "A01:2025" : "A07:2025",
             CweId = hasPrivilegedFields ? "CWE-915" : "CWE-306",

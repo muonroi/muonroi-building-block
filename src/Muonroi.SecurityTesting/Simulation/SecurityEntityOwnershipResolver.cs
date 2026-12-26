@@ -182,9 +182,9 @@ public sealed class SecurityEntityOwnershipResolver
         @"\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+(?:[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\.)?[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\s*\((?<cols>[^)]+)\)\s*VALUES\s*\((?<vals>[^)]+)\)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private static readonly Regex SqlOrAfterWhereRegex = new(
-        @"\bWHERE\b[\s\S]*?\bOR\b",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex SqlParameterTokenRegex = new(
+        @"(^|[\s(=,<>!])([@:$][A-Za-z_0-9]+|\?)(?=$|[\s),;<>!=])",
+        RegexOptions.Compiled);
 
     private static readonly string[] UserPrivilegeColumnTokens =
     [
@@ -904,16 +904,20 @@ public sealed class SecurityEntityOwnershipResolver
     }
 
     /// <summary>
-    /// Detects whether an attacker's <c>SELECT</c> SQL statements on <paramref name="tableOrEntityName"/>
-    /// positively filtered by the table's EF-model owner FK column equal to <paramref name="callerUserId"/>
-    /// combined with an <c>OR</c> visibility branch (e.g. <c>WHERE AppUserId = @userId OR IsGlobal = 1</c>),
-    /// proving the endpoint checks caller ownership and explicitly exposes shared rows.
-    /// Zero hardcoded column names.
+    /// Evaluates whether the attacker's captured <c>SELECT</c> SQL statements on <paramref name="tableOrEntityName"/>
+    /// strictly satisfy all four shared-visibility criteria (Aspect 2 Step 2b):
+    /// (1) the <c>OR</c> stands at the top level next to the owner-FK condition (<c>ownerFk = @caller</c>, not inside an <c>AND</c> group or string literal),
+    /// (2) every other <c>OR</c> branch compares a non-PK column with a SQL query constant (never a request/SQL parameter),
+    /// (3) every leaked victim row snapshot actually fulfills one of those constant branches, and
+    /// (4) every attributed non-scalar <c>SELECT</c> statement in the request that can return rows from this table has this form.
+    /// Zero hardcoded column names; any ambiguity or unparseable SQL returns <see langword="false"/> so real leaks are never hidden.
     /// </summary>
     public bool HasCallerOwnershipFilterWithSharedVisibilityBranch(
         string? tableOrEntityName,
         IReadOnlyList<SqlStatementEvidenceRecord>? observedStatements,
-        string? callerUserId)
+        string? callerUserId,
+        FlowEntityRowSnapshot? leakedRowSnapshot = null,
+        IReadOnlyList<FlowEntityRowSnapshot>? additionalLeakedRowSnapshots = null)
     {
         if (string.IsNullOrWhiteSpace(tableOrEntityName)
             || observedStatements is not { Count: > 0 }
@@ -928,36 +932,1022 @@ public sealed class SecurityEntityOwnershipResolver
             return false;
         }
 
+        // Condition (3) requires concrete leaked row snapshot(s) to verify the row actually satisfies the constant branch.
+        List<FlowEntityRowSnapshot> rowsToVerify = [];
+        if (leakedRowSnapshot is { Found: true } && leakedRowSnapshot.ColumnValues.Count > 0)
+        {
+            rowsToVerify.Add(leakedRowSnapshot);
+        }
+
+        if (additionalLeakedRowSnapshots is { Count: > 0 })
+        {
+            foreach (FlowEntityRowSnapshot snap in additionalLeakedRowSnapshots)
+            {
+                if (snap is { Found: true } && snap.ColumnValues.Count > 0)
+                {
+                    rowsToVerify.Add(snap);
+                }
+            }
+        }
+
+        if (rowsToVerify.Count == 0)
+        {
+            return false;
+        }
+
         string trimmedCaller = callerUserId.Trim();
+
+        // Condition (4): collect EVERY attributed non-scalar SELECT statement in this request that can return
+        // rows from this table (RowsReturned is null or > 0). EVERY one of them must have the strict shared form.
+        List<SqlStatementEvidenceRecord> candidateSelects = [];
         foreach (SqlStatementEvidenceRecord stmt in observedStatements)
         {
             if (!stmt.IsProbeAttributed
                 || !string.Equals(stmt.Operation, "SELECT", StringComparison.OrdinalIgnoreCase)
-                || string.IsNullOrWhiteSpace(stmt.CommandText))
+                || stmt.IsScalarAggregateQuery
+                || stmt.RowsReturned == 0)
             {
                 continue;
             }
 
             bool referencesTable = string.Equals(NormalizeIdentifier(stmt.TableName), info.NormalizedTableName, StringComparison.OrdinalIgnoreCase)
                 || stmt.TablesReferenced.Any(t => string.Equals(NormalizeIdentifier(t), info.NormalizedTableName, StringComparison.OrdinalIgnoreCase));
-            if (!referencesTable)
+            if (referencesTable)
+            {
+                candidateSelects.Add(stmt);
+            }
+        }
+
+        if (candidateSelects.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (SqlStatementEvidenceRecord stmt in candidateSelects)
+        {
+            if (!StatementStrictlySatisfiesSharedVisibilityForm(stmt, info, trimmedCaller, rowsToVerify))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool StatementStrictlySatisfiesSharedVisibilityForm(
+        SqlStatementEvidenceRecord stmt,
+        TableUserOwnershipInfo info,
+        string trimmedCaller,
+        IReadOnlyList<FlowEntityRowSnapshot> leakedRows)
+    {
+        if (string.IsNullOrWhiteSpace(stmt.CommandText))
+        {
+            return false;
+        }
+
+        bool hasCallerFkEquality = stmt.WherePredicates.Any(p =>
+            !p.IsEmptyOrNull
+            && !string.IsNullOrWhiteSpace(p.Value)
+            && string.Equals(p.Value.Trim(), trimmedCaller, StringComparison.OrdinalIgnoreCase)
+            && info.DirectUserFkColumns.Any(fk => string.Equals(NormalizeIdentifier(fk), NormalizeIdentifier(p.ColumnName), StringComparison.OrdinalIgnoreCase)));
+        if (!hasCallerFkEquality)
+        {
+            return false;
+        }
+
+        string? whereClause = ExtractTopLevelWhereClause(stmt.CommandText);
+        if (string.IsNullOrWhiteSpace(whereClause))
+        {
+            return false;
+        }
+
+        // Split top-level AND conjuncts (after stripping redundant outer parentheses).
+        // In `AppUserId = @u AND (a OR b)`, `AppUserId = @u` is its own AND conjunct with no sibling OR -> returns false.
+        // In `(AppUserId = @u OR IsGlobal = 1) AND IsDeleted = 0`, the first conjunct splits by top-level OR!
+        List<string> andConjuncts = SplitTopLevelBooleanOperator(StripOuterParentheses(whereClause), "AND");
+        bool foundValidSharedConjunct = false;
+
+        foreach (string rawConjunct in andConjuncts)
+        {
+            string conjunct = StripOuterParentheses(rawConjunct);
+            List<string> orDisjuncts = SplitTopLevelBooleanOperator(conjunct, "OR");
+            if (orDisjuncts.Count < 2)
             {
                 continue;
             }
 
-            bool hasCallerFkEquality = stmt.WherePredicates.Any(p =>
-                !p.IsEmptyOrNull
-                && !string.IsNullOrWhiteSpace(p.Value)
-                && string.Equals(p.Value.Trim(), trimmedCaller, StringComparison.OrdinalIgnoreCase)
-                && info.DirectUserFkColumns.Any(fk => string.Equals(NormalizeIdentifier(fk), NormalizeIdentifier(p.ColumnName), StringComparison.OrdinalIgnoreCase)));
-
-            if (hasCallerFkEquality && SqlOrAfterWhereRegex.IsMatch(stmt.CommandText))
+            int ownerBranchIndex = -1;
+            for (int i = 0; i < orDisjuncts.Count; i++)
             {
-                return true;
+                if (IsDirectOwnerFkEqualityBranch(orDisjuncts[i], info.DirectUserFkColumns))
+                {
+                    ownerBranchIndex = i;
+                    break;
+                }
             }
+
+            if (ownerBranchIndex < 0)
+            {
+                continue;
+            }
+
+            // Every OTHER disjunct in this top-level OR must compare a non-PK, non-owner column with a
+            // SQL query constant (never a parameter or request value).
+            List<ConstantColumnPredicate> constantBranches = [];
+            bool allOtherBranchesValid = true;
+            for (int i = 0; i < orDisjuncts.Count; i++)
+            {
+                if (i == ownerBranchIndex)
+                {
+                    continue;
+                }
+
+                if (!TryParseConstantColumnPredicate(orDisjuncts[i], info, out ConstantColumnPredicate? parsed)
+                    || parsed is null)
+                {
+                    allOtherBranchesValid = false;
+                    break;
+                }
+
+                constantBranches.Add(parsed);
+            }
+
+            if (!allOtherBranchesValid || constantBranches.Count == 0)
+            {
+                return false;
+            }
+
+            // Condition (3): every leaked foreign row MUST satisfy at least one of these constant visibility branches
+            // (rows owned by the caller themselves already satisfy the owner-FK branch and are not leaks).
+            bool verifiedAnyForeignRow = false;
+            foreach (FlowEntityRowSnapshot row in leakedRows)
+            {
+                bool rowOwnedByCaller = info.DirectUserFkColumns.Any(fk =>
+                {
+                    string normFk = NormalizeIdentifier(fk);
+                    foreach (KeyValuePair<string, string?> kvp in row.ColumnValues)
+                    {
+                        if (string.Equals(NormalizeIdentifier(kvp.Key), normFk, StringComparison.OrdinalIgnoreCase)
+                            && !string.IsNullOrWhiteSpace(kvp.Value)
+                            && string.Equals(kvp.Value.Trim(), trimmedCaller, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                });
+
+                if (rowOwnedByCaller)
+                {
+                    continue;
+                }
+
+                verifiedAnyForeignRow = true;
+                bool rowSatisfiesAny = false;
+                foreach (ConstantColumnPredicate branch in constantBranches)
+                {
+                    if (DoesRowSnapshotSatisfyConstantPredicate(row, branch))
+                    {
+                        rowSatisfiesAny = true;
+                        break;
+                    }
+                }
+
+                if (!rowSatisfiesAny)
+                {
+                    return false;
+                }
+            }
+
+            if (!verifiedAnyForeignRow)
+            {
+                return false;
+            }
+
+            foundValidSharedConjunct = true;
+            break;
+        }
+
+        return foundValidSharedConjunct;
+    }
+
+    private sealed record ConstantColumnPredicate(
+        string ColumnName,
+        ConstantPredicateKind Kind,
+        IReadOnlyList<string> ConstantValues);
+
+    private enum ConstantPredicateKind
+    {
+        Equals,
+        NotEquals,
+        IsNull,
+        IsNotNull,
+        BareTruthy,
+        NegatedFalsy,
+        InList
+    }
+
+    private static string? ExtractTopLevelWhereClause(string sql)
+    {
+        int len = sql.Length;
+        int depth = 0;
+        int whereEndIndex = -1;
+        int i = 0;
+
+        while (i < len)
+        {
+            if (TrySkipSqlLiteralOrComment(sql, ref i))
+            {
+                continue;
+            }
+
+            char ch = sql[i];
+            if (ch == '(')
+            {
+                depth++;
+                i++;
+                continue;
+            }
+
+            if (ch == ')')
+            {
+                if (depth > 0)
+                {
+                    depth--;
+                }
+
+                i++;
+                continue;
+            }
+
+            if (depth == 0 && IsSqlKeywordAt(sql, i, "WHERE"))
+            {
+                whereEndIndex = i + 5;
+                i = whereEndIndex;
+                break;
+            }
+
+            i++;
+        }
+
+        if (whereEndIndex < 0)
+        {
+            return null;
+        }
+
+        int clauseEnd = len;
+        while (i < len)
+        {
+            if (TrySkipSqlLiteralOrComment(sql, ref i))
+            {
+                continue;
+            }
+
+            char ch = sql[i];
+            if (ch == '(')
+            {
+                depth++;
+                i++;
+                continue;
+            }
+
+            if (ch == ')')
+            {
+                if (depth > 0)
+                {
+                    depth--;
+                }
+
+                i++;
+                continue;
+            }
+
+            if (depth == 0)
+            {
+                if (ch == ';'
+                    || IsSqlKeywordAt(sql, i, "ORDER")
+                    || IsSqlKeywordAt(sql, i, "GROUP")
+                    || IsSqlKeywordAt(sql, i, "HAVING")
+                    || IsSqlKeywordAt(sql, i, "LIMIT")
+                    || IsSqlKeywordAt(sql, i, "OFFSET")
+                    || IsSqlKeywordAt(sql, i, "FETCH")
+                    || IsSqlKeywordAt(sql, i, "UNION")
+                    || IsSqlKeywordAt(sql, i, "INTERSECT")
+                    || IsSqlKeywordAt(sql, i, "EXCEPT"))
+                {
+                    clauseEnd = i;
+                    break;
+                }
+            }
+
+            i++;
+        }
+
+        return sql[whereEndIndex..clauseEnd].Trim();
+    }
+
+    private static string StripOuterParentheses(string expr)
+    {
+        string current = expr.Trim();
+        while (current.Length >= 2 && current[0] == '(' && current[^1] == ')')
+        {
+            int depth = 0;
+            bool wrapsWhole = true;
+            int i = 0;
+            while (i < current.Length)
+            {
+                if (TrySkipSqlLiteralOrComment(current, ref i))
+                {
+                    continue;
+                }
+
+                char ch = current[i];
+                if (ch == '(')
+                {
+                    depth++;
+                }
+                else if (ch == ')')
+                {
+                    depth--;
+                    if (depth == 0 && i < current.Length - 1)
+                    {
+                        wrapsWhole = false;
+                        break;
+                    }
+                }
+
+                i++;
+            }
+
+            if (!wrapsWhole || depth != 0)
+            {
+                break;
+            }
+
+            current = current[1..^1].Trim();
+        }
+
+        return current;
+    }
+
+    private static List<string> SplitTopLevelBooleanOperator(string expr, string opKeyword)
+    {
+        List<string> parts = [];
+        int len = expr.Length;
+        int depth = 0;
+        int partStart = 0;
+        int i = 0;
+
+        while (i < len)
+        {
+            if (TrySkipSqlLiteralOrComment(expr, ref i))
+            {
+                continue;
+            }
+
+            char ch = expr[i];
+            if (ch == '(')
+            {
+                depth++;
+                i++;
+                continue;
+            }
+
+            if (ch == ')')
+            {
+                if (depth > 0)
+                {
+                    depth--;
+                }
+
+                i++;
+                continue;
+            }
+
+            if (depth == 0 && IsSqlKeywordAt(expr, i, opKeyword))
+            {
+                string slice = expr[partStart..i].Trim();
+                if (!string.IsNullOrEmpty(slice))
+                {
+                    parts.Add(slice);
+                }
+
+                i += opKeyword.Length;
+                partStart = i;
+                continue;
+            }
+
+            i++;
+        }
+
+        string tail = expr[partStart..].Trim();
+        if (!string.IsNullOrEmpty(tail))
+        {
+            parts.Add(tail);
+        }
+
+        return parts;
+    }
+
+    private static bool TrySkipSqlLiteralOrComment(string sql, ref int i)
+    {
+        int len = sql.Length;
+        char ch = sql[i];
+
+        if (ch == '\'')
+        {
+            i++;
+            while (i < len)
+            {
+                if (sql[i] == '\'')
+                {
+                    if (i + 1 < len && sql[i + 1] == '\'')
+                    {
+                        i += 2;
+                        continue;
+                    }
+
+                    i++;
+                    break;
+                }
+
+                i++;
+            }
+
+            return true;
+        }
+
+        if (ch == '"')
+        {
+            i++;
+            while (i < len)
+            {
+                if (sql[i] == '"')
+                {
+                    if (i + 1 < len && sql[i + 1] == '"')
+                    {
+                        i += 2;
+                        continue;
+                    }
+
+                    i++;
+                    break;
+                }
+
+                i++;
+            }
+
+            return true;
+        }
+
+        if (ch == '[')
+        {
+            i++;
+            while (i < len && sql[i] != ']')
+            {
+                i++;
+            }
+
+            if (i < len)
+            {
+                i++;
+            }
+
+            return true;
+        }
+
+        if (ch == '`')
+        {
+            i++;
+            while (i < len && sql[i] != '`')
+            {
+                i++;
+            }
+
+            if (i < len)
+            {
+                i++;
+            }
+
+            return true;
+        }
+
+        if (ch == '-' && i + 1 < len && sql[i + 1] == '-')
+        {
+            i += 2;
+            while (i < len && sql[i] != '\n')
+            {
+                i++;
+            }
+
+            return true;
+        }
+
+        if (ch == '/' && i + 1 < len && sql[i + 1] == '*')
+        {
+            i += 2;
+            while (i + 1 < len && !(sql[i] == '*' && sql[i + 1] == '/'))
+            {
+                i++;
+            }
+
+            i = Math.Min(len, i + 2);
+            return true;
         }
 
         return false;
+    }
+
+    private static bool IsSqlKeywordAt(string sql, int index, string keyword)
+    {
+        int kwLen = keyword.Length;
+        if (index + kwLen > sql.Length)
+        {
+            return false;
+        }
+
+        if (index > 0 && IsSqlIdentifierChar(sql[index - 1]))
+        {
+            return false;
+        }
+
+        if (index + kwLen < sql.Length && IsSqlIdentifierChar(sql[index + kwLen]))
+        {
+            return false;
+        }
+
+        return string.Compare(sql, index, keyword, 0, kwLen, StringComparison.OrdinalIgnoreCase) == 0;
+    }
+
+    private static bool IsSqlIdentifierChar(char ch) => char.IsLetterOrDigit(ch) || ch == '_';
+
+    private static bool IsDirectOwnerFkEqualityBranch(string rawBranch, IReadOnlyList<string> directUserFkColumns)
+    {
+        string branch = StripOuterParentheses(rawBranch);
+        // Must be a single comparison containing '=' without top-level AND/OR.
+        if (SplitTopLevelBooleanOperator(branch, "AND").Count > 1
+            || SplitTopLevelBooleanOperator(branch, "OR").Count > 1)
+        {
+            return false;
+        }
+
+        int eqIndex = FindTopLevelComparisonOperator(branch, out string op);
+        if (eqIndex < 0 || op != "=")
+        {
+            return false;
+        }
+
+        string lhs = branch[..eqIndex].Trim();
+        string rhs = branch[(eqIndex + op.Length)..].Trim();
+
+        if (TryExtractSimpleColumnName(lhs, out string? leftCol)
+            && directUserFkColumns.Any(fk => string.Equals(NormalizeIdentifier(fk), leftCol, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        if (TryExtractSimpleColumnName(rhs, out string? rightCol)
+            && directUserFkColumns.Any(fk => string.Equals(NormalizeIdentifier(fk), rightCol, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryParseConstantColumnPredicate(
+        string rawBranch,
+        TableUserOwnershipInfo tableInfo,
+        out ConstantColumnPredicate? predicate)
+    {
+        predicate = null;
+        string branch = StripOuterParentheses(rawBranch);
+        if (string.IsNullOrWhiteSpace(branch))
+        {
+            return false;
+        }
+
+        // Never allow subqueries, compound boolean expressions, or SQL parameters (@p, :p, $1, ?).
+        if (SplitTopLevelBooleanOperator(branch, "AND").Count > 1
+            || SplitTopLevelBooleanOperator(branch, "OR").Count > 1)
+        {
+            return false;
+        }
+
+        string withoutStringLiterals = StripSingleQuotedStringsForParamCheck(branch);
+        if (SqlParameterTokenRegex.IsMatch(withoutStringLiterals))
+        {
+            return false;
+        }
+
+        // Form 1: <col> IS NOT NULL / <col> IS NULL
+        Match isNullMatch = Regex.Match(
+            branch,
+            @"^(?<col>(?:(?:""[^""]+""|\[[^\]]+\]|`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)\.)?(?:""[^""]+""|\[[^\]]+\]|`[^`]+`|[A-Za-z_][A-Za-z0-9_]*))\s+IS\s+(?<not>NOT\s+)?NULL$",
+            RegexOptions.IgnoreCase);
+        if (isNullMatch.Success)
+        {
+            string col = NormalizeIdentifier(isNullMatch.Groups["col"].Value);
+            if (!IsEligibleSharedVisibilityColumn(col, tableInfo))
+            {
+                return false;
+            }
+
+            predicate = new ConstantColumnPredicate(
+                col,
+                isNullMatch.Groups["not"].Success ? ConstantPredicateKind.IsNotNull : ConstantPredicateKind.IsNull,
+                []);
+            return true;
+        }
+
+        // Form 2: <col> IN (<const>, ...)
+        Match inMatch = Regex.Match(
+            branch,
+            @"^(?<col>(?:(?:""[^""]+""|\[[^\]]+\]|`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)\.)?(?:""[^""]+""|\[[^\]]+\]|`[^`]+`|[A-Za-z_][A-Za-z0-9_]*))\s+IN\s*\((?<list>[^()]+)\)$",
+            RegexOptions.IgnoreCase);
+        if (inMatch.Success)
+        {
+            string col = NormalizeIdentifier(inMatch.Groups["col"].Value);
+            if (!IsEligibleSharedVisibilityColumn(col, tableInfo))
+            {
+                return false;
+            }
+
+            List<string> constants = [];
+            foreach (string rawItem in SplitTopLevelCsv(inMatch.Groups["list"].Value))
+            {
+                if (!TryParseSqlConstantLiteral(rawItem, out string? lit) || lit is null)
+                {
+                    return false;
+                }
+
+                constants.Add(lit);
+            }
+
+            if (constants.Count == 0)
+            {
+                return false;
+            }
+
+            predicate = new ConstantColumnPredicate(col, ConstantPredicateKind.InList, constants);
+            return true;
+        }
+
+        // Form 3: <col> = <const>, <const> = <col>, <col> <> <const>, <col> != <const>
+        int opIndex = FindTopLevelComparisonOperator(branch, out string op);
+        if (opIndex >= 0 && (op == "=" || op == "<>" || op == "!="))
+        {
+            string lhs = StripOuterParentheses(branch[..opIndex]);
+            string rhs = StripOuterParentheses(branch[(opIndex + op.Length)..]);
+            ConstantPredicateKind kind = op == "=" ? ConstantPredicateKind.Equals : ConstantPredicateKind.NotEquals;
+
+            if (TryExtractSimpleColumnName(lhs, out string? colL) && colL is not null
+                && TryParseSqlConstantLiteral(rhs, out string? litR) && litR is not null)
+            {
+                if (!IsEligibleSharedVisibilityColumn(colL, tableInfo))
+                {
+                    return false;
+                }
+
+                predicate = new ConstantColumnPredicate(colL, kind, [litR]);
+                return true;
+            }
+
+            if (TryParseSqlConstantLiteral(lhs, out string? litL) && litL is not null
+                && TryExtractSimpleColumnName(rhs, out string? colR) && colR is not null)
+            {
+                if (!IsEligibleSharedVisibilityColumn(colR, tableInfo))
+                {
+                    return false;
+                }
+
+                predicate = new ConstantColumnPredicate(colR, kind, [litL]);
+                return true;
+            }
+
+            return false;
+        }
+
+        // Form 4: NOT <col> (bare negated boolean column)
+        if (branch.StartsWith("NOT", StringComparison.OrdinalIgnoreCase)
+            && branch.Length > 3
+            && (char.IsWhiteSpace(branch[3]) || branch[3] == '('))
+        {
+            string inner = StripOuterParentheses(branch[3..]);
+            if (TryExtractSimpleColumnName(inner, out string? negatedCol) && negatedCol is not null
+                && IsEligibleSharedVisibilityColumn(negatedCol, tableInfo))
+            {
+                predicate = new ConstantColumnPredicate(negatedCol, ConstantPredicateKind.NegatedFalsy, ["0"]);
+                return true;
+            }
+
+            return false;
+        }
+
+        // Form 5: bare boolean column (e.g. EF Core SQLite/Postgres `OR "c"."IsGlobal"`)
+        if (TryExtractSimpleColumnName(branch, out string? bareCol) && bareCol is not null
+            && IsEligibleSharedVisibilityColumn(bareCol, tableInfo))
+        {
+            predicate = new ConstantColumnPredicate(bareCol, ConstantPredicateKind.BareTruthy, ["1"]);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsEligibleSharedVisibilityColumn(string normalizedCol, TableUserOwnershipInfo tableInfo)
+    {
+        if (string.IsNullOrWhiteSpace(normalizedCol))
+        {
+            return false;
+        }
+
+        if (tableInfo.PrimaryKeyColumns.Any(pk => string.Equals(NormalizeIdentifier(pk), normalizedCol, StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        if (tableInfo.DirectUserFkColumns.Any(fk => string.Equals(NormalizeIdentifier(fk), normalizedCol, StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool DoesRowSnapshotSatisfyConstantPredicate(
+        FlowEntityRowSnapshot row,
+        ConstantColumnPredicate predicate)
+    {
+        bool foundCol = false;
+        string? rawVal = null;
+        foreach (KeyValuePair<string, string?> kvp in row.ColumnValues)
+        {
+            if (string.Equals(NormalizeIdentifier(kvp.Key), predicate.ColumnName, StringComparison.OrdinalIgnoreCase))
+            {
+                foundCol = true;
+                rawVal = kvp.Value;
+                break;
+            }
+        }
+
+        if (!foundCol)
+        {
+            return false;
+        }
+
+        string? trimmed = rawVal?.Trim();
+        return predicate.Kind switch
+        {
+            ConstantPredicateKind.IsNull => string.IsNullOrEmpty(trimmed),
+            ConstantPredicateKind.IsNotNull => !string.IsNullOrEmpty(trimmed),
+            ConstantPredicateKind.BareTruthy => IsTruthyColumnValue(trimmed),
+            ConstantPredicateKind.NegatedFalsy => IsFalsyColumnValue(trimmed),
+            ConstantPredicateKind.Equals => predicate.ConstantValues.Count > 0 && ConstantValueEquals(trimmed, predicate.ConstantValues[0]),
+            ConstantPredicateKind.NotEquals => !string.IsNullOrEmpty(trimmed)
+                && predicate.ConstantValues.Count > 0
+                && !ConstantValueEquals(trimmed, predicate.ConstantValues[0]),
+            ConstantPredicateKind.InList => predicate.ConstantValues.Any(c => ConstantValueEquals(trimmed, c)),
+            _ => false
+        };
+    }
+
+    private static bool IsTruthyColumnValue(string? val)
+        => string.Equals(val, "1", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(val, "true", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsFalsyColumnValue(string? val)
+        => string.Equals(val, "0", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(val, "false", StringComparison.OrdinalIgnoreCase);
+
+    private static bool ConstantValueEquals(string? rowVal, string constantLiteral)
+    {
+        if (string.IsNullOrEmpty(rowVal))
+        {
+            return false;
+        }
+
+        if (string.Equals(rowVal, constantLiteral, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if ((IsTruthyColumnValue(rowVal) && IsTruthyColumnValue(constantLiteral))
+            || (IsFalsyColumnValue(rowVal) && IsFalsyColumnValue(constantLiteral)))
+        {
+            return true;
+        }
+
+        if (decimal.TryParse(rowVal, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal dRow)
+            && decimal.TryParse(constantLiteral, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal dConst))
+        {
+            return dRow == dConst;
+        }
+
+        return false;
+    }
+
+    private static string StripSingleQuotedStringsForParamCheck(string sql)
+    {
+        StringBuilder sb = new(sql.Length);
+        int i = 0;
+        while (i < sql.Length)
+        {
+            if (sql[i] == '\'')
+            {
+                sb.Append("''");
+                i++;
+                while (i < sql.Length)
+                {
+                    if (sql[i] == '\'')
+                    {
+                        if (i + 1 < sql.Length && sql[i + 1] == '\'')
+                        {
+                            i += 2;
+                            continue;
+                        }
+
+                        i++;
+                        break;
+                    }
+
+                    i++;
+                }
+            }
+            else
+            {
+                sb.Append(sql[i]);
+                i++;
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static int FindTopLevelComparisonOperator(string expr, out string op)
+    {
+        op = string.Empty;
+        int depth = 0;
+        int i = 0;
+        while (i < expr.Length)
+        {
+            if (TrySkipSqlLiteralOrComment(expr, ref i))
+            {
+                continue;
+            }
+
+            char ch = expr[i];
+            if (ch == '(')
+            {
+                depth++;
+                i++;
+                continue;
+            }
+
+            if (ch == ')')
+            {
+                if (depth > 0)
+                {
+                    depth--;
+                }
+
+                i++;
+                continue;
+            }
+
+            if (depth == 0)
+            {
+                if (i + 1 < expr.Length)
+                {
+                    string two = expr.Substring(i, 2);
+                    if (two is "<>" or "!=" or "<=" or ">=")
+                    {
+                        op = two;
+                        return i;
+                    }
+                }
+
+                if (ch == '=')
+                {
+                    op = "=";
+                    return i;
+                }
+            }
+
+            i++;
+        }
+
+        return -1;
+    }
+
+    private static bool TryExtractSimpleColumnName(string expr, out string? normalizedCol)
+    {
+        normalizedCol = null;
+        string trimmed = expr.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return false;
+        }
+
+        // Reject SQL boolean keywords so TRUE/FALSE are never mistaken for column names.
+        if (string.Equals(trimmed, "TRUE", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "FALSE", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "NULL", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        Match m = Regex.Match(
+            trimmed,
+            @"^(?:(?:""[^""]+""|\[[^\]]+\]|`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)\.)?(?:""[^""]+""|\[[^\]]+\]|`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)$");
+        if (!m.Success)
+        {
+            return false;
+        }
+
+        normalizedCol = NormalizeIdentifier(trimmed);
+        return !string.IsNullOrWhiteSpace(normalizedCol);
+    }
+
+    private static bool TryParseSqlConstantLiteral(string expr, out string? literal)
+    {
+        literal = null;
+        string trimmed = expr.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return false;
+        }
+
+        if (string.Equals(trimmed, "TRUE", StringComparison.OrdinalIgnoreCase))
+        {
+            literal = "1";
+            return true;
+        }
+
+        if (string.Equals(trimmed, "FALSE", StringComparison.OrdinalIgnoreCase))
+        {
+            literal = "0";
+            return true;
+        }
+
+        if (decimal.TryParse(trimmed, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out _))
+        {
+            literal = trimmed;
+            return true;
+        }
+
+        // Single-quoted string literal (including N'...' for SQL Server)
+        if ((trimmed.Length >= 2 && trimmed[0] == '\'' && trimmed[^1] == '\'')
+            || (trimmed.Length >= 3 && (trimmed[0] == 'N' || trimmed[0] == 'n') && trimmed[1] == '\'' && trimmed[^1] == '\''))
+        {
+            int start = trimmed[0] == '\'' ? 1 : 2;
+            string inner = trimmed[start..^1];
+            // Verify there are no unescaped interior quotes (which would indicate multiple tokens)
+            for (int i = 0; i < inner.Length; i++)
+            {
+                if (inner[i] == '\'')
+                {
+                    if (i + 1 < inner.Length && inner[i + 1] == '\'')
+                    {
+                        i++;
+                        continue;
+                    }
+
+                    return false;
+                }
+            }
+
+            literal = inner.Replace("''", "'", StringComparison.Ordinal);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static List<string> SplitTopLevelCsv(string listExpr)
+    {
+        List<string> items = [];
+        int start = 0;
+        int i = 0;
+        while (i < listExpr.Length)
+        {
+            if (TrySkipSqlLiteralOrComment(listExpr, ref i))
+            {
+                continue;
+            }
+
+            if (listExpr[i] == ',')
+            {
+                items.Add(listExpr[start..i].Trim());
+                start = i + 1;
+            }
+
+            i++;
+        }
+
+        items.Add(listExpr[start..].Trim());
+        return items;
     }
 
     private async Task<ClassifiedWriteStatementOwnership> ClassifySingleWriteStatementAsync(
@@ -1570,7 +2560,8 @@ public sealed class SecurityEntityOwnershipResolver
 
             if ((registeredUserClrType is not null && clr == registeredUserClrType)
                 || InheritsIdentityType(clr, "IdentityUser")
-                || (extraUserTableNames is not null && extraUserTableNames.Contains(normTable)))
+                || (extraUserTableNames is not null && extraUserTableNames.Contains(normTable))
+                || HasStructuralUserEntityProperties(entity))
             {
                 userEntities.Add(entity);
                 continue;
@@ -1580,7 +2571,8 @@ public sealed class SecurityEntityOwnershipResolver
                 || InheritsIdentityType(clr, "IdentityRole")
                 || InheritsIdentityType(clr, "IdentityUserRole")
                 || InheritsIdentityType(clr, "IdentityUserClaim")
-                || InheritsIdentityType(clr, "IdentityRoleClaim"))
+                || InheritsIdentityType(clr, "IdentityRoleClaim")
+                || HasStructuralRbacEntityShape(entity))
             {
                 rbacEntities.Add(entity);
             }
@@ -1837,6 +2829,273 @@ public sealed class SecurityEntityOwnershipResolver
         return false;
     }
 
+    private static bool HasStructuralUserEntityProperties(IEntityType entity)
+    {
+        bool hasUserHandle = false;
+        bool hasEmailOrCredential = false;
+        foreach (IProperty prop in entity.GetProperties())
+        {
+            string name = prop.Name;
+            if (name.Equals("UserName", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("NormalizedUserName", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("AccountHandle", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("LoginName", StringComparison.OrdinalIgnoreCase))
+            {
+                hasUserHandle = true;
+            }
+
+            if (name.Equals("Email", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("EmailAddress", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("NormalizedEmail", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("PasswordHash", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("SecurityStamp", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("UserGuid", StringComparison.OrdinalIgnoreCase))
+            {
+                hasEmailOrCredential = true;
+            }
+        }
+
+        return hasUserHandle && hasEmailOrCredential;
+    }
+
+    private static bool HasStructuralRbacEntityShape(IEntityType entity)
+    {
+        string clrName = entity.ClrType.Name;
+        bool hasRoleId = false;
+        bool hasPermissionId = false;
+        bool hasUserId = false;
+        bool hasPermissionMetadata = false;
+        bool hasRoleMetadata = false;
+
+        foreach (IProperty prop in entity.GetProperties())
+        {
+            string name = prop.Name;
+            if (name.Equals("RoleId", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("RoleEntityId", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("RoleGuid", StringComparison.OrdinalIgnoreCase))
+            {
+                hasRoleId = true;
+            }
+            else if (name.Equals("PermissionId", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("PermissionEntityId", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("PermissionGuid", StringComparison.OrdinalIgnoreCase))
+            {
+                hasPermissionId = true;
+            }
+            else if (name.Equals("UserId", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("UserGuid", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("AppUserId", StringComparison.OrdinalIgnoreCase))
+            {
+                hasUserId = true;
+            }
+
+            if (name.Equals("NormalizedName", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("IsStatic", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("DisplayName", StringComparison.OrdinalIgnoreCase))
+            {
+                hasRoleMetadata = true;
+            }
+
+            if (name.Equals("PermissionName", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("PermissionKey", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("UiKey", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("GroupName", StringComparison.OrdinalIgnoreCase))
+            {
+                hasPermissionMetadata = true;
+            }
+        }
+
+        // Join tables linking Role + Permission or User + Role.
+        if ((hasRoleId && hasPermissionId) || (hasRoleId && hasUserId))
+        {
+            return true;
+        }
+
+        // Non-ASP.NET-Identity Role / Permission entities (e.g., Muonroi MRole / MPermission),
+        // strictly excluding domain entities like book-author Person.
+        if (clrName.Equals("MRole", StringComparison.OrdinalIgnoreCase)
+            || clrName.Equals("AppRole", StringComparison.OrdinalIgnoreCase)
+            || clrName.Equals("ApplicationRole", StringComparison.OrdinalIgnoreCase)
+            || (clrName.Equals("Role", StringComparison.OrdinalIgnoreCase) && hasRoleMetadata))
+        {
+            return true;
+        }
+
+        if (clrName.Equals("MPermission", StringComparison.OrdinalIgnoreCase)
+            || clrName.Equals("AppPermission", StringComparison.OrdinalIgnoreCase)
+            || clrName.Equals("Permission", StringComparison.OrdinalIgnoreCase)
+            || hasPermissionMetadata)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    internal async Task<(List<string> ForeignUserIds, HashSet<string> ForeignUserTokens, List<string> RbacEntityIds)>
+        ReadForeignUserAndRbacSamplesAsync(
+            IServiceProvider? services,
+            IReadOnlySet<string> callerIdentityTokens,
+            CancellationToken cancellationToken = default)
+    {
+        List<string> foreignUserIds = [];
+        HashSet<string> foreignUserTokens = new(StringComparer.OrdinalIgnoreCase);
+        List<string> rbacEntityIds = [];
+
+        if (services is null)
+        {
+            return (foreignUserIds, foreignUserTokens, rbacEntityIds);
+        }
+
+        IServiceScopeFactory? scopeFactory = services.GetService<IServiceScopeFactory>();
+        if (scopeFactory is null)
+        {
+            return (foreignUserIds, foreignUserTokens, rbacEntityIds);
+        }
+
+        List<TableUserOwnershipInfo> targetTables;
+        lock (_sync)
+        {
+            targetTables = _tablesByNormalizedName.Values
+                .Where(static t => t.IsUserTable || t.IsRbacTable)
+                .ToList();
+        }
+
+        foreach (IGrouping<Type, TableUserOwnershipInfo> group in targetTables.GroupBy(static t => t.DbContextType))
+        {
+            try
+            {
+                using IServiceScope scope = scopeFactory.CreateScope();
+                if (scope.ServiceProvider.GetService(group.Key) is not DbContext dbContext)
+                {
+                    continue;
+                }
+
+                DbConnection conn = dbContext.Database.GetDbConnection();
+                bool openedHere = conn.State != ConnectionState.Open;
+                if (openedHere)
+                {
+                    await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                try
+                {
+                    SqlDialect dialect = DetectDialect(conn);
+                    foreach (TableUserOwnershipInfo table in group)
+                    {
+                        List<Dictionary<string, object?>> rows = await ReadRowsLimitedAsync(
+                                conn,
+                                dialect,
+                                table.SchemaName,
+                                table.TableName,
+                                maxRows: 25,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+
+                        foreach (Dictionary<string, object?> row in rows)
+                        {
+                            if (table.IsUserTable)
+                            {
+                                List<string> rowTokens = [];
+                                string? preferredId = null;
+                                foreach (KeyValuePair<string, object?> kvp in row)
+                                {
+                                    string? val = ConvertToKeyString(kvp.Value);
+                                    if (string.IsNullOrWhiteSpace(val))
+                                    {
+                                        continue;
+                                    }
+
+                                    string col = kvp.Key;
+                                    bool isIdCol = table.PrimaryKeyColumns.Any(pk => string.Equals(pk, col, StringComparison.OrdinalIgnoreCase))
+                                        || col.Equals("EntityId", StringComparison.OrdinalIgnoreCase)
+                                        || col.Equals("UserGuid", StringComparison.OrdinalIgnoreCase);
+                                    bool isIdentityCol = isIdCol
+                                        || col.Equals("UserName", StringComparison.OrdinalIgnoreCase)
+                                        || col.Equals("Email", StringComparison.OrdinalIgnoreCase)
+                                        || col.Equals("EmailAddress", StringComparison.OrdinalIgnoreCase)
+                                        || col.Equals("AccountHandle", StringComparison.OrdinalIgnoreCase);
+
+                                    if (isIdCol && (preferredId is null || Guid.TryParse(val, out _)))
+                                    {
+                                        preferredId = val;
+                                    }
+
+                                    if (isIdentityCol)
+                                    {
+                                        rowTokens.Add(val);
+                                    }
+                                }
+
+                                bool belongsToCaller = rowTokens.Any(t => callerIdentityTokens.Contains(t));
+                                if (!belongsToCaller)
+                                {
+                                    if (!string.IsNullOrWhiteSpace(preferredId)
+                                        && !foreignUserIds.Any(id => string.Equals(id, preferredId, StringComparison.OrdinalIgnoreCase)))
+                                    {
+                                        foreignUserIds.Add(preferredId);
+                                    }
+
+                                    foreach (string tok in rowTokens)
+                                    {
+                                        if (tok.Length >= 3 || Guid.TryParse(tok, out _))
+                                        {
+                                            foreignUserTokens.Add(tok);
+                                        }
+                                    }
+                                }
+                            }
+                            else if (table.IsRbacTable)
+                            {
+                                string? preferredId = null;
+                                foreach (KeyValuePair<string, object?> kvp in row)
+                                {
+                                    string? val = ConvertToKeyString(kvp.Value);
+                                    if (string.IsNullOrWhiteSpace(val))
+                                    {
+                                        continue;
+                                    }
+
+                                    if (table.PrimaryKeyColumns.Any(pk => string.Equals(pk, kvp.Key, StringComparison.OrdinalIgnoreCase))
+                                        || kvp.Key.Equals("EntityId", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        if (preferredId is null || Guid.TryParse(val, out _))
+                                        {
+                                            preferredId = val;
+                                        }
+                                    }
+                                }
+
+                                if (!string.IsNullOrWhiteSpace(preferredId)
+                                    && !rbacEntityIds.Any(id => string.Equals(id, preferredId, StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    rbacEntityIds.Add(preferredId);
+                                }
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    if (openedHere && conn.State == ConnectionState.Open)
+                    {
+                        await conn.CloseAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[SecurityEntityOwnershipResolver] Could not read foreign user/RBAC samples from '{DbContextType}': {Message}",
+                    group.Key.Name,
+                    ex.Message);
+            }
+        }
+
+        return (foreignUserIds, foreignUserTokens, rbacEntityIds);
+    }
+
     private static bool InheritsIdentityType(Type clrType, string identityTypeName)
     {
         Type? cur = clrType;
@@ -1978,6 +3237,35 @@ public sealed class SecurityEntityOwnershipResolver
         }
 
         return null;
+    }
+
+    private static async Task<List<Dictionary<string, object?>>> ReadRowsLimitedAsync(
+        DbConnection conn,
+        SqlDialect dialect,
+        string? schemaName,
+        string tableName,
+        int maxRows,
+        CancellationToken cancellationToken)
+    {
+        List<Dictionary<string, object?>> rows = [];
+        string qualified = FormatQualifiedTable(schemaName, tableName, dialect);
+        using DbCommand cmd = conn.CreateCommand();
+        cmd.CommandText = $"SELECT * FROM {qualified}";
+        using DbDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (rows.Count < maxRows && await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            Dictionary<string, object?> row = new(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < reader.FieldCount; i++)
+            {
+                row[reader.GetName(i)] = await reader.IsDBNullAsync(i, cancellationToken).ConfigureAwait(false)
+                    ? null
+                    : reader.GetValue(i);
+            }
+
+            rows.Add(row);
+        }
+
+        return rows;
     }
 
     private static async Task<string?> ReadSingleColumnValueAsync(

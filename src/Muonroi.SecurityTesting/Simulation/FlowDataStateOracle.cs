@@ -1881,6 +1881,11 @@ public static class FlowDataStateOracle
 
         if (isSameTenantCheck)
         {
+            List<FlowEntityRowSnapshot>? additionalVictimSnapshots = returnedElementSnapshots is { Count: > 0 }
+                ? returnedElementSnapshots.Values
+                    .Where(static s => s is { Found: true } && s.ColumnValues.Count > 0)
+                    .ToList()
+                : null;
             SameTenantGateDecision sameTenantGate = CrossTenantVerdictGate.EvaluateSameTenant(
                 CrossTenantOperationKind.Read,
                 ownerSnapshot,
@@ -1893,7 +1898,8 @@ public static class FlowDataStateOracle
                 appProvenUserFilters: appProvenUserFilters,
                 targetEntityId: targetEntityId,
                 entityOwnershipResolver: entityOwnershipResolver,
-                attackerSqlStatements: attackerSqlStatements);
+                attackerSqlStatements: attackerSqlStatements,
+                additionalLeakedRowSnapshots: additionalVictimSnapshots);
 
             if (!sameTenantGate.HasOwnershipOrAuthProof)
             {

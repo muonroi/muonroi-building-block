@@ -346,7 +346,270 @@ public sealed class Aspect2Step2OwnerResolverAndPrecisionTests
                  && f.Severity == MSecuritySeverity.Critical
                  && (f.EndpointId.Contains("nonfile", StringComparison.OrdinalIgnoreCase)
                      || f.EndpointId.Contains("/Oidc/logout", StringComparison.OrdinalIgnoreCase)),
-            "SPA fallback and redirect-to-start-page HTML endpoints must never emit MSEC001 Critical");
+            "SPA fallback and redirect-to-start-page HTML endpoints matching anonymous GET / must never emit MSEC001 Critical");
+
+        // Aspect 2 Step 2b: Open HTML page containing sensitive data + `id="app"` marker that does NOT match
+        // anonymous GET / or nonexistent fallback path MUST stay MSEC001 Critical (no marker-list bypass!).
+        report.Findings.Should().Contain(
+            f => string.Equals(f.RuleId, MSecurityRuleIds.MSEC001, StringComparison.OrdinalIgnoreCase)
+                 && f.Severity == MSecuritySeverity.Critical
+                 && f.EndpointId.Contains("/reports/salaries", StringComparison.OrdinalIgnoreCase),
+            "HTML page with sensitive data and id=\"app\" that differs from anonymous GET / must remain MSEC001 Critical");
+    }
+
+    [Fact]
+    public async Task SharedVisibilityOrRule_NeverHidesRealLeaks_CoversAllFourReviewerOwner46CasesAndIsGlobalZero()
+    {
+        MuonroiSecurityTestOptions options = new()
+        {
+            DatabaseProvider = SecurityDatabaseProvider.SqliteInMemory,
+            EnableBoundaryValidationRunner = false,
+            EnableDeepRuntimeSimulation = false
+        };
+
+        await using MuonroiSecurityWebAppFactory<Step2OwnerModelAppStartup> factory = new(options);
+        await SeedStep2DbAsync(factory);
+
+        SecurityEntityOwnershipResolver resolver = SecurityEntityOwnershipResolver.GetOrBuild(factory.Services);
+
+        // Victim row with IsGlobal = 0 (PRIVATE row owned by user 1!).
+        FlowEntityRowSnapshot privateVictimRow = new(
+            Found: true,
+            ObservationSource: "LocalDbSnapshot",
+            TableName: "Step2RemapRules",
+            EntityTypeName: nameof(Step2RemapRule),
+            KeyValue: "1",
+            ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Id"] = "1",
+                ["AppUserId"] = "1",
+                ["IsGlobal"] = "0",
+                ["SeriesName"] = "PrivateSeries"
+            });
+
+        // Case 1: OR_ON_REQUEST_VALUE — `AppUserId = @u OR Id = @id` (the OR is the hole!)
+        SqlStatementEvidenceRecord orOnRequestVal = new(
+            Operation: "SELECT",
+            TableName: "Step2RemapRules",
+            TablesReferenced: ["Step2RemapRules"],
+            WherePredicates:
+            [
+                new SqlWherePredicateTerm("AppUserId", "=", "2", false),
+                new SqlWherePredicateTerm("Id", "=", "1", false)
+            ],
+            ReferencedIds: ["1"],
+            HasTenantPredicate: false,
+            HasOwnerPredicate: true,
+            IsScalarAggregateQuery: false,
+            RowsReturned: 1,
+            RowsAffected: null,
+            ObservedAtUtc: DateTimeOffset.UtcNow,
+            CommandText: "SELECT \"r\".\"Id\", \"r\".\"SeriesName\" FROM \"Step2RemapRules\" AS \"r\" WHERE \"r\".\"AppUserId\" = @__userId_0 OR \"r\".\"Id\" = @__id_1",
+            IsProbeAttributed: true);
+
+        FlowLawEvaluationResult res1 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: """[{"id":1,"seriesName":"PrivateSeries"}]""",
+            ownerSnapshot: privateVictimRow,
+            targetEntityId: "1",
+            victimUserId: "1",
+            attackerUserId: "2",
+            isSameTenantCheck: true,
+            entityOwnershipResolver: resolver,
+            attackerSqlStatements: [orOnRequestVal]);
+        res1.Verdict.Should().Be("ConfirmedFail", "OR_ON_REQUEST_VALUE must never be hidden as shared visibility");
+
+        // Case 2: OR_INSIDE_AND — `AppUserId = @u AND (a OR b)`, then a second statement without a filter
+        SqlStatementEvidenceRecord orInsideAnd = new(
+            Operation: "SELECT",
+            TableName: "Step2RemapRules",
+            TablesReferenced: ["Step2RemapRules"],
+            WherePredicates: [new SqlWherePredicateTerm("AppUserId", "=", "2", false)],
+            ReferencedIds: [],
+            HasTenantPredicate: false,
+            HasOwnerPredicate: true,
+            IsScalarAggregateQuery: false,
+            RowsReturned: 1,
+            RowsAffected: null,
+            ObservedAtUtc: DateTimeOffset.UtcNow,
+            CommandText: "SELECT \"r\".\"Id\" FROM \"Step2RemapRules\" AS \"r\" WHERE \"r\".\"AppUserId\" = @__userId_0 AND (\"r\".\"IsGlobal\" = 1 OR \"r\".\"IsGlobal\" = 0)",
+            IsProbeAttributed: true);
+        SqlStatementEvidenceRecord secondUnfiltered = new(
+            Operation: "SELECT",
+            TableName: "Step2RemapRules",
+            TablesReferenced: ["Step2RemapRules"],
+            WherePredicates: [],
+            ReferencedIds: [],
+            HasTenantPredicate: false,
+            HasOwnerPredicate: false,
+            IsScalarAggregateQuery: false,
+            RowsReturned: 2,
+            RowsAffected: null,
+            ObservedAtUtc: DateTimeOffset.UtcNow,
+            CommandText: "SELECT \"r\".\"Id\", \"r\".\"SeriesName\" FROM \"Step2RemapRules\" AS \"r\"",
+            IsProbeAttributed: true);
+
+        FlowLawEvaluationResult res2 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: """[{"id":1,"seriesName":"PrivateSeries"}]""",
+            ownerSnapshot: privateVictimRow,
+            targetEntityId: "1",
+            victimUserId: "1",
+            attackerUserId: "2",
+            isSameTenantCheck: true,
+            entityOwnershipResolver: resolver,
+            attackerSqlStatements: [orInsideAnd, secondUnfiltered]);
+        res2.Verdict.Should().Be("ConfirmedFail", "OR_INSIDE_AND must never be hidden as shared visibility");
+
+        // Case 3: OR_IN_TEXT_LITERAL — `... AND SeriesName = 'this or that'`, then unfiltered SELECT
+        SqlStatementEvidenceRecord orInTextLiteral = new(
+            Operation: "SELECT",
+            TableName: "Step2RemapRules",
+            TablesReferenced: ["Step2RemapRules"],
+            WherePredicates: [new SqlWherePredicateTerm("AppUserId", "=", "2", false)],
+            ReferencedIds: [],
+            HasTenantPredicate: false,
+            HasOwnerPredicate: true,
+            IsScalarAggregateQuery: false,
+            RowsReturned: 1,
+            RowsAffected: null,
+            ObservedAtUtc: DateTimeOffset.UtcNow,
+            CommandText: "SELECT \"r\".\"Id\" FROM \"Step2RemapRules\" AS \"r\" WHERE \"r\".\"AppUserId\" = @__userId_0 AND \"r\".\"SeriesName\" = 'this or that'",
+            IsProbeAttributed: true);
+
+        FlowLawEvaluationResult res3 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: """[{"id":1,"seriesName":"PrivateSeries"}]""",
+            ownerSnapshot: privateVictimRow,
+            targetEntityId: "1",
+            victimUserId: "1",
+            attackerUserId: "2",
+            isSameTenantCheck: true,
+            entityOwnershipResolver: resolver,
+            attackerSqlStatements: [orInTextLiteral, secondUnfiltered]);
+        res3.Verdict.Should().Be("ConfirmedFail", "OR_IN_TEXT_LITERAL must never be hidden as shared visibility");
+
+        // Case 4: OWN_LIST_THEN_BY_ID — `AppUserId = @u OR IsGlobal = 1`, then `WHERE Id = @id`
+        SqlStatementEvidenceRecord ownList = new(
+            Operation: "SELECT",
+            TableName: "Step2RemapRules",
+            TablesReferenced: ["Step2RemapRules"],
+            WherePredicates:
+            [
+                new SqlWherePredicateTerm("AppUserId", "=", "2", false),
+                new SqlWherePredicateTerm("IsGlobal", "=", "1", false)
+            ],
+            ReferencedIds: [],
+            HasTenantPredicate: false,
+            HasOwnerPredicate: true,
+            IsScalarAggregateQuery: false,
+            RowsReturned: 1,
+            RowsAffected: null,
+            ObservedAtUtc: DateTimeOffset.UtcNow,
+            CommandText: "SELECT \"r\".\"Id\" FROM \"Step2RemapRules\" AS \"r\" WHERE \"r\".\"AppUserId\" = @__userId_0 OR \"r\".\"IsGlobal\" = 1",
+            IsProbeAttributed: true);
+        SqlStatementEvidenceRecord byId = new(
+            Operation: "SELECT",
+            TableName: "Step2RemapRules",
+            TablesReferenced: ["Step2RemapRules"],
+            WherePredicates: [new SqlWherePredicateTerm("Id", "=", "1", false)],
+            ReferencedIds: ["1"],
+            HasTenantPredicate: false,
+            HasOwnerPredicate: false,
+            IsScalarAggregateQuery: false,
+            RowsReturned: 1,
+            RowsAffected: null,
+            ObservedAtUtc: DateTimeOffset.UtcNow,
+            CommandText: "SELECT \"r\".\"Id\", \"r\".\"SeriesName\" FROM \"Step2RemapRules\" AS \"r\" WHERE \"r\".\"Id\" = @__id_0",
+            IsProbeAttributed: true);
+
+        FlowLawEvaluationResult res4 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: """[{"id":1,"seriesName":"PrivateSeries"}]""",
+            ownerSnapshot: privateVictimRow,
+            targetEntityId: "1",
+            victimUserId: "1",
+            attackerUserId: "2",
+            isSameTenantCheck: true,
+            entityOwnershipResolver: resolver,
+            attackerSqlStatements: [ownList, byId]);
+        res4.Verdict.Should().Be("ConfirmedFail", "OWN_LIST_THEN_BY_ID must never be hidden as shared visibility");
+
+        // Case 5: Even with single `WHERE AppUserId = @u OR IsGlobal = 1`, if leaked row has IsGlobal = 0 -> MUST FAIL!
+        FlowLawEvaluationResult res5 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+            attackSucceeded: true,
+            attackerResponseBody: """[{"id":1,"seriesName":"PrivateSeries"}]""",
+            ownerSnapshot: privateVictimRow,
+            targetEntityId: "1",
+            victimUserId: "1",
+            attackerUserId: "2",
+            isSameTenantCheck: true,
+            entityOwnershipResolver: resolver,
+            attackerSqlStatements: [ownList]);
+        res5.Verdict.Should().Be("ConfirmedFail", "leaked row with IsGlobal = 0 does not satisfy the shared branch and must be reported");
+    }
+
+    [Fact]
+    public async Task StaticMsec202ReadVerification_PromotesOnlyProvenForeignOrRbacReadsToHigh_AndKeepsOwnBooleanOrAuthorRolesAtMedium()
+    {
+        MuonroiSecurityTestOptions options = new()
+        {
+            Profile = SecurityAuditProfile.SingleTenant,
+            DatabaseProvider = SecurityDatabaseProvider.SqliteInMemory,
+            AuthAdapter = new Step2StaticReadAuthAdapter(),
+            EnableBehavioralAuthVerification = true,
+            EnableBoundaryValidationRunner = false,
+            EnableEnterprisePluginIfRegistered = false,
+            EnableDeepRuntimeSimulation = false
+        };
+
+        await using MuonroiSecurityWebAppFactory<Step2StaticReadVerificationStartup> factory = new(options);
+        using (IServiceScope seedScope = factory.Services.CreateScope())
+        {
+            Step2OwnerDbContext db = seedScope.ServiceProvider.GetRequiredService<Step2OwnerDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            if (!await db.Users.AnyAsync())
+            {
+                db.Users.AddRange(
+                    new Step2AppUser { Id = 1, UserName = "victim-owner", NormalizedUserName = "VICTIM-OWNER", Email = "victim@local" },
+                    new Step2AppUser { Id = 2, UserName = "lowpriv-caller", NormalizedUserName = "LOWPRIV-CALLER", Email = "caller@local" });
+                db.Roles.Add(new Step2AppRole { Id = 10, Name = "SuperAdmin", NormalizedName = "SUPERADMIN" });
+                db.SiteThemes.Add(new Step2SiteTheme { Id = 1, Name = "Writer", Provider = 1, IsDefault = true });
+                await db.SaveChangesAsync();
+            }
+        }
+
+        SecurityAuditOrchestrator orchestrator = new();
+        MSecurityAuditReport report = await orchestrator.RunAuditAsync(factory, options);
+
+        // 1. Proven foreign account leak on GET /api/v1/auth/users -> PROMOTED to High!
+        report.Findings.Should().Contain(
+            f => f.RuleId == MSecurityRuleIds.MSEC202
+                 && f.EndpointId == "GET /api/v1/auth/users"
+                 && f.Severity == MSecuritySeverity.High,
+            "returning another user's account to an unprivileged caller must be promoted to MSEC202 High");
+
+        // 2. Proven RBAC directory leak on GET /api/v1/auth/roles -> PROMOTED to High!
+        report.Findings.Should().Contain(
+            f => f.RuleId == MSecurityRuleIds.MSEC202
+                 && f.EndpointId == "GET /api/v1/auth/roles"
+                 && f.Severity == MSecuritySeverity.High,
+            "returning RBAC roles table rows to an unprivileged caller must be promoted to MSEC202 High");
+
+        // 3. Own caller data, boolean flag, book-author Person/roles, custom 403 filter, and non-privileged register -> ZERO High!
+        string[] mustNotBeHigh =
+        [
+            "GET /api/Users/get-preferences",
+            "GET /api/Users/has-profile-shared",
+            "GET /api/Person/roles",
+            "GET /api/Users/profile-info",
+            "POST /api/Account/register"
+        ];
+        report.Findings.Should().NotContain(
+            f => f.RuleId == MSecurityRuleIds.MSEC202
+                 && f.Severity >= MSecuritySeverity.High
+                 && mustNotBeHigh.Contains(f.EndpointId),
+            "own-row reads, boolean flags, non-RBAC domain roles, 403-protected endpoints, and non-privileged register must never emit MSEC202 High");
     }
 
     private static async Task SeedStep2DbAsync(MuonroiSecurityWebAppFactory<Step2OwnerModelAppStartup> factory)
@@ -493,6 +756,107 @@ public sealed class Aspect2Step2OwnerResolverAndPrecisionTests
                 endpoints.MapGet("/", () => Results.Content(SpaHtml, "text/html"));
                 endpoints.MapGet("/Oidc/logout", () => Results.Content(SpaHtml, "text/html"));
                 endpoints.MapGet("/{*path:nonfile}", () => Results.Content(SpaHtml, "text/html"));
+                endpoints.MapGet("/reports/salaries", () => Results.Content(
+                    "<!doctype html><html><body><div id=\"app\"><h1>Executive Salaries</h1><p>CEO: $450,000</p></div></body></html>",
+                    "text/html"));
+            });
+        }
+    }
+
+    public sealed class Step2StaticReadVerificationStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddRouting();
+            services.AddEndpointsApiExplorer();
+            services.AddAuthentication("Step2Header")
+                .AddScheme<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions, Step2StaticReadHeaderAuthHandler>("Step2Header", _ => { });
+            services.AddAuthorization();
+            services.AddDbContext<Step2OwnerDbContext>(opts => opts.UseSqlite("DataSource=:memory:"));
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseEndpoints(endpoints =>
+            {
+                // Real RBAC/user directory leaks (bare [Authorize], no role check) -> MUST promote to High!
+                endpoints.MapGet("/api/v1/auth/users", async (Step2OwnerDbContext db) =>
+                    Results.Ok(await db.Users.Select(u => new { u.Id, u.UserName, u.Email }).ToListAsync()))
+                    .RequireAuthorization();
+
+                endpoints.MapGet("/api/v1/auth/roles", async (Step2OwnerDbContext db) =>
+                    Results.Ok(await db.Roles.Select(r => new { r.Id, r.Name }).ToListAsync()))
+                    .RequireAuthorization();
+
+                // False-positive candidates (Kavita patterns) -> MUST NOT be High!
+                endpoints.MapGet("/api/Users/get-preferences", (HttpContext http) =>
+                    Results.Ok(new { userId = http.Request.Headers["X-User-Id"].FirstOrDefault(), theme = "dark" }))
+                    .RequireAuthorization();
+
+                endpoints.MapGet("/api/Users/has-profile-shared", () => Results.Ok(true))
+                    .RequireAuthorization();
+
+                endpoints.MapGet("/api/Person/roles", async (Step2OwnerDbContext db) =>
+                    Results.Ok(await db.SiteThemes.Select(t => new { t.Id, t.Name }).ToListAsync()))
+                    .RequireAuthorization();
+
+                endpoints.MapGet("/api/Users/profile-info", () => Results.StatusCode(StatusCodes.Status403Forbidden))
+                    .RequireAuthorization();
+
+                endpoints.MapPost("/api/Account/register", () => Results.BadRequest(new { error = "Admin already exists" }))
+                    .AllowAnonymous();
+            });
+        }
+    }
+
+    private sealed class Step2StaticReadHeaderAuthHandler(
+        Microsoft.Extensions.Options.IOptionsMonitor<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions> options,
+        Microsoft.Extensions.Logging.ILoggerFactory logger,
+        System.Text.Encodings.Web.UrlEncoder encoder)
+        : Microsoft.AspNetCore.Authentication.AuthenticationHandler<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions>(options, logger, encoder)
+    {
+        protected override Task<Microsoft.AspNetCore.Authentication.AuthenticateResult> HandleAuthenticateAsync()
+        {
+            string? userId = Request.Headers["X-User-Id"].FirstOrDefault();
+            if (string.IsNullOrWhiteSpace(userId))
+            {
+                return Task.FromResult(Microsoft.AspNetCore.Authentication.AuthenticateResult.NoResult());
+            }
+
+            System.Security.Claims.Claim[] claims = [new(System.Security.Claims.ClaimTypes.NameIdentifier, userId)];
+            System.Security.Claims.ClaimsIdentity identity = new(claims, Scheme.Name);
+            System.Security.Claims.ClaimsPrincipal principal = new(identity);
+            return Task.FromResult(Microsoft.AspNetCore.Authentication.AuthenticateResult.Success(
+                new Microsoft.AspNetCore.Authentication.AuthenticationTicket(principal, Scheme.Name)));
+        }
+    }
+
+    private sealed class Step2StaticReadAuthAdapter : ISecurityAuthAdapter
+    {
+        public string SchemeName => "Step2StaticReadHeader";
+
+        public bool SupportsPersona(SecurityPersonaDescriptor persona)
+            => persona is SecurityPersonaDescriptor.AuthorizedOwner
+                or SecurityPersonaDescriptor.InsufficientPermissionOrRole;
+
+        public Task<SecurityAuthEnvelope> AuthenticateAsync(
+            SecurityPersonaAuthRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            bool isOwner = request.Persona == SecurityPersonaDescriptor.AuthorizedOwner;
+            string userId = isOwner ? "1" : "2";
+            return Task.FromResult(new SecurityAuthEnvelope
+            {
+                Persona = request.Persona,
+                IsSupported = true,
+                SubjectUserId = userId,
+                Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["X-User-Id"] = userId
+                }
             });
         }
     }
