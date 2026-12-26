@@ -4,6 +4,15 @@ using Muonroi.SecurityTesting.Simulation;
 namespace Muonroi.SecurityTesting.Enterprise.Iast;
 
 /// <summary>
+/// Structured record of a substantive mutating SQL command executed within a <see cref="SecurityProbeCaptureScope"/> (Wave 38 G2).
+/// </summary>
+internal sealed record ExecutedSqlWriteRecord(
+    string CommandText,
+    IReadOnlyList<string> TableNames,
+    IReadOnlyList<string> ParameterValues,
+    string? DatabaseIsolationKey);
+
+/// <summary>
 /// Captures SQL, HTTP SSRF, sensitive leak, message bus, and background job telemetry for a single active runtime security probe.
 /// </summary>
 public sealed class SecurityProbeCaptureScope : IDisposable
@@ -12,6 +21,7 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     private readonly Action? _onSqlObserved;
     private readonly ConcurrentQueue<string> _executedSqlCommands = new();
     private readonly ConcurrentQueue<string> _executedWriteSqlCommands = new();
+    private readonly ConcurrentQueue<ExecutedSqlWriteRecord> _executedWriteRecords = new();
     private readonly ConcurrentQueue<string> _executedWriteDatabaseKeys = new();
     private readonly ConcurrentQueue<string> _executedPassiveWriteSqlCommands = new();
     private readonly IReadOnlyList<string> _additionalPassiveWriteTablePatterns;
@@ -83,6 +93,12 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     public IReadOnlyCollection<string> ExecutedWriteSqlCommands => _executedWriteSqlCommands;
 
     /// <summary>
+    /// Gets structured records (SQL text, extracted target table names, sanitized scalar parameter values,
+    /// and physical database isolation key) for substantive mutating SQL commands executed in this probe (Wave 38 G2).
+    /// </summary>
+    internal IReadOnlyCollection<ExecutedSqlWriteRecord> ExecutedWriteRecords => _executedWriteRecords;
+
+    /// <summary>
     /// Gets relational database isolation keys (for example <c>DataSource|Database</c> or distinct
     /// in-memory connection identifiers) observed for substantive mutating SQL commands in this probe (Wave 35 Y1).
     /// </summary>
@@ -144,7 +160,15 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     /// <param name="isWriteCommand">Whether the SQL command performs a write/mutation.</param>
     /// <param name="rowsAffected">Optional number of rows affected reported by the database driver.</param>
     /// <param name="databaseIsolationKey">Optional physical database identity (<c>DataSource|Database</c> or unique in-memory connection token).</param>
-    public void RecordSqlCommand(string commandText, bool isWriteCommand, int? rowsAffected, string? databaseIsolationKey)
+    public void RecordSqlCommand(string commandText, bool isWriteCommand, int? rowsAffected, string? databaseIsolationKey) =>
+        RecordSqlCommand(commandText, isWriteCommand, rowsAffected, databaseIsolationKey, parameterValues: null);
+
+    internal void RecordSqlCommand(
+        string commandText,
+        bool isWriteCommand,
+        int? rowsAffected,
+        string? databaseIsolationKey,
+        IReadOnlyList<string>? parameterValues)
     {
         if (string.IsNullOrWhiteSpace(commandText))
         {
@@ -172,6 +196,11 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         }
 
         _executedWriteSqlCommands.Enqueue(commandText);
+        _executedWriteRecords.Enqueue(new ExecutedSqlWriteRecord(
+            CommandText: commandText,
+            TableNames: DbCommandTaintInterceptor.ExtractMutatedTableNames(commandText),
+            ParameterValues: parameterValues ?? Array.Empty<string>(),
+            DatabaseIsolationKey: string.IsNullOrWhiteSpace(databaseIsolationKey) ? null : databaseIsolationKey.Trim()));
         if (!string.IsNullOrWhiteSpace(databaseIsolationKey))
         {
             _executedWriteDatabaseKeys.Enqueue(databaseIsolationKey.Trim());

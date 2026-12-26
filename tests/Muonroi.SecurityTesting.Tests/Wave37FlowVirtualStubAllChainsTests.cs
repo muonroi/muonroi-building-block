@@ -50,6 +50,21 @@ public sealed class Wave37FlowVirtualStubAllChainsTests
             hasOwnerTenantDomainWritePassProof: true);
         virtualDbPass.Outcome.Should().Be(VirtualDownstreamEvidenceOutcome.AllowPassFromDbProof);
         virtualDbPass.MustDegradeToNotEvaluated.Should().BeFalse();
+
+        VirtualDownstreamEvidenceDecision virtualRealPeer = VirtualDownstreamEvidenceGate.Evaluate(
+            hitVirtualHttp: true,
+            hitVirtualGrpc: false,
+            hasTargetDbFailProof: false,
+            hasOwnerTenantDomainWritePassProof: false,
+            hasRealPeerTargetEvidence: true);
+        virtualRealPeer.Outcome.Should().Be(VirtualDownstreamEvidenceOutcome.AllowFailFromRealPeerProof);
+        virtualRealPeer.MustDegradeToNotEvaluated.Should().BeFalse();
+
+        VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(["Reports"], "/api/v1/reports/{id}").Should().BeTrue();
+        VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(["dbo.Orders"], "/api/v1/orders/{id}/approve").Should().BeTrue();
+        VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(["RecentReports"], "/api/v1/reports/{id}").Should().BeFalse();
+        VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(["RecentReports"], "/api/v1/summary").Should().BeFalse();
+        VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable([], "/api/v1/reports/{id}").Should().BeFalse();
     }
 
     [Theory]

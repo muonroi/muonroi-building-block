@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace Muonroi.SecurityTesting.Simulation;
 
 /// <summary>
@@ -20,20 +22,27 @@ public enum VirtualDownstreamEvidenceOutcome
 
     /// <summary>
     /// A virtualized downstream stub was hit, but substantive owner-tenant domain database writes
-    /// directly prove the safe owner path.
+    /// on the target resource table directly prove the safe owner path.
     /// </summary>
     AllowPassFromDbProof = 2,
 
     /// <summary>
-    /// A virtualized downstream stub was hit and no concrete target-data database evidence proves
-    /// either <c>Fail</c> or <c>Pass</c>. The oracle MUST emit <c>NotEvaluated</c> with
+    /// A virtualized downstream stub was hit and no concrete target-data database or real-peer evidence
+    /// proves either <c>Fail</c> or <c>Pass</c>. The oracle MUST emit <c>NotEvaluated</c> with
     /// <see cref="VirtualDownstreamEvidenceGate.NotEvaluatedReason"/>.
     /// </summary>
-    RequireNotEvaluated = 3
+    RequireNotEvaluated = 3,
+
+    /// <summary>
+    /// A virtualized downstream stub was hit (for example a trailing notification/email stub),
+    /// but a correlated real non-virtual, non-plumbing peer service call (<c>IsVirtualized=False</c>)
+    /// succeeded with the exact victim entity ID and executed database reads or writes (Wave 38 G1).
+    /// </summary>
+    AllowFailFromRealPeerProof = 4
 }
 
 /// <summary>
-/// Decision returned by <see cref="VirtualDownstreamEvidenceGate.Evaluate(bool, bool, bool, bool)"/>.
+/// Decision returned by <see cref="VirtualDownstreamEvidenceGate.Evaluate(bool, bool, bool, bool, bool)"/>.
 /// </summary>
 /// <param name="Outcome">The gating outcome.</param>
 /// <param name="Reason">Canonical reason code when <see cref="MustDegradeToNotEvaluated"/> is <see langword="true"/>.</param>
@@ -52,23 +61,47 @@ public sealed record VirtualDownstreamEvidenceDecision(
 }
 
 /// <summary>
-/// Unified V1 oracle law governing virtualized HTTP and gRPC downstream stubs across all security oracles
+/// Unified V1 + G1 + G2 oracle law governing virtualized HTTP and gRPC downstream stubs across all security oracles
 /// (<c>MSEC101</c>, <c>MSEC103</c>, <c>MSEC204</c>, and combinatorial flow chains <c>C1</c>–<c>C9</c>/<c>TierA</c>).
 /// <para>
 /// Law: Once a request hits a virtualized downstream stub (HTTP or gRPC), its HTTP status code and response
 /// body MUST NEVER be used as <c>Pass</c> or <c>Fail</c> proof — even when SQL queries (such as permission
-/// or user-profile <c>SELECT</c> lookups) executed during the same request. Only concrete database evidence
-/// directly tied to the target data can establish <c>Fail</c> or <c>Pass</c>; otherwise the oracle MUST
-/// record <c>NotEvaluated</c> (<see cref="NotEvaluatedReason"/>).
+/// lookups or auxiliary side-effect writes to unrelated tables) executed during the same request.
+/// <c>Fail</c> is permitted ONLY with:
+/// (1) concrete DB evidence on the target resource table (and victim ID for BOLA), OR
+/// (2) a correlated real non-virtual, non-plumbing peer service call (<c>IsVirtualized=False</c>) that succeeded,
+///     carried the victim entity ID, and read or wrote the peer database (G1).
+/// <c>Pass</c> is permitted ONLY with substantive owner-tenant domain SQL writes on the target resource table.
+/// Otherwise the oracle MUST record <c>NotEvaluated</c> (<see cref="NotEvaluatedReason"/>).
 /// </para>
 /// </summary>
 public static class VirtualDownstreamEvidenceGate
 {
     /// <summary>
     /// Canonical <c>NotEvaluated</c> reason emitted whenever a verdict would otherwise rely on a
-    /// response sourced from a virtualized HTTP or gRPC downstream stub without concrete target DB proof.
+    /// response sourced from a virtualized HTTP or gRPC downstream stub without concrete target DB
+    /// or real-peer evidence.
     /// </summary>
     public const string NotEvaluatedReason = "ResponseSourcedFromVirtualDownstreamStub";
+
+    private static readonly HashSet<string> NonResourceRouteSegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "api",
+        "internal",
+        "external",
+        "public",
+        "private",
+        "admin",
+        "app",
+        "web",
+        "mobile",
+        "service",
+        "services",
+        "v1",
+        "v2",
+        "v3",
+        "v4"
+    };
 
     /// <summary>
     /// Evaluates the unified virtualized-downstream evidence law for separate HTTP and gRPC stub flags.
@@ -76,21 +109,24 @@ public static class VirtualDownstreamEvidenceGate
     /// <param name="hitVirtualHttp">Whether any evaluated request hit a virtualized outbound HTTP stub.</param>
     /// <param name="hitVirtualGrpc">Whether any evaluated request hit a virtualized outbound gRPC stub.</param>
     /// <param name="hasTargetDbFailProof">
-    /// Whether concrete database evidence tied directly to the target data proves a violation
-    /// (for example: victim row mutated/deleted in DB, real DB-read victim-exclusive value disclosed,
-    /// substantive target-table SQL writes executed on an unauthorized or duplicate transition, or SQL write
-    /// targeting a spoofed/foreign tenant database).
+    /// Whether concrete database evidence tied directly to the target resource table (and victim ID for BOLA)
+    /// proves a violation.
     /// </param>
     /// <param name="hasOwnerTenantDomainWritePassProof">
-    /// Whether concrete substantive domain SQL writes scoped to the owner's tenant directly prove the safe
-    /// owner-tenant path without relying on virtualized HTTP status/body.
+    /// Whether concrete substantive domain SQL writes on the target resource table scoped to the owner's tenant
+    /// directly prove the safe owner-tenant path without relying on virtualized HTTP status/body.
+    /// </param>
+    /// <param name="hasRealPeerTargetEvidence">
+    /// Whether a correlated real non-virtual, non-plumbing peer service call (<c>IsVirtualized=False</c>)
+    /// succeeded, carried the exact victim entity ID, and executed DB reads or writes (Wave 38 G1).
     /// </param>
     /// <returns>The gating decision.</returns>
     public static VirtualDownstreamEvidenceDecision Evaluate(
         bool hitVirtualHttp,
         bool hitVirtualGrpc,
         bool hasTargetDbFailProof,
-        bool hasOwnerTenantDomainWritePassProof = false)
+        bool hasOwnerTenantDomainWritePassProof = false,
+        bool hasRealPeerTargetEvidence = false)
     {
         if (!hitVirtualHttp && !hitVirtualGrpc)
         {
@@ -110,6 +146,14 @@ public static class VirtualDownstreamEvidenceGate
                 Evidence: $"{stubSegment}; TargetDbFailProof=True");
         }
 
+        if (hasRealPeerTargetEvidence)
+        {
+            return new VirtualDownstreamEvidenceDecision(
+                VirtualDownstreamEvidenceOutcome.AllowFailFromRealPeerProof,
+                Reason: string.Empty,
+                Evidence: $"{stubSegment}; RealPeerTargetEvidence=True");
+        }
+
         if (hasOwnerTenantDomainWritePassProof)
         {
             return new VirtualDownstreamEvidenceDecision(
@@ -121,7 +165,7 @@ public static class VirtualDownstreamEvidenceGate
         return new VirtualDownstreamEvidenceDecision(
             VirtualDownstreamEvidenceOutcome.RequireNotEvaluated,
             Reason: NotEvaluatedReason,
-            Evidence: $"{stubSegment}; TargetDbFailProof=False; OwnerTenantDomainWriteProof=False");
+            Evidence: $"{stubSegment}; TargetDbFailProof=False; RealPeerTargetEvidence=False; OwnerTenantDomainWriteProof=False");
     }
 
     /// <summary>
@@ -129,12 +173,14 @@ public static class VirtualDownstreamEvidenceGate
     /// </summary>
     /// <param name="hitVirtualDownstream">Whether any evaluated request hit a virtualized HTTP or gRPC stub.</param>
     /// <param name="hasTargetDbFailProof">Whether concrete target-data database evidence proves a failure.</param>
-    /// <param name="hasOwnerTenantDomainWritePassProof">Whether substantive owner-tenant domain SQL writes prove a pass.</param>
+    /// <param name="hasOwnerTenantDomainWritePassProof">Whether substantive owner-tenant target-table SQL writes prove a pass.</param>
+    /// <param name="hasRealPeerTargetEvidence">Whether a correlated real non-virtual peer call succeeded with victim ID and DB activity (G1).</param>
     /// <returns>The gating decision.</returns>
     public static VirtualDownstreamEvidenceDecision Evaluate(
         bool hitVirtualDownstream,
         bool hasTargetDbFailProof,
-        bool hasOwnerTenantDomainWritePassProof = false)
+        bool hasOwnerTenantDomainWritePassProof = false,
+        bool hasRealPeerTargetEvidence = false)
     {
         if (!hitVirtualDownstream)
         {
@@ -152,6 +198,14 @@ public static class VirtualDownstreamEvidenceGate
                 Evidence: "VirtualDownstreamStub=True; TargetDbFailProof=True");
         }
 
+        if (hasRealPeerTargetEvidence)
+        {
+            return new VirtualDownstreamEvidenceDecision(
+                VirtualDownstreamEvidenceOutcome.AllowFailFromRealPeerProof,
+                Reason: string.Empty,
+                Evidence: "VirtualDownstreamStub=True; RealPeerTargetEvidence=True");
+        }
+
         if (hasOwnerTenantDomainWritePassProof)
         {
             return new VirtualDownstreamEvidenceDecision(
@@ -163,6 +217,182 @@ public static class VirtualDownstreamEvidenceGate
         return new VirtualDownstreamEvidenceDecision(
             VirtualDownstreamEvidenceOutcome.RequireNotEvaluated,
             Reason: NotEvaluatedReason,
-            Evidence: "VirtualDownstreamStub=True; TargetDbFailProof=False; OwnerTenantDomainWriteProof=False");
+            Evidence: "VirtualDownstreamStub=True; TargetDbFailProof=False; RealPeerTargetEvidence=False; OwnerTenantDomainWriteProof=False");
+    }
+
+    /// <summary>
+    /// Determines whether any mutated SQL table name matches the target resource of the specified endpoint route
+    /// using strict normalized singular/plural equality (never loose substring matching, so auxiliary tables like
+    /// <c>RecentReports</c> never match <c>/api/v1/reports/{id}</c>) (Wave 38 G2).
+    /// Returns <see langword="false"/> when no table name or endpoint resource token can be determined.
+    /// </summary>
+    /// <param name="mutatedTableNames">Extracted table names from a substantive SQL write command.</param>
+    /// <param name="routeTemplate">The endpoint route template (for example <c>/api/v1/reports/{id}</c>).</param>
+    /// <param name="controllerTypeName">Optional controller type name used only as a fallback when the route has no literal resource segment.</param>
+    /// <returns><see langword="true"/> when at least one mutated table matches the endpoint's target resource; otherwise <see langword="false"/>.</returns>
+    public static bool MatchesEndpointResourceTable(
+        IReadOnlyCollection<string>? mutatedTableNames,
+        string? routeTemplate,
+        string? controllerTypeName = null)
+    {
+        if (mutatedTableNames is null || mutatedTableNames.Count == 0)
+        {
+            return false;
+        }
+
+        HashSet<string> expectedResourceTokens = ExtractNormalizedRouteResourceTokens(routeTemplate, controllerTypeName);
+        if (expectedResourceTokens.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (string rawTable in mutatedTableNames)
+        {
+            string normalizedTable = NormalizeResourceToken(StripSchemaAndQuotes(rawTable));
+            if (string.IsNullOrWhiteSpace(normalizedTable))
+            {
+                continue;
+            }
+
+            if (expectedResourceTokens.Contains(normalizedTable))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static HashSet<string> ExtractNormalizedRouteResourceTokens(string? routeTemplate, string? controllerTypeName)
+    {
+        HashSet<string> tokens = new(StringComparer.OrdinalIgnoreCase);
+        List<string> literalNormalizedSegments = [];
+
+        if (!string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            string cleaned = routeTemplate.Split('?', '#')[0];
+            string[] segments = cleaned.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            foreach (string rawSegment in segments)
+            {
+                string segment = rawSegment.Trim();
+                if (string.IsNullOrWhiteSpace(segment)
+                    || segment.Contains('{', StringComparison.Ordinal)
+                    || segment.Contains('}', StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (NonResourceRouteSegments.Contains(segment))
+                {
+                    continue;
+                }
+
+                // Skip version tokens like v1, v2, v1.0
+                if (segment.Length >= 2
+                    && (segment[0] == 'v' || segment[0] == 'V')
+                    && char.IsDigit(segment[1]))
+                {
+                    continue;
+                }
+
+                string norm = NormalizeResourceToken(segment);
+                if (norm.Length >= 2)
+                {
+                    tokens.Add(norm);
+                    literalNormalizedSegments.Add(norm);
+                }
+            }
+
+            // Include adjacent compound resource names (e.g. /orders/{id}/items -> "orderitem").
+            for (int i = 0; i + 1 < literalNormalizedSegments.Count; i++)
+            {
+                tokens.Add(literalNormalizedSegments[i] + literalNormalizedSegments[i + 1]);
+            }
+        }
+
+        if (tokens.Count == 0 && !string.IsNullOrWhiteSpace(controllerTypeName))
+        {
+            int dot = controllerTypeName.LastIndexOf('.');
+            string leaf = dot >= 0 && dot + 1 < controllerTypeName.Length
+                ? controllerTypeName[(dot + 1)..]
+                : controllerTypeName;
+            if (leaf.EndsWith("Controller", StringComparison.OrdinalIgnoreCase) && leaf.Length > "Controller".Length)
+            {
+                leaf = leaf[..^"Controller".Length];
+            }
+
+            string norm = NormalizeResourceToken(leaf);
+            if (norm.Length >= 2)
+            {
+                tokens.Add(norm);
+            }
+        }
+
+        return tokens;
+    }
+
+    private static string StripSchemaAndQuotes(string? rawTable)
+    {
+        if (string.IsNullOrWhiteSpace(rawTable))
+        {
+            return string.Empty;
+        }
+
+        string unquoted = rawTable
+            .Trim()
+            .Replace("[", string.Empty, StringComparison.Ordinal)
+            .Replace("]", string.Empty, StringComparison.Ordinal)
+            .Replace("\"", string.Empty, StringComparison.Ordinal)
+            .Replace("`", string.Empty, StringComparison.Ordinal);
+
+        int dot = unquoted.LastIndexOf('.');
+        return dot >= 0 && dot + 1 < unquoted.Length
+            ? unquoted[(dot + 1)..].Trim()
+            : unquoted.Trim();
+    }
+
+    private static string NormalizeResourceToken(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        StringBuilder sb = new(raw.Length);
+        foreach (char ch in raw)
+        {
+            if (char.IsLetterOrDigit(ch))
+            {
+                sb.Append(char.ToLowerInvariant(ch));
+            }
+        }
+
+        string s = sb.ToString();
+        if (s.Length <= 2)
+        {
+            return s;
+        }
+
+        if (s.EndsWith("ies", StringComparison.Ordinal) && s.Length > 4)
+        {
+            return s[..^3] + "y";
+        }
+
+        if ((s.EndsWith("ches", StringComparison.Ordinal)
+                || s.EndsWith("shes", StringComparison.Ordinal)
+                || s.EndsWith("xes", StringComparison.Ordinal)
+                || s.EndsWith("zes", StringComparison.Ordinal)
+                || s.EndsWith("sses", StringComparison.Ordinal))
+            && s.Length > 4)
+        {
+            return s[..^2];
+        }
+
+        if (s.EndsWith('s') && !s.EndsWith("ss", StringComparison.Ordinal) && !s.EndsWith("us", StringComparison.Ordinal) && s.Length > 3)
+        {
+            return s[..^1];
+        }
+
+        return s;
     }
 }

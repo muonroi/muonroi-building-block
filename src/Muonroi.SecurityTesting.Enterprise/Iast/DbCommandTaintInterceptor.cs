@@ -407,12 +407,63 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         if (scope is not null)
         {
             string? dbKey = ComputeConnectionDatabaseIsolationKey(command.Connection, _logger);
-            scope.RecordSqlCommand(sql, isWriteCommand: true, rowsAffected: rowsAffected, databaseIsolationKey: dbKey);
+            IReadOnlyList<string> paramValues = ExtractSanitizedWriteParameterValues(command);
+            scope.RecordSqlCommand(
+                sql,
+                isWriteCommand: true,
+                rowsAffected: rowsAffected,
+                databaseIsolationKey: dbKey,
+                parameterValues: paramValues);
         }
         else
         {
             _captureContext?.RecordGlobalSqlObservation();
         }
+    }
+
+    private static IReadOnlyList<string> ExtractSanitizedWriteParameterValues(DbCommand command)
+    {
+        if (command.Parameters is null || command.Parameters.Count == 0)
+        {
+            return Array.Empty<string>();
+        }
+
+        List<string> values = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        const int maxCaptured = 32;
+
+        for (int i = 0; i < command.Parameters.Count && values.Count < maxCaptured; i++)
+        {
+            DbParameter? param = command.Parameters[i];
+            if (param is null || param.Value is null || param.Value == DBNull.Value)
+            {
+                continue;
+            }
+
+            string paramName = param.ParameterName ?? string.Empty;
+            bool isSensitiveName =
+                paramName.Contains("password", StringComparison.OrdinalIgnoreCase)
+                || paramName.Contains("secret", StringComparison.OrdinalIgnoreCase)
+                || paramName.Contains("token", StringComparison.OrdinalIgnoreCase)
+                || paramName.Contains("hash", StringComparison.OrdinalIgnoreCase);
+
+            string? formatted = param.Value switch
+            {
+                Guid g => g.ToString("D"),
+                int v => v.ToString(CultureInfo.InvariantCulture),
+                long v => v.ToString(CultureInfo.InvariantCulture),
+                short v => v.ToString(CultureInfo.InvariantCulture),
+                string s when !isSensitiveName && s.Length is > 0 and <= 128 => s.Trim(),
+                _ => null
+            };
+
+            if (!string.IsNullOrWhiteSpace(formatted) && seen.Add(formatted))
+            {
+                values.Add(formatted);
+            }
+        }
+
+        return values.Count > 0 ? values : Array.Empty<string>();
     }
 
     /// <summary>
@@ -463,7 +514,13 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         if (scope is not null)
         {
             string? dbKey = ComputeConnectionDatabaseIsolationKey(command.Connection, _logger);
-            scope.RecordSqlCommand(sql, isWriteCommand: true, rowsAffected: rowsAffected, databaseIsolationKey: dbKey);
+            IReadOnlyList<string> paramValues = ExtractSanitizedWriteParameterValues(command);
+            scope.RecordSqlCommand(
+                sql,
+                isWriteCommand: true,
+                rowsAffected: rowsAffected,
+                databaseIsolationKey: dbKey,
+                parameterValues: paramValues);
         }
         else
         {

@@ -199,7 +199,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
         long ssrfVirtualHttpBefore = ssrfStore?.VirtualizedHttpHitCount ?? 0L;
         Muonroi.SecurityTesting.Enterprise.Iast.DbCommandTaintInterceptor? dbInterceptor =
             context.HostContext.Services.GetService<Muonroi.SecurityTesting.Enterprise.Iast.DbCommandTaintInterceptor>();
-        int substantiveWritesBefore = CountSubstantiveSqlWrites(dbInterceptor);
+        int substantiveWritesBefore = CountSubstantiveTargetSqlWrites(dbInterceptor, endpoint);
 
         try
         {
@@ -212,7 +212,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
                 || (ssrfStore is not null && ssrfStore.VirtualizedHttpHitCount > ssrfVirtualHttpBefore);
             bool hitVirtualGrpc =
                 Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext) > virtualGrpcBefore;
-            bool observedSubstantiveSqlWrite = CountSubstantiveSqlWrites(dbInterceptor) > substantiveWritesBefore;
+            bool observedSubstantiveSqlWrite = CountSubstantiveTargetSqlWrites(dbInterceptor, endpoint) > substantiveWritesBefore;
 
             int statusCode = (int)response.StatusCode;
             if (statusCode is < 200 or >= 300)
@@ -240,7 +240,9 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
         }
     }
 
-    private static int CountSubstantiveSqlWrites(Muonroi.SecurityTesting.Enterprise.Iast.DbCommandTaintInterceptor? dbInterceptor)
+    private static int CountSubstantiveTargetSqlWrites(
+        Muonroi.SecurityTesting.Enterprise.Iast.DbCommandTaintInterceptor? dbInterceptor,
+        MApiSecurityEndpointNode endpoint)
     {
         if (dbInterceptor is null)
         {
@@ -251,7 +253,11 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
         foreach (Muonroi.SecurityTesting.Enterprise.Iast.SqlCommandObservation obs in dbInterceptor.Observations)
         {
             if (obs.IsWriteCommand
-                && !Muonroi.SecurityTesting.Simulation.PassiveWriteTableClassifier.IsPassiveWriteSql(obs.CommandText))
+                && !Muonroi.SecurityTesting.Simulation.PassiveWriteTableClassifier.IsPassiveWriteSql(obs.CommandText)
+                && Muonroi.SecurityTesting.Simulation.VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(
+                    Muonroi.SecurityTesting.Enterprise.Iast.DbCommandTaintInterceptor.ExtractMutatedTableNames(obs.CommandText),
+                    endpoint.Transport.RouteTemplate,
+                    endpoint.Transport.ControllerTypeName))
             {
                 count++;
             }
