@@ -216,6 +216,12 @@ public static class RuntimeFailureClassifier
         string? probeTraceId = null) =>
         GetVirtualGrpcCallsForProbe(hostContext.Services, interceptCountBefore, probeCorrelationId, probeTraceId);
 
+    /// <summary>
+    /// Canonical oracle reason code emitted when an HTTP 5xx occurred on a request whose trace or correlation ID
+    /// matches a recorded blocked or escaped outbound call caused by the scan's own network isolation guard.
+    /// </summary>
+    public const string DependencyBlockedByScanReason = "DependencyBlockedByScan";
+
     internal static IReadOnlyList<Sandbox.SandboxOutboundHttpRequestRecord>? GetOutboundHttpRequests(
         ISecurityTestHostContext? hostContext)
     {
@@ -266,6 +272,98 @@ public static class RuntimeFailureClassifier
     {
         Sandbox.SandboxOutboundHttpSpy? spy = services?.GetService<Sandbox.SandboxOutboundHttpSpy>();
         return HasVirtualizedOutboundHttpForProbe(spy?.AttemptedRequests, requestCountBefore, probeCorrelationId, probeTraceId);
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when a recorded blocked outbound HTTP call (<c>WasBlocked == true</c>) or
+    /// recorded outbound escape (<see cref="SecurityOutboundEscapeRecord"/>) matches <paramref name="probeCorrelationId"/>
+    /// or <paramref name="probeTraceId"/>. Strictly tied to recorded calls by trace or correlation ID, never exception text.
+    /// </summary>
+    public static bool HasBlockedOrEscapedOutboundForProbe(
+        ISecurityTestHostContext? hostContext,
+        string? probeCorrelationId,
+        string? probeTraceId)
+    {
+        if (hostContext is null)
+        {
+            return false;
+        }
+
+        string? expectedCorr = string.IsNullOrWhiteSpace(probeCorrelationId) ? null : probeCorrelationId.Trim();
+        string? expectedTrace = string.IsNullOrWhiteSpace(probeTraceId) ? null : probeTraceId.Trim();
+        if (expectedCorr is null && expectedTrace is null)
+        {
+            return false;
+        }
+
+        IReadOnlyList<Sandbox.SandboxOutboundHttpRequestRecord>? requests = GetOutboundHttpRequests(hostContext);
+        if (requests is not null)
+        {
+            for (int i = requests.Count - 1; i >= 0; i--)
+            {
+                Sandbox.SandboxOutboundHttpRequestRecord rec = requests[i];
+                if (!rec.WasBlocked)
+                {
+                    continue;
+                }
+
+                if (MatchesProbeId(rec.CorrelationId, rec.TraceId, expectedCorr, expectedTrace))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (hostContext.Properties.TryGetValue(SimulationPropertyKeys.OutboundEscapedCalls, out object? rawEscapes)
+            && rawEscapes is IEnumerable<SecurityOutboundEscapeRecord> propEscapes)
+        {
+            foreach (SecurityOutboundEscapeRecord esc in propEscapes)
+            {
+                if (MatchesProbeId(esc.CorrelationId, esc.TraceId, expectedCorr, expectedTrace))
+                {
+                    return true;
+                }
+            }
+        }
+
+        Sandbox.SandboxOutboundHttpSpy? spy = hostContext.Services?.GetService<Sandbox.SandboxOutboundHttpSpy>();
+        if (spy is not null)
+        {
+            IReadOnlyList<SecurityOutboundEscapeRecord> spyEscapes = spy.EscapedCalls;
+            for (int i = spyEscapes.Count - 1; i >= 0; i--)
+            {
+                SecurityOutboundEscapeRecord esc = spyEscapes[i];
+                if (MatchesProbeId(esc.CorrelationId, esc.TraceId, expectedCorr, expectedTrace))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchesProbeId(
+        string? recordCorrelationId,
+        string? recordTraceId,
+        string? expectedCorr,
+        string? expectedTrace)
+    {
+        if (expectedCorr is not null
+            && !string.IsNullOrWhiteSpace(recordCorrelationId)
+            && string.Equals(recordCorrelationId.Trim(), expectedCorr, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (expectedTrace is not null
+            && !string.IsNullOrWhiteSpace(recordTraceId)
+            && string.Equals(recordTraceId.Trim(), expectedTrace, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     private static bool HasVirtualizedOutboundHttpForProbe(

@@ -9904,6 +9904,43 @@ public sealed class StatefulCrudAttackRunner
                     capturedFindings);
             }
 
+            // Defect B2: If a successful mutating probe wrote to a discovered user/persona table,
+            // re-verify per-persona canaries immediately and restore from startup snapshot if lost.
+            if ((int)response.StatusCode is >= 200 and < 300
+                && IsMutatingHttpMethod(endpoint.Transport.HttpMethod)
+                && scope.ExecutedWriteSqlCommands.Count > 0
+                && runState.HostContext is not null)
+            {
+                SecurityPersonaProtectionGuard? personaGuard = SecurityPersonaProtectionGuard.TryGet(runState.HostContext);
+                if (personaGuard is not null)
+                {
+                    List<string> writtenTables = [];
+                    foreach (string writeSql in scope.ExecutedWriteSqlCommands)
+                    {
+                        foreach (SqlStatementSqlParser.ParsedBatchStatement parsedWrite in SqlStatementSqlParser.ParseBatchStatements(writeSql))
+                        {
+                            if (!string.IsNullOrWhiteSpace(parsedWrite.TableName))
+                            {
+                                writtenTables.Add(parsedWrite.TableName);
+                            }
+                        }
+                    }
+
+                    if (personaGuard.TouchesUserTable(writtenTables))
+                    {
+                        _ = await personaGuard
+                            .VerifyCanariesAndRestoreIfLostAsync(
+                                runState.HostContext,
+                                client,
+                                runState.OracleVerifications,
+                                findings: null,
+                                logger: null,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                }
+            }
+
             return new ProbeExecutionOutcome(
                 Response: response,
                 ResponseBody: responseBody,

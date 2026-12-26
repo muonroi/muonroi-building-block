@@ -313,9 +313,26 @@ public sealed class ValidationCoverageRunner
 
                     if (statusCode >= 500)
                     {
-                        unhandledServerErrors++;
                         string rawBody = attempt.RawBody;
                         bool leaksTrace = !isDevelopment && ContainsStackTrace(rawBody);
+                        if (attempt.TriggeredCorrelatedDependencyBlock)
+                        {
+                            _ = SecurityEndpointTimeoutGuard
+                                .GetOrCreateRegistry(hostContext)
+                                .TryRecordDependencyBlockedByScan(
+                                    endpoint.EndpointId,
+                                    MSecurityRuleIds.MSEC003,
+                                    ownerEnvelope is not null ? "AuthorizedOwner" : "Anonymous",
+                                    statusCode,
+                                    $"ProbeId={probeId}; TraceId={attempt.TraceId ?? "none"}; MatchedRecordedBlockedOrEscapedOutboundCall=True");
+
+                            if (leaksTrace)
+                            {
+                                continue;
+                            }
+                        }
+
+                        unhandledServerErrors++;
                         string responseBody = Truncate(rawBody, 400);
                         string? probeDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, probeId);
                         string? topAppFrame = (leaksTrace ? TryExtractTopAppFrameFromBody(rawBody) : null)
@@ -687,17 +704,33 @@ public sealed class ValidationCoverageRunner
         CancellationToken cancellationToken)
     {
         using HttpRequestMessage request = BuildHttpRequest(mutation, probeId, ownerEnvelope);
-        (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
-            .SendAsync(
-                client,
-                request,
-                hostContext,
-                endpointId,
-                MSecurityRuleIds.MSEC003,
-                ownerEnvelope is not null ? "AuthorizedOwner" : "Anonymous",
-                timeoutOverride: null,
-                outerCancellationToken: cancellationToken)
-            .ConfigureAwait(false);
+        using System.Diagnostics.Activity probeActivity = new System.Diagnostics.Activity("Muonroi.BoundaryProbe")
+            .SetIdFormat(System.Diagnostics.ActivityIdFormat.W3C)
+            .Start();
+        string probeTraceId = probeActivity.TraceId.ToString();
+        if (!string.IsNullOrWhiteSpace(probeActivity.Id))
+        {
+            request.Headers.Remove("traceparent");
+            request.Headers.TryAddWithoutValidation("traceparent", probeActivity.Id);
+        }
+
+        string persona = ownerEnvelope is not null ? "AuthorizedOwner" : "Anonymous";
+        HttpResponseMessage? maybeResponse;
+        bool timedOut;
+        using (SecurityProbeCorrelationContext.BeginScope(probeId, probeTraceId, endpointId, persona))
+        {
+            (maybeResponse, timedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    client,
+                    request,
+                    hostContext,
+                    endpointId,
+                    MSecurityRuleIds.MSEC003,
+                    persona,
+                    timeoutOverride: null,
+                    outerCancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         if (timedOut || maybeResponse is null)
         {
@@ -705,20 +738,32 @@ public sealed class ValidationCoverageRunner
         }
 
         using HttpResponseMessage response = maybeResponse;
+        bool correlatedDependencyBlocked = RuntimeFailureClassifier.HasBlockedOrEscapedOutboundForProbe(
+            hostContext,
+            probeId,
+            probeTraceId);
 
         int statusCode = (int)response.StatusCode;
         string rawBody = statusCode >= 500
             ? await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)
             : string.Empty;
 
-        return new MutationAttemptOutcome(statusCode, response.StatusCode, rawBody, TimedOut: false);
+        return new MutationAttemptOutcome(
+            statusCode,
+            response.StatusCode,
+            rawBody,
+            TimedOut: false,
+            TriggeredCorrelatedDependencyBlock: correlatedDependencyBlocked,
+            TraceId: probeTraceId);
     }
 
     private readonly record struct MutationAttemptOutcome(
         int StatusCode,
         HttpStatusCode StatusCodeEnum,
         string RawBody,
-        bool TimedOut = false);
+        bool TimedOut = false,
+        bool TriggeredCorrelatedDependencyBlock = false,
+        string? TraceId = null);
 
     private void EmitAttributedEndpointFindings(
         MApiSecurityEndpointNode endpoint,

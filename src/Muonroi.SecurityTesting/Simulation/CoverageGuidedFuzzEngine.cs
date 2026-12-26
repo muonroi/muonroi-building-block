@@ -125,6 +125,7 @@ public sealed class CoverageGuidedFuzzEngine(
         }
 
         List<MSecurityFinding> findings = [];
+        List<SecurityOracleVerificationRecord> oracleVerifications = [];
         HashSet<string> reportedCrashKeys = new(StringComparer.OrdinalIgnoreCase);
         Stopwatch totalStopwatch = Stopwatch.StartNew();
         int probesExecuted = 0;
@@ -162,12 +163,17 @@ public sealed class CoverageGuidedFuzzEngine(
             long virtualGrpcBefore = 0L;
             bool sendAttempted = false;
             string probeId = MiddlewareLifecycleProbe.CreateProbeId();
+            using Activity fuzzActivity = new Activity("Muonroi.CoverageFuzzProbe")
+                .SetIdFormat(ActivityIdFormat.W3C)
+                .Start();
+            string probeTraceId = fuzzActivity.TraceId.ToString();
             int statusCode = 0;
             string responseBody = string.Empty;
             string? exceptionTypeName = null;
             string? exceptionMessage = null;
             IReadOnlyList<int> hitBranches = [];
 
+            using (SecurityProbeCorrelationContext.BeginScope(probeId, probeTraceId, target.Endpoint.EndpointId, "AuthorizedOwner"))
             using (SecurityBranchCoverageTracker.SecurityBranchCoverageScope branchScope = SecurityBranchCoverageTracker.BeginScope())
             {
                 try
@@ -179,6 +185,13 @@ public sealed class CoverageGuidedFuzzEngine(
                             cancellationToken)
                         .ConfigureAwait(false);
                     request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
+                    request.Headers.Remove("X-Correlation-Id");
+                    request.Headers.TryAddWithoutValidation("X-Correlation-Id", probeId);
+                    if (!string.IsNullOrWhiteSpace(fuzzActivity.Id))
+                    {
+                        request.Headers.Remove("traceparent");
+                        request.Headers.TryAddWithoutValidation("traceparent", fuzzActivity.Id);
+                    }
 
                     // Snapshot outbound/virtual gRPC counters strictly around SendAsync (after auth request construction).
                     outboundBefore = GetOutboundHttpCount(context.HostContext);
@@ -258,8 +271,13 @@ public sealed class CoverageGuidedFuzzEngine(
                 });
             }
 
-            bool triggeredSandboxOutboundBlock = sendAttempted
-                && GetOutboundHttpCount(context.HostContext) > outboundBefore;
+            bool triggeredCorrelatedDependencyBlock = sendAttempted
+                && RuntimeFailureClassifier.HasBlockedOrEscapedOutboundForProbe(
+                    context.HostContext,
+                    probeId,
+                    probeTraceId);
+            bool triggeredSandboxOutboundBlock = triggeredCorrelatedDependencyBlock
+                || (sendAttempted && GetOutboundHttpCount(context.HostContext) > outboundBefore);
             bool hitVirtualGrpc = sendAttempted
                 && RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext) > virtualGrpcBefore;
             IReadOnlyList<Mesh.CapturedGrpcCallRecord> interceptedGrpcCalls = hitVirtualGrpc
@@ -269,6 +287,23 @@ public sealed class CoverageGuidedFuzzEngine(
             bool leaksStack = !isDevelopment && ContainsStackTrace(responseBody);
             bool isLatencyAnomaly = effectiveOptions.MaxLatencyAnomalyMilliseconds > 0
                 && reqSw.ElapsedMilliseconds >= effectiveOptions.MaxLatencyAnomalyMilliseconds;
+
+            if (isCrash && triggeredCorrelatedDependencyBlock)
+            {
+                if (reportedCrashKeys.Add(target.Endpoint.EndpointId))
+                {
+                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC307,
+                        Persona: "AuthorizedOwner",
+                        EndpointId: target.Endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: statusCode,
+                        Reason: RuntimeFailureClassifier.DependencyBlockedByScanReason,
+                        Details: $"ProbeId={probeId}; TraceId={probeTraceId}; MatchedRecordedBlockedOrEscapedOutboundCall=True"));
+                }
+
+                continue;
+            }
 
             if (isCrash || leaksStack)
             {
@@ -427,7 +462,8 @@ public sealed class CoverageGuidedFuzzEngine(
         {
             Findings = findings,
             ProbesExecuted = probesExecuted,
-            SimulationSeed = seed
+            SimulationSeed = seed,
+            OracleVerifications = oracleVerifications
         };
     }
 

@@ -6,12 +6,24 @@ using Muonroi.SecurityTesting.Simulation;
 namespace Muonroi.SecurityTesting.Sandbox;
 
 /// <summary>
-/// Process-wide loopback HTTP/CONNECT block proxy installed on <see cref="HttpClient.DefaultProxy"/> and
-/// <see cref="WebRequest.DefaultWebProxy"/> for the duration of a security audit so external outbound calls
-/// that bypass <c>IHttpClientFactory</c> (such as raw <see cref="HttpClient"/>, raw <see cref="SocketsHttpHandler"/>,
-/// or third-party HTTP wrappers) never leave the host machine and are recorded with a named reason.
-/// Loopback addresses (<c>localhost</c>, <c>127.0.0.1</c>, <c>[::1]</c>) are bypassed so local test servers,
-/// mesh peers, and Testcontainers continue operating normally.
+/// Two-layer process-wide outbound network guard:
+/// <list type="number">
+/// <item>
+/// Layer 1 (Blocking proxy): ref-counted loopback HTTP/CONNECT proxy installed on <see cref="HttpClient.DefaultProxy"/>
+/// and <see cref="WebRequest.DefaultWebProxy"/> so default-proxy clients bypassing <c>IHttpClientFactory</c>
+/// (raw <see cref="HttpClient"/>, raw <see cref="SocketsHttpHandler"/>, Flurl, etc.) never leave the host machine
+/// and are recorded with named reason <see cref="BypassedHttpClientFactoryBlockReason"/>.
+/// </item>
+/// <item>
+/// Layer 2 (Escape monitor): process-wide <see cref="ProcessOutboundEscapeMonitor"/> subscribed to
+/// <c>System.Net.Sockets</c> (<c>ConnectStart</c>) and <c>System.Net.Http</c> (<c>RequestStart</c> /
+/// <c>RequestHeadersStart</c>) that detects every non-loopback, non-host-configured-DB connection that escapes
+/// Layer 1 (raw TCP / SMTP, <c>UseProxy = false</c>, custom <c>Proxy</c>, or pre-used clients including reused
+/// keep-alive connections), records <see cref="OutboundEscapedReason"/> with address and endpoint (or
+/// <c>"background"</c>), skips the escaping endpoint in all subsequent passes, and invalidates the
+/// "nothing left the machine" isolation claim.
+/// </item>
+/// </list>
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
@@ -24,6 +36,12 @@ public static class ProcessOutboundHttpGuard
     /// </summary>
     public const string BypassedHttpClientFactoryBlockReason = "BypassedHttpClientFactoryBlockedByProcessProxy";
 
+    /// <summary>
+    /// Machine-readable reason recorded on <see cref="SecurityOutboundEscapeRecord.Reason"/> and
+    /// <see cref="SecurityOracleVerificationRecord.Reason"/> when an outbound connection escaped the proxy guard.
+    /// </summary>
+    public const string OutboundEscapedReason = SecurityEndpointTimeoutGuard.OutboundEscapedReason;
+
     private static readonly object Sync = new();
     private static readonly List<GuardRegistration> ActiveRegistrations = [];
     private static readonly AsyncLocal<GuardRegistration?> CurrentAsyncGuard = new();
@@ -33,10 +51,11 @@ public static class ProcessOutboundHttpGuard
     private static IWebProxy? _previousWebRequestDefaultProxy;
     private static TcpListener? _listener;
     private static CancellationTokenSource? _listenerCts;
+    private static ProcessOutboundEscapeMonitor? _escapeMonitor;
     private static Uri? _proxyEndpointUri;
 
     /// <summary>
-    /// Gets a value indicating whether at least one process-wide outbound HTTP block guard is currently active.
+    /// Gets a value indicating whether at least one process-wide outbound HTTP guard is currently active.
     /// </summary>
     public static bool IsActive
     {
@@ -50,11 +69,26 @@ public static class ProcessOutboundHttpGuard
     }
 
     /// <summary>
-    /// Acquires a ref-counted process-wide outbound HTTP block guard bound to <paramref name="hostContext"/>.
+    /// Gets a value indicating whether the lower <c>System.Net.Sockets</c>/<c>System.Net.Http</c> escape monitor
+    /// is currently active and subscribed to runtime socket telemetry.
+    /// </summary>
+    public static bool IsEscapeMonitorActive
+    {
+        get
+        {
+            lock (Sync)
+            {
+                return ActiveRegistrations.Count > 0 && _escapeMonitor?.IsActive == true;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Acquires a ref-counted process-wide outbound guard bound to <paramref name="hostContext"/>.
     /// Disposing the returned handle releases this registration and restores previous default proxies once
     /// the last active guard is released.
     /// </summary>
-    /// <param name="hostContext">Optional active security host context whose <see cref="SandboxOutboundHttpSpy"/> receives blocked call records.</param>
+    /// <param name="hostContext">Optional active security host context whose spy and escape list receive records.</param>
     /// <param name="logger">Optional structured logger.</param>
     /// <returns>An <see cref="IDisposable"/> handle that releases the guard.</returns>
     public static IDisposable Acquire(
@@ -66,10 +100,10 @@ public static class ProcessOutboundHttpGuard
     }
 
     /// <summary>
-    /// Acquires a ref-counted process-wide outbound HTTP block guard bound to an explicit <see cref="SandboxOutboundHttpSpy"/>.
+    /// Acquires a ref-counted process-wide outbound guard bound to an explicit <see cref="SandboxOutboundHttpSpy"/>.
     /// </summary>
-    /// <param name="spy">Optional outbound HTTP spy receiving blocked call records.</param>
-    /// <param name="hostContext">Optional security host context used to resolve a spy lazily if <paramref name="spy"/> is <see langword="null"/>.</param>
+    /// <param name="spy">Optional outbound HTTP spy receiving blocked call and escape records.</param>
+    /// <param name="hostContext">Optional security host context used to resolve spy, timeout registry, and allowed DB endpoints.</param>
     /// <param name="logger">Optional structured logger.</param>
     /// <returns>An <see cref="IDisposable"/> handle that releases the guard.</returns>
     public static IDisposable Acquire(
@@ -84,14 +118,52 @@ public static class ProcessOutboundHttpGuard
         {
             if (ActiveRegistrations.Count == 0)
             {
-                StartProxyLocked(logger);
+                StartGuardLocked(logger);
             }
 
             ActiveRegistrations.Add(registration);
         }
 
+        if (hostContext is not null)
+        {
+            hostContext.Properties[SimulationPropertyKeys.OutboundEscapeMonitorActive] = IsEscapeMonitorActive;
+            if (!hostContext.Properties.ContainsKey(SimulationPropertyKeys.OutboundEscapedCalls) && spy is not null)
+            {
+                hostContext.Properties[SimulationPropertyKeys.OutboundEscapedCalls] = spy.EscapedCalls;
+            }
+        }
+
         CurrentAsyncGuard.Value = registration;
         return new GuardLease(registration, previousAsync);
+    }
+
+    /// <summary>
+    /// Refreshes the pre-parsed set of host-configured allowed database/container endpoints for active guards
+    /// bound to <paramref name="hostContext"/> without touching <c>IServiceProvider</c> from inside
+    /// <see cref="System.Diagnostics.Tracing.EventListener"/> callbacks.
+    /// </summary>
+    internal static void RefreshAllowedEndpoints(
+        ISecurityTestHostContext? hostContext,
+        IConfiguration? configuration = null)
+    {
+        if (hostContext is null)
+        {
+            return;
+        }
+
+        AllowedHostConfiguredEndpoints resolved = AllowedHostConfiguredEndpoints.BuildFromHostContext(
+            hostContext,
+            configuration);
+        lock (Sync)
+        {
+            foreach (GuardRegistration reg in ActiveRegistrations)
+            {
+                if (ReferenceEquals(reg.HostContext, hostContext))
+                {
+                    reg.SetAllowedEndpoints(resolved);
+                }
+            }
+        }
     }
 
     internal static bool IsExternalHttpTarget(Uri? uri)
@@ -115,16 +187,159 @@ public static class ProcessOutboundHttpGuard
         }
 
         string host = uri.Host.Trim('[', ']');
-        if (IPAddress.TryParse(host, out IPAddress? ip) && IPAddress.IsLoopback(ip))
+        if (IPAddress.TryParse(host, out IPAddress? ip))
         {
-            return false;
+            if (ip.IsIPv4MappedToIPv6)
+            {
+                ip = ip.MapToIPv4();
+            }
+
+            if (IPAddress.IsLoopback(ip))
+            {
+                return false;
+            }
         }
 
         return true;
     }
 
-    private static void StartProxyLocked(ILogger? logger)
+    internal static bool IsAllowedOutboundAddress(IPAddress ip, int port)
     {
+        List<GuardRegistration> snapshot;
+        lock (Sync)
+        {
+            snapshot = [.. ActiveRegistrations];
+        }
+
+        foreach (GuardRegistration reg in snapshot)
+        {
+            if (reg.ResolveAllowedEndpoints().IsAllowed(ip, port))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool IsAllowedOutboundHost(string host, int port)
+    {
+        List<GuardRegistration> snapshot;
+        lock (Sync)
+        {
+            snapshot = [.. ActiveRegistrations];
+        }
+
+        foreach (GuardRegistration reg in snapshot)
+        {
+            if (reg.ResolveAllowedEndpoints().IsAllowedHost(host, port))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static void RecordEscape(string address, string transport)
+    {
+        string? endpointId = SecurityProbeCorrelationContext.CurrentProbeEndpointId;
+        string source = !string.IsNullOrWhiteSpace(endpointId) ? endpointId.Trim() : "background";
+        string? persona = SecurityProbeCorrelationContext.CurrentProbePersona;
+        string? traceId = Activity.Current is { TraceId: var tid } && tid != default
+            ? tid.ToString()
+            : SecurityProbeCorrelationContext.CurrentProbeTraceId;
+        string? correlationId = SecurityProbeCorrelationContext.CurrentProbeCorrelationId;
+
+        SecurityOutboundEscapeRecord record = new(
+            Reason: OutboundEscapedReason,
+            Address: address,
+            Source: source,
+            Transport: transport,
+            ObservedAtUtc: DateTimeOffset.UtcNow,
+            TraceId: traceId,
+            CorrelationId: correlationId);
+
+        List<GuardRegistration> targets = ResolveTargetRegistrations();
+        HashSet<SandboxOutboundHttpSpy> recordedSpies = [];
+        HashSet<ISecurityTestHostContext> recordedHosts = [];
+
+        foreach (GuardRegistration reg in targets)
+        {
+            SandboxOutboundHttpSpy? spy = reg.ResolveSpy();
+            if (spy is not null && recordedSpies.Add(spy))
+            {
+                spy.RecordEscape(record);
+            }
+
+            ISecurityTestHostContext? hostContext = reg.HostContext;
+            if (hostContext is not null && recordedHosts.Add(hostContext))
+            {
+                if (spy is not null)
+                {
+                    hostContext.Properties[SimulationPropertyKeys.OutboundEscapedCalls] = spy.EscapedCalls;
+                }
+                else
+                {
+                    ThreadSafeSandboxList<SecurityOutboundEscapeRecord> list;
+                    if (hostContext.Properties.TryGetValue(SimulationPropertyKeys.OutboundEscapedCalls, out object? existingObj)
+                        && existingObj is ThreadSafeSandboxList<SecurityOutboundEscapeRecord> existingList)
+                    {
+                        list = existingList;
+                    }
+                    else
+                    {
+                        list = new ThreadSafeSandboxList<SecurityOutboundEscapeRecord>();
+                        hostContext.Properties[SimulationPropertyKeys.OutboundEscapedCalls] = list;
+                    }
+
+                    list.Add(record);
+                }
+
+                if (!string.Equals(source, "background", StringComparison.OrdinalIgnoreCase))
+                {
+                    _ = SecurityEndpointTimeoutGuard
+                        .GetOrCreateRegistry(hostContext)
+                        .TryMarkOutboundEscaped(source, address, transport, persona);
+                }
+            }
+
+            (reg.Logger ?? NullLogger.Instance).LogWarning(
+                "[ProcessOutboundHttpGuard] {Reason}: outbound {Transport} to '{Address}' escaped the proxy guard (Source={Source}, TraceId={TraceId}, CorrelationId={CorrelationId}).",
+                OutboundEscapedReason,
+                transport,
+                address,
+                source,
+                traceId ?? "none",
+                correlationId ?? "none");
+        }
+    }
+
+    private static List<GuardRegistration> ResolveTargetRegistrations()
+    {
+        GuardRegistration? asyncRegistration = CurrentAsyncGuard.Value;
+        List<GuardRegistration> targets = [];
+        lock (Sync)
+        {
+            if (asyncRegistration is not null && ActiveRegistrations.Contains(asyncRegistration))
+            {
+                targets.Add(asyncRegistration);
+            }
+            else
+            {
+                targets.AddRange(ActiveRegistrations);
+            }
+        }
+
+        return targets;
+    }
+
+    private static void StartGuardLocked(ILogger? logger)
+    {
+        // Attach the EventListener BEFORE opening the loopback TcpListener so System.Net.Sockets
+        // EventSource creation is guaranteed to be subscribed immediately.
+        ProcessOutboundEscapeMonitor monitor = new();
+
         TcpListener listener = new(IPAddress.Loopback, 0);
         listener.Server.NoDelay = true;
         listener.Start();
@@ -132,6 +347,7 @@ public static class ProcessOutboundHttpGuard
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
         CancellationTokenSource cts = new();
 
+        _escapeMonitor = monitor;
         _listener = listener;
         _listenerCts = cts;
         _proxyEndpointUri = new Uri($"http://127.0.0.1:{port}/");
@@ -144,14 +360,16 @@ public static class ProcessOutboundHttpGuard
         _ = Task.Run(() => AcceptLoopAsync(listener, cts.Token), CancellationToken.None);
 
         (logger ?? NullLogger.Instance).LogDebug(
-            "[ProcessOutboundHttpGuard] Started process-wide loopback outbound block proxy on {ProxyUri}.",
-            _proxyEndpointUri);
+            "[ProcessOutboundHttpGuard] Started process-wide loopback outbound block proxy on {ProxyUri} with EscapeMonitorActive={MonitorActive}.",
+            _proxyEndpointUri,
+            monitor.IsActive);
     }
 
     private static void Release(GuardRegistration registration)
     {
         TcpListener? listenerToStop = null;
         CancellationTokenSource? ctsToCancel = null;
+        ProcessOutboundEscapeMonitor? monitorToDispose = null;
 
         lock (Sync)
         {
@@ -167,9 +385,26 @@ public static class ProcessOutboundHttpGuard
 
                 listenerToStop = _listener;
                 ctsToCancel = _listenerCts;
+                monitorToDispose = _escapeMonitor;
                 _listener = null;
                 _listenerCts = null;
+                _escapeMonitor = null;
                 _proxyEndpointUri = null;
+            }
+        }
+
+        if (monitorToDispose is not null)
+        {
+            try
+            {
+                monitorToDispose.Dispose();
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[ProcessOutboundHttpGuard] Error disposing outbound escape monitor: {Message}",
+                    ex.Message);
             }
         }
 
@@ -216,20 +451,7 @@ public static class ProcessOutboundHttpGuard
             : SecurityProbeCorrelationContext.CurrentProbeTraceId;
         string? correlationId = SecurityProbeCorrelationContext.CurrentProbeCorrelationId;
 
-        GuardRegistration? asyncRegistration = CurrentAsyncGuard.Value;
-        List<GuardRegistration> targets = [];
-        lock (Sync)
-        {
-            if (asyncRegistration is not null && ActiveRegistrations.Contains(asyncRegistration))
-            {
-                targets.Add(asyncRegistration);
-            }
-            else
-            {
-                targets.AddRange(ActiveRegistrations);
-            }
-        }
-
+        List<GuardRegistration> targets = ResolveTargetRegistrations();
         HashSet<SandboxOutboundHttpSpy> recordedSpies = [];
         foreach (GuardRegistration reg in targets)
         {
@@ -412,7 +634,7 @@ public static class ProcessOutboundHttpGuard
     private sealed class GuardRegistration
     {
         private readonly SandboxOutboundHttpSpy? _explicitSpy;
-        private readonly ISecurityTestHostContext? _hostContext;
+        private volatile AllowedHostConfiguredEndpoints _allowedEndpoints;
 
         public GuardRegistration(
             SandboxOutboundHttpSpy? explicitSpy,
@@ -420,30 +642,24 @@ public static class ProcessOutboundHttpGuard
             ILogger? logger)
         {
             _explicitSpy = explicitSpy;
-            _hostContext = hostContext;
+            HostContext = hostContext;
             Logger = logger;
+            // Read only already-published hostContext.Properties here; NEVER invoke hostContext.Services
+            // from inside EventListener callbacks to avoid deadlocking WebApplicationFactory.EnsureServer().
+            _allowedEndpoints = AllowedHostConfiguredEndpoints.BuildFromPropertiesOnly(hostContext);
         }
+
+        public ISecurityTestHostContext? HostContext { get; }
 
         public ILogger? Logger { get; }
 
-        public SandboxOutboundHttpSpy? ResolveSpy()
-        {
-            if (_explicitSpy is not null)
-            {
-                return _explicitSpy;
-            }
+        public SandboxOutboundHttpSpy? ResolveSpy() => _explicitSpy;
 
-            try
-            {
-                return _hostContext?.Services?.GetService<SandboxOutboundHttpSpy>();
-            }
-            catch (ObjectDisposedException ex)
-            {
-                NullLogger.Instance.LogDebug(
-                    ex,
-                    "[ProcessOutboundHttpGuard] Host service provider was disposed before resolving SandboxOutboundHttpSpy.");
-                return null;
-            }
+        public AllowedHostConfiguredEndpoints ResolveAllowedEndpoints() => _allowedEndpoints;
+
+        public void SetAllowedEndpoints(AllowedHostConfiguredEndpoints endpoints)
+        {
+            _allowedEndpoints = endpoints;
         }
     }
 
@@ -483,10 +699,12 @@ public static class ProcessOutboundHttpGuard
         {
             Uri? proxyUri;
             IWebProxy? fallback;
+            ProcessOutboundEscapeMonitor? monitor;
             lock (Sync)
             {
                 proxyUri = ActiveRegistrations.Count > 0 ? _proxyEndpointUri : null;
                 fallback = _previousHttpClientDefaultProxy;
+                monitor = _escapeMonitor;
             }
 
             if (proxyUri is null || !IsExternalHttpTarget(destination))
@@ -496,6 +714,7 @@ public static class ProcessOutboundHttpGuard
                     : destination;
             }
 
+            monitor?.MarkCurrentHttpBlockedByProxy(destination);
             RecordBlockedTarget(destination);
             return proxyUri;
         }

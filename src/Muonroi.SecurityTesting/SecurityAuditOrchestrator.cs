@@ -153,11 +153,19 @@ public sealed class SecurityAuditOrchestrator
             ?? new MuonroiSecurityTestOptions();
 
         hostContext.Properties[SimulationPropertyKeys.PerRequestTimeout] = effectiveOptions.PerRequestTimeout;
+        hostContext.Properties[SimulationPropertyKeys.MaxTimeoutsPerEndpoint] = effectiveOptions.MaxTimeoutsPerEndpoint;
         _ = SecurityEndpointTimeoutGuard.GetOrCreateRegistry(hostContext);
 
         using IDisposable? processOutboundGuard = effectiveOptions.BlockProcessOutboundHttp
             ? ProcessOutboundHttpGuard.Acquire(hostContext, _logger)
             : null;
+        if (effectiveOptions.BlockProcessOutboundHttp)
+        {
+            ProcessOutboundHttpGuard.RefreshAllowedEndpoints(hostContext);
+        }
+        bool outboundEscapeMonitorActive = effectiveOptions.BlockProcessOutboundHttp
+            && ProcessOutboundHttpGuard.IsEscapeMonitorActive;
+        hostContext.Properties[SimulationPropertyKeys.OutboundEscapeMonitorActive] = outboundEscapeMonitorActive;
 
         ulong effectiveSeed = SimulationSeedResolver.ResolveOrGenerate(effectiveOptions.SimulationSeed);
         hostContext.Properties[SimulationPropertyKeys.EffectiveSimulationSeed] = effectiveSeed;
@@ -267,6 +275,16 @@ public sealed class SecurityAuditOrchestrator
             _baselineStore.ApplyBaseline(allFindings, baseline);
         }
 
+        List<SecurityOracleVerificationRecord> oracleVerifications = [];
+
+        // Defect B (Aspect 2 Step 1b): Snapshot persona rows + referencing FK child rows and capture working
+        // per-persona GET canaries BEFORE any mutating probes execute.
+        SecurityPersonaProtectionGuard personaGuard = await SecurityPersonaProtectionGuard
+            .InitializeAsync(hostContext, graph, effectiveOptions, _logger, cancellationToken)
+            .ConfigureAwait(false);
+        personaGuard.MarkGoodCheckpoint(oracleVerifications.Count, allFindings.Count);
+        using HttpClient personaCanaryClient = hostContext.CreateClient();
+
         // 4. Run 1-at-a-time boundary mutation validation coverage runner
         int boundaryMutationsExecuted = 0;
         int boundaryMutationsPassedAuth = 0;
@@ -286,6 +304,16 @@ public sealed class SecurityAuditOrchestrator
             boundaryMutationsReachedHandler = boundaryResult.BoundaryMutationsReachedHandler;
             unhandledServerErrors = boundaryResult.UnhandledServerErrors;
             allFindings.AddRange(boundaryResult.Findings);
+
+            _ = await personaGuard
+                .VerifyCanariesAndRestoreIfLostAsync(
+                    hostContext,
+                    personaCanaryClient,
+                    oracleVerifications,
+                    allFindings,
+                    _logger,
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
 
         // 5. Optional Enterprise plugin (7-persona BOLA/BFLA, Mass Assignment, IAST sinks, Evidence Pack)
@@ -299,7 +327,6 @@ public sealed class SecurityAuditOrchestrator
         bool enterpriseActive = false;
         List<string> unsupportedPersonas = [];
         List<string> skippedRoleGatedEndpoints = [];
-        List<SecurityOracleVerificationRecord> oracleVerifications = [];
         List<SecurityAsyncSurfaceRecord> asyncSurfaceRecords = [];
 
         ISecuritySuiteEnterprisePlugin? enterprisePlugin = null;
@@ -353,6 +380,16 @@ public sealed class SecurityAuditOrchestrator
                 {
                     oracleVerifications.AddRange(enterpriseResult.OracleVerifications);
                 }
+
+                _ = await personaGuard
+                    .VerifyCanariesAndRestoreIfLostAsync(
+                        hostContext,
+                        personaCanaryClient,
+                        oracleVerifications,
+                        allFindings,
+                        _logger,
+                        cancellationToken)
+                    .ConfigureAwait(false);
             }
         }
 
@@ -367,6 +404,19 @@ public sealed class SecurityAuditOrchestrator
 
         int businessLogicProbesExecuted = enterpriseBusinessLogicProbes + preEnterpriseConsumerProbes + ossScenarioProbes;
 
+        if (ossScenarioProbes > 0)
+        {
+            _ = await personaGuard
+                .VerifyCanariesAndRestoreIfLostAsync(
+                    hostContext,
+                    personaCanaryClient,
+                    oracleVerifications,
+                    allFindings,
+                    _logger,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         // 7. Pluggable IAST Sink Probes (custom probes, DI-registered probes, and built-in OSS sink probes MSEC111-MSEC113)
         int ossIastProbes = await ExecuteIastProbesAsync(
                 hostContext,
@@ -377,6 +427,19 @@ public sealed class SecurityAuditOrchestrator
             .ConfigureAwait(false);
 
         iastProbesExecuted += ossIastProbes;
+
+        if (ossIastProbes > 0)
+        {
+            _ = await personaGuard
+                .VerifyCanariesAndRestoreIfLostAsync(
+                    hostContext,
+                    personaCanaryClient,
+                    oracleVerifications,
+                    allFindings,
+                    _logger,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         // 8. Deep Runtime Simulation (DI integrity, middleware lifecycle, combinatorial flows, inside-out oracle, custom modules)
         int simulationFlowChainsExecuted = 0;
@@ -461,28 +524,66 @@ public sealed class SecurityAuditOrchestrator
             {
                 oracleVerifications.AddRange(simulationOracleVerifications);
             }
+
+            _ = await personaGuard
+                .VerifyCanariesAndRestoreIfLostAsync(
+                    hostContext,
+                    personaCanaryClient,
+                    oracleVerifications,
+                    allFindings,
+                    _logger,
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
 
-        // Merge any per-request timeout NotEvaluated (RequestTimedOut) records captured across all phases.
+        // Merge WouldDestroyPersona and PersonaLost records emitted by SecurityPersonaProtectionGuard.
+        IReadOnlyList<SecurityOracleVerificationRecord> personaGuardRecords = personaGuard.OracleVerifications;
+        if (personaGuardRecords.Count > 0)
+        {
+            HashSet<string> existingPersonaGuardKeys = new(
+                oracleVerifications
+                    .Where(static r =>
+                        string.Equals(r.Reason, SecurityPersonaProtectionGuard.WouldDestroyPersonaReason, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(r.Reason, SecurityPersonaProtectionGuard.PersonaLostReason, StringComparison.OrdinalIgnoreCase))
+                    .Select(static r => $"{r.RuleId}|{r.EndpointId}|{r.Reason}|{r.Persona}"),
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (SecurityOracleVerificationRecord pgRec in personaGuardRecords)
+            {
+                if (existingPersonaGuardKeys.Add($"{pgRec.RuleId}|{pgRec.EndpointId}|{pgRec.Reason}|{pgRec.Persona}"))
+                {
+                    oracleVerifications.Add(pgRec);
+                }
+            }
+        }
+
+        // Merge any per-request timeout (RequestTimedOut) and OutboundEscaped NotEvaluated records captured across all phases.
         SecurityEndpointTimeoutRegistry? timeoutRegistry = SecurityEndpointTimeoutGuard.TryGetRegistry(hostContext);
         if (timeoutRegistry is not null)
         {
-            HashSet<string> existingTimeoutKeys = new(
+            HashSet<string> existingSkipKeys = new(
                 oracleVerifications
-                    .Where(static r => string.Equals(r.Reason, SecurityEndpointTimeoutGuard.RequestTimedOutReason, StringComparison.OrdinalIgnoreCase))
-                    .Select(static r => r.EndpointId),
+                    .Where(static r =>
+                        string.Equals(r.Reason, SecurityEndpointTimeoutGuard.RequestTimedOutReason, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(r.Reason, SecurityEndpointTimeoutGuard.OutboundEscapedReason, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(r.Reason, RuntimeFailureClassifier.DependencyBlockedByScanReason, StringComparison.OrdinalIgnoreCase))
+                    .Select(static r => $"{r.RuleId}|{r.EndpointId}|{r.Reason}"),
                 StringComparer.OrdinalIgnoreCase);
 
-            foreach (SecurityOracleVerificationRecord timeoutRecord in timeoutRegistry.OracleVerifications)
+            foreach (SecurityOracleVerificationRecord skipRecord in timeoutRegistry.OracleVerifications)
             {
-                if (existingTimeoutKeys.Add(timeoutRecord.EndpointId))
+                if (existingSkipKeys.Add($"{skipRecord.RuleId}|{skipRecord.EndpointId}|{skipRecord.Reason}"))
                 {
-                    oracleVerifications.Add(timeoutRecord);
+                    oracleVerifications.Add(skipRecord);
                 }
             }
         }
 
         List<SecurityBlockedOutboundCallRecord> blockedOutboundExternalCalls = CollectBlockedOutboundExternalCalls(hostContext);
+        List<SecurityOutboundEscapeRecord> outboundEscapedCalls = CollectOutboundEscapedCalls(hostContext);
+        bool effectiveOutboundEscapeMonitorActive = outboundEscapeMonitorActive
+            || (hostContext.Properties.TryGetValue(SimulationPropertyKeys.OutboundEscapeMonitorActive, out object? rawMonActive)
+                && rawMonActive is true);
 
         // Merge SignalR surface records emitted by IAST probes (e.g. SignalRHubAuthorizationProbe)
         if (hostContext.Properties.TryGetValue(SignalRSurfaceRecordsPropertyKey, out object? rawSignalR)
@@ -496,7 +597,7 @@ public sealed class SecurityAuditOrchestrator
 
         // Reconcile any unreported HTTP 5xx middleware observations and live peer gRPC 13/2 calls
         // BEFORE consolidation so reconciled findings participate in cross-rule deduplication.
-        ReconcileUnreportedServerErrors(hostContext, graph, allFindings, meshCallsBaselineByHost, _logger);
+        ReconcileUnreportedServerErrors(hostContext, graph, allFindings, meshCallsBaselineByHost, _logger, oracleVerifications);
 
         // Deduplicate static+runtime MSEC202/MSEC111, deduplicate SchemaProvisioningGap across MSEC303+MSEC307,
         // and collapse repeated sandbox-blocked / DownstreamUnavailable Info findings.
@@ -599,6 +700,8 @@ public sealed class SecurityAuditOrchestrator
             OracleVerifications = oracleVerifications.AsReadOnly(),
             FinalGraphSha256 = finalGraphSha256,
             BlockedOutboundExternalCalls = blockedOutboundExternalCalls,
+            OutboundEscapedCalls = outboundEscapedCalls,
+            OutboundEscapeMonitorActive = effectiveOutboundEscapeMonitorActive,
             EnvironmentHealthGaps = environmentHealthGaps,
             StartupReadinessStatus = startupReadinessStatus
         };
@@ -2428,7 +2531,8 @@ public sealed class SecurityAuditOrchestrator
         MApiSecurityGraph graph,
         List<MSecurityFinding> allFindings,
         IReadOnlyDictionary<SecurityMeshHost, int>? meshCallsBaselineByHost,
-        ILogger? logger)
+        ILogger? logger,
+        List<SecurityOracleVerificationRecord>? oracleVerifications = null)
     {
         ArgumentNullException.ThrowIfNull(hostContext);
         ArgumentNullException.ThrowIfNull(graph);
@@ -2445,11 +2549,13 @@ public sealed class SecurityAuditOrchestrator
             .Where(static c => !c.IsVirtualized && IsGrpcInternalOrUnknownStatus(c.GrpcStatus))
             .ToList();
         List<SandboxOutboundHttpRequestRecord> sandboxOutboundRequests = ReadSandboxOutboundHttpRequests(hostContext);
+        List<SecurityOutboundEscapeRecord> outboundEscapedCalls = CollectOutboundEscapedCalls(hostContext);
         IReadOnlyList<CapturedGrpcCallRecord> virtualGrpcCalls =
             services?.GetService<VirtualGrpcDownstreamHandler>()?.CapturedCalls ?? [];
 
         // Step A: Reconcile all HTTP >= 500 observations from MiddlewareLifecycleProbe.
         List<Unreported5xxCandidate> stepACandidates = [];
+        HashSet<string> recordedScanBlockedEndpoints = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (MiddlewareLifecycleObservation obs in observations)
         {
@@ -2480,6 +2586,31 @@ public sealed class SecurityAuditOrchestrator
             string responseBody = obs.ResponseBodySnippet ?? string.Empty;
             string diagnostics = BuildObservationDiagnostics(obs);
             bool leaksStack = !isDevelopment && ContainsReconciledStackTrace(responseBody);
+
+            // A 5xx whose trace/correlation ID matches a recorded blocked or escaped outbound call is caused
+            // by the scan itself (even when the app formats a stack trace in the 500 body): record NotEvaluated
+            // with reason DependencyBlockedByScan and never emit a High finding.
+            bool correlatedBlockedOrEscaped = correlatedLiveGrpcInternal is null
+                && HasRecordedBlockedOrEscapedOutboundForObservation(obs, sandboxOutboundRequests, outboundEscapedCalls);
+            if (correlatedBlockedOrEscaped)
+            {
+                MApiSecurityEndpointNode? blockedEndpoint = TryMatchEndpoint(graph, obs.Method, obs.Path);
+                string blockedEndpointId = blockedEndpoint?.EndpointId
+                    ?? $"{obs.Method.Trim().ToUpperInvariant()} {NormalizeRequestPath(obs.Path)}";
+                if (oracleVerifications is not null && recordedScanBlockedEndpoints.Add(blockedEndpointId))
+                {
+                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC307,
+                        Persona: "Unknown",
+                        EndpointId: blockedEndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: obs.StatusCode,
+                        Reason: RuntimeFailureClassifier.DependencyBlockedByScanReason,
+                        Details: $"TraceId={obs.TraceId ?? "none"}; ProbeId={obs.ProbeId ?? "none"}; MatchedRecordedBlockedOrEscapedOutboundCall=True"));
+                }
+
+                continue;
+            }
 
             bool isSandboxBlocked = !leaksStack
                 && correlatedLiveGrpcInternal is null
@@ -3033,6 +3164,52 @@ public sealed class SecurityAuditOrchestrator
         }
 
         return [];
+    }
+
+    private static bool HasRecordedBlockedOrEscapedOutboundForObservation(
+        MiddlewareLifecycleObservation obs,
+        List<SandboxOutboundHttpRequestRecord> sandboxOutboundRequests,
+        List<SecurityOutboundEscapeRecord> outboundEscapedCalls)
+    {
+        string? obsTrace = string.IsNullOrWhiteSpace(obs.TraceId) ? null : obs.TraceId.Trim();
+        string? obsProbe = string.IsNullOrWhiteSpace(obs.ProbeId) ? null : obs.ProbeId.Trim();
+        if (obsTrace is null && obsProbe is null)
+        {
+            return false;
+        }
+
+        foreach (SandboxOutboundHttpRequestRecord req in sandboxOutboundRequests)
+        {
+            if (!req.WasBlocked)
+            {
+                continue;
+            }
+
+            if ((obsTrace is not null
+                    && !string.IsNullOrWhiteSpace(req.TraceId)
+                    && string.Equals(req.TraceId.Trim(), obsTrace, StringComparison.OrdinalIgnoreCase))
+                || (obsProbe is not null
+                    && !string.IsNullOrWhiteSpace(req.CorrelationId)
+                    && string.Equals(req.CorrelationId.Trim(), obsProbe, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        foreach (SecurityOutboundEscapeRecord esc in outboundEscapedCalls)
+        {
+            if ((obsTrace is not null
+                    && !string.IsNullOrWhiteSpace(esc.TraceId)
+                    && string.Equals(esc.TraceId.Trim(), obsTrace, StringComparison.OrdinalIgnoreCase))
+                || (obsProbe is not null
+                    && !string.IsNullOrWhiteSpace(esc.CorrelationId)
+                    && string.Equals(esc.CorrelationId.Trim(), obsProbe, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool IsObservationSandboxBlocked(
@@ -4891,6 +5068,44 @@ public sealed class SecurityAuditOrchestrator
                 InterceptedAtUtc: req.InterceptedAtUtc,
                 TraceId: req.TraceId,
                 CorrelationId: req.CorrelationId));
+        }
+
+        return result;
+    }
+
+    private static List<SecurityOutboundEscapeRecord> CollectOutboundEscapedCalls(
+        ISecurityTestHostContext hostContext)
+    {
+        List<SecurityOutboundEscapeRecord> result = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        void AppendFrom(IEnumerable<SecurityOutboundEscapeRecord>? source)
+        {
+            if (source is null)
+            {
+                return;
+            }
+
+            foreach (SecurityOutboundEscapeRecord rec in source)
+            {
+                string key = $"{rec.ObservedAtUtc.UtcTicks}|{rec.Transport}|{rec.Address}|{rec.Source}";
+                if (seen.Add(key))
+                {
+                    result.Add(rec);
+                }
+            }
+        }
+
+        if (hostContext.Properties.TryGetValue(SimulationPropertyKeys.OutboundEscapedCalls, out object? rawProp)
+            && rawProp is IEnumerable<SecurityOutboundEscapeRecord> propList)
+        {
+            AppendFrom(propList);
+        }
+
+        SandboxOutboundHttpSpy? spy = hostContext.Services?.GetService<SandboxOutboundHttpSpy>();
+        if (spy is not null)
+        {
+            AppendFrom(spy.EscapedCalls);
         }
 
         return result;

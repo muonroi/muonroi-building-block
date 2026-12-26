@@ -81,8 +81,8 @@ public sealed class Aspect2Step1EnterpriseTimeoutTests
             "a stalled endpoint must not stall the Enterprise + OSS audit");
 
         Volatile.Read(ref hungHits).Should().Be(
-            1,
-            "after timing out once, GET /api/v1/server/check-for-updates must be skipped across all OSS and Enterprise passes");
+            2,
+            "with default MaxTimeoutsPerEndpoint=2 (1 cold-start retry), GET /api/v1/server/check-for-updates must be skipped across all remaining OSS and Enterprise passes after 2 total timeouts");
 
         Volatile.Read(ref healthyHits).Should().BeGreaterThan(
             0,

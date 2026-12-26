@@ -90,6 +90,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
         context.HostContext.Properties[IlBranchSeedExtractor.BranchSeedsPropertyKey] = corpusByEndpoint;
 
         List<MSecurityFinding> findings = [];
+        List<SecurityOracleVerificationRecord> oracleVerifications = [];
         HashSet<string> reportedEndpoints = new(StringComparer.OrdinalIgnoreCase);
         Stopwatch stopwatch = Stopwatch.StartNew();
         int probesExecuted = 0;
@@ -133,12 +134,23 @@ public sealed class BranchGuidedFuzzSimulationModule(
                 int outboundBefore = 0;
                 long virtualGrpcBefore = 0L;
                 bool sendAttempted = false;
+                string probeId = MiddlewareLifecycleProbe.CreateProbeId();
+                using System.Diagnostics.Activity probeActivity = new System.Diagnostics.Activity("Muonroi.BranchFuzzProbe")
+                    .SetIdFormat(System.Diagnostics.ActivityIdFormat.W3C)
+                    .Start();
+                string probeTraceId = probeActivity.TraceId.ToString();
                 try
                 {
-                    string probeId = MiddlewareLifecycleProbe.CreateProbeId();
                     using HttpRequestMessage request = await BuildRequestAsync(context, endpoint, plan, cancellationToken)
                         .ConfigureAwait(false);
                     request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
+                    request.Headers.Remove("X-Correlation-Id");
+                    request.Headers.TryAddWithoutValidation("X-Correlation-Id", probeId);
+                    if (!string.IsNullOrWhiteSpace(probeActivity.Id))
+                    {
+                        request.Headers.Remove("traceparent");
+                        request.Headers.TryAddWithoutValidation("traceparent", probeActivity.Id);
+                    }
 
                     // Snapshot outbound/virtual gRPC counters strictly around the probe request itself (after
                     // BuildRequestAsync/AuthenticateAsync completes) so auth setup calls cannot pollute the delta.
@@ -146,25 +158,35 @@ public sealed class BranchGuidedFuzzSimulationModule(
                     virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
                     sendAttempted = true;
 
-                    (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
-                        .SendAsync(
-                            context.Client,
-                            request,
-                            context.HostContext,
-                            endpoint.EndpointId,
-                            MSecurityRuleIds.MSEC307,
-                            "AuthorizedOwner",
-                            timeoutOverride: null,
-                            outerCancellationToken: cancellationToken,
-                            logger: effectiveLogger)
-                        .ConfigureAwait(false);
+                    HttpResponseMessage? maybeResponse;
+                    bool timedOut;
+                    using (SecurityProbeCorrelationContext.BeginScope(probeId, probeTraceId, endpoint.EndpointId, "AuthorizedOwner"))
+                    {
+                        (maybeResponse, timedOut) = await SecurityEndpointTimeoutGuard
+                            .SendAsync(
+                                context.Client,
+                                request,
+                                context.HostContext,
+                                endpoint.EndpointId,
+                                MSecurityRuleIds.MSEC307,
+                                "AuthorizedOwner",
+                                timeoutOverride: null,
+                                outerCancellationToken: cancellationToken,
+                                logger: effectiveLogger)
+                            .ConfigureAwait(false);
+                    }
                     if (timedOut || maybeResponse is null)
                     {
                         break;
                     }
 
                     using HttpResponseMessage response = maybeResponse;
-                    bool triggeredSandboxOutboundBlock = GetOutboundHttpCount(context.HostContext) > outboundBefore;
+                    bool triggeredCorrelatedDependencyBlock = RuntimeFailureClassifier.HasBlockedOrEscapedOutboundForProbe(
+                        context.HostContext,
+                        probeId,
+                        probeTraceId);
+                    bool triggeredSandboxOutboundBlock = triggeredCorrelatedDependencyBlock
+                        || GetOutboundHttpCount(context.HostContext) > outboundBefore;
                     long virtualGrpcAfter = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
                     bool hitVirtualGrpc = virtualGrpcAfter > virtualGrpcBefore;
                     IReadOnlyList<Mesh.CapturedGrpcCallRecord> interceptedGrpcCalls = hitVirtualGrpc
@@ -179,6 +201,23 @@ public sealed class BranchGuidedFuzzSimulationModule(
 
                     bool isUnhandled5xx = statusCode >= 500;
                     bool leaksTrace = !isDevelopment && ContainsStackTrace(responseBody);
+
+                    if (isUnhandled5xx && triggeredCorrelatedDependencyBlock)
+                    {
+                        if (reportedEndpoints.Add(endpoint.EndpointId))
+                        {
+                            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC307,
+                                Persona: "AuthorizedOwner",
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: statusCode,
+                                Reason: RuntimeFailureClassifier.DependencyBlockedByScanReason,
+                                Details: $"ProbeId={probeId}; TraceId={probeTraceId}; MatchedRecordedBlockedOrEscapedOutboundCall=True"));
+                        }
+
+                        break;
+                    }
 
                     if (isUnhandled5xx || leaksTrace)
                     {
@@ -390,6 +429,24 @@ public sealed class BranchGuidedFuzzSimulationModule(
 
                     if (reportedEndpoints.Add(endpoint.EndpointId))
                     {
+                        bool triggeredCorrelatedDependencyBlock = sendAttempted
+                            && RuntimeFailureClassifier.HasBlockedOrEscapedOutboundForProbe(
+                                context.HostContext,
+                                probeId,
+                                probeTraceId);
+                        if (triggeredCorrelatedDependencyBlock)
+                        {
+                            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC307,
+                                Persona: "AuthorizedOwner",
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: 500,
+                                Reason: RuntimeFailureClassifier.DependencyBlockedByScanReason,
+                                Details: $"ProbeId={probeId}; TraceId={probeTraceId}; MatchedRecordedBlockedOrEscapedOutboundCall=True"));
+                            break;
+                        }
+
                         bool triggeredSandboxOutboundBlock = sendAttempted
                             && GetOutboundHttpCount(context.HostContext) > outboundBefore;
                         bool hitVirtualGrpc = sendAttempted
@@ -584,7 +641,8 @@ public sealed class BranchGuidedFuzzSimulationModule(
         return new SecurityDeepSimulationModuleResult
         {
             Findings = findings,
-            ProbesExecuted = probesExecuted
+            ProbesExecuted = probesExecuted,
+            OracleVerifications = oracleVerifications
         };
     }
 

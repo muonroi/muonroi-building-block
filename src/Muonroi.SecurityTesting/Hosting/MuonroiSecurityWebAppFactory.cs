@@ -204,7 +204,9 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         _properties[SandboxPropertyKeys.MessageRouterSpyInstance] = _messageRouterSpy;
         _properties[SandboxPropertyKeys.BackgroundJobSpyInstance] = _backgroundJobSpy;
         _properties[SimulationPropertyKeys.PerRequestTimeout] = options.PerRequestTimeout;
-        _properties[SimulationPropertyKeys.TimedOutEndpointRegistry] = new SecurityEndpointTimeoutRegistry();
+        _properties[SimulationPropertyKeys.MaxTimeoutsPerEndpoint] = options.MaxTimeoutsPerEndpoint;
+        _properties[SimulationPropertyKeys.TimedOutEndpointRegistry] = new SecurityEndpointTimeoutRegistry(options.MaxTimeoutsPerEndpoint);
+        _properties[SimulationPropertyKeys.OutboundEscapedCalls] = _outboundHttpSpy.EscapedCalls;
 
         if (options.BlockProcessOutboundHttp)
         {
@@ -212,6 +214,10 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 _outboundHttpSpy,
                 this,
                 NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance);
+        }
+        else
+        {
+            _properties[SimulationPropertyKeys.OutboundEscapeMonitorActive] = false;
         }
 
         if (options.EnableDeepRuntimeSimulation)
@@ -414,6 +420,11 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 services.RemoveAll<SecurityContainerDatabaseMetadata>();
                 services.AddSingleton(dbMetadata);
                 _properties[SecurityDatabaseProviderHelper.ContainerDatabaseMetadataPropertyKey] = dbMetadata;
+            }
+
+            if (SecurityOptions.BlockProcessOutboundHttp)
+            {
+                ProcessOutboundHttpGuard.RefreshAllowedEndpoints(this, effectiveConfiguration);
             }
 
             if (SecurityOptions.EnableDeepRuntimeSimulation)

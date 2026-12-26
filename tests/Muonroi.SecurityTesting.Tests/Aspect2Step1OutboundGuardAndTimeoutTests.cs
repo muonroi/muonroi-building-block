@@ -6,26 +6,38 @@ using FluentAssertions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Muonroi.Core.Abstractions.SecurityTesting;
 using Muonroi.SecurityTesting.Hosting;
 using Muonroi.SecurityTesting.Options;
+using Muonroi.SecurityTesting.Reporting;
 using Muonroi.SecurityTesting.Sandbox;
+using Muonroi.SecurityTesting.Scanner;
 using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Tests;
 
 /// <summary>
-/// Aspect 2, Step 1 verification suite:
-/// 1. App using raw <c>new HttpClient()</c> (bypassing <c>IHttpClientFactory</c>) cannot send external HTTP or HTTPS
-///    requests off the host; calls are blocked in-process and recorded with a named reason.
-/// 2. App using raw <c>new HttpClient(new SocketsHttpHandler())</c> (same pattern as Flurl/RestSharp) is blocked and
-///    recorded with a named reason while loopback calls (<c>127.0.0.1</c>) remain bypassed and succeed.
-/// 3. App with a never-answering endpoint alongside healthy endpoints obeys <c>PerRequestTimeout</c> (default 15s),
-///    records <c>NotEvaluated</c> with reason <c>RequestTimedOut</c>, and skips that endpoint across all subsequent passes.
+/// Aspect 2, Step 1 + Step 1b verification suite:
+/// 1. Layer-1 proxy blocks and records raw <c>new HttpClient()</c>, static raw <c>HttpClient</c>, and raw
+///    <c>SocketsHttpHandler</c> calls with named reason <c>BypassedHttpClientFactoryBlockedByProcessProxy</c>,
+///    while bypassing loopback (<c>127.0.0.1</c>).
+/// 2. Layer-2 <c>System.Net.Sockets</c> + <c>System.Net.Http</c> <c>EventListener</c> detects all 4 escape classes
+///    (pre-used client with new socket AND reused keep-alive socket, <c>UseProxy = false</c>, custom <c>Proxy</c>,
+///    raw TCP / SMTP), allows host-configured DB endpoints, records <c>OutboundEscaped</c> with address &amp; endpoint
+///    (or <c>"background"</c>), skips the escaping endpoint in subsequent passes, surfaces escapes on page 1 of the
+///    HTML report, and claims "nothing left the machine" ONLY when the monitor was active with 0 escapes.
+/// 3. Per-request timeout defaults to 15s and 2 cumulative timeouts (never cleared by intermediate successes),
+///    emitting <c>NotEvaluated</c> (<c>RequestTimedOut</c>) and skipping the endpoint across all remaining passes.
 /// </summary>
 public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
 {
+    private static IPAddress ResolveNonLoopbackLanIpv4()
+        => Dns.GetHostAddresses(Dns.GetHostName())
+            .First(static a => a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a));
+
     [Fact]
     public void Options_ExposeSensibleStep1Defaults()
     {
@@ -33,10 +45,11 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
 
         options.BlockProcessOutboundHttp.Should().BeTrue();
         options.PerRequestTimeout.Should().Be(TimeSpan.FromSeconds(15));
+        options.MaxTimeoutsPerEndpoint.Should().Be(2);
     }
 
     [Fact]
-    public async Task RawHttpClient_BypassingIHttpClientFactory_IsBlockedAndRecordedWithNamedReason()
+    public async Task RawHttpClient_BypassingIHttpClientFactory_IsBlockedAndRecordedWithNamedReason_AndZeroEscapes()
     {
         MSecurityAuditReport report = await AspNetSecurityAudit.RunAsync<RawHttpClientAppStartup>(opts =>
         {
@@ -45,9 +58,6 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
             opts.PerRequestTimeout = TimeSpan.FromSeconds(5);
         });
 
-        report.BlockedOutboundExternalCalls.Should().NotBeEmpty(
-            "raw new HttpClient() calls bypassing IHttpClientFactory must be blocked and recorded");
-
         report.BlockedOutboundExternalCalls.Should().Contain(
             c => c.RequestUri.Contains("external-raw-httpclient.invalid/http-check", StringComparison.OrdinalIgnoreCase)
                  && string.Equals(c.Reason, ProcessOutboundHttpGuard.BypassedHttpClientFactoryBlockReason, StringComparison.Ordinal));
@@ -55,6 +65,17 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
         report.BlockedOutboundExternalCalls.Should().Contain(
             c => c.RequestUri.Contains("external-raw-httpclient.invalid/https-check", StringComparison.OrdinalIgnoreCase)
                  && string.Equals(c.Reason, ProcessOutboundHttpGuard.BypassedHttpClientFactoryBlockReason, StringComparison.Ordinal));
+
+        report.OutboundEscapeMonitorActive.Should().BeTrue();
+        report.OutboundEscapedCalls.Should().BeEmpty(
+            "Layer-1 proxy-blocked calls must never be misclassified as OutboundEscaped");
+        report.OutboundIsolationVerified.Should().BeTrue();
+        report.OutboundIsolationStatus.Should().Contain("nothing left the machine");
+
+        HtmlExecutiveReportWriter htmlWriter = new();
+        string html = htmlWriter.BuildHtml(report);
+        html.Should().Contain("data-outbound-isolation=\"Verified\"");
+        html.Should().Contain("nothing left the machine");
     }
 
     [Fact]
@@ -129,23 +150,17 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
 
             using HttpClient client = factory.CreateSecurityClient();
 
-            // 1. External HTTPS via raw SocketsHttpHandler -> blocked immediately by loopback proxy (403 tunnel error, never hits DNS/internet).
             using HttpResponseMessage httpsResp = await client.GetAsync("/api/raw-sockets/external-https");
             httpsResp.StatusCode.Should().Be(HttpStatusCode.OK);
-            string httpsBody = await httpsResp.Content.ReadAsStringAsync();
-            httpsBody.Should().Contain("blocked");
+            (await httpsResp.Content.ReadAsStringAsync()).Should().Contain("blocked");
 
-            // 2. External HTTP via raw SocketsHttpHandler -> proxy returns HTTP 403 Forbidden directly.
             using HttpResponseMessage httpResp = await client.GetAsync("/api/raw-sockets/external-http");
             httpResp.StatusCode.Should().Be(HttpStatusCode.OK);
-            string httpBody = await httpResp.Content.ReadAsStringAsync();
-            httpBody.Should().Contain("403");
+            (await httpResp.Content.ReadAsStringAsync()).Should().Contain("403");
 
-            // 3. Loopback call via raw SocketsHttpHandler -> bypassed cleanly and reaches local server.
             using HttpResponseMessage loopbackResp = await client.GetAsync("/api/raw-sockets/loopback");
             loopbackResp.StatusCode.Should().Be(HttpStatusCode.OK);
-            string loopbackBody = await loopbackResp.Content.ReadAsStringAsync();
-            loopbackBody.Should().Be("pong");
+            (await loopbackResp.Content.ReadAsStringAsync()).Should().Be("pong");
 
             factory.OutboundHttpSpy.AttemptedRequests.Should().Contain(
                 r => r.WasBlocked
@@ -160,6 +175,8 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
             factory.OutboundHttpSpy.AttemptedRequests.Should().NotContain(
                 r => r.RequestUri.IsLoopback,
                 "loopback calls must remain bypassed so Testcontainers and local mesh peers work normally");
+
+            factory.OutboundHttpSpy.EscapedCalls.Should().BeEmpty();
         }
         finally
         {
@@ -176,8 +193,291 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
         }
     }
 
+    [Theory]
+    [InlineData("CREATED_AND_USED_BEFORE_CLOSE")]
+    [InlineData("CREATED_AND_USED_BEFORE_KEEPALIVE")]
+    [InlineData("NO_PROXY")]
+    [InlineData("OWN_PROXY")]
+    [InlineData("RAW_TCP")]
+    public async Task EscapeMonitor_DetectsAllEscapeClasses_IncludingReusedKeepAliveSocketAndRawTcp(string mode)
+    {
+        IPAddress lan = ResolveNonLoopbackLanIpv4();
+        using TcpListener target = new(lan, 0);
+        target.Start();
+        int port = ((IPEndPoint)target.LocalEndpoint).Port;
+        bool keepAlive = string.Equals(mode, "CREATED_AND_USED_BEFORE_KEEPALIVE", StringComparison.Ordinal);
+
+        using CancellationTokenSource stop = new();
+        Task serveLoop = Task.Run(async () =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                try
+                {
+                    TcpClient c = await target.AcceptTcpClientAsync(stop.Token).ConfigureAwait(false);
+                    _ = Task.Run(async () =>
+                    {
+                        using (c)
+                        {
+                            try
+                            {
+                                NetworkStream stream = c.GetStream();
+                                if (mode == "RAW_TCP")
+                                {
+                                    await Task.Delay(100, stop.Token).ConfigureAwait(false);
+                                    return;
+                                }
+
+                                byte[] buf = new byte[4096];
+                                do
+                                {
+                                    int read = await stream.ReadAsync(buf, stop.Token).ConfigureAwait(false);
+                                    if (read <= 0)
+                                    {
+                                        break;
+                                    }
+
+                                    byte[] resp = keepAlive
+                                        ? "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"u8.ToArray()
+                                        : "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray();
+                                    await stream.WriteAsync(resp, stop.Token).ConfigureAwait(false);
+                                    await stream.FlushAsync(stop.Token).ConfigureAwait(false);
+                                }
+                                while (keepAlive && !stop.IsCancellationRequested);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                // Expected on test teardown.
+                            }
+                            catch (IOException)
+                            {
+                                // Client closed connection.
+                            }
+                        }
+                    }, CancellationToken.None);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+            }
+        });
+
+        try
+        {
+            string url = $"http://{lan}:{port}/escape-check";
+            // Snapshot an empty pre-guard proxy so parallel xUnit tests holding active guards cannot
+            // intercept the warmup call that simulates a client created & used before the guard started.
+            using HttpClient early = new(new SocketsHttpHandler { Proxy = new WebProxy() });
+            if (mode is "CREATED_AND_USED_BEFORE_CLOSE" or "CREATED_AND_USED_BEFORE_KEEPALIVE")
+            {
+                using HttpResponseMessage warmup = await early.GetAsync(url);
+                warmup.StatusCode.Should().Be(HttpStatusCode.OK);
+            }
+
+            SandboxOutboundHttpSpy spy = new();
+            using (ProcessOutboundHttpGuard.Acquire(spy))
+            {
+                ProcessOutboundHttpGuard.IsEscapeMonitorActive.Should().BeTrue();
+                switch (mode)
+                {
+                    case "CREATED_AND_USED_BEFORE_CLOSE":
+                    case "CREATED_AND_USED_BEFORE_KEEPALIVE":
+                        using (HttpResponseMessage _ = await early.GetAsync(url)) { }
+                        break;
+                    case "NO_PROXY":
+                        using (HttpClient h = new(new SocketsHttpHandler { UseProxy = false }))
+                        using (HttpResponseMessage _ = await h.GetAsync(url)) { }
+                        break;
+                    case "OWN_PROXY":
+                        using (HttpClient h = new(new SocketsHttpHandler { Proxy = new WebProxy($"http://{lan}:{port}") }))
+                        using (HttpResponseMessage _ = await h.GetAsync("http://example.invalid/via-own-proxy")) { }
+                        break;
+                    case "RAW_TCP":
+                        using (TcpClient t = new())
+                        {
+                            await t.ConnectAsync(lan, port);
+                            await Task.Delay(50);
+                        }
+                        break;
+                }
+            }
+
+            spy.EscapedCalls.Should().Contain(
+                e => string.Equals(e.Reason, ProcessOutboundHttpGuard.OutboundEscapedReason, StringComparison.Ordinal)
+                     && e.Address.Contains($"{lan}:{port}", StringComparison.OrdinalIgnoreCase)
+                     && string.Equals(e.Source, "background", StringComparison.Ordinal),
+                $"escape mode {mode} must be detected by the System.Net.Sockets/System.Net.Http EventListener layer");
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            target.Stop();
+            try
+            {
+                await serveLoop;
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected on test teardown.
+            }
+        }
+    }
+
     [Fact]
-    public async Task NeverAnsweringEndpoint_TimesOutOnce_RecordsRequestTimedOut_AndIsSkippedAcrossAllSubsequentPasses()
+    public async Task EscapeMonitor_AllowsHostConfiguredDatabaseAddress_AndReportsZeroEscapes()
+    {
+        IPAddress lan = ResolveNonLoopbackLanIpv4();
+        using TcpListener fakeDb = new(lan, 0);
+        fakeDb.Start();
+        int dbPort = ((IPEndPoint)fakeDb.LocalEndpoint).Port;
+
+        using CancellationTokenSource stop = new();
+        _ = Task.Run(async () =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                try
+                {
+                    using TcpClient c = await fakeDb.AcceptTcpClientAsync(stop.Token).ConfigureAwait(false);
+                    await Task.Delay(50, stop.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+            }
+        });
+
+        try
+        {
+            ConfiguredDbAllowedAppStartup.DbAddress = lan;
+            ConfiguredDbAllowedAppStartup.DbPort = dbPort;
+
+            MSecurityAuditReport report = await AspNetSecurityAudit.RunAsync<ConfiguredDbAllowedAppStartup>(opts =>
+            {
+                opts.EnableBoundaryValidationRunner = false;
+                opts.EnableDeepRuntimeSimulation = false;
+                opts.HostConfigurationOverrides["ConnectionStrings:Default"] = $"Host={lan};Port={dbPort};Database=testdb";
+            });
+
+            report.OutboundEscapeMonitorActive.Should().BeTrue();
+            report.OutboundEscapedCalls.Should().BeEmpty(
+                "connections to the host's own configured database address must be allowed");
+            report.OutboundIsolationVerified.Should().BeTrue();
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            fakeDb.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task EscapingEndpoint_IsRecordedWithEndpointSource_SkippedInLaterPasses_AndShownOnFirstPageOfHtmlReport()
+    {
+        IPAddress lan = ResolveNonLoopbackLanIpv4();
+        using TcpListener smtpSink = new(lan, 0);
+        smtpSink.Start();
+        int port = ((IPEndPoint)smtpSink.LocalEndpoint).Port;
+
+        using CancellationTokenSource stop = new();
+        _ = Task.Run(async () =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                try
+                {
+                    using TcpClient c = await smtpSink.AcceptTcpClientAsync(stop.Token).ConfigureAwait(false);
+                    await Task.Delay(50, stop.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+            }
+        });
+
+        try
+        {
+            RawTcpEscapeAppStartup.Reset(lan, port);
+
+            MSecurityAuditReport report = await AspNetSecurityAudit.RunDeepSimulationAsync<RawTcpEscapeAppStartup>(opts =>
+            {
+                opts.PerRequestTimeout = TimeSpan.FromSeconds(5);
+                opts.EnableAdaptiveRandomWalk = false;
+                opts.EnableCoverageGuidedFuzzing = true;
+                opts.MaxCoverageFuzzIterations = 8;
+                opts.EnforceStrictSecurityHeaders = true;
+            });
+
+            RawTcpEscapeAppStartup.EscapeEndpointHits.Should().Be(
+                1,
+                "once GET /api/email/send-test escapes via raw TCP, no subsequent rule or probe may call it again");
+
+            report.OutboundEscapeMonitorActive.Should().BeTrue();
+            report.OutboundIsolationVerified.Should().BeFalse();
+            report.OutboundIsolationStatus.Should().NotContain("nothing left the machine");
+
+            report.OutboundEscapedCalls.Should().Contain(
+                e => string.Equals(e.Reason, ProcessOutboundHttpGuard.OutboundEscapedReason, StringComparison.Ordinal)
+                     && string.Equals(e.Source, "GET /api/email/send-test", StringComparison.OrdinalIgnoreCase)
+                     && e.Address.Contains($"{lan}:{port}", StringComparison.OrdinalIgnoreCase));
+
+            report.OracleVerifications.Should().Contain(
+                v => string.Equals(v.EndpointId, "GET /api/email/send-test", StringComparison.OrdinalIgnoreCase)
+                     && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                     && string.Equals(v.Reason, SecurityEndpointTimeoutGuard.OutboundEscapedReason, StringComparison.Ordinal));
+
+            HtmlExecutiveReportWriter htmlWriter = new();
+            string html = htmlWriter.BuildHtml(report);
+            html.Should().Contain("data-outbound-isolation=\"Escaped\"");
+            html.Should().Contain("OutboundEscaped");
+            html.Should().Contain($"{lan}:{port}");
+            html.Should().Contain("GET /api/email/send-test");
+            html.Should().NotContain("nothing left the machine");
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            smtpSink.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task DisabledOutboundGuard_ReportNeverClaimsNothingLeftTheMachine()
+    {
+        MSecurityAuditReport report = await AspNetSecurityAudit.RunAsync<HealthyOnlyAppStartup>(opts =>
+        {
+            opts.BlockProcessOutboundHttp = false;
+            opts.EnableBoundaryValidationRunner = false;
+            opts.EnableDeepRuntimeSimulation = false;
+        });
+
+        report.OutboundEscapeMonitorActive.Should().BeFalse();
+        report.OutboundIsolationVerified.Should().BeFalse();
+        report.OutboundIsolationStatus.Should().NotContain("nothing left the machine");
+
+        HtmlExecutiveReportWriter htmlWriter = new();
+        string html = htmlWriter.BuildHtml(report);
+        html.Should().Contain("data-outbound-isolation=\"Unverified\"");
+        html.Should().NotContain("nothing left the machine");
+    }
+
+    [Fact]
+    public async Task NeverAnsweringEndpoint_TimesOutTwiceThenSkipsAcrossAllSubsequentPasses_AndRecordsRequestTimedOut()
     {
         NeverAnsweringEndpointAppStartup.ResetCounters();
         Stopwatch sw = Stopwatch.StartNew();
@@ -185,6 +485,7 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
         MSecurityAuditReport report = await AspNetSecurityAudit.RunDeepSimulationAsync<NeverAnsweringEndpointAppStartup>(opts =>
         {
             opts.PerRequestTimeout = TimeSpan.FromMilliseconds(300);
+            opts.MaxTimeoutsPerEndpoint = 2;
             opts.EnableAdaptiveRandomWalk = false;
             opts.EnableCoverageGuidedFuzzing = true;
             opts.MaxCoverageFuzzIterations = 8;
@@ -195,11 +496,11 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
 
         sw.Elapsed.Should().BeLessThan(
             TimeSpan.FromSeconds(25),
-            "per-request timeout + skip-after-timeout must prevent a stalled endpoint from hanging the scan");
+            "per-request timeout + 2-strike skip must prevent a stalled endpoint from hanging the scan");
 
         NeverAnsweringEndpointAppStartup.HungEndpointHitCount.Should().Be(
-            1,
-            "once GET /api/server/check-for-updates times out, every subsequent rule, probe, and deep simulation module must skip it");
+            2,
+            "default MaxTimeoutsPerEndpoint=2 allows 1 cold-start retry, then skips the endpoint across all remaining passes");
 
         NeverAnsweringEndpointAppStartup.HealthyEndpointHitCount.Should().BeGreaterThan(
             0,
@@ -209,6 +510,302 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
             v => string.Equals(v.EndpointId, "GET /api/server/check-for-updates", StringComparison.OrdinalIgnoreCase)
                  && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
                  && string.Equals(v.Reason, SecurityEndpointTimeoutGuard.RequestTimedOutReason, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task AlternatingSlowFastEndpoint_DoesNotClearTimeoutCountOnSuccess_SkipsAfterSecondTotalTimeout()
+    {
+        AlternatingSlowFastAppStartup.Reset();
+
+        MuonroiSecurityTestOptions options = new()
+        {
+            PerRequestTimeout = TimeSpan.FromMilliseconds(250),
+            MaxTimeoutsPerEndpoint = 2,
+            EnableBoundaryValidationRunner = false,
+            EnableDeepRuntimeSimulation = false
+        };
+
+        await using MuonroiSecurityWebAppFactory<AlternatingSlowFastAppStartup> factory = new(options);
+        using HttpClient client = factory.CreateSecurityClient();
+        const string endpointId = "GET /api/server/flaky-slow";
+
+        // Hit 1: slow -> timeout #1 (1/2, NOT skipped yet).
+        using (HttpRequestMessage req1 = new(HttpMethod.Get, "/api/server/flaky-slow"))
+        {
+            (HttpResponseMessage? resp1, bool timedOut1) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, req1, factory, endpointId, MSecurityRuleIds.MSEC101, "AuthorizedOwner");
+            resp1.Should().BeNull();
+            timedOut1.Should().BeTrue();
+        }
+
+        SecurityEndpointTimeoutGuard.IsTimedOut(factory, endpointId).Should().BeFalse();
+
+        // Hit 2: fast 200 OK -> MUST NOT clear timeout count!
+        using (HttpRequestMessage req2 = new(HttpMethod.Get, "/api/server/flaky-slow"))
+        {
+            (HttpResponseMessage? resp2, bool timedOut2) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, req2, factory, endpointId, MSecurityRuleIds.MSEC101, "AuthorizedOwner");
+            timedOut2.Should().BeFalse();
+            resp2.Should().NotBeNull();
+            resp2?.StatusCode.Should().Be(HttpStatusCode.OK);
+            resp2?.Dispose();
+        }
+
+        SecurityEndpointTimeoutGuard.TryGetRegistry(factory)?.GetTimeoutCount(endpointId).Should().Be(1);
+        SecurityEndpointTimeoutGuard.IsTimedOut(factory, endpointId).Should().BeFalse();
+
+        // Hit 3: slow -> timeout #2 (2/2 -> permanently skipped!).
+        using (HttpRequestMessage req3 = new(HttpMethod.Get, "/api/server/flaky-slow"))
+        {
+            (HttpResponseMessage? resp3, bool timedOut3) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, req3, factory, endpointId, MSecurityRuleIds.MSEC101, "CrossTenantAttacker");
+            resp3.Should().BeNull();
+            timedOut3.Should().BeTrue();
+        }
+
+        SecurityEndpointTimeoutGuard.IsTimedOut(factory, endpointId).Should().BeTrue();
+
+        // Hit 4: must short-circuit BEFORE calling server handler.
+        using (HttpRequestMessage req4 = new(HttpMethod.Get, "/api/server/flaky-slow"))
+        {
+            (HttpResponseMessage? resp4, bool timedOut4) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, req4, factory, endpointId, MSecurityRuleIds.MSEC103, "CrossTenantAttacker");
+            resp4.Should().BeNull();
+            timedOut4.Should().BeTrue();
+        }
+
+        AlternatingSlowFastAppStartup.HitCount.Should().Be(
+            3,
+            "intermediate fast 200 OK on hit #2 must NOT clear timeout count; hit #3 triggers 2nd total timeout and hit #4 is skipped without reaching the handler");
+
+        SecurityEndpointTimeoutGuard.TryGetRegistry(factory)?.OracleVerifications.Should().Contain(
+            v => string.Equals(v.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase)
+                 && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                 && string.Equals(v.Reason, SecurityEndpointTimeoutGuard.RequestTimedOutReason, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task FiveHundredWithStackTraceAfterProxyBlockedCall_IsNotEvaluatedDependencyBlockedByScan_NeverHigh()
+    {
+        MSecurityAuditReport report = await AspNetSecurityAudit.RunDeepSimulationAsync<ProxyBlocked500WithStackTraceAppStartup>(opts =>
+        {
+            opts.PerRequestTimeout = TimeSpan.FromSeconds(5);
+            opts.EnableAdaptiveRandomWalk = true;
+            opts.MaxAdaptiveWalkChains = 4;
+            opts.EnableCoverageGuidedFuzzing = true;
+            opts.MaxCoverageFuzzIterations = 8;
+        });
+
+        report.BlockedOutboundExternalCalls.Should().Contain(
+            c => c.RequestUri.Contains("plus.kavitareader-test.invalid/api/metadata", StringComparison.OrdinalIgnoreCase));
+
+        report.Findings.Should().NotContain(
+            f => (f.RuleId == MSecurityRuleIds.MSEC307 || f.RuleId == MSecurityRuleIds.MSEC303 || f.RuleId == MSecurityRuleIds.MSEC003)
+                 && f.Severity >= MSecuritySeverity.High,
+            "a 5xx (even with a stack trace) after a recorded blocked outbound call with the same trace/correlation ID is caused by the scan, never a High finding");
+
+        report.OracleVerifications.Should().Contain(
+            v => string.Equals(v.EndpointId, "GET /api/books/external-metadata", StringComparison.OrdinalIgnoreCase)
+                 && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                 && string.Equals(v.Reason, RuntimeFailureClassifier.DependencyBlockedByScanReason, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task EndpointIgnoringRequestAborted_StillFreesScanImmediatelyAtPerRequestTimeout()
+    {
+        IgnoresCancellationAppStartup.Reset();
+        Stopwatch sw = Stopwatch.StartNew();
+
+        MSecurityAuditReport report = await AspNetSecurityAudit.RunDeepSimulationAsync<IgnoresCancellationAppStartup>(opts =>
+        {
+            opts.PerRequestTimeout = TimeSpan.FromMilliseconds(250);
+            opts.MaxTimeoutsPerEndpoint = 2;
+            opts.EnableAdaptiveRandomWalk = false;
+            opts.EnableCoverageGuidedFuzzing = true;
+            opts.MaxCoverageFuzzIterations = 6;
+        });
+
+        sw.Stop();
+
+        sw.Elapsed.Should().BeLessThan(
+            TimeSpan.FromSeconds(15),
+            "Defect A: an in-process TestServer handler that ignores HttpContext.RequestAborted must NOT stall the scan");
+
+        IgnoresCancellationAppStartup.HungHits.Should().Be(
+            2,
+            "endpoint ignoring RequestAborted must time out at most MaxTimeoutsPerEndpoint=2 times then be skipped across all remaining passes");
+
+        IgnoresCancellationAppStartup.HealthyHits.Should().BeGreaterThan(0);
+
+        report.OracleVerifications.Should().Contain(
+            v => string.Equals(v.EndpointId, "GET /api/server/ignores-cancellation", StringComparison.OrdinalIgnoreCase)
+                 && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                 && string.Equals(v.Reason, SecurityEndpointTimeoutGuard.RequestTimedOutReason, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task PersonaProtection_BlocksMutatingRequestAimedAtPersonaUniqueColumn_WithWouldDestroyPersona()
+    {
+        MuonroiSecurityTestOptions options = new()
+        {
+            DatabaseProvider = SecurityDatabaseProvider.SqliteInMemory,
+            AuthAdapter = new PersonaProtectionTestAuthAdapter(),
+            EnableBoundaryValidationRunner = false,
+            EnableDeepRuntimeSimulation = false
+        };
+
+        await using MuonroiSecurityWebAppFactory<PersonaProtectionAppStartup> factory = new(options);
+        using (IServiceScope seedScope = factory.Services.CreateScope())
+        {
+            PersonaProtectionDbContext db = seedScope.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            if (!await db.Accounts.AnyAsync())
+            {
+                db.Accounts.AddRange(
+                    new PersonaAccountEntity { Id = 1, AccountHandle = "eval-owner", EmailAddress = "eval-owner@local" },
+                    new PersonaAccountEntity { Id = 2, AccountHandle = "eval-other", EmailAddress = "eval-other@local" });
+                db.AccountPreferences.AddRange(
+                    new PersonaAccountPreferenceEntity { Id = 10, AccountId = 1, Theme = "dark" },
+                    new PersonaAccountPreferenceEntity { Id = 20, AccountId = 2, Theme = "light" });
+                await db.SaveChangesAsync();
+            }
+        }
+
+        ApiAnatomyScanner scanner = new();
+        MApiSecurityGraph graph = scanner.Scan(factory.Services, options);
+
+        SecurityPersonaProtectionGuard guard = await SecurityPersonaProtectionGuard.InitializeAsync(
+            factory, graph, options);
+
+        guard.SnapshottedRowCount.Should().Be(4, "both parent persona rows and both referencing FK child rows must be snapshotted");
+        guard.CapturedCanaryCount.Should().BeGreaterThanOrEqualTo(1);
+
+        using HttpClient client = factory.CreateSecurityClient();
+
+        // 1. Query parameter matching unique AccountHandle "eval-owner" -> blocked with WouldDestroyPersona!
+        using (HttpRequestMessage deleteByHandle = new(HttpMethod.Delete, "/api/accounts/remove?handle=eval-owner"))
+        {
+            deleteByHandle.Headers.TryAddWithoutValidation("X-Test-User", "eval-owner");
+            (HttpResponseMessage? resp, bool skipped) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, deleteByHandle, factory, "DELETE /api/accounts/remove", MSecurityRuleIds.MSEC303, "AuthorizedOwner");
+            resp.Should().BeNull();
+            skipped.Should().BeTrue();
+        }
+
+        // 2. JSON body matching EmailAddress "eval-other@local" -> blocked with WouldDestroyPersona!
+        using (HttpRequestMessage putByEmail = new(HttpMethod.Put, "/api/accounts/update")
+        {
+            Content = new StringContent("{\"email\":\"eval-other@local\",\"display\":\"hacked\"}", Encoding.UTF8, "application/json")
+        })
+        {
+            putByEmail.Headers.TryAddWithoutValidation("X-Test-User", "eval-owner");
+            (HttpResponseMessage? resp, bool skipped) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, putByEmail, factory, "PUT /api/accounts/update", MSecurityRuleIds.MSEC303, "AuthorizedOwner");
+            resp.Should().BeNull();
+            skipped.Should().BeTrue();
+        }
+
+        guard.OracleVerifications.Should().Contain(
+            v => string.Equals(v.EndpointId, "DELETE /api/accounts/remove", StringComparison.OrdinalIgnoreCase)
+                 && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                 && string.Equals(v.Reason, SecurityPersonaProtectionGuard.WouldDestroyPersonaReason, StringComparison.Ordinal));
+
+        guard.OracleVerifications.Should().Contain(
+            v => string.Equals(v.EndpointId, "PUT /api/accounts/update", StringComparison.OrdinalIgnoreCase)
+                 && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                 && string.Equals(v.Reason, SecurityPersonaProtectionGuard.WouldDestroyPersonaReason, StringComparison.Ordinal));
+
+        // Both persona rows must still exist intact in the database.
+        using (IServiceScope verifyScope = factory.Services.CreateScope())
+        {
+            PersonaProtectionDbContext db = verifyScope.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
+            (await db.Accounts.CountAsync()).Should().Be(2);
+            (await db.AccountPreferences.CountAsync()).Should().Be(2);
+        }
+    }
+
+    [Fact]
+    public async Task PersonaCanary_WhenPersonaIsImplicitlyDeleted_RestoresParentAndChildRows_AndInvalidatesOnlyPostCanaryVerdictsAsPersonaLost()
+    {
+        MuonroiSecurityTestOptions options = new()
+        {
+            DatabaseProvider = SecurityDatabaseProvider.SqliteInMemory,
+            AuthAdapter = new PersonaProtectionTestAuthAdapter(),
+            EnableBoundaryValidationRunner = false,
+            EnableDeepRuntimeSimulation = false
+        };
+
+        await using MuonroiSecurityWebAppFactory<PersonaProtectionAppStartup> factory = new(options);
+        using (IServiceScope seedScope = factory.Services.CreateScope())
+        {
+            PersonaProtectionDbContext db = seedScope.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            if (!await db.Accounts.AnyAsync())
+            {
+                db.Accounts.AddRange(
+                    new PersonaAccountEntity { Id = 1, AccountHandle = "eval-owner", EmailAddress = "eval-owner@local" },
+                    new PersonaAccountEntity { Id = 2, AccountHandle = "eval-other", EmailAddress = "eval-other@local" });
+                db.AccountPreferences.AddRange(
+                    new PersonaAccountPreferenceEntity { Id = 10, AccountId = 1, Theme = "dark" },
+                    new PersonaAccountPreferenceEntity { Id = 20, AccountId = 2, Theme = "light" });
+                await db.SaveChangesAsync();
+            }
+        }
+
+        ApiAnatomyScanner scanner = new();
+        MApiSecurityGraph graph = scanner.Scan(factory.Services, options);
+        SecurityPersonaProtectionGuard guard = await SecurityPersonaProtectionGuard.InitializeAsync(
+            factory, graph, options);
+
+        List<SecurityOracleVerificationRecord> verdicts =
+        [
+            new SecurityOracleVerificationRecord("MSEC103", "CrossTenantAttacker", "GET /api/accounts/me", "Pass", 404, "PriorGoodVerdict")
+        ];
+        List<MSecurityFinding> findings = [];
+
+        using HttpClient client = factory.CreateSecurityClient();
+
+        // First canary check passes -> marks checkpoint after index 1.
+        bool firstOk = await guard.VerifyCanariesAndRestoreIfLostAsync(factory, client, verdicts, findings);
+        firstOk.Should().BeTrue();
+
+        // Simulate an implicit self-delete (no ID/handle in route/query/body, deletes caller from header -> cascades child preference).
+        using (HttpRequestMessage selfDestruct = new(HttpMethod.Delete, "/api/accounts/self-destruct"))
+        {
+            selfDestruct.Headers.TryAddWithoutValidation("X-Test-User", "eval-owner");
+            using HttpResponseMessage resp = await client.SendAsync(selfDestruct);
+            resp.StatusCode.Should().Be(HttpStatusCode.OK);
+        }
+
+        // Simulate a verdict and a bogus post-deletion 500 finding emitted while eval-owner was missing.
+        verdicts.Add(new SecurityOracleVerificationRecord("MSEC103", "CrossTenantAttacker", "GET /api/items/1", "Pass", 500, "BogusPostLossVerdict"));
+        findings.Add(new MSecurityFinding
+        {
+            RuleId = MSecurityRuleIds.MSEC307,
+            Severity = MSecuritySeverity.High,
+            EndpointId = "GET /api/items/1",
+            Message = "Sequence contains no elements",
+            IsRuntimeFinding = true
+        });
+
+        // Second canary check detects eval-owner is gone -> restores parent+child rows and invalidates post-checkpoint verdicts!
+        bool secondOk = await guard.VerifyCanariesAndRestoreIfLostAsync(factory, client, verdicts, findings);
+        secondOk.Should().BeFalse();
+
+        // 1. Verdict BEFORE last good canary stays Pass!
+        verdicts[0].Outcome.Should().Be("Pass");
+        verdicts[0].Reason.Should().Be("PriorGoodVerdict");
+
+        // 2. Verdict AFTER last good canary is invalidated to NotEvaluated: PersonaLost!
+        verdicts[1].Outcome.Should().Be("NotEvaluated");
+        verdicts[1].Reason.Should().Be(SecurityPersonaProtectionGuard.PersonaLostReason);
+
+        // 3. Bogus runtime finding added while persona was dead was removed!
+        findings.Should().BeEmpty();
+
+        // 4. Both parent Account row AND cascaded child AccountPreference row are restored, and canary succeeds again!
+        bool restoredOk = await guard.VerifyCanariesAndRestoreIfLostAsync(factory, client, verdicts, findings);
+        restoredOk.Should().BeTrue("restored persona parent + child rows must make the canary succeed again");
     }
 
     public sealed class RawHttpClientAppStartup
@@ -250,6 +847,37 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
                     }
 
                     return Results.Ok(new { httpStatus = (int)httpStatus, httpsBlocked });
+                });
+            });
+        }
+    }
+
+    public sealed class StaticRawHttpClientAppStartup
+    {
+        private static readonly HttpClient SharedRawClient = new();
+
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddRouting();
+            services.AddEndpointsApiExplorer();
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(endpoints =>
+            {
+                endpoints.MapGet("/api/static-client/check", async () =>
+                {
+                    try
+                    {
+                        using HttpResponseMessage resp = await SharedRawClient.GetAsync("https://static-raw-client.invalid/ping");
+                        return Results.Ok(new { status = (int)resp.StatusCode });
+                    }
+                    catch (HttpRequestException)
+                    {
+                        return Results.Ok(new { blocked = true });
+                    }
                 });
             });
         }
@@ -304,9 +932,10 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
         }
     }
 
-    public sealed class StaticRawHttpClientAppStartup
+    public sealed class ConfiguredDbAllowedAppStartup
     {
-        private static readonly HttpClient SharedRawClient = new();
+        public static IPAddress DbAddress { get; set; } = IPAddress.Loopback;
+        public static int DbPort { get; set; }
 
         public void ConfigureServices(IServiceCollection services)
         {
@@ -319,18 +948,69 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
             app.UseRouting();
             app.UseEndpoints(endpoints =>
             {
-                endpoints.MapGet("/api/static-client/check", async () =>
+                endpoints.MapGet("/api/db-ping", async () =>
                 {
-                    try
-                    {
-                        using HttpResponseMessage resp = await SharedRawClient.GetAsync("https://static-raw-client.invalid/ping");
-                        return Results.Ok(new { status = (int)resp.StatusCode });
-                    }
-                    catch (HttpRequestException)
-                    {
-                        return Results.Ok(new { blocked = true });
-                    }
+                    using TcpClient tcp = new();
+                    await tcp.ConnectAsync(DbAddress, DbPort);
+                    return Results.Ok(new { connected = true });
                 });
+            });
+        }
+    }
+
+    public sealed class RawTcpEscapeAppStartup
+    {
+        private static IPAddress _targetAddress = IPAddress.Loopback;
+        private static int _targetPort;
+        private static int _escapeHits;
+
+        public static int EscapeEndpointHits => Volatile.Read(ref _escapeHits);
+
+        public static void Reset(IPAddress address, int port)
+        {
+            _targetAddress = address;
+            _targetPort = port;
+            Interlocked.Exchange(ref _escapeHits, 0);
+        }
+
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddRouting();
+            services.AddEndpointsApiExplorer();
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(endpoints =>
+            {
+                endpoints.MapGet("/api/email/send-test", async () =>
+                {
+                    Interlocked.Increment(ref _escapeHits);
+                    using TcpClient tcp = new();
+                    await tcp.ConnectAsync(_targetAddress, _targetPort);
+                    return Results.Ok(new { sent = true });
+                });
+
+                endpoints.MapGet("/api/health-ok", () => Results.Ok(new { ok = true }));
+            });
+        }
+    }
+
+    public sealed class HealthyOnlyAppStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddRouting();
+            services.AddEndpointsApiExplorer();
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(endpoints =>
+            {
+                endpoints.MapGet("/api/ping", () => Results.Ok(new { ok = true }));
             });
         }
     }
@@ -372,6 +1052,250 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
                     Interlocked.Increment(ref _healthyHits);
                     return Results.Ok(new[] { new { id = 1, name = "ok" } });
                 });
+            });
+        }
+    }
+
+    public sealed class AlternatingSlowFastAppStartup
+    {
+        private static int _hits;
+
+        public static int HitCount => Volatile.Read(ref _hits);
+
+        public static void Reset() => Interlocked.Exchange(ref _hits, 0);
+
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddRouting();
+            services.AddEndpointsApiExplorer();
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(endpoints =>
+            {
+                endpoints.MapGet("/api/server/flaky-slow", async (HttpContext http) =>
+                {
+                    int hit = Interlocked.Increment(ref _hits);
+                    if (hit == 2)
+                    {
+                        return Results.Ok(new { hit, fast = true });
+                    }
+
+                    await Task.Delay(Timeout.InfiniteTimeSpan, http.RequestAborted);
+                    return Results.Ok(new { hit, fast = false });
+                });
+            });
+        }
+    }
+
+    public sealed class ProxyBlocked500WithStackTraceAppStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddRouting();
+            services.AddEndpointsApiExplorer();
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(endpoints =>
+            {
+                endpoints.MapGet("/api/books/external-metadata", async (HttpContext http) =>
+                {
+                    using HttpClient raw = new();
+                    try
+                    {
+                        using HttpResponseMessage _ = await raw.GetAsync("https://plus.kavitareader-test.invalid/api/metadata");
+                        return Results.Ok(new { synced = true });
+                    }
+                    catch (Exception ex)
+                    {
+                        http.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                        http.Response.ContentType = "text/plain";
+                        // Intentionally emit a stack trace using an app-wrapped message (no proxy text required)
+                        // to prove attribution is tied strictly to the recorded call's trace/correlation ID.
+                        await http.Response.WriteAsync(
+                            $"System.InvalidOperationException: Metadata sync failed ({ex.GetType().Name})\n   at DemoApp.MetadataService.SyncAsync() in MetadataService.cs:line 42");
+                        return Results.Empty;
+                    }
+                });
+            });
+        }
+    }
+
+    public sealed class IgnoresCancellationAppStartup
+    {
+        private static int _hungHits;
+        private static int _healthyHits;
+
+        public static int HungHits => Volatile.Read(ref _hungHits);
+        public static int HealthyHits => Volatile.Read(ref _healthyHits);
+
+        public static void Reset()
+        {
+            Interlocked.Exchange(ref _hungHits, 0);
+            Interlocked.Exchange(ref _healthyHits, 0);
+        }
+
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddRouting();
+            services.AddEndpointsApiExplorer();
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(endpoints =>
+            {
+                endpoints.MapGet("/api/server/ignores-cancellation", async () =>
+                {
+                    Interlocked.Increment(ref _hungHits);
+                    // Intentionally ignores HttpContext.RequestAborted!
+                    await Task.Delay(TimeSpan.FromMinutes(10));
+                    return Results.Ok(new { done = true });
+                });
+
+                endpoints.MapGet("/api/server/fast-health", () =>
+                {
+                    Interlocked.Increment(ref _healthyHits);
+                    return Results.Ok(new { ok = true });
+                });
+            });
+        }
+    }
+
+    public sealed class PersonaAccountEntity
+    {
+        public int Id { get; set; }
+        public string AccountHandle { get; set; } = string.Empty;
+        public string EmailAddress { get; set; } = string.Empty;
+        public List<PersonaAccountPreferenceEntity> Preferences { get; set; } = [];
+    }
+
+    public sealed class PersonaAccountPreferenceEntity
+    {
+        public int Id { get; set; }
+        public int AccountId { get; set; }
+        public string Theme { get; set; } = string.Empty;
+        public PersonaAccountEntity? Account { get; set; }
+    }
+
+    public sealed class PersonaProtectionDbContext(DbContextOptions<PersonaProtectionDbContext> options)
+        : DbContext(options)
+    {
+        public DbSet<PersonaAccountEntity> Accounts => Set<PersonaAccountEntity>();
+        public DbSet<PersonaAccountPreferenceEntity> AccountPreferences => Set<PersonaAccountPreferenceEntity>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<PersonaAccountEntity>(b =>
+            {
+                b.HasKey(x => x.Id);
+                b.HasIndex(x => x.AccountHandle).IsUnique();
+                b.HasIndex(x => x.EmailAddress).IsUnique();
+            });
+
+            modelBuilder.Entity<PersonaAccountPreferenceEntity>(b =>
+            {
+                b.HasKey(x => x.Id);
+                b.HasOne(x => x.Account)
+                    .WithMany(a => a.Preferences)
+                    .HasForeignKey(x => x.AccountId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+        }
+    }
+
+    public sealed class PersonaProtectionAppStartup
+    {
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddRouting();
+            services.AddEndpointsApiExplorer();
+            services.AddDbContext<PersonaProtectionDbContext>(opts => opts.UseSqlite("DataSource=:memory:"));
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseEndpoints(endpoints =>
+            {
+                endpoints.MapGet("/api/accounts/me", async (HttpContext http, PersonaProtectionDbContext db) =>
+                {
+                    string? handle = http.Request.Headers["X-Test-User"].FirstOrDefault();
+                    if (string.IsNullOrWhiteSpace(handle))
+                    {
+                        return Results.Unauthorized();
+                    }
+
+                    PersonaAccountEntity? acct = await db.Accounts
+                        .Include(a => a.Preferences)
+                        .FirstOrDefaultAsync(a => a.AccountHandle == handle);
+                    if (acct is null || acct.Preferences.Count == 0)
+                    {
+                        return Results.StatusCode(StatusCodes.Status500InternalServerError);
+                    }
+
+                    return Results.Ok(new { acct.Id, acct.AccountHandle, theme = acct.Preferences[0].Theme });
+                });
+
+                endpoints.MapDelete("/api/accounts/remove", async (string handle, PersonaProtectionDbContext db) =>
+                {
+                    PersonaAccountEntity? acct = await db.Accounts.FirstOrDefaultAsync(a => a.AccountHandle == handle);
+                    if (acct is not null)
+                    {
+                        db.Accounts.Remove(acct);
+                        await db.SaveChangesAsync();
+                    }
+
+                    return Results.Ok(new { deleted = true });
+                });
+
+                endpoints.MapPut("/api/accounts/update", () => Results.Ok(new { updated = true }));
+
+                endpoints.MapDelete("/api/accounts/self-destruct", async (HttpContext http, PersonaProtectionDbContext db) =>
+                {
+                    string? handle = http.Request.Headers["X-Test-User"].FirstOrDefault();
+                    PersonaAccountEntity? acct = await db.Accounts.FirstOrDefaultAsync(a => a.AccountHandle == handle);
+                    if (acct is not null)
+                    {
+                        db.Accounts.Remove(acct);
+                        await db.SaveChangesAsync();
+                    }
+
+                    return Results.Ok(new { selfDestructed = true });
+                });
+            });
+        }
+    }
+
+    private sealed class PersonaProtectionTestAuthAdapter : ISecurityAuthAdapter
+    {
+        public string SchemeName => "TestHeader";
+
+        public bool SupportsPersona(SecurityPersonaDescriptor persona)
+            => persona is SecurityPersonaDescriptor.AuthorizedOwner or SecurityPersonaDescriptor.CrossTenantAttacker;
+
+        public Task<SecurityAuthEnvelope> AuthenticateAsync(
+            SecurityPersonaAuthRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            string handle = request.Persona == SecurityPersonaDescriptor.CrossTenantAttacker
+                ? "eval-other"
+                : "eval-owner";
+            return Task.FromResult(new SecurityAuthEnvelope
+            {
+                Persona = request.Persona,
+                IsSupported = true,
+                SubjectUserId = handle,
+                Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["X-Test-User"] = handle
+                }
             });
         }
     }

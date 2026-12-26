@@ -11012,6 +11012,21 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 bool isHealthEndpoint503 = stepResult.StatusCode == StatusCodes.Status503ServiceUnavailable
                     && IsInfrastructureHealthRoute(current.Endpoint.Transport.RouteTemplate);
+                if (isUnhandled5xx && stepTriggeredOutboundBlock)
+                {
+                    state.RecordChainOutcome(
+                        "TierA_RandomWalk",
+                        completed: true,
+                        MSecurityRuleIds.MSEC303,
+                        persona,
+                        current.Endpoint.EndpointId,
+                        "NotEvaluated",
+                        stepResult.StatusCode,
+                        RuntimeFailureClassifier.DependencyBlockedByScanReason,
+                        $"Step={stepIdx + 1}; CorrelationId={stepResult.CorrelationId ?? "none"}; Seed=0x{state.Seed:X16}");
+                    break;
+                }
+
                 if ((isUnhandled5xx && !stepTriggeredOutboundBlock && !isHealthEndpoint503) || leaksStackTrace)
                 {
                     if (TryClassifyNonSecurityWalkFailure(state, current, stepResult, leaksStackTrace))
@@ -13338,7 +13353,12 @@ public sealed class CombinatorialFlowMatrixRunner(
                             .ConfigureAwait(false);
                     }
 
-                    bool triggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
+                    bool triggeredOutboundBlock =
+                        RuntimeFailureClassifier.HasBlockedOrEscapedOutboundForProbe(
+                            state.Context.HostContext,
+                            correlationId,
+                            stepTraceId)
+                        || GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
                     bool hitVirtualHttp = RuntimeFailureClassifier.HasVirtualizedOutboundHttpForProbe(
                         state.Context.HostContext,
                         outboundRequestCountBefore,
@@ -13415,6 +13435,27 @@ public sealed class CombinatorialFlowMatrixRunner(
                         else if (method == HttpMethod.Put || method == HttpMethod.Patch)
                         {
                             state.RecordScannerWrittenColumnsForEndpoint(endpoint.EndpointId, jsonBody, onlyTenantMatchingValues: true);
+                        }
+                    }
+
+                    // Defect B2: After any successful mutating step that touched a user/persona table,
+                    // immediately re-verify per-persona canaries and restore + invalidate verdicts if lost.
+                    if (stepResult.IsSuccess
+                        && (method == HttpMethod.Post || method == HttpMethod.Put || method == HttpMethod.Patch || method == HttpMethod.Delete)
+                        && localSqlWriteTables.Count > 0)
+                    {
+                        SecurityPersonaProtectionGuard? personaGuard = SecurityPersonaProtectionGuard.TryGet(state.Context.HostContext);
+                        if (personaGuard is not null && personaGuard.TouchesUserTable(localSqlWriteTables))
+                        {
+                            _ = await personaGuard
+                                .VerifyCanariesAndRestoreIfLostAsync(
+                                    state.Context.HostContext,
+                                    state.Context.Client,
+                                    state.OracleVerifications,
+                                    state.Findings,
+                                    state.Logger,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
                         }
                     }
 
@@ -13501,7 +13542,12 @@ public sealed class CombinatorialFlowMatrixRunner(
                 }
                 catch (Exception ex)
                 {
-                    bool triggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
+                    bool triggeredOutboundBlock =
+                        RuntimeFailureClassifier.HasBlockedOrEscapedOutboundForProbe(
+                            state.Context.HostContext,
+                            correlationId,
+                            stepTraceId)
+                        || GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
                     bool hitVirtualHttp = RuntimeFailureClassifier.HasVirtualizedOutboundHttpForProbe(
                         state.Context.HostContext,
                         outboundRequestCountBefore,

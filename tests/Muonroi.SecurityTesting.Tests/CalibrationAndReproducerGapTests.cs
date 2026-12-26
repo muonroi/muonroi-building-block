@@ -463,12 +463,16 @@ public sealed class CalibrationAndReproducerGapTests
             && f.EndpointId == "GET /api/v1/calibration/anon-crash"
             && f.Severity == MSecuritySeverity.Medium);
 
-        report.Findings.Should().Contain(f =>
+        report.Findings.Should().NotContain(f =>
             f.RuleId == MSecurityRuleIds.MSEC307
             && f.EndpointId == "GET /api/v1/calibration/sandbox-downstream"
-            && f.Severity == MSecuritySeverity.Info
-            && f.Evidence != null
-            && f.Evidence.Contains("Cause=DownstreamHttpBlockedInSandbox", StringComparison.Ordinal));
+            && f.Severity >= MSecuritySeverity.Low);
+
+        report.OracleVerifications.Should().Contain(v =>
+            v.RuleId == MSecurityRuleIds.MSEC307
+            && v.EndpointId == "GET /api/v1/calibration/sandbox-downstream"
+            && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(v.Reason, "DependencyBlockedByScan", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -508,12 +512,16 @@ public sealed class CalibrationAndReproducerGapTests
             && f.EndpointId == "GET /api/v1/calibration/anon-crash"
             && f.Severity == MSecuritySeverity.Medium);
 
-        report.Findings.Should().Contain(f =>
+        report.Findings.Should().NotContain(f =>
             f.RuleId == MSecurityRuleIds.MSEC307
             && f.EndpointId == "GET /api/v1/calibration/sandbox-downstream"
-            && f.Severity == MSecuritySeverity.Info
-            && f.Evidence != null
-            && f.Evidence.Contains("Cause=DownstreamHttpBlockedInSandbox", StringComparison.Ordinal));
+            && f.Severity >= MSecuritySeverity.Low);
+
+        report.OracleVerifications.Should().Contain(v =>
+            v.RuleId == MSecurityRuleIds.MSEC307
+            && v.EndpointId == "GET /api/v1/calibration/sandbox-downstream"
+            && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(v.Reason, "DependencyBlockedByScan", StringComparison.Ordinal));
     }
 
     [Fact]

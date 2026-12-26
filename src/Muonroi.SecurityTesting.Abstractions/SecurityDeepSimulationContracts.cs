@@ -257,6 +257,30 @@ public static class SimulationPropertyKeys
     /// across all subsequent rules, packs, and simulation modules.
     /// </summary>
     public const string TimedOutEndpointRegistry = "Muonroi.SecurityTesting.TimedOutEndpointRegistry";
+
+    /// <summary>
+    /// Host context property key publishing the maximum total per-request timeouts permitted on an endpoint before
+    /// it is permanently skipped across all remaining rules, packs, and simulation modules (<see cref="int"/>, default <c>2</c>).
+    /// </summary>
+    public const string MaxTimeoutsPerEndpoint = "Muonroi.SecurityTesting.MaxTimeoutsPerEndpoint";
+
+    /// <summary>
+    /// Host context property key indicating whether the lower <c>System.Net.Sockets</c>/<c>System.Net.Http</c>
+    /// outbound escape monitor was active during this audit (<see cref="bool"/>).
+    /// </summary>
+    public const string OutboundEscapeMonitorActive = "Muonroi.SecurityTesting.OutboundEscapeMonitorActive";
+
+    /// <summary>
+    /// Host context property key exposing the live append-only list of <see cref="SecurityOutboundEscapeRecord"/>
+    /// instances observed during this audit.
+    /// </summary>
+    public const string OutboundEscapedCalls = "Muonroi.SecurityTesting.OutboundEscapedCalls";
+
+    /// <summary>
+    /// Host context property key storing the active per-audit persona protection guard (persona row snapshot,
+    /// <c>WouldDestroyPersona</c> mutating-request filter, and persona canary / <c>PersonaLost</c> restoration).
+    /// </summary>
+    public const string PersonaProtectionGuard = "Muonroi.SecurityTesting.PersonaProtectionGuard";
 }
 
 /// <summary>

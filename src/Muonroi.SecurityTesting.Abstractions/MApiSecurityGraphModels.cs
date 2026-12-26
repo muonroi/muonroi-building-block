@@ -992,6 +992,28 @@ public sealed record SecurityBlockedOutboundCallRecord(
     string? CorrelationId = null);
 
 /// <summary>
+/// Sanitized forensic record of an outbound network connection or HTTP request that bypassed the
+/// proxy guard (for example raw TCP / SMTP, <c>SocketsHttpHandler { UseProxy = false }</c>, a custom
+/// <c>Proxy</c>, or a pre-used <c>HttpClient</c>) and was observed by the process-wide
+/// <c>System.Net.Sockets</c> / <c>System.Net.Http</c> <c>EventListener</c> layer.
+/// </summary>
+/// <param name="Reason">Machine-readable reason code (<c>OutboundEscaped</c>).</param>
+/// <param name="Address">Destination network address (<c>ip:port</c> or <c>scheme://host:port/path</c>) reached outside allowed loopback/database endpoints.</param>
+/// <param name="Source">Active endpoint identifier (<c>METHOD /route</c>) that triggered the escape, or <c>background</c> when no probe was running.</param>
+/// <param name="Transport">Telemetry layer that observed the escape (<c>SocketConnect</c> or <c>HttpRequest</c>).</param>
+/// <param name="ObservedAtUtc">UTC timestamp when the escape was observed.</param>
+/// <param name="TraceId">Optional active distributed trace identifier, if any.</param>
+/// <param name="CorrelationId">Optional active probe correlation identifier, if any.</param>
+public sealed record SecurityOutboundEscapeRecord(
+    string Reason,
+    string Address,
+    string Source,
+    string Transport,
+    DateTimeOffset ObservedAtUtc,
+    string? TraceId = null,
+    string? CorrelationId = null);
+
+/// <summary>
 /// Consolidated result of an OSS + optional Enterprise security and validation coverage audit run.
 /// </summary>
 public sealed class MSecurityAuditReport
@@ -1038,6 +1060,36 @@ public sealed class MSecurityAuditReport
     /// process-wide loopback block proxy), each carrying a machine-readable named reason.
     /// </summary>
     public IReadOnlyList<SecurityBlockedOutboundCallRecord> BlockedOutboundExternalCalls { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets sanitized records of outbound connections or HTTP requests that escaped the proxy guard
+    /// (raw TCP, <c>UseProxy = false</c>, custom <c>Proxy</c>, or pre-used clients) and were observed by the
+    /// lower <c>System.Net.Sockets</c> / <c>System.Net.Http</c> <c>EventListener</c> layer.
+    /// </summary>
+    public IReadOnlyList<SecurityOutboundEscapeRecord> OutboundEscapedCalls { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the process-wide <c>System.Net.Sockets</c> / <c>System.Net.Http</c>
+    /// outbound escape monitor was active during this audit run.
+    /// </summary>
+    public bool OutboundEscapeMonitorActive { get; set; }
+
+    /// <summary>
+    /// Gets a value indicating whether the audit verified that nothing left the machine: <see langword="true"/>
+    /// only when <see cref="OutboundEscapeMonitorActive"/> is <see langword="true"/> and
+    /// <see cref="OutboundEscapedCalls"/> is empty.
+    /// </summary>
+    public bool OutboundIsolationVerified => OutboundEscapeMonitorActive && OutboundEscapedCalls.Count == 0;
+
+    /// <summary>
+    /// Gets a concise human-readable summary of outbound network isolation for the executive report.
+    /// Claims "nothing left the machine" only when <see cref="OutboundIsolationVerified"/> is <see langword="true"/>.
+    /// </summary>
+    public string OutboundIsolationStatus => OutboundIsolationVerified
+        ? "Verified: nothing left the machine (outbound escape monitor active, 0 escapes)"
+        : (!OutboundEscapeMonitorActive
+            ? "Unverified: outbound escape monitor was not active during this scan"
+            : $"Escaped: {OutboundEscapedCalls.Count} outbound connection(s) escaped the proxy guard");
 
     /// <summary>Gets or sets startup environment or health-check gaps detected during host preflight (for example unhealthy readiness probes).</summary>
     public IReadOnlyList<string> EnvironmentHealthGaps { get; set; } = [];

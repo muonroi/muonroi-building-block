@@ -89,7 +89,8 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId)
+                || (SecurityEndpointTimeoutGuard.TryGetRegistry(context.HostContext)?.GetTimeoutCount(endpoint.EndpointId) ?? 0) > 0)
             {
                 continue;
             }

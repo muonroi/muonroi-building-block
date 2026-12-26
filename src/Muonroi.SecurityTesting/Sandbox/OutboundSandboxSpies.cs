@@ -118,12 +118,16 @@ public sealed class SandboxOutboundHttpSpy
 {
     private readonly ThreadSafeSandboxList<Uri> _uris = new();
     private readonly ThreadSafeSandboxList<SandboxOutboundHttpRequestRecord> _requests = new();
+    private readonly ThreadSafeSandboxList<SecurityOutboundEscapeRecord> _escapedCalls = new();
 
     /// <summary>Gets the recorded outbound target URIs in chronological order.</summary>
     public IReadOnlyList<Uri> AttemptedUris => _uris;
 
     /// <summary>Gets the recorded outbound HTTP request descriptors in chronological order.</summary>
     public IReadOnlyList<SandboxOutboundHttpRequestRecord> AttemptedRequests => _requests;
+
+    /// <summary>Gets outbound connections or HTTP requests observed escaping the proxy guard via the process-wide socket/HTTP monitor.</summary>
+    public IReadOnlyList<SecurityOutboundEscapeRecord> EscapedCalls => _escapedCalls;
 
     /// <summary>
     /// Records an intercepted outbound HTTP request.
@@ -172,12 +176,23 @@ public sealed class SandboxOutboundHttpSpy
     }
 
     /// <summary>
-    /// Clears all recorded outbound requests and URIs.
+    /// Records an outbound connection or HTTP request that escaped the proxy guard.
+    /// </summary>
+    /// <param name="record">Observed escape record.</param>
+    public void RecordEscape(SecurityOutboundEscapeRecord record)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        _escapedCalls.Add(record);
+    }
+
+    /// <summary>
+    /// Clears all recorded outbound requests, URIs, and escapes.
     /// </summary>
     public void Reset()
     {
         _uris.Clear();
         _requests.Clear();
+        _escapedCalls.Clear();
     }
 }
 

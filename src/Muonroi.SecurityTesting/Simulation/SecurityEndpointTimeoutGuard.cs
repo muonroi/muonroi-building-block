@@ -1,55 +1,127 @@
 namespace Muonroi.SecurityTesting.Simulation;
 
 /// <summary>
-/// Per-audit registry of endpoints that exceeded <c>PerRequestTimeout</c>. Once an endpoint times out,
-/// it is recorded once as <c>NotEvaluated</c> with reason <see cref="SecurityEndpointTimeoutGuard.RequestTimedOutReason"/>
-/// and skipped across all subsequent rules, packs, and deep-simulation modules for the remainder of the scan.
+/// Per-audit registry of endpoints that exceeded <c>PerRequestTimeout</c> or triggered an <c>OutboundEscaped</c>
+/// connection.
+/// <para>
+/// Timeout counts accumulate monotonically across the entire audit and are <strong>never cleared</strong> by
+/// intermediate successful responses. Once an endpoint reaches <see cref="MaxTimeoutsBeforeSkip"/> total timeouts
+/// (default <c>2</c>, allowing one cold-start retry), or immediately on its first <c>OutboundEscaped</c> event,
+/// it is permanently skipped across all remaining rules, packs, probes, and deep-simulation modules while preserving
+/// any earlier findings and verdicts.
+/// </para>
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
 public sealed class SecurityEndpointTimeoutRegistry
 {
-    private readonly ConcurrentDictionary<string, SecurityOracleVerificationRecord> _timedOutByEndpointId =
+    private readonly ConcurrentDictionary<string, int> _timeoutCountsByEndpoint =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private readonly ConcurrentDictionary<string, byte> _completedAnyProbeByEndpoint =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private readonly ConcurrentDictionary<string, SecurityOracleVerificationRecord> _latestTimeoutByEndpoint =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private readonly ConcurrentDictionary<string, SecurityOracleVerificationRecord> _skippedByEndpoint =
         new(StringComparer.OrdinalIgnoreCase);
 
     private readonly object _sync = new();
-    private readonly List<SecurityOracleVerificationRecord> _oracleVerifications = [];
+    private readonly List<SecurityOracleVerificationRecord> _skippedOrder = [];
+    private readonly ConcurrentDictionary<string, SecurityOracleVerificationRecord> _dependencyBlockedByEndpoint =
+        new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Gets all <c>NotEvaluated</c> (<c>RequestTimedOut</c>) oracle verification records emitted for timed-out endpoints.
+    /// Initializes a new instance of the <see cref="SecurityEndpointTimeoutRegistry"/> class.
+    /// </summary>
+    /// <param name="maxTimeoutsBeforeSkip">
+    /// Total number of per-request timeouts on an endpoint before it is permanently skipped across all remaining
+    /// passes. Values below <c>1</c> are clamped to <c>1</c>. Defaults to <c>2</c>.
+    /// </param>
+    public SecurityEndpointTimeoutRegistry(int maxTimeoutsBeforeSkip = SecurityEndpointTimeoutGuard.DefaultMaxTimeoutsPerEndpoint)
+    {
+        MaxTimeoutsBeforeSkip = Math.Max(1, maxTimeoutsBeforeSkip);
+    }
+
+    /// <summary>
+    /// Gets the maximum total timeouts tolerated on a single endpoint before permanent skip.
+    /// </summary>
+    public int MaxTimeoutsBeforeSkip { get; }
+
+    /// <summary>
+    /// Gets all <c>NotEvaluated</c> (<c>RequestTimedOut</c> / <c>OutboundEscaped</c>) oracle verification records
+    /// emitted for skipped endpoints, plus any single-timeout endpoint that never completed any probe.
     /// </summary>
     public IReadOnlyList<SecurityOracleVerificationRecord> OracleVerifications
     {
         get
         {
+            List<SecurityOracleVerificationRecord> result;
             lock (_sync)
             {
-                return [.. _oracleVerifications];
+                result = [.. _skippedOrder];
             }
+
+            foreach (KeyValuePair<string, SecurityOracleVerificationRecord> kv in _latestTimeoutByEndpoint)
+            {
+                if (!_skippedByEndpoint.ContainsKey(kv.Key) && !_completedAnyProbeByEndpoint.ContainsKey(kv.Key))
+                {
+                    result.Add(kv.Value);
+                }
+            }
+
+            foreach (SecurityOracleVerificationRecord depBlocked in _dependencyBlockedByEndpoint.Values)
+            {
+                result.Add(depBlocked);
+            }
+
+            return result;
         }
     }
 
     /// <summary>
-    /// Gets the distinct endpoint identifiers currently marked as timed out.
+    /// Gets the distinct endpoint identifiers currently marked as permanently skipped (timed out or outbound escaped).
     /// </summary>
-    public IReadOnlyCollection<string> TimedOutEndpointIds => [.. _timedOutByEndpointId.Keys];
+    public IReadOnlyCollection<string> TimedOutEndpointIds => [.. _skippedByEndpoint.Keys];
 
     /// <summary>
-    /// Returns <see langword="true"/> when <paramref name="endpointId"/> has already timed out during this audit run.
+    /// Returns <see langword="true"/> when <paramref name="endpointId"/> has been permanently skipped
+    /// (either by reaching <see cref="MaxTimeoutsBeforeSkip"/> total timeouts or by triggering an outbound escape).
     /// </summary>
     /// <param name="endpointId">Endpoint identifier (<c>METHOD /route</c>).</param>
     public bool IsTimedOut(string? endpointId)
-        => !string.IsNullOrWhiteSpace(endpointId) && _timedOutByEndpointId.ContainsKey(endpointId.Trim());
+        => !string.IsNullOrWhiteSpace(endpointId) && _skippedByEndpoint.ContainsKey(endpointId.Trim());
 
     /// <summary>
-    /// Marks <paramref name="endpointId"/> as timed out and records a single <c>NotEvaluated</c> oracle entry
-    /// with reason <see cref="SecurityEndpointTimeoutGuard.RequestTimedOutReason"/>.
+    /// Returns the cumulative timeout count observed for <paramref name="endpointId"/> across this audit.
+    /// </summary>
+    public int GetTimeoutCount(string? endpointId)
+        => !string.IsNullOrWhiteSpace(endpointId) && _timeoutCountsByEndpoint.TryGetValue(endpointId.Trim(), out int count)
+            ? count
+            : 0;
+
+    /// <summary>
+    /// Records that at least one probe completed without timing out on <paramref name="endpointId"/>.
+    /// Does <strong>not</strong> clear or reset the cumulative timeout counter for <paramref name="endpointId"/>.
+    /// </summary>
+    public void RecordCompletedProbe(string? endpointId)
+    {
+        if (!string.IsNullOrWhiteSpace(endpointId))
+        {
+            _completedAnyProbeByEndpoint.TryAdd(endpointId.Trim(), 0);
+        }
+    }
+
+    /// <summary>
+    /// Increments the cumulative timeout counter for <paramref name="endpointId"/> and permanently skips it
+    /// once it reaches <see cref="MaxTimeoutsBeforeSkip"/> total timeouts.
     /// </summary>
     /// <param name="endpointId">Endpoint identifier (<c>METHOD /route</c>).</param>
     /// <param name="ruleId">Rule identifier that observed the timeout.</param>
     /// <param name="persona">Persona name active during the timed-out probe.</param>
     /// <param name="timeout">Configured per-request timeout that elapsed.</param>
     /// <param name="requestUri">Sanitized request URI attempted.</param>
-    /// <returns><see langword="true"/> when this call is the first timeout recorded for <paramref name="endpointId"/>.</returns>
+    /// <returns><see langword="true"/> when this timeout caused <paramref name="endpointId"/> to transition into permanently skipped state.</returns>
     public bool TryMarkTimedOut(
         string endpointId,
         string ruleId,
@@ -66,6 +138,9 @@ public sealed class SecurityEndpointTimeoutRegistry
         string effectiveRule = string.IsNullOrWhiteSpace(ruleId) ? "MSEC000" : ruleId.Trim();
         string effectivePersona = string.IsNullOrWhiteSpace(persona) ? "Unknown" : persona.Trim();
 
+        int timeoutCount = _timeoutCountsByEndpoint.AddOrUpdate(normalizedEndpointId, 1, static (_, existing) => existing + 1);
+        bool nowSkipped = timeoutCount >= MaxTimeoutsBeforeSkip;
+
         SecurityOracleVerificationRecord record = new(
             RuleId: effectiveRule,
             Persona: effectivePersona,
@@ -73,25 +148,106 @@ public sealed class SecurityEndpointTimeoutRegistry
             Outcome: "NotEvaluated",
             StatusCode: StatusCodes.Status408RequestTimeout,
             Reason: SecurityEndpointTimeoutGuard.RequestTimedOutReason,
-            Details: $"PerRequestTimeout={timeout.TotalMilliseconds:F0}ms; RequestUri={requestUri ?? "N/A"}; EndpointSkippedInSubsequentPasses=True");
+            Details: $"Timeouts={timeoutCount}/{MaxTimeoutsBeforeSkip}; PerRequestTimeout={timeout.TotalMilliseconds:F0}ms; RequestUri={requestUri ?? "N/A"}; EndpointSkippedInSubsequentPasses={(nowSkipped ? "True" : "False")}");
 
-        if (!_timedOutByEndpointId.TryAdd(normalizedEndpointId, record))
+        _latestTimeoutByEndpoint[normalizedEndpointId] = record;
+
+        if (!nowSkipped)
+        {
+            return false;
+        }
+
+        if (!_skippedByEndpoint.TryAdd(normalizedEndpointId, record))
         {
             return false;
         }
 
         lock (_sync)
         {
-            _oracleVerifications.Add(record);
+            _skippedOrder.Add(record);
         }
 
         return true;
     }
+
+    /// <summary>
+    /// Immediately marks <paramref name="endpointId"/> as permanently skipped across all subsequent passes because
+    /// it triggered an outbound network connection that escaped the proxy guard.
+    /// </summary>
+    public bool TryMarkOutboundEscaped(
+        string endpointId,
+        string address,
+        string transport,
+        string? persona = null)
+    {
+        if (string.IsNullOrWhiteSpace(endpointId)
+            || string.Equals(endpointId.Trim(), "background", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string normalizedEndpointId = endpointId.Trim();
+        string effectivePersona = string.IsNullOrWhiteSpace(persona) ? "Unknown" : persona.Trim();
+
+        SecurityOracleVerificationRecord record = new(
+            RuleId: "MSEC000",
+            Persona: effectivePersona,
+            EndpointId: normalizedEndpointId,
+            Outcome: "NotEvaluated",
+            StatusCode: 0,
+            Reason: SecurityEndpointTimeoutGuard.OutboundEscapedReason,
+            Details: $"Address={address}; Transport={transport}; EndpointSkippedInSubsequentPasses=True");
+
+        if (!_skippedByEndpoint.TryAdd(normalizedEndpointId, record))
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            _skippedOrder.Add(record);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Records a <c>NotEvaluated</c> (<c>DependencyBlockedByScan</c>) oracle entry when an endpoint returned
+    /// HTTP 5xx on a request whose trace/correlation ID matched a recorded blocked or escaped outbound call.
+    /// Does not skip the endpoint globally (other inputs/branches may not hit the blocked external call).
+    /// </summary>
+    public bool TryRecordDependencyBlockedByScan(
+        string endpointId,
+        string ruleId,
+        string persona,
+        int statusCode,
+        string? details = null)
+    {
+        if (string.IsNullOrWhiteSpace(endpointId))
+        {
+            return false;
+        }
+
+        string normalized = endpointId.Trim();
+        string effectiveRule = string.IsNullOrWhiteSpace(ruleId) ? MSecurityRuleIds.MSEC307 : ruleId.Trim();
+        string key = $"{effectiveRule}|{normalized}";
+        SecurityOracleVerificationRecord record = new(
+            RuleId: effectiveRule,
+            Persona: string.IsNullOrWhiteSpace(persona) ? "Unknown" : persona.Trim(),
+            EndpointId: normalized,
+            Outcome: "NotEvaluated",
+            StatusCode: statusCode,
+            Reason: RuntimeFailureClassifier.DependencyBlockedByScanReason,
+            Details: details ?? "MatchedRecordedBlockedOrEscapedOutboundCall=True");
+
+        return _dependencyBlockedByEndpoint.TryAdd(key, record);
+    }
 }
 
 /// <summary>
-/// Shared helper enforcing <c>PerRequestTimeout</c> on probe HTTP requests and short-circuiting any endpoint
-/// already recorded in the active <see cref="SecurityEndpointTimeoutRegistry"/>.
+/// Shared helper enforcing <c>PerRequestTimeout</c> on probe HTTP requests, propagating endpoint/persona headers
+/// for outbound escape attribution, and short-circuiting any endpoint already skipped in
+/// <see cref="SecurityEndpointTimeoutRegistry"/>.
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
@@ -103,9 +259,19 @@ public static class SecurityEndpointTimeoutGuard
     public const string RequestTimedOutReason = "RequestTimedOut";
 
     /// <summary>
+    /// Canonical oracle reason code emitted when an endpoint triggers an outbound connection escaping the proxy guard.
+    /// </summary>
+    public const string OutboundEscapedReason = "OutboundEscaped";
+
+    /// <summary>
     /// Default per-request HTTP timeout applied when no explicit timeout is configured.
     /// </summary>
     public static readonly TimeSpan DefaultPerRequestTimeout = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// Default cumulative timeout threshold per endpoint before permanent skip across subsequent passes.
+    /// </summary>
+    public const int DefaultMaxTimeoutsPerEndpoint = 2;
 
     /// <summary>
     /// Retrieves or lazily creates the shared <see cref="SecurityEndpointTimeoutRegistry"/> stored on
@@ -115,13 +281,15 @@ public static class SecurityEndpointTimeoutGuard
     {
         ArgumentNullException.ThrowIfNull(hostContext);
 
+        int configuredMaxTimeouts = ResolveMaxTimeoutsPerEndpoint(hostContext);
         if (hostContext.Properties.TryGetValue(SimulationPropertyKeys.TimedOutEndpointRegistry, out object? raw)
-            && raw is SecurityEndpointTimeoutRegistry existing)
+            && raw is SecurityEndpointTimeoutRegistry existing
+            && existing.MaxTimeoutsBeforeSkip == configuredMaxTimeouts)
         {
             return existing;
         }
 
-        SecurityEndpointTimeoutRegistry created = new();
+        SecurityEndpointTimeoutRegistry created = new(configuredMaxTimeouts);
         hostContext.Properties[SimulationPropertyKeys.TimedOutEndpointRegistry] = created;
         return created;
     }
@@ -143,10 +311,27 @@ public static class SecurityEndpointTimeoutGuard
     }
 
     /// <summary>
-    /// Returns <see langword="true"/> when <paramref name="endpointId"/> has already timed out in this audit run.
+    /// Returns <see langword="true"/> when <paramref name="endpointId"/> has been permanently skipped
+    /// (timed out at threshold or outbound escaped) in this audit run.
     /// </summary>
     public static bool IsTimedOut(ISecurityTestHostContext? hostContext, string? endpointId)
         => TryGetRegistry(hostContext)?.IsTimedOut(endpointId) == true;
+
+    /// <summary>
+    /// Resolves the configured maximum total timeouts per endpoint from <paramref name="hostContext"/>.
+    /// </summary>
+    public static int ResolveMaxTimeoutsPerEndpoint(ISecurityTestHostContext? hostContext)
+    {
+        if (hostContext is not null
+            && hostContext.Properties.TryGetValue(SimulationPropertyKeys.MaxTimeoutsPerEndpoint, out object? raw)
+            && raw is int configured
+            && configured >= 1)
+        {
+            return configured;
+        }
+
+        return DefaultMaxTimeoutsPerEndpoint;
+    }
 
     /// <summary>
     /// Resolves the active per-request HTTP timeout from <paramref name="explicitOverride"/>, then
@@ -180,10 +365,9 @@ public static class SecurityEndpointTimeoutGuard
 
     /// <summary>
     /// Sends <paramref name="request"/> through <paramref name="client"/> bounded by the resolved
-    /// <c>PerRequestTimeout</c>. If <paramref name="endpointId"/> already timed out earlier in the scan,
-    /// returns immediately with <c>TimedOut = true</c> without issuing an HTTP request. On first timeout,
-    /// marks <paramref name="endpointId"/> in <see cref="SecurityEndpointTimeoutRegistry"/> so it emits
-    /// <c>NotEvaluated</c> (<see cref="RequestTimedOutReason"/>) and is skipped across all subsequent passes.
+    /// <c>PerRequestTimeout</c>. Propagates endpoint/persona headers so in-process escapes are attributed
+    /// cleanly. If <paramref name="endpointId"/> is already skipped (by timeout threshold or outbound escape),
+    /// returns immediately with <c>TimedOut = true</c> without issuing an HTTP request.
     /// </summary>
     public static async Task<(HttpResponseMessage? Response, bool TimedOut)> SendAsync(
         HttpClient client,
@@ -204,49 +388,215 @@ public static class SecurityEndpointTimeoutGuard
             return (null, true);
         }
 
+        SecurityPersonaProtectionGuard? personaGuard = SecurityPersonaProtectionGuard.TryGet(hostContext);
+        if (personaGuard is not null
+            && personaGuard.ShouldBlockMutatingRequest(request, endpointId, ruleId, persona, rawJsonBodyHint: null, logger))
+        {
+            return (null, true);
+        }
+
+        if (!string.IsNullOrWhiteSpace(endpointId)
+            && !request.Headers.Contains(SecurityProbeCorrelationContext.ProbeEndpointHeaderName))
+        {
+            request.Headers.TryAddWithoutValidation(
+                SecurityProbeCorrelationContext.ProbeEndpointHeaderName,
+                endpointId.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(persona)
+            && !request.Headers.Contains(SecurityProbeCorrelationContext.ProbePersonaHeaderName))
+        {
+            request.Headers.TryAddWithoutValidation(
+                SecurityProbeCorrelationContext.ProbePersonaHeaderName,
+                persona.Trim());
+        }
+
+        using IDisposable endpointScope = SecurityProbeCorrelationContext.BeginScope(
+            correlationId: null,
+            traceId: null,
+            endpointId: endpointId,
+            persona: persona);
+
         TimeSpan timeout = ResolveEffectiveTimeout(hostContext, timeoutOverride);
         if (!IsTimeoutEnabled(timeout))
         {
             HttpResponseMessage unboundedResponse = await client
                 .SendAsync(request, outerCancellationToken)
                 .ConfigureAwait(false);
+            TryGetRegistry(hostContext)?.RecordCompletedProbe(endpointId);
             return (unboundedResponse, false);
         }
 
-        using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(outerCancellationToken);
+        CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(outerCancellationToken);
         linkedCts.CancelAfter(timeout);
 
+        Task<HttpResponseMessage> sendTask = client.SendAsync(request, linkedCts.Token);
+        Task timeoutTask = Task.Delay(timeout, outerCancellationToken);
+        Task completed = await Task.WhenAny(sendTask, timeoutTask).ConfigureAwait(false);
+
+        if (ReferenceEquals(completed, sendTask))
+        {
+            try
+            {
+                HttpResponseMessage response = await sendTask.ConfigureAwait(false);
+                TryGetRegistry(hostContext)?.RecordCompletedProbe(endpointId);
+                return (response, false);
+            }
+            catch (OperationCanceledException ex) when (!outerCancellationToken.IsCancellationRequested)
+            {
+                RecordTimeoutAndLog(hostContext, endpointId, ruleId, persona, timeout, request.RequestUri?.ToString(), logger, ex);
+                return (null, true);
+            }
+            finally
+            {
+                linkedCts.Dispose();
+            }
+        }
+
+        outerCancellationToken.ThrowIfCancellationRequested();
+
+        // Timeout elapsed while the in-process handler is still running (for example an endpoint that
+        // ignores HttpContext.RequestAborted). Signal cancellation, observe the abandoned task in the
+        // background so no unobserved exception leaks, and return immediately without awaiting the app.
         try
         {
-            HttpResponseMessage response = await client
-                .SendAsync(request, linkedCts.Token)
-                .ConfigureAwait(false);
-            return (response, false);
+            linkedCts.Cancel();
         }
-        catch (OperationCanceledException ex) when (!outerCancellationToken.IsCancellationRequested)
+        catch (ObjectDisposedException ex)
         {
-            bool firstTimeout = hostContext is not null
-                && !string.IsNullOrWhiteSpace(endpointId)
-                && GetOrCreateRegistry(hostContext).TryMarkTimedOut(
-                    endpointId,
-                    ruleId,
-                    persona,
-                    timeout,
-                    request.RequestUri?.ToString());
+            (logger ?? NullLogger.Instance).LogDebug(
+                ex,
+                "[SecurityEndpointTimeoutGuard] Timeout cancellation token source already disposed on '{EndpointId}'.",
+                endpointId ?? "unknown");
+        }
 
-            if (firstTimeout)
+        ObserveAbandonedSendTask(sendTask, linkedCts, endpointId, logger);
+        RecordTimeoutAndLog(hostContext, endpointId, ruleId, persona, timeout, request.RequestUri?.ToString(), logger, cause: null);
+        return (null, true);
+    }
+
+    private static void ObserveAbandonedSendTask(
+        Task<HttpResponseMessage> sendTask,
+        CancellationTokenSource linkedCts,
+        string? endpointId,
+        ILogger? logger)
+    {
+        _ = sendTask.ContinueWith(
+            static (completedTask, state) =>
             {
-                (logger ?? NullLogger.Instance).LogWarning(
-                    ex,
-                    "[SecurityEndpointTimeoutGuard] Probe timed out after {TimeoutMs}ms on '{EndpointId}' (Rule={RuleId}, Persona={Persona}); recorded NotEvaluated ({Reason}) and skipping endpoint in all subsequent passes.",
-                    timeout.TotalMilliseconds,
-                    endpointId,
-                    ruleId,
-                    persona,
-                    RequestTimedOutReason);
-            }
+                if (state is not ValueTuple<CancellationTokenSource, string?, ILogger?> ctx)
+                {
+                    return;
+                }
 
-            return (null, true);
+                (CancellationTokenSource cts, string? epId, ILogger? log) = ctx;
+                ILogger effectiveLogger = log ?? NullLogger.Instance;
+                try
+                {
+                    if (completedTask.IsFaulted)
+                    {
+                        effectiveLogger.LogDebug(
+                            completedTask.Exception,
+                            "[SecurityEndpointTimeoutGuard] Abandoned timed-out request on '{EndpointId}' faulted after timeout: {Message}",
+                            epId ?? "unknown",
+                            completedTask.Exception?.GetBaseException().Message);
+                    }
+                    else if (completedTask.IsCanceled)
+                    {
+                        effectiveLogger.LogDebug(
+                            "[SecurityEndpointTimeoutGuard] Abandoned timed-out request on '{EndpointId}' canceled after timeout.",
+                            epId ?? "unknown");
+                    }
+                    else if (completedTask.IsCompletedSuccessfully)
+                    {
+                        try
+                        {
+                            int lateStatus = (int)completedTask.Result.StatusCode;
+                            completedTask.Result.Dispose();
+                            effectiveLogger.LogDebug(
+                                "[SecurityEndpointTimeoutGuard] Abandoned timed-out request on '{EndpointId}' finished late with HTTP {StatusCode} and was disposed.",
+                                epId ?? "unknown",
+                                lateStatus);
+                        }
+                        catch (Exception disposeEx)
+                        {
+                            effectiveLogger.LogDebug(
+                                disposeEx,
+                                "[SecurityEndpointTimeoutGuard] Error disposing late response for abandoned request on '{EndpointId}': {Message}",
+                                epId ?? "unknown",
+                                disposeEx.Message);
+                        }
+                    }
+                }
+                finally
+                {
+                    try
+                    {
+                        cts.Dispose();
+                    }
+                    catch (ObjectDisposedException ex)
+                    {
+                        effectiveLogger.LogDebug(
+                            ex,
+                            "[SecurityEndpointTimeoutGuard] Timeout CTS already disposed after abandoned request on '{EndpointId}'.",
+                            epId ?? "unknown");
+                    }
+                }
+            },
+            (linkedCts, endpointId, logger),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private static void RecordTimeoutAndLog(
+        ISecurityTestHostContext? hostContext,
+        string? endpointId,
+        string ruleId,
+        string persona,
+        TimeSpan timeout,
+        string? requestUri,
+        ILogger? logger,
+        Exception? cause)
+    {
+        if (hostContext is null || string.IsNullOrWhiteSpace(endpointId))
+        {
+            return;
+        }
+
+        SecurityEndpointTimeoutRegistry registry = GetOrCreateRegistry(hostContext);
+        bool nowSkipped = registry.TryMarkTimedOut(
+            endpointId,
+            ruleId,
+            persona,
+            timeout,
+            requestUri);
+        int totalTimeouts = registry.GetTimeoutCount(endpointId);
+
+        if (nowSkipped)
+        {
+            (logger ?? NullLogger.Instance).LogWarning(
+                cause,
+                "[SecurityEndpointTimeoutGuard] Probe timed out ({Count}/{Max}) after {TimeoutMs}ms on '{EndpointId}' (Rule={RuleId}, Persona={Persona}); recorded NotEvaluated ({Reason}) and skipping endpoint in all subsequent passes.",
+                totalTimeouts,
+                registry.MaxTimeoutsBeforeSkip,
+                timeout.TotalMilliseconds,
+                endpointId,
+                ruleId,
+                persona,
+                RequestTimedOutReason);
+        }
+        else if (totalTimeouts < registry.MaxTimeoutsBeforeSkip)
+        {
+            (logger ?? NullLogger.Instance).LogWarning(
+                cause,
+                "[SecurityEndpointTimeoutGuard] Probe timed out ({Count}/{Max}) after {TimeoutMs}ms on '{EndpointId}' (Rule={RuleId}, Persona={Persona}); allowing one remaining retry before skipping endpoint.",
+                totalTimeouts,
+                registry.MaxTimeoutsBeforeSkip,
+                timeout.TotalMilliseconds,
+                endpointId,
+                ruleId,
+                persona);
         }
     }
 }

@@ -554,13 +554,21 @@ public sealed class MuonroiSecurityTestOptions
     public bool BlockProcessOutboundHttp { get; set; } = true;
 
     /// <summary>
-    /// Gets or sets the maximum duration allowed for a single security probe HTTP request before it is aborted,
-    /// recorded as <c>NotEvaluated</c> with reason <c>RequestTimedOut</c>, and skipped across all subsequent rules,
-    /// packs, and simulation modules for the remainder of the scan. Set to <see cref="TimeSpan.Zero"/> or
-    /// <see cref="Timeout.InfiniteTimeSpan"/> to disable per-request timeouts.
-    /// Defaults to 15 seconds.
+    /// Gets or sets the maximum duration allowed for a single security probe HTTP request before it is aborted.
+    /// Once an endpoint accumulates <see cref="MaxTimeoutsPerEndpoint"/> timeouts in total across the audit, it is
+    /// recorded as <c>NotEvaluated</c> with reason <c>RequestTimedOut</c> and skipped across all subsequent rules,
+    /// packs, and simulation modules. Set to <see cref="TimeSpan.Zero"/> or <see cref="Timeout.InfiniteTimeSpan"/>
+    /// to disable per-request timeouts. Defaults to 15 seconds.
     /// </summary>
     public TimeSpan PerRequestTimeout { get; set; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// Gets or sets the maximum total number of per-request timeouts tolerated on a single endpoint across the
+    /// entire audit before that endpoint is permanently skipped across all remaining rules, packs, and simulation
+    /// modules. Timeout counts are never cleared by intermediate successful responses; earlier findings and verdicts
+    /// remain valid. Defaults to <c>2</c> (allowing one cold-start retry).
+    /// </summary>
+    public int MaxTimeoutsPerEndpoint { get; set; } = 2;
 }
 
 /// <summary>

@@ -237,6 +237,56 @@ public sealed class HtmlExecutiveReportWriter
         sb.AppendLine("      </div>");
         sb.AppendLine("    </header>");
 
+        // First-page Outbound Network Isolation Banner (shows escapes prominently; claims "nothing left the machine" ONLY when verified).
+        IReadOnlyList<SecurityOutboundEscapeRecord> escapedCalls = report.OutboundEscapedCalls ?? [];
+        IReadOnlyList<SecurityBlockedOutboundCallRecord> blockedCalls = report.BlockedOutboundExternalCalls ?? [];
+        if (escapedCalls.Count > 0)
+        {
+            sb.AppendLine("    <section class=\"outbound-escape-banner\" role=\"alert\" data-outbound-isolation=\"Escaped\" style=\"margin:16px 0;padding:16px 18px;border-radius:10px;border:2px solid #dc2626;background:#fef2f2;color:#991b1b;\">");
+            sb.Append("      <strong>&#9888; OutboundEscaped &mdash; ")
+                .Append(Encode(report.OutboundIsolationStatus))
+                .Append("</strong> (Blocked by proxy/sandbox: ")
+                .Append(blockedCalls.Count.ToString(CultureInfo.InvariantCulture))
+                .AppendLine("). Escaping endpoints were skipped in subsequent passes.");
+            sb.AppendLine("      <table style=\"width:100%;margin-top:10px;border-collapse:collapse;font-size:13px;\">");
+            sb.AppendLine("        <thead><tr><th style=\"text-align:left;padding:6px 8px;border-bottom:1px solid #fecaca;\">Source</th><th style=\"text-align:left;padding:6px 8px;border-bottom:1px solid #fecaca;\">Address</th><th style=\"text-align:left;padding:6px 8px;border-bottom:1px solid #fecaca;\">Transport</th><th style=\"text-align:left;padding:6px 8px;border-bottom:1px solid #fecaca;\">Observed (UTC)</th></tr></thead>");
+            sb.AppendLine("        <tbody>");
+            foreach (SecurityOutboundEscapeRecord esc in escapedCalls)
+            {
+                sb.Append("          <tr><td style=\"padding:6px 8px;border-bottom:1px solid #fee2e2;\"><code>")
+                    .Append(Encode(esc.Source))
+                    .Append("</code></td><td style=\"padding:6px 8px;border-bottom:1px solid #fee2e2;\"><code>")
+                    .Append(Encode(esc.Address))
+                    .Append("</code></td><td style=\"padding:6px 8px;border-bottom:1px solid #fee2e2;\">")
+                    .Append(Encode(esc.Transport))
+                    .Append("</td><td style=\"padding:6px 8px;border-bottom:1px solid #fee2e2;\">")
+                    .Append(Encode(esc.ObservedAtUtc.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture)))
+                    .AppendLine("</td></tr>");
+            }
+
+            sb.AppendLine("        </tbody>");
+            sb.AppendLine("      </table>");
+            sb.AppendLine("    </section>");
+        }
+        else if (report.OutboundIsolationVerified)
+        {
+            sb.AppendLine("    <div class=\"outbound-isolation-banner\" data-outbound-isolation=\"Verified\" style=\"margin:16px 0;padding:12px 18px;border-radius:10px;border:1px solid #16a34a;background:#f0fdf4;color:#166534;\">");
+            sb.Append("      <strong>&#10003; Outbound Network Isolation:</strong> ")
+                .Append(Encode(report.OutboundIsolationStatus))
+                .Append(" &middot; Blocked external calls: <strong>")
+                .Append(blockedCalls.Count.ToString(CultureInfo.InvariantCulture))
+                .AppendLine("</strong>.");
+            sb.AppendLine("    </div>");
+        }
+        else
+        {
+            sb.AppendLine("    <div class=\"outbound-isolation-banner\" data-outbound-isolation=\"Unverified\" style=\"margin:16px 0;padding:12px 18px;border-radius:10px;border:1px solid #d97706;background:#fffbeb;color:#92400e;\">");
+            sb.Append("      <strong>&#9432; Outbound Network Isolation:</strong> ")
+                .Append(Encode(report.OutboundIsolationStatus))
+                .AppendLine(".");
+            sb.AppendLine("    </div>");
+        }
+
         if (string.Equals(coverage.FlowCoverageStatus, "InsufficientOwnerCoverage", StringComparison.OrdinalIgnoreCase))
         {
             string reachPct = string.Format(

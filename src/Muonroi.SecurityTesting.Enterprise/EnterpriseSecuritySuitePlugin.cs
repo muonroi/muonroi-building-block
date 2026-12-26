@@ -239,17 +239,19 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         SecurityEndpointTimeoutRegistry? timeoutRegistry = SecurityEndpointTimeoutGuard.TryGetRegistry(hostContext);
         if (timeoutRegistry is not null)
         {
-            HashSet<string> existingTimeoutEndpoints = new(
+            HashSet<string> existingSkipKeys = new(
                 mergedOracleVerifications
-                    .Where(static r => string.Equals(r.Reason, SecurityEndpointTimeoutGuard.RequestTimedOutReason, StringComparison.OrdinalIgnoreCase))
-                    .Select(static r => r.EndpointId),
+                    .Where(static r =>
+                        string.Equals(r.Reason, SecurityEndpointTimeoutGuard.RequestTimedOutReason, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(r.Reason, SecurityEndpointTimeoutGuard.OutboundEscapedReason, StringComparison.OrdinalIgnoreCase))
+                    .Select(static r => $"{r.EndpointId}|{r.Reason}"),
                 StringComparer.OrdinalIgnoreCase);
 
-            foreach (SecurityOracleVerificationRecord timeoutRecord in timeoutRegistry.OracleVerifications)
+            foreach (SecurityOracleVerificationRecord skipRecord in timeoutRegistry.OracleVerifications)
             {
-                if (existingTimeoutEndpoints.Add(timeoutRecord.EndpointId))
+                if (existingSkipKeys.Add($"{skipRecord.EndpointId}|{skipRecord.Reason}"))
                 {
-                    mergedOracleVerifications.Add(timeoutRecord);
+                    mergedOracleVerifications.Add(skipRecord);
                 }
             }
         }
