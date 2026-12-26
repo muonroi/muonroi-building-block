@@ -170,6 +170,7 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
     private SqliteConnection? _sqliteConnection;
     private ISecurityDatabaseContainerHandle? _databaseContainer;
+    private IDisposable? _processOutboundHttpGuard;
     private string? _containerConnectionString;
     private string? _resolvedContainerProviderName;
     private IReadOnlyList<(string DatabaseName, string ConnectionString)> _distinctContainerDatabases = [];
@@ -202,6 +203,16 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         _properties[SandboxPropertyKeys.ScheduledJobs] = _backgroundJobSpy.ScheduledJobs;
         _properties[SandboxPropertyKeys.MessageRouterSpyInstance] = _messageRouterSpy;
         _properties[SandboxPropertyKeys.BackgroundJobSpyInstance] = _backgroundJobSpy;
+        _properties[SimulationPropertyKeys.PerRequestTimeout] = options.PerRequestTimeout;
+        _properties[SimulationPropertyKeys.TimedOutEndpointRegistry] = new SecurityEndpointTimeoutRegistry();
+
+        if (options.BlockProcessOutboundHttp)
+        {
+            _processOutboundHttpGuard = ProcessOutboundHttpGuard.Acquire(
+                _outboundHttpSpy,
+                this,
+                NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance);
+        }
 
         if (options.EnableDeepRuntimeSimulation)
         {
@@ -247,6 +258,11 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     public HttpClient CreateSecurityClient()
     {
         HttpClient client = CreateClient();
+        if (SecurityEndpointTimeoutGuard.IsTimeoutEnabled(SecurityOptions.PerRequestTimeout))
+        {
+            client.Timeout = SecurityOptions.PerRequestTimeout;
+        }
+
         foreach ((string key, string value) in SecurityOptions.DefaultHeaders)
         {
             if (!client.DefaultRequestHeaders.Contains(key))
@@ -918,6 +934,9 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
             ISecurityDatabaseContainerHandle? container = Interlocked.Exchange(ref _databaseContainer, null);
             container?.Dispose();
+
+            IDisposable? outboundGuard = Interlocked.Exchange(ref _processOutboundHttpGuard, null);
+            outboundGuard?.Dispose();
         }
     }
 
@@ -947,6 +966,9 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         {
             await container.DisposeAsync().ConfigureAwait(false);
         }
+
+        IDisposable? outboundGuard = Interlocked.Exchange(ref _processOutboundHttpGuard, null);
+        outboundGuard?.Dispose();
 
         GC.SuppressFinalize(this);
     }

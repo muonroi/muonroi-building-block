@@ -295,6 +295,11 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             bool isPrivilegeRoute = IsTargetPrivilegeEndpoint(endpoint);
             peerPolicyGaps.TryGetValue(endpoint.EndpointId, out PeerActionPolicyGapInfo? peerGap);
             string? endpointTestDoubleType = StatefulCrudAttackRunner.TryDetectEndpointTestDouble(
@@ -1113,6 +1118,11 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         SecurityProbeCaptureContext? captureContext,
         CancellationToken cancellationToken)
     {
+        if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+        {
+            return null;
+        }
+
         using HttpRequestMessage? request = await context.CreateAuthenticatedRequestAsync(
             method,
             relativeUri,
@@ -1157,9 +1167,24 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
 
         using (SecurityProbeCaptureScope? scope = captureContext?.BeginScope(endpoint, personaKind))
         {
-            using HttpResponseMessage response = await context.Client
-                .SendAsync(request, cancellationToken)
+            (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    context.Client,
+                    request,
+                    context.HostContext,
+                    endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC202,
+                    persona.ToString(),
+                    timeoutOverride: _options.Value.PerRequestTimeout,
+                    outerCancellationToken: cancellationToken)
                 .ConfigureAwait(false);
+
+            if (timedOut || maybeResponse is null)
+            {
+                return null;
+            }
+
+            using HttpResponseMessage response = maybeResponse;
 
             statusCode = (int)response.StatusCode;
             if (statusCode is >= 200 and < 300)
@@ -2966,6 +2991,11 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 cfg,
                 fallbackEntityId: context.UserAId);
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                return null;
+            }
+
             using HttpRequestMessage? request = await context.CreateAuthenticatedRequestAsync(
                 HttpMethod.Get,
                 uri,
@@ -2979,9 +3009,23 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 return null;
             }
 
-            using HttpResponseMessage response = await context.Client
-                .SendAsync(request, cancellationToken)
+            (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    context.Client,
+                    request,
+                    context.HostContext,
+                    endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC202,
+                    "AuthorizedOwner",
+                    timeoutOverride: _options.Value.PerRequestTimeout,
+                    outerCancellationToken: cancellationToken)
                 .ConfigureAwait(false);
+            if (timedOut || maybeResponse is null)
+            {
+                return null;
+            }
+
+            using HttpResponseMessage response = maybeResponse;
 
             int status = (int)response.StatusCode;
             if (status is < 200 or >= 300)
@@ -4231,9 +4275,23 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
             }
 
             string postCorrId = EnsureProbeCorrelationIdHeader(postReq);
-            using HttpResponseMessage postResp = await context.Client
-                .SendAsync(postReq, cancellationToken)
+            (HttpResponseMessage? maybePostResp, bool postTimedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    context.Client,
+                    postReq,
+                    context.HostContext,
+                    siblingPost.EndpointId,
+                    MSecurityRuleIds.MSEC202,
+                    "AuthorizedOwner",
+                    timeoutOverride: _options.Value.PerRequestTimeout,
+                    outerCancellationToken: cancellationToken)
                 .ConfigureAwait(false);
+            if (postTimedOut || maybePostResp is null)
+            {
+                return null;
+            }
+
+            using HttpResponseMessage postResp = maybePostResp;
             string postRespBody = await postResp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
             if ((int)postResp.StatusCode is < 200 or >= 300)

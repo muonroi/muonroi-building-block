@@ -818,6 +818,11 @@ public sealed class StatefulCrudAttackRunner
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(runState.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             string? targetId = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint)
                 ? await ResolveTargetEntityIdAsync(endpoint, seededIds, runState, hostContext.Services, cfg, cancellationToken)
                 : null;
@@ -859,6 +864,12 @@ public sealed class StatefulCrudAttackRunner
         foreach (MApiSecurityEndpointNode endpoint in bolaEndpoints)
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(runState.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             bool hasEntityRouteParam = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint);
             if (!hasEntityRouteParam && !endpoint.EndpointAuth.IsOwnerScoped)
             {
@@ -923,6 +934,12 @@ public sealed class StatefulCrudAttackRunner
         foreach (MApiSecurityEndpointNode endpoint in bodyIdBolaEndpoints)
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(runState.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             personaProbes += await ExecuteBodyIdBolaProbeAsync(
                 client,
                 hostContext.Services,
@@ -948,6 +965,11 @@ public sealed class StatefulCrudAttackRunner
         foreach (MApiSecurityEndpointNode endpoint in destructiveEndpoints)
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(runState.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
 
             string? targetId = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint)
                 ? await ResolveTargetEntityIdAsync(endpoint, seededIds, runState, hostContext.Services, cfg, cancellationToken)
@@ -9446,6 +9468,11 @@ public sealed class StatefulCrudAttackRunner
         bool skipAutoOwnerBaselineCache = false)
     {
         SecurityPersonaDescriptor descriptor = (SecurityPersonaDescriptor)persona;
+        if (SecurityEndpointTimeoutGuard.IsTimedOut(runState.HostContext, endpoint.EndpointId))
+        {
+            return ProbeExecutionOutcome.Skipped();
+        }
+
         if (ShouldSkipPersona(descriptor, effectiveProfile, authAdapter, runState))
         {
             return ProbeExecutionOutcome.Skipped();
@@ -9580,7 +9607,28 @@ public sealed class StatefulCrudAttackRunner
 
         try
         {
-            HttpResponseMessage response = await client.SendAsync(request, cancellationToken);
+            (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    client,
+                    request,
+                    runState.HostContext,
+                    endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC101,
+                    persona.ToString(),
+                    timeoutOverride: cfg.PerRequestTimeout,
+                    outerCancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+
+            if (timedOut || maybeResponse is null)
+            {
+                _logger?.Warn(
+                    "[StatefulCrudAttackRunner] Request timed out on {EndpointId} ({Persona}); skipping endpoint in subsequent passes.",
+                    endpoint.EndpointId,
+                    persona);
+                return ProbeExecutionOutcome.Skipped();
+            }
+
+            HttpResponseMessage response = maybeResponse;
 
             // Z4: When AuthorizedOwner hits HTTP 429 (per-IP/per-window rate limit), retry up to 2 times
             // rotating a fresh TEST-NET-2 X-Forwarded-For IP and respecting bounded Retry-After backoff
@@ -9626,7 +9674,23 @@ public sealed class StatefulCrudAttackRunner
                     }
 
                     using IDisposable retryCorrScope = SecurityProbeCorrelationContext.BeginScope(probeCorrelationId, probeTraceId);
-                    response = await client.SendAsync(retryRequest, cancellationToken);
+                    (HttpResponseMessage? maybeRetryResponse, bool retryTimedOut) = await SecurityEndpointTimeoutGuard
+                        .SendAsync(
+                            client,
+                            retryRequest,
+                            runState.HostContext,
+                            endpoint.EndpointId,
+                            MSecurityRuleIds.MSEC101,
+                            persona.ToString(),
+                            timeoutOverride: cfg.PerRequestTimeout,
+                            outerCancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+                    if (retryTimedOut || maybeRetryResponse is null)
+                    {
+                        return ProbeExecutionOutcome.Skipped();
+                    }
+
+                    response = maybeRetryResponse;
                 }
             }
 
@@ -14815,7 +14879,23 @@ public sealed class StatefulCrudAttackRunner
             envelope.ApplyTo(request);
             _ = EnsureProbeCorrelationIdHeader(request);
 
-            using HttpResponseMessage response = await client.SendAsync(request, cancellationToken);
+            (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    client,
+                    request,
+                    runState.HostContext,
+                    endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC101,
+                    "AuthorizedOwner",
+                    timeoutOverride: cfg.PerRequestTimeout,
+                    outerCancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            if (timedOut || maybeResponse is null)
+            {
+                return null;
+            }
+
+            using HttpResponseMessage response = maybeResponse;
             if (checkStructuredErrorEnvelope && (int)response.StatusCode is >= 200 and < 300)
             {
                 string? body = response.Content is not null
@@ -24288,7 +24368,23 @@ public sealed class StatefulCrudAttackRunner
             envelope.ApplyTo(request);
             _ = EnsureProbeCorrelationIdHeader(request);
 
-            using HttpResponseMessage response = await client.SendAsync(request, cancellationToken);
+            (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    client,
+                    request,
+                    runState.HostContext,
+                    endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC101,
+                    persona.ToString(),
+                    timeoutOverride: cfg.PerRequestTimeout,
+                    outerCancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            if (timedOut || maybeResponse is null)
+            {
+                return null;
+            }
+
+            using HttpResponseMessage response = maybeResponse;
             return response.StatusCode;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

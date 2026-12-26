@@ -244,6 +244,19 @@ public static class SimulationPropertyKeys
     /// used to verify Tier-3 isolated database-per-tenant row ownership.
     /// </summary>
     public const string AttackerTenantId = "Muonroi.SecurityTesting.AttackerTenantId";
+
+    /// <summary>
+    /// Host context property key publishing the configured per-request HTTP timeout (<see cref="TimeSpan"/>)
+    /// shared across OSS and Enterprise security runners, scenario packs, and IAST probes.
+    /// </summary>
+    public const string PerRequestTimeout = "Muonroi.SecurityTesting.PerRequestTimeout";
+
+    /// <summary>
+    /// Host context property key storing the shared per-audit timed-out endpoint registry so an endpoint that exceeds
+    /// <see cref="PerRequestTimeout"/> is recorded once as <c>NotEvaluated</c> (<c>RequestTimedOut</c>) and skipped
+    /// across all subsequent rules, packs, and simulation modules.
+    /// </summary>
+    public const string TimedOutEndpointRegistry = "Muonroi.SecurityTesting.TimedOutEndpointRegistry";
 }
 
 /// <summary>

@@ -102,6 +102,11 @@ public sealed class BranchGuidedFuzzSimulationModule(
                 break;
             }
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             if (!corpusByEndpoint.TryGetValue(endpoint.EndpointId, out EndpointBranchSeedCorpus? corpus)
                 || !corpus.HasAnySeeds)
             {
@@ -141,9 +146,24 @@ public sealed class BranchGuidedFuzzSimulationModule(
                     virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
                     sendAttempted = true;
 
-                    using HttpResponseMessage response = await context.Client
-                        .SendAsync(request, cancellationToken)
+                    (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                        .SendAsync(
+                            context.Client,
+                            request,
+                            context.HostContext,
+                            endpoint.EndpointId,
+                            MSecurityRuleIds.MSEC307,
+                            "AuthorizedOwner",
+                            timeoutOverride: null,
+                            outerCancellationToken: cancellationToken,
+                            logger: effectiveLogger)
                         .ConfigureAwait(false);
+                    if (timedOut || maybeResponse is null)
+                    {
+                        break;
+                    }
+
+                    using HttpResponseMessage response = maybeResponse;
                     bool triggeredSandboxOutboundBlock = GetOutboundHttpCount(context.HostContext) > outboundBefore;
                     long virtualGrpcAfter = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
                     bool hitVirtualGrpc = virtualGrpcAfter > virtualGrpcBefore;
@@ -844,9 +864,24 @@ public sealed class BranchGuidedFuzzSimulationModule(
                             ablationPlan,
                             cancellationToken)
                         .ConfigureAwait(false);
-                    using HttpResponseMessage ablationResponse = await context.Client
-                        .SendAsync(ablationRequest, cancellationToken)
+                    (HttpResponseMessage? maybeAblationResponse, bool ablationTimedOut) = await SecurityEndpointTimeoutGuard
+                        .SendAsync(
+                            context.Client,
+                            ablationRequest,
+                            context.HostContext,
+                            endpoint.EndpointId,
+                            MSecurityRuleIds.MSEC307,
+                            "AuthorizedOwner",
+                            timeoutOverride: null,
+                            outerCancellationToken: cancellationToken,
+                            logger: logger)
                         .ConfigureAwait(false);
+                    if (ablationTimedOut || maybeAblationResponse is null)
+                    {
+                        break;
+                    }
+
+                    using HttpResponseMessage ablationResponse = maybeAblationResponse;
 
                     if ((int)ablationResponse.StatusCode < 500)
                     {
@@ -974,9 +1009,24 @@ public sealed class BranchGuidedFuzzSimulationModule(
                     .ConfigureAwait(false);
                 baselineRequest.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, baselineProbeId);
 
-                using HttpResponseMessage response = await context.Client
-                    .SendAsync(baselineRequest, cancellationToken)
+                (HttpResponseMessage? maybeResponse, bool baseTimedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        context.Client,
+                        baselineRequest,
+                        context.HostContext,
+                        endpoint.EndpointId,
+                        MSecurityRuleIds.MSEC307,
+                        "AuthorizedOwner",
+                        timeoutOverride: null,
+                        outerCancellationToken: cancellationToken,
+                        logger: logger)
                     .ConfigureAwait(false);
+                if (baseTimedOut || maybeResponse is null)
+                {
+                    return (false, new BaselineProbeOutcome(false, 0, null, string.Empty, null), extraProbes);
+                }
+
+                using HttpResponseMessage response = maybeResponse;
                 int baseStatus = (int)response.StatusCode;
                 string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 string? diagnostics = baseStatus >= 500
@@ -1048,9 +1098,24 @@ public sealed class BranchGuidedFuzzSimulationModule(
                 .ConfigureAwait(false);
             baselineRequest.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, baselineProbeId);
 
-            using HttpResponseMessage response = await context.Client
-                .SendAsync(baselineRequest, cancellationToken)
+            (HttpResponseMessage? maybeResponse, bool baseTimedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    context.Client,
+                    baselineRequest,
+                    context.HostContext,
+                    endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC307,
+                    "AuthorizedOwner",
+                    timeoutOverride: null,
+                    outerCancellationToken: cancellationToken,
+                    logger: logger)
                 .ConfigureAwait(false);
+            if (baseTimedOut || maybeResponse is null)
+            {
+                return new BaselineProbeOutcome(false, 0, null, string.Empty, null);
+            }
+
+            using HttpResponseMessage response = maybeResponse;
             int statusCode = (int)response.StatusCode;
             string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             string? diagnostics = statusCode >= 500

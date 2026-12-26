@@ -1,5 +1,6 @@
 using Muonroi.SecurityTesting.Enterprise.Execution;
 using Muonroi.SecurityTesting.Enterprise.Options;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Scenarios;
 
@@ -88,6 +89,11 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             if (!BusinessLogicScenarioHelper.IsMutatingMethod(endpoint.Transport.HttpMethod) ||
                 !BusinessLogicScenarioHelper.RouteMatchesKeywords(endpoint.Transport.RouteTemplate, TargetRouteKeywords))
             {
@@ -141,8 +147,11 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
 
             BurstProbeOutcome[] outcomes = await ExecuteSimultaneousBurstAsync(
                 context.Client,
+                context.HostContext,
+                cfg,
                 preparedRequests,
                 endpoint.EndpointId,
+                persona.ToString(),
                 cancellationToken).ConfigureAwait(false);
 
             probesExecuted += outcomes.Length;
@@ -192,8 +201,11 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
 
     private async Task<BurstProbeOutcome[]> ExecuteSimultaneousBurstAsync(
         HttpClient client,
+        ISecurityTestHostContext hostContext,
+        EnterpriseSecurityAuditOptions cfg,
         List<HttpRequestMessage> requests,
         string endpointId,
+        string persona,
         CancellationToken cancellationToken)
     {
         TaskCompletionSource<bool> allWorkersReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -217,8 +229,24 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
                 try
                 {
                     using (request)
-                    using (HttpResponseMessage response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false))
                     {
+                        (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                            .SendAsync(
+                                client,
+                                request,
+                                hostContext,
+                                endpointId,
+                                MSecurityRuleIds.MSEC201,
+                                persona,
+                                timeoutOverride: cfg.PerRequestTimeout,
+                                outerCancellationToken: cancellationToken)
+                            .ConfigureAwait(false);
+                        if (timedOut || maybeResponse is null)
+                        {
+                            return new BurstProbeOutcome(null, null);
+                        }
+
+                        using HttpResponseMessage response = maybeResponse;
                         return new BurstProbeOutcome((int)response.StatusCode, null);
                     }
                 }

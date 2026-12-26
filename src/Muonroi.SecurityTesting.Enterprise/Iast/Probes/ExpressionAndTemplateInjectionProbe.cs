@@ -1,6 +1,7 @@
 using Muonroi.SecurityTesting.Enterprise.Execution;
 using Muonroi.SecurityTesting.Enterprise.Options;
 using Muonroi.SecurityTesting.Enterprise.Scenarios;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Iast.Probes;
 
@@ -87,6 +88,11 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             if (!IsSupportedMethod(endpoint.Transport.HttpMethod))
             {
                 continue;
@@ -144,10 +150,18 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
                 probesExecuted++;
                 (int? statusCode, string responseBody) = await SendAndReadBodyAsync(
                     context.Client,
+                    context.HostContext,
+                    cfg,
                     request,
                     endpoint.EndpointId,
+                    persona.ToString(),
                     payload,
                     cancellationToken).ConfigureAwait(false);
+
+                if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+                {
+                    break;
+                }
 
                 if (responseBody.Contains(ExpectedEvaluatedCanary, StringComparison.Ordinal))
                 {
@@ -180,16 +194,35 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
 
     private async Task<(int? StatusCode, string Body)> SendAndReadBodyAsync(
         HttpClient client,
+        ISecurityTestHostContext hostContext,
+        EnterpriseSecurityAuditOptions cfg,
         HttpRequestMessage request,
         string endpointId,
+        string persona,
         string payload,
         CancellationToken cancellationToken)
     {
         try
         {
             using (request)
-            using (HttpResponseMessage response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false))
             {
+                (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        client,
+                        request,
+                        hostContext,
+                        endpointId,
+                        MSecurityRuleIds.MSEC108,
+                        persona,
+                        timeoutOverride: cfg.PerRequestTimeout,
+                        outerCancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                if (timedOut || maybeResponse is null)
+                {
+                    return (null, string.Empty);
+                }
+
+                using HttpResponseMessage response = maybeResponse;
                 string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 return ((int)response.StatusCode, body);
             }

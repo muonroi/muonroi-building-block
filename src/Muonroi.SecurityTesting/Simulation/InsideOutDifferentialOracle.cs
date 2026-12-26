@@ -84,6 +84,11 @@ public sealed class InsideOutDifferentialOracle(
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             // Skip SignalR Hub / WebSocket transport routes (non-REST protocol endpoints).
             if (IsSignalRHubRoute(endpoint.Transport.RouteTemplate))
             {
@@ -119,9 +124,25 @@ public sealed class InsideOutDifferentialOracle(
                             cancellationToken)
                         .ConfigureAwait(false);
 
-                    using HttpResponseMessage response = await context.Client
-                        .SendAsync(request, cancellationToken)
+                    (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                        .SendAsync(
+                            context.Client,
+                            request,
+                            context.HostContext,
+                            endpoint.EndpointId,
+                            MSecurityRuleIds.MSEC304,
+                            "AuthorizedOwner",
+                            timeoutOverride: null,
+                            outerCancellationToken: cancellationToken,
+                            logger: effectiveLogger)
                         .ConfigureAwait(false);
+
+                    if (timedOut || maybeResponse is null)
+                    {
+                        continue;
+                    }
+
+                    using HttpResponseMessage response = maybeResponse;
 
                     probesExecuted++;
                     string responseBody = await response.Content
@@ -190,7 +211,7 @@ public sealed class InsideOutDifferentialOracle(
 
             // 2a. Non-existent ID probe (00000000-0000-0000-0000-000000000000) for parameterized routes
             // Skip multipart/form upload endpoints where sending application/json {} only yields expected HTTP 415.
-            if (hasRoutePlaceholders && !isFormOrMultipart)
+            if (hasRoutePlaceholders && !isFormOrMultipart && !SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
             {
                 string nonExistentUrl = BuildProbeUrl(endpoint, useNonExistentId: true);
                 string? body = isBodyVerb ? "{}" : null;
@@ -206,9 +227,25 @@ public sealed class InsideOutDifferentialOracle(
                             cancellationToken)
                         .ConfigureAwait(false);
 
-                    using HttpResponseMessage response = await context.Client
-                        .SendAsync(request, cancellationToken)
+                    (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                        .SendAsync(
+                            context.Client,
+                            request,
+                            context.HostContext,
+                            endpoint.EndpointId,
+                            MSecurityRuleIds.MSEC304,
+                            "AuthorizedOwner",
+                            timeoutOverride: null,
+                            outerCancellationToken: cancellationToken,
+                            logger: effectiveLogger)
                         .ConfigureAwait(false);
+
+                    if (timedOut || maybeResponse is null)
+                    {
+                        continue;
+                    }
+
+                    using HttpResponseMessage response = maybeResponse;
 
                     probesExecuted++;
                     string responseBody = await response.Content
@@ -246,7 +283,7 @@ public sealed class InsideOutDifferentialOracle(
             }
 
             // 2b. Malformed JSON probe for body-bearing endpoints
-            if (isBodyVerb)
+            if (isBodyVerb && !SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
             {
                 string malformedUrl = BuildProbeUrl(endpoint, useNonExistentId: true);
 
@@ -261,9 +298,25 @@ public sealed class InsideOutDifferentialOracle(
                             cancellationToken)
                         .ConfigureAwait(false);
 
-                    using HttpResponseMessage response = await context.Client
-                        .SendAsync(request, cancellationToken)
+                    (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                        .SendAsync(
+                            context.Client,
+                            request,
+                            context.HostContext,
+                            endpoint.EndpointId,
+                            MSecurityRuleIds.MSEC304,
+                            "AuthorizedOwner",
+                            timeoutOverride: null,
+                            outerCancellationToken: cancellationToken,
+                            logger: effectiveLogger)
                         .ConfigureAwait(false);
+
+                    if (timedOut || maybeResponse is null)
+                    {
+                        continue;
+                    }
+
+                    using HttpResponseMessage response = maybeResponse;
 
                     probesExecuted++;
                     string responseBody = await response.Content
@@ -304,7 +357,8 @@ public sealed class InsideOutDifferentialOracle(
             if (effectiveOptions.EnableStrictRestContractChecks
                 && !endpoint.EndpointAuth.HasAllowAnonymous
                 && !endpoint.EndpointAuth.HasPublicEndpointAttribute
-                && !reportedStrictRestEndpoints.Contains(endpoint.EndpointId))
+                && !reportedStrictRestEndpoints.Contains(endpoint.EndpointId)
+                && !SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
             {
                 string authProbeUrl = BuildProbeUrl(endpoint, useNonExistentId: false);
                 try
@@ -315,9 +369,25 @@ public sealed class InsideOutDifferentialOracle(
                         anonRequest.Content = new StringContent("{}", Encoding.UTF8, "application/json");
                     }
 
-                    using HttpResponseMessage anonResponse = await context.Client
-                        .SendAsync(anonRequest, cancellationToken)
+                    (HttpResponseMessage? maybeAnonResponse, bool anonTimedOut) = await SecurityEndpointTimeoutGuard
+                        .SendAsync(
+                            context.Client,
+                            anonRequest,
+                            context.HostContext,
+                            endpoint.EndpointId,
+                            MSecurityRuleIds.MSEC304,
+                            "Anonymous",
+                            timeoutOverride: null,
+                            outerCancellationToken: cancellationToken,
+                            logger: effectiveLogger)
                         .ConfigureAwait(false);
+
+                    if (anonTimedOut || maybeAnonResponse is null)
+                    {
+                        continue;
+                    }
+
+                    using HttpResponseMessage anonResponse = maybeAnonResponse;
 
                     probesExecuted++;
                     string anonBody = await anonResponse.Content

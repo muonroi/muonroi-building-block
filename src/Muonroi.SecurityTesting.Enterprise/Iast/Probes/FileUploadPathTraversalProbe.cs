@@ -1,6 +1,7 @@
 using Muonroi.SecurityTesting.Enterprise.Execution;
 using Muonroi.SecurityTesting.Enterprise.Options;
 using Muonroi.SecurityTesting.Enterprise.Scenarios;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Iast.Probes;
 
@@ -87,6 +88,11 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
         foreach (MApiSecurityEndpointNode endpoint in context.Graph.Endpoints)
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
 
             bool isUploadMethod =
                 string.Equals(endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) ||
@@ -351,10 +357,18 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
             executed++;
             (int? statusCode, string responseBody) = await SendAndReadBodyAsync(
                 context.Client,
+                context.HostContext,
+                cfg,
                 request,
                 endpoint.EndpointId,
+                persona.ToString(),
                 payload,
                 cancellationToken).ConfigureAwait(false);
+
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                break;
+            }
 
             if (statusCode is >= 200 and < 300 && IsDownloadTraversalLeak(responseBody))
             {
@@ -413,8 +427,11 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
 
         (int? statusCode, string body) = await SendAndReadBodyAsync(
             context.Client,
+            context.HostContext,
+            _options.Value,
             request,
             endpoint.EndpointId,
+            persona.ToString(),
             fileName,
             cancellationToken).ConfigureAwait(false);
 
@@ -423,16 +440,35 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
 
     private async Task<(int? StatusCode, string Body)> SendAndReadBodyAsync(
         HttpClient client,
+        ISecurityTestHostContext hostContext,
+        EnterpriseSecurityAuditOptions cfg,
         HttpRequestMessage request,
         string endpointId,
+        string persona,
         string probeLabel,
         CancellationToken cancellationToken)
     {
         try
         {
             using (request)
-            using (HttpResponseMessage response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false))
             {
+                (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        client,
+                        request,
+                        hostContext,
+                        endpointId,
+                        MSecurityRuleIds.MSEC109,
+                        persona,
+                        timeoutOverride: cfg.PerRequestTimeout,
+                        outerCancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                if (timedOut || maybeResponse is null)
+                {
+                    return (null, string.Empty);
+                }
+
+                using HttpResponseMessage response = maybeResponse;
                 string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 return ((int)response.StatusCode, body);
             }

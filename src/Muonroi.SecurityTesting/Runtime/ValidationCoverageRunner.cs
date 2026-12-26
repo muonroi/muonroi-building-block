@@ -161,6 +161,11 @@ public sealed class ValidationCoverageRunner
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(hostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             if (IsSessionTerminatingEndpoint(endpoint))
             {
                 _logger.LogInformation(
@@ -213,11 +218,18 @@ public sealed class ValidationCoverageRunner
                 {
                     MutationAttemptOutcome attempt = await SendBoundaryMutationAsync(
                             client,
+                            hostContext,
+                            endpoint.EndpointId,
                             mutation,
                             probeId,
                             ownerEnvelope,
                             cancellationToken)
                         .ConfigureAwait(false);
+
+                    if (attempt.TimedOut)
+                    {
+                        break;
+                    }
 
                     // If an authenticated endpoint flipped to 401 right after a mutating endpoint ran,
                     // attempt a single owner-session recovery and retry the request once.
@@ -257,11 +269,17 @@ public sealed class ValidationCoverageRunner
                             outboundBefore = RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext);
                             attempt = await SendBoundaryMutationAsync(
                                     client,
+                                    hostContext,
+                                    endpoint.EndpointId,
                                     mutation,
                                     probeId,
                                     ownerEnvelope,
                                     cancellationToken)
                                 .ConfigureAwait(false);
+                            if (attempt.TimedOut)
+                            {
+                                break;
+                            }
                         }
                     }
 
@@ -661,28 +679,46 @@ public sealed class ValidationCoverageRunner
 
     private static async Task<MutationAttemptOutcome> SendBoundaryMutationAsync(
         HttpClient client,
+        ISecurityTestHostContext hostContext,
+        string endpointId,
         BoundaryMutationCase mutation,
         string probeId,
         SecurityAuthEnvelope? ownerEnvelope,
         CancellationToken cancellationToken)
     {
         using HttpRequestMessage request = BuildHttpRequest(mutation, probeId, ownerEnvelope);
-        using HttpResponseMessage response = await client
-            .SendAsync(request, cancellationToken)
+        (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+            .SendAsync(
+                client,
+                request,
+                hostContext,
+                endpointId,
+                MSecurityRuleIds.MSEC003,
+                ownerEnvelope is not null ? "AuthorizedOwner" : "Anonymous",
+                timeoutOverride: null,
+                outerCancellationToken: cancellationToken)
             .ConfigureAwait(false);
+
+        if (timedOut || maybeResponse is null)
+        {
+            return new MutationAttemptOutcome(0, default, string.Empty, TimedOut: true);
+        }
+
+        using HttpResponseMessage response = maybeResponse;
 
         int statusCode = (int)response.StatusCode;
         string rawBody = statusCode >= 500
             ? await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)
             : string.Empty;
 
-        return new MutationAttemptOutcome(statusCode, response.StatusCode, rawBody);
+        return new MutationAttemptOutcome(statusCode, response.StatusCode, rawBody, TimedOut: false);
     }
 
     private readonly record struct MutationAttemptOutcome(
         int StatusCode,
         HttpStatusCode StatusCodeEnum,
-        string RawBody);
+        string RawBody,
+        bool TimedOut = false);
 
     private void EmitAttributedEndpointFindings(
         MApiSecurityEndpointNode endpoint,
@@ -1145,7 +1181,37 @@ public sealed class ValidationCoverageRunner
 
             ownerEnvelope?.ApplyTo(baseReq);
 
-            using HttpResponseMessage baseResp = await client.SendAsync(baseReq, cancellationToken).ConfigureAwait(false);
+            (HttpResponseMessage? maybeBaseResp, bool baseTimedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    client,
+                    baseReq,
+                    hostContext,
+                    endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC003,
+                    ownerEnvelope is not null ? "AuthorizedOwner" : "Anonymous",
+                    timeoutOverride: null,
+                    outerCancellationToken: cancellationToken,
+                    logger: _logger)
+                .ConfigureAwait(false);
+            if (baseTimedOut || maybeBaseResp is null)
+            {
+                return new BaselineControlOutcome(
+                    FailedWithServerError: false,
+                    RequestUrl: requestUrl,
+                    BaselineBodyObj: baselineObj,
+                    BaselinePayloadJson: baselinePayload,
+                    ProbeId: baselineProbeId,
+                    StatusSummary: "TimedOut",
+                    ResponseSnippet: string.Empty,
+                    FailureSignature: string.Empty,
+                    RootExceptionSignature: string.Empty,
+                    ProbeDiagnostics: null,
+                    TopAppFrame: null,
+                    MeshGrpcError: null,
+                    LeaksStackTrace: false);
+            }
+
+            using HttpResponseMessage baseResp = maybeBaseResp;
             int baseStatus = (int)baseResp.StatusCode;
             if (baseStatus < 500)
             {
@@ -1298,9 +1364,24 @@ public sealed class ValidationCoverageRunner
                         Content = new StringContent(clone.ToJsonString(), Encoding.UTF8, "application/json")
                     };
                     ownerEnvelope?.ApplyTo(ablationReq);
-                    using HttpResponseMessage ablationResp = await client
-                        .SendAsync(ablationReq, cancellationToken)
+                    (HttpResponseMessage? maybeAblationResp, bool ablationTimedOut) = await SecurityEndpointTimeoutGuard
+                        .SendAsync(
+                            client,
+                            ablationReq,
+                            hostContext: null,
+                            endpointId: endpoint.EndpointId,
+                            ruleId: MSecurityRuleIds.MSEC003,
+                            persona: ownerEnvelope is not null ? "AuthorizedOwner" : "Anonymous",
+                            timeoutOverride: null,
+                            outerCancellationToken: cancellationToken,
+                            logger: _logger)
                         .ConfigureAwait(false);
+                    if (ablationTimedOut || maybeAblationResp is null)
+                    {
+                        return null;
+                    }
+
+                    using HttpResponseMessage ablationResp = maybeAblationResp;
                     if ((int)ablationResp.StatusCode < 500)
                     {
                         return ResolveFieldDisplayName(endpoint, key);

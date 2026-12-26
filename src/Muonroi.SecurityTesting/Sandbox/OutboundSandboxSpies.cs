@@ -99,6 +99,7 @@ internal sealed class ThreadSafeSandboxList<T> : IReadOnlyList<T>
 /// <param name="WasBlocked">Whether the sandbox returned a blocking error response (403/502) rather than a virtualized 200 OK response.</param>
 /// <param name="CorrelationId">Optional probe correlation ID positively attributed from request headers or the probe's async flow; <see langword="null"/> when unattributed.</param>
 /// <param name="SequenceNumber">Monotonic process-wide sequence number captured when this outbound HTTP call started (Aspect 1).</param>
+/// <param name="BlockReason">Optional machine-readable named reason explaining how and why the outbound call was blocked (for example <c>BypassedHttpClientFactoryBlockedByProcessProxy</c> or <c>BlockedByHttpClientFactorySandbox</c>).</param>
 public sealed record SandboxOutboundHttpRequestRecord(
     string HttpMethod,
     Uri RequestUri,
@@ -106,7 +107,8 @@ public sealed record SandboxOutboundHttpRequestRecord(
     string? TraceId = null,
     bool WasBlocked = true,
     string? CorrelationId = null,
-    long SequenceNumber = 0);
+    long SequenceNumber = 0,
+    string? BlockReason = null);
 
 /// <summary>
 /// Collects all outbound <see cref="HttpClient"/> calls intercepted inside the security test sandbox.
@@ -131,12 +133,14 @@ public sealed class SandboxOutboundHttpSpy
     /// <param name="traceId">Optional active trace identifier; falls back to <see cref="System.Diagnostics.Activity.Current"/>.</param>
     /// <param name="wasBlocked">Whether the outbound request was blocked with an error response (true) or virtualized with 200 OK (false).</param>
     /// <param name="correlationId">Optional explicit probe correlation ID from request headers; falls back to the active probe's ambient flow only.</param>
+    /// <param name="blockReason">Optional machine-readable named reason explaining why the outbound call was blocked.</param>
     public void Record(
         string method,
         Uri requestUri,
         string? traceId = null,
         bool wasBlocked = true,
-        string? correlationId = null)
+        string? correlationId = null,
+        string? blockReason = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(method);
         ArgumentNullException.ThrowIfNull(requestUri);
@@ -151,6 +155,9 @@ public sealed class SandboxOutboundHttpSpy
             : (!string.IsNullOrWhiteSpace(SecurityProbeCorrelationContext.CurrentProbeCorrelationId)
                 ? SecurityProbeCorrelationContext.CurrentProbeCorrelationId
                 : null);
+        string? resolvedBlockReason = !string.IsNullOrWhiteSpace(blockReason)
+            ? blockReason.Trim()
+            : (wasBlocked ? "BlockedByHttpClientFactorySandbox" : null);
 
         _uris.Add(requestUri);
         _requests.Add(new SandboxOutboundHttpRequestRecord(
@@ -160,7 +167,8 @@ public sealed class SandboxOutboundHttpSpy
             resolvedTraceId,
             wasBlocked,
             resolvedCorrelationId,
-            SqlStatementSqlParser.NextSequenceNumber()));
+            SqlStatementSqlParser.NextSequenceNumber(),
+            resolvedBlockReason));
     }
 
     /// <summary>

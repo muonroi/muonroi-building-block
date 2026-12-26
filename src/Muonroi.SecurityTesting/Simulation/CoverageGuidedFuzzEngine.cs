@@ -147,7 +147,8 @@ public sealed class CoverageGuidedFuzzEngine(
             }
 
             EndpointFuzzTarget target = targets[iteration % targets.Count];
-            if (reportedCrashKeys.Contains(target.Endpoint.EndpointId))
+            if (reportedCrashKeys.Contains(target.Endpoint.EndpointId)
+                || SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, target.Endpoint.EndpointId))
             {
                 continue;
             }
@@ -184,9 +185,25 @@ public sealed class CoverageGuidedFuzzEngine(
                     virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
                     sendAttempted = true;
 
-                    using HttpResponseMessage response = await context.Client
-                        .SendAsync(request, cancellationToken)
+                    (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                        .SendAsync(
+                            context.Client,
+                            request,
+                            context.HostContext,
+                            target.Endpoint.EndpointId,
+                            MSecurityRuleIds.MSEC307,
+                            "AuthorizedOwner",
+                            timeoutOverride: null,
+                            outerCancellationToken: cancellationToken,
+                            logger: effectiveLogger)
                         .ConfigureAwait(false);
+
+                    if (timedOut || maybeResponse is null)
+                    {
+                        continue;
+                    }
+
+                    using HttpResponseMessage response = maybeResponse;
 
                     statusCode = (int)response.StatusCode;
                     responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
@@ -1041,9 +1058,24 @@ public sealed class CoverageGuidedFuzzEngine(
                 .ConfigureAwait(false);
             baseReq.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, baselineProbeId);
 
-            using HttpResponseMessage baseResp = await context.Client
-                .SendAsync(baseReq, cancellationToken)
+            (HttpResponseMessage? maybeBaseResp, bool baseTimedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    context.Client,
+                    baseReq,
+                    context.HostContext,
+                    target.Endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC307,
+                    "AuthorizedOwner",
+                    timeoutOverride: null,
+                    outerCancellationToken: cancellationToken,
+                    logger: logger)
                 .ConfigureAwait(false);
+            if (baseTimedOut || maybeBaseResp is null)
+            {
+                return (null, null, extraProbes);
+            }
+
+            using HttpResponseMessage baseResp = maybeBaseResp;
             baselineStatusCode = (int)baseResp.StatusCode;
             baselineBody = await baseResp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             baselineCrashed = baselineStatusCode >= 500;
@@ -1130,9 +1162,24 @@ public sealed class CoverageGuidedFuzzEngine(
                                 ablationSeed,
                                 cancellationToken)
                             .ConfigureAwait(false);
-                        using HttpResponseMessage resp = await context.Client
-                            .SendAsync(req, cancellationToken)
+                        (HttpResponseMessage? maybeResp, bool ablationTimedOut) = await SecurityEndpointTimeoutGuard
+                            .SendAsync(
+                                context.Client,
+                                req,
+                                context.HostContext,
+                                target.Endpoint.EndpointId,
+                                MSecurityRuleIds.MSEC307,
+                                "AuthorizedOwner",
+                                timeoutOverride: null,
+                                outerCancellationToken: cancellationToken,
+                                logger: logger)
                             .ConfigureAwait(false);
+                        if (ablationTimedOut || maybeResp is null)
+                        {
+                            return (null, null, extraProbes);
+                        }
+
+                        using HttpResponseMessage resp = maybeResp;
 
                         if ((int)resp.StatusCode < 500)
                         {

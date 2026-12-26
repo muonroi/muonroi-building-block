@@ -63,6 +63,11 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (Muonroi.SecurityTesting.Simulation.SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             if (!BusinessLogicScenarioHelper.IsMutatingMethod(endpoint.Transport.HttpMethod) ||
                 !BusinessLogicScenarioHelper.RouteMatchesKeywords(endpoint.Transport.RouteTemplate, TerminalTransitionKeywords))
             {
@@ -219,9 +224,23 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
             using IDisposable corrScope = Muonroi.SecurityTesting.Simulation.SecurityProbeCorrelationContext.BeginScope(
                 probeCorrelationId,
                 probeTraceId);
-            using HttpResponseMessage response = await context.Client
-                .SendAsync(request, cancellationToken)
+            (HttpResponseMessage? maybeResponse, bool timedOut) = await Muonroi.SecurityTesting.Simulation.SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    context.Client,
+                    request,
+                    context.HostContext,
+                    endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC204,
+                    persona.ToString(),
+                    timeoutOverride: _options.Value.PerRequestTimeout,
+                    outerCancellationToken: cancellationToken)
                 .ConfigureAwait(false);
+            if (timedOut || maybeResponse is null)
+            {
+                return (null, false, false, false, false);
+            }
+
+            using HttpResponseMessage response = maybeResponse;
 
             bool hitVirtualHttp = Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.HasVirtualizedOutboundHttpForProbe(
                     context.HostContext,

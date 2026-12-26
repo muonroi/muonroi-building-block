@@ -2,6 +2,7 @@ using Muonroi.SecurityTesting.Enterprise.Auth;
 using Muonroi.SecurityTesting.Enterprise.Execution;
 using Muonroi.SecurityTesting.Enterprise.Options;
 using Muonroi.SecurityTesting.Enterprise.Scenarios;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Iast.Probes;
 
@@ -107,6 +108,11 @@ public sealed class PdfAndHtmlRenderingSsrfProbe : ISecurityIastProbe
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             if (!IsSupportedMethod(endpoint.Transport.HttpMethod))
             {
                 continue;
@@ -184,8 +190,11 @@ public sealed class PdfAndHtmlRenderingSsrfProbe : ISecurityIastProbe
                 probesExecuted++;
                 (statusCode, responseBody) = await SendAndReadBodyAsync(
                     context.Client,
+                    context.HostContext,
+                    cfg,
                     request,
                     endpoint.EndpointId,
+                    persona.ToString(),
                     cancellationToken).ConfigureAwait(false);
             }
 
@@ -238,15 +247,34 @@ public sealed class PdfAndHtmlRenderingSsrfProbe : ISecurityIastProbe
 
     private async Task<(int? StatusCode, string Body)> SendAndReadBodyAsync(
         HttpClient client,
+        ISecurityTestHostContext hostContext,
+        EnterpriseSecurityAuditOptions cfg,
         HttpRequestMessage request,
         string endpointId,
+        string persona,
         CancellationToken cancellationToken)
     {
         try
         {
             using (request)
-            using (HttpResponseMessage response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false))
             {
+                (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        client,
+                        request,
+                        hostContext,
+                        endpointId,
+                        MSecurityRuleIds.MSEC110,
+                        persona,
+                        timeoutOverride: cfg.PerRequestTimeout,
+                        outerCancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                if (timedOut || maybeResponse is null)
+                {
+                    return (null, string.Empty);
+                }
+
+                using HttpResponseMessage response = maybeResponse;
                 string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 return ((int)response.StatusCode, body);
             }

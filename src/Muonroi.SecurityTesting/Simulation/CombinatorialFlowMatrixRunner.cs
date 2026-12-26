@@ -13134,6 +13134,20 @@ public sealed class CombinatorialFlowMatrixRunner(
         bool skipCallerIdentityDbLookup = false)
     {
         HttpMethod method = new(endpoint.Transport.HttpMethod);
+        if (SecurityEndpointTimeoutGuard.IsTimedOut(state.Context.HostContext, endpoint.EndpointId))
+        {
+            SecurityFlowStepRecord timedOutStep = new(
+                stepIndex,
+                method.Method,
+                relativeUri,
+                persona,
+                jsonBody,
+                StatusCode: StatusCodes.Status408RequestTimeout,
+                ResponseExcerpt: SecurityEndpointTimeoutGuard.RequestTimedOutReason,
+                ChainLabel: chainLabel);
+            return new StepExecutionResult(timedOutStep, string.Empty, LocationHeader: null, SkippedUnsupported: true);
+        }
+
         SecurityMeshHost? meshHost = state.Context.HostContext.Services.GetService<SecurityMeshHost>();
         bool isHealthRoute = IsInfrastructureHealthRoute(endpoint.Transport.RouteTemplate);
 
@@ -13237,9 +13251,34 @@ public sealed class CombinatorialFlowMatrixRunner(
                     using (SecurityProbeCorrelationContext.BeginScope(correlationId, stepTraceId))
                     using (state.SqlAuditListener.BeginCapture(out localSqlCommands, allowFallbackAcrossThreads: false))
                     {
-                        using HttpResponseMessage response = await state.Context.Client
-                            .SendAsync(request, cancellationToken)
+                        (HttpResponseMessage? maybeResponse, bool stepTimedOut) = await SecurityEndpointTimeoutGuard
+                            .SendAsync(
+                                state.Context.Client,
+                                request,
+                                state.Context.HostContext,
+                                endpoint.EndpointId,
+                                MSecurityRuleIds.MSEC303,
+                                persona.ToString(),
+                                timeoutOverride: null,
+                                outerCancellationToken: cancellationToken,
+                                logger: state.Logger)
                             .ConfigureAwait(false);
+
+                        if (stepTimedOut || maybeResponse is null)
+                        {
+                            SecurityFlowStepRecord timedOutStep = new(
+                                stepIndex,
+                                method.Method,
+                                relativeUri,
+                                persona,
+                                jsonBody,
+                                StatusCode: StatusCodes.Status408RequestTimeout,
+                                ResponseExcerpt: SecurityEndpointTimeoutGuard.RequestTimedOutReason,
+                                ChainLabel: chainLabel);
+                            return new StepExecutionResult(timedOutStep, string.Empty, LocationHeader: null, SkippedUnsupported: true);
+                        }
+
+                        using HttpResponseMessage response = maybeResponse;
 
                         statusCode = (int)response.StatusCode;
                         responseBody = await response.Content

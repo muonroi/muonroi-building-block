@@ -973,6 +973,25 @@ public sealed record SecurityMeshCallTelemetry(
     IReadOnlyList<string>? PeerSqlReferencedIds = null);
 
 /// <summary>
+/// Sanitized forensic record of an external outbound HTTP/HTTPS call blocked in-process during a security audit,
+/// including calls that bypassed <c>IHttpClientFactory</c> (for example raw <c>HttpClient</c>, raw <c>SocketsHttpHandler</c>,
+/// or third-party HTTP wrappers) and were intercepted by the process-wide loopback block proxy.
+/// </summary>
+/// <param name="HttpMethod">HTTP method or protocol marker observed for the blocked call.</param>
+/// <param name="RequestUri">Sanitized target external URI that was prevented from leaving the host.</param>
+/// <param name="Reason">Machine-readable named reason explaining why and how the call was blocked.</param>
+/// <param name="InterceptedAtUtc">UTC timestamp when the outbound call was blocked.</param>
+/// <param name="TraceId">Optional active distributed trace identifier, if any.</param>
+/// <param name="CorrelationId">Optional active probe correlation identifier, if any.</param>
+public sealed record SecurityBlockedOutboundCallRecord(
+    string HttpMethod,
+    string RequestUri,
+    string Reason,
+    DateTimeOffset InterceptedAtUtc,
+    string? TraceId = null,
+    string? CorrelationId = null);
+
+/// <summary>
 /// Consolidated result of an OSS + optional Enterprise security and validation coverage audit run.
 /// </summary>
 public sealed class MSecurityAuditReport
@@ -1012,6 +1031,13 @@ public sealed class MSecurityAuditReport
 
     /// <summary>Gets or sets sanitized cross-service HTTP/gRPC hop telemetry recorded when auditing inside a multi-service mesh.</summary>
     public IReadOnlyList<SecurityMeshCallTelemetry> MeshCrossServiceCalls { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets sanitized records of external outbound HTTP/HTTPS calls that were blocked in-process
+    /// during the audit (including calls that bypassed <c>IHttpClientFactory</c> and were intercepted by the
+    /// process-wide loopback block proxy), each carrying a machine-readable named reason.
+    /// </summary>
+    public IReadOnlyList<SecurityBlockedOutboundCallRecord> BlockedOutboundExternalCalls { get; set; } = [];
 
     /// <summary>Gets or sets startup environment or health-check gaps detected during host preflight (for example unhealthy readiness probes).</summary>
     public IReadOnlyList<string> EnvironmentHealthGaps { get; set; } = [];

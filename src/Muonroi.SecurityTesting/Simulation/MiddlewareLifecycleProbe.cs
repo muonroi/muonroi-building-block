@@ -837,12 +837,22 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             string probeUrl = BuildProbeUrl(endpoint);
             bool bleedDetectedForEndpoint = false;
 
             for (int round = 1; round <= ConcurrentBleedRoundsPerEndpoint && !bleedDetectedForEndpoint; round++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+
+                if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+                {
+                    break;
+                }
 
                 try
                 {
@@ -866,13 +876,18 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
 
                     TaskCompletionSource<bool> releaseGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-                    Task<ResponseCapture> taskA = SendSynchronizedAsync(context.Client, requestA, releaseGate.Task, cancellationToken);
-                    Task<ResponseCapture> taskB = SendSynchronizedAsync(context.Client, requestB, releaseGate.Task, cancellationToken);
+                    Task<ResponseCapture> taskA = SendSynchronizedAsync(context.Client, context.HostContext, endpoint.EndpointId, "AuthorizedOwner", requestA, releaseGate.Task, effectiveLogger, cancellationToken);
+                    Task<ResponseCapture> taskB = SendSynchronizedAsync(context.Client, context.HostContext, endpoint.EndpointId, "CrossTenantAttacker", requestB, releaseGate.Task, effectiveLogger, cancellationToken);
 
                     releaseGate.SetResult(true);
 
                     ResponseCapture[] results = await Task.WhenAll(taskA, taskB).ConfigureAwait(false);
                     probesExecuted += 2;
+
+                    if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+                    {
+                        break;
+                    }
 
                     if (!canDetectTenantBleed)
                     {
@@ -949,6 +964,11 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             string probeUrl = BuildProbeUrl(endpoint);
             string pathOnly = probeUrl.Split('?', 2)[0];
             if (observedPaths.Contains(pathOnly))
@@ -967,9 +987,25 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
                         cancellationToken)
                     .ConfigureAwait(false);
 
-                using HttpResponseMessage response = await context.Client
-                    .SendAsync(request, cancellationToken)
+                (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        context.Client,
+                        request,
+                        context.HostContext,
+                        endpoint.EndpointId,
+                        MSecurityRuleIds.MSEC302,
+                        "AuthorizedOwner",
+                        timeoutOverride: null,
+                        outerCancellationToken: cancellationToken,
+                        logger: effectiveLogger)
                     .ConfigureAwait(false);
+
+                if (timedOut || maybeResponse is null)
+                {
+                    continue;
+                }
+
+                using HttpResponseMessage response = maybeResponse;
 
                 probesExecuted++;
                 observedPaths.Add(pathOnly);
@@ -1140,14 +1176,34 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
 
     private static async Task<ResponseCapture> SendSynchronizedAsync(
         HttpClient client,
+        ISecurityTestHostContext hostContext,
+        string endpointId,
+        string persona,
         HttpRequestMessage request,
         Task gate,
+        ILogger logger,
         CancellationToken cancellationToken)
     {
         await gate.ConfigureAwait(false);
-        using HttpResponseMessage response = await client
-            .SendAsync(request, cancellationToken)
+        (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+            .SendAsync(
+                client,
+                request,
+                hostContext,
+                endpointId,
+                MSecurityRuleIds.MSEC302,
+                persona,
+                timeoutOverride: null,
+                outerCancellationToken: cancellationToken,
+                logger: logger)
             .ConfigureAwait(false);
+
+        if (timedOut || maybeResponse is null)
+        {
+            return new ResponseCapture(StatusCodes.Status408RequestTimeout, string.Empty, []);
+        }
+
+        using HttpResponseMessage response = maybeResponse;
 
         string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         List<(string Name, string Value)> headers = [];

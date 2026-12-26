@@ -6,6 +6,7 @@ using Muonroi.SecurityTesting.Enterprise.License;
 using Muonroi.SecurityTesting.Enterprise.Options;
 using Muonroi.SecurityTesting.Enterprise.Scenarios;
 using Muonroi.SecurityTesting.Mesh;
+using Muonroi.SecurityTesting.Sandbox;
 using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise;
@@ -99,8 +100,15 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
 
         // Ensure the global EF Core DiagnosticListener bridge is active even if DbContexts were registered without explicit interceptor wiring.
         using EfDiagnosticTaintBridge diagnosticBridge = new(_dbInterceptor);
+        using IDisposable outboundHttpGuard = ProcessOutboundHttpGuard.Acquire(hostContext);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
+        if (cfg.PerRequestTimeout.HasValue)
+        {
+            hostContext.Properties[SimulationPropertyKeys.PerRequestTimeout] = cfg.PerRequestTimeout.Value;
+        }
+
+        _ = SecurityEndpointTimeoutGuard.GetOrCreateRegistry(hostContext);
         PublishSimulationConfigurationProperties(hostContext, cfg);
 
         StatefulCrudAttackRunSummary summary = await _attackRunner.RunAsync(
@@ -226,6 +234,24 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             scenarioOraclesObj is IEnumerable<SecurityOracleVerificationRecord> scenarioOracles)
         {
             mergedOracleVerifications.AddRange(scenarioOracles);
+        }
+
+        SecurityEndpointTimeoutRegistry? timeoutRegistry = SecurityEndpointTimeoutGuard.TryGetRegistry(hostContext);
+        if (timeoutRegistry is not null)
+        {
+            HashSet<string> existingTimeoutEndpoints = new(
+                mergedOracleVerifications
+                    .Where(static r => string.Equals(r.Reason, SecurityEndpointTimeoutGuard.RequestTimedOutReason, StringComparison.OrdinalIgnoreCase))
+                    .Select(static r => r.EndpointId),
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (SecurityOracleVerificationRecord timeoutRecord in timeoutRegistry.OracleVerifications)
+            {
+                if (existingTimeoutEndpoints.Add(timeoutRecord.EndpointId))
+                {
+                    mergedOracleVerifications.Add(timeoutRecord);
+                }
+            }
         }
 
         IReadOnlyList<SecurityOracleVerificationRecord> oracleVerifications = mergedOracleVerifications;

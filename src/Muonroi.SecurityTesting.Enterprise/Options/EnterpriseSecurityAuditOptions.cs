@@ -180,4 +180,12 @@ public sealed class EnterpriseSecurityAuditOptions
     /// during catalog harvesting. Defaults to <see langword="true"/>.
     /// </summary>
     public bool EnableAutoSyntheticEmptyReadOnlyTableSeeding { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets an optional per-request HTTP timeout override for Enterprise attack runners, business-logic packs,
+    /// and extended IAST probes. When <see langword="null"/>, inherits <c>MuonroiSecurityTestOptions.PerRequestTimeout</c>
+    /// from the active host context (defaulting to 15 seconds). Set to <see cref="TimeSpan.Zero"/> or
+    /// <see cref="Timeout.InfiniteTimeSpan"/> to disable per-request timeouts.
+    /// </summary>
+    public TimeSpan? PerRequestTimeout { get; set; }
 }

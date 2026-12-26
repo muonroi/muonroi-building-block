@@ -541,6 +541,26 @@ public sealed class MuonroiSecurityTestOptions
     /// </summary>
     public IDictionary<SecurityPersonaDescriptor, string> PersonaOperationalCheckEndpoints { get; set; } =
         new Dictionary<SecurityPersonaDescriptor, string>();
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the scanner installs a process-wide loopback HTTP/CONNECT block proxy
+    /// on <see cref="HttpClient.DefaultProxy"/> and <see cref="System.Net.WebRequest.DefaultWebProxy"/> for the
+    /// duration of the audit so external outbound calls that bypass <c>IHttpClientFactory</c> (such as raw
+    /// <see cref="HttpClient"/>, raw <see cref="SocketsHttpHandler"/>, or third-party HTTP libraries) never leave
+    /// the machine and are recorded with a named reason. Loopback addresses (<c>localhost</c>, <c>127.0.0.1</c>,
+    /// <c>[::1]</c>) are bypassed so local test hosts, mesh peers, and Testcontainers continue functioning normally.
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool BlockProcessOutboundHttp { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets the maximum duration allowed for a single security probe HTTP request before it is aborted,
+    /// recorded as <c>NotEvaluated</c> with reason <c>RequestTimedOut</c>, and skipped across all subsequent rules,
+    /// packs, and simulation modules for the remainder of the scan. Set to <see cref="TimeSpan.Zero"/> or
+    /// <see cref="Timeout.InfiniteTimeSpan"/> to disable per-request timeouts.
+    /// Defaults to 15 seconds.
+    /// </summary>
+    public TimeSpan PerRequestTimeout { get; set; } = TimeSpan.FromSeconds(15);
 }
 
 /// <summary>

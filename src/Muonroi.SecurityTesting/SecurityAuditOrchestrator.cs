@@ -152,6 +152,13 @@ public sealed class SecurityAuditOrchestrator
             ?? hostContext.Services.GetService<MuonroiSecurityTestOptions>()
             ?? new MuonroiSecurityTestOptions();
 
+        hostContext.Properties[SimulationPropertyKeys.PerRequestTimeout] = effectiveOptions.PerRequestTimeout;
+        _ = SecurityEndpointTimeoutGuard.GetOrCreateRegistry(hostContext);
+
+        using IDisposable? processOutboundGuard = effectiveOptions.BlockProcessOutboundHttp
+            ? ProcessOutboundHttpGuard.Acquire(hostContext, _logger)
+            : null;
+
         ulong effectiveSeed = SimulationSeedResolver.ResolveOrGenerate(effectiveOptions.SimulationSeed);
         hostContext.Properties[SimulationPropertyKeys.EffectiveSimulationSeed] = effectiveSeed;
 
@@ -456,6 +463,27 @@ public sealed class SecurityAuditOrchestrator
             }
         }
 
+        // Merge any per-request timeout NotEvaluated (RequestTimedOut) records captured across all phases.
+        SecurityEndpointTimeoutRegistry? timeoutRegistry = SecurityEndpointTimeoutGuard.TryGetRegistry(hostContext);
+        if (timeoutRegistry is not null)
+        {
+            HashSet<string> existingTimeoutKeys = new(
+                oracleVerifications
+                    .Where(static r => string.Equals(r.Reason, SecurityEndpointTimeoutGuard.RequestTimedOutReason, StringComparison.OrdinalIgnoreCase))
+                    .Select(static r => r.EndpointId),
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (SecurityOracleVerificationRecord timeoutRecord in timeoutRegistry.OracleVerifications)
+            {
+                if (existingTimeoutKeys.Add(timeoutRecord.EndpointId))
+                {
+                    oracleVerifications.Add(timeoutRecord);
+                }
+            }
+        }
+
+        List<SecurityBlockedOutboundCallRecord> blockedOutboundExternalCalls = CollectBlockedOutboundExternalCalls(hostContext);
+
         // Merge SignalR surface records emitted by IAST probes (e.g. SignalRHubAuthorizationProbe)
         if (hostContext.Properties.TryGetValue(SignalRSurfaceRecordsPropertyKey, out object? rawSignalR)
             && rawSignalR is IEnumerable<SecurityAsyncSurfaceRecord> signalRSurfaces)
@@ -570,6 +598,7 @@ public sealed class SecurityAuditOrchestrator
             RuntimeProvenance = runtimeProvenance,
             OracleVerifications = oracleVerifications.AsReadOnly(),
             FinalGraphSha256 = finalGraphSha256,
+            BlockedOutboundExternalCalls = blockedOutboundExternalCalls,
             EnvironmentHealthGaps = environmentHealthGaps,
             StartupReadinessStatus = startupReadinessStatus
         };
@@ -1452,6 +1481,12 @@ public sealed class SecurityAuditOrchestrator
         foreach (MApiSecurityEndpointNode endpoint in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             string relativeUri = BuildAnonymousProbeUrl(endpoint);
 
             SecurityAuthEnvelope? ownerEnvelope = null;
@@ -1526,6 +1561,24 @@ public sealed class SecurityAuditOrchestrator
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
+            }
+            catch (OperationCanceledException ex)
+            {
+                TimeSpan timeout = SecurityEndpointTimeoutGuard.ResolveEffectiveTimeout(context.HostContext);
+                _ = SecurityEndpointTimeoutGuard
+                    .GetOrCreateRegistry(context.HostContext)
+                    .TryMarkTimedOut(
+                        endpoint.EndpointId,
+                        MSecurityRuleIds.MSEC305,
+                        "AuthorizedOwner",
+                        timeout,
+                        relativeUri);
+                _logger.LogWarning(
+                    ex,
+                    "[SecurityAuditOrchestrator] Auto gRPC downstream verification timed out for '{EndpointId}' after {TimeoutMs}ms; recorded NotEvaluated ({Reason}) and skipping endpoint in subsequent passes.",
+                    endpoint.EndpointId,
+                    timeout.TotalMilliseconds,
+                    SecurityEndpointTimeoutGuard.RequestTimedOutReason);
             }
             catch (Exception ex)
             {
@@ -1730,14 +1783,35 @@ public sealed class SecurityAuditOrchestrator
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(hostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             string probeUrl = BuildAnonymousProbeUrl(endpoint);
             using HttpRequestMessage request = BuildAnonymousProbeRequest(endpoint.Transport.HttpMethod, probeUrl);
 
             try
             {
-                using HttpResponseMessage response = await client
-                    .SendAsync(request, cancellationToken)
+                (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        client,
+                        request,
+                        hostContext,
+                        endpoint.EndpointId,
+                        MSecurityRuleIds.MSEC001,
+                        "Anonymous",
+                        timeoutOverride: null,
+                        outerCancellationToken: cancellationToken,
+                        logger: _logger)
                     .ConfigureAwait(false);
+
+                if (timedOut || maybeResponse is null)
+                {
+                    continue;
+                }
+
+                using HttpResponseMessage response = maybeResponse;
 
                 if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 {
@@ -2388,6 +2462,11 @@ public sealed class SecurityAuditOrchestrator
             // If an existing finding already triaged this exact ProbeId or TraceId (including Info causes),
             // do not re-emit it as an unreported crash.
             if (HasExistingFindingForProbeOrTrace(allFindings, obs.ProbeId, obs.TraceId))
+            {
+                continue;
+            }
+
+            if (IsObservationForTimedOutEndpoint(hostContext, graph, obs))
             {
                 continue;
             }
@@ -4767,6 +4846,78 @@ public sealed class SecurityAuditOrchestrator
 
         string value = evidence[start..end].Trim();
         return string.IsNullOrWhiteSpace(value) ? null : value;
+    }
+
+    private static List<SecurityBlockedOutboundCallRecord> CollectBlockedOutboundExternalCalls(
+        ISecurityTestHostContext hostContext)
+    {
+        List<SecurityBlockedOutboundCallRecord> result = [];
+        IReadOnlyList<SandboxOutboundHttpRequestRecord>? requests = RuntimeFailureClassifier.GetOutboundHttpRequests(hostContext);
+        if (requests is null || requests.Count == 0)
+        {
+            return result;
+        }
+
+        foreach (SandboxOutboundHttpRequestRecord req in requests)
+        {
+            if (!req.WasBlocked)
+            {
+                continue;
+            }
+
+            string sanitizedUri;
+            try
+            {
+                sanitizedUri = req.RequestUri.IsAbsoluteUri
+                    ? req.RequestUri.GetLeftPart(UriPartial.Path)
+                    : req.RequestUri.OriginalString;
+            }
+            catch (Exception ex)
+            {
+                NullLogger<SecurityAuditOrchestrator>.Instance.LogDebug(
+                    ex,
+                    "[SecurityAuditOrchestrator] Could not sanitize blocked outbound URI '{Original}': {Message}",
+                    req.RequestUri.OriginalString,
+                    ex.Message);
+                sanitizedUri = req.RequestUri.OriginalString;
+            }
+
+            result.Add(new SecurityBlockedOutboundCallRecord(
+                HttpMethod: req.HttpMethod,
+                RequestUri: sanitizedUri,
+                Reason: !string.IsNullOrWhiteSpace(req.BlockReason)
+                    ? req.BlockReason
+                    : "BlockedByHttpClientFactorySandbox",
+                InterceptedAtUtc: req.InterceptedAtUtc,
+                TraceId: req.TraceId,
+                CorrelationId: req.CorrelationId));
+        }
+
+        return result;
+    }
+
+    private static bool IsObservationForTimedOutEndpoint(
+        ISecurityTestHostContext hostContext,
+        MApiSecurityGraph graph,
+        MiddlewareLifecycleObservation obs)
+    {
+        SecurityEndpointTimeoutRegistry? registry = SecurityEndpointTimeoutGuard.TryGetRegistry(hostContext);
+        if (registry is null || registry.TimedOutEndpointIds.Count == 0)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(obs.Method) && !string.IsNullOrWhiteSpace(obs.Path))
+        {
+            string directId = $"{obs.Method.Trim().ToUpperInvariant()} {NormalizeRequestPath(obs.Path)}";
+            if (registry.IsTimedOut(directId))
+            {
+                return true;
+            }
+        }
+
+        MApiSecurityEndpointNode? matched = TryMatchEndpoint(graph, obs.Method, obs.Path);
+        return matched is not null && registry.IsTimedOut(matched.EndpointId);
     }
 }
 
