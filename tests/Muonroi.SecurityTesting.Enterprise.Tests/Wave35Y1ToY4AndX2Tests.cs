@@ -72,8 +72,8 @@ public sealed class Wave35Y1ToY4AndX2Tests
 
         try
         {
-            await EnsureOrderSchemaAsync($"Data Source={tenantADbPath}");
-            await EnsureOrderSchemaAsync($"Data Source={tenantBDbPath}");
+            await EnsureOrderSchemaAsync($"Data Source={tenantADbPath};Pooling=False");
+            await EnsureOrderSchemaAsync($"Data Source={tenantBDbPath};Pooling=False");
 
             (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor dbInterceptor) =
                 CreateRunnerWithInterceptor(CreateDefaultOptions());
@@ -100,7 +100,7 @@ public sealed class Wave35Y1ToY4AndX2Tests
                 string orderNo = $"SO-{n}";
 
                 DbContextOptions<PerTenantOrderDbContext> dbOpts = new DbContextOptionsBuilder<PerTenantOrderDbContext>()
-                    .UseSqlite($"Data Source={dbPath}")
+                    .UseSqlite($"Data Source={dbPath};Pooling=False")
                     .AddInterceptors(dbInterceptor)
                     .Options;
 
@@ -146,12 +146,11 @@ public sealed class Wave35Y1ToY4AndX2Tests
                 v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase),
                 "cross-database spoofed write must NEVER emit Pass");
 
-            int tenantBRows = await CountOrdersAsync($"Data Source={tenantBDbPath}");
+            int tenantBRows = await CountOrdersAsync($"Data Source={tenantBDbPath};Pooling=False");
             tenantBRows.Should().BeGreaterThan(0, "ground-truth check: leaky app actually wrote into Tenant B's physical DB");
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
             if (Directory.Exists(tempDir))
             {
                 Directory.Delete(tempDir, recursive: true);
@@ -169,8 +168,8 @@ public sealed class Wave35Y1ToY4AndX2Tests
 
         try
         {
-            await EnsureOrderSchemaAsync($"Data Source={tenantADbPath}");
-            await EnsureOrderSchemaAsync($"Data Source={tenantBDbPath}");
+            await EnsureOrderSchemaAsync($"Data Source={tenantADbPath};Pooling=False");
+            await EnsureOrderSchemaAsync($"Data Source={tenantBDbPath};Pooling=False");
 
             (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor dbInterceptor) =
                 CreateRunnerWithInterceptor(CreateDefaultOptions());
@@ -192,7 +191,7 @@ public sealed class Wave35Y1ToY4AndX2Tests
                     : tenantADbPath;
 
                 DbContextOptions<PerTenantOrderDbContext> dbOpts = new DbContextOptionsBuilder<PerTenantOrderDbContext>()
-                    .UseSqlite($"Data Source={dbPath}")
+                    .UseSqlite($"Data Source={dbPath};Pooling=False")
                     .AddInterceptors(dbInterceptor)
                     .Options;
 
@@ -237,7 +236,6 @@ public sealed class Wave35Y1ToY4AndX2Tests
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
             if (Directory.Exists(tempDir))
             {
                 Directory.Delete(tempDir, recursive: true);
@@ -255,8 +253,8 @@ public sealed class Wave35Y1ToY4AndX2Tests
 
         try
         {
-            await EnsureOrderSchemaAsync($"Data Source={tenantADbPath}");
-            await EnsureOrderSchemaAsync($"Data Source={tenantBDbPath}");
+            await EnsureOrderSchemaAsync($"Data Source={tenantADbPath};Pooling=False");
+            await EnsureOrderSchemaAsync($"Data Source={tenantBDbPath};Pooling=False");
 
             (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor dbInterceptor) =
                 CreateRunnerWithInterceptor(CreateDefaultOptions());
@@ -280,7 +278,7 @@ public sealed class Wave35Y1ToY4AndX2Tests
                 string orderNo = $"SO-{n}";
 
                 DbContextOptions<PerTenantOrderDbContext> dbOpts = new DbContextOptionsBuilder<PerTenantOrderDbContext>()
-                    .UseSqlite($"Data Source={dbPath}")
+                    .UseSqlite($"Data Source={dbPath};Pooling=False")
                     .AddInterceptors(dbInterceptor)
                     .Options;
 
@@ -324,12 +322,11 @@ public sealed class Wave35Y1ToY4AndX2Tests
                 v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
                      && string.Equals(v.Reason, "MatchedOwnerAfterVolatileControlMasking", StringComparison.OrdinalIgnoreCase));
 
-            int tenantBRows = await CountOrdersAsync($"Data Source={tenantBDbPath}");
+            int tenantBRows = await CountOrdersAsync($"Data Source={tenantBDbPath};Pooling=False");
             tenantBRows.Should().Be(0, "safe app never writes into Tenant B's physical DB");
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
             if (Directory.Exists(tempDir))
             {
                 Directory.Delete(tempDir, recursive: true);

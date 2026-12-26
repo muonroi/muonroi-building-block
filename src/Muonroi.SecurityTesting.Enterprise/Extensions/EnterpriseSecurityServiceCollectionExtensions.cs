@@ -97,7 +97,8 @@ public static class EnterpriseSecurityServiceCollectionExtensions
             static sp => sp.GetRequiredService<DbCommandTaintInterceptor>()));
         services.TryAddSingleton<EfDiagnosticTaintBridge>();
 
-        // 3. Outbound HTTP SSRF spy store & handler.
+        // 3. Outbound HTTP SSRF spy store & handler + probe correlation propagation middleware across TestServer boundary.
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<Microsoft.AspNetCore.Hosting.IStartupFilter, Muonroi.SecurityTesting.Simulation.SecurityProbeCorrelationStartupFilter>());
         services.TryAddSingleton<SsrfHttpSpyStore>();
         services.TryAddTransient<SsrfHttpSpyHandler>();
 

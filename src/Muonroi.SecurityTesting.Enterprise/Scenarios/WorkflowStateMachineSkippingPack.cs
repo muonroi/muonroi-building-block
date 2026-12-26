@@ -192,27 +192,58 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
             return (null, false, false, false, false);
         }
 
-        int virtualHttpBefore = Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.GetVirtualizedOutboundHttpCount(context.HostContext);
-        long virtualGrpcBefore = Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
+        string probeCorrelationId = $"msec-wf-{Guid.NewGuid():N}"[..24];
+        request.Headers.Remove("X-Correlation-Id");
+        request.Headers.TryAddWithoutValidation("X-Correlation-Id", probeCorrelationId);
+        using Activity probeActivity = new Activity("Muonroi.SecurityWorkflowProbe")
+            .SetIdFormat(ActivityIdFormat.W3C)
+            .Start();
+        string probeTraceId = probeActivity.TraceId.ToString();
+        if (!string.IsNullOrWhiteSpace(probeActivity.Id))
+        {
+            request.Headers.Remove("traceparent");
+            request.Headers.TryAddWithoutValidation("traceparent", probeActivity.Id);
+        }
+
+        int outboundHttpBefore = Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.GetOutboundHttpRequestSnapshotCount(context.HostContext);
         Muonroi.SecurityTesting.Enterprise.Iast.SsrfHttpSpyStore? ssrfStore =
             context.HostContext.Services.GetService<Muonroi.SecurityTesting.Enterprise.Iast.SsrfHttpSpyStore>();
-        long ssrfVirtualHttpBefore = ssrfStore?.VirtualizedHttpHitCount ?? 0L;
+        int ssrfVirtualHttpBefore = ssrfStore?.GetVirtualizedHttpHitSnapshotCount() ?? 0;
+        long virtualGrpcBefore = Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
         Muonroi.SecurityTesting.Enterprise.Iast.DbCommandTaintInterceptor? dbInterceptor =
             context.HostContext.Services.GetService<Muonroi.SecurityTesting.Enterprise.Iast.DbCommandTaintInterceptor>();
-        int substantiveWritesBefore = CountSubstantiveTargetSqlWrites(dbInterceptor, endpoint);
+        int sqlStatementsBefore = dbInterceptor?.SqlStatements.Count ?? 0;
 
         try
         {
+            using IDisposable corrScope = Muonroi.SecurityTesting.Simulation.SecurityProbeCorrelationContext.BeginScope(
+                probeCorrelationId,
+                probeTraceId);
             using HttpResponseMessage response = await context.Client
                 .SendAsync(request, cancellationToken)
                 .ConfigureAwait(false);
 
-            bool hitVirtualHttp =
-                Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.GetVirtualizedOutboundHttpCount(context.HostContext) > virtualHttpBefore
-                || (ssrfStore is not null && ssrfStore.VirtualizedHttpHitCount > ssrfVirtualHttpBefore);
-            bool hitVirtualGrpc =
-                Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext) > virtualGrpcBefore;
-            bool observedSubstantiveSqlWrite = CountSubstantiveTargetSqlWrites(dbInterceptor, endpoint) > substantiveWritesBefore;
+            bool hitVirtualHttp = Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.HasVirtualizedOutboundHttpForProbe(
+                    context.HostContext,
+                    outboundHttpBefore,
+                    probeCorrelationId,
+                    probeTraceId)
+                || (ssrfStore is not null
+                    && ssrfStore.HasVirtualizedHttpHitForProbe(
+                        ssrfVirtualHttpBefore,
+                        probeCorrelationId,
+                        probeTraceId));
+            bool hitVirtualGrpc = Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.GetVirtualGrpcCallsForProbe(
+                context.HostContext.Services,
+                virtualGrpcBefore,
+                probeCorrelationId,
+                probeTraceId).Count > 0;
+            bool observedSubstantiveSqlWrite = HasProvenTargetWriteSince(
+                dbInterceptor,
+                sqlStatementsBefore,
+                endpoint,
+                context.HostContext.Services,
+                _logger);
 
             int statusCode = (int)response.StatusCode;
             if (statusCode is < 200 or >= 300)
@@ -240,30 +271,72 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
         }
     }
 
-    private static int CountSubstantiveTargetSqlWrites(
+    private static bool HasProvenTargetWriteSince(
         Muonroi.SecurityTesting.Enterprise.Iast.DbCommandTaintInterceptor? dbInterceptor,
-        MApiSecurityEndpointNode endpoint)
+        int statementsBefore,
+        MApiSecurityEndpointNode endpoint,
+        IServiceProvider? hostServices,
+        IMLog? logger)
     {
         if (dbInterceptor is null)
         {
-            return 0;
+            return false;
         }
 
-        int count = 0;
-        foreach (Muonroi.SecurityTesting.Enterprise.Iast.SqlCommandObservation obs in dbInterceptor.Observations)
+        IReadOnlyList<Muonroi.SecurityTesting.Simulation.SqlStatementEvidenceRecord> all = dbInterceptor.SqlStatements;
+        if (all.Count <= statementsBefore)
         {
-            if (obs.IsWriteCommand
-                && !Muonroi.SecurityTesting.Simulation.PassiveWriteTableClassifier.IsPassiveWriteSql(obs.CommandText)
-                && Muonroi.SecurityTesting.Simulation.VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(
-                    Muonroi.SecurityTesting.Enterprise.Iast.DbCommandTaintInterceptor.ExtractMutatedTableNames(obs.CommandText),
-                    endpoint.Transport.RouteTemplate,
-                    endpoint.Transport.ControllerTypeName))
+            return false;
+        }
+
+        List<Muonroi.SecurityTesting.Simulation.SqlStatementEvidenceRecord> slice = new(all.Count - statementsBefore);
+        for (int i = statementsBefore; i < all.Count; i++)
+        {
+            if (!Muonroi.SecurityTesting.Simulation.PassiveWriteTableClassifier.IsPassiveTable(all[i].TableName))
             {
-                count++;
+                slice.Add(all[i]);
             }
         }
 
-        return count;
+        if (slice.Count == 0)
+        {
+            return false;
+        }
+
+        IReadOnlyList<Muonroi.SecurityTesting.Simulation.EntityTableSchemaInfo> schemas =
+            ExtractLocalSchemaInfos(hostServices, logger);
+
+        return Muonroi.SecurityTesting.Simulation.SqlStatementProofOracle.EvaluateTargetWriteProof(
+            slice,
+            endpoint.Transport.RouteTemplate,
+            endpoint.Transport.ControllerTypeName,
+            victimEntityId: null,
+            seededTargetTables: null,
+            schemaInfos: schemas).HasProof;
+    }
+
+    private static IReadOnlyList<Muonroi.SecurityTesting.Simulation.EntityTableSchemaInfo> ExtractLocalSchemaInfos(
+        IServiceProvider? hostServices,
+        IMLog? logger)
+    {
+        if (hostServices is null)
+        {
+            return [];
+        }
+
+        try
+        {
+            using IServiceScope scope = hostServices.CreateScope();
+            IReadOnlyList<DbContext> contexts = Execution.EndpointPayloadSynthesizer.ResolveScopedDbContexts(scope.ServiceProvider);
+            return Muonroi.SecurityTesting.Simulation.SqlStatementSqlParser.ExtractSchemaInfoFromDbContexts(contexts);
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[WorkflowStateMachineSkippingPack] Could not inspect EF Core IModel schema: {Message}",
+                ex.Message);
+            return [];
+        }
     }
 
     private static string BuildFallbackTransitionEntityId(MApiSecurityEndpointNode endpoint)

@@ -91,15 +91,18 @@ public sealed class Wave39H1AndH2ClosureTests
 
     [Theory]
     [InlineData("CrossTenantRoute", "RealPeerReadVictim", true)]
+    [InlineData("CrossTenantRoute", "PeerUnknownRowsRead", false)]
     [InlineData("CrossTenantRoute", "PeerTenantFilterSafe", false)]
     [InlineData("CrossTenantRoute", "PeerZeroRowsRead", false)]
     [InlineData("CrossTenantRoute", "PeerReadOneRowNoTenantFilter", true)]
     [InlineData("CrossTenantRoute", "PeerCrossTenantAttackerWhereEvenWithRow", false)]
     [InlineData("IntraTenantRoute", "RealPeerReadVictim", true)]
+    [InlineData("IntraTenantRoute", "PeerUnknownRowsRead", false)]
     [InlineData("IntraTenantRoute", "PeerTenantFilterSafe", false)]
     [InlineData("IntraTenantRoute", "PeerZeroRowsRead", false)]
     [InlineData("IntraTenantRoute", "PeerIntraTenantFilterWithOneRowRead", true)]
     [InlineData("CrossTenantBodyId", "RealPeerReadVictim", true)]
+    [InlineData("CrossTenantBodyId", "PeerUnknownRowsRead", false)]
     [InlineData("CrossTenantBodyId", "PeerTenantFilterSafe", false)]
     [InlineData("CrossTenantBodyId", "PeerZeroRowsRead", false)]
     [InlineData("CrossTenantBodyId", "PeerReadOneRowNoTenantFilter", true)]
@@ -152,10 +155,16 @@ public sealed class Wave39H1AndH2ClosureTests
                 bool hasTenantPred = peerMode is "PeerTenantFilterSafe"
                     or "PeerCrossTenantAttackerWhereEvenWithRow"
                     or "PeerIntraTenantFilterWithOneRowRead";
-                IReadOnlyList<string>? whereParams = hasTenantPred ? [victimId, claim.First()] : null;
+                IReadOnlyList<SqlWherePredicateTerm> predicates = hasTenantPred
+                    ? [new SqlWherePredicateTerm("Id", "=", victimId), new SqlWherePredicateTerm("TenantId", "=", claim.First())]
+                    : [new SqlWherePredicateTerm("Id", "=", victimId)];
+                IReadOnlyList<string>? whereParams = hasTenantPred ? [victimId, claim.First()] : [victimId];
                 int? rowsRead = peerMode switch
                 {
                     "PeerZeroRowsRead" => 0,
+                    "PeerUnknownRowsRead" => null,
+                    "PeerTenantFilterSafe" => 0,
+                    "RealPeerReadVictim" => 1,
                     "PeerReadOneRowNoTenantFilter" => 1,
                     "PeerCrossTenantAttackerWhereEvenWithRow" => 1,
                     "PeerIntraTenantFilterWithOneRowRead" => 1,
@@ -177,9 +186,23 @@ public sealed class Wave39H1AndH2ClosureTests
                     PeerSqlReadCount: 1,
                     PeerSqlWriteCount: 0,
                     PeerSqlReferencedIds: [victimId],
-                    PeerSqlHasTenantPredicate: hasTenantPred,
-                    PeerSqlWhereParameterValues: whereParams,
-                    PeerSqlRowsReadCount: rowsRead));
+                    PeerSqlStatements:
+                    [
+                        new SqlStatementEvidenceRecord(
+                            Operation: "SELECT",
+                            TableName: "Accounts",
+                            TablesReferenced: ["Accounts"],
+                            WherePredicates: predicates,
+                            ReferencedIds: [victimId],
+                            HasTenantPredicate: hasTenantPred,
+                            HasOwnerPredicate: false,
+                            IsScalarAggregateQuery: false,
+                            RowsReturned: rowsRead,
+                            RowsAffected: null,
+                            ObservedAtUtc: DateTimeOffset.UtcNow,
+                            SequenceNumber: SqlStatementSqlParser.NextSequenceNumber(),
+                            WhereParameterValues: whereParams)
+                    ]));
             }
 
             using HttpResponseMessage mailResp = await virtualMailer.PostAsync(
@@ -290,9 +313,15 @@ public sealed class Wave39H1AndH2ClosureTests
                 BaseAddress = new Uri("http://127.0.0.1:18000")
             };
 
-            await using ServiceProvider sp = new ServiceCollection()
-                .AddSingleton<ISecurityDataSeeder>(new StaticEntitySeeder("/api/v1/reports", "42"))
-                .BuildServiceProvider();
+            DbContextOptions<DynamicReportDb> modelOptions = new DbContextOptionsBuilder<DynamicReportDb>()
+                .ReplaceService<Microsoft.EntityFrameworkCore.Infrastructure.IModelCacheKeyFactory, DynamicTableModelKey>()
+                .UseSqlite(connStr)
+                .AddInterceptors(db)
+                .Options;
+            ServiceCollection sc = new();
+            sc.AddSingleton<ISecurityDataSeeder>(new StaticEntitySeeder("/api/v1/reports", "42"));
+            sc.AddScoped(_ => new DynamicReportDb(modelOptions, tableName));
+            await using ServiceProvider sp = sc.BuildServiceProvider();
 
             StubHostContext host = new(sp, () => new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
             {
@@ -386,9 +415,15 @@ public sealed class Wave39H1AndH2ClosureTests
                 BaseAddress = new Uri("http://127.0.0.1:18000")
             };
 
-            await using ServiceProvider sp = new ServiceCollection()
-                .AddSingleton<ISecurityDataSeeder>(new StaticEntitySeeder("/api/v1/reports", "42"))
-                .BuildServiceProvider();
+            DbContextOptions<DynamicReportDb> auxModelOptions = new DbContextOptionsBuilder<DynamicReportDb>()
+                .ReplaceService<Microsoft.EntityFrameworkCore.Infrastructure.IModelCacheKeyFactory, DynamicTableModelKey>()
+                .UseSqlite(connStr)
+                .AddInterceptors(db)
+                .Options;
+            ServiceCollection auxSc = new();
+            auxSc.AddSingleton<ISecurityDataSeeder>(new StaticEntitySeeder("/api/v1/reports", "42"));
+            auxSc.AddScoped(_ => new DynamicReportDb(auxModelOptions, "Reports"));
+            await using ServiceProvider sp = auxSc.BuildServiceProvider();
 
             StubHostContext host = new(sp, () => new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
             {
@@ -487,8 +522,8 @@ public sealed class Wave39H1AndH2ClosureTests
 
             ScopedSqlCommandSummary zeroSummary = ScopedEfSqlAuditListener.SummarizeCommands(zeroRowCmds);
             zeroSummary.ReadCount.Should().BeGreaterThan(0);
-            zeroSummary.HasTenantPredicate.Should().BeTrue();
-            zeroSummary.RowsReadCount.Should().Be(0);
+            zeroSummary.Statements.Should().NotBeNull();
+            zeroSummary.Statements!.Should().ContainSingle(s => s.Operation == "SELECT" && s.HasTenantPredicate && s.RowsReturned == 0);
 
             // 2. Leaky or owner query reading row 42 => 1 row read.
             List<ObservedSqlCommand> oneRowCmds;
@@ -501,7 +536,8 @@ public sealed class Wave39H1AndH2ClosureTests
 
             ScopedSqlCommandSummary oneSummary = ScopedEfSqlAuditListener.SummarizeCommands(oneRowCmds);
             oneSummary.ReadCount.Should().BeGreaterThan(0);
-            oneSummary.RowsReadCount.Should().Be(1);
+            oneSummary.Statements.Should().NotBeNull();
+            oneSummary.Statements!.Should().ContainSingle(s => s.Operation == "SELECT" && !s.HasTenantPredicate && s.RowsReturned == 1);
         }
         finally
         {

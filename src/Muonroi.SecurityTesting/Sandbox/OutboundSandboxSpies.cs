@@ -1,5 +1,7 @@
 using System.Collections;
 
+using Muonroi.SecurityTesting.Simulation;
+
 namespace Muonroi.SecurityTesting.Sandbox;
 
 /// <summary>
@@ -95,12 +97,14 @@ internal sealed class ThreadSafeSandboxList<T> : IReadOnlyList<T>
 /// <param name="InterceptedAtUtc">UTC timestamp when the call was intercepted.</param>
 /// <param name="TraceId">Optional distributed <see cref="System.Diagnostics.Activity"/> TraceId active when the outbound call occurred.</param>
 /// <param name="WasBlocked">Whether the sandbox returned a blocking error response (403/502) rather than a virtualized 200 OK response.</param>
+/// <param name="CorrelationId">Optional probe correlation ID positively attributed from request headers or the probe's async flow; <see langword="null"/> when unattributed.</param>
 public sealed record SandboxOutboundHttpRequestRecord(
     string HttpMethod,
     Uri RequestUri,
     DateTimeOffset InterceptedAtUtc,
     string? TraceId = null,
-    bool WasBlocked = true);
+    bool WasBlocked = true,
+    string? CorrelationId = null);
 
 /// <summary>
 /// Collects all outbound <see cref="HttpClient"/> calls intercepted inside the security test sandbox.
@@ -124,14 +128,27 @@ public sealed class SandboxOutboundHttpSpy
     /// <param name="requestUri">Target URI.</param>
     /// <param name="traceId">Optional active trace identifier; falls back to <see cref="System.Diagnostics.Activity.Current"/>.</param>
     /// <param name="wasBlocked">Whether the outbound request was blocked with an error response (true) or virtualized with 200 OK (false).</param>
-    public void Record(string method, Uri requestUri, string? traceId = null, bool wasBlocked = true)
+    /// <param name="correlationId">Optional explicit probe correlation ID from request headers; falls back to the active probe's ambient flow only.</param>
+    public void Record(
+        string method,
+        Uri requestUri,
+        string? traceId = null,
+        bool wasBlocked = true,
+        string? correlationId = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(method);
         ArgumentNullException.ThrowIfNull(requestUri);
 
         string? resolvedTraceId = !string.IsNullOrWhiteSpace(traceId)
             ? traceId.Trim()
-            : System.Diagnostics.Activity.Current?.TraceId.ToString();
+            : (System.Diagnostics.Activity.Current is { TraceId: var tid } && tid != default
+                ? tid.ToString()
+                : SecurityProbeCorrelationContext.CurrentProbeTraceId);
+        string? resolvedCorrelationId = !string.IsNullOrWhiteSpace(correlationId)
+            ? correlationId.Trim()
+            : (!string.IsNullOrWhiteSpace(SecurityProbeCorrelationContext.CurrentProbeCorrelationId)
+                ? SecurityProbeCorrelationContext.CurrentProbeCorrelationId
+                : null);
 
         _uris.Add(requestUri);
         _requests.Add(new SandboxOutboundHttpRequestRecord(
@@ -139,7 +156,8 @@ public sealed class SandboxOutboundHttpSpy
             requestUri,
             DateTimeOffset.UtcNow,
             resolvedTraceId,
-            wasBlocked));
+            wasBlocked,
+            resolvedCorrelationId));
     }
 
     /// <summary>
@@ -179,7 +197,9 @@ public sealed class SandboxOutboundHttpInterceptingHandler : DelegatingHandler
         ArgumentNullException.ThrowIfNull(request);
 
         Uri uri = request.RequestUri ?? new Uri("http://unknown.sandbox.invalid/");
-        _spy.Record(request.Method.Method, uri);
+        string? reqCorrId = TryExtractHeader(request, "X-Correlation-Id")
+            ?? TryExtractHeader(request, "X-Request-Id");
+        _spy.Record(request.Method.Method, uri, correlationId: reqCorrId);
 
         string payload = JsonSerializer.Serialize(new
         {
@@ -196,6 +216,20 @@ public sealed class SandboxOutboundHttpInterceptingHandler : DelegatingHandler
         };
 
         return Task.FromResult(blockedResponse);
+    }
+
+    private static string? TryExtractHeader(HttpRequestMessage request, string name)
+    {
+        if (request.Headers.TryGetValues(name, out IEnumerable<string>? values))
+        {
+            string joined = string.Join(",", values).Trim();
+            if (!string.IsNullOrWhiteSpace(joined))
+            {
+                return joined;
+            }
+        }
+
+        return null;
     }
 }
 

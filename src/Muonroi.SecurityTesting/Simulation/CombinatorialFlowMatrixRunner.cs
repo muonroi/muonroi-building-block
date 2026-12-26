@@ -1015,14 +1015,6 @@ public sealed class CombinatorialFlowMatrixRunner(
         StepExecutionResult step,
         SimulationExecutionState state)
     {
-        _ = state;
-
-        // 1. Explicit non-empty TenantId/tenant_id predicate in SQL WHERE clause (local or peer).
-        if (step.LocalSqlHasTenantPredicate || step.PeerCalls.Any(static c => c.PeerSqlHasTenantPredicate))
-        {
-            return "SqlTenantPredicate";
-        }
-
         string? callerTenantId = !string.IsNullOrWhiteSpace(step.AppliedTenantHeader)
             ? step.AppliedTenantHeader.Trim()
             : (ExtractJwtClaimValue(step.AppliedAuthorizationHeader, "tenant_id")
@@ -1030,40 +1022,11 @@ public sealed class CombinatorialFlowMatrixRunner(
                 ?? ExtractJwtClaimValue(step.AppliedAuthorizationHeader, "tid"))?.Trim();
         string? callerUserId = state.GetCachedOrExtractCallerUserId(step.AppliedAuthorizationHeader)?.Trim();
 
-        bool hasDistinctNonEmptyTenant = !string.IsNullOrWhiteSpace(callerTenantId)
-            && !string.Equals(callerTenantId, callerUserId, StringComparison.OrdinalIgnoreCase);
-
-        // 2. Dynamic renamed-tenant-column filter in SQL WHERE clause (parameter value equals caller's non-empty tenant).
-        if (hasDistinctNonEmptyTenant && callerTenantId is not null)
-        {
-            bool whereBindsTenant = step.LocalSqlWhereParameterValues.Any(v => string.Equals(v, callerTenantId, StringComparison.OrdinalIgnoreCase))
-                || step.PeerCalls.Any(c => c.PeerSqlWhereParameterValues is { Count: > 0 } vals
-                    && vals.Any(v => string.Equals(v, callerTenantId, StringComparison.OrdinalIgnoreCase)));
-            if (whereBindsTenant)
-            {
-                return "SqlTenantPredicate";
-            }
-        }
-
-        // 3. Explicit non-empty TenantId/tenant_id column bound in SQL INSERT (local or peer).
-        if (step.LocalSqlHasTenantInsert || step.PeerCalls.Any(static c => c.PeerSqlHasTenantInsert))
-        {
-            return "SqlTenantInsert";
-        }
-
-        // 4. Dynamic renamed-tenant-column binding in SQL INSERT (parameter value equals caller's non-empty tenant).
-        if (hasDistinctNonEmptyTenant && callerTenantId is not null)
-        {
-            bool insertBindsTenant = step.LocalSqlInsertParameterValues.Any(v => string.Equals(v, callerTenantId, StringComparison.OrdinalIgnoreCase))
-                || step.PeerCalls.Any(c => c.PeerSqlInsertParameterValues is { Count: > 0 } vals
-                    && vals.Any(v => string.Equals(v, callerTenantId, StringComparison.OrdinalIgnoreCase)));
-            if (insertBindsTenant)
-            {
-                return "SqlTenantInsert";
-            }
-        }
-
-        return "None";
+        return SqlStatementProofOracle.EvaluateTenantScopeProof(
+            step.LocalSqlStatements,
+            step.PeerCalls,
+            callerTenantId,
+            callerUserId);
     }
 
     private static Task<string> EvaluateTenantScopeProofAsync(
@@ -13239,9 +13202,19 @@ public sealed class CombinatorialFlowMatrixRunner(
                 }
 
                 int outboundBefore = GetOutboundHttpCount(state.Context.HostContext);
-                int virtualHttpBefore = RuntimeFailureClassifier.GetVirtualizedOutboundHttpCount(state.Context.HostContext);
+                int outboundRequestCountBefore = RuntimeFailureClassifier.GetOutboundHttpRequestSnapshotCount(state.Context.HostContext);
                 long virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext);
                 List<ObservedSqlCommand> localSqlCommands = [];
+
+                using System.Diagnostics.Activity stepActivity = new System.Diagnostics.Activity("Muonroi.SecurityFlowStep")
+                    .SetIdFormat(System.Diagnostics.ActivityIdFormat.W3C)
+                    .Start();
+                string stepTraceId = stepActivity.TraceId.ToString();
+                if (!string.IsNullOrWhiteSpace(stepActivity.Id))
+                {
+                    request.Headers.Remove("traceparent");
+                    request.Headers.TryAddWithoutValidation("traceparent", stepActivity.Id);
+                }
 
                 try
                 {
@@ -13251,6 +13224,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     string? locationHeader;
                     int retryDelayMs = 0;
 
+                    using (SecurityProbeCorrelationContext.BeginScope(correlationId, stepTraceId))
                     using (state.SqlAuditListener.BeginCapture(out localSqlCommands, allowFallbackAcrossThreads: false))
                     {
                         using HttpResponseMessage response = await state.Context.Client
@@ -13316,11 +13290,17 @@ public sealed class CombinatorialFlowMatrixRunner(
                     }
 
                     bool triggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
-                    bool hitVirtualHttp = RuntimeFailureClassifier.GetVirtualizedOutboundHttpCount(state.Context.HostContext) > virtualHttpBefore;
-                    bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext) > virtualGrpcBefore;
-                    IReadOnlyList<Mesh.CapturedGrpcCallRecord> virtualGrpcCalls = hitVirtualGrpc
-                        ? RuntimeFailureClassifier.GetVirtualGrpcCallsSince(state.Context.HostContext, virtualGrpcBefore)
-                        : [];
+                    bool hitVirtualHttp = RuntimeFailureClassifier.HasVirtualizedOutboundHttpForProbe(
+                        state.Context.HostContext,
+                        outboundRequestCountBefore,
+                        correlationId,
+                        stepTraceId);
+                    IReadOnlyList<Mesh.CapturedGrpcCallRecord> virtualGrpcCalls = RuntimeFailureClassifier.GetVirtualGrpcCallsSince(
+                        state.Context.HostContext,
+                        virtualGrpcBefore,
+                        correlationId,
+                        stepTraceId);
+                    bool hitVirtualGrpc = virtualGrpcCalls.Count > 0;
 
                     IReadOnlyList<MeshHttpCallRecord> peerCalls = meshHost?.GetCallsByCorrelationId(correlationId) ?? [];
                     RecordObservedParentTenantFilterProofsFromSql(state, localSqlCommands);
@@ -13365,13 +13345,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                         EndpointId: endpoint.EndpointId,
                         LocalSqlReadTables: localSqlReadTables,
                         ReverifiedOn401: reverifiedOn401,
-                        LocalSqlHasTenantPredicate: localSqlSummary.HasTenantPredicate,
                         LocalSqlWriteTables: localSqlWriteTables,
                         LocalSqlReadCount: localSqlSummary.ReadCount,
                         LocalSqlWriteCount: localSqlSummary.WriteCount,
-                        LocalSqlHasTenantInsert: localSqlSummary.HasTenantInsert,
-                        LocalSqlWhereParameterValues: localSqlSummary.WhereParameterValues,
-                        LocalSqlInsertParameterValues: localSqlSummary.InsertParameterValues,
+                        LocalSqlStatements: localSqlSummary.Statements,
                         IsTransientRejection: isTransientFinal,
                         TransientRetryCount: attempt);
 
@@ -13476,11 +13453,17 @@ public sealed class CombinatorialFlowMatrixRunner(
                 catch (Exception ex)
                 {
                     bool triggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
-                    bool hitVirtualHttp = RuntimeFailureClassifier.GetVirtualizedOutboundHttpCount(state.Context.HostContext) > virtualHttpBefore;
-                    bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext) > virtualGrpcBefore;
-                    IReadOnlyList<Mesh.CapturedGrpcCallRecord> virtualGrpcCalls = hitVirtualGrpc
-                        ? RuntimeFailureClassifier.GetVirtualGrpcCallsSince(state.Context.HostContext, virtualGrpcBefore)
-                        : [];
+                    bool hitVirtualHttp = RuntimeFailureClassifier.HasVirtualizedOutboundHttpForProbe(
+                        state.Context.HostContext,
+                        outboundRequestCountBefore,
+                        correlationId,
+                        stepTraceId);
+                    IReadOnlyList<Mesh.CapturedGrpcCallRecord> virtualGrpcCalls = RuntimeFailureClassifier.GetVirtualGrpcCallsSince(
+                        state.Context.HostContext,
+                        virtualGrpcBefore,
+                        correlationId,
+                        stepTraceId);
+                    bool hitVirtualGrpc = virtualGrpcCalls.Count > 0;
                     IReadOnlyList<MeshHttpCallRecord> peerCalls = meshHost?.GetCallsByCorrelationId(correlationId) ?? [];
                     RecordObservedParentTenantFilterProofsFromSql(state, localSqlCommands);
                     RecordObservedUserOwnershipFilterProofsFromSql(state, localSqlCommands);
@@ -18432,8 +18415,11 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         if (writeTables.Count > 0)
         {
-            AddIds(step.LocalSqlInsertParameterValues);
-            AddIds(step.LocalSqlWhereParameterValues);
+            foreach (SqlStatementEvidenceRecord localStmt in step.LocalSqlStatements)
+            {
+                AddIds(localStmt.InsertParameterValues);
+                AddIds(localStmt.WhereParameterValues);
+            }
         }
 
         foreach (MeshHttpCallRecord call in step.PeerCalls)
@@ -23742,13 +23728,10 @@ public sealed class CombinatorialFlowMatrixRunner(
         string? EndpointId = null,
         IReadOnlyList<string>? LocalSqlReadTables = null,
         bool ReverifiedOn401 = false,
-        bool LocalSqlHasTenantPredicate = false,
         IReadOnlyList<string>? LocalSqlWriteTables = null,
         int LocalSqlReadCount = 0,
         int LocalSqlWriteCount = 0,
-        bool LocalSqlHasTenantInsert = false,
-        IReadOnlyList<string>? LocalSqlWhereParameterValues = null,
-        IReadOnlyList<string>? LocalSqlInsertParameterValues = null,
+        IReadOnlyList<SqlStatementEvidenceRecord>? LocalSqlStatements = null,
         bool IsTransientRejection = false,
         int TransientRetryCount = 0)
     {
@@ -23762,9 +23745,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         public IReadOnlyList<string> LocalSqlWriteTables { get; init; } = LocalSqlWriteTables ?? [];
 
-        public IReadOnlyList<string> LocalSqlWhereParameterValues { get; init; } = LocalSqlWhereParameterValues ?? [];
-
-        public IReadOnlyList<string> LocalSqlInsertParameterValues { get; init; } = LocalSqlInsertParameterValues ?? [];
+        public IReadOnlyList<SqlStatementEvidenceRecord> LocalSqlStatements { get; init; } = LocalSqlStatements ?? [];
 
         public bool IsSuccess => !SkippedUnsupported
             && StatusCode is >= 200 and <= 299

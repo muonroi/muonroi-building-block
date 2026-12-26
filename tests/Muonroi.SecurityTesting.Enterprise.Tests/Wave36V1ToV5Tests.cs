@@ -226,9 +226,9 @@ public sealed class Wave36V1ToV5Tests
 
         try
         {
-            await EnsureOrderSchemaAsync($"Data Source={tenantADbPath}");
-            await EnsureOrderSchemaAsync($"Data Source={tenantBDbPath}");
-            await EnsureOrderSchemaAsync($"Data Source={securityDbPath}");
+            await EnsureOrderSchemaAsync($"Data Source={tenantADbPath};Pooling=False");
+            await EnsureOrderSchemaAsync($"Data Source={tenantBDbPath};Pooling=False");
+            await EnsureOrderSchemaAsync($"Data Source={securityDbPath};Pooling=False");
 
             (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor dbInterceptor) =
                 CreateRunner(options: CreateDefaultOptions());
@@ -249,7 +249,7 @@ public sealed class Wave36V1ToV5Tests
                 async Task WriteAsync(string path, string no)
                 {
                     DbContextOptions<PerTenantOrderDbContext> o = new DbContextOptionsBuilder<PerTenantOrderDbContext>()
-                        .UseSqlite($"Data Source={path}")
+                        .UseSqlite($"Data Source={path};Pooling=False")
                         .AddInterceptors(dbInterceptor)
                         .Options;
                     await using PerTenantOrderDbContext db = new(o);
@@ -321,7 +321,6 @@ public sealed class Wave36V1ToV5Tests
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
             if (Directory.Exists(tempDir))
             {
                 Directory.Delete(tempDir, recursive: true);

@@ -3,6 +3,7 @@ using System.Data.Common;
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Muonroi.SecurityTesting.Internal;
 using Muonroi.SecurityTesting.Sandbox;
@@ -25,13 +26,13 @@ internal sealed record ObservedSqlCommand(
     bool HasTenantInsert = false,
     IReadOnlyList<string>? WhereParameterValues = null,
     IReadOnlyList<string>? InsertParameterValues = null,
-    int? RowsReadCount = null);
+    int? RowsReadCount = null,
+    SqlStatementEvidenceRecord? Statement = null);
 
 /// <summary>
 /// Aggregated SQL read/write telemetry computed from captured <see cref="ObservedSqlCommand"/> entries,
-/// separating <c>INSERT</c>, <c>UPDATE</c>, and <c>DELETE</c>/<c>MERGE</c> counts as well as entity IDs
-/// referenced specifically in mutating (<c>UPDATE</c>/<c>DELETE</c>/<c>MERGE</c>) vs <c>INSERT</c> statements
-/// and ordered substantive write events.
+/// separating <c>INSERT</c>, <c>UPDATE</c>, and <c>DELETE</c>/<c>MERGE</c> counts as well as per-statement
+/// <see cref="SqlStatementEvidenceRecord"/> entries for <see cref="SqlStatementProofOracle"/>.
 /// </summary>
 internal sealed record ScopedSqlCommandSummary(
     int ReadCount,
@@ -45,11 +46,7 @@ internal sealed record ScopedSqlCommandSummary(
     IReadOnlyList<string>? InsertReferencedIds,
     IReadOnlyList<PeerSqlWriteEventRecord>? WriteEvents = null,
     IReadOnlyList<string>? ReadTables = null,
-    bool HasTenantPredicate = false,
-    bool HasTenantInsert = false,
-    IReadOnlyList<string>? WhereParameterValues = null,
-    IReadOnlyList<string>? InsertParameterValues = null,
-    int? RowsReadCount = null);
+    IReadOnlyList<SqlStatementEvidenceRecord>? Statements = null);
 
 /// <summary>
 /// Thread-safe, AsyncLocal-scoped EF Core and ADO.NET (<c>SqlClientDiagnosticListener</c>)
@@ -61,12 +58,20 @@ internal sealed record ScopedSqlCommandSummary(
 internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>, IDisposable
 {
     private const string EfCoreListenerName = "Microsoft.EntityFrameworkCore";
-    private const string EfCoreCommandExecutingEvent = "Microsoft.EntityFrameworkCore.Database.Command.CommandExecuting";
-    private const string EfCoreCommandExecutedEvent = "Microsoft.EntityFrameworkCore.Database.Command.CommandExecuted";
-    private const string EfCoreDataReaderDisposingEvent = "Microsoft.EntityFrameworkCore.Database.Command.DataReaderDisposing";
+    private static readonly string EfCoreCommandExecutingEvent = RelationalEventId.CommandExecuting.Name ?? "Microsoft.EntityFrameworkCore.Database.Command.CommandExecuting";
+    private static readonly string EfCoreCommandExecutedEvent = RelationalEventId.CommandExecuted.Name ?? "Microsoft.EntityFrameworkCore.Database.Command.CommandExecuted";
+    private static readonly string EfCoreCommandErrorEvent = RelationalEventId.CommandError.Name ?? "Microsoft.EntityFrameworkCore.Database.Command.CommandError";
+    private static readonly string EfCoreDataReaderDisposingEvent = RelationalEventId.DataReaderDisposing.Name ?? "Microsoft.EntityFrameworkCore.Database.Command.DataReaderDisposing";
+    private static readonly string EfCoreSaveChangesStartingEvent = CoreEventId.SaveChangesStarting.Name ?? "Microsoft.EntityFrameworkCore.Update.SaveChangesStarting";
+    private static readonly string EfCoreSaveChangesCompletedEvent = CoreEventId.SaveChangesCompleted.Name ?? "Microsoft.EntityFrameworkCore.Update.SaveChangesCompleted";
+    private static readonly string EfCoreSaveChangesFailedEvent = CoreEventId.SaveChangesFailed.Name ?? "Microsoft.EntityFrameworkCore.Update.SaveChangesFailed";
     private const string SqlClientListenerName = "SqlClientDiagnosticListener";
     private const string MicrosoftSqlClientWriteCommandBeforeEvent = "Microsoft.Data.SqlClient.WriteCommandBefore";
     private const string SystemSqlClientWriteCommandBeforeEvent = "System.Data.SqlClient.WriteCommandBefore";
+    private const string MicrosoftSqlClientWriteCommandAfterEvent = "Microsoft.Data.SqlClient.WriteCommandAfter";
+    private const string SystemSqlClientWriteCommandAfterEvent = "System.Data.SqlClient.WriteCommandAfter";
+    private const string MicrosoftSqlClientWriteCommandErrorEvent = "Microsoft.Data.SqlClient.WriteCommandError";
+    private const string SystemSqlClientWriteCommandErrorEvent = "System.Data.SqlClient.WriteCommandError";
     private const int MaxReferencedIdsPerCommand = 16;
     private static readonly TimeSpan EfCoreDedupWindow = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan PendingEfRetentionWindow = TimeSpan.FromSeconds(5);
@@ -126,18 +131,86 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         @"\bJOIN\s+(?:[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\.)?[""`\[\]]?([A-Za-z0-9_\-]+)[""`\[\]]?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private static int s_activeCaptureCount;
     private static long s_globalWriteSequence;
 
     private readonly AsyncLocal<CaptureBufferState?> _activeBuffer = new();
     private readonly ConcurrentBag<IDisposable> _subscriptions = [];
     private readonly IDisposable _allListenersSubscription;
+    private readonly Func<DbCommand, DbContext?, bool>? _hostScopeFilter;
     private CaptureBufferState? _fallbackActiveBuffer;
     private int _disposed;
 
-    public ScopedEfSqlAuditListener()
+    public ScopedEfSqlAuditListener(Func<DbCommand, DbContext?, bool>? hostScopeFilter = null)
     {
+        _hostScopeFilter = hostScopeFilter;
         _allListenersSubscription = DiagnosticListener.AllListeners.Subscribe(this);
+    }
+
+    /// <summary>
+    /// Creates a host-scoped <see cref="ScopedEfSqlAuditListener"/> whose off-flow fallback capture
+    /// accepts only SQL executed on connections or <see cref="DbContext"/> types registered on
+    /// <paramref name="hostServices"/> (never SQL from other concurrent test hosts).
+    /// </summary>
+    internal static ScopedEfSqlAuditListener ForHost(IServiceProvider? hostServices)
+    {
+        if (hostServices is null)
+        {
+            return new ScopedEfSqlAuditListener();
+        }
+
+        HashSet<string> knownDbKeys = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<Type> knownDbContextTypes = [];
+        try
+        {
+            using IServiceScope scope = hostServices.CreateScope();
+            RegisteredHostServiceCatalog? catalog = hostServices.GetService<RegisteredHostServiceCatalog>();
+            if (catalog is { DbContextTypes.Count: > 0 })
+            {
+                foreach (Type ctxType in catalog.DbContextTypes)
+                {
+                    knownDbContextTypes.Add(ctxType);
+                    if (scope.ServiceProvider.GetService(ctxType) is DbContext db)
+                    {
+                        string? dbKey = ComputeConnectionDatabaseIsolationKey(db.Database.GetDbConnection());
+                        if (!string.IsNullOrWhiteSpace(dbKey))
+                        {
+                            knownDbKeys.Add(dbKey);
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[ScopedEfSqlAuditListener] Could not inspect host DbContext keys for host-scoped listener: {Message}",
+                ex.Message);
+        }
+
+        if (knownDbKeys.Count == 0 && knownDbContextTypes.Count == 0)
+        {
+            return new ScopedEfSqlAuditListener();
+        }
+
+        return new ScopedEfSqlAuditListener((cmd, ctx) =>
+        {
+            if (knownDbKeys.Count > 0)
+            {
+                string? key = ComputeConnectionDatabaseIsolationKey(cmd.Connection);
+                if (!string.IsNullOrWhiteSpace(key) && knownDbKeys.Contains(key))
+                {
+                    return true;
+                }
+            }
+
+            if (ctx is not null && knownDbContextTypes.Contains(ctx.GetType()))
+            {
+                return true;
+            }
+
+            return false;
+        });
     }
 
     public IDisposable BeginCapture(out List<ObservedSqlCommand> buffer, bool allowFallbackAcrossThreads = false)
@@ -145,12 +218,14 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         buffer = [];
         CaptureBufferState? previous = _activeBuffer.Value;
         CaptureBufferState? previousFallback = Volatile.Read(ref _fallbackActiveBuffer);
-        CaptureBufferState next = new(buffer);
+        string? captureTraceId = Activity.Current is { TraceId: var tid } && tid != default
+            ? tid.ToString()
+            : null;
+        CaptureBufferState next = new(buffer, captureTraceId);
         _activeBuffer.Value = next;
         if (allowFallbackAcrossThreads)
         {
             Volatile.Write(ref _fallbackActiveBuffer, next);
-            Interlocked.Increment(ref s_activeCaptureCount);
         }
 
         return new CaptureScope(this, previous, previousFallback, next, allowFallbackAcrossThreads);
@@ -168,13 +243,17 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
 
     public void OnNext(KeyValuePair<string, object?> value)
     {
-        CaptureBufferState? state = _activeBuffer.Value
-            ?? (Volatile.Read(ref s_activeCaptureCount) == 1 ? Volatile.Read(ref _fallbackActiveBuffer) : null);
+        CaptureBufferState? ambientState = _activeBuffer.Value;
+        bool isOffFlowFallback = ambientState is null;
+        CaptureBufferState? state = ambientState ?? Volatile.Read(ref _fallbackActiveBuffer);
         if (state is null || value.Value is null)
         {
             return;
         }
 
+        // Aspect 1 Point 4: Never blindly capture arbitrary process-wide SQL when off-flow.
+        // Post-execution lifecycle events self-filter to commands/contexts already tracked by 'state'.
+        // Pre-execution events require either a matching W3C Activity TraceId or an explicit hostScopeFilter.
         if (string.Equals(value.Key, EfCoreCommandExecutedEvent, StringComparison.Ordinal))
         {
             TryHandleEfCoreCommandExecuted(state, value.Value);
@@ -184,6 +263,44 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         if (string.Equals(value.Key, EfCoreDataReaderDisposingEvent, StringComparison.Ordinal))
         {
             TryHandleEfCoreDataReaderDisposing(state, value.Value);
+            return;
+        }
+
+        if (string.Equals(value.Key, EfCoreCommandErrorEvent, StringComparison.Ordinal))
+        {
+            TryHandleEfCoreCommandError(state, value.Value);
+            return;
+        }
+
+        if (string.Equals(value.Key, EfCoreSaveChangesStartingEvent, StringComparison.Ordinal))
+        {
+            TryHandleEfCoreSaveChangesStarting(state, value.Value);
+            return;
+        }
+
+        if (string.Equals(value.Key, EfCoreSaveChangesCompletedEvent, StringComparison.Ordinal))
+        {
+            TryHandleEfCoreSaveChangesCompleted(state, value.Value);
+            return;
+        }
+
+        if (string.Equals(value.Key, EfCoreSaveChangesFailedEvent, StringComparison.Ordinal))
+        {
+            TryHandleEfCoreSaveChangesFailed(state, value.Value);
+            return;
+        }
+
+        if (string.Equals(value.Key, MicrosoftSqlClientWriteCommandAfterEvent, StringComparison.Ordinal)
+            || string.Equals(value.Key, SystemSqlClientWriteCommandAfterEvent, StringComparison.Ordinal))
+        {
+            TryHandleSqlClientCommandAfter(state, value.Value);
+            return;
+        }
+
+        if (string.Equals(value.Key, MicrosoftSqlClientWriteCommandErrorEvent, StringComparison.Ordinal)
+            || string.Equals(value.Key, SystemSqlClientWriteCommandErrorEvent, StringComparison.Ordinal))
+        {
+            TryHandleSqlClientCommandError(state, value.Value);
             return;
         }
 
@@ -197,10 +314,22 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             return;
         }
 
-        PropertyInfo? commandProp = value.Value.GetType().GetProperty("Command", BindingFlags.Public | BindingFlags.Instance);
-        if (commandProp?.GetValue(value.Value) is not DbCommand dbCommand)
+        DbCommand? dbCommand = value.Value is CommandEventData efCmdData
+            ? efCmdData.Command
+            : value.Value.GetType().GetProperty("Command", BindingFlags.Public | BindingFlags.Instance)?.GetValue(value.Value) as DbCommand;
+        if (dbCommand is null)
         {
             return;
+        }
+
+        DbContext? efContext = value.Value is CommandEventData ctxEv ? ctxEv.Context : null;
+        bool isProbeAttributed = !isOffFlowFallback;
+        if (isOffFlowFallback)
+        {
+            if (!TryClassifyOffFlowCommand(state, dbCommand, efContext, out isProbeAttributed))
+            {
+                return;
+            }
         }
 
         string sql = dbCommand.CommandText ?? string.Empty;
@@ -209,29 +338,32 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             return;
         }
 
-        IReadOnlyList<(string Operation, string TableName)> classified = ClassifySqlCommands(sql);
-        if (classified.Count == 0)
+        IReadOnlyList<SqlStatementSqlParser.ParsedBatchStatement> parsedStatements =
+            SqlStatementSqlParser.ParseBatchStatements(sql);
+        if (parsedStatements.Count == 0)
         {
             return;
         }
 
-        bool hasTenantPredicate = HasTenantFilterInWhere(sql, dbCommand);
-        IReadOnlyList<string>? allReferencedIdValues = ExtractReferencedIdValues(dbCommand, sql);
-        IReadOnlyList<string>? allWhereParamValues = ExtractWhereParameterValues(dbCommand, sql);
-        string[]? batchSegments = classified.Count > 1
-            ? sql.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            : null;
+        Guid efCommandId = value.Value is CommandEventData cmdEv ? cmdEv.CommandId : Guid.Empty;
+        Guid sqlClientOpId = isSqlClientEvent
+            && value.Value.GetType().GetProperty("OperationId", BindingFlags.Public | BindingFlags.Instance)?.GetValue(value.Value) is Guid opId
+                ? opId
+                : Guid.Empty;
+        string? dbIsolationKey = ComputeConnectionDatabaseIsolationKey(dbCommand.Connection);
         DateTimeOffset observedAtUtc = DateTimeOffset.UtcNow;
 
         lock (state.Commands)
         {
-            // QA wave15 C2: a batched DbCommand (EF SaveChanges batch, raw
-            // multi-statement SQL) records one ObservedSqlCommand per
-            // mutated table, so "INSERT INTO SystemLogs...; UPDATE Orders..."
-            // can never hide the substantive write behind the passive one.
-            for (int idx = 0; idx < classified.Count; idx++)
+            List<int> trackedIndices = [];
+            List<SqlStatementSqlParser.ParsedBatchStatement> trackedParsed = [];
+
+            for (int idx = 0; idx < parsedStatements.Count; idx++)
             {
-                (string operation, string tableName) = classified[idx];
+                SqlStatementSqlParser.ParsedBatchStatement parsed = parsedStatements[idx];
+                string operation = parsed.Operation;
+                string tableName = parsed.TableName;
+
                 if (isEfCoreEvent)
                 {
                     state.RecordEfCoreCommand(dbCommand, operation, tableName, sql, observedAtUtc);
@@ -242,85 +374,180 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
                     continue;
                 }
 
-                IReadOnlyList<string>? cmdReferencedIds = allReferencedIdValues;
-                string effectiveSegmentSql = sql;
-                if (batchSegments is { Length: > 1 })
-                {
-                    string? matchedSegment = FindMatchingBatchSegment(batchSegments, operation, tableName);
-                    if (!string.IsNullOrWhiteSpace(matchedSegment))
-                    {
-                        effectiveSegmentSql = matchedSegment;
-                        cmdReferencedIds = ExtractReferencedIdValuesForSegment(dbCommand, matchedSegment);
-                    }
-                }
-
-                bool segHasTenantPredicate = batchSegments is { Length: > 1 }
-                    ? HasTenantFilterInWhere(effectiveSegmentSql, dbCommand)
-                    : hasTenantPredicate;
-                IReadOnlyList<string>? segWhereParamValues = batchSegments is { Length: > 1 }
-                    ? ExtractWhereParameterValues(dbCommand, effectiveSegmentSql)
-                    : allWhereParamValues;
-                bool segHasTenantInsert = IsInsertOperation(operation)
-                    && HasTenantColumnInInsert(effectiveSegmentSql, dbCommand);
-                IReadOnlyList<string>? segInsertParamValues = IsInsertOperation(operation)
-                    ? ExtractInsertParameterValues(dbCommand, effectiveSegmentSql)
-                    : null;
+                SqlStatementEvidenceRecord stmtRecord = SqlStatementSqlParser.BuildStatementRecord(
+                    parsed,
+                    dbCommand,
+                    observedAtUtc,
+                    databaseIsolationKey: dbIsolationKey,
+                    rowsReturned: null,
+                    rowsAffected: null,
+                    filterParamsByStatement: parsedStatements.Count > 1,
+                    isProbeAttributed: isProbeAttributed);
 
                 long writeSequence = IsWriteOperation(operation)
                     ? Interlocked.Increment(ref s_globalWriteSequence)
                     : 0;
-                IReadOnlyList<string>? updatedColumns = IsUpdateOperation(operation)
-                    ? ExtractUpdatedColumns(effectiveSegmentSql)
-                    : null;
 
                 int addedIndex = state.Commands.Count;
                 state.Commands.Add(new ObservedSqlCommand(
                     operation,
                     tableName,
-                    sql,
-                    segHasTenantPredicate,
+                    parsed.StatementSql,
+                    stmtRecord.HasTenantPredicate,
                     observedAtUtc,
-                    cmdReferencedIds,
+                    stmtRecord.ReferencedIds.Count > 0 ? stmtRecord.ReferencedIds : null,
                     writeSequence,
-                    updatedColumns,
-                    segHasTenantInsert,
-                    segWhereParamValues,
-                    segInsertParamValues));
+                    stmtRecord.MutatedColumns,
+                    stmtRecord.HasTenantInsert,
+                    stmtRecord.WhereParameterValues,
+                    stmtRecord.InsertParameterValues,
+                    RowsReadCount: null,
+                    Statement: stmtRecord));
 
-                if (isEfCoreEvent && string.Equals(operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+                trackedIndices.Add(addedIndex);
+                trackedParsed.Add(parsed);
+            }
+
+            if (trackedIndices.Count > 0)
+            {
+                if (isEfCoreEvent)
                 {
-                    state.TrackEfCoreSelectCommandIndex(dbCommand, addedIndex);
+                    state.TrackEfCoreCommand(efCommandId, dbCommand, efContext, trackedIndices, trackedParsed);
+                }
+                else if (isSqlClientEvent)
+                {
+                    state.TrackSqlClientCommand(sqlClientOpId, dbCommand, trackedIndices, trackedParsed);
                 }
             }
         }
+    }
+
+    private static string? ComputeConnectionDatabaseIsolationKey(DbConnection? connection)
+    {
+        if (connection is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            string dataSource = connection.DataSource ?? string.Empty;
+            string database = connection.Database ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(dataSource))
+            {
+                return $"{dataSource}|{database}";
+            }
+
+            return !string.IsNullOrWhiteSpace(database) ? $"|{database}" : null;
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[ScopedEfSqlAuditListener] Could not read connection database isolation key: {Message}",
+                ex.Message);
+            return null;
+        }
+    }
+
+    private bool TryClassifyOffFlowCommand(
+        CaptureBufferState state,
+        DbCommand dbCommand,
+        DbContext? efContext,
+        out bool isProbeAttributed)
+    {
+        isProbeAttributed = false;
+        if (!string.IsNullOrWhiteSpace(state.CaptureTraceId))
+        {
+            string? currentTraceId = Activity.Current is { TraceId: var tid } && tid != default
+                ? tid.ToString()
+                : null;
+            if (!string.IsNullOrWhiteSpace(currentTraceId)
+                && string.Equals(currentTraceId, state.CaptureTraceId, StringComparison.OrdinalIgnoreCase))
+            {
+                isProbeAttributed = true;
+                return true;
+            }
+        }
+
+        // Host filter decides what is recorded for observability, NEVER probe proof (IsProbeAttributed = false).
+        if (_hostScopeFilter is not null)
+        {
+            try
+            {
+                return _hostScopeFilter(dbCommand, efContext);
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[ScopedEfSqlAuditListener] Host scope filter threw while checking off-flow SQL command: {Message}",
+                    ex.Message);
+                return false;
+            }
+        }
+
+        return false;
     }
 
     private static void TryHandleEfCoreCommandExecuted(CaptureBufferState state, object eventPayload)
     {
         try
         {
-            Type payloadType = eventPayload.GetType();
-            PropertyInfo? cmdProp = payloadType.GetProperty("Command", BindingFlags.Public | BindingFlags.Instance);
-            PropertyInfo? resultProp = payloadType.GetProperty("Result", BindingFlags.Public | BindingFlags.Instance);
-            if (cmdProp?.GetValue(eventPayload) is not DbCommand dbCommand
-                || resultProp?.GetValue(eventPayload) is not DbDataReader dataReader)
+            DbCommand? dbCommand;
+            Guid commandId;
+            object? result;
+            if (eventPayload is CommandExecutedEventData executed)
+            {
+                dbCommand = executed.Command;
+                commandId = executed.CommandId;
+                result = executed.Result;
+            }
+            else
+            {
+                Type payloadType = eventPayload.GetType();
+                dbCommand = payloadType.GetProperty("Command", BindingFlags.Public | BindingFlags.Instance)?.GetValue(eventPayload) as DbCommand;
+                commandId = payloadType.GetProperty("CommandId", BindingFlags.Public | BindingFlags.Instance)?.GetValue(eventPayload) is Guid id ? id : Guid.Empty;
+                result = payloadType.GetProperty("Result", BindingFlags.Public | BindingFlags.Instance)?.GetValue(eventPayload);
+            }
+
+            if (dbCommand is null)
             {
                 return;
             }
 
-            // At CommandExecuted (immediately after ExecuteReader, before Read/Dispose), DbDataReader.HasRows
-            // accurately reflects whether >= 1 row was returned across SQLite, SqlServer, and Npgsql.
-            int initialRowsRead = dataReader.HasRows ? 1 : 0;
             lock (state.Commands)
             {
-                state.SetEfCoreSelectHasRows(dbCommand, dataReader.HasRows, initialRowsRead);
+                if (result is int nonQueryRows)
+                {
+                    state.ApplyEfCoreNonQueryResult(commandId, dbCommand, nonQueryRows);
+                }
+                else if (result is DbDataReader dataReader)
+                {
+                    // Read-only metadata inspection only — NEVER wrap or advance DbDataReader (safe for NpgsqlModificationCommandBatch).
+                    bool hasRows = dataReader.HasRows;
+                    int recordsAffected = -1;
+                    try
+                    {
+                        recordsAffected = dataReader.RecordsAffected;
+                    }
+                    catch (Exception ex)
+                    {
+                        NullLogger.Instance.LogDebug(
+                            ex,
+                            "[ScopedEfSqlAuditListener] Could not read DbDataReader.RecordsAffected at CommandExecuted: {Message}",
+                            ex.Message);
+                    }
+
+                    state.ApplyEfCoreReaderExecuted(commandId, dbCommand, hasRows, recordsAffected);
+                }
             }
         }
         catch (Exception ex)
         {
             NullLogger.Instance.LogDebug(
                 ex,
-                "[ScopedEfSqlAuditListener] Could not inspect CommandExecuted DbDataReader.HasRows: {Message}",
+                "[ScopedEfSqlAuditListener] Could not inspect CommandExecuted payload: {Message}",
                 ex.Message);
         }
     }
@@ -329,18 +556,55 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
     {
         try
         {
-            Type payloadType = eventPayload.GetType();
-            PropertyInfo? cmdProp = payloadType.GetProperty("Command", BindingFlags.Public | BindingFlags.Instance);
-            PropertyInfo? readCountProp = payloadType.GetProperty("ReadCount", BindingFlags.Public | BindingFlags.Instance);
-            if (cmdProp?.GetValue(eventPayload) is not DbCommand dbCommand
-                || readCountProp?.GetValue(eventPayload) is not int readCount)
+            DbCommand? dbCommand;
+            Guid commandId;
+            int readCount;
+            DbDataReader? reader = null;
+            if (eventPayload is DataReaderDisposingEventData disposing)
+            {
+                dbCommand = disposing.Command;
+                commandId = disposing.CommandId;
+                readCount = disposing.ReadCount;
+                reader = disposing.DataReader;
+            }
+            else
+            {
+                Type payloadType = eventPayload.GetType();
+                dbCommand = payloadType.GetProperty("Command", BindingFlags.Public | BindingFlags.Instance)?.GetValue(eventPayload) as DbCommand;
+                commandId = payloadType.GetProperty("CommandId", BindingFlags.Public | BindingFlags.Instance)?.GetValue(eventPayload) is Guid id ? id : Guid.Empty;
+                if (payloadType.GetProperty("ReadCount", BindingFlags.Public | BindingFlags.Instance)?.GetValue(eventPayload) is not int rc)
+                {
+                    return;
+                }
+
+                readCount = rc;
+                reader = payloadType.GetProperty("DataReader", BindingFlags.Public | BindingFlags.Instance)?.GetValue(eventPayload) as DbDataReader;
+            }
+
+            if (dbCommand is null)
             {
                 return;
             }
 
+            int recordsAffected = -1;
+            if (reader is not null)
+            {
+                try
+                {
+                    recordsAffected = reader.RecordsAffected;
+                }
+                catch (Exception ex)
+                {
+                    NullLogger.Instance.LogDebug(
+                        ex,
+                        "[ScopedEfSqlAuditListener] Could not read DbDataReader.RecordsAffected at DataReaderDisposing: {Message}",
+                        ex.Message);
+                }
+            }
+
             lock (state.Commands)
             {
-                state.ApplyEfCoreSelectRowsRead(dbCommand, readCount);
+                state.ApplyEfCoreDataReaderDisposing(commandId, dbCommand, readCount, recordsAffected);
             }
         }
         catch (Exception ex)
@@ -348,6 +612,171 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             NullLogger.Instance.LogDebug(
                 ex,
                 "[ScopedEfSqlAuditListener] Could not read DataReaderDisposing ReadCount: {Message}",
+                ex.Message);
+        }
+    }
+
+    private static void TryHandleEfCoreCommandError(CaptureBufferState state, object eventPayload)
+    {
+        try
+        {
+            DbCommand? dbCommand;
+            Guid commandId;
+            if (eventPayload is CommandErrorEventData errorData)
+            {
+                dbCommand = errorData.Command;
+                commandId = errorData.CommandId;
+            }
+            else
+            {
+                Type payloadType = eventPayload.GetType();
+                dbCommand = payloadType.GetProperty("Command", BindingFlags.Public | BindingFlags.Instance)?.GetValue(eventPayload) as DbCommand;
+                commandId = payloadType.GetProperty("CommandId", BindingFlags.Public | BindingFlags.Instance)?.GetValue(eventPayload) is Guid id ? id : Guid.Empty;
+            }
+
+            if (dbCommand is null)
+            {
+                return;
+            }
+
+            lock (state.Commands)
+            {
+                state.ApplyEfCoreCommandError(commandId, dbCommand);
+            }
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[ScopedEfSqlAuditListener] Could not inspect CommandError payload: {Message}",
+                ex.Message);
+        }
+    }
+
+    private static void TryHandleEfCoreSaveChangesStarting(CaptureBufferState state, object eventPayload)
+    {
+        if (eventPayload is not DbContextEventData ctxData || ctxData.Context is null)
+        {
+            return;
+        }
+
+        try
+        {
+            Dictionary<(string Table, string Op), int> trackedCounts = [];
+            foreach (Microsoft.EntityFrameworkCore.ChangeTracking.EntityEntry entry in ctxData.Context.ChangeTracker.Entries())
+            {
+                string? op = entry.State switch
+                {
+                    EntityState.Added => "INSERT",
+                    EntityState.Modified => "UPDATE",
+                    EntityState.Deleted => "DELETE",
+                    _ => null
+                };
+                if (op is null)
+                {
+                    continue;
+                }
+
+                string? rawTable = entry.Metadata.GetTableName();
+                string table = SqlStatementSqlParser.NormalizeTableName(rawTable);
+                if (string.IsNullOrWhiteSpace(table))
+                {
+                    continue;
+                }
+
+                (string, string) key = (table.ToUpperInvariant(), op);
+                trackedCounts[key] = trackedCounts.TryGetValue(key, out int existing) ? existing + 1 : 1;
+            }
+
+            lock (state.Commands)
+            {
+                state.RecordSaveChangesStarting(ctxData.Context, trackedCounts);
+            }
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[ScopedEfSqlAuditListener] Could not inspect SaveChangesStarting ChangeTracker: {Message}",
+                ex.Message);
+        }
+    }
+
+    private static void TryHandleEfCoreSaveChangesCompleted(CaptureBufferState state, object eventPayload)
+    {
+        if (eventPayload is not SaveChangesCompletedEventData completed || completed.Context is null)
+        {
+            return;
+        }
+
+        lock (state.Commands)
+        {
+            state.ApplySaveChangesCompleted(completed.Context, completed.EntitiesSavedCount);
+        }
+    }
+
+    private static void TryHandleEfCoreSaveChangesFailed(CaptureBufferState state, object eventPayload)
+    {
+        if (eventPayload is not DbContextEventData failed || failed.Context is null)
+        {
+            return;
+        }
+
+        lock (state.Commands)
+        {
+            state.ApplySaveChangesFailed(failed.Context);
+        }
+    }
+
+    private static void TryHandleSqlClientCommandAfter(CaptureBufferState state, object eventPayload)
+    {
+        try
+        {
+            Type payloadType = eventPayload.GetType();
+            DbCommand? cmd = payloadType.GetProperty("Command", BindingFlags.Public | BindingFlags.Instance)?.GetValue(eventPayload) as DbCommand;
+            Guid opId = payloadType.GetProperty("OperationId", BindingFlags.Public | BindingFlags.Instance)?.GetValue(eventPayload) is Guid parsedId
+                ? parsedId
+                : Guid.Empty;
+            int? rowsAffected = (payloadType.GetProperty("RowsAffected", BindingFlags.Public | BindingFlags.Instance)
+                ?? payloadType.GetProperty("RecordsAffected", BindingFlags.Public | BindingFlags.Instance))
+                ?.GetValue(eventPayload) is int affected
+                    ? affected
+                    : null;
+
+            lock (state.Commands)
+            {
+                state.ApplySqlClientCommandAfter(opId, cmd, rowsAffected);
+            }
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[ScopedEfSqlAuditListener] Could not inspect SqlClient WriteCommandAfter payload: {Message}",
+                ex.Message);
+        }
+    }
+
+    private static void TryHandleSqlClientCommandError(CaptureBufferState state, object eventPayload)
+    {
+        try
+        {
+            Type payloadType = eventPayload.GetType();
+            DbCommand? cmd = payloadType.GetProperty("Command", BindingFlags.Public | BindingFlags.Instance)?.GetValue(eventPayload) as DbCommand;
+            Guid opId = payloadType.GetProperty("OperationId", BindingFlags.Public | BindingFlags.Instance)?.GetValue(eventPayload) is Guid parsedId
+                ? parsedId
+                : Guid.Empty;
+
+            lock (state.Commands)
+            {
+                state.ApplySqlClientCommandError(opId, cmd);
+            }
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[ScopedEfSqlAuditListener] Could not inspect SqlClient WriteCommandError payload: {Message}",
                 ex.Message);
         }
     }
@@ -412,17 +841,10 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             ?? (static t => IsTelemetryOrInfrastructureTable(t ?? string.Empty));
 
         int readCount = 0;
-        int? totalRowsRead = null;
         int writeCount = 0;
         int insertCount = 0;
         int updateCount = 0;
         int deleteCount = 0;
-        bool hasTenantPredicate = false;
-        bool hasTenantInsert = false;
-        List<string> whereParameterValues = [];
-        HashSet<string> seenWhereParamValues = new(StringComparer.OrdinalIgnoreCase);
-        List<string> insertParameterValues = [];
-        HashSet<string> seenInsertParamValues = new(StringComparer.OrdinalIgnoreCase);
         List<string> readTables = [];
         HashSet<string> seenReadTables = new(StringComparer.OrdinalIgnoreCase);
         List<string> writeTables = [];
@@ -434,46 +856,16 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         List<string> insertReferencedIds = [];
         HashSet<string> seenInsertReferencedIds = new(StringComparer.OrdinalIgnoreCase);
         List<PeerSqlWriteEventRecord> writeEvents = [];
+        List<SqlStatementEvidenceRecord> statements = [];
 
         foreach (ObservedSqlCommand cmd in commands)
         {
+            if (cmd.Statement is not null)
+            {
+                statements.Add(cmd.Statement);
+            }
+
             bool isPassive = passiveCheck(cmd.TableName);
-            if (!isPassive && cmd.HasTenantPredicate)
-            {
-                hasTenantPredicate = true;
-            }
-
-            if (!isPassive && cmd.HasTenantInsert)
-            {
-                hasTenantInsert = true;
-            }
-
-            if (!isPassive && cmd.WhereParameterValues is { Count: > 0 })
-            {
-                foreach (string val in cmd.WhereParameterValues)
-                {
-                    if (whereParameterValues.Count < maxReferencedIds
-                        && !string.IsNullOrWhiteSpace(val)
-                        && seenWhereParamValues.Add(val))
-                    {
-                        whereParameterValues.Add(val);
-                    }
-                }
-            }
-
-            if (!isPassive && cmd.InsertParameterValues is { Count: > 0 })
-            {
-                foreach (string val in cmd.InsertParameterValues)
-                {
-                    if (insertParameterValues.Count < maxReferencedIds
-                        && !string.IsNullOrWhiteSpace(val)
-                        && seenInsertParamValues.Add(val))
-                    {
-                        insertParameterValues.Add(val);
-                    }
-                }
-            }
-
             bool isSelect = string.Equals(cmd.Operation, "SELECT", StringComparison.OrdinalIgnoreCase);
             bool isWrite = IsWriteOperation(cmd.Operation);
             bool isInsert = IsInsertOperation(cmd.Operation);
@@ -483,10 +875,6 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             if (isSelect)
             {
                 readCount++;
-                if (!isPassive && cmd.RowsReadCount.HasValue)
-                {
-                    totalRowsRead = (totalRowsRead ?? 0) + cmd.RowsReadCount.Value;
-                }
 
                 if (!isPassive && !string.IsNullOrWhiteSpace(cmd.TableName) && seenReadTables.Add(cmd.TableName))
                 {
@@ -595,11 +983,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             InsertReferencedIds: insertReferencedIds.Count > 0 ? insertReferencedIds : Array.Empty<string>(),
             WriteEvents: writeEvents.Count > 0 ? writeEvents : null,
             ReadTables: sortedReadTables,
-            HasTenantPredicate: hasTenantPredicate,
-            HasTenantInsert: hasTenantInsert,
-            WhereParameterValues: whereParameterValues.Count > 0 ? whereParameterValues : null,
-            InsertParameterValues: insertParameterValues.Count > 0 ? insertParameterValues : null,
-            RowsReadCount: totalRowsRead);
+            Statements: statements.Count > 0 ? statements : null);
     }
 
     private static IEnumerable<string> ExtractReadTablesFromSelectSql(string sql)
@@ -1519,62 +1903,472 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         };
     }
 
-    private sealed class CaptureBufferState(List<ObservedSqlCommand> commands)
+    private sealed class CaptureBufferState(List<ObservedSqlCommand> commands, string? captureTraceId = null)
     {
         private readonly List<PendingEfCoreCommand> _pendingEfCommands = [];
-        private readonly List<(WeakReference<DbCommand> CommandRef, int CommandIndex, bool? HasRows)> _efSelectCommandIndices = [];
+        private readonly List<TrackedEfCommandEntry> _efCommandTrackers = [];
+        private readonly List<TrackedSqlClientEntry> _sqlClientTrackers = [];
+        private readonly List<PendingSaveChangesEntry> _pendingSaveChanges = [];
 
         public List<ObservedSqlCommand> Commands { get; } = commands;
 
-        public void TrackEfCoreSelectCommandIndex(DbCommand dbCommand, int commandIndex)
+        public string? CaptureTraceId { get; } = captureTraceId;
+
+        public void TrackEfCoreCommand(
+            Guid commandId,
+            DbCommand dbCommand,
+            DbContext? dbContext,
+            List<int> commandIndices,
+            List<SqlStatementSqlParser.ParsedBatchStatement> parsedStatements)
         {
-            _efSelectCommandIndices.Add((new WeakReference<DbCommand>(dbCommand), commandIndex, null));
+            _efCommandTrackers.Add(new TrackedEfCommandEntry(
+                commandId,
+                new WeakReference<DbCommand>(dbCommand),
+                dbContext is not null ? new WeakReference<DbContext>(dbContext) : null,
+                commandIndices,
+                parsedStatements));
         }
 
-        public void SetEfCoreSelectHasRows(DbCommand dbCommand, bool hasRows, int initialRowsRead)
+        public void TrackSqlClientCommand(
+            Guid operationId,
+            DbCommand dbCommand,
+            List<int> commandIndices,
+            List<SqlStatementSqlParser.ParsedBatchStatement> parsedStatements)
         {
-            for (int i = _efSelectCommandIndices.Count - 1; i >= 0; i--)
-            {
-                if (_efSelectCommandIndices[i].CommandRef.TryGetTarget(out DbCommand? candidate)
-                    && ReferenceEquals(candidate, dbCommand))
-                {
-                    int idx = _efSelectCommandIndices[i].CommandIndex;
-                    _efSelectCommandIndices[i] = (_efSelectCommandIndices[i].CommandRef, idx, hasRows);
-                    if (idx >= 0 && idx < Commands.Count)
-                    {
-                        Commands[idx] = Commands[idx] with { RowsReadCount = initialRowsRead };
-                    }
+            _sqlClientTrackers.Add(new TrackedSqlClientEntry(
+                operationId,
+                new WeakReference<DbCommand>(dbCommand),
+                commandIndices,
+                parsedStatements));
+        }
 
-                    return;
+        public void ApplyEfCoreNonQueryResult(Guid commandId, DbCommand dbCommand, int nonQueryRows)
+        {
+            TrackedEfCommandEntry? entry = FindTrackedEfCommand(commandId, dbCommand);
+            if (entry is null)
+            {
+                return;
+            }
+
+            List<int> dmlIndices = GetDmlIndices(entry);
+            if (dmlIndices.Count == 1)
+            {
+                SetStatementRowsAffected(dmlIndices[0], nonQueryRows);
+            }
+            else if (dmlIndices.Count > 1 && nonQueryRows == 0)
+            {
+                foreach (int idx in dmlIndices)
+                {
+                    SetStatementRowsAffected(idx, 0);
+                }
+            }
+
+            // Multi-DML batch with nonQueryRows > 0 remains RowsAffected = null unless SaveChangesCompleted resolves it.
+            if (dmlIndices.Count <= 1)
+            {
+                _efCommandTrackers.Remove(entry);
+            }
+        }
+
+        public void ApplyEfCoreReaderExecuted(Guid commandId, DbCommand dbCommand, bool hasRows, int recordsAffected)
+        {
+            TrackedEfCommandEntry? entry = FindTrackedEfCommand(commandId, dbCommand);
+            if (entry is null)
+            {
+                return;
+            }
+
+            entry.HasRows = hasRows;
+            if (recordsAffected >= 0)
+            {
+                entry.ReaderRecordsAffected = recordsAffected;
+            }
+
+            if (entry.CommandIndices.Count == 1)
+            {
+                int idx = entry.CommandIndices[0];
+                SqlStatementSqlParser.ParsedBatchStatement parsed = entry.ParsedStatements[0];
+                if (string.Equals(parsed.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!parsed.IsScalarAggregateQuery)
+                    {
+                        SetStatementRowsReturned(idx, hasRows ? 1 : 0);
+                    }
+                }
+                else if (SqlStatementSqlParser.IsWriteOperation(parsed.Operation))
+                {
+                    if (recordsAffected >= 0)
+                    {
+                        SetStatementRowsAffected(idx, recordsAffected);
+                    }
+                    else if (parsed.HasReturningOrOutput && !parsed.HasRowCountEpilogue)
+                    {
+                        SetStatementRowsAffected(idx, hasRows ? 1 : 0);
+                    }
+                }
+            }
+            else if (recordsAffected == 0)
+            {
+                foreach (int idx in GetDmlIndices(entry))
+                {
+                    SetStatementRowsAffected(idx, 0);
                 }
             }
         }
 
-        public void ApplyEfCoreSelectRowsRead(DbCommand dbCommand, int readCount)
+        public void ApplyEfCoreDataReaderDisposing(Guid commandId, DbCommand dbCommand, int readCount, int recordsAffected)
         {
-            for (int i = _efSelectCommandIndices.Count - 1; i >= 0; i--)
+            TrackedEfCommandEntry? entry = FindTrackedEfCommand(commandId, dbCommand);
+            if (entry is null)
             {
-                if (_efSelectCommandIndices[i].CommandRef.TryGetTarget(out DbCommand? candidate)
-                    && ReferenceEquals(candidate, dbCommand))
+                return;
+            }
+
+            if (recordsAffected >= 0)
+            {
+                entry.ReaderRecordsAffected = recordsAffected;
+            }
+
+            if (entry.CommandIndices.Count == 1)
+            {
+                int idx = entry.CommandIndices[0];
+                SqlStatementSqlParser.ParsedBatchStatement parsed = entry.ParsedStatements[0];
+                if (string.Equals(parsed.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
                 {
-                    int idx = _efSelectCommandIndices[i].CommandIndex;
-                    bool? hasRows = _efSelectCommandIndices[i].HasRows;
-                    if (idx >= 0 && idx < Commands.Count)
+                    if (!parsed.IsScalarAggregateQuery)
                     {
-                        int effectiveRows = hasRows switch
+                        int effectiveRows = entry.HasRows switch
                         {
                             false => 0,
                             true => Math.Max(1, readCount - 1),
                             null => readCount > 1 ? readCount - 1 : 0
                         };
-                        Commands[idx] = Commands[idx] with { RowsReadCount = effectiveRows };
+                        SetStatementRowsReturned(idx, effectiveRows);
                     }
 
-                    _efSelectCommandIndices.RemoveAt(i);
+                    _efCommandTrackers.Remove(entry);
+                    return;
+                }
+
+                if (SqlStatementSqlParser.IsWriteOperation(parsed.Operation))
+                {
+                    if (entry.ReaderRecordsAffected is >= 0)
+                    {
+                        SetStatementRowsAffected(idx, entry.ReaderRecordsAffected.Value);
+                        _efCommandTrackers.Remove(entry);
+                        return;
+                    }
+
+                    if (parsed.HasReturningOrOutput && !parsed.HasRowCountEpilogue)
+                    {
+                        int effectiveRows = entry.HasRows switch
+                        {
+                            false => 0,
+                            true => Math.Max(1, readCount - 1),
+                            null => readCount > 1 ? readCount - 1 : 0
+                        };
+                        SetStatementRowsAffected(idx, effectiveRows);
+                        _efCommandTrackers.Remove(entry);
+                        return;
+                    }
+
+                    // SQL Server SET NOCOUNT ON; ... SELECT @@ROWCOUNT; stays pending until SaveChangesCompleted/Failed.
                     return;
                 }
             }
+            else if (entry.ReaderRecordsAffected == 0)
+            {
+                foreach (int idx in GetDmlIndices(entry))
+                {
+                    SetStatementRowsAffected(idx, 0);
+                }
+
+                _efCommandTrackers.Remove(entry);
+            }
         }
+
+        public void ApplyEfCoreCommandError(Guid commandId, DbCommand dbCommand)
+        {
+            TrackedEfCommandEntry? entry = FindTrackedEfCommand(commandId, dbCommand);
+            if (entry is null)
+            {
+                return;
+            }
+
+            foreach (int idx in entry.CommandIndices)
+            {
+                SetStatementRowsAffected(idx, 0);
+                SetStatementRowsReturned(idx, 0);
+            }
+
+            _efCommandTrackers.Remove(entry);
+        }
+
+        public void RecordSaveChangesStarting(DbContext context, Dictionary<(string Table, string Op), int> trackedCounts)
+        {
+            for (int i = _pendingSaveChanges.Count - 1; i >= 0; i--)
+            {
+                if (!_pendingSaveChanges[i].ContextRef.TryGetTarget(out DbContext? existing) || ReferenceEquals(existing, context))
+                {
+                    _pendingSaveChanges.RemoveAt(i);
+                }
+            }
+
+            _pendingSaveChanges.Add(new PendingSaveChangesEntry(new WeakReference<DbContext>(context), trackedCounts));
+        }
+
+        public void ApplySaveChangesCompleted(DbContext context, int entitiesSavedCount)
+        {
+            _ = PopSaveChangesEntry(context);
+            List<TrackedEfCommandEntry> contextCommands = FindPendingCommandsForContext(context);
+
+            // Aspect 1: EntitiesSavedCount is the total for one SaveChanges; use it ONLY when
+            // exactly one DML statement was sent in that SaveChanges, otherwise leave RowsAffected unknown (null).
+            List<int> allDmlIndicesInSaveChanges = [];
+            foreach (TrackedEfCommandEntry cmdEntry in contextCommands)
+            {
+                foreach (int idx in GetDmlIndices(cmdEntry))
+                {
+                    allDmlIndicesInSaveChanges.Add(idx);
+                }
+            }
+
+            if (entitiesSavedCount <= 0)
+            {
+                foreach (int idx in allDmlIndicesInSaveChanges)
+                {
+                    if (idx >= 0 && idx < Commands.Count && Commands[idx].Statement?.RowsAffected is null)
+                    {
+                        SetStatementRowsAffected(idx, 0);
+                    }
+                }
+            }
+            else if (allDmlIndicesInSaveChanges.Count == 1)
+            {
+                int idx = allDmlIndicesInSaveChanges[0];
+                if (idx >= 0 && idx < Commands.Count && Commands[idx].Statement?.RowsAffected is null)
+                {
+                    SetStatementRowsAffected(idx, entitiesSavedCount);
+                }
+            }
+
+            foreach (TrackedEfCommandEntry cmdEntry in contextCommands)
+            {
+                _efCommandTrackers.Remove(cmdEntry);
+            }
+        }
+
+        public void ApplySaveChangesFailed(DbContext context)
+        {
+            _ = PopSaveChangesEntry(context);
+            foreach (TrackedEfCommandEntry cmdEntry in FindPendingCommandsForContext(context))
+            {
+                foreach (int idx in GetDmlIndices(cmdEntry))
+                {
+                    SetStatementRowsAffected(idx, 0);
+                }
+
+                _efCommandTrackers.Remove(cmdEntry);
+            }
+        }
+
+        public void ApplySqlClientCommandAfter(Guid operationId, DbCommand? dbCommand, int? rowsAffected)
+        {
+            TrackedSqlClientEntry? entry = FindTrackedSqlClient(operationId, dbCommand);
+            if (entry is null)
+            {
+                return;
+            }
+
+            if (rowsAffected.HasValue)
+            {
+                List<int> dmlIndices = [];
+                for (int i = 0; i < entry.CommandIndices.Count; i++)
+                {
+                    if (SqlStatementSqlParser.IsWriteOperation(entry.ParsedStatements[i].Operation))
+                    {
+                        dmlIndices.Add(entry.CommandIndices[i]);
+                    }
+                }
+
+                if (dmlIndices.Count == 1)
+                {
+                    SetStatementRowsAffected(dmlIndices[0], rowsAffected.Value);
+                }
+                else if (dmlIndices.Count > 1 && rowsAffected.Value == 0)
+                {
+                    foreach (int idx in dmlIndices)
+                    {
+                        SetStatementRowsAffected(idx, 0);
+                    }
+                }
+            }
+
+            _sqlClientTrackers.Remove(entry);
+        }
+
+        public void ApplySqlClientCommandError(Guid operationId, DbCommand? dbCommand)
+        {
+            TrackedSqlClientEntry? entry = FindTrackedSqlClient(operationId, dbCommand);
+            if (entry is null)
+            {
+                return;
+            }
+
+            foreach (int idx in entry.CommandIndices)
+            {
+                SetStatementRowsAffected(idx, 0);
+                SetStatementRowsReturned(idx, 0);
+            }
+
+            _sqlClientTrackers.Remove(entry);
+        }
+
+        private TrackedEfCommandEntry? FindTrackedEfCommand(Guid commandId, DbCommand dbCommand)
+        {
+            for (int i = _efCommandTrackers.Count - 1; i >= 0; i--)
+            {
+                TrackedEfCommandEntry candidate = _efCommandTrackers[i];
+                if (commandId != Guid.Empty && candidate.CommandId == commandId)
+                {
+                    return candidate;
+                }
+
+                if (candidate.CommandRef.TryGetTarget(out DbCommand? target) && ReferenceEquals(target, dbCommand))
+                {
+                    return candidate;
+                }
+            }
+
+            return null;
+        }
+
+        private TrackedSqlClientEntry? FindTrackedSqlClient(Guid operationId, DbCommand? dbCommand)
+        {
+            for (int i = _sqlClientTrackers.Count - 1; i >= 0; i--)
+            {
+                TrackedSqlClientEntry candidate = _sqlClientTrackers[i];
+                if (operationId != Guid.Empty && candidate.OperationId == operationId)
+                {
+                    return candidate;
+                }
+
+                if (dbCommand is not null
+                    && candidate.CommandRef.TryGetTarget(out DbCommand? target)
+                    && ReferenceEquals(target, dbCommand))
+                {
+                    return candidate;
+                }
+            }
+
+            return null;
+        }
+
+        private List<TrackedEfCommandEntry> FindPendingCommandsForContext(DbContext context)
+        {
+            List<TrackedEfCommandEntry> matched = [];
+            foreach (TrackedEfCommandEntry candidate in _efCommandTrackers)
+            {
+                if (candidate.ContextRef is not null
+                    && candidate.ContextRef.TryGetTarget(out DbContext? target)
+                    && ReferenceEquals(target, context))
+                {
+                    matched.Add(candidate);
+                }
+            }
+
+            return matched;
+        }
+
+        private PendingSaveChangesEntry? PopSaveChangesEntry(DbContext context)
+        {
+            for (int i = _pendingSaveChanges.Count - 1; i >= 0; i--)
+            {
+                if (_pendingSaveChanges[i].ContextRef.TryGetTarget(out DbContext? target)
+                    && ReferenceEquals(target, context))
+                {
+                    PendingSaveChangesEntry entry = _pendingSaveChanges[i];
+                    _pendingSaveChanges.RemoveAt(i);
+                    return entry;
+                }
+            }
+
+            return null;
+        }
+
+        private static List<int> GetDmlIndices(TrackedEfCommandEntry entry)
+        {
+            List<int> indices = [];
+            for (int i = 0; i < entry.CommandIndices.Count; i++)
+            {
+                if (SqlStatementSqlParser.IsWriteOperation(entry.ParsedStatements[i].Operation))
+                {
+                    indices.Add(entry.CommandIndices[i]);
+                }
+            }
+
+            return indices;
+        }
+
+        private void SetStatementRowsReturned(int index, int rowsReturned)
+        {
+            if (index < 0 || index >= Commands.Count)
+            {
+                return;
+            }
+
+            ObservedSqlCommand current = Commands[index];
+            SqlStatementEvidenceRecord? updatedStmt = current.Statement is not null
+                ? current.Statement with { RowsReturned = rowsReturned }
+                : null;
+            Commands[index] = current with { RowsReadCount = rowsReturned, Statement = updatedStmt };
+        }
+
+        private void SetStatementRowsAffected(int index, int rowsAffected)
+        {
+            if (index < 0 || index >= Commands.Count)
+            {
+                return;
+            }
+
+            ObservedSqlCommand current = Commands[index];
+            SqlStatementEvidenceRecord? updatedStmt = current.Statement is not null
+                ? current.Statement with { RowsAffected = rowsAffected }
+                : null;
+            Commands[index] = current with { Statement = updatedStmt };
+        }
+
+        private sealed class TrackedEfCommandEntry(
+            Guid commandId,
+            WeakReference<DbCommand> commandRef,
+            WeakReference<DbContext>? contextRef,
+            List<int> commandIndices,
+            List<SqlStatementSqlParser.ParsedBatchStatement> parsedStatements)
+        {
+            public Guid CommandId { get; } = commandId;
+            public WeakReference<DbCommand> CommandRef { get; } = commandRef;
+            public WeakReference<DbContext>? ContextRef { get; } = contextRef;
+            public List<int> CommandIndices { get; } = commandIndices;
+            public List<SqlStatementSqlParser.ParsedBatchStatement> ParsedStatements { get; } = parsedStatements;
+            public bool? HasRows { get; set; }
+            public int? ReaderRecordsAffected { get; set; }
+        }
+
+        private sealed class TrackedSqlClientEntry(
+            Guid operationId,
+            WeakReference<DbCommand> commandRef,
+            List<int> commandIndices,
+            List<SqlStatementSqlParser.ParsedBatchStatement> parsedStatements)
+        {
+            public Guid OperationId { get; } = operationId;
+            public WeakReference<DbCommand> CommandRef { get; } = commandRef;
+            public List<int> CommandIndices { get; } = commandIndices;
+            public List<SqlStatementSqlParser.ParsedBatchStatement> ParsedStatements { get; } = parsedStatements;
+        }
+
+        private sealed record PendingSaveChangesEntry(
+            WeakReference<DbContext> ContextRef,
+            Dictionary<(string Table, string Op), int> TrackedCounts);
 
         public void RecordEfCoreCommand(
             DbCommand dbCommand,
@@ -1668,7 +2462,6 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             if (usedFallback)
             {
                 Interlocked.CompareExchange(ref owner._fallbackActiveBuffer, previousFallback, expected);
-                Interlocked.Decrement(ref s_activeCaptureCount);
             }
         }
     }

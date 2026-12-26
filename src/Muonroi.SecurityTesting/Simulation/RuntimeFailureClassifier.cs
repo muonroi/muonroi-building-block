@@ -188,44 +188,139 @@ public static class RuntimeFailureClassifier
         "info"
     ];
 
-    internal static long GetVirtualGrpcInterceptCount(ISecurityTestHostContext hostContext)
+    internal static long GetVirtualGrpcInterceptCount(IServiceProvider? services)
     {
-        VirtualGrpcDownstreamHandler? handler = hostContext.Services.GetService<VirtualGrpcDownstreamHandler>();
+        VirtualGrpcDownstreamHandler? handler = services?.GetService<VirtualGrpcDownstreamHandler>();
         return handler is not null ? handler.TotalInterceptedCalls : 0L;
+    }
+
+    internal static long GetVirtualGrpcInterceptCount(ISecurityTestHostContext hostContext) =>
+        GetVirtualGrpcInterceptCount(hostContext.Services);
+
+    internal static IReadOnlyList<CapturedGrpcCallRecord> GetVirtualGrpcCallsForProbe(
+        IServiceProvider? services,
+        long interceptCountBefore,
+        string? probeCorrelationId = null,
+        string? probeTraceId = null)
+    {
+        VirtualGrpcDownstreamHandler? handler = services?.GetService<VirtualGrpcDownstreamHandler>();
+        return handler is not null
+            ? handler.GetCallsForProbe(interceptCountBefore, probeCorrelationId, probeTraceId)
+            : [];
     }
 
     internal static IReadOnlyList<CapturedGrpcCallRecord> GetVirtualGrpcCallsSince(
         ISecurityTestHostContext hostContext,
-        long interceptCountBefore)
+        long interceptCountBefore,
+        string? probeCorrelationId = null,
+        string? probeTraceId = null) =>
+        GetVirtualGrpcCallsForProbe(hostContext.Services, interceptCountBefore, probeCorrelationId, probeTraceId);
+
+    internal static IReadOnlyList<Sandbox.SandboxOutboundHttpRequestRecord>? GetOutboundHttpRequests(
+        ISecurityTestHostContext? hostContext)
     {
-        VirtualGrpcDownstreamHandler? handler = hostContext.Services.GetService<VirtualGrpcDownstreamHandler>();
-        if (handler is null)
+        if (hostContext is null)
         {
-            return [];
+            return null;
         }
 
-        long countAfter = handler.TotalInterceptedCalls;
-        if (countAfter <= interceptCountBefore)
+        Sandbox.SandboxOutboundHttpSpy? spy = hostContext.Services?.GetService<Sandbox.SandboxOutboundHttpSpy>();
+        if (spy is not null)
         {
-            return [];
+            return spy.AttemptedRequests;
         }
 
-        IReadOnlyList<CapturedGrpcCallRecord> captured = handler.CapturedCalls;
-        if (captured.Count == 0)
+        if (hostContext.Properties.TryGetValue(Sandbox.SandboxPropertyKeys.OutboundHttpRequests, out object? raw)
+            && raw is IReadOnlyList<Sandbox.SandboxOutboundHttpRequestRecord> propList)
         {
-            return [];
+            return propList;
         }
 
-        long rawDelta = countAfter - interceptCountBefore;
-        int takeCount = (int)Math.Min(rawDelta, captured.Count);
-        int startIndex = captured.Count - takeCount;
-        List<CapturedGrpcCallRecord> slice = new(takeCount);
-        for (int i = startIndex; i < captured.Count; i++)
+        return null;
+    }
+
+    internal static int GetOutboundHttpRequestSnapshotCount(ISecurityTestHostContext? hostContext)
+        => GetOutboundHttpRequests(hostContext)?.Count ?? 0;
+
+    internal static int GetOutboundHttpRequestSnapshotCount(IServiceProvider? services)
+    {
+        Sandbox.SandboxOutboundHttpSpy? spy = services?.GetService<Sandbox.SandboxOutboundHttpSpy>();
+        return spy?.AttemptedRequests.Count ?? 0;
+    }
+
+    internal static bool HasVirtualizedOutboundHttpForProbe(
+        ISecurityTestHostContext? hostContext,
+        int requestCountBefore,
+        string? probeCorrelationId,
+        string? probeTraceId)
+    {
+        IReadOnlyList<Sandbox.SandboxOutboundHttpRequestRecord>? requests = GetOutboundHttpRequests(hostContext);
+        return HasVirtualizedOutboundHttpForProbe(requests, requestCountBefore, probeCorrelationId, probeTraceId);
+    }
+
+    internal static bool HasVirtualizedOutboundHttpForProbe(
+        IServiceProvider? services,
+        int requestCountBefore,
+        string? probeCorrelationId,
+        string? probeTraceId)
+    {
+        Sandbox.SandboxOutboundHttpSpy? spy = services?.GetService<Sandbox.SandboxOutboundHttpSpy>();
+        return HasVirtualizedOutboundHttpForProbe(spy?.AttemptedRequests, requestCountBefore, probeCorrelationId, probeTraceId);
+    }
+
+    private static bool HasVirtualizedOutboundHttpForProbe(
+        IReadOnlyList<Sandbox.SandboxOutboundHttpRequestRecord>? requests,
+        int requestCountBefore,
+        string? probeCorrelationId,
+        string? probeTraceId)
+    {
+        if (requests is null || requests.Count <= requestCountBefore)
         {
-            slice.Add(captured[i]);
+            return false;
         }
 
-        return slice;
+        string? expectedCorr = string.IsNullOrWhiteSpace(probeCorrelationId) ? null : probeCorrelationId.Trim();
+        string? expectedTrace = string.IsNullOrWhiteSpace(probeTraceId) ? null : probeTraceId.Trim();
+
+        for (int i = Math.Max(0, requestCountBefore); i < requests.Count; i++)
+        {
+            Sandbox.SandboxOutboundHttpRequestRecord rec = requests[i];
+            if (rec.WasBlocked)
+            {
+                continue;
+            }
+
+            if (OutboundHttpBelongsToProbe(rec, expectedCorr, expectedTrace))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool OutboundHttpBelongsToProbe(
+        Sandbox.SandboxOutboundHttpRequestRecord rec,
+        string? expectedCorrelationId,
+        string? expectedTraceId)
+    {
+        if (expectedCorrelationId is null && expectedTraceId is null)
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(rec.CorrelationId))
+        {
+            return expectedCorrelationId is not null
+                && string.Equals(rec.CorrelationId.Trim(), expectedCorrelationId, StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (expectedTraceId is not null && !string.IsNullOrWhiteSpace(rec.TraceId))
+        {
+            return string.Equals(rec.TraceId.Trim(), expectedTraceId, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return false;
     }
 
     internal static bool IsVirtualDownstreamContractArtifact(

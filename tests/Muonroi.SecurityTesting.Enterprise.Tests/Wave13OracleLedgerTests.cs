@@ -427,6 +427,7 @@ public sealed class Wave13OracleLedgerTests
         StatefulCrudAttackRunner runner = CreateRunner(options: options);
         using Muonroi.SecurityTesting.Mesh.VirtualGrpcDownstreamHandler virtualGrpc = new();
         ServiceCollection sc = new();
+        sc.AddSingleton(virtualGrpc);
         sc.AddSingleton<ISecurityDataSeeder>(new StaticEntitySeeder("/api/v1/visits", "visit-ctl-1"));
         await using ServiceProvider sp = sc.BuildServiceProvider();
 

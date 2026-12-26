@@ -1,5 +1,3 @@
-using System.Text;
-
 namespace Muonroi.SecurityTesting.Simulation;
 
 /// <summary>
@@ -83,25 +81,6 @@ public static class VirtualDownstreamEvidenceGate
     /// or real-peer evidence.
     /// </summary>
     public const string NotEvaluatedReason = "ResponseSourcedFromVirtualDownstreamStub";
-
-    private static readonly HashSet<string> NonResourceRouteSegments = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "api",
-        "internal",
-        "external",
-        "public",
-        "private",
-        "admin",
-        "app",
-        "web",
-        "mobile",
-        "service",
-        "services",
-        "v1",
-        "v2",
-        "v3",
-        "v4"
-    };
 
     /// <summary>
     /// Evaluates the unified virtualized-downstream evidence law for separate HTTP and gRPC stub flags.
@@ -223,8 +202,7 @@ public static class VirtualDownstreamEvidenceGate
     /// <summary>
     /// Determines whether any mutated SQL table name matches the target resource of the specified endpoint route
     /// using known seeded/EF table mappings first and strict normalized singular/plural equality as fallback
-    /// (never loose substring matching, so auxiliary tables like <c>RecentReports</c> never match
-    /// <c>/api/v1/reports/{id}</c>) (Wave 38 G2 + Wave 39 H2).
+    /// (never loose substring matching and zero table-name denylists) (Aspect 1 / S2).
     /// Returns <see langword="false"/> when no table name or endpoint resource token can be determined.
     /// </summary>
     /// <param name="mutatedTableNames">Extracted table names from a substantive SQL write command.</param>
@@ -243,14 +221,13 @@ public static class VirtualDownstreamEvidenceGate
             return false;
         }
 
-        // Layer 1 (Wave 39 H2): Prefer known seeded / EF Core mapped table names when provided.
         if (knownTargetTables is { Count: > 0 })
         {
             HashSet<string> normalizedKnown = new(StringComparer.OrdinalIgnoreCase);
             foreach (string known in knownTargetTables)
             {
-                string bareKnown = StripSchemaAndQuotes(known);
-                if (!string.IsNullOrWhiteSpace(bareKnown) && !IsAuxiliarySideEffectTableName(bareKnown))
+                string bareKnown = SqlStatementProofOracle.StripSchemaAndQuotes(known);
+                if (!string.IsNullOrWhiteSpace(bareKnown))
                 {
                     normalizedKnown.Add(bareKnown);
                 }
@@ -260,18 +237,18 @@ public static class VirtualDownstreamEvidenceGate
             {
                 foreach (string rawTable in mutatedTableNames)
                 {
-                    string bare = StripSchemaAndQuotes(rawTable);
-                    if (!string.IsNullOrWhiteSpace(bare)
-                        && !IsAuxiliarySideEffectTableName(bare)
-                        && normalizedKnown.Contains(bare))
+                    string bare = SqlStatementProofOracle.StripSchemaAndQuotes(rawTable);
+                    if (!string.IsNullOrWhiteSpace(bare) && normalizedKnown.Contains(bare))
                     {
                         return true;
                     }
                 }
+
+                return false;
             }
         }
 
-        HashSet<string> expectedResourceTokens = ExtractNormalizedRouteResourceTokens(routeTemplate, controllerTypeName);
+        HashSet<string> expectedResourceTokens = SqlStatementProofOracle.ExtractNormalizedRouteResourceTokens(routeTemplate, controllerTypeName);
         if (expectedResourceTokens.Count == 0)
         {
             return false;
@@ -279,13 +256,13 @@ public static class VirtualDownstreamEvidenceGate
 
         foreach (string rawTable in mutatedTableNames)
         {
-            string bare = StripSchemaAndQuotes(rawTable);
-            if (string.IsNullOrWhiteSpace(bare) || IsAuxiliarySideEffectTableName(bare))
+            string bare = SqlStatementProofOracle.StripSchemaAndQuotes(rawTable);
+            if (string.IsNullOrWhiteSpace(bare))
             {
                 continue;
             }
 
-            string normalizedTable = NormalizeResourceToken(StripLegacyTablePrefix(bare));
+            string normalizedTable = SqlStatementProofOracle.NormalizeResourceToken(SqlStatementProofOracle.StripLegacyTablePrefix(bare));
             if (string.IsNullOrWhiteSpace(normalizedTable))
             {
                 continue;
@@ -298,226 +275,5 @@ public static class VirtualDownstreamEvidenceGate
         }
 
         return false;
-    }
-
-    /// <summary>
-    /// Determines whether a SQL table name represents a non-domain auxiliary side-effect table
-    /// (for example <c>RecentReports</c>, <c>AuditLogs</c>, <c>ViewHistory</c>, <c>OutboxMessages</c>)
-    /// that must not be treated as primary target-resource mutation proof (Wave 39 H2).
-    /// </summary>
-    /// <param name="rawTableName">Raw or schema-qualified table name.</param>
-    /// <returns><see langword="true"/> when the table name indicates an auxiliary side-effect table.</returns>
-    public static bool IsAuxiliarySideEffectTableName(string? rawTableName)
-    {
-        string bare = StripSchemaAndQuotes(rawTableName);
-        if (string.IsNullOrWhiteSpace(bare))
-        {
-            return true;
-        }
-
-        string lower = bare.ToLowerInvariant();
-        if (lower.StartsWith("recent", StringComparison.Ordinal)
-            || lower.StartsWith("audit", StringComparison.Ordinal)
-            || lower.StartsWith("outbox", StringComparison.Ordinal)
-            || lower.StartsWith("inbox", StringComparison.Ordinal)
-            || lower.StartsWith("telemetry", StringComparison.Ordinal)
-            || lower.StartsWith("metric", StringComparison.Ordinal)
-            || lower.StartsWith("analytics", StringComparison.Ordinal)
-            || lower.StartsWith("tracking", StringComparison.Ordinal)
-            || lower.StartsWith("cache", StringComparison.Ordinal)
-            || lower.StartsWith("session", StringComparison.Ordinal)
-            || lower.StartsWith("activity", StringComparison.Ordinal)
-            || lower.StartsWith("log_", StringComparison.Ordinal)
-            || lower.StartsWith("logs_", StringComparison.Ordinal)
-            || lower.StartsWith("sys_", StringComparison.Ordinal)
-            || lower.StartsWith("cap_", StringComparison.Ordinal)
-            || lower.StartsWith("tcis_bus", StringComparison.Ordinal))
-        {
-            return true;
-        }
-
-        if (lower.EndsWith("history", StringComparison.Ordinal)
-            || lower.EndsWith("histories", StringComparison.Ordinal)
-            || lower.EndsWith("audit", StringComparison.Ordinal)
-            || lower.EndsWith("audits", StringComparison.Ordinal)
-            || lower.EndsWith("auditlog", StringComparison.Ordinal)
-            || lower.EndsWith("auditlogs", StringComparison.Ordinal)
-            || lower.EndsWith("log", StringComparison.Ordinal)
-            || lower.EndsWith("logs", StringComparison.Ordinal)
-            || lower.EndsWith("metric", StringComparison.Ordinal)
-            || lower.EndsWith("metrics", StringComparison.Ordinal)
-            || lower.EndsWith("telemetry", StringComparison.Ordinal)
-            || lower.EndsWith("outbox", StringComparison.Ordinal)
-            || lower.EndsWith("inbox", StringComparison.Ordinal)
-            || lower.EndsWith("cache", StringComparison.Ordinal)
-            || lower.EndsWith("caches", StringComparison.Ordinal)
-            || lower.EndsWith("activity", StringComparison.Ordinal)
-            || lower.EndsWith("activities", StringComparison.Ordinal)
-            || lower.EndsWith("viewed", StringComparison.Ordinal)
-            || lower.EndsWith("views", StringComparison.Ordinal)
-            || lower.EndsWith("visits", StringComparison.Ordinal)
-            || lower.EndsWith("recents", StringComparison.Ordinal))
-        {
-            return true;
-        }
-
-        return false;
-    }
-
-    /// <summary>
-    /// Strips common legacy database table prefixes (<c>tbl_</c>, <c>tb_</c>, <c>t_</c>) so tables such as
-    /// <c>tbl_reports</c> normalize cleanly to the underlying resource token without loosening auxiliary prefixes.
-    /// </summary>
-    private static string StripLegacyTablePrefix(string bareTableName)
-    {
-        if (bareTableName.StartsWith("tbl_", StringComparison.OrdinalIgnoreCase) && bareTableName.Length > 4)
-        {
-            return bareTableName[4..];
-        }
-
-        if (bareTableName.StartsWith("tb_", StringComparison.OrdinalIgnoreCase) && bareTableName.Length > 3)
-        {
-            return bareTableName[3..];
-        }
-
-        if (bareTableName.StartsWith("t_", StringComparison.OrdinalIgnoreCase) && bareTableName.Length > 2)
-        {
-            return bareTableName[2..];
-        }
-
-        return bareTableName;
-    }
-
-    private static HashSet<string> ExtractNormalizedRouteResourceTokens(string? routeTemplate, string? controllerTypeName)
-    {
-        HashSet<string> tokens = new(StringComparer.OrdinalIgnoreCase);
-        List<string> literalNormalizedSegments = [];
-
-        if (!string.IsNullOrWhiteSpace(routeTemplate))
-        {
-            string cleaned = routeTemplate.Split('?', '#')[0];
-            string[] segments = cleaned.Split('/', StringSplitOptions.RemoveEmptyEntries);
-            foreach (string rawSegment in segments)
-            {
-                string segment = rawSegment.Trim();
-                if (string.IsNullOrWhiteSpace(segment)
-                    || segment.Contains('{', StringComparison.Ordinal)
-                    || segment.Contains('}', StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                if (NonResourceRouteSegments.Contains(segment))
-                {
-                    continue;
-                }
-
-                // Skip version tokens like v1, v2, v1.0
-                if (segment.Length >= 2
-                    && (segment[0] == 'v' || segment[0] == 'V')
-                    && char.IsDigit(segment[1]))
-                {
-                    continue;
-                }
-
-                string norm = NormalizeResourceToken(segment);
-                if (norm.Length >= 2)
-                {
-                    tokens.Add(norm);
-                    literalNormalizedSegments.Add(norm);
-                }
-            }
-
-            // Include adjacent compound resource names (e.g. /orders/{id}/items -> "orderitem").
-            for (int i = 0; i + 1 < literalNormalizedSegments.Count; i++)
-            {
-                tokens.Add(literalNormalizedSegments[i] + literalNormalizedSegments[i + 1]);
-            }
-        }
-
-        if (tokens.Count == 0 && !string.IsNullOrWhiteSpace(controllerTypeName))
-        {
-            int dot = controllerTypeName.LastIndexOf('.');
-            string leaf = dot >= 0 && dot + 1 < controllerTypeName.Length
-                ? controllerTypeName[(dot + 1)..]
-                : controllerTypeName;
-            if (leaf.EndsWith("Controller", StringComparison.OrdinalIgnoreCase) && leaf.Length > "Controller".Length)
-            {
-                leaf = leaf[..^"Controller".Length];
-            }
-
-            string norm = NormalizeResourceToken(leaf);
-            if (norm.Length >= 2)
-            {
-                tokens.Add(norm);
-            }
-        }
-
-        return tokens;
-    }
-
-    private static string StripSchemaAndQuotes(string? rawTable)
-    {
-        if (string.IsNullOrWhiteSpace(rawTable))
-        {
-            return string.Empty;
-        }
-
-        string unquoted = rawTable
-            .Trim()
-            .Replace("[", string.Empty, StringComparison.Ordinal)
-            .Replace("]", string.Empty, StringComparison.Ordinal)
-            .Replace("\"", string.Empty, StringComparison.Ordinal)
-            .Replace("`", string.Empty, StringComparison.Ordinal);
-
-        int dot = unquoted.LastIndexOf('.');
-        return dot >= 0 && dot + 1 < unquoted.Length
-            ? unquoted[(dot + 1)..].Trim()
-            : unquoted.Trim();
-    }
-
-    private static string NormalizeResourceToken(string? raw)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return string.Empty;
-        }
-
-        StringBuilder sb = new(raw.Length);
-        foreach (char ch in raw)
-        {
-            if (char.IsLetterOrDigit(ch))
-            {
-                sb.Append(char.ToLowerInvariant(ch));
-            }
-        }
-
-        string s = sb.ToString();
-        if (s.Length <= 2)
-        {
-            return s;
-        }
-
-        if (s.EndsWith("ies", StringComparison.Ordinal) && s.Length > 4)
-        {
-            return s[..^3] + "y";
-        }
-
-        if ((s.EndsWith("ches", StringComparison.Ordinal)
-                || s.EndsWith("shes", StringComparison.Ordinal)
-                || s.EndsWith("xes", StringComparison.Ordinal)
-                || s.EndsWith("zes", StringComparison.Ordinal)
-                || s.EndsWith("sses", StringComparison.Ordinal))
-            && s.Length > 4)
-        {
-            return s[..^2];
-        }
-
-        if (s.EndsWith('s') && !s.EndsWith("ss", StringComparison.Ordinal) && !s.EndsWith("us", StringComparison.Ordinal) && s.Length > 3)
-        {
-            return s[..^1];
-        }
-
-        return s;
     }
 }

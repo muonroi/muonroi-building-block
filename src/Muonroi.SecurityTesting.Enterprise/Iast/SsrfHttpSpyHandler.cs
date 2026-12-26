@@ -1,4 +1,5 @@
 using Muonroi.SecurityTesting.Sandbox;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Iast;
 
@@ -49,13 +50,16 @@ public sealed class SsrfHttpSpyStore
         "access-token"
     ];
 
+    private sealed record VirtualizedHttpHitRecord(string? CorrelationId, string? TraceId);
+
     private readonly SecurityProbeCaptureContext? _captureContext;
     private readonly SandboxOutboundHttpSpy? _ossHttpSpy;
     private readonly IMLog? _logger;
     private readonly HashSet<string> _configuredDownstreamAuthorities;
     private readonly ConcurrentQueue<SsrfSinkHit> _hits = new();
     private readonly ConcurrentQueue<MSecurityFinding> _findings = new();
-    private long _virtualizedHttpHitCount;
+    private readonly object _virtualizedHitsSync = new();
+    private readonly List<VirtualizedHttpHitRecord> _virtualizedHits = [];
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SsrfHttpSpyStore"/> class.
@@ -83,11 +87,82 @@ public sealed class SsrfHttpSpyStore
             && uri.IsAbsoluteUri
             && _configuredDownstreamAuthorities.Contains(uri.Authority);
 
+    private static string? TryExtractOutboundHeaderValue(HttpRequestMessage request, string headerName)
+    {
+        if (request.Headers.TryGetValues(headerName, out IEnumerable<string>? values))
+        {
+            string joined = string.Join(",", values).Trim();
+            if (!string.IsNullOrWhiteSpace(joined))
+            {
+                return joined;
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>Gets all outbound HTTP requests intercepted by <see cref="SsrfHttpSpyHandler"/>.</summary>
     public IReadOnlyCollection<SsrfSinkHit> RecordedHits => _hits;
 
-    /// <summary>Gets the count of outbound HTTP requests answered with a virtualized downstream stub response.</summary>
-    internal long VirtualizedHttpHitCount => Interlocked.Read(ref _virtualizedHttpHitCount);
+    /// <summary>Gets the current snapshot count of virtualized HTTP hits for probe-scoped delta attribution.</summary>
+    internal int GetVirtualizedHttpHitSnapshotCount()
+    {
+        lock (_virtualizedHitsSync)
+        {
+            return _virtualizedHits.Count;
+        }
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> only if a virtualized downstream HTTP hit recorded at or after
+    /// <paramref name="hitCountBefore"/> is positively attributed to <paramref name="probeCorrelationId"/>
+    /// or <paramref name="probeTraceId"/>. Unattributed background hits return <see langword="false"/>.
+    /// </summary>
+    internal bool HasVirtualizedHttpHitForProbe(
+        int hitCountBefore,
+        string? probeCorrelationId,
+        string? probeTraceId)
+    {
+        string? expectedCorr = string.IsNullOrWhiteSpace(probeCorrelationId) ? null : probeCorrelationId.Trim();
+        string? expectedTrace = string.IsNullOrWhiteSpace(probeTraceId) ? null : probeTraceId.Trim();
+
+        lock (_virtualizedHitsSync)
+        {
+            if (_virtualizedHits.Count <= hitCountBefore)
+            {
+                return false;
+            }
+
+            for (int i = Math.Max(0, hitCountBefore); i < _virtualizedHits.Count; i++)
+            {
+                VirtualizedHttpHitRecord rec = _virtualizedHits[i];
+                if (expectedCorr is null && expectedTrace is null)
+                {
+                    return true;
+                }
+
+                if (!string.IsNullOrWhiteSpace(rec.CorrelationId))
+                {
+                    if (expectedCorr is not null
+                        && string.Equals(rec.CorrelationId.Trim(), expectedCorr, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+
+                    continue;
+                }
+
+                if (expectedTrace is not null
+                    && !string.IsNullOrWhiteSpace(rec.TraceId)
+                    && string.Equals(rec.TraceId.Trim(), expectedTrace, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+    }
 
     /// <summary>Gets all <c>MSEC106</c> SSRF findings detected by <see cref="SsrfHttpSpyHandler"/>.</summary>
     public IReadOnlyCollection<MSecurityFinding> Findings => _findings;
@@ -118,7 +193,13 @@ public sealed class SsrfHttpSpyStore
 
         Uri? uri = request.RequestUri;
         string rawUri = uri?.OriginalString ?? string.Empty;
-        SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
+        string? reqCorrId = TryExtractOutboundHeaderValue(request, "X-Correlation-Id")
+            ?? TryExtractOutboundHeaderValue(request, "X-Request-Id")
+            ?? SecurityProbeCorrelationContext.CurrentProbeCorrelationId;
+        string? reqTraceId = Activity.Current is { TraceId: var tid } && tid != default
+            ? tid.ToString()
+            : SecurityProbeCorrelationContext.CurrentProbeTraceId;
+        SecurityProbeCaptureScope? scope = _captureContext?.ResolveScopeForOutboundCall(reqCorrId, reqTraceId);
 
         bool isVulnerable = TryClassifySsrfTarget(uri, rawUri, out string? reason, out MSecuritySeverity severity);
         bool isGrpcOutbound = string.Equals(
@@ -129,8 +210,22 @@ public sealed class SsrfHttpSpyStore
 
         if (shouldVirtualizeSuccess)
         {
-            Interlocked.Increment(ref _virtualizedHttpHitCount);
+            lock (_virtualizedHitsSync)
+            {
+                _virtualizedHits.Add(new VirtualizedHttpHitRecord(reqCorrId, reqTraceId));
+            }
+
             scope?.MarkVirtualHttpDownstreamHit();
+        }
+
+        string normalizedOutboundPath = SqlStatementProofOracle.NormalizeDownstreamCallPath(rawUri);
+        if (!string.IsNullOrWhiteSpace(normalizedOutboundPath))
+        {
+            scope?.RecordDownstreamCall(new DownstreamCallTracePoint(
+                NormalizedTargetPath: normalizedOutboundPath,
+                TimestampUtc: DateTimeOffset.UtcNow,
+                IsVirtualized: shouldVirtualizeSuccess,
+                SequenceNumber: SqlStatementSqlParser.NextSequenceNumber()));
         }
 
         if (uri is not null)
@@ -138,8 +233,9 @@ public sealed class SsrfHttpSpyStore
             _ossHttpSpy?.Record(
                 request.Method.Method,
                 uri,
-                traceId: Activity.Current?.TraceId.ToString(),
-                wasBlocked: !shouldVirtualizeSuccess);
+                traceId: reqTraceId,
+                wasBlocked: !shouldVirtualizeSuccess,
+                correlationId: reqCorrId);
         }
 
         SsrfSinkHit hit = new(

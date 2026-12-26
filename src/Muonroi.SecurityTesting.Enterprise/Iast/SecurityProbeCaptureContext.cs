@@ -4,16 +4,6 @@ using Muonroi.SecurityTesting.Simulation;
 namespace Muonroi.SecurityTesting.Enterprise.Iast;
 
 /// <summary>
-/// Structured record of a substantive mutating SQL command executed within a <see cref="SecurityProbeCaptureScope"/> (Wave 38 G2).
-/// </summary>
-internal sealed record ExecutedSqlWriteRecord(
-    string CommandText,
-    IReadOnlyList<string> TableNames,
-    IReadOnlyList<string> ParameterValues,
-    string? DatabaseIsolationKey,
-    int? RowsAffected = null);
-
-/// <summary>
 /// Captures SQL, HTTP SSRF, sensitive leak, message bus, and background job telemetry for a single active runtime security probe.
 /// </summary>
 public sealed class SecurityProbeCaptureScope : IDisposable
@@ -22,7 +12,8 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     private readonly Action? _onSqlObserved;
     private readonly ConcurrentQueue<string> _executedSqlCommands = new();
     private readonly ConcurrentQueue<string> _executedWriteSqlCommands = new();
-    private readonly ConcurrentQueue<ExecutedSqlWriteRecord> _executedWriteRecords = new();
+    private readonly object _sqlStatementsSync = new();
+    private readonly List<SqlStatementEvidenceRecord> _executedSqlStatements = [];
     private readonly ConcurrentQueue<string> _executedWriteDatabaseKeys = new();
     private readonly ConcurrentQueue<string> _executedPassiveWriteSqlCommands = new();
     private readonly IReadOnlyList<string> _additionalPassiveWriteTablePatterns;
@@ -30,6 +21,7 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     private readonly ConcurrentQueue<MSecurityFinding> _iastFindings = new();
     private readonly ConcurrentQueue<string> _publishedMessages = new();
     private readonly ConcurrentQueue<string> _scheduledJobs = new();
+    private readonly ConcurrentQueue<DownstreamCallTracePoint> _downstreamCalls = new();
     private int _reportedRowsAffected;
     private int _hitVirtualHttpDownstream;
     private int _disposed;
@@ -57,7 +49,9 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         Action<SecurityProbeCaptureScope> onDispose,
         Action? onSqlObserved,
         IReadOnlyList<string>? additionalPassiveWriteTablePatterns = null,
-        IReadOnlyList<string>? substantiveWriteTableNames = null)
+        IReadOnlyList<string>? substantiveWriteTableNames = null,
+        string? correlationId = null,
+        string? traceId = null)
     {
         ProbeId = MGuard.NotEmpty(probeId);
         Endpoint = MGuard.NotNull(endpoint);
@@ -66,10 +60,18 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         _onSqlObserved = onSqlObserved;
         _additionalPassiveWriteTablePatterns = additionalPassiveWriteTablePatterns ?? [];
         _substantiveWriteTableNames = substantiveWriteTableNames ?? [];
+        CorrelationId = string.IsNullOrWhiteSpace(correlationId) ? null : correlationId.Trim();
+        TraceId = string.IsNullOrWhiteSpace(traceId) ? null : traceId.Trim();
     }
 
     /// <summary>Gets the unique correlation identifier for this probe execution.</summary>
     public string ProbeId { get; }
+
+    /// <summary>Gets the HTTP correlation ID (<c>X-Correlation-Id</c>) associated with this probe, if any.</summary>
+    public string? CorrelationId { get; }
+
+    /// <summary>Gets the W3C trace ID associated with this probe, if any.</summary>
+    public string? TraceId { get; }
 
     /// <summary>Gets the scanned endpoint node under test.</summary>
     public MApiSecurityEndpointNode Endpoint { get; }
@@ -94,10 +96,50 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     public IReadOnlyCollection<string> ExecutedWriteSqlCommands => _executedWriteSqlCommands;
 
     /// <summary>
-    /// Gets structured records (SQL text, extracted target table names, sanitized scalar parameter values,
-    /// and physical database isolation key) for substantive mutating SQL commands executed in this probe (Wave 38 G2).
+    /// Gets chronologically ordered per-statement SQL evidence records (<c>SELECT</c> and DML)
+    /// observed during this probe for unified evaluation by <see cref="SqlStatementProofOracle"/> (Aspect 1 / S2).
     /// </summary>
-    internal IReadOnlyCollection<ExecutedSqlWriteRecord> ExecutedWriteRecords => _executedWriteRecords;
+    public IReadOnlyList<SqlStatementEvidenceRecord> ExecutedSqlStatements
+    {
+        get
+        {
+            lock (_sqlStatementsSync)
+            {
+                return [.. _executedSqlStatements];
+            }
+        }
+    }
+
+    internal int AddSqlStatementRecord(SqlStatementEvidenceRecord record)
+    {
+        lock (_sqlStatementsSync)
+        {
+            int idx = _executedSqlStatements.Count;
+            _executedSqlStatements.Add(record);
+            return idx;
+        }
+    }
+
+    internal void UpdateSqlStatementRecord(int index, Func<SqlStatementEvidenceRecord, SqlStatementEvidenceRecord> updater)
+    {
+        lock (_sqlStatementsSync)
+        {
+            if (index >= 0 && index < _executedSqlStatements.Count)
+            {
+                _executedSqlStatements[index] = updater(_executedSqlStatements[index]);
+            }
+        }
+    }
+
+    internal SqlStatementEvidenceRecord? GetSqlStatementRecord(int index)
+    {
+        lock (_sqlStatementsSync)
+        {
+            return index >= 0 && index < _executedSqlStatements.Count
+                ? _executedSqlStatements[index]
+                : null;
+        }
+    }
 
     /// <summary>
     /// Gets relational database isolation keys (for example <c>DataSource|Database</c> or distinct
@@ -120,6 +162,17 @@ public sealed class SecurityProbeCaptureScope : IDisposable
 
     /// <summary>Gets descriptions of background jobs enqueued or scheduled during this probe.</summary>
     public IReadOnlyCollection<string> ScheduledJobs => _scheduledJobs;
+
+    /// <summary>Gets chronological outbound HTTP/gRPC downstream calls recorded within this probe scope.</summary>
+    public IReadOnlyList<DownstreamCallTracePoint> DownstreamCalls => [.. _downstreamCalls];
+
+    internal void RecordDownstreamCall(DownstreamCallTracePoint call)
+    {
+        if (!string.IsNullOrWhiteSpace(call.NormalizedTargetPath))
+        {
+            _downstreamCalls.Enqueue(call);
+        }
+    }
 
     /// <summary>
     /// Gets the cumulative number of database rows reported as affected by non-passive mutating SQL commands during this probe.
@@ -169,7 +222,8 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         bool isWriteCommand,
         int? rowsAffected,
         string? databaseIsolationKey,
-        IReadOnlyList<string>? parameterValues)
+        IReadOnlyList<string>? parameterValues,
+        bool recordSyntheticStatements = true)
     {
         if (string.IsNullOrWhiteSpace(commandText))
         {
@@ -197,12 +251,6 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         }
 
         _executedWriteSqlCommands.Enqueue(commandText);
-        _executedWriteRecords.Enqueue(new ExecutedSqlWriteRecord(
-            CommandText: commandText,
-            TableNames: DbCommandTaintInterceptor.ExtractMutatedTableNames(commandText),
-            ParameterValues: parameterValues ?? Array.Empty<string>(),
-            DatabaseIsolationKey: string.IsNullOrWhiteSpace(databaseIsolationKey) ? null : databaseIsolationKey.Trim(),
-            RowsAffected: rowsAffected));
         if (!string.IsNullOrWhiteSpace(databaseIsolationKey))
         {
             _executedWriteDatabaseKeys.Enqueue(databaseIsolationKey.Trim());
@@ -211,6 +259,49 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         if (rowsAffected is > 0)
         {
             Interlocked.Add(ref _reportedRowsAffected, rowsAffected.Value);
+        }
+
+        if (recordSyntheticStatements)
+        {
+            IReadOnlyList<SqlStatementSqlParser.ParsedBatchStatement> parsed =
+                SqlStatementSqlParser.ParseBatchStatements(commandText);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            int dmlCount = parsed.Count(static p => SqlStatementSqlParser.IsWriteOperation(p.Operation));
+            foreach (SqlStatementSqlParser.ParsedBatchStatement p in parsed)
+            {
+                if (!SqlStatementSqlParser.IsWriteOperation(p.Operation))
+                {
+                    continue;
+                }
+
+                int? effectiveRows = dmlCount == 1
+                    ? rowsAffected
+                    : (rowsAffected == 0 ? 0 : null);
+                SqlStatementEvidenceRecord stmt = SqlStatementSqlParser.BuildStatementRecord(
+                    p,
+                    command: null,
+                    observedAtUtc: now,
+                    databaseIsolationKey: databaseIsolationKey,
+                    rowsReturned: null,
+                    rowsAffected: effectiveRows,
+                    filterParamsByStatement: parsed.Count > 1);
+                if (parameterValues is { Count: > 0 })
+                {
+                    List<string> mergedIds = [.. stmt.ReferencedIds];
+                    HashSet<string> seen = new(mergedIds, StringComparer.OrdinalIgnoreCase);
+                    foreach (string val in parameterValues)
+                    {
+                        if (!string.IsNullOrWhiteSpace(val) && seen.Add(val))
+                        {
+                            mergedIds.Add(val);
+                        }
+                    }
+
+                    stmt = stmt with { ReferencedIds = mergedIds };
+                }
+
+                AddSqlStatementRecord(stmt);
+            }
         }
     }
 
@@ -351,12 +442,63 @@ public sealed class SecurityProbeCaptureContext
     internal bool HasAmbientFlowScope => _ambientScope.Value is not null;
 
     /// <summary>
+    /// Gets the active <see cref="SecurityProbeCaptureScope"/> strictly within the current asynchronous
+    /// execution flow (<see cref="AsyncLocal{T}"/>), returning <see langword="null"/> for unrelated
+    /// background services or concurrent hosts.
+    /// </summary>
+    internal SecurityProbeCaptureScope? AmbientScope => _ambientScope.Value;
+
+    /// <summary>
+    /// Resolves the <see cref="SecurityProbeCaptureScope"/> responsible for an outbound HTTP/gRPC call:
+    /// prefers the in-flow <see cref="AmbientScope"/>, and only falls back to the active host scope when
+    /// the outbound request positively carries that scope's <c>CorrelationId</c> or W3C <c>TraceId</c>.
+    /// Unattributed background calls return <see langword="null"/> and never pollute an active probe (Aspect 1 Point 2).
+    /// </summary>
+    internal SecurityProbeCaptureScope? ResolveScopeForOutboundCall(string? correlationId, string? traceId)
+    {
+        SecurityProbeCaptureScope? ambient = _ambientScope.Value;
+        if (ambient is not null)
+        {
+            return ambient;
+        }
+
+        SecurityProbeCaptureScope? fallback = Volatile.Read(ref _activeFallbackScope);
+        if (fallback is null)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(correlationId)
+            && !string.IsNullOrWhiteSpace(fallback.CorrelationId)
+            && string.Equals(correlationId.Trim(), fallback.CorrelationId, StringComparison.OrdinalIgnoreCase))
+        {
+            return fallback;
+        }
+
+        if (string.IsNullOrWhiteSpace(correlationId)
+            && !string.IsNullOrWhiteSpace(traceId)
+            && !string.IsNullOrWhiteSpace(fallback.TraceId)
+            && string.Equals(traceId.Trim(), fallback.TraceId, StringComparison.OrdinalIgnoreCase))
+        {
+            return fallback;
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// Opens a new <see cref="SecurityProbeCaptureScope"/> for an outbound security test probe.
     /// </summary>
     /// <param name="endpoint">The target endpoint node.</param>
     /// <param name="persona">The security persona executing the probe.</param>
+    /// <param name="correlationId">Optional HTTP correlation ID (<c>X-Correlation-Id</c>) for strict outbound attribution.</param>
+    /// <param name="traceId">Optional W3C trace ID for strict outbound attribution.</param>
     /// <returns>The active disposable capture scope.</returns>
-    public SecurityProbeCaptureScope BeginScope(MApiSecurityEndpointNode endpoint, SecurityPersonaKind persona)
+    public SecurityProbeCaptureScope BeginScope(
+        MApiSecurityEndpointNode endpoint,
+        SecurityPersonaKind persona,
+        string? correlationId = null,
+        string? traceId = null)
     {
         MGuard.NotNull(endpoint);
         string probeId = $"secprobe-{Guid.NewGuid():N}";
@@ -377,7 +519,9 @@ public sealed class SecurityProbeCaptureContext
             },
             onSqlObserved: RecordGlobalSqlObservation,
             additionalPassiveWriteTablePatterns: _additionalPassiveWriteTablePatterns,
-            substantiveWriteTableNames: _substantiveWriteTableNames);
+            substantiveWriteTableNames: _substantiveWriteTableNames,
+            correlationId: correlationId,
+            traceId: traceId);
 
         _ambientScope.Value = scope;
         Volatile.Write(ref _activeFallbackScope, scope);

@@ -188,7 +188,7 @@ public sealed class Wave15EventBusProxyAndGrpcMeshTests
         // MeshPrimaryHandlerProxy must hide SocketsHttpHandler so GrpcChannel selects PassiveSubchannelTransport
         Assert.False(ContainsVisibleSocketsHttpHandler(pipeline));
 
-        long virtualCountBefore = VirtualGrpcDownstreamHandler.GlobalVirtualGrpcInterceptCount;
+        long virtualCountBefore = virtualGrpc.TotalInterceptedCalls;
 
         using HttpClient client = new(pipeline, disposeHandler: false);
         byte[] requestFrame = VirtualGrpcDownstreamHandler.WrapGrpcLengthPrefixedFrame(Encoding.UTF8.GetBytes("hello-peer"));
@@ -219,9 +219,9 @@ public sealed class Wave15EventBusProxyAndGrpcMeshTests
         Assert.Equal("SITE-ALPHA", peerState.LastSiteCode);
         Assert.Equal("Bearer mesh-jwt-token", peerState.LastAuthorization);
 
-        // Mesh-routed gRPC call MUST NOT increment VirtualGrpcDownstreamHandler.GlobalVirtualGrpcInterceptCount
+        // Mesh-routed gRPC call MUST NOT increment VirtualGrpcDownstreamHandler.TotalInterceptedCalls
         Assert.Equal(0, virtualGrpc.TotalInterceptedCalls);
-        Assert.Equal(virtualCountBefore, VirtualGrpcDownstreamHandler.GlobalVirtualGrpcInterceptCount);
+        Assert.Equal(virtualCountBefore, virtualGrpc.TotalInterceptedCalls);
         Assert.Empty(virtualGrpc.CapturedCalls);
         Assert.Single(mesh.RecordedCrossServiceCalls, static c =>
             c.SourceService == "bff"
@@ -269,7 +269,7 @@ public sealed class Wave15EventBusProxyAndGrpcMeshTests
         PeerGrpcCaptureState peerState = mesh.GetServiceProvider("peer").GetRequiredService<PeerGrpcCaptureState>();
         VirtualGrpcDownstreamHandler bffVirtualGrpc = mesh.GetServiceProvider("bff").GetRequiredService<VirtualGrpcDownstreamHandler>();
 
-        long virtualCountBefore = VirtualGrpcDownstreamHandler.GlobalVirtualGrpcInterceptCount;
+        long virtualCountBefore = bffVirtualGrpc.TotalInterceptedCalls;
         using HttpClient bffClient = mesh.CreateClient("bff");
         using HttpRequestMessage req = new(HttpMethod.Get, "/api/bff/ping-peer");
         req.Headers.TryAddWithoutValidation("x-site-code", "SITE-BETA");
@@ -284,7 +284,7 @@ public sealed class Wave15EventBusProxyAndGrpcMeshTests
         Assert.Equal("SITE-BETA", peerState.LastSiteCode);
         Assert.Equal("Bearer bff-token", peerState.LastAuthorization);
         Assert.Equal(0, bffVirtualGrpc.TotalInterceptedCalls);
-        Assert.Equal(virtualCountBefore, VirtualGrpcDownstreamHandler.GlobalVirtualGrpcInterceptCount);
+        Assert.Equal(virtualCountBefore, bffVirtualGrpc.TotalInterceptedCalls);
 
         MSecurityAuditReport report = await mesh.RunDeepAuditAsync("bff");
         Assert.NotNull(report);

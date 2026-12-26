@@ -11,6 +11,7 @@ using Muonroi.SecurityTesting.Enterprise.Execution;
 using Muonroi.SecurityTesting.Enterprise.Iast;
 using Muonroi.SecurityTesting.Enterprise.Options;
 using Muonroi.SecurityTesting.Mesh;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Tests;
 
@@ -386,6 +387,7 @@ public sealed class Wave25BodyIdBolaAndMeshOracleTests
 
         ServiceCollection services = new();
         services.AddSingleton(meshHost);
+        services.AddSingleton(virtualGrpc);
         await using ServiceProvider sp = services.BuildServiceProvider();
 
         StatefulCrudAttackRunner runner = CreateRunner(options);
@@ -437,7 +439,23 @@ public sealed class Wave25BodyIdBolaAndMeshOracleTests
                     IsVirtualized: false,
                     PeerSqlReadCount: 1,
                     PeerSqlWriteCount: 1,
-                    PeerSqlWriteTables: ["UserCredentials"]));
+                    PeerSqlWriteTables: ["Credentials"],
+                    PeerSqlStatements:
+                    [
+                        new SqlStatementEvidenceRecord(
+                            Operation: "UPDATE",
+                            TableName: "Credentials",
+                            TablesReferenced: ["Credentials"],
+                            WherePredicates: [new SqlWherePredicateTerm("Id", "=", disposableEntityId)],
+                            ReferencedIds: [disposableEntityId],
+                            HasTenantPredicate: false,
+                            HasOwnerPredicate: false,
+                            IsScalarAggregateQuery: false,
+                            RowsReturned: null,
+                            RowsAffected: 1,
+                            ObservedAtUtc: DateTimeOffset.UtcNow,
+                            SequenceNumber: SqlStatementSqlParser.NextSequenceNumber())
+                    ]));
 
                 // 3. Subsequent downstream notification delivery hits the virtual gRPC stub.
                 using HttpClient grpcClient = new(virtualGrpc, disposeHandler: false);

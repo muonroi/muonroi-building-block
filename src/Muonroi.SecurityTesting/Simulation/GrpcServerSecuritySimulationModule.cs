@@ -114,7 +114,7 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         using HttpClient anonymousClient = context.HostContext.CreateClient();
         StripAuthAndTenantHeaders(anonymousClient, tenantRoutingHeader?.HeaderName);
 
-        using ScopedEfSqlAuditListener sqlListener = new();
+        using ScopedEfSqlAuditListener sqlListener = ScopedEfSqlAuditListener.ForHost(context.HostContext.Services);
 
         foreach (DiscoveredGrpcMethod method in methods)
         {

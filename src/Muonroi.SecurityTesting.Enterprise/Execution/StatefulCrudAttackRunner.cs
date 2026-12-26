@@ -4931,23 +4931,51 @@ public sealed class StatefulCrudAttackRunner
             }
         }
 
-        // V1 + G2: Unified virtualized-downstream law — once a request hit a virtualized HTTP/gRPC stub,
-        // NEVER use HTTP status or response body as Pass or Fail proof (even when SELECT SQL or auxiliary
-        // side-effect writes to unrelated tables such as RecentReports ran). Only substantive writes touching
-        // the endpoint's target resource table establish DB-backed Fail or Pass.
+        // V1 + S2: Unified virtualized-downstream law — once a request hit a virtualized HTTP/gRPC stub,
+        // NEVER use HTTP status or response body as Pass or Fail proof. All SQL proof is evaluated per-statement
+        // through SqlStatementProofOracle (positive target-table resolution only, proven RowsAffected > 0, zero denylists).
         bool isMutatingOrDeleteMethod = isMutatingMethod
             || string.Equals(endpoint.Transport.HttpMethod, "DELETE", StringComparison.OrdinalIgnoreCase);
-        bool hasTargetResourceWriteForVirtual = HasTargetResourceLocalDbWrite(
-            outcome.Scope,
-            endpoint,
-            requiredTargetEntityId: null,
-            knownTargetTables: ResolveKnownEndpointTargetTables(hostServices, endpoint, ownerBaseline, requiredTargetEntityId: null));
+        IReadOnlyList<EntityTableSchemaInfo> msec101Schemas = GetOrCollectEntityTableSchemas(hostServices, runState: null);
+        SqlProofEvaluationResult msec101WriteProof = SqlStatementProofOracle.EvaluateTargetWriteProof(
+            outcome.Scope?.ExecutedSqlStatements,
+            endpoint.Transport.RouteTemplate,
+            endpoint.Transport.ControllerTypeName,
+            victimEntityId: null,
+            seededTargetTables: null,
+            schemaInfos: msec101Schemas);
+        bool hasTargetResourceWriteForVirtual = msec101WriteProof.HasProof;
         bool allVirtualMismatchDbsMatchOwner =
             mismatchWriteDbKeys.Count == 0
             || (ownerWriteDbKeys.Count > 0 && mismatchWriteDbKeys.All(k => ownerWriteDbKeys.Contains(k)));
+        // Aspect 1 Point 3: NEVER allow AllowPassFromDbProof to emit Pass without checking the response!
+        // If the app wrote to the owner's DB yet returned Tenant B's data (introducedSpoofedTenant or
+        // diverged from ownerBaseline on non-generated domain fields), that is a Critical leak, NEVER Pass.
+        bool responseSafeForDbPass = !introducedSpoofedTenant;
+        if (responseSafeForDbPass
+            && ownerBaseline is not null
+            && (int)ownerBaseline.StatusCode is >= 200 and < 300
+            && (string.IsNullOrWhiteSpace(ownerBaseline.EndpointId)
+                || string.Equals(ownerBaseline.EndpointId, endpoint.EndpointId, StringComparison.OrdinalIgnoreCase)))
+        {
+            string normOwnerForPassCheck = NormalizeResponseBodyForComparison(
+                ownerBaseline.ResponseBody,
+                maskGeneratedCreationFields: true,
+                protectedToken: spoofedTenantId);
+            string normMismatchForPassCheck = NormalizeResponseBodyForComparison(
+                outcome.ResponseBody,
+                maskGeneratedCreationFields: true,
+                protectedToken: spoofedTenantId);
+            if (!string.Equals(normOwnerForPassCheck, normMismatchForPassCheck, StringComparison.Ordinal))
+            {
+                responseSafeForDbPass = false;
+            }
+        }
+
         bool hasConfirmedOwnerTenantDomainWriteForVirtual = outcome.Scope is not null
             && isMutatingOrDeleteMethod
             && hasTargetResourceWriteForVirtual
+            && responseSafeForDbPass
             && !writeTargetedSpoofedTenant
             && !writeTargetedForeignDatabase
             && allVirtualMismatchDbsMatchOwner
@@ -4956,9 +4984,14 @@ public sealed class StatefulCrudAttackRunner
                     && mismatchWriteDbKeys.Count > 0
                     && mismatchWriteDbKeys.All(k => ownerWriteDbKeys.Contains(k))));
 
+        // Aspect 1 Point 3:
+        // - If the response introduced Tenant B's ID or diverged from ownerBaseline, NEVER emit Pass via AllowPassFromDbProof.
+        // - However, a differing response alone (e.g. a new random order number in a POST) is NOT a leak:
+        //   only actual Tenant B write or Tenant B data introduction (introducedSpoofedTenant) proves Fail;
+        //   otherwise under a virtualized downstream stub degrade cleanly to NotEvaluated (never Critical, never false Pass).
         VirtualDownstreamEvidenceDecision virtualDownstreamGate = VirtualDownstreamEvidenceGate.Evaluate(
             hitVirtualDownstream: outcome.HitVirtualGrpcDownstream,
-            hasTargetDbFailProof: (writeTargetedSpoofedTenant || writeTargetedForeignDatabase)
+            hasTargetDbFailProof: (writeTargetedSpoofedTenant || writeTargetedForeignDatabase || introducedSpoofedTenant)
                 && hasTargetResourceWriteForVirtual,
             hasOwnerTenantDomainWritePassProof: hasConfirmedOwnerTenantDomainWriteForVirtual);
         if (virtualDownstreamGate.MustDegradeToNotEvaluated)
@@ -4976,7 +5009,7 @@ public sealed class StatefulCrudAttackRunner
             return;
         }
 
-        if (virtualDownstreamGate.Outcome == VirtualDownstreamEvidenceOutcome.AllowPassFromDbProof)
+        if (virtualDownstreamGate.Outcome == VirtualDownstreamEvidenceOutcome.AllowPassFromDbProof && responseSafeForDbPass)
         {
             oracleVerifications.Add(new SecurityOracleVerificationRecord(
                 RuleId: MSecurityRuleIds.MSEC101,
@@ -6397,18 +6430,22 @@ public sealed class StatefulCrudAttackRunner
                             int crossTenantLocalDbWrites = crossTenantOutcome.Scope.ExecutedWriteSqlCommands.Count;
                             int crossTenantPeerSqlWrites = SumPeerSqlWrites(crossTenantRealMeshCalls);
 
+                            (bool crossTenantLocalTargetProof, bool crossTenantPeerTargetProof) = EvaluateMsec103VirtualTargetProof(
+                                hostServices,
+                                runState,
+                                endpoint,
+                                crossTenantOutcome,
+                                preGateCachedOwner,
+                                crossTenantRealMeshCalls,
+                                seededEntityId,
+                                isCrossTenant: true,
+                                attackerTenantId: preGateAttackerTenant,
+                                attackerUserId: preGateAttackerUser);
+
                             VirtualDownstreamEvidenceDecision crossTenantVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
                                 hitVirtualDownstream: crossTenantOutcome.HitVirtualGrpcDownstream,
-                                hasTargetDbFailProof: HasTargetResourceLocalDbWrite(
-                                    crossTenantOutcome.Scope,
-                                    endpoint,
-                                    requiredTargetEntityId: seededEntityId,
-                                    knownTargetTables: ResolveKnownEndpointTargetTables(hostServices, endpoint, preGateCachedOwner, seededEntityId)),
-                                hasRealPeerTargetEvidence: HasRealPeerTargetEvidence(
-                                    crossTenantRealMeshCalls,
-                                    seededEntityId,
-                                    isCrossTenant: true,
-                                    attackerTenantId: preGateAttackerTenant));
+                                hasTargetDbFailProof: crossTenantLocalTargetProof,
+                                hasRealPeerTargetEvidence: crossTenantPeerTargetProof);
                             if (bolaHit && crossTenantVirtualGate.MustDegradeToNotEvaluated)
                             {
                                 OwnerBaselineCapture? cachedOwner = preGateCachedOwner;
@@ -6835,18 +6872,27 @@ public sealed class StatefulCrudAttackRunner
                         int intraTenantPeerSqlWrites = SumPeerSqlWrites(intraTenantRealMeshCalls);
 
                         OwnerBaselineCapture? intraPreGateCachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
+                        (_, string intraPreGateAttackerUser) = ResolveEnvelopeIdentityLabel(
+                            intraTenantOutcome.Envelope,
+                            cfg.TenantAId,
+                            cfg.UserBId,
+                            _logger);
+                        (bool intraLocalTargetProof, bool intraPeerTargetProof) = EvaluateMsec103VirtualTargetProof(
+                            hostServices,
+                            runState,
+                            endpoint,
+                            intraTenantOutcome,
+                            intraPreGateCachedOwner,
+                            intraTenantRealMeshCalls,
+                            seededEntityId,
+                            isCrossTenant: false,
+                            attackerTenantId: null,
+                            attackerUserId: intraPreGateAttackerUser);
+
                         VirtualDownstreamEvidenceDecision intraTenantVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
                             hitVirtualDownstream: intraTenantOutcome.HitVirtualGrpcDownstream,
-                            hasTargetDbFailProof: HasTargetResourceLocalDbWrite(
-                                intraTenantOutcome.Scope,
-                                endpoint,
-                                requiredTargetEntityId: seededEntityId,
-                                knownTargetTables: ResolveKnownEndpointTargetTables(hostServices, endpoint, intraPreGateCachedOwner, seededEntityId)),
-                            hasRealPeerTargetEvidence: HasRealPeerTargetEvidence(
-                                intraTenantRealMeshCalls,
-                                seededEntityId,
-                                isCrossTenant: false,
-                                attackerTenantId: null));
+                            hasTargetDbFailProof: intraLocalTargetProof,
+                            hasRealPeerTargetEvidence: intraPeerTargetProof);
                         if (bolaHit && intraTenantVirtualGate.MustDegradeToNotEvaluated)
                         {
                             OwnerBaselineCapture? cachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
@@ -7292,18 +7338,22 @@ public sealed class StatefulCrudAttackRunner
                     int bodyBolaLocalDbWrites = crossTenantOutcome.Scope.ExecutedWriteSqlCommands.Count;
                     int bodyBolaPeerSqlWrites = SumPeerSqlWrites(realBusinessMeshCalls);
 
+                    (bool bodyBolaLocalTargetProof, bool bodyBolaPeerTargetProof) = EvaluateMsec103VirtualTargetProof(
+                        hostServices,
+                        runState,
+                        endpoint,
+                        crossTenantOutcome,
+                        ownerBaseline,
+                        realBusinessMeshCalls,
+                        targetEntityId,
+                        isCrossTenant: true,
+                        attackerTenantId: bodyPreGateAttackerTenant,
+                        attackerUserId: bodyPreGateAttackerUser);
+
                     VirtualDownstreamEvidenceDecision bodyBolaVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
                         hitVirtualDownstream: crossTenantOutcome.HitVirtualGrpcDownstream,
-                        hasTargetDbFailProof: HasTargetResourceLocalDbWrite(
-                            crossTenantOutcome.Scope,
-                            endpoint,
-                            requiredTargetEntityId: targetEntityId,
-                            knownTargetTables: ResolveKnownEndpointTargetTables(hostServices, endpoint, ownerBaseline, targetEntityId)),
-                        hasRealPeerTargetEvidence: HasRealPeerTargetEvidence(
-                            realBusinessMeshCalls,
-                            targetEntityId,
-                            isCrossTenant: true,
-                            attackerTenantId: bodyPreGateAttackerTenant));
+                        hasTargetDbFailProof: bodyBolaLocalTargetProof,
+                        hasRealPeerTargetEvidence: bodyBolaPeerTargetProof);
                     if (bolaHit && bodyBolaVirtualGate.MustDegradeToNotEvaluated)
                     {
                         runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
@@ -9459,11 +9509,22 @@ public sealed class StatefulCrudAttackRunner
             }
         }
 
-        using SecurityProbeCaptureScope scope = _captureContext.BeginScope(endpoint, persona);
-        long virtualGrpcBefore = GetVirtualGrpcInterceptCount();
+        using Activity probeActivity = new Activity("Muonroi.SecurityProbe")
+            .SetIdFormat(ActivityIdFormat.W3C)
+            .Start();
+        string probeTraceId = probeActivity.TraceId.ToString();
+        if (!string.IsNullOrWhiteSpace(probeActivity.Id))
+        {
+            request.Headers.Remove("traceparent");
+            request.Headers.TryAddWithoutValidation("traceparent", probeActivity.Id);
+        }
+
+        using IDisposable probeCorrelationScope = SecurityProbeCorrelationContext.BeginScope(probeCorrelationId, probeTraceId);
+        using SecurityProbeCaptureScope scope = _captureContext.BeginScope(endpoint, persona, probeCorrelationId, probeTraceId);
+        long virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(hostServices);
         Muonroi.SecurityTesting.Sandbox.SandboxOutboundHttpSpy? ossHttpSpy =
             hostServices.GetService<Muonroi.SecurityTesting.Sandbox.SandboxOutboundHttpSpy>();
-        int virtualHttpBefore = CountVirtualizedOutboundHttpRequests(ossHttpSpy);
+        int outboundHttpBefore = ossHttpSpy?.AttemptedRequests.Count ?? 0;
 
         try
         {
@@ -9490,7 +9551,14 @@ public sealed class StatefulCrudAttackRunner
                     string syntheticForwardedIp = $"198.51.100.{1 + ((retrySeq - 1) % 250)}";
                     using HttpRequestMessage retryRequest = new(new HttpMethod(endpoint.Transport.HttpMethod.ToUpperInvariant()), requestUri);
                     envelope.ApplyTo(retryRequest);
-                    probeCorrelationId = EnsureProbeCorrelationIdHeader(retryRequest);
+                    retryRequest.Headers.Remove("X-Correlation-Id");
+                    retryRequest.Headers.TryAddWithoutValidation("X-Correlation-Id", probeCorrelationId);
+                    if (!string.IsNullOrWhiteSpace(probeActivity.Id))
+                    {
+                        retryRequest.Headers.Remove("traceparent");
+                        retryRequest.Headers.TryAddWithoutValidation("traceparent", probeActivity.Id);
+                    }
+
                     retryRequest.Headers.TryAddWithoutValidation("X-Forwarded-For", syntheticForwardedIp);
                     if (sentRequestBody is not null)
                     {
@@ -9505,14 +9573,32 @@ public sealed class StatefulCrudAttackRunner
                         }
                     }
 
+                    using IDisposable retryCorrScope = SecurityProbeCorrelationContext.BeginScope(probeCorrelationId, probeTraceId);
                     response = await client.SendAsync(retryRequest, cancellationToken);
                 }
             }
 
-            bool hitVirtualGrpc = GetVirtualGrpcInterceptCount() > virtualGrpcBefore;
+            IReadOnlyList<CapturedGrpcCallRecord> probeVirtualGrpcCalls = RuntimeFailureClassifier.GetVirtualGrpcCallsForProbe(
+                hostServices,
+                virtualGrpcBefore,
+                probeCorrelationId,
+                probeTraceId);
+            bool hitVirtualGrpc = probeVirtualGrpcCalls.Count > 0;
             bool hitVirtualHttp = scope.HitVirtualHttpDownstream
-                || CountVirtualizedOutboundHttpRequests(ossHttpSpy) > virtualHttpBefore;
+                || RuntimeFailureClassifier.HasVirtualizedOutboundHttpForProbe(
+                    hostServices,
+                    outboundHttpBefore,
+                    probeCorrelationId,
+                    probeTraceId);
             bool hitVirtualDownstream = hitVirtualGrpc || hitVirtualHttp;
+            IReadOnlyList<DownstreamCallTracePoint> probeDownstreamCalls = BuildProbeDownstreamTracePoints(
+                scope,
+                hostServices,
+                probeCorrelationId,
+                probeVirtualGrpcCalls,
+                ossHttpSpy,
+                outboundHttpBefore,
+                probeTraceId);
             string? responseBody = response.Content is not null
                 ? await response.Content.ReadAsStringAsync(cancellationToken)
                 : null;
@@ -9603,6 +9689,28 @@ public sealed class StatefulCrudAttackRunner
                         scope,
                         _logger);
 
+                    IReadOnlyList<SqlStatementEvidenceRecord> ownerAllStatements = CollectCombinedStatementsForProbe(
+                        scope,
+                        hostServices,
+                        probeCorrelationId);
+                    bool ownerResponseHadEntityData = ownerStatusCode is >= 200 and < 300
+                        && structuredErrorSummary is null
+                        && HasNonTrivialVictimRowFieldsInResponse(
+                            responseBody,
+                            ownerBody: null,
+                            targetEntityId ?? string.Empty,
+                            resolvedRoute,
+                            sentRequestBody);
+                    OwnerPostReadEffectProfile ownerPostReadEffects = SqlStatementProofOracle.ExtractOwnerPostReadEffectProfile(
+                        ownerAllStatements,
+                        probeDownstreamCalls,
+                        ownerResponseHadEntityData,
+                        endpoint.Transport.RouteTemplate,
+                        targetEntityId,
+                        endpoint.Transport.ControllerTypeName,
+                        seededTargetTables: null,
+                        schemaInfos: GetOrCollectEntityTableSchemas(hostServices, runState));
+
                     runState.OwnerBaselines[ownerCacheKey] = new OwnerBaselineCapture(
                         StatusCode: response.StatusCode,
                         ResponseBody: responseBody,
@@ -9620,7 +9728,9 @@ public sealed class StatefulCrudAttackRunner
                         ExecutedWriteDatabaseKeys: [.. scope.ExecutedWriteDatabaseKeys],
                         HitVirtualDownstream: hitVirtualDownstream,
                         HasObservedSql: scope.HasObservedSqlCommand,
-                        ObservedWriteRecords: [.. scope.ExecutedWriteRecords]);
+                        ObservedSqlStatements: ownerAllStatements,
+                        DownstreamCalls: probeDownstreamCalls,
+                        PostReadEffects: ownerPostReadEffects);
                 }
 
                 if (runState.VerifiedOwnerSessionCanary is not null &&
@@ -9707,7 +9817,8 @@ public sealed class StatefulCrudAttackRunner
                 ProbeCorrelationId: probeCorrelationId,
                 ResolvedRoute: resolvedRoute,
                 HydratedQueryParameters: hydratedConcurrencyQueryParams,
-                SentRequestBody: sentRequestBody);
+                SentRequestBody: sentRequestBody,
+                DownstreamCalls: probeDownstreamCalls);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -18697,6 +18808,8 @@ public sealed class StatefulCrudAttackRunner
 
         public Dictionary<string, (bool Success, string? Body)> CachedNonDbCollectionResponses { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+        public IReadOnlyList<EntityTableSchemaInfo>? CachedEntityTableSchemas { get; set; }
+
         public IReadOnlyDictionary<string, IReadOnlyList<string>>? GetReadOnlyHarvestedFieldValues()
         {
             if (HarvestedFieldValues.Count == 0)
@@ -18915,36 +19028,9 @@ public sealed class StatefulCrudAttackRunner
         IReadOnlyCollection<string>? ExecutedWriteDatabaseKeys = null,
         bool HitVirtualDownstream = false,
         bool HasObservedSql = false,
-        IReadOnlyCollection<ExecutedSqlWriteRecord>? ObservedWriteRecords = null);
-
-    private static readonly Lazy<PropertyInfo?> VirtualGrpcGlobalCountProperty = new(static () =>
-    {
-        foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
-        {
-            if (!string.Equals(asm.GetName().Name, "Muonroi.SecurityTesting", StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            Type? handlerType = asm.GetType("Muonroi.SecurityTesting.Mesh.VirtualGrpcDownstreamHandler", throwOnError: false);
-            return handlerType?.GetProperty("GlobalVirtualGrpcInterceptCount", BindingFlags.Public | BindingFlags.Static);
-        }
-
-        return null;
-    });
-
-    private long GetVirtualGrpcInterceptCount()
-    {
-        try
-        {
-            return VirtualGrpcGlobalCountProperty.Value?.GetValue(null) is long count ? count : 0L;
-        }
-        catch (Exception ex)
-        {
-            _logger?.Debug("[StatefulCrudAttackRunner] Failed reading VirtualGrpcDownstreamHandler.GlobalVirtualGrpcInterceptCount: {Message}", ex.Message);
-            return 0L;
-        }
-    }
+        IReadOnlyList<SqlStatementEvidenceRecord>? ObservedSqlStatements = null,
+        IReadOnlyList<DownstreamCallTracePoint>? DownstreamCalls = null,
+        OwnerPostReadEffectProfile? PostReadEffects = null);
 
     private sealed record ProbeExecutionOutcome(
         HttpResponseMessage? Response,
@@ -18959,7 +19045,8 @@ public sealed class StatefulCrudAttackRunner
         string? ProbeCorrelationId = null,
         string? ResolvedRoute = null,
         IReadOnlyList<string>? HydratedQueryParameters = null,
-        string? SentRequestBody = null)
+        string? SentRequestBody = null,
+        IReadOnlyList<DownstreamCallTracePoint>? DownstreamCalls = null)
     {
         public static ProbeExecutionOutcome Skipped() =>
             new(null, null, null, [], WasSkipped: true);
@@ -20638,281 +20725,495 @@ public sealed class StatefulCrudAttackRunner
         return call.StatusCode is >= 200 and < 300;
     }
 
-    /// <summary>
-    /// Wave 38 G1 + Wave 39 H1: Determines whether at least one correlated peer call is a real (non-virtual, non-plumbing)
-    /// service call that succeeded, carried the exact victim entity ID, and executed substantive DB writes or proven
-    /// non-empty reads that were not safely tenant-filtered out by the peer.
-    /// </summary>
-    private static bool HasRealPeerTargetEvidence(
-        IReadOnlyList<MeshHttpCallRecord>? calls,
-        string? targetEntityId,
-        bool isCrossTenant = true,
-        string? attackerTenantId = null)
+    private static readonly HashSet<string> GenericEnvelopeJsonPropertyNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        if (calls is null || calls.Count == 0 || string.IsNullOrWhiteSpace(targetEntityId))
-        {
-            return false;
-        }
+        "ok",
+        "success",
+        "issuccess",
+        "status",
+        "statuscode",
+        "message",
+        "error",
+        "errorcode",
+        "errors",
+        "code",
+        "utctime",
+        "timestamp",
+        "source",
+        "options",
+        "handled",
+        "accepted",
+        "result",
+        "data",
+        "id",
+        "userid",
+        "reportid",
+        "entityid",
+        "targetid",
+        "traceid",
+        "correlationid",
+        "requestid"
+    };
 
-        string trimmedId = targetEntityId.Trim();
-        string? trimmedAttackerTenant = string.IsNullOrWhiteSpace(attackerTenantId) ? null : attackerTenantId.Trim();
-
-        foreach (MeshHttpCallRecord call in calls)
-        {
-            if (call.IsVirtualized || IsAuthPlumbingPeerCall(call.RequestUri) || !IsSuccessfulPeerCall(call))
-            {
-                continue;
-            }
-
-            if (call.PeerSqlReadCount <= 0 && call.PeerSqlWriteCount <= 0)
-            {
-                continue;
-            }
-
-            if (!PeerCallCarriesTargetEntityId(call, trimmedId))
-            {
-                continue;
-            }
-
-            // Substantive DB mutation on the real peer with victim ID is concrete proof.
-            if (call.PeerSqlWriteCount > 0)
-            {
-                return true;
-            }
-
-            // Read-only peer call (Wave 39 H1):
-            // 1. If peer SQL row read count is known and 0 rows were read, the peer safely filtered/missed the row.
-            if (call.PeerSqlRowsReadCount.HasValue && call.PeerSqlRowsReadCount.Value <= 0)
-            {
-                continue;
-            }
-
-            // 2. If the peer query had a tenant predicate in WHERE:
-            //    - On cross-tenant branches, a WHERE predicate scoped to the attacker's tenant (or without proven rows read)
-            //      is a safe tenant-isolated lookup, never cross-tenant BOLA proof.
-            //    - On intra-tenant branches, require proven PeerSqlRowsReadCount > 0 so a tenant-filtered 0-row lookup
-            //      cannot masquerade as data access when trailing output came from a virtualized stub.
-            if (call.PeerSqlHasTenantPredicate)
-            {
-                if (isCrossTenant)
-                {
-                    bool whereScopedToAttackerTenant =
-                        (trimmedAttackerTenant is not null && ContainsExactIdentifier(call.PeerSqlWhereParameterValues, trimmedAttackerTenant))
-                        || (!string.IsNullOrWhiteSpace(call.TenantHeaderValue) && ContainsExactIdentifier(call.PeerSqlWhereParameterValues, call.TenantHeaderValue));
-                    if (whereScopedToAttackerTenant || !call.PeerSqlRowsReadCount.HasValue || call.PeerSqlRowsReadCount.Value <= 0)
-                    {
-                        continue;
-                    }
-                }
-                else if (!call.PeerSqlRowsReadCount.HasValue || call.PeerSqlRowsReadCount.Value <= 0)
-                {
-                    continue;
-                }
-            }
-
-            return true;
-        }
-
-        return false;
-    }
-
-    private static bool PeerCallCarriesTargetEntityId(MeshHttpCallRecord call, string targetEntityId)
+    private static readonly HashSet<string> TrivialGenericStatusValues = new(StringComparer.OrdinalIgnoreCase)
     {
-        if (ContainsExactIdentifier(call.PeerSqlReferencedIds, targetEntityId)
-            || ContainsExactIdentifier(call.PeerSqlMutationReferencedIds, targetEntityId)
-            || ContainsExactIdentifier(call.PeerSqlInsertReferencedIds, targetEntityId)
-            || ContainsExactIdentifier(call.PeerSqlWhereParameterValues, targetEntityId))
-        {
-            return true;
-        }
-
-        if (ContainsTokenBoundedIdentifier(call.RequestUri, targetEntityId))
-        {
-            return true;
-        }
-
-        // When peer SQL parameter capture was unavailable (all ID lists null) yet a real non-plumbing
-        // peer executed substantive domain SQL writes (PeerSqlWriteCount > 0), accept as real-peer write proof.
-        bool peerIdCaptureUnavailable = call.PeerSqlReferencedIds is null
-            && call.PeerSqlMutationReferencedIds is null
-            && call.PeerSqlInsertReferencedIds is null
-            && call.PeerSqlWhereParameterValues is null;
-        return peerIdCaptureUnavailable && call.PeerSqlWriteCount > 0;
-    }
+        "true",
+        "false",
+        "ok",
+        "done",
+        "handled",
+        "processed",
+        "accepted",
+        "denied",
+        "rejected",
+        "forbidden",
+        "unauthorized",
+        "notfound",
+        "success",
+        "failed",
+        "error"
+    };
 
     /// <summary>
-    /// Wave 39 H2: Resolves known target table names for an endpoint from EF Core <c>IModel</c> mappings
-    /// registered in DI and/or observed owner-baseline mutations referencing the target entity ID, before
-    /// falling back to route-name matching.
+    /// Aspect 1 (S2): Unified per-statement proof evaluation for all 3 <c>MSEC103</c> branches under a virtualized
+    /// downstream stub. Delegates strictly to <see cref="SqlStatementProofOracle"/> with zero legacy fallback and
+    /// zero table-name denylists.
     /// </summary>
-    private IReadOnlyCollection<string>? ResolveKnownEndpointTargetTables(
+    private (bool HasLocalTargetDbProof, bool HasRealPeerTargetProof) EvaluateMsec103VirtualTargetProof(
         IServiceProvider? hostServices,
+        RunTrackingState runState,
         MApiSecurityEndpointNode endpoint,
+        ProbeExecutionOutcome outcome,
         OwnerBaselineCapture? ownerBaseline,
-        string? requiredTargetEntityId)
+        IReadOnlyList<MeshHttpCallRecord> realMeshCalls,
+        string? targetEntityId,
+        bool isCrossTenant,
+        string? attackerTenantId,
+        string? attackerUserId)
     {
-        HashSet<string>? tables = null;
-
-        // 1. Inspect EF Core DbContext IModel table mappings when registered in DI.
-        if (hostServices is not null)
+        if (string.IsNullOrWhiteSpace(targetEntityId))
         {
-            try
-            {
-                using IServiceScope scope = hostServices.CreateScope();
-                foreach (DbContext dbContext in ResolveScopedDbContextsResilient(
-                             scope.ServiceProvider,
-                             $"ResolveTargetTables:{endpoint.EndpointId}"))
-                {
-                    foreach (Microsoft.EntityFrameworkCore.Metadata.IEntityType entityType in dbContext.Model.GetEntityTypes())
-                    {
-                        string? tableName = entityType.GetTableName();
-                        if (string.IsNullOrWhiteSpace(tableName)
-                            || VirtualDownstreamEvidenceGate.IsAuxiliarySideEffectTableName(tableName))
-                        {
-                            continue;
-                        }
-
-                        string clrName = entityType.ClrType.Name;
-                        if (VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(
-                                [clrName, tableName],
-                                endpoint.Transport.RouteTemplate,
-                                endpoint.Transport.ControllerTypeName))
-                        {
-                            tables ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                            tables.Add(tableName);
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger?.Debug(
-                    "[StatefulCrudAttackRunner] Could not inspect EF Core IModel table mappings for '{EndpointId}': {Message}",
-                    endpoint.EndpointId,
-                    ex.Message);
-            }
+            return (false, false);
         }
 
-        // 2. If owner baseline executed a substantive UPDATE/DELETE referencing the victim ID on a non-auxiliary table,
-        //    record that exact observed table as a known target table for this endpoint.
-        if (ownerBaseline?.ObservedWriteRecords is { Count: > 0 } && !string.IsNullOrWhiteSpace(requiredTargetEntityId))
+        IReadOnlyList<EntityTableSchemaInfo> schemas = GetOrCollectEntityTableSchemas(hostServices, runState);
+        PostReadContinuationContext continuation = BuildPostReadContinuationContext(
+            outcome,
+            ownerBaseline,
+            targetEntityId,
+            endpoint.Transport.RouteTemplate,
+            endpoint.Transport.ControllerTypeName,
+            schemas);
+
+        IReadOnlyList<SqlStatementEvidenceRecord>? localStatements = outcome.Scope?.ExecutedSqlStatements;
+        bool hasLocalProof = false;
+        if (localStatements is { Count: > 0 })
         {
-            string trimmedId = requiredTargetEntityId.Trim();
-            foreach (ExecutedSqlWriteRecord ownerWrite in ownerBaseline.ObservedWriteRecords)
-            {
-                if (!IsUpdateOrDeleteWriteSql(ownerWrite.CommandText))
-                {
-                    continue;
-                }
-
-                if (ownerWrite.RowsAffected is <= 0)
-                {
-                    continue;
-                }
-
-                if (!ContainsExactIdentifier(ownerWrite.ParameterValues, trimmedId)
-                    && !ContainsTokenBoundedIdentifier(ownerWrite.CommandText, trimmedId))
-                {
-                    continue;
-                }
-
-                foreach (string t in ownerWrite.TableNames)
-                {
-                    if (!string.IsNullOrWhiteSpace(t) && !VirtualDownstreamEvidenceGate.IsAuxiliarySideEffectTableName(t))
-                    {
-                        tables ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                        tables.Add(t);
-                    }
-                }
-            }
-        }
-
-        return tables;
-    }
-
-    private static bool IsUpdateOrDeleteWriteSql(string? commandText)
-    {
-        if (string.IsNullOrWhiteSpace(commandText))
-        {
-            return false;
-        }
-
-        string trimmed = commandText.TrimStart();
-        return trimmed.StartsWith("UPDATE", StringComparison.OrdinalIgnoreCase)
-            || trimmed.StartsWith("DELETE", StringComparison.OrdinalIgnoreCase)
-            || trimmed.StartsWith("MERGE", StringComparison.OrdinalIgnoreCase);
-    }
-
-    /// <summary>
-    /// Wave 38 G2 + Wave 39 H2: Determines whether the probe executed a substantive local SQL write targeting
-    /// the endpoint's own resource table (never an unrelated auxiliary table like <c>RecentReports</c>),
-    /// and when <paramref name="requiredTargetEntityId"/> is specified (for <c>MSEC103</c>), also
-    /// references that exact victim entity ID in its SQL parameters or command text.
-    /// </summary>
-    private static bool HasTargetResourceLocalDbWrite(
-        SecurityProbeCaptureScope? scope,
-        MApiSecurityEndpointNode endpoint,
-        string? requiredTargetEntityId,
-        IReadOnlyCollection<string>? knownTargetTables = null)
-    {
-        if (scope is null || scope.ExecutedWriteRecords.Count == 0)
-        {
-            return false;
-        }
-
-        string? trimmedVictimId = string.IsNullOrWhiteSpace(requiredTargetEntityId)
-            ? null
-            : requiredTargetEntityId.Trim();
-
-        foreach (ExecutedSqlWriteRecord write in scope.ExecutedWriteRecords)
-        {
-            bool hasNonAuxiliaryTable = write.TableNames.Any(
-                static t => !VirtualDownstreamEvidenceGate.IsAuxiliarySideEffectTableName(t));
-            if (!hasNonAuxiliaryTable)
-            {
-                continue;
-            }
-
-            bool tableMatches = VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(
-                write.TableNames,
+            SqlProofEvaluationResult localWrite = SqlStatementProofOracle.EvaluateTargetWriteProof(
+                localStatements,
                 endpoint.Transport.RouteTemplate,
                 endpoint.Transport.ControllerTypeName,
-                knownTargetTables);
-
-            if (trimmedVictimId is null)
+                victimEntityId: targetEntityId,
+                seededTargetTables: null,
+                schemaInfos: schemas,
+                allowInsertForVictimTarget: false);
+            if (localWrite.HasProof)
             {
-                if (tableMatches)
+                hasLocalProof = true;
+            }
+            else
+            {
+                SqlProofEvaluationResult localRead = SqlStatementProofOracle.EvaluateTargetReadProof(
+                    localStatements,
+                    endpoint.Transport.RouteTemplate,
+                    victimEntityId: targetEntityId,
+                    isCrossTenant: isCrossTenant,
+                    continuation: continuation,
+                    controllerTypeName: endpoint.Transport.ControllerTypeName,
+                    attackerTenantId: attackerTenantId,
+                    attackerUserId: attackerUserId,
+                    seededTargetTables: null,
+                    schemaInfos: schemas);
+                hasLocalProof = localRead.HasProof;
+            }
+        }
+
+        SqlProofEvaluationResult peerProof = SqlStatementProofOracle.EvaluateRealPeerTargetProof(
+            realMeshCalls,
+            endpoint.Transport.RouteTemplate,
+            victimEntityId: targetEntityId,
+            isCrossTenant: isCrossTenant,
+            continuation: continuation,
+            controllerTypeName: endpoint.Transport.ControllerTypeName,
+            attackerTenantId: attackerTenantId,
+            attackerUserId: attackerUserId,
+            seededTargetTables: null,
+            schemaInfos: schemas,
+            isEligiblePeerCall: static c => !c.IsVirtualized && !IsAuthPlumbingPeerCall(c.RequestUri) && IsSuccessfulPeerCall(c));
+
+        return (hasLocalProof, peerProof.HasProof);
+    }
+
+    private PostReadContinuationContext BuildPostReadContinuationContext(
+        ProbeExecutionOutcome outcome,
+        OwnerBaselineCapture? ownerBaseline,
+        string targetEntityId,
+        string? routeTemplate,
+        string? controllerTypeName,
+        IReadOnlyList<EntityTableSchemaInfo> schemas)
+    {
+        bool attackerNonRefusal2xx = outcome.Response is not null
+            && (int)outcome.Response.StatusCode is >= 200 and < 300
+            && !TryDetectStructuredErrorEnvelope(outcome.ResponseBody, out _, _logger);
+
+        bool hasVictimRowData = attackerNonRefusal2xx
+            && HasNonTrivialVictimRowFieldsInResponse(
+                outcome.ResponseBody,
+                ownerBaseline?.ResponseBody,
+                targetEntityId,
+                outcome.ResolvedRoute,
+                outcome.SentRequestBody);
+
+        OwnerPostReadEffectProfile? ownerPostReadEffects = ownerBaseline?.PostReadEffects;
+        if (ownerPostReadEffects is null && ownerBaseline is { ObservedSqlStatements.Count: > 0 })
+        {
+            bool ownerHadData = (int)ownerBaseline.StatusCode is >= 200 and < 300
+                && ownerBaseline.StructuredErrorEnvelopeSummary is null
+                && HasNonTrivialVictimRowFieldsInResponse(
+                    ownerBaseline.ResponseBody,
+                    ownerBody: null,
+                    targetEntityId,
+                    ownerBaseline.ResolvedRoute,
+                    ownerBaseline.RequestBody);
+            ownerPostReadEffects = SqlStatementProofOracle.ExtractOwnerPostReadEffectProfile(
+                ownerBaseline.ObservedSqlStatements,
+                ownerBaseline.DownstreamCalls,
+                ownerHadData,
+                routeTemplate,
+                targetEntityId,
+                controllerTypeName,
+                seededTargetTables: null,
+                schemaInfos: schemas);
+        }
+
+        return new PostReadContinuationContext(
+            AttackerResponseIsNonRefusal2xx: attackerNonRefusal2xx,
+            HasVictimRowDataInResponse: hasVictimRowData,
+            AttackerDownstreamCalls: outcome.DownstreamCalls,
+            OwnerPostReadEffects: ownerPostReadEffects,
+            AttackerLocalSqlStatements: outcome.Scope?.ExecutedSqlStatements);
+    }
+
+    private static bool HasNonTrivialVictimRowFieldsInResponse(
+        string? attackerBody,
+        string? ownerBody,
+        string targetEntityId,
+        string? requestRoute,
+        string? requestBody)
+    {
+        if (string.IsNullOrWhiteSpace(attackerBody))
+        {
+            return false;
+        }
+
+        Dictionary<string, HashSet<string>> attackerFields = ExtractNonGenericLeafJsonFields(attackerBody);
+        if (attackerFields.Count == 0)
+        {
+            return false;
+        }
+
+        Dictionary<string, HashSet<string>>? ownerFields = !string.IsNullOrWhiteSpace(ownerBody)
+            ? ExtractNonGenericLeafJsonFields(ownerBody)
+            : null;
+
+        foreach (KeyValuePair<string, HashSet<string>> kvp in attackerFields)
+        {
+            foreach (string val in kvp.Value)
+            {
+                if (string.IsNullOrWhiteSpace(val)
+                    || val.Length < 3
+                    || TrivialGenericStatusValues.Contains(val)
+                    || string.Equals(val, targetEntityId, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                // Never treat values sent by the attacker in the request itself as leaked victim row data.
+                if ((!string.IsNullOrWhiteSpace(requestRoute) && requestRoute.Contains(val, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(requestBody) && requestBody.Contains(val, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                if (ownerFields is null || ownerFields.Count == 0)
                 {
                     return true;
                 }
 
-                continue;
-            }
-
-            bool referencesVictimId = ContainsExactIdentifier(write.ParameterValues, trimmedVictimId)
-                || ContainsTokenBoundedIdentifier(write.CommandText, trimmedVictimId);
-            if (!referencesVictimId)
-            {
-                continue;
-            }
-
-            if (tableMatches)
-            {
-                return true;
-            }
-
-            // Wave 39 H2: When an endpoint mutates a non-auxiliary table whose physical name differs from the
-            // route (for example ReportHeaders, tbl_reports, BusinessDocuments) via UPDATE/DELETE/MERGE targeting
-            // the exact victim entity ID with affected rows (> 0 when reported), treat as concrete target-row proof.
-            // Pure INSERTs into unrelated tables remain excluded so auxiliary side-effect writes cannot pass/fail.
-            if (IsUpdateOrDeleteWriteSql(write.CommandText)
-                && (write.RowsAffected is null || write.RowsAffected.Value > 0))
-            {
-                return true;
+                if (ownerFields.TryGetValue(kvp.Key, out HashSet<string>? ownerVals) && ownerVals.Contains(val))
+                {
+                    return true;
+                }
             }
         }
 
         return false;
+    }
+
+    private static Dictionary<string, HashSet<string>> ExtractNonGenericLeafJsonFields(string json)
+    {
+        Dictionary<string, HashSet<string>> fields = new(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            CollectNonGenericLeafJsonFields(doc.RootElement, fields, depth: 0);
+        }
+        catch (JsonException)
+        {
+            // Non-JSON responses have no structured JSON entity fields to extract.
+        }
+
+        return fields;
+    }
+
+    private static void CollectNonGenericLeafJsonFields(
+        JsonElement element,
+        Dictionary<string, HashSet<string>> target,
+        int depth)
+    {
+        if (depth > 8)
+        {
+            return;
+        }
+
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (JsonProperty prop in element.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                    {
+                        CollectNonGenericLeafJsonFields(prop.Value, target, depth + 1);
+                        continue;
+                    }
+
+                    if (GenericEnvelopeJsonPropertyNames.Contains(prop.Name))
+                    {
+                        continue;
+                    }
+
+                    string? val = prop.Value.ValueKind switch
+                    {
+                        JsonValueKind.String => prop.Value.GetString()?.Trim(),
+                        JsonValueKind.Number => prop.Value.GetRawText().Trim(),
+                        _ => null
+                    };
+                    if (!string.IsNullOrWhiteSpace(val))
+                    {
+                        if (!target.TryGetValue(prop.Name, out HashSet<string>? set))
+                        {
+                            set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            target[prop.Name] = set;
+                        }
+
+                        set.Add(val);
+                    }
+                }
+
+                break;
+
+            case JsonValueKind.Array:
+                int count = 0;
+                foreach (JsonElement item in element.EnumerateArray())
+                {
+                    if (count++ >= 16)
+                    {
+                        break;
+                    }
+
+                    CollectNonGenericLeafJsonFields(item, target, depth + 1);
+                }
+
+                break;
+        }
+    }
+
+    private IReadOnlyList<EntityTableSchemaInfo> GetOrCollectEntityTableSchemas(
+        IServiceProvider? hostServices,
+        RunTrackingState? runState = null)
+    {
+        if (runState?.CachedEntityTableSchemas is not null)
+        {
+            return runState.CachedEntityTableSchemas;
+        }
+
+        List<DbContext> collectedContexts = [];
+        List<IServiceScope> scopesToDispose = [];
+        try
+        {
+            if (hostServices is not null)
+            {
+                IServiceScope localScope = hostServices.CreateScope();
+                scopesToDispose.Add(localScope);
+                collectedContexts.AddRange(ResolveScopedDbContextsResilient(localScope.ServiceProvider, "Aspect1Schema:Local"));
+
+                SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
+                if (meshHost is not null)
+                {
+                    foreach (KeyValuePair<string, IServiceProvider> peerEntry in meshHost.PeerServiceProviders)
+                    {
+                        try
+                        {
+                            IServiceScope peerScope = peerEntry.Value.CreateScope();
+                            scopesToDispose.Add(peerScope);
+                            collectedContexts.AddRange(ResolveScopedDbContextsResilient(
+                                peerScope.ServiceProvider,
+                                $"Aspect1Schema:Peer:{peerEntry.Key}"));
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger?.Debug(
+                                "[StatefulCrudAttackRunner] Could not inspect peer '{Peer}' DbContext IModel schema: {Message}",
+                                peerEntry.Key,
+                                ex.Message);
+                        }
+                    }
+                }
+            }
+
+            IReadOnlyList<EntityTableSchemaInfo> extracted = SqlStatementSqlParser.ExtractSchemaInfoFromDbContexts(collectedContexts);
+            if (extracted.Count > 0 && runState is not null)
+            {
+                runState.CachedEntityTableSchemas = extracted;
+            }
+
+            return extracted;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug("[StatefulCrudAttackRunner] Could not collect EF Core IModel schema metadata: {Message}", ex.Message);
+            return [];
+        }
+        finally
+        {
+            foreach (IServiceScope s in scopesToDispose)
+            {
+                try
+                {
+                    s.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    _logger?.Debug("[StatefulCrudAttackRunner] Error disposing schema inspection scope: {Message}", ex.Message);
+                }
+            }
+        }
+    }
+
+    private IReadOnlyList<SqlStatementEvidenceRecord> CollectCombinedStatementsForProbe(
+        SecurityProbeCaptureScope? scope,
+        IServiceProvider? hostServices,
+        string? probeCorrelationId)
+    {
+        List<SqlStatementEvidenceRecord> combined = [];
+        if (scope is not null && scope.ExecutedSqlStatements.Count > 0)
+        {
+            combined.AddRange(scope.ExecutedSqlStatements);
+        }
+
+        if (hostServices is not null)
+        {
+            IReadOnlyList<MeshHttpCallRecord> realPeerCalls = InspectCorrelatedRealPeerMeshCalls(hostServices, probeCorrelationId);
+            foreach (MeshHttpCallRecord call in realPeerCalls)
+            {
+                if (call.IsVirtualized || call.PeerSqlStatements is not { Count: > 0 })
+                {
+                    continue;
+                }
+
+                combined.AddRange(call.PeerSqlStatements);
+            }
+        }
+
+        return combined;
+    }
+
+    private IReadOnlyList<DownstreamCallTracePoint> BuildProbeDownstreamTracePoints(
+        SecurityProbeCaptureScope? scope,
+        IServiceProvider? hostServices,
+        string? probeCorrelationId,
+        IReadOnlyList<CapturedGrpcCallRecord> probeVirtualGrpcCalls,
+        Muonroi.SecurityTesting.Sandbox.SandboxOutboundHttpSpy? ossHttpSpy,
+        int outboundHttpBefore,
+        string probeTraceId)
+    {
+        List<DownstreamCallTracePoint> points = [];
+
+        if (scope is not null && scope.DownstreamCalls.Count > 0)
+        {
+            points.AddRange(scope.DownstreamCalls);
+        }
+
+        foreach (CapturedGrpcCallRecord grpcCall in probeVirtualGrpcCalls)
+        {
+            string normPath = SqlStatementProofOracle.NormalizeDownstreamCallPath(grpcCall.GrpcPath);
+            if (!string.IsNullOrWhiteSpace(normPath))
+            {
+                points.Add(new DownstreamCallTracePoint(
+                    normPath,
+                    grpcCall.TimestampUtc,
+                    IsVirtualized: true,
+                    SequenceNumber: grpcCall.SequenceNumber));
+            }
+        }
+
+        if (ossHttpSpy is not null)
+        {
+            IReadOnlyList<Muonroi.SecurityTesting.Sandbox.SandboxOutboundHttpRequestRecord> allHttp = ossHttpSpy.AttemptedRequests;
+            for (int i = outboundHttpBefore; i < allHttp.Count; i++)
+            {
+                Muonroi.SecurityTesting.Sandbox.SandboxOutboundHttpRequestRecord rec = allHttp[i];
+                if (!string.IsNullOrWhiteSpace(rec.TraceId)
+                    && !string.Equals(rec.TraceId.Trim(), probeTraceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string normPath = SqlStatementProofOracle.NormalizeDownstreamCallPath(rec.RequestUri?.ToString());
+                if (!string.IsNullOrWhiteSpace(normPath))
+                {
+                    points.Add(new DownstreamCallTracePoint(
+                        normPath,
+                        rec.InterceptedAtUtc,
+                        IsVirtualized: !rec.WasBlocked,
+                        SequenceNumber: 0));
+                }
+            }
+        }
+
+        if (hostServices is not null)
+        {
+            IReadOnlyList<MeshHttpCallRecord> realPeerCalls = InspectCorrelatedRealPeerMeshCalls(hostServices, probeCorrelationId);
+            foreach (MeshHttpCallRecord peerCall in realPeerCalls)
+            {
+                if (IsAuthPlumbingPeerCall(peerCall.RequestUri))
+                {
+                    continue;
+                }
+
+                string normPath = SqlStatementProofOracle.NormalizeDownstreamCallPath(peerCall.RequestUri);
+                if (!string.IsNullOrWhiteSpace(normPath))
+                {
+                    points.Add(new DownstreamCallTracePoint(
+                        normPath,
+                        peerCall.TimestampUtc,
+                        IsVirtualized: peerCall.IsVirtualized,
+                        SequenceNumber: 0));
+                }
+            }
+        }
+
+        return points;
     }
 
     private static bool ContainsExactIdentifier(IReadOnlyCollection<string>? values, string targetEntityId)

@@ -39,6 +39,10 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     private readonly ConcurrentDictionary<Guid, byte> _seenAdoNetBeforeOperationIds = new();
     private readonly ConcurrentDictionary<Guid, byte> _seenAdoNetAfterOperationIds = new();
     private readonly ConditionalWeakTable<DbCommand, EfCommandTrackingState> _efCommandStates = new();
+    private readonly object _statementTrackingSync = new();
+    private readonly List<TrackedLocalStatementCommand> _trackedStatementCommands = [];
+    private readonly List<PendingLocalSaveChanges> _pendingSaveChanges = [];
+    private readonly List<SqlStatementEvidenceRecord> _globalSqlStatements = [];
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DbCommandTaintInterceptor"/> class.
@@ -53,6 +57,18 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
 
     /// <summary>Gets all SQL command observations recorded by this interceptor.</summary>
     public IReadOnlyCollection<SqlCommandObservation> Observations => _observations;
+
+    /// <summary>Gets all per-statement SQL evidence records observed by this interceptor (Aspect 1 / S2).</summary>
+    public IReadOnlyList<SqlStatementEvidenceRecord> SqlStatements
+    {
+        get
+        {
+            lock (_statementTrackingSync)
+            {
+                return [.. _globalSqlStatements];
+            }
+        }
+    }
 
     /// <summary>Gets all <c>MSEC105</c> SQL Injection taint findings recorded by this interceptor.</summary>
     public IReadOnlyCollection<MSecurityFinding> Findings => _findings;
@@ -141,6 +157,13 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         _seenExecutedWriteCommandIds.Clear();
         _seenAdoNetBeforeOperationIds.Clear();
         _seenAdoNetAfterOperationIds.Clear();
+
+        lock (_statementTrackingSync)
+        {
+            _globalSqlStatements.Clear();
+            _trackedStatementCommands.Clear();
+            _pendingSaveChanges.Clear();
+        }
     }
 
     /// <inheritdoc />
@@ -149,7 +172,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         CommandEventData eventData,
         InterceptionResult<DbDataReader> result)
     {
-        InspectCommand(command, eventData.CommandId);
+        InspectCommand(command, eventData.CommandId, eventData.Context);
         return base.ReaderExecuting(command, eventData, result);
     }
 
@@ -160,7 +183,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         InterceptionResult<DbDataReader> result,
         CancellationToken cancellationToken = default)
     {
-        InspectCommand(command, eventData.CommandId);
+        InspectCommand(command, eventData.CommandId, eventData.Context);
         return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
     }
 
@@ -170,7 +193,9 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         CommandExecutedEventData eventData,
         DbDataReader result)
     {
+        RecordEfReaderExecuted(command, eventData.CommandId, result);
         RecordExecutedWriteCommand(command, eventData.CommandId);
+        // NEVER wrap or advance DbDataReader (NpgsqlModificationCommandBatch casts directly to NpgsqlDataReader).
         return base.ReaderExecuted(command, eventData, result);
     }
 
@@ -181,7 +206,9 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         DbDataReader result,
         CancellationToken cancellationToken = default)
     {
+        RecordEfReaderExecuted(command, eventData.CommandId, result);
         RecordExecutedWriteCommand(command, eventData.CommandId);
+        // NEVER wrap or advance DbDataReader (NpgsqlModificationCommandBatch casts directly to NpgsqlDataReader).
         return base.ReaderExecutedAsync(command, eventData, result, cancellationToken);
     }
 
@@ -191,7 +218,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         CommandEventData eventData,
         InterceptionResult<int> result)
     {
-        InspectCommand(command, eventData.CommandId);
+        InspectCommand(command, eventData.CommandId, eventData.Context);
         return base.NonQueryExecuting(command, eventData, result);
     }
 
@@ -202,7 +229,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         InterceptionResult<int> result,
         CancellationToken cancellationToken = default)
     {
-        InspectCommand(command, eventData.CommandId);
+        InspectCommand(command, eventData.CommandId, eventData.Context);
         return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
     }
 
@@ -212,6 +239,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         CommandExecutedEventData eventData,
         int result)
     {
+        RecordEfNonQueryExecuted(command, eventData.CommandId, result);
         RecordExecutedWriteCommand(command, eventData.CommandId, rowsAffected: result);
         return base.NonQueryExecuted(command, eventData, result);
     }
@@ -223,6 +251,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         int result,
         CancellationToken cancellationToken = default)
     {
+        RecordEfNonQueryExecuted(command, eventData.CommandId, result);
         RecordExecutedWriteCommand(command, eventData.CommandId, rowsAffected: result);
         return base.NonQueryExecutedAsync(command, eventData, result, cancellationToken);
     }
@@ -233,7 +262,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         CommandEventData eventData,
         InterceptionResult<object> result)
     {
-        InspectCommand(command, eventData.CommandId);
+        InspectCommand(command, eventData.CommandId, eventData.Context);
         return base.ScalarExecuting(command, eventData, result);
     }
 
@@ -244,7 +273,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         InterceptionResult<object> result,
         CancellationToken cancellationToken = default)
     {
-        InspectCommand(command, eventData.CommandId);
+        InspectCommand(command, eventData.CommandId, eventData.Context);
         return base.ScalarExecutingAsync(command, eventData, result, cancellationToken);
     }
 
@@ -272,6 +301,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     /// <inheritdoc />
     public override void CommandFailed(DbCommand command, CommandErrorEventData eventData)
     {
+        RecordEfCommandError(command, eventData.CommandId);
         MarkEfCommandCompleted(command);
         base.CommandFailed(command, eventData);
     }
@@ -282,8 +312,19 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         CommandErrorEventData eventData,
         CancellationToken cancellationToken = default)
     {
+        RecordEfCommandError(command, eventData.CommandId);
         MarkEfCommandCompleted(command);
         return base.CommandFailedAsync(command, eventData, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public override InterceptionResult DataReaderDisposing(
+        DbCommand command,
+        DataReaderDisposingEventData eventData,
+        InterceptionResult result)
+    {
+        RecordEfDataReaderDisposing(command, eventData.CommandId, eventData.ReadCount, eventData.DataReader);
+        return base.DataReaderDisposing(command, eventData, result);
     }
 
     /// <summary>
@@ -293,7 +334,8 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     /// </summary>
     /// <param name="command">The ADO.NET command being executed.</param>
     /// <param name="commandId">Optional EF Core command execution correlation ID.</param>
-    internal void InspectCommand(DbCommand? command, Guid commandId)
+    /// <param name="dbContext">Optional EF Core <see cref="DbContext"/> executing the command.</param>
+    internal void InspectCommand(DbCommand? command, Guid commandId, DbContext? dbContext = null)
     {
         if (command is null)
         {
@@ -321,8 +363,527 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         state.ObservedTimestamp = Stopwatch.GetTimestamp();
         state.IsInFlight = true;
 
+        TrackSqlStatementsBeforeExecution(command, commandId, dbContext, sql);
         InspectSqlCore(sql);
     }
+
+    private void TrackSqlStatementsBeforeExecution(DbCommand command, Guid commandOrOpId, DbContext? dbContext, string sql)
+    {
+        IReadOnlyList<SqlStatementSqlParser.ParsedBatchStatement> parsed = SqlStatementSqlParser.ParseBatchStatements(sql);
+        if (parsed.Count == 0)
+        {
+            return;
+        }
+
+        SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
+        string? dbKey = ComputeConnectionDatabaseIsolationKey(command.Connection, _logger);
+        DateTimeOffset observedAtUtc = DateTimeOffset.UtcNow;
+
+        List<int> scopeIndices = [];
+        List<int> globalIndices = [];
+        lock (_statementTrackingSync)
+        {
+            foreach (SqlStatementSqlParser.ParsedBatchStatement p in parsed)
+            {
+                SqlStatementEvidenceRecord rec = SqlStatementSqlParser.BuildStatementRecord(
+                    p,
+                    command,
+                    observedAtUtc,
+                    databaseIsolationKey: dbKey,
+                    rowsReturned: null,
+                    rowsAffected: null,
+                    filterParamsByStatement: parsed.Count > 1);
+                globalIndices.Add(_globalSqlStatements.Count);
+                _globalSqlStatements.Add(rec);
+                if (scope is not null)
+                {
+                    scopeIndices.Add(scope.AddSqlStatementRecord(rec));
+                }
+            }
+
+            if (_trackedStatementCommands.Count > 1024)
+            {
+                _trackedStatementCommands.RemoveRange(0, _trackedStatementCommands.Count - 512);
+            }
+
+            _trackedStatementCommands.Add(new TrackedLocalStatementCommand(
+                commandOrOpId,
+                new WeakReference<DbCommand>(command),
+                dbContext is not null ? new WeakReference<DbContext>(dbContext) : null,
+                scope,
+                scopeIndices,
+                globalIndices,
+                parsed));
+        }
+    }
+
+    private void UpdateTrackedStatement(
+        TrackedLocalStatementCommand entry,
+        int statementPosition,
+        Func<SqlStatementEvidenceRecord, SqlStatementEvidenceRecord> updater)
+    {
+        if (entry.Scope is not null && statementPosition >= 0 && statementPosition < entry.ScopeIndices.Count)
+        {
+            entry.Scope.UpdateSqlStatementRecord(entry.ScopeIndices[statementPosition], updater);
+        }
+
+        if (statementPosition >= 0 && statementPosition < entry.GlobalIndices.Count)
+        {
+            int gIdx = entry.GlobalIndices[statementPosition];
+            if (gIdx >= 0 && gIdx < _globalSqlStatements.Count)
+            {
+                _globalSqlStatements[gIdx] = updater(_globalSqlStatements[gIdx]);
+            }
+        }
+    }
+
+    private SqlStatementEvidenceRecord? GetTrackedStatement(TrackedLocalStatementCommand entry, int statementPosition)
+    {
+        if (entry.Scope is not null && statementPosition >= 0 && statementPosition < entry.ScopeIndices.Count)
+        {
+            return entry.Scope.GetSqlStatementRecord(entry.ScopeIndices[statementPosition]);
+        }
+
+        if (statementPosition >= 0 && statementPosition < entry.GlobalIndices.Count)
+        {
+            int gIdx = entry.GlobalIndices[statementPosition];
+            if (gIdx >= 0 && gIdx < _globalSqlStatements.Count)
+            {
+                return _globalSqlStatements[gIdx];
+            }
+        }
+
+        return null;
+    }
+
+    internal void RecordEfNonQueryExecuted(DbCommand? command, Guid commandId, int nonQueryRows)
+    {
+        if (command is null)
+        {
+            return;
+        }
+
+        lock (_statementTrackingSync)
+        {
+            TrackedLocalStatementCommand? entry = FindTrackedStatementCommand(commandId, command);
+            if (entry is null)
+            {
+                return;
+            }
+
+            List<int> dmlPositions = GetDmlPositions(entry);
+            if (dmlPositions.Count == 1)
+            {
+                UpdateTrackedStatement(entry, dmlPositions[0], s => s with { RowsAffected = nonQueryRows });
+            }
+            else if (dmlPositions.Count > 1 && nonQueryRows == 0)
+            {
+                foreach (int pos in dmlPositions)
+                {
+                    UpdateTrackedStatement(entry, pos, static s => s with { RowsAffected = 0 });
+                }
+            }
+
+            if (dmlPositions.Count <= 1)
+            {
+                _trackedStatementCommands.Remove(entry);
+            }
+        }
+    }
+
+    internal void RecordEfReaderExecuted(DbCommand? command, Guid commandId, DbDataReader? reader)
+    {
+        if (command is null || reader is null)
+        {
+            return;
+        }
+
+        bool hasRows = false;
+        int recordsAffected = -1;
+        try
+        {
+            hasRows = reader.HasRows;
+            recordsAffected = reader.RecordsAffected;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug("[DbCommandTaintInterceptor] Could not inspect DbDataReader metadata at ReaderExecuted: {Message}", ex.Message);
+        }
+
+        lock (_statementTrackingSync)
+        {
+            TrackedLocalStatementCommand? entry = FindTrackedStatementCommand(commandId, command);
+            if (entry is null)
+            {
+                return;
+            }
+
+            entry.HasRows = hasRows;
+            if (recordsAffected >= 0)
+            {
+                entry.ReaderRecordsAffected = recordsAffected;
+            }
+
+            if (entry.ParsedStatements.Count == 1)
+            {
+                SqlStatementSqlParser.ParsedBatchStatement parsed = entry.ParsedStatements[0];
+                if (string.Equals(parsed.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!parsed.IsScalarAggregateQuery)
+                    {
+                        UpdateTrackedStatement(entry, 0, s => s with { RowsReturned = hasRows ? 1 : 0 });
+                    }
+                }
+                else if (SqlStatementSqlParser.IsWriteOperation(parsed.Operation))
+                {
+                    if (recordsAffected >= 0)
+                    {
+                        UpdateTrackedStatement(entry, 0, s => s with { RowsAffected = recordsAffected });
+                    }
+                    else if (parsed.HasReturningOrOutput && !parsed.HasRowCountEpilogue)
+                    {
+                        UpdateTrackedStatement(entry, 0, s => s with { RowsAffected = hasRows ? 1 : 0 });
+                    }
+                }
+            }
+            else if (recordsAffected == 0)
+            {
+                foreach (int pos in GetDmlPositions(entry))
+                {
+                    UpdateTrackedStatement(entry, pos, static s => s with { RowsAffected = 0 });
+                }
+            }
+        }
+    }
+
+    internal void RecordEfDataReaderDisposing(DbCommand? command, Guid commandId, int readCount, DbDataReader? reader)
+    {
+        if (command is null)
+        {
+            return;
+        }
+
+        int recordsAffected = -1;
+        if (reader is not null)
+        {
+            try
+            {
+                recordsAffected = reader.RecordsAffected;
+            }
+            catch (Exception ex)
+            {
+                _logger?.Debug("[DbCommandTaintInterceptor] Could not read DbDataReader.RecordsAffected at DataReaderDisposing: {Message}", ex.Message);
+            }
+        }
+
+        lock (_statementTrackingSync)
+        {
+            TrackedLocalStatementCommand? entry = FindTrackedStatementCommand(commandId, command);
+            if (entry is null)
+            {
+                return;
+            }
+
+            if (recordsAffected >= 0)
+            {
+                entry.ReaderRecordsAffected = recordsAffected;
+            }
+
+            if (entry.ParsedStatements.Count == 1)
+            {
+                SqlStatementSqlParser.ParsedBatchStatement parsed = entry.ParsedStatements[0];
+                if (string.Equals(parsed.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!parsed.IsScalarAggregateQuery)
+                    {
+                        int effectiveRows = entry.HasRows switch
+                        {
+                            false => 0,
+                            true => Math.Max(1, readCount - 1),
+                            null => readCount > 1 ? readCount - 1 : 0
+                        };
+                        UpdateTrackedStatement(entry, 0, s => s with { RowsReturned = effectiveRows });
+                    }
+
+                    _trackedStatementCommands.Remove(entry);
+                    return;
+                }
+
+                if (SqlStatementSqlParser.IsWriteOperation(parsed.Operation))
+                {
+                    if (entry.ReaderRecordsAffected is >= 0)
+                    {
+                        int affected = entry.ReaderRecordsAffected.Value;
+                        UpdateTrackedStatement(entry, 0, s => s with { RowsAffected = affected });
+                        _trackedStatementCommands.Remove(entry);
+                        return;
+                    }
+
+                    if (parsed.HasReturningOrOutput && !parsed.HasRowCountEpilogue)
+                    {
+                        int effectiveRows = entry.HasRows switch
+                        {
+                            false => 0,
+                            true => Math.Max(1, readCount - 1),
+                            null => readCount > 1 ? readCount - 1 : 0
+                        };
+                        UpdateTrackedStatement(entry, 0, s => s with { RowsAffected = effectiveRows });
+                        _trackedStatementCommands.Remove(entry);
+                        return;
+                    }
+
+                    return;
+                }
+            }
+            else if (entry.ReaderRecordsAffected == 0)
+            {
+                foreach (int pos in GetDmlPositions(entry))
+                {
+                    UpdateTrackedStatement(entry, pos, static s => s with { RowsAffected = 0 });
+                }
+
+                _trackedStatementCommands.Remove(entry);
+            }
+        }
+    }
+
+    internal void RecordEfCommandError(DbCommand? command, Guid commandId)
+    {
+        if (command is null)
+        {
+            return;
+        }
+
+        lock (_statementTrackingSync)
+        {
+            TrackedLocalStatementCommand? entry = FindTrackedStatementCommand(commandId, command);
+            if (entry is null)
+            {
+                return;
+            }
+
+            for (int pos = 0; pos < entry.ParsedStatements.Count; pos++)
+            {
+                UpdateTrackedStatement(entry, pos, static s => s with { RowsAffected = 0, RowsReturned = 0 });
+            }
+
+            _trackedStatementCommands.Remove(entry);
+        }
+    }
+
+    internal void RecordEfSaveChangesStarting(DbContext? context)
+    {
+        if (context is null)
+        {
+            return;
+        }
+
+        try
+        {
+            Dictionary<(string Table, string Op), int> counts = [];
+            foreach (Microsoft.EntityFrameworkCore.ChangeTracking.EntityEntry entry in context.ChangeTracker.Entries())
+            {
+                string? op = entry.State switch
+                {
+                    EntityState.Added => "INSERT",
+                    EntityState.Modified => "UPDATE",
+                    EntityState.Deleted => "DELETE",
+                    _ => null
+                };
+                if (op is null)
+                {
+                    continue;
+                }
+
+                string table = SqlStatementSqlParser.NormalizeTableName(entry.Metadata.GetTableName());
+                if (string.IsNullOrWhiteSpace(table))
+                {
+                    continue;
+                }
+
+                (string, string) key = (table.ToUpperInvariant(), op);
+                counts[key] = counts.TryGetValue(key, out int existing) ? existing + 1 : 1;
+            }
+
+            lock (_statementTrackingSync)
+            {
+                for (int i = _pendingSaveChanges.Count - 1; i >= 0; i--)
+                {
+                    if (!_pendingSaveChanges[i].ContextRef.TryGetTarget(out DbContext? existing) || ReferenceEquals(existing, context))
+                    {
+                        _pendingSaveChanges.RemoveAt(i);
+                    }
+                }
+
+                _pendingSaveChanges.Add(new PendingLocalSaveChanges(new WeakReference<DbContext>(context), counts));
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug("[DbCommandTaintInterceptor] Could not inspect SaveChangesStarting ChangeTracker: {Message}", ex.Message);
+        }
+    }
+
+    internal void RecordEfSaveChangesCompleted(DbContext? context, int entitiesSavedCount)
+    {
+        if (context is null)
+        {
+            return;
+        }
+
+        lock (_statementTrackingSync)
+        {
+            _ = PopPendingSaveChanges(context);
+            List<TrackedLocalStatementCommand> pendingCmds = FindTrackedCommandsForContext(context);
+
+            // Aspect 1: EntitiesSavedCount is the total for one SaveChanges; use it ONLY when
+            // exactly one DML statement was sent in that SaveChanges, otherwise leave RowsAffected unknown (null).
+            List<(TrackedLocalStatementCommand Entry, int Pos)> allDmlInSaveChanges = [];
+            foreach (TrackedLocalStatementCommand cmdEntry in pendingCmds)
+            {
+                foreach (int pos in GetDmlPositions(cmdEntry))
+                {
+                    allDmlInSaveChanges.Add((cmdEntry, pos));
+                }
+            }
+
+            if (entitiesSavedCount <= 0)
+            {
+                foreach ((TrackedLocalStatementCommand entry, int pos) in allDmlInSaveChanges)
+                {
+                    SqlStatementEvidenceRecord? stmt = GetTrackedStatement(entry, pos);
+                    if (stmt is not null && stmt.RowsAffected is null)
+                    {
+                        UpdateTrackedStatement(entry, pos, static s => s with { RowsAffected = 0 });
+                    }
+                }
+            }
+            else if (allDmlInSaveChanges.Count == 1)
+            {
+                (TrackedLocalStatementCommand entry, int pos) = allDmlInSaveChanges[0];
+                SqlStatementEvidenceRecord? stmt = GetTrackedStatement(entry, pos);
+                if (stmt is not null && stmt.RowsAffected is null)
+                {
+                    UpdateTrackedStatement(entry, pos, s => s with { RowsAffected = entitiesSavedCount });
+                }
+            }
+
+            foreach (TrackedLocalStatementCommand cmdEntry in pendingCmds)
+            {
+                _trackedStatementCommands.Remove(cmdEntry);
+            }
+        }
+    }
+
+    internal void RecordEfSaveChangesFailed(DbContext? context)
+    {
+        if (context is null)
+        {
+            return;
+        }
+
+        lock (_statementTrackingSync)
+        {
+            _ = PopPendingSaveChanges(context);
+            foreach (TrackedLocalStatementCommand cmdEntry in FindTrackedCommandsForContext(context))
+            {
+                foreach (int pos in GetDmlPositions(cmdEntry))
+                {
+                    UpdateTrackedStatement(cmdEntry, pos, static s => s with { RowsAffected = 0 });
+                }
+
+                _trackedStatementCommands.Remove(cmdEntry);
+            }
+        }
+    }
+
+    private TrackedLocalStatementCommand? FindTrackedStatementCommand(Guid commandId, DbCommand command)
+    {
+        for (int i = _trackedStatementCommands.Count - 1; i >= 0; i--)
+        {
+            TrackedLocalStatementCommand candidate = _trackedStatementCommands[i];
+            if (commandId != Guid.Empty && candidate.CommandId == commandId)
+            {
+                return candidate;
+            }
+
+            if (candidate.CommandRef.TryGetTarget(out DbCommand? target) && ReferenceEquals(target, command))
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    private List<TrackedLocalStatementCommand> FindTrackedCommandsForContext(DbContext context)
+    {
+        List<TrackedLocalStatementCommand> matched = [];
+        foreach (TrackedLocalStatementCommand candidate in _trackedStatementCommands)
+        {
+            if (candidate.ContextRef is not null
+                && candidate.ContextRef.TryGetTarget(out DbContext? target)
+                && ReferenceEquals(target, context))
+            {
+                matched.Add(candidate);
+            }
+        }
+
+        return matched;
+    }
+
+    private PendingLocalSaveChanges? PopPendingSaveChanges(DbContext context)
+    {
+        for (int i = _pendingSaveChanges.Count - 1; i >= 0; i--)
+        {
+            if (_pendingSaveChanges[i].ContextRef.TryGetTarget(out DbContext? target) && ReferenceEquals(target, context))
+            {
+                PendingLocalSaveChanges entry = _pendingSaveChanges[i];
+                _pendingSaveChanges.RemoveAt(i);
+                return entry;
+            }
+        }
+
+        return null;
+    }
+
+    private static List<int> GetDmlPositions(TrackedLocalStatementCommand entry)
+    {
+        List<int> positions = [];
+        for (int i = 0; i < entry.ParsedStatements.Count; i++)
+        {
+            if (SqlStatementSqlParser.IsWriteOperation(entry.ParsedStatements[i].Operation))
+            {
+                positions.Add(i);
+            }
+        }
+
+        return positions;
+    }
+
+    private sealed class TrackedLocalStatementCommand(
+        Guid commandId,
+        WeakReference<DbCommand> commandRef,
+        WeakReference<DbContext>? contextRef,
+        SecurityProbeCaptureScope? scope,
+        List<int> scopeIndices,
+        List<int> globalIndices,
+        IReadOnlyList<SqlStatementSqlParser.ParsedBatchStatement> parsedStatements)
+    {
+        public Guid CommandId { get; } = commandId;
+        public WeakReference<DbCommand> CommandRef { get; } = commandRef;
+        public WeakReference<DbContext>? ContextRef { get; } = contextRef;
+        public SecurityProbeCaptureScope? Scope { get; } = scope;
+        public List<int> ScopeIndices { get; } = scopeIndices;
+        public List<int> GlobalIndices { get; } = globalIndices;
+        public IReadOnlyList<SqlStatementSqlParser.ParsedBatchStatement> ParsedStatements { get; } = parsedStatements;
+        public bool? HasRows { get; set; }
+        public int? ReaderRecordsAffected { get; set; }
+    }
+
+    private sealed record PendingLocalSaveChanges(
+        WeakReference<DbContext> ContextRef,
+        Dictionary<(string Table, string Op), int> TrackedCounts);
 
     /// <summary>
     /// Marks an EF Core <see cref="DbCommand"/> lifecycle as completed so subsequent raw ADO.NET reuse of the same command instance is not suppressed.
@@ -365,6 +926,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
             _seenAdoNetBeforeOperationIds.Clear();
         }
 
+        TrackSqlStatementsBeforeExecution(command, operationId, dbContext: null, sql);
         InspectSqlCore(sql);
     }
 
@@ -398,6 +960,11 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
             _seenAdoNetAfterOperationIds.Clear();
         }
 
+        if (rowsAffected.HasValue)
+        {
+            RecordEfNonQueryExecuted(command, operationId, rowsAffected.Value);
+        }
+
         if (!ClassifyWriteSql(sql))
         {
             return;
@@ -413,7 +980,8 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
                 isWriteCommand: true,
                 rowsAffected: rowsAffected,
                 databaseIsolationKey: dbKey,
-                parameterValues: paramValues);
+                parameterValues: paramValues,
+                recordSyntheticStatements: false);
         }
         else
         {
@@ -520,7 +1088,8 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
                 isWriteCommand: true,
                 rowsAffected: rowsAffected,
                 databaseIsolationKey: dbKey,
-                parameterValues: paramValues);
+                parameterValues: paramValues,
+                recordSyntheticStatements: false);
         }
         else
         {
@@ -929,14 +1498,39 @@ internal sealed class EfDiagnosticTaintBridge : IObserver<DiagnosticListener>, I
         if (value.Value is CommandExecutedEventData executedEventData &&
             value.Key.EndsWith(".CommandExecuted", StringComparison.Ordinal))
         {
-            int? rowsAffected = executedEventData.Result is int affectedRows ? affectedRows : null;
-            _interceptor.RecordExecutedWriteCommand(executedEventData.Command, executedEventData.CommandId, rowsAffected);
+            if (executedEventData.Result is int affectedRows)
+            {
+                _interceptor.RecordEfNonQueryExecuted(executedEventData.Command, executedEventData.CommandId, affectedRows);
+                _interceptor.RecordExecutedWriteCommand(executedEventData.Command, executedEventData.CommandId, affectedRows);
+            }
+            else if (executedEventData.Result is DbDataReader reader)
+            {
+                _interceptor.RecordEfReaderExecuted(executedEventData.Command, executedEventData.CommandId, reader);
+                _interceptor.RecordExecutedWriteCommand(executedEventData.Command, executedEventData.CommandId, rowsAffected: null);
+            }
+            else
+            {
+                _interceptor.RecordExecutedWriteCommand(executedEventData.Command, executedEventData.CommandId, rowsAffected: null);
+            }
+
+            return;
+        }
+
+        if (value.Value is DataReaderDisposingEventData disposingEventData &&
+            value.Key.EndsWith(".DataReaderDisposing", StringComparison.Ordinal))
+        {
+            _interceptor.RecordEfDataReaderDisposing(
+                disposingEventData.Command,
+                disposingEventData.CommandId,
+                disposingEventData.ReadCount,
+                disposingEventData.DataReader);
             return;
         }
 
         if (value.Value is CommandErrorEventData errorEventData &&
             value.Key.EndsWith(".CommandError", StringComparison.Ordinal))
         {
+            _interceptor.RecordEfCommandError(errorEventData.Command, errorEventData.CommandId);
             _interceptor.MarkEfCommandCompleted(errorEventData.Command);
             return;
         }
@@ -944,7 +1538,28 @@ internal sealed class EfDiagnosticTaintBridge : IObserver<DiagnosticListener>, I
         if (value.Value is CommandEventData commandEventData &&
             value.Key.EndsWith(".CommandExecuting", StringComparison.Ordinal))
         {
-            _interceptor.InspectCommand(commandEventData.Command, commandEventData.CommandId);
+            _interceptor.InspectCommand(commandEventData.Command, commandEventData.CommandId, commandEventData.Context);
+            return;
+        }
+
+        if (value.Value is SaveChangesCompletedEventData saveCompleted &&
+            value.Key.EndsWith(".SaveChangesCompleted", StringComparison.Ordinal))
+        {
+            _interceptor.RecordEfSaveChangesCompleted(saveCompleted.Context, saveCompleted.EntitiesSavedCount);
+            return;
+        }
+
+        if (value.Value is DbContextEventData saveStarting &&
+            value.Key.EndsWith(".SaveChangesStarting", StringComparison.Ordinal))
+        {
+            _interceptor.RecordEfSaveChangesStarting(saveStarting.Context);
+            return;
+        }
+
+        if (value.Value is DbContextEventData saveFailed &&
+            value.Key.EndsWith(".SaveChangesFailed", StringComparison.Ordinal))
+        {
+            _interceptor.RecordEfSaveChangesFailed(saveFailed.Context);
             return;
         }
 

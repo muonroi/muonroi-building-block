@@ -173,7 +173,23 @@ public sealed class Wave38G1AndG2ClosureTests
                     IsVirtualized: false,
                     PeerSqlReadCount: 1,
                     PeerSqlWriteCount: 0,
-                    PeerSqlReferencedIds: [referencedId]));
+                    PeerSqlReferencedIds: [referencedId],
+                    PeerSqlStatements:
+                    [
+                        new SqlStatementEvidenceRecord(
+                            Operation: "SELECT",
+                            TableName: "Accounts",
+                            TablesReferenced: ["Accounts"],
+                            WherePredicates: [new SqlWherePredicateTerm("Id", "=", referencedId)],
+                            ReferencedIds: [referencedId],
+                            HasTenantPredicate: false,
+                            HasOwnerPredicate: false,
+                            IsScalarAggregateQuery: false,
+                            RowsReturned: 1,
+                            RowsAffected: null,
+                            ObservedAtUtc: DateTimeOffset.UtcNow,
+                            SequenceNumber: SqlStatementSqlParser.NextSequenceNumber())
+                    ]));
             }
 
             // Trailing virtualized downstream stub (e.g. email/notification service returning 200 OK).
@@ -267,7 +283,7 @@ public sealed class Wave38G1AndG2ClosureTests
         string dbFile = Path.Combine(Path.GetTempPath(), $"w38-rvh37-{Guid.NewGuid():N}.db");
         try
         {
-            await using (PermissionDb init = new(new DbContextOptionsBuilder<PermissionDb>().UseSqlite($"Data Source={dbFile}").Options))
+            await using (PermissionDb init = new(new DbContextOptionsBuilder<PermissionDb>().UseSqlite($"Data Source={dbFile};Pooling=False").Options))
             {
                 await init.Database.EnsureCreatedAsync();
             }
@@ -286,7 +302,7 @@ public sealed class Wave38G1AndG2ClosureTests
             async Task LookupPermissionAndRecordRecentAsync(string who)
             {
                 DbContextOptions<PermissionDb> o = new DbContextOptionsBuilder<PermissionDb>()
-                    .UseSqlite($"Data Source={dbFile}")
+                    .UseSqlite($"Data Source={dbFile};Pooling=False")
                     .AddInterceptors(db)
                     .Options;
                 await using PermissionDb c = new(o);
@@ -354,7 +370,6 @@ public sealed class Wave38G1AndG2ClosureTests
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
             if (File.Exists(dbFile))
             {
                 File.Delete(dbFile);
@@ -368,7 +383,7 @@ public sealed class Wave38G1AndG2ClosureTests
         string dbFile = Path.Combine(Path.GetTempPath(), $"w38-target-write-{Guid.NewGuid():N}.db");
         try
         {
-            await using (PermissionDb init = new(new DbContextOptionsBuilder<PermissionDb>().UseSqlite($"Data Source={dbFile}").Options))
+            await using (PermissionDb init = new(new DbContextOptionsBuilder<PermissionDb>().UseSqlite($"Data Source={dbFile};Pooling=False").Options))
             {
                 await init.Database.EnsureCreatedAsync();
                 init.Reports.Add(new ReportRow { Id = 42, TenantId = "CTL", Title = "OwnerReport" });
@@ -399,7 +414,7 @@ public sealed class Wave38G1AndG2ClosureTests
 
                 // Real BOLA: updates target table Reports row Id=42 without tenant check, then calls virtual webhook.
                 DbContextOptions<PermissionDb> o = new DbContextOptionsBuilder<PermissionDb>()
-                    .UseSqlite($"Data Source={dbFile}")
+                    .UseSqlite($"Data Source={dbFile};Pooling=False")
                     .AddInterceptors(db)
                     .Options;
                 await using (PermissionDb c = new(o))
@@ -447,7 +462,6 @@ public sealed class Wave38G1AndG2ClosureTests
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
             if (File.Exists(dbFile))
             {
                 File.Delete(dbFile);
@@ -474,9 +488,9 @@ public sealed class Wave38G1AndG2ClosureTests
 
         try
         {
-            await EnsureOrderSchemaAsync($"Data Source={tenantADbPath}");
-            await EnsureOrderSchemaAsync($"Data Source={tenantBDbPath}");
-            await EnsureOrderSchemaAsync($"Data Source={outboxDbPath}");
+            await EnsureOrderSchemaAsync($"Data Source={tenantADbPath};Pooling=False");
+            await EnsureOrderSchemaAsync($"Data Source={tenantBDbPath};Pooling=False");
+            await EnsureOrderSchemaAsync($"Data Source={outboxDbPath};Pooling=False");
 
             (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor dbInterceptor, _) =
                 CreateRunner(CreateDefaultOptions());
@@ -500,7 +514,7 @@ public sealed class Wave38G1AndG2ClosureTests
                 async Task WriteAsync(string path, string no)
                 {
                     DbContextOptions<PerTenantOrderDbContext> o = new DbContextOptionsBuilder<PerTenantOrderDbContext>()
-                        .UseSqlite($"Data Source={path}")
+                        .UseSqlite($"Data Source={path};Pooling=False")
                         .AddInterceptors(dbInterceptor)
                         .Options;
                     await using PerTenantOrderDbContext db = new(o);
@@ -556,7 +570,6 @@ public sealed class Wave38G1AndG2ClosureTests
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
             if (Directory.Exists(tempDir))
             {
                 Directory.Delete(tempDir, recursive: true);

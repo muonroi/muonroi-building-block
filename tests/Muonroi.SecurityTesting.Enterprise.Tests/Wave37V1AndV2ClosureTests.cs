@@ -87,7 +87,7 @@ public sealed class Wave37V1AndV2ClosureTests
         string dbFile = Path.Combine(Path.GetTempPath(), $"w37-rvh-{Guid.NewGuid():N}.db");
         try
         {
-            await using (PermissionDb init = new(new DbContextOptionsBuilder<PermissionDb>().UseSqlite($"Data Source={dbFile}").Options))
+            await using (PermissionDb init = new(new DbContextOptionsBuilder<PermissionDb>().UseSqlite($"Data Source={dbFile};Pooling=False").Options))
             {
                 await init.Database.EnsureCreatedAsync();
             }
@@ -106,7 +106,7 @@ public sealed class Wave37V1AndV2ClosureTests
             async Task LookupPermissionAsync()
             {
                 DbContextOptions<PermissionDb> o = new DbContextOptionsBuilder<PermissionDb>()
-                    .UseSqlite($"Data Source={dbFile}")
+                    .UseSqlite($"Data Source={dbFile};Pooling=False")
                     .AddInterceptors(db)
                     .Options;
                 await using PermissionDb c = new(o);
@@ -180,7 +180,6 @@ public sealed class Wave37V1AndV2ClosureTests
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
             if (File.Exists(dbFile))
             {
                 File.Delete(dbFile);
@@ -198,7 +197,7 @@ public sealed class Wave37V1AndV2ClosureTests
         string dbFile = Path.Combine(Path.GetTempPath(), $"w37-wf-select-{Guid.NewGuid():N}.db");
         try
         {
-            await using (PermissionDb init = new(new DbContextOptionsBuilder<PermissionDb>().UseSqlite($"Data Source={dbFile}").Options))
+            await using (PermissionDb init = new(new DbContextOptionsBuilder<PermissionDb>().UseSqlite($"Data Source={dbFile};Pooling=False").Options))
             {
                 await init.Database.EnsureCreatedAsync();
             }
@@ -224,7 +223,7 @@ public sealed class Wave37V1AndV2ClosureTests
                 // Mimics ChatbotGateway StampReviewerAsync: reads department/permission via SQL SELECT,
                 // then forwards approve call to virtualized LLM HTTP service with ZERO local SQL writes.
                 DbContextOptions<PermissionDb> o = new DbContextOptionsBuilder<PermissionDb>()
-                    .UseSqlite($"Data Source={dbFile}")
+                    .UseSqlite($"Data Source={dbFile};Pooling=False")
                     .AddInterceptors(dbInterceptor)
                     .Options;
                 await using (PermissionDb c = new(o))
@@ -279,7 +278,6 @@ public sealed class Wave37V1AndV2ClosureTests
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
             if (File.Exists(dbFile))
             {
                 File.Delete(dbFile);
@@ -293,7 +291,7 @@ public sealed class Wave37V1AndV2ClosureTests
         string dbFile = Path.Combine(Path.GetTempPath(), $"w37-wf-write-{Guid.NewGuid():N}.db");
         try
         {
-            await EnsureOrderSchemaAsync($"Data Source={dbFile}");
+            await EnsureOrderSchemaAsync($"Data Source={dbFile};Pooling=False");
 
             SecurityProbeCaptureContext captureCtx = new();
             DbCommandTaintInterceptor dbInterceptor = new(captureCtx);
@@ -317,7 +315,7 @@ public sealed class Wave37V1AndV2ClosureTests
                 // Substantive domain SQL write on every approve call PLUS an outbound virtualized webhook.
                 int n = Interlocked.Increment(ref seq);
                 DbContextOptions<PerTenantOrderDbContext> o = new DbContextOptionsBuilder<PerTenantOrderDbContext>()
-                    .UseSqlite($"Data Source={dbFile}")
+                    .UseSqlite($"Data Source={dbFile};Pooling=False")
                     .AddInterceptors(dbInterceptor)
                     .Options;
                 await using (PerTenantOrderDbContext db = new(o))
@@ -372,7 +370,6 @@ public sealed class Wave37V1AndV2ClosureTests
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
             if (File.Exists(dbFile))
             {
                 File.Delete(dbFile);
@@ -409,10 +406,10 @@ public sealed class Wave37V1AndV2ClosureTests
 
         try
         {
-            await EnsureOrderSchemaAsync($"Data Source={tenantADbPath}");
-            await EnsureOrderSchemaAsync($"Data Source={tenantBDbPath}");
-            await EnsureOrderSchemaAsync($"Data Source={securityDbPath}");
-            await EnsureOrderSchemaAsync($"Data Source={shard4DbPath}");
+            await EnsureOrderSchemaAsync($"Data Source={tenantADbPath};Pooling=False");
+            await EnsureOrderSchemaAsync($"Data Source={tenantBDbPath};Pooling=False");
+            await EnsureOrderSchemaAsync($"Data Source={securityDbPath};Pooling=False");
+            await EnsureOrderSchemaAsync($"Data Source={shard4DbPath};Pooling=False");
 
             (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor dbInterceptor, _) =
                 CreateRunner(CreateDefaultOptions());
@@ -440,7 +437,7 @@ public sealed class Wave37V1AndV2ClosureTests
                 async Task WriteAsync(string path, string no)
                 {
                     DbContextOptions<PerTenantOrderDbContext> o = new DbContextOptionsBuilder<PerTenantOrderDbContext>()
-                        .UseSqlite($"Data Source={path}")
+                        .UseSqlite($"Data Source={path};Pooling=False")
                         .AddInterceptors(dbInterceptor)
                         .Options;
                     await using PerTenantOrderDbContext db = new(o);
@@ -586,7 +583,6 @@ public sealed class Wave37V1AndV2ClosureTests
         }
         finally
         {
-            SqliteConnection.ClearAllPools();
             if (Directory.Exists(tempDir))
             {
                 Directory.Delete(tempDir, recursive: true);

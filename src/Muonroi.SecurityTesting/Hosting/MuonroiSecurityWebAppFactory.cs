@@ -409,6 +409,8 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                         new MiddlewareLifecycleStartupFilter(_middlewareObservations)));
             }
 
+            services.TryAddEnumerable(
+                ServiceDescriptor.Singleton<IStartupFilter, SecurityProbeCorrelationStartupFilter>());
             services.AddMuonroiSecurityTesting();
             services.RemoveAll<MuonroiSecurityTestOptions>();
             services.AddSingleton(SecurityOptions);
