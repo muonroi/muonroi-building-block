@@ -10,7 +10,8 @@ internal sealed record ExecutedSqlWriteRecord(
     string CommandText,
     IReadOnlyList<string> TableNames,
     IReadOnlyList<string> ParameterValues,
-    string? DatabaseIsolationKey);
+    string? DatabaseIsolationKey,
+    int? RowsAffected = null);
 
 /// <summary>
 /// Captures SQL, HTTP SSRF, sensitive leak, message bus, and background job telemetry for a single active runtime security probe.
@@ -200,7 +201,8 @@ public sealed class SecurityProbeCaptureScope : IDisposable
             CommandText: commandText,
             TableNames: DbCommandTaintInterceptor.ExtractMutatedTableNames(commandText),
             ParameterValues: parameterValues ?? Array.Empty<string>(),
-            DatabaseIsolationKey: string.IsNullOrWhiteSpace(databaseIsolationKey) ? null : databaseIsolationKey.Trim()));
+            DatabaseIsolationKey: string.IsNullOrWhiteSpace(databaseIsolationKey) ? null : databaseIsolationKey.Trim(),
+            RowsAffected: rowsAffected));
         if (!string.IsNullOrWhiteSpace(databaseIsolationKey))
         {
             _executedWriteDatabaseKeys.Enqueue(databaseIsolationKey.Trim());

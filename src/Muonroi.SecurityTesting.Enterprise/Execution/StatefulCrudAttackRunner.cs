@@ -4381,6 +4381,7 @@ public sealed class StatefulCrudAttackRunner
         Func<CancellationToken, Task<ProbeExecutionOutcome>>? ownerControlReprobeAsync = null,
         Func<CancellationToken, Task<ProbeExecutionOutcome>>? crossTenantControlReprobeAsync = null,
         IReadOnlyCollection<string>? confirmedTenantBWriteDbKeys = null,
+        IServiceProvider? hostServices = null,
         CancellationToken cancellationToken = default)
     {
         int? ownerStatusCode = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
@@ -4939,7 +4940,8 @@ public sealed class StatefulCrudAttackRunner
         bool hasTargetResourceWriteForVirtual = HasTargetResourceLocalDbWrite(
             outcome.Scope,
             endpoint,
-            requiredTargetEntityId: null);
+            requiredTargetEntityId: null,
+            knownTargetTables: ResolveKnownEndpointTargetTables(hostServices, endpoint, ownerBaseline, requiredTargetEntityId: null));
         bool allVirtualMismatchDbsMatchOwner =
             mismatchWriteDbKeys.Count == 0
             || (ownerWriteDbKeys.Count > 0 && mismatchWriteDbKeys.All(k => ownerWriteDbKeys.Contains(k)));
@@ -6400,10 +6402,13 @@ public sealed class StatefulCrudAttackRunner
                                 hasTargetDbFailProof: HasTargetResourceLocalDbWrite(
                                     crossTenantOutcome.Scope,
                                     endpoint,
-                                    requiredTargetEntityId: seededEntityId),
+                                    requiredTargetEntityId: seededEntityId,
+                                    knownTargetTables: ResolveKnownEndpointTargetTables(hostServices, endpoint, preGateCachedOwner, seededEntityId)),
                                 hasRealPeerTargetEvidence: HasRealPeerTargetEvidence(
                                     crossTenantRealMeshCalls,
-                                    seededEntityId));
+                                    seededEntityId,
+                                    isCrossTenant: true,
+                                    attackerTenantId: preGateAttackerTenant));
                             if (bolaHit && crossTenantVirtualGate.MustDegradeToNotEvaluated)
                             {
                                 OwnerBaselineCapture? cachedOwner = preGateCachedOwner;
@@ -6829,15 +6834,19 @@ public sealed class StatefulCrudAttackRunner
                         int intraTenantLocalDbWrites = intraTenantOutcome.Scope.ExecutedWriteSqlCommands.Count;
                         int intraTenantPeerSqlWrites = SumPeerSqlWrites(intraTenantRealMeshCalls);
 
+                        OwnerBaselineCapture? intraPreGateCachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
                         VirtualDownstreamEvidenceDecision intraTenantVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
                             hitVirtualDownstream: intraTenantOutcome.HitVirtualGrpcDownstream,
                             hasTargetDbFailProof: HasTargetResourceLocalDbWrite(
                                 intraTenantOutcome.Scope,
                                 endpoint,
-                                requiredTargetEntityId: seededEntityId),
+                                requiredTargetEntityId: seededEntityId,
+                                knownTargetTables: ResolveKnownEndpointTargetTables(hostServices, endpoint, intraPreGateCachedOwner, seededEntityId)),
                             hasRealPeerTargetEvidence: HasRealPeerTargetEvidence(
                                 intraTenantRealMeshCalls,
-                                seededEntityId));
+                                seededEntityId,
+                                isCrossTenant: false,
+                                attackerTenantId: null));
                         if (bolaHit && intraTenantVirtualGate.MustDegradeToNotEvaluated)
                         {
                             OwnerBaselineCapture? cachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
@@ -7288,10 +7297,13 @@ public sealed class StatefulCrudAttackRunner
                         hasTargetDbFailProof: HasTargetResourceLocalDbWrite(
                             crossTenantOutcome.Scope,
                             endpoint,
-                            requiredTargetEntityId: targetEntityId),
+                            requiredTargetEntityId: targetEntityId,
+                            knownTargetTables: ResolveKnownEndpointTargetTables(hostServices, endpoint, ownerBaseline, targetEntityId)),
                         hasRealPeerTargetEvidence: HasRealPeerTargetEvidence(
                             realBusinessMeshCalls,
-                            targetEntityId));
+                            targetEntityId,
+                            isCrossTenant: true,
+                            attackerTenantId: bodyPreGateAttackerTenant));
                     if (bolaHit && bodyBolaVirtualGate.MustDegradeToNotEvaluated)
                     {
                         runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
@@ -9607,7 +9619,8 @@ public sealed class StatefulCrudAttackRunner
                         UsedPayloadOverride: usedPayloadOverride,
                         ExecutedWriteDatabaseKeys: [.. scope.ExecutedWriteDatabaseKeys],
                         HitVirtualDownstream: hitVirtualDownstream,
-                        HasObservedSql: scope.HasObservedSqlCommand);
+                        HasObservedSql: scope.HasObservedSqlCommand,
+                        ObservedWriteRecords: [.. scope.ExecutedWriteRecords]);
                 }
 
                 if (runState.VerifiedOwnerSessionCanary is not null &&
@@ -18901,7 +18914,8 @@ public sealed class StatefulCrudAttackRunner
         bool UsedPayloadOverride = false,
         IReadOnlyCollection<string>? ExecutedWriteDatabaseKeys = null,
         bool HitVirtualDownstream = false,
-        bool HasObservedSql = false);
+        bool HasObservedSql = false,
+        IReadOnlyCollection<ExecutedSqlWriteRecord>? ObservedWriteRecords = null);
 
     private static readonly Lazy<PropertyInfo?> VirtualGrpcGlobalCountProperty = new(static () =>
     {
@@ -20625,12 +20639,15 @@ public sealed class StatefulCrudAttackRunner
     }
 
     /// <summary>
-    /// Wave 38 G1: Determines whether at least one correlated peer call is a real (non-virtual, non-plumbing)
-    /// service call that succeeded, carried the exact victim entity ID, and executed DB reads or writes.
+    /// Wave 38 G1 + Wave 39 H1: Determines whether at least one correlated peer call is a real (non-virtual, non-plumbing)
+    /// service call that succeeded, carried the exact victim entity ID, and executed substantive DB writes or proven
+    /// non-empty reads that were not safely tenant-filtered out by the peer.
     /// </summary>
     private static bool HasRealPeerTargetEvidence(
         IReadOnlyList<MeshHttpCallRecord>? calls,
-        string? targetEntityId)
+        string? targetEntityId,
+        bool isCrossTenant = true,
+        string? attackerTenantId = null)
     {
         if (calls is null || calls.Count == 0 || string.IsNullOrWhiteSpace(targetEntityId))
         {
@@ -20638,6 +20655,8 @@ public sealed class StatefulCrudAttackRunner
         }
 
         string trimmedId = targetEntityId.Trim();
+        string? trimmedAttackerTenant = string.IsNullOrWhiteSpace(attackerTenantId) ? null : attackerTenantId.Trim();
+
         foreach (MeshHttpCallRecord call in calls)
         {
             if (call.IsVirtualized || IsAuthPlumbingPeerCall(call.RequestUri) || !IsSuccessfulPeerCall(call))
@@ -20650,10 +20669,48 @@ public sealed class StatefulCrudAttackRunner
                 continue;
             }
 
-            if (PeerCallCarriesTargetEntityId(call, trimmedId))
+            if (!PeerCallCarriesTargetEntityId(call, trimmedId))
+            {
+                continue;
+            }
+
+            // Substantive DB mutation on the real peer with victim ID is concrete proof.
+            if (call.PeerSqlWriteCount > 0)
             {
                 return true;
             }
+
+            // Read-only peer call (Wave 39 H1):
+            // 1. If peer SQL row read count is known and 0 rows were read, the peer safely filtered/missed the row.
+            if (call.PeerSqlRowsReadCount.HasValue && call.PeerSqlRowsReadCount.Value <= 0)
+            {
+                continue;
+            }
+
+            // 2. If the peer query had a tenant predicate in WHERE:
+            //    - On cross-tenant branches, a WHERE predicate scoped to the attacker's tenant (or without proven rows read)
+            //      is a safe tenant-isolated lookup, never cross-tenant BOLA proof.
+            //    - On intra-tenant branches, require proven PeerSqlRowsReadCount > 0 so a tenant-filtered 0-row lookup
+            //      cannot masquerade as data access when trailing output came from a virtualized stub.
+            if (call.PeerSqlHasTenantPredicate)
+            {
+                if (isCrossTenant)
+                {
+                    bool whereScopedToAttackerTenant =
+                        (trimmedAttackerTenant is not null && ContainsExactIdentifier(call.PeerSqlWhereParameterValues, trimmedAttackerTenant))
+                        || (!string.IsNullOrWhiteSpace(call.TenantHeaderValue) && ContainsExactIdentifier(call.PeerSqlWhereParameterValues, call.TenantHeaderValue));
+                    if (whereScopedToAttackerTenant || !call.PeerSqlRowsReadCount.HasValue || call.PeerSqlRowsReadCount.Value <= 0)
+                    {
+                        continue;
+                    }
+                }
+                else if (!call.PeerSqlRowsReadCount.HasValue || call.PeerSqlRowsReadCount.Value <= 0)
+                {
+                    continue;
+                }
+            }
+
+            return true;
         }
 
         return false;
@@ -20684,7 +20741,110 @@ public sealed class StatefulCrudAttackRunner
     }
 
     /// <summary>
-    /// Wave 38 G2: Determines whether the probe executed a substantive local SQL write targeting
+    /// Wave 39 H2: Resolves known target table names for an endpoint from EF Core <c>IModel</c> mappings
+    /// registered in DI and/or observed owner-baseline mutations referencing the target entity ID, before
+    /// falling back to route-name matching.
+    /// </summary>
+    private IReadOnlyCollection<string>? ResolveKnownEndpointTargetTables(
+        IServiceProvider? hostServices,
+        MApiSecurityEndpointNode endpoint,
+        OwnerBaselineCapture? ownerBaseline,
+        string? requiredTargetEntityId)
+    {
+        HashSet<string>? tables = null;
+
+        // 1. Inspect EF Core DbContext IModel table mappings when registered in DI.
+        if (hostServices is not null)
+        {
+            try
+            {
+                using IServiceScope scope = hostServices.CreateScope();
+                foreach (DbContext dbContext in ResolveScopedDbContextsResilient(
+                             scope.ServiceProvider,
+                             $"ResolveTargetTables:{endpoint.EndpointId}"))
+                {
+                    foreach (Microsoft.EntityFrameworkCore.Metadata.IEntityType entityType in dbContext.Model.GetEntityTypes())
+                    {
+                        string? tableName = entityType.GetTableName();
+                        if (string.IsNullOrWhiteSpace(tableName)
+                            || VirtualDownstreamEvidenceGate.IsAuxiliarySideEffectTableName(tableName))
+                        {
+                            continue;
+                        }
+
+                        string clrName = entityType.ClrType.Name;
+                        if (VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(
+                                [clrName, tableName],
+                                endpoint.Transport.RouteTemplate,
+                                endpoint.Transport.ControllerTypeName))
+                        {
+                            tables ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            tables.Add(tableName);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.Debug(
+                    "[StatefulCrudAttackRunner] Could not inspect EF Core IModel table mappings for '{EndpointId}': {Message}",
+                    endpoint.EndpointId,
+                    ex.Message);
+            }
+        }
+
+        // 2. If owner baseline executed a substantive UPDATE/DELETE referencing the victim ID on a non-auxiliary table,
+        //    record that exact observed table as a known target table for this endpoint.
+        if (ownerBaseline?.ObservedWriteRecords is { Count: > 0 } && !string.IsNullOrWhiteSpace(requiredTargetEntityId))
+        {
+            string trimmedId = requiredTargetEntityId.Trim();
+            foreach (ExecutedSqlWriteRecord ownerWrite in ownerBaseline.ObservedWriteRecords)
+            {
+                if (!IsUpdateOrDeleteWriteSql(ownerWrite.CommandText))
+                {
+                    continue;
+                }
+
+                if (ownerWrite.RowsAffected is <= 0)
+                {
+                    continue;
+                }
+
+                if (!ContainsExactIdentifier(ownerWrite.ParameterValues, trimmedId)
+                    && !ContainsTokenBoundedIdentifier(ownerWrite.CommandText, trimmedId))
+                {
+                    continue;
+                }
+
+                foreach (string t in ownerWrite.TableNames)
+                {
+                    if (!string.IsNullOrWhiteSpace(t) && !VirtualDownstreamEvidenceGate.IsAuxiliarySideEffectTableName(t))
+                    {
+                        tables ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        tables.Add(t);
+                    }
+                }
+            }
+        }
+
+        return tables;
+    }
+
+    private static bool IsUpdateOrDeleteWriteSql(string? commandText)
+    {
+        if (string.IsNullOrWhiteSpace(commandText))
+        {
+            return false;
+        }
+
+        string trimmed = commandText.TrimStart();
+        return trimmed.StartsWith("UPDATE", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("DELETE", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("MERGE", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Wave 38 G2 + Wave 39 H2: Determines whether the probe executed a substantive local SQL write targeting
     /// the endpoint's own resource table (never an unrelated auxiliary table like <c>RecentReports</c>),
     /// and when <paramref name="requiredTargetEntityId"/> is specified (for <c>MSEC103</c>), also
     /// references that exact victim entity ID in its SQL parameters or command text.
@@ -20692,7 +20852,8 @@ public sealed class StatefulCrudAttackRunner
     private static bool HasTargetResourceLocalDbWrite(
         SecurityProbeCaptureScope? scope,
         MApiSecurityEndpointNode endpoint,
-        string? requiredTargetEntityId)
+        string? requiredTargetEntityId,
+        IReadOnlyCollection<string>? knownTargetTables = null)
     {
         if (scope is null || scope.ExecutedWriteRecords.Count == 0)
         {
@@ -20705,21 +20866,47 @@ public sealed class StatefulCrudAttackRunner
 
         foreach (ExecutedSqlWriteRecord write in scope.ExecutedWriteRecords)
         {
-            if (!VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(
-                    write.TableNames,
-                    endpoint.Transport.RouteTemplate,
-                    endpoint.Transport.ControllerTypeName))
+            bool hasNonAuxiliaryTable = write.TableNames.Any(
+                static t => !VirtualDownstreamEvidenceGate.IsAuxiliarySideEffectTableName(t));
+            if (!hasNonAuxiliaryTable)
             {
                 continue;
             }
 
+            bool tableMatches = VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(
+                write.TableNames,
+                endpoint.Transport.RouteTemplate,
+                endpoint.Transport.ControllerTypeName,
+                knownTargetTables);
+
             if (trimmedVictimId is null)
+            {
+                if (tableMatches)
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            bool referencesVictimId = ContainsExactIdentifier(write.ParameterValues, trimmedVictimId)
+                || ContainsTokenBoundedIdentifier(write.CommandText, trimmedVictimId);
+            if (!referencesVictimId)
+            {
+                continue;
+            }
+
+            if (tableMatches)
             {
                 return true;
             }
 
-            if (ContainsExactIdentifier(write.ParameterValues, trimmedVictimId)
-                || ContainsTokenBoundedIdentifier(write.CommandText, trimmedVictimId))
+            // Wave 39 H2: When an endpoint mutates a non-auxiliary table whose physical name differs from the
+            // route (for example ReportHeaders, tbl_reports, BusinessDocuments) via UPDATE/DELETE/MERGE targeting
+            // the exact victim entity ID with affected rows (> 0 when reported), treat as concrete target-row proof.
+            // Pure INSERTs into unrelated tables remain excluded so auxiliary side-effect writes cannot pass/fail.
+            if (IsUpdateOrDeleteWriteSql(write.CommandText)
+                && (write.RowsAffected is null || write.RowsAffected.Value > 0))
             {
                 return true;
             }

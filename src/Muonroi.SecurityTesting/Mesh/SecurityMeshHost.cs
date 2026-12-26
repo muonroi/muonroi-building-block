@@ -38,6 +38,7 @@ namespace Muonroi.SecurityTesting.Mesh;
 /// <param name="PeerSqlHasTenantInsert">Whether at least one substantive SQL <c>INSERT</c> command executed by the target peer service during this hop bound a non-empty tenant column value.</param>
 /// <param name="PeerSqlWhereParameterValues">Optional distinct non-empty scalar parameter values referenced in substantive <c>WHERE</c> clauses on the target peer service during this hop.</param>
 /// <param name="PeerSqlInsertParameterValues">Optional distinct non-empty scalar parameter values referenced in substantive <c>INSERT</c> commands on the target peer service during this hop.</param>
+/// <param name="PeerSqlRowsReadCount">Optional total number of rows read across substantive <c>SELECT</c> commands on the target peer service during this hop (captured via EF Core <c>DataReaderDisposing.ReadCount</c>), or <see langword="null"/> when row counts were unavailable (Wave 39 H1).</param>
 public sealed record MeshHttpCallRecord(
     string SourceService,
     string TargetService,
@@ -66,7 +67,8 @@ public sealed record MeshHttpCallRecord(
     bool PeerSqlHasTenantPredicate = false,
     bool PeerSqlHasTenantInsert = false,
     IReadOnlyList<string>? PeerSqlWhereParameterValues = null,
-    IReadOnlyList<string>? PeerSqlInsertParameterValues = null);
+    IReadOnlyList<string>? PeerSqlInsertParameterValues = null,
+    int? PeerSqlRowsReadCount = null);
 
 /// <summary>
 /// Represents an integration or domain event envelope routed through <see cref="InMemoryMeshEventBridge"/>.
@@ -1067,7 +1069,8 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 PeerSqlHasTenantPredicate: peerSqlSummary.HasTenantPredicate,
                 PeerSqlHasTenantInsert: peerSqlSummary.HasTenantInsert,
                 PeerSqlWhereParameterValues: peerSqlSummary.WhereParameterValues,
-                PeerSqlInsertParameterValues: peerSqlSummary.InsertParameterValues);
+                PeerSqlInsertParameterValues: peerSqlSummary.InsertParameterValues,
+                PeerSqlRowsReadCount: peerSqlSummary.RowsReadCount);
 
             lock (_sync)
             {
@@ -1121,7 +1124,8 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 PeerSqlHasTenantPredicate: peerSqlSummary.HasTenantPredicate,
                 PeerSqlHasTenantInsert: peerSqlSummary.HasTenantInsert,
                 PeerSqlWhereParameterValues: peerSqlSummary.WhereParameterValues,
-                PeerSqlInsertParameterValues: peerSqlSummary.InsertParameterValues);
+                PeerSqlInsertParameterValues: peerSqlSummary.InsertParameterValues,
+                PeerSqlRowsReadCount: peerSqlSummary.RowsReadCount);
 
             lock (_sync)
             {

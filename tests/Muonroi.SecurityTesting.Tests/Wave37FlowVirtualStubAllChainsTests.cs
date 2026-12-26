@@ -61,10 +61,16 @@ public sealed class Wave37FlowVirtualStubAllChainsTests
         virtualRealPeer.MustDegradeToNotEvaluated.Should().BeFalse();
 
         VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(["Reports"], "/api/v1/reports/{id}").Should().BeTrue();
+        VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(["tbl_reports"], "/api/v1/reports/{id}").Should().BeTrue();
+        VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(["BusinessDocuments"], "/api/v1/reports/{id}", knownTargetTables: ["BusinessDocuments"]).Should().BeTrue();
         VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(["dbo.Orders"], "/api/v1/orders/{id}/approve").Should().BeTrue();
         VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(["RecentReports"], "/api/v1/reports/{id}").Should().BeFalse();
+        VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(["RecentReports"], "/api/v1/reports/{id}", knownTargetTables: ["RecentReports"]).Should().BeFalse();
         VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable(["RecentReports"], "/api/v1/summary").Should().BeFalse();
         VirtualDownstreamEvidenceGate.MatchesEndpointResourceTable([], "/api/v1/reports/{id}").Should().BeFalse();
+        VirtualDownstreamEvidenceGate.IsAuxiliarySideEffectTableName("RecentReports").Should().BeTrue();
+        VirtualDownstreamEvidenceGate.IsAuxiliarySideEffectTableName("BusinessDocuments").Should().BeFalse();
+        VirtualDownstreamEvidenceGate.IsAuxiliarySideEffectTableName("ReportHeaders").Should().BeFalse();
     }
 
     [Theory]

@@ -24,7 +24,8 @@ internal sealed record ObservedSqlCommand(
     IReadOnlyList<string>? UpdatedColumns = null,
     bool HasTenantInsert = false,
     IReadOnlyList<string>? WhereParameterValues = null,
-    IReadOnlyList<string>? InsertParameterValues = null);
+    IReadOnlyList<string>? InsertParameterValues = null,
+    int? RowsReadCount = null);
 
 /// <summary>
 /// Aggregated SQL read/write telemetry computed from captured <see cref="ObservedSqlCommand"/> entries,
@@ -47,7 +48,8 @@ internal sealed record ScopedSqlCommandSummary(
     bool HasTenantPredicate = false,
     bool HasTenantInsert = false,
     IReadOnlyList<string>? WhereParameterValues = null,
-    IReadOnlyList<string>? InsertParameterValues = null);
+    IReadOnlyList<string>? InsertParameterValues = null,
+    int? RowsReadCount = null);
 
 /// <summary>
 /// Thread-safe, AsyncLocal-scoped EF Core and ADO.NET (<c>SqlClientDiagnosticListener</c>)
@@ -60,6 +62,8 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
 {
     private const string EfCoreListenerName = "Microsoft.EntityFrameworkCore";
     private const string EfCoreCommandExecutingEvent = "Microsoft.EntityFrameworkCore.Database.Command.CommandExecuting";
+    private const string EfCoreCommandExecutedEvent = "Microsoft.EntityFrameworkCore.Database.Command.CommandExecuted";
+    private const string EfCoreDataReaderDisposingEvent = "Microsoft.EntityFrameworkCore.Database.Command.DataReaderDisposing";
     private const string SqlClientListenerName = "SqlClientDiagnosticListener";
     private const string MicrosoftSqlClientWriteCommandBeforeEvent = "Microsoft.Data.SqlClient.WriteCommandBefore";
     private const string SystemSqlClientWriteCommandBeforeEvent = "System.Data.SqlClient.WriteCommandBefore";
@@ -171,6 +175,18 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             return;
         }
 
+        if (string.Equals(value.Key, EfCoreCommandExecutedEvent, StringComparison.Ordinal))
+        {
+            TryHandleEfCoreCommandExecuted(state, value.Value);
+            return;
+        }
+
+        if (string.Equals(value.Key, EfCoreDataReaderDisposingEvent, StringComparison.Ordinal))
+        {
+            TryHandleEfCoreDataReaderDisposing(state, value.Value);
+            return;
+        }
+
         bool isEfCoreEvent = string.Equals(value.Key, EfCoreCommandExecutingEvent, StringComparison.Ordinal);
         bool isSqlClientEvent = !isEfCoreEvent
             && (string.Equals(value.Key, MicrosoftSqlClientWriteCommandBeforeEvent, StringComparison.Ordinal)
@@ -257,6 +273,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
                     ? ExtractUpdatedColumns(effectiveSegmentSql)
                     : null;
 
+                int addedIndex = state.Commands.Count;
                 state.Commands.Add(new ObservedSqlCommand(
                     operation,
                     tableName,
@@ -269,7 +286,69 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
                     segHasTenantInsert,
                     segWhereParamValues,
                     segInsertParamValues));
+
+                if (isEfCoreEvent && string.Equals(operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+                {
+                    state.TrackEfCoreSelectCommandIndex(dbCommand, addedIndex);
+                }
             }
+        }
+    }
+
+    private static void TryHandleEfCoreCommandExecuted(CaptureBufferState state, object eventPayload)
+    {
+        try
+        {
+            Type payloadType = eventPayload.GetType();
+            PropertyInfo? cmdProp = payloadType.GetProperty("Command", BindingFlags.Public | BindingFlags.Instance);
+            PropertyInfo? resultProp = payloadType.GetProperty("Result", BindingFlags.Public | BindingFlags.Instance);
+            if (cmdProp?.GetValue(eventPayload) is not DbCommand dbCommand
+                || resultProp?.GetValue(eventPayload) is not DbDataReader dataReader)
+            {
+                return;
+            }
+
+            // At CommandExecuted (immediately after ExecuteReader, before Read/Dispose), DbDataReader.HasRows
+            // accurately reflects whether >= 1 row was returned across SQLite, SqlServer, and Npgsql.
+            int initialRowsRead = dataReader.HasRows ? 1 : 0;
+            lock (state.Commands)
+            {
+                state.SetEfCoreSelectHasRows(dbCommand, dataReader.HasRows, initialRowsRead);
+            }
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[ScopedEfSqlAuditListener] Could not inspect CommandExecuted DbDataReader.HasRows: {Message}",
+                ex.Message);
+        }
+    }
+
+    private static void TryHandleEfCoreDataReaderDisposing(CaptureBufferState state, object eventPayload)
+    {
+        try
+        {
+            Type payloadType = eventPayload.GetType();
+            PropertyInfo? cmdProp = payloadType.GetProperty("Command", BindingFlags.Public | BindingFlags.Instance);
+            PropertyInfo? readCountProp = payloadType.GetProperty("ReadCount", BindingFlags.Public | BindingFlags.Instance);
+            if (cmdProp?.GetValue(eventPayload) is not DbCommand dbCommand
+                || readCountProp?.GetValue(eventPayload) is not int readCount)
+            {
+                return;
+            }
+
+            lock (state.Commands)
+            {
+                state.ApplyEfCoreSelectRowsRead(dbCommand, readCount);
+            }
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[ScopedEfSqlAuditListener] Could not read DataReaderDisposing ReadCount: {Message}",
+                ex.Message);
         }
     }
 
@@ -333,6 +412,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             ?? (static t => IsTelemetryOrInfrastructureTable(t ?? string.Empty));
 
         int readCount = 0;
+        int? totalRowsRead = null;
         int writeCount = 0;
         int insertCount = 0;
         int updateCount = 0;
@@ -403,6 +483,11 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             if (isSelect)
             {
                 readCount++;
+                if (!isPassive && cmd.RowsReadCount.HasValue)
+                {
+                    totalRowsRead = (totalRowsRead ?? 0) + cmd.RowsReadCount.Value;
+                }
+
                 if (!isPassive && !string.IsNullOrWhiteSpace(cmd.TableName) && seenReadTables.Add(cmd.TableName))
                 {
                     readTables.Add(cmd.TableName);
@@ -513,7 +598,8 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             HasTenantPredicate: hasTenantPredicate,
             HasTenantInsert: hasTenantInsert,
             WhereParameterValues: whereParameterValues.Count > 0 ? whereParameterValues : null,
-            InsertParameterValues: insertParameterValues.Count > 0 ? insertParameterValues : null);
+            InsertParameterValues: insertParameterValues.Count > 0 ? insertParameterValues : null,
+            RowsReadCount: totalRowsRead);
     }
 
     private static IEnumerable<string> ExtractReadTablesFromSelectSql(string sql)
@@ -1436,8 +1522,59 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
     private sealed class CaptureBufferState(List<ObservedSqlCommand> commands)
     {
         private readonly List<PendingEfCoreCommand> _pendingEfCommands = [];
+        private readonly List<(WeakReference<DbCommand> CommandRef, int CommandIndex, bool? HasRows)> _efSelectCommandIndices = [];
 
         public List<ObservedSqlCommand> Commands { get; } = commands;
+
+        public void TrackEfCoreSelectCommandIndex(DbCommand dbCommand, int commandIndex)
+        {
+            _efSelectCommandIndices.Add((new WeakReference<DbCommand>(dbCommand), commandIndex, null));
+        }
+
+        public void SetEfCoreSelectHasRows(DbCommand dbCommand, bool hasRows, int initialRowsRead)
+        {
+            for (int i = _efSelectCommandIndices.Count - 1; i >= 0; i--)
+            {
+                if (_efSelectCommandIndices[i].CommandRef.TryGetTarget(out DbCommand? candidate)
+                    && ReferenceEquals(candidate, dbCommand))
+                {
+                    int idx = _efSelectCommandIndices[i].CommandIndex;
+                    _efSelectCommandIndices[i] = (_efSelectCommandIndices[i].CommandRef, idx, hasRows);
+                    if (idx >= 0 && idx < Commands.Count)
+                    {
+                        Commands[idx] = Commands[idx] with { RowsReadCount = initialRowsRead };
+                    }
+
+                    return;
+                }
+            }
+        }
+
+        public void ApplyEfCoreSelectRowsRead(DbCommand dbCommand, int readCount)
+        {
+            for (int i = _efSelectCommandIndices.Count - 1; i >= 0; i--)
+            {
+                if (_efSelectCommandIndices[i].CommandRef.TryGetTarget(out DbCommand? candidate)
+                    && ReferenceEquals(candidate, dbCommand))
+                {
+                    int idx = _efSelectCommandIndices[i].CommandIndex;
+                    bool? hasRows = _efSelectCommandIndices[i].HasRows;
+                    if (idx >= 0 && idx < Commands.Count)
+                    {
+                        int effectiveRows = hasRows switch
+                        {
+                            false => 0,
+                            true => Math.Max(1, readCount - 1),
+                            null => readCount > 1 ? readCount - 1 : 0
+                        };
+                        Commands[idx] = Commands[idx] with { RowsReadCount = effectiveRows };
+                    }
+
+                    _efSelectCommandIndices.RemoveAt(i);
+                    return;
+                }
+            }
+        }
 
         public void RecordEfCoreCommand(
             DbCommand dbCommand,
