@@ -2255,6 +2255,8 @@ public sealed class StaticPolicyAuditor
         }
 
         return string.Equals(normalized, "/", StringComparison.Ordinal)
+            || (normalized.Contains("{*", StringComparison.Ordinal)
+                && normalized.Contains(":nonfile", StringComparison.OrdinalIgnoreCase))
             || normalized.StartsWith("/.well-known/", StringComparison.OrdinalIgnoreCase)
             || string.Equals(normalized, "/health", StringComparison.OrdinalIgnoreCase)
             || normalized.StartsWith("/health/", StringComparison.OrdinalIgnoreCase)

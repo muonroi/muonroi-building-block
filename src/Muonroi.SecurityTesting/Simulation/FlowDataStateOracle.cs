@@ -1789,6 +1789,43 @@ public static class FlowDataStateOracle
     /// Transient rejections return <c>NotEvaluated</c> (<c>TransientRejection</c>) and never <c>Pass</c>.
     /// Non-auth rejections without a verified owner control return <c>NotEvaluated</c> (<c>OwnerControlFailed</c>).
     /// </summary>
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="responseBody"/> is blank, unwraps to JSON null,
+    /// or contains only an empty/trivial JSON object/array/paginated shell with zero rows.
+    /// </summary>
+    public static bool IsEmptyOrNullJsonResponse(string? responseBody)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return true;
+        }
+
+        string trimmed = responseBody.Trim();
+        if (!trimmed.StartsWith('{') && !trimmed.StartsWith('['))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            JsonElement? unwrapped = ResponseEnvelopeInspector.UnwrapEnvelopePayload(doc.RootElement);
+            return !unwrapped.HasValue || IsEmptyOrTrivialPayload(unwrapped.Value);
+        }
+        catch (JsonException ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[FlowDataStateOracle] Non-JSON payload during IsEmptyOrNullJsonResponse check: {Message}",
+                ex.Message);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Evaluates Law 2 (unauthorized disclosure / cross-tenant or same-tenant cross-user data leak) against an attacker HTTP read response,
+    /// corroborating ownership via EF model FK chains, database snapshots, and captured SQL predicates.
+    /// </summary>
     public static FlowLawEvaluationResult EvaluateLaw2UnauthorizedDisclosure(
         bool attackSucceeded,
         string? attackerResponseBody,
@@ -1824,7 +1861,11 @@ public static class FlowDataStateOracle
         IReadOnlySet<string>? declaredParentTenantOwnershipPaths = null,
         bool isSameTenantCheck = false,
         bool endpointDeclaresAuthOrOwnershipScope = false,
-        IReadOnlyList<ObservedUserOwnershipFilterProof>? appProvenUserFilters = null)
+        IReadOnlyList<ObservedUserOwnershipFilterProof>? appProvenUserFilters = null,
+        SecurityEntityOwnershipResolver? entityOwnershipResolver = null,
+        IReadOnlyList<SqlStatementEvidenceRecord>? attackerSqlStatements = null,
+        bool? ownerResponseHadData = null,
+        bool requireOwnerNonEmptyForEmptyPass = false)
     {
         if (!attackSucceeded && isTransientRejection)
         {
@@ -1850,7 +1891,9 @@ public static class FlowDataStateOracle
                 attackerBaselineSnapshot: attackerBaselineSnapshot,
                 scannerWrittenColumns: scannerWrittenColumns,
                 appProvenUserFilters: appProvenUserFilters,
-                targetEntityId: targetEntityId);
+                targetEntityId: targetEntityId,
+                entityOwnershipResolver: entityOwnershipResolver,
+                attackerSqlStatements: attackerSqlStatements);
 
             if (!sameTenantGate.HasOwnershipOrAuthProof)
             {
@@ -2041,12 +2084,25 @@ public static class FlowDataStateOracle
                         elementsProven: 0);
                 }
 
+                // Aspect 2 Step 2 (BACKLOG.md): an empty/null attacker answer counts as Pass ONLY when
+                // the owner's response for the same ID in the same state actually held rows/data.
+                if (ownerResponseHadData == false || (requireOwnerNonEmptyForEmptyPass && ownerResponseHadData != true))
+                {
+                    return new FlowLawEvaluationResult(
+                        LawId: "Law2",
+                        Verdict: "NotEvaluated",
+                        RecommendedSeverity: MSecuritySeverity.Info,
+                        Reason: "OwnerResponseEmptyOrUnverified",
+                        Evidence: $"Law=Law2; UnwrappedData=null; OwnerResponseHadData={(ownerResponseHadData?.ToString() ?? "Unverified")}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                        InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+                }
+
                 return new FlowLawEvaluationResult(
                     LawId: "Law2",
                     Verdict: "Pass",
                     RecommendedSeverity: MSecuritySeverity.Info,
                     Reason: "NullOrEmptyEnvelopeData",
-                    Evidence: $"Law=Law2; UnwrappedData=null; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    Evidence: $"Law=Law2; UnwrappedData=null; OwnerResponseHadData={(ownerResponseHadData?.ToString() ?? "Implicit")}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 
@@ -2063,12 +2119,23 @@ public static class FlowDataStateOracle
                         elementsProven: 0);
                 }
 
+                if (ownerResponseHadData == false || (requireOwnerNonEmptyForEmptyPass && ownerResponseHadData != true))
+                {
+                    return new FlowLawEvaluationResult(
+                        LawId: "Law2",
+                        Verdict: "NotEvaluated",
+                        RecommendedSeverity: MSecuritySeverity.Info,
+                        Reason: "OwnerResponseEmptyOrUnverified",
+                        Evidence: $"Law=Law2; EmptyPayload=True; OwnerResponseHadData={(ownerResponseHadData?.ToString() ?? "Unverified")}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                        InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+                }
+
                 return new FlowLawEvaluationResult(
                     LawId: "Law2",
                     Verdict: "Pass",
                     RecommendedSeverity: MSecuritySeverity.Info,
                     Reason: "EmptyPaginatedOrTrivialPayload",
-                    Evidence: $"Law=Law2; EmptyPayload=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    Evidence: $"Law=Law2; EmptyPayload=True; OwnerResponseHadData={(ownerResponseHadData?.ToString() ?? "Implicit")}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 
@@ -2095,12 +2162,23 @@ public static class FlowDataStateOracle
                         elementsProven: 0);
                 }
 
+                if (ownerResponseHadData == false || (requireOwnerNonEmptyForEmptyPass && ownerResponseHadData != true))
+                {
+                    return new FlowLawEvaluationResult(
+                        LawId: "Law2",
+                        Verdict: "NotEvaluated",
+                        RecommendedSeverity: MSecuritySeverity.Info,
+                        Reason: "OwnerResponseEmptyOrUnverified",
+                        Evidence: $"Law=Law2; EchoedOnly=True; OwnerResponseHadData={(ownerResponseHadData?.ToString() ?? "Unverified")}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                        InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
+                }
+
                 return new FlowLawEvaluationResult(
                     LawId: "Law2",
                     Verdict: "Pass",
                     RecommendedSeverity: MSecuritySeverity.Info,
                     Reason: "EchoedParamOnlyWithEmptyData",
-                    Evidence: $"Law=Law2; EchoedOnly=True; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
+                    Evidence: $"Law=Law2; EchoedOnly=True; OwnerResponseHadData={(ownerResponseHadData?.ToString() ?? "Implicit")}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}",
                     InferenceSource: SecurityFlowInferenceSources.ObservedRuntime);
             }
 

@@ -413,13 +413,18 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransac
         bool isFromSaveChanges,
         string sql)
     {
+        if (ScopedEfSqlAuditListener.IsSuppressed)
+        {
+            return;
+        }
+
         IReadOnlyList<SqlStatementSqlParser.ParsedBatchStatement> parsed = SqlStatementSqlParser.ParseBatchStatements(sql);
         if (parsed.Count == 0)
         {
             return;
         }
 
-        SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
+        SecurityProbeCaptureScope? scope = _captureContext?.ResolveScopeForSqlCommand();
         string? dbKey = ComputeConnectionDatabaseIsolationKey(command.Connection, _logger);
         DateTimeOffset observedAtUtc = DateTimeOffset.UtcNow;
 
@@ -1166,7 +1171,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransac
             return;
         }
 
-        SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
+        SecurityProbeCaptureScope? scope = _captureContext?.ResolveScopeForSqlCommand();
         if (scope is not null)
         {
             string? dbKey = ComputeConnectionDatabaseIsolationKey(command.Connection, _logger);
@@ -1274,7 +1279,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransac
             return;
         }
 
-        SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
+        SecurityProbeCaptureScope? scope = _captureContext?.ResolveScopeForSqlCommand();
         if (scope is not null)
         {
             string? dbKey = ComputeConnectionDatabaseIsolationKey(command.Connection, _logger);
@@ -1360,8 +1365,13 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransac
 
     private void InspectSqlCore(string sql)
     {
+        if (ScopedEfSqlAuditListener.IsSuppressed)
+        {
+            return;
+        }
+
         bool isWrite = ClassifyWriteSql(sql);
-        SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
+        SecurityProbeCaptureScope? scope = _captureContext?.ResolveScopeForSqlCommand();
         if (!isWrite)
         {
             if (scope is not null)

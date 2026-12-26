@@ -1486,7 +1486,9 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         Type? controllerType,
         MuonroiSecurityTestOptions? options)
     {
-        bool hasAllowAnonymous = routeEndpoint.Metadata.GetMetadata<IAllowAnonymous>() is not null;
+        bool hasAllowAnonymous = routeEndpoint.Metadata.GetMetadata<IAllowAnonymous>() is not null
+            || methodInfo?.GetCustomAttributes(inherit: true).OfType<IAllowAnonymous>().Any() == true
+            || controllerType?.GetCustomAttributes(inherit: true).OfType<IAllowAnonymous>().Any() == true;
         MPublicEndpointAttribute? publicAttr = routeEndpoint.Metadata.GetMetadata<MPublicEndpointAttribute>()
             ?? methodInfo?.GetCustomAttribute<MPublicEndpointAttribute>(inherit: true)
             ?? controllerType?.GetCustomAttribute<MPublicEndpointAttribute>(inherit: true);

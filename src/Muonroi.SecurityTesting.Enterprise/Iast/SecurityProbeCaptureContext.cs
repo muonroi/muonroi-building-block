@@ -449,6 +449,95 @@ public sealed class SecurityProbeCaptureContext
     internal SecurityProbeCaptureScope? AmbientScope => _ambientScope.Value;
 
     /// <summary>
+    /// Resolves the <see cref="SecurityProbeCaptureScope"/> responsible for an executed SQL command:
+    /// prefers the in-flow <see cref="AmbientScope"/>, and when executing across a <c>TestServer</c>
+    /// HTTP boundary only falls back to <c>_activeFallbackScope</c> when the executing thread carries
+    /// a matching probe <c>CorrelationId</c>, W3C <c>TraceId</c>, or active ASP.NET Core HTTP request
+    /// context. Background <c>IHostedService</c>/Hangfire/timer jobs return <see langword="null"/> so
+    /// unrelated background SQL (for example cover-color or reading-session flush jobs) is never
+    /// attributed to an in-flight HTTP 401/403 or read-only probe (Aspect 2 Step 2).
+    /// </summary>
+    internal SecurityProbeCaptureScope? ResolveScopeForSqlCommand()
+    {
+        if (ScopedEfSqlAuditListener.IsSuppressed)
+        {
+            return null;
+        }
+
+        SecurityProbeCaptureScope? ambient = _ambientScope.Value;
+        if (ambient is not null)
+        {
+            return ambient;
+        }
+
+        SecurityProbeCaptureScope? fallback = Volatile.Read(ref _activeFallbackScope);
+        if (fallback is null)
+        {
+            return null;
+        }
+
+        string? currentCorrelation = SecurityProbeCorrelationContext.CurrentProbeCorrelationId;
+        string? currentTrace = SecurityProbeCorrelationContext.CurrentProbeTraceId;
+        if (string.IsNullOrWhiteSpace(currentTrace)
+            && Activity.Current is { TraceId: var tid } && tid != default)
+        {
+            currentTrace = tid.ToString();
+        }
+
+        string? fallbackCorrelation = fallback.CorrelationId;
+        string? fallbackTrace = fallback.TraceId;
+        bool fallbackHasCorrelation = !string.IsNullOrWhiteSpace(fallbackCorrelation);
+        bool fallbackHasTrace = !string.IsNullOrWhiteSpace(fallbackTrace);
+
+        if (fallbackHasCorrelation || fallbackHasTrace)
+        {
+            if (fallbackHasCorrelation
+                && fallbackCorrelation is not null
+                && !string.IsNullOrWhiteSpace(currentCorrelation)
+                && string.Equals(currentCorrelation.Trim(), fallbackCorrelation.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return fallback;
+            }
+
+            if (fallbackHasTrace
+                && fallbackTrace is not null
+                && !string.IsNullOrWhiteSpace(currentTrace)
+                && string.Equals(currentTrace.Trim(), fallbackTrace.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return fallback;
+            }
+
+            return null;
+        }
+
+        // Legacy fallback when scope was opened without correlation/trace IDs: still require
+        // proof that this thread is inside an HTTP request (never a background worker thread).
+        if (!string.IsNullOrWhiteSpace(SecurityProbeCorrelationContext.CurrentProbeEndpointId)
+            || IsInsideAspNetCoreHttpRequestActivity())
+        {
+            return fallback;
+        }
+
+        return null;
+    }
+
+    private static bool IsInsideAspNetCoreHttpRequestActivity()
+    {
+        Activity? cur = Activity.Current;
+        while (cur is not null)
+        {
+            if (string.Equals(cur.OperationName, "Microsoft.AspNetCore.Hosting.HttpRequestIn", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            cur = cur.Parent;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Resolves the <see cref="SecurityProbeCaptureScope"/> responsible for an outbound HTTP/gRPC call:
     /// prefers the in-flow <see cref="AmbientScope"/>, and only falls back to the active host scope when
     /// the outbound request positively carries that scope's <c>CorrelationId</c> or W3C <c>TraceId</c>.

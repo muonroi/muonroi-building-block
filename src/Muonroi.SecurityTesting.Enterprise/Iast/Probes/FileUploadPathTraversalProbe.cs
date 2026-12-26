@@ -128,6 +128,7 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
                     cfg,
                     persona,
                     formFileFieldName ?? "file",
+                    hasFormFileParam,
                     findings,
                     cancellationToken).ConfigureAwait(false);
             }
@@ -157,6 +158,7 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
         EnterpriseSecurityAuditOptions cfg,
         SecurityPersonaDescriptor persona,
         string formFieldName,
+        bool hasFormFileParam,
         List<MSecurityFinding> findings,
         CancellationToken cancellationToken)
     {
@@ -170,6 +172,43 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
             context,
             cfg,
             fallbackEntityId: "1");
+
+        // Aspect 2 Step 2: When an endpoint does not declare IFormFile/IFormFileCollection and was only
+        // selected via route keywords (e.g., analyze-files, clear-media-alerts), send a control empty
+        // non-multipart request first. If the endpoint returns 2xx without any multipart file content,
+        // it is an RPC action that ignores uploaded files rather than a file-upload handler.
+        if (!hasFormFileParam)
+        {
+            HttpRequestMessage? controlRequest = await context.CreateAuthenticatedRequestAsync(
+                method,
+                relativeUri,
+                persona,
+                endpoint,
+                jsonBody: null,
+                cancellationToken).ConfigureAwait(false);
+            if (controlRequest is not null)
+            {
+                (int? controlStatus, _) = await SendAndReadBodyAsync(
+                    context.Client,
+                    context.HostContext,
+                    cfg,
+                    controlRequest,
+                    endpoint.EndpointId,
+                    persona.ToString(),
+                    "non-multipart-control",
+                    cancellationToken).ConfigureAwait(false);
+
+                if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+                {
+                    return 0;
+                }
+
+                if (controlStatus is >= 200 and < 300)
+                {
+                    return 0;
+                }
+            }
+        }
 
         // 1. Path traversal filename upload probe.
         int outboundBeforeTraversal = GetOutboundHttpCount(context.HostContext);
@@ -193,15 +232,14 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
 
         executed++;
 
+        // Aspect 2 Step 2: HTTP 5xx is NEVER proof of path traversal (CWE-22). Require positive proof
+        // (HTTP 2xx preserving unstripped directory traversal sequence) to emit MSEC109 Critical.
         bool traversalEchoedOn2xx = traversalStatus is >= 200 and < 300 && ContainsUnstrippedTraversal(traversalBody);
-        bool unhandledIoErrorOn5xx = traversalStatus is >= 500 and < 600 && !blockedDownstreamOnTraversal;
         bool downstreamErrorOn5xx = traversalStatus is >= 500 and < 600 && blockedDownstreamOnTraversal;
 
-        if (traversalEchoedOn2xx || unhandledIoErrorOn5xx)
+        if (traversalEchoedOn2xx)
         {
-            string detail = traversalEchoedOn2xx
-                ? $"accepted traversal filename '{TraversalUploadFileName}' with HTTP {traversalStatus} and preserved unstripped directory traversal sequence in response"
-                : $"crashed with HTTP {traversalStatus} when processing traversal filename '{TraversalUploadFileName}'";
+            string detail = $"accepted traversal filename '{TraversalUploadFileName}' with HTTP {traversalStatus} and preserved unstripped directory traversal sequence in response";
 
             findings.Add(new MSecurityFinding
             {

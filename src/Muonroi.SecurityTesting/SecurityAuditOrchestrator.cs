@@ -1931,6 +1931,28 @@ public sealed class SecurityAuditOrchestrator
                         finding.EndpointId,
                         statusCode);
                 }
+                else if (string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                    && (int)response.StatusCode is >= 200 and < 300
+                    && string.Equals(response.Content.Headers.ContentType?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Aspect 2 Step 2: Public static HTML SPA shell (e.g. fallback index.html or redirect to start page
+                    // serving identical static HTML with zero database reads/writes) is not a broken API auth gate.
+                    string htmlBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                    if (await IsPublicHtmlSpaShellAsync(client, hostContext, htmlBody, cancellationToken).ConfigureAwait(false))
+                    {
+                        finding.Severity = MSecuritySeverity.Info;
+                        finding.IsBehavioralVerified = true;
+                        finding.Message =
+                            $"{finding.EndpointId}: Endpoint serves the public static HTML SPA shell (text/html with no protected API payload); downgraded static MSEC001 to Info (PublicHtmlFallbackShell).";
+                        finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                            ? $"BehavioralVerification=PublicHtmlFallbackShell; AnonymousProbeUrl={probeUrl}"
+                            : $"{finding.Evidence}; BehavioralVerification=PublicHtmlFallbackShell; AnonymousProbeUrl={probeUrl}";
+
+                        _logger.LogInformation(
+                            "[SecurityAuditOrchestrator] Behavioral auth verification downgraded MSEC001 on {EndpointId} to Info (PublicHtmlFallbackShell).",
+                            finding.EndpointId);
+                    }
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -1946,6 +1968,87 @@ public sealed class SecurityAuditOrchestrator
                     ex.Message);
             }
         }
+    }
+
+    private const string PublicRootHtmlPropertyKey = "Muonroi.SecurityTesting.PublicRootHtml";
+
+    private async Task<bool> IsPublicHtmlSpaShellAsync(
+        HttpClient client,
+        ISecurityTestHostContext hostContext,
+        string htmlBody,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(htmlBody))
+        {
+            return false;
+        }
+
+        string trimmed = htmlBody.Trim();
+        if (!trimmed.StartsWith("<!doctype html", StringComparison.OrdinalIgnoreCase)
+            && !trimmed.StartsWith("<html", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string? cachedRootHtml = null;
+        if (hostContext.Properties.TryGetValue(PublicRootHtmlPropertyKey, out object? existing))
+        {
+            cachedRootHtml = existing as string;
+        }
+        else
+        {
+            try
+            {
+                using HttpRequestMessage rootReq = new(HttpMethod.Get, "/");
+                (HttpResponseMessage? rootResp, bool rootTimedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        client,
+                        rootReq,
+                        hostContext,
+                        endpointId: "GET /",
+                        ruleId: MSecurityRuleIds.MSEC001,
+                        persona: "Anonymous",
+                        timeoutOverride: null,
+                        outerCancellationToken: cancellationToken,
+                        logger: _logger)
+                    .ConfigureAwait(false);
+                if (!rootTimedOut && rootResp is not null)
+                {
+                    using (rootResp)
+                    {
+                        if ((int)rootResp.StatusCode is >= 200 and < 300
+                            && string.Equals(rootResp.Content.Headers.ContentType?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase))
+                        {
+                            cachedRootHtml = (await rootResp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)).Trim();
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(
+                    ex,
+                    "[SecurityAuditOrchestrator] Public root HTML probe failed: {Message}",
+                    ex.Message);
+            }
+
+            hostContext.Properties[PublicRootHtmlPropertyKey] = cachedRootHtml ?? string.Empty;
+        }
+
+        if (!string.IsNullOrEmpty(cachedRootHtml)
+            && string.Equals(trimmed, cachedRootHtml, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        return trimmed.Contains("<base href=", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("<app-root", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("id=\"root\"", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("id=\"app\"", StringComparison.OrdinalIgnoreCase);
     }
 
     private static HttpRequestMessage BuildAnonymousProbeRequest(string httpMethod, string probeUrl)

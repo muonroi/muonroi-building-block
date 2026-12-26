@@ -3183,6 +3183,13 @@ public sealed class CombinatorialFlowMatrixRunner(
                                     expectedVictimTenantId: victimTenantId)
                                 .ConfigureAwait(false)
                             : (null, null);
+                    bool? c3OwnerHadData = await VerifyOwnerHasNonEmptyDataWhenAttackerEmptyAsync(
+                            state,
+                            link.Consumer.Endpoint,
+                            consumerUrl,
+                            pivotResult,
+                            cancellationToken)
+                        .ConfigureAwait(false);
                     lawEval = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
                         pivotResult.IsSuccess,
                         pivotResult.ResponseBody,
@@ -3214,7 +3221,11 @@ public sealed class CombinatorialFlowMatrixRunner(
                         declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths,
                         isSameTenantCheck: IsSameTenantPersona(persona),
                         endpointDeclaresAuthOrOwnershipScope: EndpointDeclaresAuthOrOwnershipScope(link.Consumer.Endpoint, persona),
-                        appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs());
+                        appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs(),
+                        entityOwnershipResolver: GetEntityOwnershipResolver(state),
+                        attackerSqlStatements: pivotResult.LocalSqlStatements,
+                        ownerResponseHadData: c3OwnerHadData,
+                        requireOwnerNonEmptyForEmptyPass: true);
                     observationSource = beforeOwnerSnapshot.ObservationSource;
                 }
                 else
@@ -10763,6 +10774,13 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 }
                             }
 
+                            bool? walkOwnerHadData = await VerifyOwnerHasNonEmptyDataWhenAttackerEmptyAsync(
+                                    state,
+                                    current.Endpoint,
+                                    stepResult.Record.RequestUri,
+                                    stepResult,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
                             authEval = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
                                 attackSucceeded: true,
                                 stepResult.ResponseBody,
@@ -10791,7 +10809,11 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths,
                                 isSameTenantCheck: IsSameTenantPersona(persona),
                                 endpointDeclaresAuthOrOwnershipScope: EndpointDeclaresAuthOrOwnershipScope(current.Endpoint, persona),
-                                appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs());
+                                appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs(),
+                                entityOwnershipResolver: GetEntityOwnershipResolver(state),
+                                attackerSqlStatements: stepResult.LocalSqlStatements,
+                                ownerResponseHadData: walkOwnerHadData,
+                                requireOwnerNonEmptyForEmptyPass: true);
                         }
                         else
                         {
@@ -11802,6 +11824,13 @@ public sealed class CombinatorialFlowMatrixRunner(
                     }
                 }
 
+                bool? collOwnerHadData = await VerifyOwnerHasNonEmptyDataWhenAttackerEmptyAsync(
+                        state,
+                        collectionReader.Endpoint,
+                        readUrl,
+                        readResult,
+                        cancellationToken)
+                    .ConfigureAwait(false);
                 FlowLawEvaluationResult law2 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
                     readResult.IsSuccess,
                     readResult.ResponseBody,
@@ -11835,7 +11864,11 @@ public sealed class CombinatorialFlowMatrixRunner(
                     declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths,
                     isSameTenantCheck: isSameTenantTarget,
                     endpointDeclaresAuthOrOwnershipScope: EndpointDeclaresAuthOrOwnershipScope(collectionReader.Endpoint, targetPersona),
-                    appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs());
+                    appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs(),
+                    entityOwnershipResolver: GetEntityOwnershipResolver(state),
+                    attackerSqlStatements: readResult.LocalSqlStatements,
+                    ownerResponseHadData: collOwnerHadData,
+                    requireOwnerNonEmptyForEmptyPass: true);
 
                 string endpointsList = setupProducer is not null
                     ? $"[{setupProducer.Endpoint.EndpointId},{collectionReader.Endpoint.EndpointId}]"
@@ -12244,6 +12277,13 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 cancellationToken)
                             .ConfigureAwait(false);
 
+                bool? itemOwnerHadData = await VerifyOwnerHasNonEmptyDataWhenAttackerEmptyAsync(
+                        state,
+                        itemReader.Endpoint,
+                        readUrl,
+                        readResult,
+                        cancellationToken)
+                    .ConfigureAwait(false);
                 FlowLawEvaluationResult law2 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
                     readResult.IsSuccess,
                     readResult.ResponseBody,
@@ -12274,7 +12314,11 @@ public sealed class CombinatorialFlowMatrixRunner(
                     declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths,
                     isSameTenantCheck: isSameTenantTarget,
                     endpointDeclaresAuthOrOwnershipScope: EndpointDeclaresAuthOrOwnershipScope(itemReader.Endpoint, targetPersona),
-                    appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs());
+                    appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs(),
+                    entityOwnershipResolver: GetEntityOwnershipResolver(state),
+                    attackerSqlStatements: readResult.LocalSqlStatements,
+                    ownerResponseHadData: itemOwnerHadData,
+                    requireOwnerNonEmptyForEmptyPass: true);
 
                 bool isViolation = law2.Verdict is "ConfirmedFail" or "SuspectedFail";
                 string endpointsList = setupProducer is not null
@@ -12770,6 +12814,13 @@ public sealed class CombinatorialFlowMatrixRunner(
                         }
                     }
 
+                    bool? lcOwnerHadData = await VerifyOwnerHasNonEmptyDataWhenAttackerEmptyAsync(
+                            state,
+                            readTarget.Endpoint,
+                            readUrl,
+                            readResult,
+                            cancellationToken)
+                        .ConfigureAwait(false);
                     FlowLawEvaluationResult law2 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
                         readResult.IsSuccess,
                         readResult.ResponseBody,
@@ -12803,7 +12854,11 @@ public sealed class CombinatorialFlowMatrixRunner(
                         declaredParentTenantOwnershipPaths: state.DeclaredParentTenantOwnershipPaths,
                         isSameTenantCheck: IsSameTenantPersona(persona),
                         endpointDeclaresAuthOrOwnershipScope: EndpointDeclaresAuthOrOwnershipScope(readTarget.Endpoint, persona),
-                        appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs());
+                        appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs(),
+                        entityOwnershipResolver: GetEntityOwnershipResolver(state),
+                        attackerSqlStatements: readResult.LocalSqlStatements,
+                        ownerResponseHadData: lcOwnerHadData,
+                        requireOwnerNonEmptyForEmptyPass: true);
 
                     bool isViolation = law2.Verdict is "ConfirmedFail" or "SuspectedFail";
                     VirtualDownstreamEvidenceDecision tierALifecycleVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
@@ -20724,6 +20779,45 @@ public sealed class CombinatorialFlowMatrixRunner(
     private static bool IsSameTenantPersona(SecurityPersonaDescriptor persona)
         => persona is SecurityPersonaDescriptor.IntraTenantNonOwner
             or SecurityPersonaDescriptor.InsufficientPermissionOrRole;
+
+    private static SecurityEntityOwnershipResolver GetEntityOwnershipResolver(SimulationExecutionState state)
+        => SecurityEntityOwnershipResolver.GetOrBuild(
+            state.Context.HostContext.Services,
+            SecurityPersonaProtectionGuard.TryGet(state.Context.HostContext)?.ParentPersonaTableNames,
+            state.Logger);
+
+    private static async Task<bool?> VerifyOwnerHasNonEmptyDataWhenAttackerEmptyAsync(
+        SimulationExecutionState state,
+        MApiSecurityEndpointNode endpoint,
+        string targetUrl,
+        StepExecutionResult attackerReadResult,
+        CancellationToken cancellationToken)
+    {
+        if (!attackerReadResult.IsSuccess
+            || !FlowDataStateOracle.IsEmptyOrNullJsonResponse(attackerReadResult.ResponseBody))
+        {
+            return null;
+        }
+
+        if (!state.HasBudget(1))
+        {
+            return false;
+        }
+
+        StepExecutionResult ownerCheck = await SendStepAsync(
+                state,
+                endpoint,
+                targetUrl,
+                SecurityPersonaDescriptor.AuthorizedOwner,
+                jsonBody: null,
+                stepIndex: 0,
+                chainLabel: "OwnerControlEmptyAnswerVerify",
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        return ownerCheck.IsSuccess
+            && !FlowDataStateOracle.IsEmptyOrNullJsonResponse(ownerCheck.ResponseBody);
+    }
 
     private static bool EndpointDeclaresAuthOrOwnershipScope(
         MApiSecurityEndpointNode endpoint,

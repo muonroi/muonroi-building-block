@@ -486,6 +486,7 @@ public static class CrossTenantOwnershipResolver
     /// <param name="expectedUserValue">Optional expected user value for value-first column detection.</param>
     /// <param name="excludedTenantValue">Optional tenant value to avoid confusing with an owner-user column.</param>
     /// <param name="scannerWrittenColumns">Optional set of column/property names written by the scanner (excluded from non-hint value matching).</param>
+    /// <param name="entityOwnershipResolver">Optional EF Core <see cref="SecurityEntityOwnershipResolver"/> for model-first owner FK discovery.</param>
     /// <returns>The matched non-audit owner-user column name, or <see langword="null"/> if none found.</returns>
     public static string? ResolveDirectOwnerUserColumnName(
         FlowEntityRowSnapshot? snapshot,
@@ -493,17 +494,49 @@ public static class CrossTenantOwnershipResolver
         string? tenantColumnName = null,
         string? expectedUserValue = null,
         string? excludedTenantValue = null,
-        IReadOnlySet<string>? scannerWrittenColumns = null)
+        IReadOnlySet<string>? scannerWrittenColumns = null,
+        SecurityEntityOwnershipResolver? entityOwnershipResolver = null)
     {
         if (snapshot is not { Found: true } || snapshot.ColumnValues.Count == 0)
         {
             return null;
         }
 
+        // Aspect 2 Step 2 (Model-First): When the host's EF Core IModel maps this table and knows
+        // discovered user entities, use declared FK structure rather than value-matching short integers
+        // (prevents unowned catalog columns like Provider=1 or IsDefault=1 from matching victimUserId="1").
+        if (entityOwnershipResolver is { HasDiscoveredUserTables: true })
+        {
+            TableUserOwnershipInfo? tableInfo = entityOwnershipResolver.GetTableOwnership(
+                snapshot.TableName ?? snapshot.EntityTypeName);
+            if (tableInfo is not null)
+            {
+                if (tableInfo.IsUnownedInModel || tableInfo.IsRbacTable)
+                {
+                    return null;
+                }
+
+                if (tableInfo.IsUserTable && tableInfo.PrimaryKeyColumns.Count > 0)
+                {
+                    return tableInfo.PrimaryKeyColumns[0];
+                }
+
+                if (tableInfo.UserOwnershipHopCount == 1 && tableInfo.DirectUserFkColumns.Count > 0)
+                {
+                    return tableInfo.DirectUserFkColumns[0];
+                }
+            }
+        }
+
         string? normalizedUser = string.IsNullOrWhiteSpace(expectedUserValue) ? null : expectedUserValue.Trim();
         string? normalizedTenant = string.IsNullOrWhiteSpace(excludedTenantValue) ? null : excludedTenantValue.Trim();
         string? trimmedKey = string.IsNullOrWhiteSpace(snapshot.KeyValue) ? null : snapshot.KeyValue.Trim();
         HashSet<string>? excludedCols = MergeNormalizedColumnSet(scannerWrittenColumns, snapshot.ScannerWrittenColumns);
+        bool isSmallNumericOrBooleanUserValue = !string.IsNullOrWhiteSpace(normalizedUser)
+            && ((int.TryParse(normalizedUser, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedSmallInt)
+                 && parsedSmallInt >= 0 && parsedSmallInt < 100)
+                || normalizedUser.Equals("true", StringComparison.OrdinalIgnoreCase)
+                || normalizedUser.Equals("false", StringComparison.OrdinalIgnoreCase));
 
         if (!string.IsNullOrWhiteSpace(normalizedUser))
         {
@@ -536,6 +569,12 @@ public static class CrossTenantOwnershipResolver
                 if (!isOwnerNamedColumn
                     && excludedCols is { Count: > 0 }
                     && excludedCols.Contains(normalizedCol))
+                {
+                    continue;
+                }
+
+                // Never guess a non-hint column from a small integer (0..99) or boolean value (e.g. Provider=1, IsDefault=1).
+                if (!isOwnerNamedColumn && isSmallNumericOrBooleanUserValue)
                 {
                     continue;
                 }

@@ -310,8 +310,93 @@ public static class CrossTenantVerdictGate
         FlowEntityRowSnapshot? attackerBaselineSnapshot = null,
         IReadOnlySet<string>? scannerWrittenColumns = null,
         IReadOnlyList<ObservedUserOwnershipFilterProof>? appProvenUserFilters = null,
-        string? targetEntityId = null)
+        string? targetEntityId = null,
+        SecurityEntityOwnershipResolver? entityOwnershipResolver = null,
+        IReadOnlyList<SqlStatementEvidenceRecord>? attackerSqlStatements = null)
     {
+        string? normalizedVictimUser = string.IsNullOrWhiteSpace(victimUserId) ? null : victimUserId.Trim();
+        string? normalizedAttackerUser = string.IsNullOrWhiteSpace(attackerUserId) ? null : attackerUserId.Trim();
+        string? normalizedVictimTenant = string.IsNullOrWhiteSpace(victimTenantId) ? null : victimTenantId.Trim();
+        string tableLabel = ownerSnapshot?.TableName ?? ownerSnapshot?.EntityTypeName ?? "unknown";
+
+        // Aspect 2 Step 2 (Model-First Owner Resolver):
+        // Check EF Core IModel ownership BEFORE Proof (b) or Proof (c) can approve:
+        // 1. If the table is mapped in EF IModel with NO FK path to User (unowned shared catalog, e.g. SiteTheme),
+        //    and the endpoint does not explicitly declare auth/ownership scope, reject as NotEvaluated (TableHasNoUserOwner).
+        // 2. If the target row's resolved owner IS the attacker himself (e.g. AppUserAuthKey id=4 belongs to user 2),
+        //    reject as NotEvaluated (TargetRowOwnedByAttacker) so attacker reading their own row is never Critical.
+        // 3. If the target row's resolved owner is neither the victim nor null, reject as TargetRowNotOwnedByVictim.
+        // 4. For reads where the app's SQL positively filters by caller owner FK combined with an OR shared-visibility
+        //    branch (e.g. WHERE AppUserId = @userId OR IsGlobal = 1), return NotEvaluated (belongs to A, explicitly shared).
+        if (ownerSnapshot is { Found: true } && entityOwnershipResolver is { HasDiscoveredUserTables: true })
+        {
+            EntityRowOwnerResolution modelOwner = entityOwnershipResolver.ResolveRowOwnerFromSnapshot(
+                ownerSnapshot.TableName ?? ownerSnapshot.EntityTypeName,
+                ownerSnapshot.ColumnValues,
+                targetEntityId ?? ownerSnapshot.KeyValue);
+
+            if (modelOwner.Kind == EntityRowOwnerKind.UnownedOrShared && !endpointDeclaresAuthOrOwnershipScope)
+            {
+                return new SameTenantGateDecision(
+                    HasOwnershipOrAuthProof: false,
+                    Verdict: "NotEvaluated",
+                    RecommendedSeverity: MSecuritySeverity.Info,
+                    Reason: "TableHasNoUserOwner",
+                    ProofSource: "EfModelNoUserFk",
+                    GateEvidence:
+                        $"SameTenantGate=Blocked; Operation={operationKind}; Reason=TableHasNoUserOwner; OwnershipPath={modelOwner.ResolutionPath}; Table={tableLabel}");
+            }
+
+            if (modelOwner.Kind == EntityRowOwnerKind.UserOwned && !string.IsNullOrWhiteSpace(modelOwner.OwnerUserId))
+            {
+                bool ownedByAttacker = !string.IsNullOrWhiteSpace(normalizedAttackerUser)
+                    && string.Equals(modelOwner.OwnerUserId, normalizedAttackerUser, StringComparison.OrdinalIgnoreCase);
+                bool ownedByVictim = !string.IsNullOrWhiteSpace(normalizedVictimUser)
+                    && string.Equals(modelOwner.OwnerUserId, normalizedVictimUser, StringComparison.OrdinalIgnoreCase);
+
+                if (ownedByAttacker && !ownedByVictim)
+                {
+                    return new SameTenantGateDecision(
+                        HasOwnershipOrAuthProof: false,
+                        Verdict: "NotEvaluated",
+                        RecommendedSeverity: MSecuritySeverity.Info,
+                        Reason: "TargetRowOwnedByAttacker",
+                        ProofSource: "EfModelOwnerMismatch",
+                        GateEvidence:
+                            $"SameTenantGate=Blocked; Operation={operationKind}; Reason=TargetRowOwnedByAttacker; RowOwner={modelOwner.OwnerUserId}; AttackerUser={normalizedAttackerUser}; VictimUser={normalizedVictimUser ?? "none"}; OwnershipPath={modelOwner.ResolutionPath}");
+                }
+
+                if (!string.IsNullOrWhiteSpace(normalizedVictimUser) && !ownedByVictim)
+                {
+                    return new SameTenantGateDecision(
+                        HasOwnershipOrAuthProof: false,
+                        Verdict: "NotEvaluated",
+                        RecommendedSeverity: MSecuritySeverity.Info,
+                        Reason: "TargetRowNotOwnedByVictim",
+                        ProofSource: "EfModelOwnerMismatch",
+                        GateEvidence:
+                            $"SameTenantGate=Blocked; Operation={operationKind}; Reason=TargetRowNotOwnedByVictim; RowOwner={modelOwner.OwnerUserId}; VictimUser={normalizedVictimUser}; OwnershipPath={modelOwner.ResolutionPath}");
+                }
+
+                if (operationKind == CrossTenantOperationKind.Read
+                    && !string.IsNullOrWhiteSpace(normalizedAttackerUser)
+                    && entityOwnershipResolver.HasCallerOwnershipFilterWithSharedVisibilityBranch(
+                        ownerSnapshot.TableName ?? ownerSnapshot.EntityTypeName,
+                        attackerSqlStatements,
+                        normalizedAttackerUser))
+                {
+                    return new SameTenantGateDecision(
+                        HasOwnershipOrAuthProof: false,
+                        Verdict: "NotEvaluated",
+                        RecommendedSeverity: MSecuritySeverity.Info,
+                        Reason: "CallerOwnershipFilterWithSharedVisibilityBranch",
+                        ProofSource: "EfModelAndSqlSharedVisibility",
+                        GateEvidence:
+                            $"SameTenantGate=Blocked; Operation={operationKind}; Reason=CallerOwnershipFilterWithSharedVisibilityBranch; Table={tableLabel}; RowOwner={modelOwner.OwnerUserId}; AttackerUser={normalizedAttackerUser}");
+                }
+            }
+        }
+
         // Proof (a): Endpoint explicitly declares authorization (Roles/Permissions for InsufficientPermissionOrRole) or ownership scope (IsOwnerScoped).
         if (endpointDeclaresAuthOrOwnershipScope)
         {
@@ -323,11 +408,6 @@ public static class CrossTenantVerdictGate
                 ProofSource: "DeclaredEndpointScope",
                 GateEvidence: $"SameTenantGate=Approved; Operation={operationKind}; ProofSource=DeclaredEndpointScope");
         }
-
-        string? normalizedVictimUser = string.IsNullOrWhiteSpace(victimUserId) ? null : victimUserId.Trim();
-        string? normalizedAttackerUser = string.IsNullOrWhiteSpace(attackerUserId) ? null : attackerUserId.Trim();
-        string? normalizedVictimTenant = string.IsNullOrWhiteSpace(victimTenantId) ? null : victimTenantId.Trim();
-        string tableLabel = ownerSnapshot?.TableName ?? ownerSnapshot?.EntityTypeName ?? "unknown";
 
         // Proof (b): Target DB row carries a non-audit user-ownership column whose value equals victimUserId (and != attackerUserId).
         if (ownerSnapshot is { Found: true }
@@ -348,7 +428,8 @@ public static class CrossTenantVerdictGate
                 tenantColumnName: directTenantCol,
                 expectedUserValue: normalizedVictimUser,
                 excludedTenantValue: normalizedVictimTenant,
-                scannerWrittenColumns: scannerWrittenColumns);
+                scannerWrittenColumns: scannerWrittenColumns,
+                entityOwnershipResolver: entityOwnershipResolver);
 
             if (!string.IsNullOrWhiteSpace(ownerCol)
                 && !CrossTenantOwnershipResolver.IsAuditActorColumnName(ownerCol)
@@ -363,7 +444,9 @@ public static class CrossTenantVerdictGate
 
                 if (matchesVictim && distinctFromAttacker)
                 {
-                    bool isHintColumn = CrossTenantOwnershipResolver.IsOwnerUserColumnNameHint(ownerCol);
+                    bool isHintColumn = CrossTenantOwnershipResolver.IsOwnerUserColumnNameHint(ownerCol)
+                        || (entityOwnershipResolver?.GetTableOwnership(ownerSnapshot.TableName ?? ownerSnapshot.EntityTypeName) is { UserOwnershipHopCount: 1 } info
+                            && info.DirectUserFkColumns.Any(c => string.Equals(c, ownerCol, StringComparison.OrdinalIgnoreCase)));
                     bool corroborated = true;
                     if (!isHintColumn
                         && attackerBaselineSnapshot is { Found: true }
@@ -391,6 +474,8 @@ public static class CrossTenantVerdictGate
         }
 
         // Proof (c): Observed application SQL filters the target table by a non-audit caller user column.
+        // Require that the target row itself (when column value is present) actually belongs to the victim
+        // and NOT to the attacker (prevents approving when targetEntityId belongs to attackerUserId).
         if (appProvenUserFilters is { Count: > 0 } && ownerSnapshot is not null)
         {
             string normSnapTable = CrossTenantOwnershipResolver.NormalizeTableOrEntityName(ownerSnapshot.TableName);
@@ -418,6 +503,40 @@ public static class CrossTenantVerdictGate
 
                 if (tableMatches)
                 {
+                    if (ownerSnapshot.ColumnValues.TryGetValue(proof.UserColumnName, out string? storedFilterColVal)
+                        && !string.IsNullOrWhiteSpace(storedFilterColVal))
+                    {
+                        string trimmedStored = storedFilterColVal.Trim();
+                        bool storedMatchesAttacker = !string.IsNullOrWhiteSpace(normalizedAttackerUser)
+                            && string.Equals(trimmedStored, normalizedAttackerUser, StringComparison.OrdinalIgnoreCase);
+                        bool storedMatchesVictim = !string.IsNullOrWhiteSpace(normalizedVictimUser)
+                            && string.Equals(trimmedStored, normalizedVictimUser, StringComparison.OrdinalIgnoreCase);
+
+                        if (storedMatchesAttacker && !storedMatchesVictim)
+                        {
+                            return new SameTenantGateDecision(
+                                HasOwnershipOrAuthProof: false,
+                                Verdict: "NotEvaluated",
+                                RecommendedSeverity: MSecuritySeverity.Info,
+                                Reason: "TargetRowOwnedByAttacker",
+                                ProofSource: "ObservedSqlUserFilterRowMismatch",
+                                GateEvidence:
+                                    $"SameTenantGate=Blocked; Operation={operationKind}; Reason=TargetRowOwnedByAttacker; Column={proof.TableName}.{proof.UserColumnName}={trimmedStored}; AttackerUser={normalizedAttackerUser}; VictimUser={normalizedVictimUser ?? "none"}");
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(normalizedVictimUser) && !storedMatchesVictim)
+                        {
+                            return new SameTenantGateDecision(
+                                HasOwnershipOrAuthProof: false,
+                                Verdict: "NotEvaluated",
+                                RecommendedSeverity: MSecuritySeverity.Info,
+                                Reason: "TargetRowNotOwnedByVictim",
+                                ProofSource: "ObservedSqlUserFilterRowMismatch",
+                                GateEvidence:
+                                    $"SameTenantGate=Blocked; Operation={operationKind}; Reason=TargetRowNotOwnedByVictim; Column={proof.TableName}.{proof.UserColumnName}={trimmedStored}; VictimUser={normalizedVictimUser}");
+                        }
+                    }
+
                     return new SameTenantGateDecision(
                         HasOwnershipOrAuthProof: true,
                         Verdict: "Approved",

@@ -4135,6 +4135,28 @@ public sealed class StatefulCrudAttackRunner
                     continue;
                 }
 
+                // Aspect 2 Step 2: Public static HTML SPA shell (e.g. fallback index.html or OIDC logout redirect
+                // to public start page) returning text/html with zero DB reads/writes/messages/jobs is not Broken Authentication.
+                if (verdict.Accepted2xx
+                    && !verdict.HasSideEffectLeak
+                    && string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                    && outcome.Scope.ExecutedSqlCommands.Count == 0
+                    && outcome.Scope.ExecutedWriteSqlCommands.Count == 0
+                    && outcome.Scope.PublishedMessages.Count == 0
+                    && outcome.Scope.ScheduledJobs.Count == 0
+                    && IsPublicHtmlSpaShellResponse(outcome.Response, outcome.ResponseBody, runState.HostContext))
+                {
+                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC101,
+                        Persona: persona.ToString(),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: (int)verdict.StatusCode,
+                        Reason: "PublicHtmlFallbackShell",
+                        Details: $"Status={(int)verdict.StatusCode}; ContentType=text/html; DbReads=0; DbWrites=0; ResolvedRoute={outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate ?? "unknown"}"));
+                    continue;
+                }
+
                 if (IsTokenLifecyclePersona(persona))
                 {
                     ownerBaseline = await EnsureOwnerBaselineAsync(
@@ -4208,6 +4230,45 @@ public sealed class StatefulCrudAttackRunner
         }
 
         return executed;
+    }
+
+    private static bool IsPublicHtmlSpaShellResponse(
+        HttpResponseMessage response,
+        string? responseBody,
+        ISecurityTestHostContext? hostContext)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        string? mediaType = response.Content.Headers.ContentType?.MediaType;
+        if (!string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string trimmed = responseBody.Trim();
+        if (!trimmed.StartsWith("<!doctype html", StringComparison.OrdinalIgnoreCase)
+            && !trimmed.StartsWith("<html", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (hostContext is not null
+            && hostContext.Properties.TryGetValue("Muonroi.SecurityTesting.PublicRootHtml", out object? cachedObj)
+            && cachedObj is string cachedRootHtml
+            && !string.IsNullOrEmpty(cachedRootHtml)
+            && string.Equals(trimmed, cachedRootHtml, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        return trimmed.Contains("<base href=", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("<app-root", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("id=\"root\"", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("id=\"app\"", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Contains("<body></body>", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsTokenLifecyclePersona(SecurityPersonaKind persona) =>
