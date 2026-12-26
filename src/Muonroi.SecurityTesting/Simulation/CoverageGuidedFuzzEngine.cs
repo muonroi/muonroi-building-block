@@ -265,7 +265,10 @@ public sealed class CoverageGuidedFuzzEngine(
                         ? (probeDiagnostics ?? string.Empty)
                         : $"{probeDiagnostics} {exceptionTypeName}: {exceptionMessage}";
 
-                    bool isDownstreamSandboxFault = isCrash && triggeredSandboxOutboundBlock && !leaksStack && exceptionTypeName is null;
+                    bool isDownstreamSandboxFault = isCrash
+                        && (triggeredSandboxOutboundBlock
+                            || RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(responseBody, combinedDiagnostics))
+                        && !leaksStack;
                     bool isDownstreamMethodUnimplemented = !isDownstreamSandboxFault
                         && !leaksStack
                         && RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(combinedDiagnostics, responseBody);
@@ -930,15 +933,7 @@ public sealed class CoverageGuidedFuzzEngine(
     }
 
     private static int GetOutboundHttpCount(ISecurityTestHostContext hostContext)
-    {
-        if (hostContext.Properties.TryGetValue(Sandbox.SandboxPropertyKeys.OutboundHttpRequests, out object? raw)
-            && raw is IReadOnlyCollection<Sandbox.SandboxOutboundHttpRequestRecord> records)
-        {
-            return records.Count;
-        }
-
-        return 0;
-    }
+        => RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext);
 
     private static string MaterializeRoute(string? routeTemplate)
     {

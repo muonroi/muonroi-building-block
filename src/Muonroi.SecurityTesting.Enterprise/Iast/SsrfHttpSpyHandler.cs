@@ -51,6 +51,7 @@ public sealed class SsrfHttpSpyStore
 
     private readonly SecurityProbeCaptureContext? _captureContext;
     private readonly SandboxOutboundHttpSpy? _ossHttpSpy;
+    private readonly IMLog? _logger;
     private readonly HashSet<string> _configuredDownstreamAuthorities;
     private readonly ConcurrentQueue<SsrfSinkHit> _hits = new();
     private readonly ConcurrentQueue<MSecurityFinding> _findings = new();
@@ -61,15 +62,25 @@ public sealed class SsrfHttpSpyStore
     /// <param name="captureContext">Optional ambient probe capture coordinator.</param>
     /// <param name="ossHttpSpy">Optional OSS outbound HTTP sandbox spy to mirror intercepted requests into.</param>
     /// <param name="configuration">Optional host configuration used to distinguish static configured downstream service endpoints from user-injected SSRF targets.</param>
+    /// <param name="logger">Optional diagnostic logger.</param>
     public SsrfHttpSpyStore(
         SecurityProbeCaptureContext? captureContext = null,
         SandboxOutboundHttpSpy? ossHttpSpy = null,
-        IConfiguration? configuration = null)
+        IConfiguration? configuration = null,
+        IMLog? logger = null)
     {
         _captureContext = captureContext;
         _ossHttpSpy = ossHttpSpy;
+        _logger = logger;
         _configuredDownstreamAuthorities = ExtractConfiguredDownstreamAuthorities(configuration);
     }
+
+    internal IMLog? DiagnosticLogger => _logger;
+
+    internal bool IsConfiguredDownstreamAuthority(Uri? uri)
+        => uri is not null
+            && uri.IsAbsoluteUri
+            && _configuredDownstreamAuthorities.Contains(uri.Authority);
 
     /// <summary>Gets all outbound HTTP requests intercepted by <see cref="SsrfHttpSpyHandler"/>.</summary>
     public IReadOnlyCollection<SsrfSinkHit> RecordedHits => _hits;
@@ -93,22 +104,34 @@ public sealed class SsrfHttpSpyStore
 
     /// <summary>
     /// Evaluates and records an outbound <see cref="HttpRequestMessage"/> intercepted on the host under test.
+    /// Returns <see langword="true"/> when the request is a non-vulnerable call to a configured downstream
+    /// service authority that should receive a virtualized 200 OK response instead of a 403 sandbox block (Z2).
     /// </summary>
     /// <param name="request">The intercepted outbound HTTP request.</param>
-    internal void RecordOutboundRequest(HttpRequestMessage request)
+    internal bool RecordOutboundRequest(HttpRequestMessage request)
     {
         MGuard.NotNull(request);
 
         Uri? uri = request.RequestUri;
-        if (uri is not null)
-        {
-            _ossHttpSpy?.Record(request.Method.Method, uri);
-        }
-
         string rawUri = uri?.OriginalString ?? string.Empty;
         SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
 
         bool isVulnerable = TryClassifySsrfTarget(uri, rawUri, out string? reason, out MSecuritySeverity severity);
+        bool isGrpcOutbound = string.Equals(
+            request.Content?.Headers.ContentType?.MediaType,
+            "application/grpc",
+            StringComparison.OrdinalIgnoreCase);
+        bool shouldVirtualizeSuccess = !isVulnerable && !isGrpcOutbound && IsConfiguredDownstreamAuthority(uri);
+
+        if (uri is not null)
+        {
+            _ossHttpSpy?.Record(
+                request.Method.Method,
+                uri,
+                traceId: Activity.Current?.TraceId.ToString(),
+                wasBlocked: !shouldVirtualizeSuccess);
+        }
+
         SsrfSinkHit hit = new(
             Method: request.Method.Method,
             RequestUri: rawUri,
@@ -120,7 +143,7 @@ public sealed class SsrfHttpSpyStore
 
         if (!isVulnerable)
         {
-            return;
+            return shouldVirtualizeSuccess;
         }
 
         bool inboundAllowAnonymous = scope?.Endpoint.EndpointAuth.HasAllowAnonymous == true;
@@ -197,6 +220,7 @@ public sealed class SsrfHttpSpyStore
 
         _findings.Enqueue(finding);
         scope?.RecordFinding(finding);
+        return false;
     }
 
     private static string? TryFindPrivilegedOutboundHeader(HttpRequestMessage request)
@@ -559,13 +583,19 @@ public sealed class SsrfHttpSpyHandler : DelegatingHandler
         return $"{DbCommandTaintInterceptor.CreateCanary(fieldName)}?{PathEscapeQueryMarker}";
     }
 
+    private static readonly ConcurrentDictionary<MethodBase, string> CallerJsonPayloadCache = new();
+
     /// <inheritdoc />
     protected override Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request,
         CancellationToken cancellationToken)
     {
         MGuard.NotNull(request);
-        _store.RecordOutboundRequest(request);
+        bool shouldVirtualizeSuccess = _store.RecordOutboundRequest(request);
+        if (shouldVirtualizeSuccess)
+        {
+            return Task.FromResult(BuildVirtualizedSuccessResponse(request, _store.DiagnosticLogger));
+        }
 
         HttpResponseMessage blockedResponse = new(HttpStatusCode.Forbidden)
         {
@@ -575,6 +605,342 @@ public sealed class SsrfHttpSpyHandler : DelegatingHandler
         };
 
         return Task.FromResult(blockedResponse);
+    }
+
+    private static HttpResponseMessage BuildVirtualizedSuccessResponse(
+        HttpRequestMessage request,
+        IMLog? logger)
+    {
+        bool prefersPlainText = request.Headers.Accept.Any(static a =>
+            string.Equals(a.MediaType, "text/plain", StringComparison.OrdinalIgnoreCase))
+            && !request.Headers.Accept.Any(static a =>
+                string.Equals(a.MediaType, "application/json", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(a.MediaType, "*/*", StringComparison.OrdinalIgnoreCase));
+
+        bool prefersBinary = request.Headers.Accept.Any(static a =>
+            a.MediaType is not null
+            && (string.Equals(a.MediaType, "application/octet-stream", StringComparison.OrdinalIgnoreCase)
+                || a.MediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(a.MediaType, "application/pdf", StringComparison.OrdinalIgnoreCase)))
+            && !request.Headers.Accept.Any(static a =>
+                string.Equals(a.MediaType, "application/json", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(a.MediaType, "*/*", StringComparison.OrdinalIgnoreCase));
+
+        HttpContent content;
+        if (prefersPlainText)
+        {
+            content = new StringContent("ok", Encoding.UTF8, "text/plain");
+        }
+        else if (prefersBinary)
+        {
+            content = new ByteArrayContent([0x00]);
+            content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+        }
+        else
+        {
+            string json = SynthesizeCallerTypedJsonOrEmptyObject(logger);
+            content = new StringContent(json, Encoding.UTF8, "application/json");
+        }
+
+        HttpResponseMessage response = new(HttpStatusCode.OK)
+        {
+            RequestMessage = request,
+            ReasonPhrase = "Virtualized in-memory by Muonroi SsrfHttpSpyHandler",
+            Content = content
+        };
+        response.Headers.TryAddWithoutValidation("X-Muonroi-Downstream-Virtualized", "true");
+        return response;
+    }
+
+    private static string SynthesizeCallerTypedJsonOrEmptyObject(IMLog? logger)
+    {
+        try
+        {
+            StackTrace stackTrace = new(skipFrames: 2, fNeedFileInfo: false);
+            StackFrame[]? frames = stackTrace.GetFrames();
+            if (frames is null || frames.Length == 0)
+            {
+                return "{}";
+            }
+
+            foreach (StackFrame frame in frames)
+            {
+                MethodBase? method = frame.GetMethod();
+                Type? declaringType = method?.DeclaringType;
+                string? typeFullName = declaringType?.FullName;
+                if (method is null || declaringType is null || string.IsNullOrWhiteSpace(typeFullName))
+                {
+                    continue;
+                }
+
+                if (IsInfrastructureStackNamespace(typeFullName))
+                {
+                    continue;
+                }
+
+                if (CallerJsonPayloadCache.TryGetValue(method, out string? cached))
+                {
+                    return cached;
+                }
+
+                Type? expectedType = ExtractExpectedReturnType(method, declaringType);
+                if (expectedType is null)
+                {
+                    continue;
+                }
+
+                string synthesized = SynthesizeJsonForType(expectedType, depth: 0, visited: new HashSet<Type>());
+                CallerJsonPayloadCache.TryAdd(method, synthesized);
+                return synthesized;
+            }
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[SsrfHttpSpyHandler] Failed reflecting caller return type for virtualized downstream response; falling back to empty JSON object: {Message}",
+                ex.Message);
+        }
+
+        return "{}";
+    }
+
+    private static bool IsInfrastructureStackNamespace(string fullName)
+        => fullName.StartsWith("System.", StringComparison.Ordinal)
+            || fullName.StartsWith("Microsoft.", StringComparison.Ordinal)
+            || (fullName.StartsWith("Muonroi.SecurityTesting.", StringComparison.Ordinal)
+                && !fullName.Contains(".Tests.", StringComparison.Ordinal))
+            || fullName.StartsWith("Polly.", StringComparison.Ordinal)
+            || fullName.StartsWith("Xunit.", StringComparison.Ordinal);
+
+    private static Type? ExtractExpectedReturnType(MethodBase method, Type declaringType)
+    {
+        Type? candidate = null;
+
+        // Async compiler-generated state machine: inspect <>t__builder (AsyncTaskMethodBuilder<T>).
+        if (string.Equals(method.Name, "MoveNext", StringComparison.Ordinal))
+        {
+            FieldInfo? builderField = declaringType.GetField(
+                "<>t__builder",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (builderField is not null && builderField.FieldType.IsGenericType)
+            {
+                Type[] builderArgs = builderField.FieldType.GetGenericArguments();
+                if (builderArgs.Length == 1)
+                {
+                    candidate = builderArgs[0];
+                }
+            }
+        }
+        else if (method is MethodInfo methodInfo)
+        {
+            candidate = methodInfo.ReturnType;
+        }
+
+        return UnwrapDeserializableTargetType(candidate);
+    }
+
+    private static Type? UnwrapDeserializableTargetType(Type? rawType)
+    {
+        if (rawType is null || rawType == typeof(void) || rawType == typeof(Task) || rawType == typeof(ValueTask))
+        {
+            return null;
+        }
+
+        Type current = rawType;
+        for (int unwrap = 0; unwrap < 4; unwrap++)
+        {
+            if (current.IsGenericType)
+            {
+                Type genericDef = current.GetGenericTypeDefinition();
+                if (genericDef == typeof(Task<>)
+                    || genericDef == typeof(ValueTask<>)
+                    || genericDef == typeof(Nullable<>))
+                {
+                    current = current.GetGenericArguments()[0];
+                    continue;
+                }
+
+                string genericDefName = genericDef.FullName ?? string.Empty;
+                if (genericDefName.StartsWith("Microsoft.AspNetCore.Mvc.ActionResult`1", StringComparison.Ordinal))
+                {
+                    current = current.GetGenericArguments()[0];
+                    continue;
+                }
+            }
+
+            break;
+        }
+
+        string fullName = current.FullName ?? string.Empty;
+        if (current == typeof(object)
+            || current == typeof(string)
+            || current == typeof(HttpResponseMessage)
+            || current == typeof(Stream)
+            || current == typeof(byte[])
+            || current == typeof(JsonDocument)
+            || current == typeof(JsonElement)
+            || current == typeof(JsonNode)
+            || current == typeof(JsonObject)
+            || current == typeof(JsonArray)
+            || current.IsInterface && !IsGenericCollectionType(current)
+            || current.IsAbstract && !current.IsArray && !IsGenericCollectionType(current)
+            || fullName.StartsWith("System.ValueTuple`", StringComparison.Ordinal)
+            || fullName.StartsWith("Microsoft.AspNetCore.Mvc.", StringComparison.Ordinal)
+            || fullName.StartsWith("Microsoft.AspNetCore.Http.", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        return current;
+    }
+
+    private static bool IsGenericCollectionType(Type type)
+    {
+        if (type == typeof(string))
+        {
+            return false;
+        }
+
+        if (type.IsArray)
+        {
+            return true;
+        }
+
+        if (typeof(System.Collections.IDictionary).IsAssignableFrom(type))
+        {
+            return false;
+        }
+
+        if (type.IsGenericType)
+        {
+            Type def = type.GetGenericTypeDefinition();
+            if (def == typeof(Dictionary<,>)
+                || def == typeof(IDictionary<,>)
+                || def == typeof(IReadOnlyDictionary<,>))
+            {
+                return false;
+            }
+        }
+
+        return typeof(System.Collections.IEnumerable).IsAssignableFrom(type);
+    }
+
+    private static string SynthesizeJsonForType(Type type, int depth, HashSet<Type> visited)
+    {
+        Type? nullableUnderlying = Nullable.GetUnderlyingType(type);
+        if (nullableUnderlying is not null)
+        {
+            type = nullableUnderlying;
+        }
+
+        if (type == typeof(bool))
+        {
+            return "true";
+        }
+
+        if (type == typeof(int) || type == typeof(long) || type == typeof(short)
+            || type == typeof(byte) || type == typeof(uint) || type == typeof(ulong)
+            || type == typeof(decimal) || type == typeof(double) || type == typeof(float))
+        {
+            return "1";
+        }
+
+        if (type == typeof(string))
+        {
+            return "\"ok\"";
+        }
+
+        if (type == typeof(Guid))
+        {
+            return "\"00000000-0000-0000-0000-000000000001\"";
+        }
+
+        if (type == typeof(DateTime) || type == typeof(DateTimeOffset))
+        {
+            return "\"2026-01-01T00:00:00Z\"";
+        }
+
+        if (type.IsEnum)
+        {
+            Array values = Enum.GetValues(type);
+            if (values.Length > 0)
+            {
+                object? first = values.GetValue(0);
+                if (first is not null)
+                {
+                    return Convert.ToInt64(first, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture);
+                }
+            }
+
+            return "0";
+        }
+
+        if (IsGenericCollectionType(type))
+        {
+            return "[]";
+        }
+
+        if (typeof(System.Collections.IDictionary).IsAssignableFrom(type)
+            || (type.IsGenericType
+                && (type.GetGenericTypeDefinition() == typeof(IDictionary<,>)
+                    || type.GetGenericTypeDefinition() == typeof(IReadOnlyDictionary<,>)
+                    || type.GetGenericTypeDefinition() == typeof(Dictionary<,>))))
+        {
+            return "{}";
+        }
+
+        if (depth >= 4 || !visited.Add(type))
+        {
+            return "{}";
+        }
+
+        try
+        {
+            PropertyInfo[] props = type.GetProperties(BindingFlags.Public | BindingFlags.Instance);
+            if (props.Length == 0)
+            {
+                return "{}";
+            }
+
+            StringBuilder sb = new();
+            sb.Append('{');
+            bool firstProp = true;
+            foreach (PropertyInfo prop in props)
+            {
+                if (!prop.CanRead || prop.GetIndexParameters().Length > 0)
+                {
+                    continue;
+                }
+
+                if (prop.GetCustomAttribute<JsonIgnoreAttribute>() is { Condition: JsonIgnoreCondition.Always })
+                {
+                    continue;
+                }
+
+                JsonPropertyNameAttribute? nameAttr = prop.GetCustomAttribute<JsonPropertyNameAttribute>();
+                string jsonKey = !string.IsNullOrWhiteSpace(nameAttr?.Name)
+                    ? nameAttr.Name
+                    : (char.ToLowerInvariant(prop.Name[0]) + prop.Name[1..]);
+
+                string propValue = SynthesizeJsonForType(prop.PropertyType, depth + 1, visited);
+                if (!firstProp)
+                {
+                    sb.Append(',');
+                }
+
+                firstProp = false;
+                sb.Append(JsonSerializer.Serialize(jsonKey));
+                sb.Append(':');
+                sb.Append(propValue);
+            }
+
+            sb.Append('}');
+            return sb.ToString();
+        }
+        finally
+        {
+            visited.Remove(type);
+        }
     }
 }
 

@@ -908,4 +908,62 @@ public static class RuntimeFailureClassifier
 
         return false;
     }
+
+    private static readonly string[] SandboxBlockedDownstreamMarkers =
+    [
+        "Blocked by Muonroi SecurityTesting Outbound Sandbox",
+        "Blocked in-memory by Muonroi SsrfHttpSpyHandler",
+        "Muonroi.SsrfHttpSpyHandler",
+        "\"blockedBy\"",
+        "\"sandboxBlocked\":true",
+        "DownstreamHttpBlockedInSandbox"
+    ];
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="responseBody"/> or <paramref name="diagnostics"/>
+    /// carries evidence that an outbound HTTP call was blocked in-memory by either the OSS sandbox handler
+    /// or the Enterprise <c>SsrfHttpSpyHandler</c>.
+    /// </summary>
+    public static bool ContainsSandboxBlockedDownstreamMarker(string? responseBody, string? diagnostics)
+    {
+        foreach (string marker in SandboxBlockedDownstreamMarkers)
+        {
+            if ((!string.IsNullOrWhiteSpace(responseBody)
+                 && responseBody.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrWhiteSpace(diagnostics)
+                    && diagnostics.Contains(marker, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Returns the number of blocked (non-virtualized 403/502) outbound HTTP calls recorded on
+    /// <paramref name="hostContext"/> so callers can distinguish sandbox-blocked downstream faults
+    /// from genuine application 500 crashes and from virtualized 200 OK downstream calls.
+    /// </summary>
+    public static int GetBlockedOutboundHttpCount(ISecurityTestHostContext hostContext)
+    {
+        ArgumentNullException.ThrowIfNull(hostContext);
+
+        if (hostContext.Properties.TryGetValue(Sandbox.SandboxPropertyKeys.OutboundHttpRequests, out object? raw)
+            && raw is IReadOnlyCollection<Sandbox.SandboxOutboundHttpRequestRecord> records)
+        {
+            int count = 0;
+            foreach (Sandbox.SandboxOutboundHttpRequestRecord record in records)
+            {
+                if (record.WasBlocked)
+                {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+
+        return 0;
+    }
 }

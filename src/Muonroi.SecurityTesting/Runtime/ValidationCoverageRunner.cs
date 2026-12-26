@@ -208,6 +208,7 @@ public sealed class ValidationCoverageRunner
                 }
 
                 string probeId = MiddlewareLifecycleProbe.CreateProbeId();
+                int outboundBefore = RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext);
                 try
                 {
                     MutationAttemptOutcome attempt = await SendBoundaryMutationAsync(
@@ -253,6 +254,7 @@ public sealed class ValidationCoverageRunner
                             }
 
                             probeId = MiddlewareLifecycleProbe.CreateProbeId();
+                            outboundBefore = RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext);
                             attempt = await SendBoundaryMutationAsync(
                                     client,
                                     mutation,
@@ -313,6 +315,8 @@ public sealed class ValidationCoverageRunner
                             meshGrpcError,
                             responseBody,
                             _logger);
+                        bool triggeredSandboxOutboundBlock =
+                            RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext) > outboundBefore;
                         endpointCrashes.Add(new ObservedBoundaryCrash(
                             mutation,
                             $"HTTP {statusCode} ({attempt.StatusCodeEnum})",
@@ -324,7 +328,8 @@ public sealed class ValidationCoverageRunner
                             leaksTrace,
                             EscapedUnhandled: false,
                             MeshGrpcError: meshGrpcError,
-                            RootExceptionSignature: rootExceptionSignature));
+                            RootExceptionSignature: rootExceptionSignature,
+                            TriggeredSandboxOutboundBlock: triggeredSandboxOutboundBlock));
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -376,6 +381,8 @@ public sealed class ValidationCoverageRunner
                         meshGrpcError,
                         ex.Message,
                         _logger);
+                    bool triggeredSandboxOutboundBlock =
+                        RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext) > outboundBefore;
                     endpointCrashes.Add(new ObservedBoundaryCrash(
                         mutation,
                         $"Unhandled {ex.GetType().Name} (HTTP 500 equivalent)",
@@ -387,7 +394,8 @@ public sealed class ValidationCoverageRunner
                         LeaksStackTrace: false,
                         EscapedUnhandled: true,
                         MeshGrpcError: meshGrpcError,
-                        RootExceptionSignature: rootExceptionSignature));
+                        RootExceptionSignature: rootExceptionSignature,
+                        TriggeredSandboxOutboundBlock: triggeredSandboxOutboundBlock));
                 }
             }
 
@@ -1123,6 +1131,7 @@ public sealed class ValidationCoverageRunner
         string? baselinePayload = baselineObj is { Count: > 0 } ? baselineObj.ToJsonString() : null;
         string httpMethod = endpoint.Transport.HttpMethod;
         string baselineProbeId = MiddlewareLifecycleProbe.CreateProbeId();
+        int outboundBefore = RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext);
 
         try
         {
@@ -1172,6 +1181,8 @@ public sealed class ValidationCoverageRunner
                 snippet,
                 _logger);
 
+            bool triggeredSandboxOutboundBlock =
+                RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext) > outboundBefore;
             return new BaselineControlOutcome(
                 FailedWithServerError: true,
                 RequestUrl: requestUrl,
@@ -1185,7 +1196,8 @@ public sealed class ValidationCoverageRunner
                 ProbeDiagnostics: probeDiagnostics,
                 TopAppFrame: topAppFrame,
                 MeshGrpcError: meshGrpcError,
-                LeaksStackTrace: leaksTrace);
+                LeaksStackTrace: leaksTrace,
+                TriggeredSandboxOutboundBlock: triggeredSandboxOutboundBlock);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1223,6 +1235,8 @@ public sealed class ValidationCoverageRunner
                 snippet,
                 _logger);
 
+            bool triggeredSandboxOutboundBlock =
+                RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext) > outboundBefore;
             return new BaselineControlOutcome(
                 FailedWithServerError: true,
                 RequestUrl: requestUrl,
@@ -1236,7 +1250,8 @@ public sealed class ValidationCoverageRunner
                 ProbeDiagnostics: probeDiagnostics,
                 TopAppFrame: topAppFrame,
                 MeshGrpcError: meshGrpcError,
-                LeaksStackTrace: false);
+                LeaksStackTrace: false,
+                TriggeredSandboxOutboundBlock: triggeredSandboxOutboundBlock);
         }
     }
 
@@ -1459,20 +1474,28 @@ public sealed class ValidationCoverageRunner
             ? baseline.ResponseSnippet
             : $"{effectiveDiagnostics} {baseline.ResponseSnippet}";
 
+        bool isDownstreamSandboxFault = !baseline.LeaksStackTrace
+            && (baseline.TriggeredSandboxOutboundBlock
+                || suppressedCrashes.Any(static c => c.TriggeredSandboxOutboundBlock)
+                || RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(baseline.ResponseSnippet, combinedDiagnostics));
         string? missingObject = null;
         bool isSchemaGap = !baseline.LeaksStackTrace
+            && !isDownstreamSandboxFault
             && RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(baseline.ResponseSnippet, combinedDiagnostics, out missingObject);
         bool isDownstreamUnavailable = !baseline.LeaksStackTrace
+            && !isDownstreamSandboxFault
             && !isSchemaGap
             && RuntimeFailureClassifier.IsDownstreamUnavailable(500, baseline.ResponseSnippet, combinedDiagnostics);
 
-        string cause = isSchemaGap
-            ? "SchemaProvisioningGap"
-            : isDownstreamUnavailable
-                ? "DownstreamUnavailable"
-                : "ApplicationUnhandledError";
+        string cause = isDownstreamSandboxFault
+            ? "DownstreamHttpBlockedInSandbox"
+            : isSchemaGap
+                ? "SchemaProvisioningGap"
+                : isDownstreamUnavailable
+                    ? "DownstreamUnavailable"
+                    : "ApplicationUnhandledError";
 
-        MSecuritySeverity severity = (isSchemaGap || isDownstreamUnavailable)
+        MSecuritySeverity severity = (isDownstreamSandboxFault || isSchemaGap || isDownstreamUnavailable)
             ? MSecuritySeverity.Info
             : MSecuritySeverity.Medium;
 
@@ -1514,8 +1537,9 @@ public sealed class ValidationCoverageRunner
             evidenceParts.Add($"TopAppFrame={effectiveTopAppFrame}");
         }
 
-        string message =
-            $"{endpoint.EndpointId} fails on valid baseline input ({baseline.RequestUrl}) with {baseline.StatusSummary} regardless of boundary mutation ({suppressedFields.Count} per-parameter MSEC003 boundary finding(s) suppressed).";
+        string message = isDownstreamSandboxFault
+            ? $"{endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as {baseline.StatusSummary} instead of 502 Bad Gateway / 503 Service Unavailable ({suppressedFields.Count} per-parameter MSEC003 boundary finding(s) suppressed)."
+            : $"{endpoint.EndpointId} fails on valid baseline input ({baseline.RequestUrl}) with {baseline.StatusSummary} regardless of boundary mutation ({suppressedFields.Count} per-parameter MSEC003 boundary finding(s) suppressed).";
 
         return new MSecurityFinding
         {
@@ -1547,7 +1571,8 @@ public sealed class ValidationCoverageRunner
         string? ProbeDiagnostics,
         string? TopAppFrame,
         string? MeshGrpcError,
-        bool LeaksStackTrace);
+        bool LeaksStackTrace,
+        bool TriggeredSandboxOutboundBlock = false);
 
     private static string ResolveFieldDisplayName(MApiSecurityEndpointNode endpoint, string jsonKey)
     {
@@ -1568,7 +1593,8 @@ public sealed class ValidationCoverageRunner
         bool EscapedUnhandled,
         string? CausalAttribution = null,
         string? MeshGrpcError = null,
-        string? RootExceptionSignature = null);
+        string? RootExceptionSignature = null,
+        bool TriggeredSandboxOutboundBlock = false);
 
     private static HttpRequestMessage BuildHttpRequest(
         BoundaryMutationCase mutation,
@@ -1665,26 +1691,34 @@ public sealed class ValidationCoverageRunner
             ? crash.ResponseSnippet
             : $"{crash.ProbeDiagnostics} {crash.ResponseSnippet}";
 
+        bool isDownstreamSandboxFault = !crash.LeaksStackTrace
+            && (crash.TriggeredSandboxOutboundBlock
+                || RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(crash.ResponseSnippet, combinedDiagnostics));
         bool isDownstreamMethodUnimplemented = !crash.LeaksStackTrace
+            && !isDownstreamSandboxFault
             && RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(combinedDiagnostics, crash.ResponseSnippet);
         string? missingObject = null;
         bool isSchemaGap = !crash.LeaksStackTrace
+            && !isDownstreamSandboxFault
             && !isDownstreamMethodUnimplemented
             && RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(crash.ResponseSnippet, combinedDiagnostics, out missingObject);
         bool isDownstreamUnavailable = !crash.LeaksStackTrace
+            && !isDownstreamSandboxFault
             && !isDownstreamMethodUnimplemented
             && !isSchemaGap
             && RuntimeFailureClassifier.IsDownstreamUnavailable(500, crash.ResponseSnippet, combinedDiagnostics);
 
-        string cause = isDownstreamMethodUnimplemented
-            ? "DownstreamMethodUnimplemented"
-            : isSchemaGap
-                ? "SchemaProvisioningGap"
-                : isDownstreamUnavailable
-                    ? "DownstreamUnavailable"
-                    : "ApplicationUnhandledError";
+        string cause = isDownstreamSandboxFault
+            ? "DownstreamHttpBlockedInSandbox"
+            : isDownstreamMethodUnimplemented
+                ? "DownstreamMethodUnimplemented"
+                : isSchemaGap
+                    ? "SchemaProvisioningGap"
+                    : isDownstreamUnavailable
+                        ? "DownstreamUnavailable"
+                        : "ApplicationUnhandledError";
 
-        MSecuritySeverity severity = (isSchemaGap || isDownstreamUnavailable)
+        MSecuritySeverity severity = (isDownstreamSandboxFault || isSchemaGap || isDownstreamUnavailable)
             ? MSecuritySeverity.Info
             : isDownstreamMethodUnimplemented
                 ? MSecuritySeverity.Medium
@@ -1726,7 +1760,9 @@ public sealed class ValidationCoverageRunner
             evidenceParts.Add($"TopAppFrame={crash.TopAppFrame}");
         }
 
-        string message = isSchemaGap
+        string message = isDownstreamSandboxFault
+            ? $"{endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as {crash.StatusSummary} instead of 502 Bad Gateway / 503 Service Unavailable during boundary probe."
+            : isSchemaGap
             ? $"{endpoint.EndpointId}: database schema provisioning gap — missing object '{(string.IsNullOrWhiteSpace(missingObject) ? "unknown" : missingObject)}' caused {crash.StatusSummary} during boundary probe."
             : isDownstreamMethodUnimplemented
                 ? $"{endpoint.EndpointId}: Downstream gRPC method is unimplemented (StatusCode=Unimplemented), causing {crash.StatusSummary}."
@@ -1740,7 +1776,7 @@ public sealed class ValidationCoverageRunner
             Severity = severity,
             OwaspApiCategory = "API4:2023",
             OwaspTop10Category = "A10:2025",
-            CweId = crash.LeaksStackTrace ? "CWE-209" : (isSchemaGap || isDownstreamMethodUnimplemented || isDownstreamUnavailable ? "CWE-755" : "CWE-20"),
+            CweId = crash.LeaksStackTrace ? "CWE-209" : (isDownstreamSandboxFault || isSchemaGap || isDownstreamMethodUnimplemented || isDownstreamUnavailable ? "CWE-755" : "CWE-20"),
             EndpointId = endpoint.EndpointId,
             LocationType = endpoint.Transport.ControllerTypeName,
             LocationMember = mutation.TargetField,

@@ -88,15 +88,19 @@ internal sealed class ThreadSafeSandboxList<T> : IReadOnlyList<T>
 }
 
 /// <summary>
-/// Captures details of an external outbound HTTP call intercepted and blocked by the security test sandbox.
+/// Captures details of an external outbound HTTP call intercepted by the security test sandbox.
 /// </summary>
 /// <param name="HttpMethod">HTTP verb of the attempted outbound request.</param>
 /// <param name="RequestUri">Target external URI.</param>
 /// <param name="InterceptedAtUtc">UTC timestamp when the call was intercepted.</param>
+/// <param name="TraceId">Optional distributed <see cref="System.Diagnostics.Activity"/> TraceId active when the outbound call occurred.</param>
+/// <param name="WasBlocked">Whether the sandbox returned a blocking error response (403/502) rather than a virtualized 200 OK response.</param>
 public sealed record SandboxOutboundHttpRequestRecord(
     string HttpMethod,
     Uri RequestUri,
-    DateTimeOffset InterceptedAtUtc);
+    DateTimeOffset InterceptedAtUtc,
+    string? TraceId = null,
+    bool WasBlocked = true);
 
 /// <summary>
 /// Collects all outbound <see cref="HttpClient"/> calls intercepted inside the security test sandbox.
@@ -118,13 +122,24 @@ public sealed class SandboxOutboundHttpSpy
     /// </summary>
     /// <param name="method">HTTP method.</param>
     /// <param name="requestUri">Target URI.</param>
-    public void Record(string method, Uri requestUri)
+    /// <param name="traceId">Optional active trace identifier; falls back to <see cref="System.Diagnostics.Activity.Current"/>.</param>
+    /// <param name="wasBlocked">Whether the outbound request was blocked with an error response (true) or virtualized with 200 OK (false).</param>
+    public void Record(string method, Uri requestUri, string? traceId = null, bool wasBlocked = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(method);
         ArgumentNullException.ThrowIfNull(requestUri);
 
+        string? resolvedTraceId = !string.IsNullOrWhiteSpace(traceId)
+            ? traceId.Trim()
+            : System.Diagnostics.Activity.Current?.TraceId.ToString();
+
         _uris.Add(requestUri);
-        _requests.Add(new SandboxOutboundHttpRequestRecord(method, requestUri, DateTimeOffset.UtcNow));
+        _requests.Add(new SandboxOutboundHttpRequestRecord(
+            method,
+            requestUri,
+            DateTimeOffset.UtcNow,
+            resolvedTraceId,
+            wasBlocked));
     }
 
     /// <summary>

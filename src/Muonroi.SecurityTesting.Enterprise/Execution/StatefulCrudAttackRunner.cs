@@ -9095,6 +9095,47 @@ public sealed class StatefulCrudAttackRunner
         try
         {
             HttpResponseMessage response = await client.SendAsync(request, cancellationToken);
+
+            // Z4: When AuthorizedOwner hits HTTP 429 (per-IP/per-window rate limit), retry up to 2 times
+            // rotating a fresh TEST-NET-2 X-Forwarded-For IP and respecting bounded Retry-After backoff
+            // so rate limiting does not break owner baseline coverage.
+            if (persona == SecurityPersonaKind.AuthorizedOwner
+                && response.StatusCode == HttpStatusCode.TooManyRequests
+                && string.IsNullOrWhiteSpace(forwardedForIpOverride))
+            {
+                const int maxOwnerRateLimitRetries = 2;
+                for (int retryAttempt = 0; retryAttempt < maxOwnerRateLimitRetries && response.StatusCode == HttpStatusCode.TooManyRequests; retryAttempt++)
+                {
+                    int delayMs = ComputeOwnerRateLimitRetryDelayMs(response.Headers, retryAttempt);
+                    response.Dispose();
+                    if (delayMs > 0)
+                    {
+                        await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    int retrySeq = Interlocked.Increment(ref _iastRateLimitRetrySequence);
+                    string syntheticForwardedIp = $"198.51.100.{1 + ((retrySeq - 1) % 250)}";
+                    using HttpRequestMessage retryRequest = new(new HttpMethod(endpoint.Transport.HttpMethod.ToUpperInvariant()), requestUri);
+                    envelope.ApplyTo(retryRequest);
+                    probeCorrelationId = EnsureProbeCorrelationIdHeader(retryRequest);
+                    retryRequest.Headers.TryAddWithoutValidation("X-Forwarded-For", syntheticForwardedIp);
+                    if (sentRequestBody is not null)
+                    {
+                        if (EndpointPayloadSynthesizer.IsFormEndpoint(endpoint))
+                        {
+                            JsonObject? retryFormPayload = TryParseJsonObject(sentRequestBody, _logger, endpoint.EndpointId);
+                            retryRequest.Content = EndpointPayloadSynthesizer.BuildMultipartFormContent(endpoint, retryFormPayload);
+                        }
+                        else
+                        {
+                            retryRequest.Content = new StringContent(sentRequestBody, Encoding.UTF8, "application/json");
+                        }
+                    }
+
+                    response = await client.SendAsync(retryRequest, cancellationToken);
+                }
+            }
+
             bool hitVirtualGrpc = GetVirtualGrpcInterceptCount() > virtualGrpcBefore;
             string? responseBody = response.Content is not null
                 ? await response.Content.ReadAsStringAsync(cancellationToken)
@@ -9296,6 +9337,38 @@ public sealed class StatefulCrudAttackRunner
                 ResolvedRoute: resolvedRoute,
                 SentRequestBody: sentRequestBody);
         }
+    }
+
+    private static int ComputeOwnerRateLimitRetryDelayMs(HttpResponseHeaders headers, int retryAttempt)
+    {
+        if (headers.RetryAfter is { } retryAfter)
+        {
+            if (retryAfter.Delta is { } delta)
+            {
+                int deltaMs = (int)Math.Ceiling(delta.TotalMilliseconds);
+                if (retryAttempt == 0)
+                {
+                    // Attempt 0 rotates X-Forwarded-For first; only wait briefly when Retry-After is already small.
+                    return deltaMs <= 2500 ? Math.Max(0, deltaMs) : 0;
+                }
+
+                return Math.Clamp(deltaMs, 250, 15000);
+            }
+
+            if (retryAfter.Date is { } retryDate)
+            {
+                int diffMs = (int)Math.Ceiling((retryDate - DateTimeOffset.UtcNow).TotalMilliseconds);
+                if (retryAttempt == 0)
+                {
+                    return diffMs <= 2500 ? Math.Max(0, diffMs) : 0;
+                }
+
+                return Math.Clamp(diffMs, 250, 15000);
+            }
+        }
+
+        // First retry immediately uses a rotated synthetic TEST-NET-2 X-Forwarded-For IP; second waits 500ms.
+        return retryAttempt == 0 ? 0 : 500;
     }
 
     internal ISecurityAuthAdapter ResolveActiveAuthAdapter(ISecurityTestHostContext hostContext)

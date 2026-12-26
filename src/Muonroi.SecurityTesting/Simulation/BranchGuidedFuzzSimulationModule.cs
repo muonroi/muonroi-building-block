@@ -125,6 +125,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
                     break;
                 }
 
+                int outboundBefore = 0;
                 long virtualGrpcBefore = 0L;
                 bool sendAttempted = false;
                 try
@@ -136,7 +137,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
 
                     // Snapshot outbound/virtual gRPC counters strictly around the probe request itself (after
                     // BuildRequestAsync/AuthenticateAsync completes) so auth setup calls cannot pollute the delta.
-                    int outboundBefore = GetOutboundHttpCount(context.HostContext);
+                    outboundBefore = GetOutboundHttpCount(context.HostContext);
                     virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
                     sendAttempted = true;
 
@@ -166,7 +167,10 @@ public sealed class BranchGuidedFuzzSimulationModule(
                         string exceptionSegment = string.IsNullOrWhiteSpace(probeDiagnostics)
                             ? string.Empty
                             : $"; {probeDiagnostics}";
-                        bool isDownstreamSandboxFault = isUnhandled5xx && triggeredSandboxOutboundBlock && !leaksTrace;
+                        bool isDownstreamSandboxFault = isUnhandled5xx
+                            && (triggeredSandboxOutboundBlock
+                                || RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(responseBody, probeDiagnostics))
+                            && !leaksTrace;
                         bool isDownstreamMethodUnimplemented = !isDownstreamSandboxFault
                             && !leaksTrace
                             && RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(probeDiagnostics, responseBody);
@@ -366,33 +370,42 @@ public sealed class BranchGuidedFuzzSimulationModule(
 
                     if (reportedEndpoints.Add(endpoint.EndpointId))
                     {
+                        bool triggeredSandboxOutboundBlock = sendAttempted
+                            && GetOutboundHttpCount(context.HostContext) > outboundBefore;
                         bool hitVirtualGrpc = sendAttempted
                             && RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext) > virtualGrpcBefore;
                         IReadOnlyList<Mesh.CapturedGrpcCallRecord> interceptedGrpcCalls = hitVirtualGrpc
                             ? RuntimeFailureClassifier.GetVirtualGrpcCallsSince(context.HostContext, virtualGrpcBefore)
                             : [];
                         string exText = RuntimeFailureClassifier.CollectExceptionChainText(ex);
-                        bool isDownstreamMethodUnimplemented = RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(
-                            exText,
-                            null);
-                        bool isVirtualDownstreamArtifact = !isDownstreamMethodUnimplemented
+                        bool isDownstreamSandboxFault = triggeredSandboxOutboundBlock
+                            || RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(null, exText);
+                        bool isDownstreamMethodUnimplemented = !isDownstreamSandboxFault
+                            && RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(
+                                exText,
+                                null);
+                        bool isVirtualDownstreamArtifact = !isDownstreamSandboxFault
+                            && !isDownstreamMethodUnimplemented
                             && RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(
                                 hitVirtualGrpc,
                                 500,
                                 null,
                                 exText,
                                 interceptedGrpcCalls);
-                        bool isDownstreamUnavailable = !isDownstreamMethodUnimplemented
+                        bool isDownstreamUnavailable = !isDownstreamSandboxFault
+                            && !isDownstreamMethodUnimplemented
                             && !isVirtualDownstreamArtifact
                             && RuntimeFailureClassifier.IsDownstreamUnavailable(500, null, exText);
                         string? missingObject = null;
-                        bool isSchemaGap = !isDownstreamMethodUnimplemented
+                        bool isSchemaGap = !isDownstreamSandboxFault
+                            && !isDownstreamMethodUnimplemented
                             && !isVirtualDownstreamArtifact
                             && !isDownstreamUnavailable
                             && RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(null, exText, out missingObject);
                         string? missingService = null;
                         string? disabledConfigFlags = null;
-                        bool isServiceRegistrationGap = !isDownstreamMethodUnimplemented
+                        bool isServiceRegistrationGap = !isDownstreamSandboxFault
+                            && !isDownstreamMethodUnimplemented
                             && !isVirtualDownstreamArtifact
                             && !isDownstreamUnavailable
                             && !isSchemaGap
@@ -414,17 +427,19 @@ public sealed class BranchGuidedFuzzSimulationModule(
                         string diGapSegment = isServiceRegistrationGap
                             ? $"; MissingService={missingServiceLabel}{(string.IsNullOrWhiteSpace(disabledConfigFlags) ? string.Empty : $"; DisabledConfigFlags={disabledConfigFlags}")}"
                             : string.Empty;
-                        string cause = isDownstreamMethodUnimplemented
-                            ? "DownstreamMethodUnimplemented"
-                            : isVirtualDownstreamArtifact
-                                ? "VirtualDownstreamContractArtifact"
-                                : isDownstreamUnavailable
-                                    ? "DownstreamUnavailable"
-                                    : isSchemaGap
-                                        ? "SchemaProvisioningGap"
-                                        : isServiceRegistrationGap
-                                            ? "ServiceRegistrationGap"
-                                            : "ApplicationUnhandledError";
+                        string cause = isDownstreamSandboxFault
+                            ? "DownstreamHttpBlockedInSandbox"
+                            : isDownstreamMethodUnimplemented
+                                ? "DownstreamMethodUnimplemented"
+                                : isVirtualDownstreamArtifact
+                                    ? "VirtualDownstreamContractArtifact"
+                                    : isDownstreamUnavailable
+                                        ? "DownstreamUnavailable"
+                                        : isSchemaGap
+                                            ? "SchemaProvisioningGap"
+                                            : isServiceRegistrationGap
+                                                ? "ServiceRegistrationGap"
+                                                : "ApplicationUnhandledError";
 
                         string attributedField = plan.TargetField;
                         string attributedSeedValue = plan.SeedValue;
@@ -500,7 +515,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
                         findings.Add(new MSecurityFinding
                         {
                             RuleId = MSecurityRuleIds.MSEC307,
-                            Severity = (isVirtualDownstreamArtifact || isDownstreamUnavailable || isSchemaGap)
+                            Severity = (isDownstreamSandboxFault || isVirtualDownstreamArtifact || isDownstreamUnavailable || isSchemaGap)
                                 ? MSecuritySeverity.Info
                                 : isServiceRegistrationGap
                                     ? MSecuritySeverity.Low
@@ -515,7 +530,9 @@ public sealed class BranchGuidedFuzzSimulationModule(
                             EndpointId = endpoint.EndpointId,
                             LocationType = endpoint.Transport.ControllerTypeName ?? nameof(BranchGuidedFuzzSimulationModule),
                             LocationMember = endpoint.Transport.ActionMethodName ?? attributedField,
-                            Message = isDownstreamMethodUnimplemented
+                            Message = isDownstreamSandboxFault
+                                ? $"{endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as unhandled {ex.GetType().Name} instead of 502 Bad Gateway / 503 Service Unavailable (seed {attributedField}='{attributedSeedValue}')."
+                                : isDownstreamMethodUnimplemented
                                 ? $"{endpoint.EndpointId}: Downstream gRPC method is unimplemented (StatusCode=Unimplemented), causing HTTP 500 instead of 501/503."
                                 : isVirtualDownstreamArtifact
                                     ? $"{endpoint.EndpointId}: virtual gRPC downstream stub reply triggered a contract-parsing exception ({ex.GetType().Name}) on IL branch-seeded probe; artifact of synthetic downstream payload."
@@ -1256,15 +1273,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
     }
 
     private static int GetOutboundHttpCount(ISecurityTestHostContext hostContext)
-    {
-        if (hostContext.Properties.TryGetValue(Sandbox.SandboxPropertyKeys.OutboundHttpRequests, out object? raw)
-            && raw is IReadOnlyCollection<Sandbox.SandboxOutboundHttpRequestRecord> records)
-        {
-            return records.Count;
-        }
-
-        return 0;
-    }
+        => RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext);
 
     private static JsonObject CloneJsonObject(JsonObject source)
         => JsonNode.Parse(source.ToJsonString())?.AsObject() ?? new JsonObject();

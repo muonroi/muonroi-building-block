@@ -2960,21 +2960,36 @@ public sealed class SecurityAuditOrchestrator
         string responseBody,
         List<SandboxOutboundHttpRequestRecord> sandboxOutboundRequests)
     {
-        if (diagnostics.Contains("Blocked by Muonroi SecurityTesting Outbound Sandbox", StringComparison.OrdinalIgnoreCase)
-            || diagnostics.Contains("DownstreamHttpBlockedInSandbox", StringComparison.OrdinalIgnoreCase)
-            || responseBody.Contains("\"sandboxBlocked\":true", StringComparison.OrdinalIgnoreCase)
-            || responseBody.Contains("Blocked by Muonroi SecurityTesting Outbound Sandbox", StringComparison.OrdinalIgnoreCase))
+        if (RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(responseBody, diagnostics))
         {
             return true;
         }
 
-        if (sandboxOutboundRequests.Count == 0 || obs.ObservedAtUtc == default)
+        if (sandboxOutboundRequests.Count == 0)
+        {
+            return false;
+        }
+
+        // Z2: Exact TraceId correlation between an HTTP 500 observation and a sandbox-blocked outbound call
+        // proves the 500 occurred on a trace whose outbound HTTP dependency was blocked by the scanner
+        // (regardless of how the app wrapped the 403/502 error message).
+        if (!string.IsNullOrWhiteSpace(obs.TraceId)
+            && sandboxOutboundRequests.Any(r =>
+                r.WasBlocked
+                && !string.IsNullOrWhiteSpace(r.TraceId)
+                && string.Equals(r.TraceId, obs.TraceId, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        if (obs.ObservedAtUtc == default)
         {
             return false;
         }
 
         bool hasNearbySandboxBlock = sandboxOutboundRequests.Any(r =>
-            r.InterceptedAtUtc != default
+            r.WasBlocked
+            && r.InterceptedAtUtc != default
             && r.InterceptedAtUtc <= obs.ObservedAtUtc.AddMilliseconds(100)
             && r.InterceptedAtUtc >= obs.ObservedAtUtc.AddSeconds(-2));
 
@@ -2986,8 +3001,12 @@ public sealed class SecurityAuditOrchestrator
         return string.IsNullOrWhiteSpace(obs.DownstreamExceptionType)
             || diagnostics.Contains("HttpRequestException", StringComparison.OrdinalIgnoreCase)
             || diagnostics.Contains("BadGateway", StringComparison.OrdinalIgnoreCase)
+            || diagnostics.Contains("Forbidden", StringComparison.OrdinalIgnoreCase)
+            || diagnostics.Contains("HTTP 403", StringComparison.OrdinalIgnoreCase)
             || diagnostics.Contains("502", StringComparison.OrdinalIgnoreCase)
-            || responseBody.Contains("BadGateway", StringComparison.OrdinalIgnoreCase);
+            || responseBody.Contains("BadGateway", StringComparison.OrdinalIgnoreCase)
+            || responseBody.Contains("Forbidden", StringComparison.OrdinalIgnoreCase)
+            || responseBody.Contains("HTTP 403", StringComparison.OrdinalIgnoreCase);
     }
 
     private static List<CapturedGrpcCallRecord> FindNearbyVirtualGrpcCalls(
@@ -3387,6 +3406,16 @@ public sealed class SecurityAuditOrchestrator
                 continue;
             }
 
+            // Z3: Support inline placeholder segments such as "v{version:apiVersion}" matching "v1"
+            // so reconciled 5xx observations map back to the canonical route template instead of splitting
+            // into per-concrete-ID endpoints (e.g. "jobtitle/-1" vs "jobtitle/{id:long}").
+            if (MatchesInlinePlaceholderSegment(tSeg, pSeg))
+            {
+                ti++;
+                pi++;
+                continue;
+            }
+
             return false;
         }
 
@@ -3411,6 +3440,26 @@ public sealed class SecurityAuditOrchestrator
 
     private static bool IsRoutePlaceholderSegment(string segment)
         => segment.Length >= 3 && segment[0] == '{' && segment[^1] == '}';
+
+    private static bool MatchesInlinePlaceholderSegment(string templateSegment, string pathSegment)
+    {
+        int openBrace = templateSegment.IndexOf('{');
+        int closeBrace = openBrace >= 0 ? templateSegment.LastIndexOf('}') : -1;
+        if (openBrace < 0 || closeBrace <= openBrace)
+        {
+            return false;
+        }
+
+        string prefix = templateSegment[..openBrace];
+        string suffix = templateSegment[(closeBrace + 1)..];
+        if (pathSegment.Length < prefix.Length + suffix.Length + 1)
+        {
+            return false;
+        }
+
+        return pathSegment.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            && pathSegment.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
+    }
 
     private static bool IsCatchAllPlaceholder(string segment)
         => IsRoutePlaceholderSegment(segment) && segment.Length >= 4 && segment[1] == '*';

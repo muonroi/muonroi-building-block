@@ -5411,8 +5411,137 @@ public sealed class CombinatorialFlowMatrixRunner(
             string? mutateDiag = MiddlewareLifecycleProbe.TryFindProbeException(state.Context.HostContext, raceMutate.ProbeId);
             IConfiguration? configuration = state.Context.HostContext.Services.GetService<IConfiguration>();
 
+            // Z1: If a 5xx happened while an outbound HTTP call was blocked/virtualized by the scanner,
+            // it is a downstream sandbox artifact, NEVER a concurrency race finding.
+            bool transitionDownstreamBlocked = raceTransition.StatusCode >= 500
+                && (raceTransition.TriggeredOutboundBlock
+                    || RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(raceTransition.ResponseBody, transitionDiag));
+            bool mutateDownstreamBlocked = raceMutate.StatusCode >= 500
+                && (raceMutate.TriggeredOutboundBlock
+                    || RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(raceMutate.ResponseBody, mutateDiag));
+            if (transitionDownstreamBlocked || mutateDownstreamBlocked)
+            {
+                int blockedStatus = transitionDownstreamBlocked ? raceTransition.StatusCode : raceMutate.StatusCode;
+                state.RecordChainOutcome(
+                    "C6",
+                    completed: true,
+                    MSecurityRuleIds.MSEC303,
+                    SecurityPersonaDescriptor.AuthorizedOwner,
+                    mutator.Endpoint.EndpointId,
+                    "NotEvaluated",
+                    blockedStatus,
+                    "DownstreamVirtualized",
+                    $"ChainType=C6; Endpoints={endpointsList}; StopStep=ConcurrentRace; EntityId={createdId}; ObservationSource={raceDelta.ObservationSource}; Law=Law4; TransitionStatus={raceTransition.StatusCode}; MutateStatus={raceMutate.StatusCode}; TransitionOutboundBlocked={transitionDownstreamBlocked}; MutateOutboundBlocked={mutateDownstreamBlocked}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}");
+                continue;
+            }
+
             bool transitionCrashed = IsGenuineApplicationCrash5xx(raceTransition, transitionDiag, configuration);
             bool mutateCrashed = IsGenuineApplicationCrash5xx(raceMutate, mutateDiag, configuration);
+
+            // Z1: Only report a concurrency crash race when the crashing operation actually succeeds when executed solo.
+            if (transitionCrashed && !ctrlTransitionSucceeded)
+            {
+                bool soloSucceeded = false;
+                bool soloBlockedDownstream = false;
+                if (state.HasBudget(2))
+                {
+                    (string? soloId, _, _, _) = await AcquireEntityForPersonaAsync(
+                            family,
+                            SecurityPersonaDescriptor.AuthorizedOwner,
+                            state,
+                            cancellationToken,
+                            forceFreshCreate: true)
+                        .ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(soloId))
+                    {
+                        string soloUrl = MaterializeRoute(transition.Endpoint, soloId);
+                        string? soloBody = BuildTransitionOrEmptyBodyJson(transition.Endpoint);
+                        StepExecutionResult soloTrans = await SendStepAsync(
+                                state,
+                                transition.Endpoint,
+                                soloUrl,
+                                SecurityPersonaDescriptor.AuthorizedOwner,
+                                soloBody,
+                                stepIndex: 0,
+                                chainLabel: "SoloControlC6TransitionCrash",
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                        string? soloDiag = MiddlewareLifecycleProbe.TryFindProbeException(state.Context.HostContext, soloTrans.ProbeId);
+                        soloSucceeded = soloTrans.IsSuccess;
+                        soloBlockedDownstream = soloTrans.StatusCode >= 500
+                            && (soloTrans.TriggeredOutboundBlock
+                                || RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(soloTrans.ResponseBody, soloDiag));
+                    }
+                }
+
+                if (!soloSucceeded)
+                {
+                    string nonRaceReason = soloBlockedDownstream ? "DownstreamVirtualized" : "SoloBaselineAlsoFailed";
+                    state.RecordChainOutcome(
+                        "C6",
+                        completed: true,
+                        MSecurityRuleIds.MSEC303,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        mutator.Endpoint.EndpointId,
+                        "NotEvaluated",
+                        raceTransition.StatusCode,
+                        nonRaceReason,
+                        $"ChainType=C6; Endpoints={endpointsList}; StopStep=SoloCrashConfirmation; EntityId={createdId}; ObservationSource={raceDelta.ObservationSource}; Law=Law4; TransitionStatus={raceTransition.StatusCode}; MutateStatus={raceMutate.StatusCode}; SoloTransitionSucceeded=False; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}");
+                    continue;
+                }
+            }
+
+            if (mutateCrashed)
+            {
+                bool soloSucceeded = false;
+                bool soloBlockedDownstream = false;
+                if (state.HasBudget(2))
+                {
+                    (string? soloId, _, _, _) = await AcquireEntityForPersonaAsync(
+                            family,
+                            SecurityPersonaDescriptor.AuthorizedOwner,
+                            state,
+                            cancellationToken,
+                            forceFreshCreate: true)
+                        .ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(soloId))
+                    {
+                        string soloUrl = MaterializeRoute(mutator.Endpoint, soloId);
+                        (string soloBody, _) = BuildPostTransitionMutationBodyJson(mutator.Endpoint, soloId);
+                        StepExecutionResult soloMut = await SendStepAsync(
+                                state,
+                                mutator.Endpoint,
+                                soloUrl,
+                                SecurityPersonaDescriptor.AuthorizedOwner,
+                                soloBody,
+                                stepIndex: 0,
+                                chainLabel: "SoloControlC6MutateCrash",
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                        string? soloDiag = MiddlewareLifecycleProbe.TryFindProbeException(state.Context.HostContext, soloMut.ProbeId);
+                        soloSucceeded = soloMut.IsSuccess;
+                        soloBlockedDownstream = soloMut.StatusCode >= 500
+                            && (soloMut.TriggeredOutboundBlock
+                                || RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(soloMut.ResponseBody, soloDiag));
+                    }
+                }
+
+                if (!soloSucceeded)
+                {
+                    string nonRaceReason = soloBlockedDownstream ? "DownstreamVirtualized" : "SoloBaselineAlsoFailed";
+                    state.RecordChainOutcome(
+                        "C6",
+                        completed: true,
+                        MSecurityRuleIds.MSEC303,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        mutator.Endpoint.EndpointId,
+                        "NotEvaluated",
+                        raceMutate.StatusCode,
+                        nonRaceReason,
+                        $"ChainType=C6; Endpoints={endpointsList}; StopStep=SoloCrashConfirmation; EntityId={createdId}; ObservationSource={raceDelta.ObservationSource}; Law=Law4; TransitionStatus={raceTransition.StatusCode}; MutateStatus={raceMutate.StatusCode}; SoloMutateSucceeded=False; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}");
+                    continue;
+                }
+            }
 
             bool finalDesynchronizedByRetry = (raceTransition.TransientRetryCount > 0 || raceMutate.TransientRetryCount > 0)
                 && !(raceTransition.IsSuccess && raceMutate.IsSuccess);
@@ -22266,6 +22395,8 @@ public sealed class CombinatorialFlowMatrixRunner(
         IConfiguration? configuration)
     {
         return step.StatusCode >= 500
+            && !step.TriggeredOutboundBlock
+            && !RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(step.ResponseBody, diagnostics)
             && !RuntimeFailureClassifier.IsDownstreamUnavailable(step.StatusCode, step.ResponseBody, diagnostics)
             && !RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(diagnostics, step.ResponseBody)
             && !RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(step.ResponseBody, diagnostics, out _)
@@ -26476,15 +26607,7 @@ public sealed class CombinatorialFlowMatrixRunner(
     }
 
     private static int GetOutboundHttpCount(ISecurityTestHostContext hostContext)
-    {
-        if (hostContext.Properties.TryGetValue(Sandbox.SandboxPropertyKeys.OutboundHttpRequests, out object? raw)
-            && raw is IReadOnlyCollection<Sandbox.SandboxOutboundHttpRequestRecord> records)
-        {
-            return records.Count;
-        }
-
-        return 0;
-    }
+        => RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext);
 
     private sealed class ScopedEfSqlTaintListener : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>, IDisposable
     {
