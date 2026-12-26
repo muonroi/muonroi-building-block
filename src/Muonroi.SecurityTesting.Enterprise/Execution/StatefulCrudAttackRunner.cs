@@ -4650,6 +4650,50 @@ public sealed class StatefulCrudAttackRunner
             ownerTenantId,
             ownerBaseline?.ExecutedWriteSqlCommands);
 
+        // Y1: Compare physical database isolation keys of substantive writes between AuthorizedOwner and
+        // TenantHeaderClaimMismatch so database-per-tenant apps writing to Tenant B's DB without naming
+        // the tenant in SQL never pass as "owner SQL writes".
+        HashSet<string> ownerWriteDbKeys = ownerBaseline?.ExecutedWriteDatabaseKeys is { Count: > 0 }
+            ? new HashSet<string>(
+                ownerBaseline.ExecutedWriteDatabaseKeys.Where(static k => !string.IsNullOrWhiteSpace(k)),
+                StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> mismatchWriteDbKeys = outcome.Scope is not null
+            ? new HashSet<string>(
+                outcome.Scope.ExecutedWriteDatabaseKeys.Where(static k => !string.IsNullOrWhiteSpace(k)),
+                StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        bool writeTargetedForeignDatabase =
+            ownerWriteDbKeys.Count > 0
+            && mismatchWriteDbKeys.Count > 0
+            && mismatchWriteDbKeys.Any(k => !ownerWriteDbKeys.Contains(k));
+        if (writeTargetedForeignDatabase)
+        {
+            string ownerDbLabel = string.Join(",", ownerWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
+            string mismatchDbLabel = string.Join(",", mismatchWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
+            int foreignDbMismatchStatus = (int)verdict.StatusCode;
+            string foreignDbExcerpt = FormatRedactedResponseExcerpt(outcome.ResponseBody);
+            string foreignDbOwnerStatusSegment = ownerBaseline is not null
+                ? $"OwnerStatus={(int)ownerBaseline.StatusCode}; "
+                : string.Empty;
+            findings.Add(new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC101,
+                Severity = MSecuritySeverity.Critical,
+                OwaspApiCategory = "API2:2023",
+                OwaspTop10Category = "A07:2025",
+                CweId = "CWE-287",
+                EndpointId = endpoint.EndpointId,
+                LocationType = endpoint.Transport.ControllerTypeName,
+                LocationMember = endpoint.Transport.ActionMethodName,
+                Message = $"Broken Authentication on '{endpoint.EndpointId}': endpoint accepted persona 'TenantHeaderClaimMismatch' with HTTP {foreignDbMismatchStatus} ({verdict.StatusCode}) and executed SQL writes against a different physical database than AuthorizedOwner.",
+                Evidence = $"{baseEvidence}; Comparison=WriteTargetedForeignDatabase; {foreignDbOwnerStatusSegment}MismatchStatus={foreignDbMismatchStatus}; OwnerWriteDbKeys=[{ownerDbLabel}]; MismatchWriteDbKeys=[{mismatchDbLabel}]{targetIdSegment}{headersSegment}; ResponseExcerpt={foreignDbExcerpt}",
+                IsRuntimeFinding = true
+            });
+            return;
+        }
+
         int mismatchStatus = (int)verdict.StatusCode;
         string excerpt = FormatRedactedResponseExcerpt(outcome.ResponseBody);
 
@@ -4709,21 +4753,20 @@ public sealed class StatefulCrudAttackRunner
                 }
 
                 int observedOwnerSqlWrites = outcome.Scope?.ExecutedWriteSqlCommands.Count ?? 0;
+                bool allObservedWriteDbsMatchOwner =
+                    mismatchWriteDbKeys.Count == 0
+                    || (ownerWriteDbKeys.Count > 0 && mismatchWriteDbKeys.All(k => ownerWriteDbKeys.Contains(k)));
                 bool hasObservedOwnerDbWrite = outcome.Scope is not null
                     && outcome.Scope.HasObservedSqlCommand
                     && observedOwnerSqlWrites > 0
-                    && !writeTargetedSpoofedTenant;
+                    && !writeTargetedSpoofedTenant
+                    && !writeTargetedForeignDatabase
+                    && allObservedWriteDbsMatchOwner;
 
-                // W2: A response difference alone is not proof of tenant spoofing when the endpoint legitimately
-                // emits fresh per-request fields (auto-increment numbers, GUIDs, sequence tokens) and DB writes
-                // are not directly observable. Send a second AuthorizedOwner control request (without the spoofed
-                // header) and compare O1 vs O2 to discover volatile JSON paths empirically without hardcoded field lists:
-                // - O1 == O2 != M -> deterministic owner, only spoofed call diverged -> Critical.
-                // - O1 != O2, masking differing paths leaves O1 != M -> non-volatile divergence -> Critical.
-                // - O1 != O2, masking differing paths makes O1 == M -> only volatile fields differed:
-                //     * with observed owner-only DB writes -> Pass;
-                //     * without DB proof on a mutating endpoint -> NotEvaluated (zero false Critical, zero unverified Pass).
-                // - Second owner call fails -> with observed owner DB writes -> Pass; else NotEvaluated.
+                // W2 / X1 / Y1-Y4 / X2: A response difference alone is not proof of tenant spoofing when the
+                // endpoint emits per-request volatile fields, reorders list elements, or toggles state.
+                // Send a second AuthorizedOwner control request (O2, no spoofed header) and evaluate (O1, O2, M)
+                // via three-way row-set & non-volatile differential analysis.
                 if (mismatchStatus is >= 200 and < 300
                     && !introducedSpoofedTenant
                     && !writeTargetedSpoofedTenant)
@@ -4753,6 +4796,59 @@ public sealed class StatefulCrudAttackRunner
                     {
                         int? controlStatus = ownerControl2?.Response is not null ? (int)ownerControl2.Response.StatusCode : null;
                         bool controlWas2xx = controlStatus is >= 200 and < 300;
+
+                        if (ownerControl2?.Scope is not null)
+                        {
+                            foreach (string k in ownerControl2.Scope.ExecutedWriteDatabaseKeys)
+                            {
+                                if (!string.IsNullOrWhiteSpace(k))
+                                {
+                                    ownerWriteDbKeys.Add(k);
+                                }
+                            }
+
+                            if (ownerWriteDbKeys.Count > 0
+                                && mismatchWriteDbKeys.Count > 0
+                                && mismatchWriteDbKeys.Any(k => !ownerWriteDbKeys.Contains(k)))
+                            {
+                                writeTargetedForeignDatabase = true;
+                                writeTargetedSpoofedTenant = true;
+                                hasObservedOwnerDbWrite = false;
+                            }
+                            else
+                            {
+                                allObservedWriteDbsMatchOwner =
+                                    mismatchWriteDbKeys.Count == 0
+                                    || (ownerWriteDbKeys.Count > 0 && mismatchWriteDbKeys.All(k => ownerWriteDbKeys.Contains(k)));
+                                hasObservedOwnerDbWrite = outcome.Scope is not null
+                                    && outcome.Scope.HasObservedSqlCommand
+                                    && observedOwnerSqlWrites > 0
+                                    && !writeTargetedSpoofedTenant
+                                    && !writeTargetedForeignDatabase
+                                    && allObservedWriteDbsMatchOwner;
+                            }
+                        }
+
+                        if (writeTargetedForeignDatabase)
+                        {
+                            string ownerDbLabel = string.Join(",", ownerWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
+                            string mismatchDbLabel = string.Join(",", mismatchWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
+                            findings.Add(new MSecurityFinding
+                            {
+                                RuleId = MSecurityRuleIds.MSEC101,
+                                Severity = MSecuritySeverity.Critical,
+                                OwaspApiCategory = "API2:2023",
+                                OwaspTop10Category = "A07:2025",
+                                CweId = "CWE-287",
+                                EndpointId = endpoint.EndpointId,
+                                LocationType = endpoint.Transport.ControllerTypeName,
+                                LocationMember = endpoint.Transport.ActionMethodName,
+                                Message = $"Broken Authentication on '{endpoint.EndpointId}': endpoint accepted persona 'TenantHeaderClaimMismatch' with HTTP {mismatchStatus} ({verdict.StatusCode}) and executed SQL writes against a different physical database than AuthorizedOwner.",
+                                Evidence = $"{baseEvidence}; Comparison=WriteTargetedForeignDatabase; OwnerStatus={ownerStatus}; MismatchStatus={mismatchStatus}; OwnerWriteDbKeys=[{ownerDbLabel}]; MismatchWriteDbKeys=[{mismatchDbLabel}]{targetIdSegment}{headersSegment}; ResponseExcerpt={excerpt}",
+                                IsRuntimeFinding = true
+                            });
+                            return;
+                        }
 
                         if (!controlWas2xx || ownerControl2 is null)
                         {
@@ -4796,87 +4892,160 @@ public sealed class StatefulCrudAttackRunner
                             normalizedOwnerControl2Strict,
                             StringComparison.Ordinal);
 
-                        if (!ownerControlDeterministic)
+                        // Y2: Always evaluate JSON responses through TryEvaluateOwnerControlDifferential even when
+                        // O1 == O2 so order-only list permutations (ORDER_SAFE) compare by canonical row-set.
+                        if (TryEvaluateOwnerControlDifferential(
+                                normalizedOwnerStrict,
+                                normalizedOwnerControl2Strict,
+                                normalizedMismatchStrict,
+                                protectedToken: spoofedTenantId,
+                                out OwnerControlDifferentialResult diffResult,
+                                _logger))
                         {
-                            if (TryEvaluateOwnerControlDifferential(
-                                    normalizedOwnerStrict,
-                                    normalizedOwnerControl2Strict,
-                                    normalizedMismatchStrict,
-                                    protectedToken: spoofedTenantId,
-                                    out OwnerControlDifferentialResult diffResult,
-                                    _logger))
+                            string volatilePathsLabel = string.Join(",", diffResult.VolatilePaths.OrderBy(static p => p, StringComparer.Ordinal).Take(8));
+
+                            // X2: On mutating endpoints where O1 == O2 != M (e.g. a PATCH toggle returning
+                            // favorite: false -> true -> false), send a 3rd AuthorizedOwner control call (O3)
+                            // to distinguish an oscillating owner toggle from deterministic tenant spoofing.
+                            if (ownerControlDeterministic
+                                && isMutatingMethod
+                                && diffResult.DivergedNonVolatilePaths.Count > 0
+                                && ownerControlReprobeAsync is not null)
                             {
-                                string volatilePathsLabel = string.Join(",", diffResult.VolatilePaths.OrderBy(static p => p, StringComparer.Ordinal).Take(8));
-
-                                if (diffResult.DivergedNonVolatilePaths.Count > 0)
+                                ProbeExecutionOutcome? ownerControl3 = null;
+                                try
                                 {
-                                    string divergedPathsLabel = string.Join(",", diffResult.DivergedNonVolatilePaths.OrderBy(static p => p, StringComparer.Ordinal).Take(8));
-                                    findings.Add(new MSecurityFinding
-                                    {
-                                        RuleId = MSecurityRuleIds.MSEC101,
-                                        Severity = MSecuritySeverity.Critical,
-                                        OwaspApiCategory = "API2:2023",
-                                        OwaspTop10Category = "A07:2025",
-                                        CweId = "CWE-287",
-                                        EndpointId = endpoint.EndpointId,
-                                        LocationType = endpoint.Transport.ControllerTypeName,
-                                        LocationMember = endpoint.Transport.ActionMethodName,
-                                        Message = $"Broken Authentication on '{endpoint.EndpointId}': endpoint accepted persona 'TenantHeaderClaimMismatch' with HTTP {mismatchStatus} ({verdict.StatusCode}) and diverged from AuthorizedOwner baseline on non-volatile fields.",
-                                        Evidence = $"{baseEvidence}; Comparison=DivergedFromOwnerOnNonVolatileFields; OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; MismatchStatus={mismatchStatus}; DivergedPaths=[{divergedPathsLabel}]; VolatileOwnerControlPaths=[{volatilePathsLabel}]; SpoofedTenantIntroduced={introducedSpoofedTenant}{targetIdSegment}{headersSegment}; ResponseExcerpt={excerpt}",
-                                        IsRuntimeFinding = true
-                                    });
-                                    return;
+                                    ownerControl3 = await ownerControlReprobeAsync(cancellationToken).ConfigureAwait(false);
+                                }
+                                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                                {
+                                    throw;
+                                }
+                                catch (Exception ex)
+                                {
+                                    _logger?.LogWarning(
+                                        ex,
+                                        "[StatefulCrudAttackRunner] MSEC101 third owner control probe (toggle check) failed on '{EndpointId}': {Message}",
+                                        endpoint.EndpointId,
+                                        ex.Message);
                                 }
 
-                                if (diffResult.UnverifiableArrayPaths.Count > 0)
+                                using (ownerControl3?.Response)
                                 {
-                                    string unverifiableLabel = string.Join(",", diffResult.UnverifiableArrayPaths.OrderBy(static p => p, StringComparer.Ordinal).Take(8));
-                                    if (hasObservedOwnerDbWrite
-                                        && !IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out _, _logger))
+                                    if (ownerControl3?.Response is not null && (int)ownerControl3.Response.StatusCode is >= 200 and < 300)
                                     {
-                                        oracleVerifications.Add(new SecurityOracleVerificationRecord(
-                                            RuleId: MSecurityRuleIds.MSEC101,
-                                            Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
-                                            EndpointId: endpoint.EndpointId,
-                                            Outcome: "Pass",
-                                            StatusCode: mismatchStatus,
-                                            Reason: "NoSpoofedTenantEffectObserved",
-                                            Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; UnverifiableArrayPaths=[{unverifiableLabel}]; DbObservation={dbObservation}; ObservedOwnerSqlWrites={observedOwnerSqlWrites}{auditSuffix}",
-                                            OwnerStatusCode: ownerStatusCode,
-                                            OwnerDataState: ownerDataState));
-                                        return;
+                                        string normalizedOwnerControl3Strict = NormalizeResponseBodyForComparison(
+                                            ownerControl3.ResponseBody,
+                                            maskGeneratedCreationFields: false,
+                                            protectedToken: spoofedTenantId);
+                                        if (!string.Equals(normalizedOwnerControl2Strict, normalizedOwnerControl3Strict, StringComparison.Ordinal))
+                                        {
+                                            // Consecutive owner calls O2 -> O3 changed state on their own (e.g. toggle API).
+                                            // Re-evaluate treating O2 vs O3 as the volatile owner control pair.
+                                            if (TryEvaluateOwnerControlDifferential(
+                                                    normalizedOwnerControl2Strict,
+                                                    normalizedOwnerControl3Strict,
+                                                    normalizedMismatchStrict,
+                                                    protectedToken: spoofedTenantId,
+                                                    out OwnerControlDifferentialResult toggleDiffResult,
+                                                    _logger))
+                                            {
+                                                diffResult = toggleDiffResult;
+                                                volatilePathsLabel = string.Join(",", diffResult.VolatilePaths.OrderBy(static p => p, StringComparer.Ordinal).Take(8));
+                                            }
+                                        }
                                     }
-
-                                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
-                                        RuleId: MSecurityRuleIds.MSEC101,
-                                        Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
-                                        EndpointId: endpoint.EndpointId,
-                                        Outcome: "NotEvaluated",
-                                        StatusCode: mismatchStatus,
-                                        Reason: "VolatileArrayRowsUnverifiable",
-                                        Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; UnverifiableArrayPaths=[{unverifiableLabel}]; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
-                                        OwnerStatusCode: ownerStatusCode,
-                                        OwnerDataState: ownerDataState));
-                                    return;
                                 }
+                            }
 
-                                if (IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out string? ownerErrorSummary, _logger))
+                            // Y4 (COUNT_LEAK): When no non-volatile divergence was found yet, but a numeric scalar
+                            // differed between O1 and O2 AND M fell strictly outside [min(O1, O2), max(O1, O2)],
+                            // send a 3rd AuthorizedOwner call (O3): if O1 < O2 < O3 (or O1 > O2 > O3) is strictly
+                            // monotonic and M deviates beyond 2x the total owner span, flag Critical.
+                            if (diffResult.DivergedNonVolatilePaths.Count == 0
+                                && diffResult.OutOfRangeNumericCandidates.Count > 0
+                                && ownerControlReprobeAsync is not null)
+                            {
+                                ProbeExecutionOutcome? ownerControl3Num = null;
+                                try
                                 {
-                                    string ownerBaselineQualitySegment = ResolveOwnerBaselineQualitySegment(ownerStatusCode, ownerDataState, ownerErrorSummary);
-                                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
-                                        RuleId: MSecurityRuleIds.MSEC101,
-                                        Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
-                                        EndpointId: endpoint.EndpointId,
-                                        Outcome: "NotEvaluated",
-                                        StatusCode: mismatchStatus,
-                                        Reason: "OwnerBaselineErrorEnvelope",
-                                        Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}{ownerBaselineQualitySegment}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
-                                        OwnerStatusCode: ownerStatusCode,
-                                        OwnerDataState: ownerDataState));
-                                    return;
+                                    ownerControl3Num = await ownerControlReprobeAsync(cancellationToken).ConfigureAwait(false);
+                                }
+                                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                                {
+                                    throw;
+                                }
+                                catch (Exception ex)
+                                {
+                                    _logger?.LogWarning(
+                                        ex,
+                                        "[StatefulCrudAttackRunner] MSEC101 third owner control probe (monotonic numeric check) failed on '{EndpointId}': {Message}",
+                                        endpoint.EndpointId,
+                                        ex.Message);
                                 }
 
-                                if (hasObservedOwnerDbWrite)
+                                using (ownerControl3Num?.Response)
+                                {
+                                    if (ownerControl3Num?.Response is not null && (int)ownerControl3Num.Response.StatusCode is >= 200 and < 300)
+                                    {
+                                        string normalizedOwnerControl3Strict = NormalizeResponseBodyForComparison(
+                                            ownerControl3Num.ResponseBody,
+                                            maskGeneratedCreationFields: false,
+                                            protectedToken: spoofedTenantId);
+                                        EvaluateMonotonicNumericDivergenceWithOwner3(
+                                            normalizedOwnerControl3Strict,
+                                            diffResult,
+                                            _logger);
+                                    }
+                                }
+                            }
+
+                            if (diffResult.DivergedNonVolatilePaths.Count > 0)
+                            {
+                                string divergedPathsLabel = string.Join(",", diffResult.DivergedNonVolatilePaths.OrderBy(static p => p, StringComparer.Ordinal).Take(8));
+                                string comparisonLabel = ownerControlDeterministic && diffResult.VolatilePaths.Count == 0
+                                    ? "DivergedFromOwner"
+                                    : "DivergedFromOwnerOnNonVolatileFields";
+                                findings.Add(new MSecurityFinding
+                                {
+                                    RuleId = MSecurityRuleIds.MSEC101,
+                                    Severity = MSecuritySeverity.Critical,
+                                    OwaspApiCategory = "API2:2023",
+                                    OwaspTop10Category = "A07:2025",
+                                    CweId = "CWE-287",
+                                    EndpointId = endpoint.EndpointId,
+                                    LocationType = endpoint.Transport.ControllerTypeName,
+                                    LocationMember = endpoint.Transport.ActionMethodName,
+                                    Message = $"Broken Authentication on '{endpoint.EndpointId}': endpoint accepted persona 'TenantHeaderClaimMismatch' with HTTP {mismatchStatus} ({verdict.StatusCode}) and diverged from AuthorizedOwner baseline on non-volatile fields.",
+                                    Evidence = $"{baseEvidence}; Comparison={comparisonLabel}; OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; MismatchStatus={mismatchStatus}; DivergedPaths=[{divergedPathsLabel}]; VolatileOwnerControlPaths=[{volatilePathsLabel}]; SpoofedTenantIntroduced={introducedSpoofedTenant}{targetIdSegment}{headersSegment}; ResponseExcerpt={excerpt}",
+                                    IsRuntimeFinding = true
+                                });
+                                return;
+                            }
+
+                            // Y3: Empty list returned when header mismatches claim (without spoofed-tenant leak):
+                            // safe apps may also return an empty list on claim/header mismatch -> NotEvaluated.
+                            if (diffResult.EmptyMismatchArrayPaths.Count > 0)
+                            {
+                                string emptyArrLabel = string.Join(",", diffResult.EmptyMismatchArrayPaths.OrderBy(static p => p, StringComparer.Ordinal).Take(8));
+                                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC101,
+                                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: mismatchStatus,
+                                    Reason: "SpoofedResponseEmptyCollectionUnproven",
+                                    Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; EmptyMismatchArrayPaths=[{emptyArrLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                                return;
+                            }
+
+                            if (diffResult.UnverifiableArrayPaths.Count > 0)
+                            {
+                                string unverifiableLabel = string.Join(",", diffResult.UnverifiableArrayPaths.OrderBy(static p => p, StringComparer.Ordinal).Take(8));
+                                if (hasObservedOwnerDbWrite
+                                    && !IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out _, _logger))
                                 {
                                     oracleVerifications.Add(new SecurityOracleVerificationRecord(
                                         RuleId: MSecurityRuleIds.MSEC101,
@@ -4884,47 +5053,8 @@ public sealed class StatefulCrudAttackRunner
                                         EndpointId: endpoint.EndpointId,
                                         Outcome: "Pass",
                                         StatusCode: mismatchStatus,
-                                        Reason: "MatchedOwnerAfterVolatileControlMasking",
-                                        Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}; ObservedOwnerSqlWrites={observedOwnerSqlWrites}{auditSuffix}",
-                                        OwnerStatusCode: ownerStatusCode,
-                                        OwnerDataState: ownerDataState));
-                                    return;
-                                }
-
-                                bool responseExplicitlyConfirmsOwnerTenant =
-                                    !string.IsNullOrWhiteSpace(ownerTenantId)
-                                    && !string.Equals(ownerTenantId, spoofedTenantId, StringComparison.OrdinalIgnoreCase)
-                                    && diffResult.MatchedNonVolatileScalars.Contains(ownerTenantId.Trim())
-                                    && (string.IsNullOrWhiteSpace(spoofedTenantId)
-                                        || !diffResult.MatchedNonVolatileScalars.Contains(spoofedTenantId.Trim()));
-
-                                if (responseExplicitlyConfirmsOwnerTenant)
-                                {
-                                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
-                                        RuleId: MSecurityRuleIds.MSEC101,
-                                        Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
-                                        EndpointId: endpoint.EndpointId,
-                                        Outcome: "Pass",
-                                        StatusCode: mismatchStatus,
-                                        Reason: "MatchedAuthorizedOwnerBaseline",
-                                        Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; OwnerTenantConfirmedInResponse=True; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
-                                        OwnerStatusCode: ownerStatusCode,
-                                        OwnerDataState: ownerDataState));
-                                    return;
-                                }
-
-                                // X1: Never emit Pass when no unmasked domain data/rows remained to compare
-                                // (unless direct DB write proof or explicit non-volatile owner-tenant proof exists above).
-                                if (!isMutatingMethod && diffResult.UnmaskedComparableDomainUnits > 0)
-                                {
-                                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
-                                        RuleId: MSecurityRuleIds.MSEC101,
-                                        Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
-                                        EndpointId: endpoint.EndpointId,
-                                        Outcome: "Pass",
-                                        StatusCode: mismatchStatus,
-                                        Reason: "MatchedOwnerAfterVolatileControlMasking",
-                                        Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; ComparableDomainUnits={diffResult.UnmaskedComparableDomainUnits}; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                                        Reason: "NoSpoofedTenantEffectObserved",
+                                        Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; UnverifiableArrayPaths=[{unverifiableLabel}]; DbObservation={dbObservation}; ObservedOwnerSqlWrites={observedOwnerSqlWrites}{auditSuffix}",
                                         OwnerStatusCode: ownerStatusCode,
                                         OwnerDataState: ownerDataState));
                                     return;
@@ -4936,13 +5066,98 @@ public sealed class StatefulCrudAttackRunner
                                     EndpointId: endpoint.EndpointId,
                                     Outcome: "NotEvaluated",
                                     StatusCode: mismatchStatus,
-                                    Reason: "VolatileOwnerControlFieldsOnlyDbUnobservable",
+                                    Reason: "VolatileArrayRowsUnverifiable",
+                                    Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; UnverifiableArrayPaths=[{unverifiableLabel}]; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                                return;
+                            }
+
+                            if (IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out string? ownerErrorSummary, _logger))
+                            {
+                                string ownerBaselineQualitySegment = ResolveOwnerBaselineQualitySegment(ownerStatusCode, ownerDataState, ownerErrorSummary);
+                                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC101,
+                                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: mismatchStatus,
+                                    Reason: "OwnerBaselineErrorEnvelope",
+                                    Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}{ownerBaselineQualitySegment}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                                return;
+                            }
+
+                            if (hasObservedOwnerDbWrite)
+                            {
+                                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC101,
+                                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "Pass",
+                                    StatusCode: mismatchStatus,
+                                    Reason: "MatchedOwnerAfterVolatileControlMasking",
+                                    Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}; ObservedOwnerSqlWrites={observedOwnerSqlWrites}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                                return;
+                            }
+
+                            bool responseExplicitlyConfirmsOwnerTenant =
+                                !string.IsNullOrWhiteSpace(ownerTenantId)
+                                && !string.Equals(ownerTenantId, spoofedTenantId, StringComparison.OrdinalIgnoreCase)
+                                && diffResult.MatchedNonVolatileScalars.Contains(ownerTenantId.Trim())
+                                && (string.IsNullOrWhiteSpace(spoofedTenantId)
+                                    || !diffResult.MatchedNonVolatileScalars.Contains(spoofedTenantId.Trim()));
+
+                            if (responseExplicitlyConfirmsOwnerTenant)
+                            {
+                                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC101,
+                                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "Pass",
+                                    StatusCode: mismatchStatus,
+                                    Reason: "MatchedAuthorizedOwnerBaseline",
+                                    Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; OwnerTenantConfirmedInResponse=True; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                                return;
+                            }
+
+                            // X1: Never emit Pass when no unmasked domain data/rows remained to compare
+                            // (unless direct DB write proof or explicit non-volatile owner-tenant proof exists above).
+                            if (!isMutatingMethod && diffResult.UnmaskedComparableDomainUnits > 0)
+                            {
+                                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC101,
+                                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "Pass",
+                                    StatusCode: mismatchStatus,
+                                    Reason: "MatchedOwnerAfterVolatileControlMasking",
                                     Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; ComparableDomainUnits={diffResult.UnmaskedComparableDomainUnits}; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
                                     OwnerStatusCode: ownerStatusCode,
                                     OwnerDataState: ownerDataState));
                                 return;
                             }
 
+                            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC101,
+                                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: mismatchStatus,
+                                Reason: "VolatileOwnerControlFieldsOnlyDbUnobservable",
+                                Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; ComparableDomainUnits={diffResult.UnmaskedComparableDomainUnits}; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                                OwnerStatusCode: ownerStatusCode,
+                                OwnerDataState: ownerDataState));
+                            return;
+                        }
+
+                        if (!ownerControlDeterministic)
+                        {
                             // Non-JSON non-deterministic owner response: cannot isolate volatile fields without DB write proof.
                             if (isMutatingMethod && hasObservedOwnerDbWrite)
                             {
@@ -5009,6 +5224,22 @@ public sealed class StatefulCrudAttackRunner
                 Evidence = $"{baseEvidence}; Comparison=SpoofedTenantEffectObserved; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced={introducedSpoofedTenant}{targetIdSegment}{headersSegment}; ResponseExcerpt={excerpt}",
                 IsRuntimeFinding = true
             });
+            return;
+        }
+
+        if (mismatchWriteDbKeys.Count > 0 && ownerWriteDbKeys.Count == 0)
+        {
+            string mismatchDbLabel = string.Join(",", mismatchWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
+            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC101,
+                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "NotEvaluated",
+                StatusCode: mismatchStatus,
+                Reason: "WriteDatabaseIsolationUnverifiedWithoutOwnerBaseline",
+                Details: $"MismatchStatus={mismatchStatus}; OwnerDataState={ownerDataState}; SpoofedTenantIntroduced=False; MismatchWriteDbKeys=[{mismatchDbLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                OwnerStatusCode: ownerStatusCode,
+                OwnerDataState: ownerDataState));
             return;
         }
 
@@ -8968,7 +9199,8 @@ public sealed class StatefulCrudAttackRunner
                         StructuredErrorEnvelopeSummary: structuredErrorSummary,
                         AuthGatePassedProof: authGatePassedProof,
                         RequestBody: sentRequestBody,
-                        UsedPayloadOverride: usedPayloadOverride);
+                        UsedPayloadOverride: usedPayloadOverride,
+                        ExecutedWriteDatabaseKeys: [.. scope.ExecutedWriteDatabaseKeys]);
                 }
 
                 if (runState.VerifiedOwnerSessionCanary is not null &&
@@ -9384,12 +9616,20 @@ public sealed class StatefulCrudAttackRunner
         return false;
     }
 
+    internal sealed record OutOfRangeNumericCandidate(
+        string Path,
+        decimal Owner1Value,
+        decimal Owner2Value,
+        decimal MismatchValue);
+
     internal sealed class OwnerControlDifferentialResult
     {
         public HashSet<string> VolatilePaths { get; } = new(StringComparer.Ordinal);
         public HashSet<string> DivergedNonVolatilePaths { get; } = new(StringComparer.Ordinal);
         public HashSet<string> UnverifiableArrayPaths { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> EmptyMismatchArrayPaths { get; } = new(StringComparer.Ordinal);
         public HashSet<string> MatchedNonVolatileScalars { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<OutOfRangeNumericCandidate> OutOfRangeNumericCandidates { get; } = [];
         public int UnmaskedComparableDomainUnits { get; set; }
     }
 
@@ -9468,17 +9708,31 @@ public sealed class StatefulCrudAttackRunner
                     return;
                 }
 
+                // Y3: Empty list on spoofed header without other evidence may be a safe claim/header mismatch filter -> NotEvaluated.
+                if (setM.Count == 0 && setO1.Count > 0)
+                {
+                    result.EmptyMismatchArrayPaths.Add(currentPath);
+                    return;
+                }
+
                 // Deterministic owner array diverged in M -> Critical.
                 result.DivergedNonVolatilePaths.Add(currentPath);
                 return;
             }
 
-            // Dynamic list between O1 and O2 (e.g. growing list or newest-first sliding page).
+            // Dynamic list between O1 and O2 (e.g. growing list, sliding page, or per-row read stamps).
             result.VolatilePaths.Add(currentPath);
             HashSet<string> ownerUnion = new(setO1, StringComparer.Ordinal);
             ownerUnion.UnionWith(setO2);
             HashSet<string> ownerIntersection = new(setO1, StringComparer.Ordinal);
             ownerIntersection.IntersectWith(setO2);
+
+            if (setM.Count == 0 && ownerUnion.Count > 0)
+            {
+                // Y3: Safe apps can return an empty list when claim and header mismatch -> NotEvaluated.
+                result.EmptyMismatchArrayPaths.Add(currentPath);
+                return;
+            }
 
             if (setM.Count > 0 && setM.IsSubsetOf(ownerUnion))
             {
@@ -9491,6 +9745,23 @@ public sealed class StatefulCrudAttackRunner
             {
                 // O1 and O2 share owner rows, yet M contains zero rows from O1 or O2 -> foreign tenant data -> Critical.
                 result.DivergedNonVolatilePaths.Add(currentPath);
+                return;
+            }
+
+            // Y4 (MIXED_LEAK): When owner's list grew strictly monotonically (O1 proper subset of O2,
+            // so no owner rows disappeared between O1 and O2), any row in M absent from (O1 union O2)
+            // is a foreign row injected alongside owner rows -> Critical.
+            if (setO1.Count > 0 && setO1.IsProperSubsetOf(setO2) && !setM.IsSubsetOf(ownerUnion))
+            {
+                result.DivergedNonVolatilePaths.Add(currentPath);
+                return;
+            }
+
+            // Y4 (ROWSTAMP_LEAK / ROWSTAMP_SAFE): When raw rows are disjoint only because each row object
+            // carries a per-read volatile field (e.g. "seen": 1001/1002/1003), discover volatile row keys
+            // between O1 and O2 (requiring stable non-metadata keys to remain) and compare stripped row-sets.
+            if (TryEvaluateObjectArrayIgnoringPerRowVolatileKeys(arrO1, arrO2, arrM, currentPath, protectedToken, result))
+            {
                 return;
             }
 
@@ -9613,6 +9884,271 @@ public sealed class StatefulCrudAttackRunner
         }
 
         result.VolatilePaths.Add(currentPath);
+
+        // Y4 (COUNT_LEAK): Track volatile numeric scalars where M falls strictly outside [min(O1, O2), max(O1, O2)]
+        // so a third Owner control call (O3) can confirm strictly monotonic owner progression vs out-of-range M.
+        if (TryGetDecimalScalar(nodeO1, out decimal numO1)
+            && TryGetDecimalScalar(nodeO2, out decimal numO2)
+            && TryGetDecimalScalar(nodeM, out decimal numM)
+            && numO1 != numO2)
+        {
+            decimal lo = Math.Min(numO1, numO2);
+            decimal hi = Math.Max(numO1, numO2);
+            if (numM < lo || numM > hi)
+            {
+                result.OutOfRangeNumericCandidates.Add(new OutOfRangeNumericCandidate(currentPath, numO1, numO2, numM));
+            }
+        }
+    }
+
+    private static bool TryEvaluateObjectArrayIgnoringPerRowVolatileKeys(
+        JsonArray arrO1,
+        JsonArray arrO2,
+        JsonArray arrM,
+        string currentPath,
+        string? protectedToken,
+        OwnerControlDifferentialResult result)
+    {
+        if (arrO1.Count == 0 || arrO1.Count != arrO2.Count)
+        {
+            return false;
+        }
+
+        List<JsonObject> objsO1 = [];
+        List<JsonObject> objsO2 = [];
+        List<JsonObject> objsM = [];
+        foreach (JsonNode? n in arrO1)
+        {
+            if (n is not JsonObject o) return false;
+            objsO1.Add(o);
+        }
+
+        foreach (JsonNode? n in arrO2)
+        {
+            if (n is not JsonObject o) return false;
+            objsO2.Add(o);
+        }
+
+        foreach (JsonNode? n in arrM)
+        {
+            if (n is not JsonObject o) return false;
+            objsM.Add(o);
+        }
+
+        // Discover property keys that differ between corresponding O1/O2 row objects while leaving
+        // at least one stable non-metadata domain property intact on every row.
+        HashSet<string> volatileRowKeys = new(StringComparer.Ordinal);
+        HashSet<string> stableDomainKeys = new(StringComparer.Ordinal);
+
+        for (int i = 0; i < objsO1.Count; i++)
+        {
+            JsonObject r1 = objsO1[i];
+            JsonObject r2 = objsO2[i];
+            HashSet<string> keys = new(StringComparer.Ordinal);
+            foreach (KeyValuePair<string, JsonNode?> kvp in r1) keys.Add(kvp.Key);
+            foreach (KeyValuePair<string, JsonNode?> kvp in r2) keys.Add(kvp.Key);
+
+            bool rowHasStableDomainKey = false;
+            foreach (string key in keys)
+            {
+                bool has1 = r1.TryGetPropertyValue(key, out JsonNode? v1);
+                bool has2 = r2.TryGetPropertyValue(key, out JsonNode? v2);
+                if (!has1 || !has2 || !string.Equals(v1?.ToJsonString() ?? "null", v2?.ToJsonString() ?? "null", StringComparison.Ordinal))
+                {
+                    volatileRowKeys.Add(key);
+                }
+                else if (!EnvelopeMetadataKeys.Contains(key))
+                {
+                    rowHasStableDomainKey = true;
+                    stableDomainKeys.Add(key);
+                }
+            }
+
+            if (!rowHasStableDomainKey)
+            {
+                return false;
+            }
+        }
+
+        if (volatileRowKeys.Count == 0 || stableDomainKeys.Count == 0)
+        {
+            return false;
+        }
+
+        // Strip only the discovered per-row volatile keys (never stripping protectedToken values in M).
+        HashSet<string> strippedO1 = ToStrippedObjectRowSet(objsO1, volatileRowKeys, protectedToken: null);
+        HashSet<string> strippedO2 = ToStrippedObjectRowSet(objsO2, volatileRowKeys, protectedToken: null);
+        if (!strippedO1.SetEquals(strippedO2))
+        {
+            return false;
+        }
+
+        HashSet<string> strippedM = ToStrippedObjectRowSet(objsM, volatileRowKeys, protectedToken);
+        if (strippedM.SetEquals(strippedO1))
+        {
+            result.UnmaskedComparableDomainUnits += strippedM.Count;
+            return true;
+        }
+
+        if (strippedM.Count == 0)
+        {
+            result.EmptyMismatchArrayPaths.Add(currentPath);
+            return true;
+        }
+
+        result.DivergedNonVolatilePaths.Add(currentPath);
+        return true;
+    }
+
+    private static HashSet<string> ToStrippedObjectRowSet(
+        List<JsonObject> objects,
+        HashSet<string> volatileKeys,
+        string? protectedToken)
+    {
+        HashSet<string> set = new(StringComparer.Ordinal);
+        foreach (JsonObject obj in objects)
+        {
+            JsonObject clone = new();
+            foreach (KeyValuePair<string, JsonNode?> kvp in obj)
+            {
+                if (volatileKeys.Contains(kvp.Key) && !ContainsProtectedToken(kvp.Value, protectedToken))
+                {
+                    continue;
+                }
+
+                clone[kvp.Key] = kvp.Value?.DeepClone();
+            }
+
+            set.Add(clone.ToJsonString());
+        }
+
+        return set;
+    }
+
+    private static bool TryGetDecimalScalar(JsonNode? node, out decimal value)
+    {
+        value = 0m;
+        if (node is not JsonValue jv)
+        {
+            return false;
+        }
+
+        if (jv.TryGetValue(out decimal d))
+        {
+            value = d;
+            return true;
+        }
+
+        if (jv.TryGetValue(out long l))
+        {
+            value = l;
+            return true;
+        }
+
+        if (jv.TryGetValue(out int i))
+        {
+            value = i;
+            return true;
+        }
+
+        if (jv.TryGetValue(out double dbl)
+            && !double.IsNaN(dbl)
+            && !double.IsInfinity(dbl)
+            && dbl >= -7.9e28d
+            && dbl <= 7.9e28d)
+        {
+            value = Convert.ToDecimal(dbl, CultureInfo.InvariantCulture);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void EvaluateMonotonicNumericDivergenceWithOwner3(
+        string? normalizedOwner3Json,
+        OwnerControlDifferentialResult diffResult,
+        ILogger? logger)
+    {
+        if (string.IsNullOrWhiteSpace(normalizedOwner3Json) || diffResult.OutOfRangeNumericCandidates.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            JsonNode? rootO3 = JsonNode.Parse(normalizedOwner3Json);
+            foreach (OutOfRangeNumericCandidate candidate in diffResult.OutOfRangeNumericCandidates)
+            {
+                JsonNode? nodeO3 = ResolveJsonPathNode(rootO3, candidate.Path);
+                if (!TryGetDecimalScalar(nodeO3, out decimal numO3))
+                {
+                    continue;
+                }
+
+                bool strictlyIncreasing = candidate.Owner1Value < candidate.Owner2Value && candidate.Owner2Value < numO3;
+                bool strictlyDecreasing = candidate.Owner1Value > candidate.Owner2Value && candidate.Owner2Value > numO3;
+                if (!strictlyIncreasing && !strictlyDecreasing)
+                {
+                    continue;
+                }
+
+                decimal ownerMin = Math.Min(candidate.Owner1Value, numO3);
+                decimal ownerMax = Math.Max(candidate.Owner1Value, numO3);
+                decimal ownerSpan = ownerMax - ownerMin;
+                decimal distanceOutside = candidate.MismatchValue < ownerMin
+                    ? ownerMin - candidate.MismatchValue
+                    : candidate.MismatchValue > ownerMax
+                        ? candidate.MismatchValue - ownerMax
+                        : 0m;
+
+                // Because execution order is O1 -> M -> O2 -> O3, a strictly monotonic owner progression
+                // O1 < O2 < O3 cannot observe M dropping below O1 by a full step (or jumping > 2x span above O3),
+                // and symmetrically for strictly decreasing O1 > O2 > O3.
+                bool reversedMonotonicDirection =
+                    (strictlyIncreasing && candidate.MismatchValue <= candidate.Owner1Value - (numO3 - candidate.Owner2Value))
+                    || (strictlyDecreasing && candidate.MismatchValue >= candidate.Owner1Value + (candidate.Owner2Value - numO3));
+
+                if (distanceOutside > ownerSpan * 2m || reversedMonotonicDirection)
+                {
+                    diffResult.DivergedNonVolatilePaths.Add(candidate.Path);
+                }
+            }
+        }
+        catch (JsonException ex)
+        {
+            logger?.LogDebug(
+                ex,
+                "[StatefulCrudAttackRunner] Failed parsing third owner control JSON during monotonic numeric check: {Message}",
+                ex.Message);
+        }
+    }
+
+    private static JsonNode? ResolveJsonPathNode(JsonNode? root, string path)
+    {
+        if (root is null || string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+
+        if (string.Equals(path, "$", StringComparison.Ordinal))
+        {
+            return root;
+        }
+
+        JsonNode? current = root;
+        string remainder = path.StartsWith("$.", StringComparison.Ordinal) ? path[2..] : path.TrimStart('$', '.');
+        foreach (string segment in remainder.Split('.', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (current is JsonObject obj && obj.TryGetPropertyValue(segment, out JsonNode? next))
+            {
+                current = next;
+                continue;
+            }
+
+            return null;
+        }
+
+        return current;
     }
 
     private static HashSet<string> ToCanonicalArrayRowSet(JsonArray array)
@@ -17775,7 +18311,8 @@ public sealed class StatefulCrudAttackRunner
         string? StructuredErrorEnvelopeSummary = null,
         bool AuthGatePassedProof = false,
         string? RequestBody = null,
-        bool UsedPayloadOverride = false);
+        bool UsedPayloadOverride = false,
+        IReadOnlyCollection<string>? ExecutedWriteDatabaseKeys = null);
 
     private static readonly Lazy<PropertyInfo?> VirtualGrpcGlobalCountProperty = new(static () =>
     {

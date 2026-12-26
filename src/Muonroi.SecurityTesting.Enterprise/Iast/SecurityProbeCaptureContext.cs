@@ -12,6 +12,7 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     private readonly Action? _onSqlObserved;
     private readonly ConcurrentQueue<string> _executedSqlCommands = new();
     private readonly ConcurrentQueue<string> _executedWriteSqlCommands = new();
+    private readonly ConcurrentQueue<string> _executedWriteDatabaseKeys = new();
     private readonly ConcurrentQueue<string> _executedPassiveWriteSqlCommands = new();
     private readonly IReadOnlyList<string> _additionalPassiveWriteTablePatterns;
     private readonly IReadOnlyList<string> _substantiveWriteTableNames;
@@ -81,6 +82,12 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     public IReadOnlyCollection<string> ExecutedWriteSqlCommands => _executedWriteSqlCommands;
 
     /// <summary>
+    /// Gets relational database isolation keys (for example <c>DataSource|Database</c> or distinct
+    /// in-memory connection identifiers) observed for substantive mutating SQL commands in this probe (Wave 35 Y1).
+    /// </summary>
+    public IReadOnlyCollection<string> ExecutedWriteDatabaseKeys => _executedWriteDatabaseKeys;
+
+    /// <summary>
     /// Gets mutating SQL commands observed during this probe that touched only passive
     /// log/audit/telemetry/infrastructure tables (Wave 15). Kept for evidence
     /// (for example <c>AuditOnlyTables</c>) but never counted as a mutation leak.
@@ -113,7 +120,7 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     /// <param name="commandText">The executed SQL command text.</param>
     /// <param name="isWriteCommand">Whether the SQL command performs a write/mutation.</param>
     public void RecordSqlCommand(string commandText, bool isWriteCommand) =>
-        RecordSqlCommand(commandText, isWriteCommand, rowsAffected: null);
+        RecordSqlCommand(commandText, isWriteCommand, rowsAffected: null, databaseIsolationKey: null);
 
     /// <summary>
     /// Records an executed SQL statement, classifies whether it mutates database state, and accumulates reported affected row counts.
@@ -121,7 +128,17 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     /// <param name="commandText">The executed SQL command text.</param>
     /// <param name="isWriteCommand">Whether the SQL command performs a write/mutation.</param>
     /// <param name="rowsAffected">Optional number of rows affected reported by the database driver.</param>
-    public void RecordSqlCommand(string commandText, bool isWriteCommand, int? rowsAffected)
+    public void RecordSqlCommand(string commandText, bool isWriteCommand, int? rowsAffected) =>
+        RecordSqlCommand(commandText, isWriteCommand, rowsAffected, databaseIsolationKey: null);
+
+    /// <summary>
+    /// Records an executed SQL statement with optional affected row count and physical database isolation key (Wave 35 Y1).
+    /// </summary>
+    /// <param name="commandText">The executed SQL command text.</param>
+    /// <param name="isWriteCommand">Whether the SQL command performs a write/mutation.</param>
+    /// <param name="rowsAffected">Optional number of rows affected reported by the database driver.</param>
+    /// <param name="databaseIsolationKey">Optional physical database identity (<c>DataSource|Database</c> or unique in-memory connection token).</param>
+    public void RecordSqlCommand(string commandText, bool isWriteCommand, int? rowsAffected, string? databaseIsolationKey)
     {
         if (string.IsNullOrWhiteSpace(commandText))
         {
@@ -149,6 +166,11 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         }
 
         _executedWriteSqlCommands.Enqueue(commandText);
+        if (!string.IsNullOrWhiteSpace(databaseIsolationKey))
+        {
+            _executedWriteDatabaseKeys.Enqueue(databaseIsolationKey.Trim());
+        }
+
         if (rowsAffected is > 0)
         {
             Interlocked.Add(ref _reportedRowsAffected, rowsAffected.Value);

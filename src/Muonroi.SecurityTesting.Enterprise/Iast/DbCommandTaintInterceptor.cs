@@ -31,6 +31,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     private static readonly long EfInFlightStaleTicks = Stopwatch.Frequency * 30;
 
     private readonly SecurityProbeCaptureContext? _captureContext;
+    private readonly IMLog? _logger;
     private readonly ConcurrentQueue<SqlCommandObservation> _observations = new();
     private readonly ConcurrentQueue<MSecurityFinding> _findings = new();
     private readonly ConcurrentDictionary<Guid, byte> _seenTaintCommandIds = new();
@@ -43,9 +44,11 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     /// Initializes a new instance of the <see cref="DbCommandTaintInterceptor"/> class.
     /// </summary>
     /// <param name="captureContext">Optional ambient probe capture coordinator.</param>
-    public DbCommandTaintInterceptor(SecurityProbeCaptureContext? captureContext = null)
+    /// <param name="logger">Optional diagnostic logger.</param>
+    public DbCommandTaintInterceptor(SecurityProbeCaptureContext? captureContext = null, IMLog? logger = null)
     {
         _captureContext = captureContext;
+        _logger = logger;
     }
 
     /// <summary>Gets all SQL command observations recorded by this interceptor.</summary>
@@ -403,7 +406,8 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
         if (scope is not null)
         {
-            scope.RecordSqlCommand(sql, isWriteCommand: true, rowsAffected: rowsAffected);
+            string? dbKey = ComputeConnectionDatabaseIsolationKey(command.Connection, _logger);
+            scope.RecordSqlCommand(sql, isWriteCommand: true, rowsAffected: rowsAffected, databaseIsolationKey: dbKey);
         }
         else
         {
@@ -458,11 +462,66 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         SecurityProbeCaptureScope? scope = _captureContext?.CurrentScope;
         if (scope is not null)
         {
-            scope.RecordSqlCommand(sql, isWriteCommand: true, rowsAffected: rowsAffected);
+            string? dbKey = ComputeConnectionDatabaseIsolationKey(command.Connection, _logger);
+            scope.RecordSqlCommand(sql, isWriteCommand: true, rowsAffected: rowsAffected, databaseIsolationKey: dbKey);
         }
         else
         {
             _captureContext?.RecordGlobalSqlObservation();
+        }
+    }
+
+    /// <summary>
+    /// Derives a normalized physical database isolation key from an ADO.NET <see cref="DbConnection"/>
+    /// so database-per-tenant architectures can distinguish writes targeting Tenant A vs Tenant B
+    /// even when the SQL command text contains no tenant identifier column (Wave 35 Y1).
+    /// </summary>
+    internal static string? ComputeConnectionDatabaseIsolationKey(DbConnection? connection, IMLog? logger = null)
+    {
+        if (connection is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            string dataSource = connection.DataSource ?? string.Empty;
+            string database = connection.Database ?? string.Empty;
+            string connStr = connection.ConnectionString ?? string.Empty;
+
+            bool isPrivateInMemory =
+                (string.Equals(dataSource, ":memory:", StringComparison.OrdinalIgnoreCase)
+                 || string.IsNullOrWhiteSpace(dataSource))
+                && (string.IsNullOrWhiteSpace(database)
+                    || string.Equals(database, "main", StringComparison.OrdinalIgnoreCase))
+                && !connStr.Contains("Cache=Shared", StringComparison.OrdinalIgnoreCase);
+
+            if (isPrivateInMemory)
+            {
+                return $"inmemory:{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(connection)}";
+            }
+
+            if (!string.IsNullOrWhiteSpace(dataSource))
+            {
+                return $"{dataSource}|{database}";
+            }
+
+            if (!string.IsNullOrWhiteSpace(database))
+            {
+                return $"|{database}";
+            }
+
+            return string.IsNullOrWhiteSpace(connStr) ? null : connStr;
+        }
+        catch (Exception ex)
+        {
+            // Some mock or disposed DbConnection implementations throw on DataSource/Database access;
+            // log at debug level and treat the physical DB key as unavailable.
+            logger?.Debug(
+                "[DbCommandTaintInterceptor] Failed reading connection database isolation key from '{ConnectionType}': {Message}",
+                connection.GetType().FullName,
+                ex.Message);
+            return null;
         }
     }
 
