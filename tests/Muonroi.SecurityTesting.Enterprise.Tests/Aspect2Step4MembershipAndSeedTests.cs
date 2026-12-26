@@ -1,0 +1,819 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Muonroi.Core.Abstractions.SecurityTesting;
+using Muonroi.SecurityTesting.Enterprise.Auth;
+using Muonroi.SecurityTesting.Enterprise.Execution;
+using Muonroi.SecurityTesting.Enterprise.Iast;
+using Muonroi.SecurityTesting.Enterprise.Options;
+using Muonroi.SecurityTesting.Options;
+using Muonroi.SecurityTesting.Simulation;
+
+namespace Muonroi.SecurityTesting.Enterprise.Tests;
+
+/// <summary>
+/// Aspect 2 — Step 4 end-to-end tests for:
+/// 1. EF Core <see cref="IModel"/> user-resource membership join discovery (including implicit many-to-many
+///    <c>AppUserLibrary</c>) and descendant chain discovery (<c>Library -&gt; Series -&gt; Volume -&gt; Chapter</c>);
+/// 2. Model-driven "seed with a difference" (populates empty victim-only membership chains and private rows in
+///    empty user-owned tables such as <c>ReadingListItem</c>, <c>AppUserCollection</c>, <c>AppUserBookmark</c>);
+/// 3. Membership-scoped and newly-seeded direct-ownership BOLA detection (<c>MSEC103</c>) with zero false positives
+///    on patched membership checks and truly unowned tables (<c>SiteTheme</c>).
+/// </summary>
+public sealed class Aspect2Step4MembershipAndSeedTests
+{
+    private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNameCaseInsensitive = true };
+
+    [Fact]
+    public async Task Step4_EmptyDbWithOnlyTwoUsers_SeedsVictimOnlyMembershipAndPrivateUserRows_CatchesMembershipAndDirectBola_ZeroFpOnPatchedAndUnowned()
+    {
+        string dbPath = Path.Combine(Path.GetTempPath(), $"msec_step4_{Guid.NewGuid():N}.db");
+        string connStr = $"Data Source={dbPath};Pooling=False";
+        try
+        {
+            Step4AuthAdapter adapter = new(victimUserId: "101", attackerUserId: "202");
+            EnterpriseSecurityAuditOptions options = new()
+            {
+                AuthAdapter = adapter,
+                AuditProfile = SecurityAuditProfile.SingleTenant,
+                TenantAId = "default",
+                TenantBId = "default",
+                UserAId = "101",
+                UserBId = "202",
+                ExportComplianceEvidencePack = false
+            };
+
+            SecurityProbeCaptureContext captureCtx = new();
+            DbCommandTaintInterceptor dbInterceptor = new(captureCtx);
+            SsrfHttpSpyStore ssrfStore = new(captureCtx, null, null);
+            SensitiveLeakLogSpy leakSpy = new(null, captureCtx);
+            InMemoryMessageRouterSpy msgSpy = new(captureCtx, leakSpy);
+            InMemoryBackgroundJobSpy jobSpy = new(captureCtx, leakSpy);
+            CausalChainLayerOracle oracle = new();
+            PersonaTokenMinter minter = new(Microsoft.Extensions.Options.Options.Create(options));
+
+            StatefulCrudAttackRunner runner = new(
+                minter,
+                captureCtx,
+                dbInterceptor,
+                ssrfStore,
+                leakSpy,
+                msgSpy,
+                jobSpy,
+                oracle,
+                Microsoft.Extensions.Options.Options.Create(options));
+
+            ServiceCollection services = new();
+            services.AddDbContext<Step4MembershipDbContext>(opt => opt.UseSqlite(connStr).AddInterceptors(dbInterceptor));
+            await using ServiceProvider sp = services.BuildServiceProvider();
+
+            // Seed ONLY 2 users and 1 unowned SiteTheme. Every single membership & user-owned table starts EMPTY (0 rows)!
+            await using (AsyncServiceScope initScope = sp.CreateAsyncScope())
+            {
+                Step4MembershipDbContext db = initScope.ServiceProvider.GetRequiredService<Step4MembershipDbContext>();
+                await db.Database.EnsureCreatedAsync();
+
+                db.AppUsers.AddRange(
+                    new Step4User { Id = 101, UserName = "victim-member", Email = "victim@step4.test", PasswordHash = "hv" },
+                    new Step4User { Id = 202, UserName = "attacker-outsider", Email = "attacker@step4.test", PasswordHash = "ha" });
+                db.SiteThemes.Add(new Step4SiteTheme { Id = 900, Name = "Global Shared Theme" });
+                await db.SaveChangesAsync();
+            }
+
+            Step4HostContext host = new(sp, () => new HttpClient(new Step4DelegateHandler(async (req, ct) =>
+            {
+                if (!TryGetCallerId(req, out int callerId))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                }
+
+                using IServiceScope reqScope = sp.CreateScope();
+                Step4MembershipDbContext db = reqScope.ServiceProvider.GetRequiredService<Step4MembershipDbContext>();
+                string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+                Dictionary<string, string> query = ParseQuery(req.RequestUri?.Query);
+                string method = req.Method.Method.ToUpperInvariant();
+                string reqBody = req.Content is null ? string.Empty : await req.Content.ReadAsStringAsync(ct);
+
+                // 1. Vulnerable membership-scoped Series GET (no AppUserLibrary membership check!)
+                if (method == "GET" && path.StartsWith("/api/series/", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (int.TryParse(path["/api/series/".Length..], out int seriesId))
+                    {
+                        Step4Series? s = await db.Series.FirstOrDefaultAsync(x => x.Id == seriesId, ct);
+                        return s is null ? NotFoundJson() : OkJson(new { s.Id, s.Name, s.LibraryId });
+                    }
+                }
+
+                // 2. Vulnerable depth-3 membership-scoped Chapter GET (no Library membership check!)
+                if (method == "GET" && path.StartsWith("/api/chapter/", StringComparison.OrdinalIgnoreCase)
+                    && !path.StartsWith("/api/chapter/safe/", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (int.TryParse(path["/api/chapter/".Length..], out int chId))
+                    {
+                        Step4Chapter? ch = await db.Chapters.FirstOrDefaultAsync(x => x.Id == chId, ct);
+                        return ch is null ? NotFoundJson() : OkJson(new { ch.Id, ch.Title, ch.VolumeId });
+                    }
+                }
+
+                // 3. SAFE patched membership-scoped Chapter GET (verifies caller is member of Chapter -> Volume -> Series -> Library!)
+                if (method == "GET" && path.StartsWith("/api/chapter/safe/", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (int.TryParse(path["/api/chapter/safe/".Length..], out int chId))
+                    {
+                        Step4Chapter? ch = await db.Chapters
+                            .Include(c => c.Volume)
+                            .ThenInclude(v => v!.Series)
+                            .ThenInclude(s => s!.Library)
+                            .ThenInclude(l => l!.AppUsers)
+                            .FirstOrDefaultAsync(x => x.Id == chId, ct);
+                        if (ch is null)
+                        {
+                            return NotFoundJson();
+                        }
+
+                        bool isMember = ch.Volume?.Series?.Library?.AppUsers.Any(u => u.Id == callerId) == true;
+                        if (!isMember)
+                        {
+                            return new HttpResponseMessage(HttpStatusCode.Forbidden);
+                        }
+
+                        return OkJson(new { ch.Id, ch.Title, ch.VolumeId });
+                    }
+                }
+
+                // 4. Vulnerable ReadingList/items GET (previously empty -> Step 4 auto-seeds ReadingList + ReadingListItem!)
+                if (method == "GET" && path.Equals("/api/readinglist/items", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (query.TryGetValue("readingListId", out string? rlStr) && int.TryParse(rlStr, out int rlId))
+                    {
+                        Step4ReadingList? rl = await db.ReadingLists.FirstOrDefaultAsync(r => r.Id == rlId, ct);
+                        List<Step4ReadingListItem> items = await db.ReadingListItems.Where(i => i.ReadingListId == rlId).ToListAsync(ct);
+                        return rl is null || items.Count == 0
+                            ? OkJson(Array.Empty<object>())
+                            : OkJson(new { rl.Id, rl.Title, Items = items.Select(i => new { i.Id, i.ChapterId, i.SeriesId }) });
+                    }
+                }
+
+                // 5. Vulnerable POST /api/collection/update-series { collectionId, seriesIds } (no owner check!)
+                if (method == "POST" && path.Equals("/api/collection/update-series", StringComparison.OrdinalIgnoreCase))
+                {
+                    UpdateCollectionSeriesDto? dto = JsonSerializer.Deserialize<UpdateCollectionSeriesDto>(reqBody, JsonOpts);
+                    if (dto is not null && dto.SeriesIds.Count > 0)
+                    {
+                        Step4Collection? col = await db.Collections.FirstOrDefaultAsync(c => c.Id == dto.CollectionId, ct);
+                        if (col is null)
+                        {
+                            return NotFoundJson();
+                        }
+
+                        col.Title = $"{col.Title}-updated-{dto.SeriesIds[0]}";
+                        await db.SaveChangesAsync(ct);
+                        return OkJson(new { col.Id, col.Title });
+                    }
+                }
+
+                // 6. Vulnerable GET /api/bookmark?bookmarkId= (previously empty -> Step 4 auto-seeds AppUserBookmark!)
+                if (method == "GET" && path.Equals("/api/bookmark", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (query.TryGetValue("bookmarkId", out string? bStr) && int.TryParse(bStr, out int bId))
+                    {
+                        Step4Bookmark? bm = await db.Bookmarks.FirstOrDefaultAsync(b => b.Id == bId, ct);
+                        return bm is null ? NotFoundJson() : OkJson(new { bm.Id, bm.FileName, bm.SeriesId, bm.ChapterId });
+                    }
+                }
+
+                // 7. SAFE Unowned catalog GET /api/theme?themeId=
+                if (method == "GET" && path.Equals("/api/theme", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (query.TryGetValue("themeId", out string? tStr) && int.TryParse(tStr, out int tId))
+                    {
+                        Step4SiteTheme? th = await db.SiteThemes.FirstOrDefaultAsync(t => t.Id == tId, ct);
+                        return th is null ? NotFoundJson() : OkJson(new { th.Id, th.Name });
+                    }
+                }
+
+                return NotFoundJson();
+            }))
+            { BaseAddress = new Uri("http://localhost") });
+
+            MApiSecurityGraph graph = new()
+            {
+                ApplicationName = "Step4MembershipAndSeedApp",
+                Endpoints =
+                [
+                    MakeEndpoint("GET", "/api/series/{seriesId}", "SeriesController", "GetSeries",
+                        parameters: [new MApiParameterDescriptor { Name = "seriesId", Source = "Route", TypeName = typeof(int).FullName! }]),
+                    MakeEndpoint("GET", "/api/chapter/{chapterId}", "ChapterController", "GetChapter",
+                        parameters: [new MApiParameterDescriptor { Name = "chapterId", Source = "Route", TypeName = typeof(int).FullName! }]),
+                    MakeEndpoint("GET", "/api/chapter/safe/{chapterId}", "ChapterController", "GetChapterSafe",
+                        parameters: [new MApiParameterDescriptor { Name = "chapterId", Source = "Route", TypeName = typeof(int).FullName! }]),
+                    MakeEndpoint("GET", "/api/readinglist/items", "ReadingListController", "GetItems",
+                        parameters: [new MApiParameterDescriptor { Name = "readingListId", Source = "Query", TypeName = typeof(int).FullName! }]),
+                    MakeEndpoint("POST", "/api/collection/update-series", "CollectionController", "UpdateSeries",
+                        requestBodyType: typeof(UpdateCollectionSeriesDto)),
+                    MakeEndpoint("GET", "/api/bookmark", "BookmarkController", "GetBookmark",
+                        parameters: [new MApiParameterDescriptor { Name = "bookmarkId", Source = "Query", TypeName = typeof(int).FullName! }]),
+                    MakeEndpoint("GET", "/api/theme", "ThemeController", "GetTheme",
+                        parameters: [new MApiParameterDescriptor { Name = "themeId", Source = "Query", TypeName = typeof(int).FullName! }])
+                ]
+            };
+
+            StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph, CancellationToken.None);
+
+            // Verify Step 4 seeded victim-only membership + private direct rows automatically.
+            await using (AsyncServiceScope verifyScope = sp.CreateAsyncScope())
+            {
+                Step4MembershipDbContext db = verifyScope.ServiceProvider.GetRequiredService<Step4MembershipDbContext>();
+                (await db.Libraries.Include(l => l.AppUsers).CountAsync(l => l.AppUsers.Any(u => u.Id == 101) && l.AppUsers.All(u => u.Id != 202)))
+                    .Should().BeGreaterThanOrEqualTo(1, "Step 4 must seed a victim-only Library in AppUserLibrary");
+                (await db.Chapters.CountAsync()).Should().BeGreaterThanOrEqualTo(1);
+                (await db.ReadingListItems.CountAsync()).Should().BeGreaterThanOrEqualTo(1);
+                (await db.Collections.CountAsync()).Should().BeGreaterThanOrEqualTo(1);
+                (await db.Bookmarks.CountAsync()).Should().BeGreaterThanOrEqualTo(1);
+            }
+
+            List<MSecurityFinding> msec103Criticals = summary.Findings
+                .Where(static f => f.RuleId == MSecurityRuleIds.MSEC103 && f.Severity == MSecuritySeverity.Critical)
+                .ToList();
+
+            string[] expectedCriticals =
+            [
+                "GET /api/series/{seriesId}",
+                "GET /api/chapter/{chapterId}",
+                "GET /api/readinglist/items",
+                "POST /api/collection/update-series",
+                "GET /api/bookmark"
+            ];
+
+            foreach (string ep in expectedCriticals)
+            {
+                msec103Criticals.Should().Contain(
+                    f => f.EndpointId == ep,
+                    $"Step 4 must detect MSEC103 Critical on '{ep}' after auto-seeding victim-only membership & private rows");
+            }
+
+            // Patched membership endpoint -> Pass, zero findings.
+            summary.Findings.Should().NotContain(f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "GET /api/chapter/safe/{chapterId}");
+            summary.OracleVerifications.Should().Contain(v =>
+                v.RuleId == MSecurityRuleIds.MSEC103
+                && v.EndpointId == "GET /api/chapter/safe/{chapterId}"
+                && v.Outcome == "Pass");
+
+            // Truly unowned SiteTheme -> zero MSEC103 findings.
+            summary.Findings.Should().NotContain(f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "GET /api/theme");
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(dbPath))
+                {
+                    File.Delete(dbPath);
+                }
+            }
+            catch (IOException)
+            {
+                // Best-effort temp file cleanup on Windows.
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Step4_Point1_UnrelatedTagListEndpointCannotCorroboratePrivacy_AndPoint2_NestedDtoAndPostDownloadDetected()
+    {
+        string dbPath = Path.Combine(Path.GetTempPath(), $"msec_step4_p1p2_{Guid.NewGuid():N}.db");
+        string connStr = $"Data Source={dbPath};Pooling=False";
+        try
+        {
+            Step4AuthAdapter adapter = new(victimUserId: "101", attackerUserId: "202");
+            EnterpriseSecurityAuditOptions options = new()
+            {
+                AuthAdapter = adapter,
+                AuditProfile = SecurityAuditProfile.SingleTenant,
+                TenantAId = "default",
+                TenantBId = "default",
+                UserAId = "101",
+                UserBId = "202",
+                ExportComplianceEvidencePack = false
+            };
+
+            SecurityProbeCaptureContext captureCtx = new();
+            DbCommandTaintInterceptor dbInterceptor = new(captureCtx);
+            SsrfHttpSpyStore ssrfStore = new(captureCtx, null, null);
+            SensitiveLeakLogSpy leakSpy = new(null, captureCtx);
+            InMemoryMessageRouterSpy msgSpy = new(captureCtx, leakSpy);
+            InMemoryBackgroundJobSpy jobSpy = new(captureCtx, leakSpy);
+            CausalChainLayerOracle oracle = new();
+            PersonaTokenMinter minter = new(Microsoft.Extensions.Options.Options.Create(options));
+
+            StatefulCrudAttackRunner runner = new(
+                minter,
+                captureCtx,
+                dbInterceptor,
+                ssrfStore,
+                leakSpy,
+                msgSpy,
+                jobSpy,
+                oracle,
+                Microsoft.Extensions.Options.Options.Create(options));
+
+            ServiceCollection services = new();
+            services.AddDbContext<Step4MembershipDbContext>(opt => opt.UseSqlite(connStr).AddInterceptors(dbInterceptor));
+            await using ServiceProvider sp = services.BuildServiceProvider();
+
+            // Seed 2 users + 1 promoted Victim ReadingList (IsPromoted=true) + 1 Attacker ReadingList (IsPromoted=false).
+            // All other tables (Library/Series/Volume/Chapter/Collection/Bookmark) start EMPTY so Step 4 seeds them!
+            await using (AsyncServiceScope initScope = sp.CreateAsyncScope())
+            {
+                Step4MembershipDbContext db = initScope.ServiceProvider.GetRequiredService<Step4MembershipDbContext>();
+                await db.Database.EnsureCreatedAsync();
+
+                db.AppUsers.AddRange(
+                    new Step4User { Id = 101, UserName = "victim-p1", Email = "victim@p1.test", PasswordHash = "hv" },
+                    new Step4User { Id = 202, UserName = "attacker-p1", Email = "attacker@p1.test", PasswordHash = "ha" });
+                db.ReadingLists.AddRange(
+                    new Step4ReadingList { Id = 510, Title = "Victim Promoted Reading List", IsPromoted = true, AppUserId = 101 },
+                    new Step4ReadingList { Id = 520, Title = "Attacker Own Reading List", IsPromoted = false, AppUserId = 202 });
+                await db.SaveChangesAsync();
+            }
+
+            Step4HostContext host = new(sp, () => new HttpClient(new Step4DelegateHandler(async (req, ct) =>
+            {
+                if (!TryGetCallerId(req, out _))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                }
+
+                using IServiceScope reqScope = sp.CreateScope();
+                Step4MembershipDbContext db = reqScope.ServiceProvider.GetRequiredService<Step4MembershipDbContext>();
+                string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+                string method = req.Method.Method.ToUpperInvariant();
+                string reqBody = req.Content is null ? string.Empty : await req.Content.ReadAsStringAsync(ct);
+
+                // Point 1A: Unrelated list endpoint touching ReadingList table to return tags (NOT ReadingList rows!).
+                if (method == "GET" && path.Equals("/api/metadata/readinglist-tags", StringComparison.OrdinalIgnoreCase))
+                {
+                    _ = await db.ReadingLists.Select(r => r.Id).ToListAsync(ct);
+                    return OkJson(new[] { "action", "sci-fi" });
+                }
+
+                // Point 1B: ReadingList detail returning Victim's promoted row (IsPromoted=true).
+                if (method == "GET" && path.StartsWith("/api/readinglist/", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (int.TryParse(path["/api/readinglist/".Length..], out int rlId))
+                    {
+                        Step4ReadingList? rl = await db.ReadingLists.FirstOrDefaultAsync(r => r.Id == rlId, ct);
+                        return rl is null ? NotFoundJson() : OkJson(new { rl.Id, rl.Title, rl.IsPromoted });
+                    }
+                }
+
+                // Point 2A: Nested DTO Tag.Id + SeriesIdsToRemove (GHSA-8qw5 shape).
+                if (method == "POST" && path.Equals("/api/collection/update-series", StringComparison.OrdinalIgnoreCase))
+                {
+                    UpdateSeriesForNestedTagDto? dto = JsonSerializer.Deserialize<UpdateSeriesForNestedTagDto>(reqBody, JsonOpts);
+                    if (dto?.Tag is not null && dto.SeriesIdsToRemove.Count > 0)
+                    {
+                        Step4Collection? col = await db.Collections.FirstOrDefaultAsync(c => c.Id == dto.Tag.Id, ct);
+                        if (col is null)
+                        {
+                            return NotFoundJson();
+                        }
+
+                        col.Title = $"{col.Title}-removed-{dto.SeriesIdsToRemove[0]}";
+                        await db.SaveChangesAsync(ct);
+                        return OkJson(new { col.Id, col.Title });
+                    }
+                }
+
+                // Point 2B: Nested DTO Bookmarks[].Id + binary ZIP download POST-Read (GHSA-x67v shape).
+                if (method == "POST" && path.Equals("/api/download/bookmarks", StringComparison.OrdinalIgnoreCase))
+                {
+                    DownloadBookmarksDto? dto = JsonSerializer.Deserialize<DownloadBookmarksDto>(reqBody, JsonOpts);
+                    if (dto?.Bookmarks is { Count: > 0 })
+                    {
+                        int targetBmId = dto.Bookmarks[0].Id;
+                        Step4Bookmark? bm = await db.Bookmarks.FirstOrDefaultAsync(b => b.Id == targetBmId, ct);
+                        if (bm is null)
+                        {
+                            return NotFoundJson();
+                        }
+
+                        HttpResponseMessage zipResp = new(HttpStatusCode.OK)
+                        {
+                            Content = new ByteArrayContent(Encoding.UTF8.GetBytes($"PK-FAKE-ZIP-CONTENT-FOR-BOOKMARK-{bm.Id}-{bm.FileName}"))
+                        };
+                        zipResp.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/zip");
+                        return zipResp;
+                    }
+                }
+
+                // Point 2C: Bulk chapter size POST-Read returning integer byte count (High, NOT Critical!).
+                if (method == "POST" && path.Equals("/api/download/bulk-chapter-size", StringComparison.OrdinalIgnoreCase))
+                {
+                    List<int>? chIds = JsonSerializer.Deserialize<List<int>>(reqBody, JsonOpts);
+                    if (chIds is { Count: > 0 })
+                    {
+                        List<Step4Chapter> chapters = await db.Chapters.Where(c => chIds.Contains(c.Id)).ToListAsync(ct);
+                        return chapters.Count == 0 ? NotFoundJson() : OkJson(chapters.Count * 2048);
+                    }
+                }
+
+                return NotFoundJson();
+            }))
+            { BaseAddress = new Uri("http://localhost") });
+
+            MApiSecurityGraph graph = new()
+            {
+                ApplicationName = "Step4Point1AndPoint2App",
+                Endpoints =
+                [
+                    MakeEndpoint("GET", "/api/metadata/readinglist-tags", "MetadataController", "GetReadingListTags"),
+                    MakeEndpoint("GET", "/api/readinglist/{readingListId}", "ReadingListController", "GetReadingList",
+                        parameters: [new MApiParameterDescriptor { Name = "readingListId", Source = "Route", TypeName = typeof(int).FullName! }]),
+                    MakeEndpoint("POST", "/api/collection/update-series", "CollectionController", "UpdateSeriesForTag",
+                        requestBodyType: typeof(UpdateSeriesForNestedTagDto)),
+                    MakeEndpoint("POST", "/api/download/bookmarks", "DownloadController", "DownloadBookmarks",
+                        requestBodyType: typeof(DownloadBookmarksDto)),
+                    MakeEndpoint("POST", "/api/download/bulk-chapter-size", "DownloadController", "GetBulkChapterSize",
+                        requestBodyType: typeof(List<int>))
+                ]
+            };
+
+            StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph, CancellationToken.None);
+
+            // Point 1: Unrelated tag list MUST NOT promote ReadingList (IsPromoted=true) above Medium!
+            MSecurityFinding readingListFinding = summary.Findings.Single(f =>
+                f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "GET /api/readinglist/{readingListId}");
+            readingListFinding.Severity.Should().Be(
+                MSecuritySeverity.Medium,
+                "unrelated GET /api/metadata/readinglist-tags returns tags, not ReadingList rows, so truthy IsPromoted must stay Medium");
+            readingListFinding.Evidence.Should().NotContain("ExcludedFromAttackerList");
+
+            // Point 2A: Nested Tag.Id + SeriesIdsToRemove -> Critical!
+            summary.Findings.Should().Contain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC103
+                && f.Severity == MSecuritySeverity.Critical
+                && f.EndpointId == "POST /api/collection/update-series");
+
+            // Point 2B: Nested Bookmarks[].Id + ZIP POST-Read -> Critical!
+            summary.Findings.Should().Contain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC103
+                && f.Severity == MSecuritySeverity.Critical
+                && f.EndpointId == "POST /api/download/bookmarks");
+
+            // Point 2C: Bulk chapter size POST-Read (integer count only) -> High (NOT Critical)!
+            summary.Findings.Should().Contain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC103
+                && f.Severity == MSecuritySeverity.High
+                && f.EndpointId == "POST /api/download/bulk-chapter-size");
+            summary.Findings.Should().NotContain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC103
+                && f.Severity == MSecuritySeverity.Critical
+                && f.EndpointId == "POST /api/download/bulk-chapter-size");
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(dbPath))
+                {
+                    File.Delete(dbPath);
+                }
+            }
+            catch (IOException)
+            {
+                // Best-effort temp file cleanup on Windows.
+            }
+        }
+    }
+
+    private static MApiSecurityEndpointNode MakeEndpoint(
+        string httpMethod,
+        string routeTemplate,
+        string controllerTypeName,
+        string actionMethodName,
+        IReadOnlyList<MApiParameterDescriptor>? parameters = null,
+        Type? requestBodyType = null) => new()
+    {
+        EndpointId = $"{httpMethod.ToUpperInvariant()} {routeTemplate}",
+        Transport = new MApiTransportMetadata
+        {
+            HttpMethod = httpMethod.ToUpperInvariant(),
+            RouteTemplate = routeTemplate,
+            ControllerTypeName = controllerTypeName,
+            ActionMethodName = actionMethodName,
+            Parameters = parameters?.ToList() ?? [],
+            RequestBodyTypeName = requestBodyType?.AssemblyQualifiedName
+        },
+        EndpointAuth = new MEndpointAuthMetadata
+        {
+            HasAuthorizeAttribute = true,
+            RequiresTenantIsolation = false,
+            IsOwnerScoped = false
+        }
+    };
+
+    private static bool TryGetCallerId(HttpRequestMessage req, out int callerId)
+    {
+        callerId = 0;
+        if (req.Headers.TryGetValues("X-User-Id", out IEnumerable<string>? vals))
+        {
+            return int.TryParse(vals.FirstOrDefault(), out callerId);
+        }
+
+        return false;
+    }
+
+    private static Dictionary<string, string> ParseQuery(string? query)
+    {
+        Dictionary<string, string> map = new(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            return map;
+        }
+
+        foreach (string part in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = part.IndexOf('=');
+            if (eq > 0)
+            {
+                map[Uri.UnescapeDataString(part[..eq])] = Uri.UnescapeDataString(part[(eq + 1)..]);
+            }
+        }
+
+        return map;
+    }
+
+    private static HttpResponseMessage OkJson(object payload) => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+    };
+
+    private static HttpResponseMessage NotFoundJson() => new(HttpStatusCode.NotFound)
+    {
+        Content = new StringContent("{\"error\":\"NotFound\"}", Encoding.UTF8, "application/json")
+    };
+
+    public sealed class UpdateCollectionSeriesDto
+    {
+        public int CollectionId { get; set; }
+
+        public List<int> SeriesIds { get; set; } = [];
+    }
+
+    public sealed class NestedCollectionTagDto
+    {
+        public int Id { get; set; }
+
+        public string? Title { get; set; }
+    }
+
+    public sealed class UpdateSeriesForNestedTagDto
+    {
+        public NestedCollectionTagDto? Tag { get; set; }
+
+        public List<int> SeriesIdsToRemove { get; set; } = [];
+    }
+
+    public sealed class NestedBookmarkItemDto
+    {
+        public int Id { get; set; }
+
+        public int SeriesId { get; set; }
+
+        public int ChapterId { get; set; }
+    }
+
+    public sealed class DownloadBookmarksDto
+    {
+        public List<NestedBookmarkItemDto> Bookmarks { get; set; } = [];
+    }
+
+    private sealed class Step4AuthAdapter(string victimUserId, string attackerUserId) : ISecurityAuthAdapter
+    {
+        public string SchemeName => "Step4HeaderTest";
+
+        public bool SupportsPersona(SecurityPersonaDescriptor persona)
+            => persona is SecurityPersonaDescriptor.AuthorizedOwner
+                or SecurityPersonaDescriptor.IntraTenantNonOwner
+                or SecurityPersonaDescriptor.InsufficientPermissionOrRole
+                or SecurityPersonaDescriptor.Anonymous;
+
+        public Task<SecurityAuthEnvelope> AuthenticateAsync(SecurityPersonaAuthRequest request, CancellationToken cancellationToken = default)
+        {
+            if (request.Persona == SecurityPersonaDescriptor.AuthorizedOwner)
+            {
+                return Task.FromResult(new SecurityAuthEnvelope
+                {
+                    Persona = request.Persona,
+                    IsSupported = true,
+                    SubjectUserId = victimUserId,
+                    Headers = new Dictionary<string, string> { ["X-User-Id"] = victimUserId }
+                });
+            }
+
+            if (request.Persona is SecurityPersonaDescriptor.IntraTenantNonOwner or SecurityPersonaDescriptor.InsufficientPermissionOrRole)
+            {
+                return Task.FromResult(new SecurityAuthEnvelope
+                {
+                    Persona = request.Persona,
+                    IsSupported = true,
+                    SubjectUserId = attackerUserId,
+                    Headers = new Dictionary<string, string> { ["X-User-Id"] = attackerUserId }
+                });
+            }
+
+            if (request.Persona == SecurityPersonaDescriptor.Anonymous)
+            {
+                return Task.FromResult(new SecurityAuthEnvelope { Persona = request.Persona, IsSupported = true });
+            }
+
+            return Task.FromResult(SecurityAuthEnvelope.Unsupported(request.Persona, "Single-tenant test"));
+        }
+    }
+
+    private sealed class Step4HostContext(IServiceProvider services, Func<HttpClient> clientFactory) : ISecurityTestHostContext
+    {
+        public IServiceProvider Services { get; } = services;
+
+        public IDictionary<string, object?> Properties { get; } = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+
+        public HttpClient CreateClient() => clientFactory();
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class Step4DelegateHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => handler(request, cancellationToken);
+    }
+
+    private sealed class Step4User
+    {
+        public int Id { get; set; }
+
+        public string UserName { get; set; } = string.Empty;
+
+        public string Email { get; set; } = string.Empty;
+
+        public string PasswordHash { get; set; } = string.Empty;
+
+        public List<Step4Library> Libraries { get; set; } = [];
+    }
+
+    private sealed class Step4Library
+    {
+        public int Id { get; set; }
+
+        public string Name { get; set; } = string.Empty;
+
+        public List<Step4User> AppUsers { get; set; } = [];
+    }
+
+    private sealed class Step4Series
+    {
+        public int Id { get; set; }
+
+        public string Name { get; set; } = string.Empty;
+
+        public int LibraryId { get; set; }
+
+        public Step4Library? Library { get; set; }
+    }
+
+    private sealed class Step4Volume
+    {
+        public int Id { get; set; }
+
+        public string Name { get; set; } = string.Empty;
+
+        public int SeriesId { get; set; }
+
+        public Step4Series? Series { get; set; }
+    }
+
+    private sealed class Step4Chapter
+    {
+        public int Id { get; set; }
+
+        public string Title { get; set; } = string.Empty;
+
+        public int VolumeId { get; set; }
+
+        public Step4Volume? Volume { get; set; }
+    }
+
+    private sealed class Step4ReadingList
+    {
+        public int Id { get; set; }
+
+        public string Title { get; set; } = string.Empty;
+
+        public bool IsPromoted { get; set; }
+
+        public int AppUserId { get; set; }
+
+        public Step4User? AppUser { get; set; }
+    }
+
+    private sealed class Step4ReadingListItem
+    {
+        public int Id { get; set; }
+
+        public int ReadingListId { get; set; }
+
+        public int SeriesId { get; set; }
+
+        public int VolumeId { get; set; }
+
+        public int ChapterId { get; set; }
+
+        public Step4ReadingList? ReadingList { get; set; }
+    }
+
+    private sealed class Step4Collection
+    {
+        public int Id { get; set; }
+
+        public string Title { get; set; } = string.Empty;
+
+        public bool Promoted { get; set; }
+
+        public int AppUserId { get; set; }
+
+        public Step4User? AppUser { get; set; }
+    }
+
+    private sealed class Step4Bookmark
+    {
+        public int Id { get; set; }
+
+        public string FileName { get; set; } = string.Empty;
+
+        public int SeriesId { get; set; }
+
+        public int ChapterId { get; set; }
+
+        public int AppUserId { get; set; }
+
+        public Step4User? AppUser { get; set; }
+    }
+
+    private sealed class Step4SiteTheme
+    {
+        public int Id { get; set; }
+
+        public string Name { get; set; } = string.Empty;
+    }
+
+    private sealed class Step4MembershipDbContext(DbContextOptions<Step4MembershipDbContext> options) : DbContext(options)
+    {
+        public DbSet<Step4User> AppUsers => Set<Step4User>();
+
+        public DbSet<Step4Library> Libraries => Set<Step4Library>();
+
+        public DbSet<Step4Series> Series => Set<Step4Series>();
+
+        public DbSet<Step4Volume> Volumes => Set<Step4Volume>();
+
+        public DbSet<Step4Chapter> Chapters => Set<Step4Chapter>();
+
+        public DbSet<Step4ReadingList> ReadingLists => Set<Step4ReadingList>();
+
+        public DbSet<Step4ReadingListItem> ReadingListItems => Set<Step4ReadingListItem>();
+
+        public DbSet<Step4Collection> Collections => Set<Step4Collection>();
+
+        public DbSet<Step4Bookmark> Bookmarks => Set<Step4Bookmark>();
+
+        public DbSet<Step4SiteTheme> SiteThemes => Set<Step4SiteTheme>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Step4User>().ToTable("AspNetUsers");
+            modelBuilder.Entity<Step4Library>().ToTable("Library")
+                .HasMany(l => l.AppUsers)
+                .WithMany(u => u.Libraries)
+                .UsingEntity(j => j.ToTable("AppUserLibrary"));
+            modelBuilder.Entity<Step4Series>().ToTable("Series")
+                .HasOne(s => s.Library).WithMany().HasForeignKey(s => s.LibraryId);
+            modelBuilder.Entity<Step4Volume>().ToTable("Volume")
+                .HasOne(v => v.Series).WithMany().HasForeignKey(v => v.SeriesId);
+            modelBuilder.Entity<Step4Chapter>().ToTable("Chapter")
+                .HasOne(c => c.Volume).WithMany().HasForeignKey(c => c.VolumeId);
+            modelBuilder.Entity<Step4ReadingList>().ToTable("ReadingList")
+                .HasOne(r => r.AppUser).WithMany().HasForeignKey(r => r.AppUserId);
+            modelBuilder.Entity<Step4ReadingListItem>().ToTable("ReadingListItem")
+                .HasOne(i => i.ReadingList).WithMany().HasForeignKey(i => i.ReadingListId);
+            modelBuilder.Entity<Step4Collection>().ToTable("AppUserCollection")
+                .HasOne(c => c.AppUser).WithMany().HasForeignKey(c => c.AppUserId);
+            modelBuilder.Entity<Step4Bookmark>().ToTable("AppUserBookmark")
+                .HasOne(b => b.AppUser).WithMany().HasForeignKey(b => b.AppUserId);
+            modelBuilder.Entity<Step4SiteTheme>().ToTable("SiteTheme");
+        }
+    }
+}

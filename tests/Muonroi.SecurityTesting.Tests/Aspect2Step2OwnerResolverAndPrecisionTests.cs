@@ -698,6 +698,49 @@ public sealed class Aspect2Step2OwnerResolverAndPrecisionTests
         }
     }
 
+    [Fact]
+    public async Task StaticMsec202ReadVerification_HarvestsCollectionIdsAndRetriesMultipleRolesAndUsers_PromotesAllFiveEndpointsToHigh()
+    {
+        // Reproduces Chatbot's exact 5 static-read endpoints when the auth adapter uses synthetic GUIDs (1111.../2222...)
+        // not present in the DB, auth/users returns 3 real users, and auth/roles returns 3 roles where only the 3rd role
+        // has assigned permissions and users.
+        MuonroiSecurityTestOptions options = new()
+        {
+            Profile = SecurityAuditProfile.SingleTenant,
+            DatabaseProvider = SecurityDatabaseProvider.SqliteInMemory,
+            AuthAdapter = new Step4SyntheticGuidAuthAdapter(),
+            EnableBehavioralAuthVerification = true,
+            EnableBoundaryValidationRunner = false,
+            EnableEnterprisePluginIfRegistered = false,
+            EnableDeepRuntimeSimulation = false
+        };
+
+        await using MuonroiSecurityWebAppFactory<Step4ChatbotFiveReadsStartup> factory = new(options);
+        SecurityAuditOrchestrator orchestrator = new();
+        MSecurityAuditReport report = await orchestrator.RunAuditAsync(factory, options);
+
+        string[] expectedHighEndpoints =
+        [
+            "GET /api/v1/auth/users",
+            "GET /api/v1/auth/users/{userId:guid}",
+            "GET /api/v1/auth/user-permissions/{userId:guid}",
+            "GET /api/v1/auth/role-permissions/{roleId:guid}",
+            "GET /api/v1/auth/role-users/{roleId:guid}",
+            "GET /api/v1/auth/roles"
+        ];
+
+        foreach (string ep in expectedHighEndpoints)
+        {
+            report.Findings.Should().Contain(
+                f => f.RuleId == MSecurityRuleIds.MSEC202
+                     && f.EndpointId == ep
+                     && f.Severity == MSecuritySeverity.High
+                     && f.Evidence != null
+                     && f.Evidence.Contains("BehavioralVerification=RuntimeProvenPrivilegeRead", StringComparison.Ordinal),
+                $"Step 4 collection-first harvesting and multi-ID probing must promote '{ep}' to High with runtime proof");
+        }
+    }
+
     private static async Task SeedStep2DbAsync(MuonroiSecurityWebAppFactory<Step2OwnerModelAppStartup> factory)
     {
         using IServiceScope scope = factory.Services.CreateScope();
@@ -934,6 +977,150 @@ public sealed class Aspect2Step2OwnerResolverAndPrecisionTests
         {
             bool isOwner = request.Persona == SecurityPersonaDescriptor.AuthorizedOwner;
             string userId = isOwner ? "1" : "2";
+            return Task.FromResult(new SecurityAuthEnvelope
+            {
+                Persona = request.Persona,
+                IsSupported = true,
+                SubjectUserId = userId,
+                Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["X-User-Id"] = userId
+                }
+            });
+        }
+    }
+
+    public sealed class Step4ChatbotFiveReadsStartup
+    {
+        private static readonly Guid RealUser1 = Guid.Parse("aaaaaaaa-0001-4001-8001-000000000001");
+        private static readonly Guid RealUser2 = Guid.Parse("aaaaaaaa-0002-4002-8002-000000000002");
+        private static readonly Guid RealUser3 = Guid.Parse("aaaaaaaa-0003-4003-8003-000000000003");
+        private static readonly Guid EmptyRole1 = Guid.Parse("bbbbbbbb-0001-4001-8001-000000000001");
+        private static readonly Guid EmptyRole2 = Guid.Parse("bbbbbbbb-0002-4002-8002-000000000002");
+        private static readonly Guid PopulatedRole3 = Guid.Parse("bbbbbbbb-0003-4003-8003-000000000003");
+
+        public void ConfigureServices(IServiceCollection services)
+        {
+            services.AddRouting();
+            services.AddAuthentication("Step2StaticReadHeader")
+                .AddScheme<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions, Step2StaticReadHeaderAuthHandler>(
+                    "Step2StaticReadHeader",
+                    _ => { });
+            services.AddAuthorization();
+        }
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseRouting();
+            app.UseAuthentication();
+            app.UseAuthorization();
+            app.UseEndpoints(endpoints =>
+            {
+                endpoints.MapGet("/api/v1/auth/users", () => Results.Ok(new
+                {
+                    isOk = true,
+                    result = new object[]
+                    {
+                        new { entityId = RealUser1, userName = "admin-real", emailAddress = "admin@real.local" },
+                        new { entityId = RealUser2, userName = "ops-real", emailAddress = "ops@real.local" },
+                        new { entityId = RealUser3, userName = "viewer-real", emailAddress = "viewer@real.local" }
+                    }
+                })).RequireAuthorization();
+
+                endpoints.MapGet("/api/v1/auth/users/{userId:guid}", (Guid userId) =>
+                {
+                    if (userId == RealUser1 || userId == RealUser2 || userId == RealUser3)
+                    {
+                        return Results.Ok(new
+                        {
+                            isOk = true,
+                            result = new { entityId = userId, userName = "admin-real", emailAddress = "admin@real.local" }
+                        });
+                    }
+
+                    return Results.Ok(new { isOk = false, errorMessages = new[] { "User not found" } });
+                }).RequireAuthorization();
+
+                endpoints.MapGet("/api/v1/auth/user-permissions/{userId:guid}", (Guid userId) =>
+                {
+                    if (userId == RealUser1 || userId == RealUser2)
+                    {
+                        return Results.Ok(new
+                        {
+                            isOk = true,
+                            result = new object[]
+                            {
+                                new { entityId = PopulatedRole3, name = "Users.Manage", userId }
+                            }
+                        });
+                    }
+
+                    return Results.Ok(new { isOk = false, errorMessages = new[] { "User not found" } });
+                }).RequireAuthorization();
+
+                endpoints.MapGet("/api/v1/auth/roles", () => Results.Ok(new
+                {
+                    isOk = true,
+                    result = new object[]
+                    {
+                        new { entityId = EmptyRole1, name = "EmptyRoleOne" },
+                        new { entityId = EmptyRole2, name = "EmptyRoleTwo" },
+                        new { entityId = PopulatedRole3, name = "SuperAdminRole" }
+                    }
+                })).RequireAuthorization();
+
+                endpoints.MapGet("/api/v1/auth/role-permissions/{roleId:guid}", (Guid roleId) =>
+                {
+                    if (roleId == PopulatedRole3)
+                    {
+                        return Results.Ok(new
+                        {
+                            isOk = true,
+                            result = new object[]
+                            {
+                                new { entityId = PopulatedRole3, permissionName = "System.Admin" }
+                            }
+                        });
+                    }
+
+                    return Results.Ok(new { isOk = true, result = Array.Empty<object>() });
+                }).RequireAuthorization();
+
+                endpoints.MapGet("/api/v1/auth/role-users/{roleId:guid}", (Guid roleId) =>
+                {
+                    if (roleId == PopulatedRole3)
+                    {
+                        return Results.Ok(new
+                        {
+                            isOk = true,
+                            result = new object[]
+                            {
+                                new { entityId = RealUser1, userName = "admin-real", emailAddress = "admin@real.local" }
+                            }
+                        });
+                    }
+
+                    return Results.Ok(new { isOk = true, result = Array.Empty<object>() });
+                }).RequireAuthorization();
+            });
+        }
+    }
+
+    private sealed class Step4SyntheticGuidAuthAdapter : ISecurityAuthAdapter
+    {
+        public string SchemeName => "Step4SyntheticGuidHeader";
+
+        public bool SupportsPersona(SecurityPersonaDescriptor persona)
+            => persona is SecurityPersonaDescriptor.AuthorizedOwner
+                or SecurityPersonaDescriptor.InsufficientPermissionOrRole;
+
+        public Task<SecurityAuthEnvelope> AuthenticateAsync(
+            SecurityPersonaAuthRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            string userId = request.Persona == SecurityPersonaDescriptor.AuthorizedOwner
+                ? "11111111-1111-1111-1111-111111111111"
+                : "22222222-2222-2222-2222-222222222222";
             return Task.FromResult(new SecurityAuthEnvelope
             {
                 Persona = request.Persona,

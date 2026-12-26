@@ -181,6 +181,46 @@ public sealed record UserOwnedTargetRowSample(
     FlowEntityRowSnapshot Snapshot);
 
 /// <summary>
+/// Structural metadata for a user-resource membership join table discovered from EF Core <see cref="IModel"/>
+/// (both explicit join entities and implicit many-to-many <c>Dictionary&lt;string, object&gt;</c> join tables),
+/// linking a discovered user table to a membership root resource table (e.g. <c>AppUserLibrary</c> linking
+/// <c>AspNetUsers</c> and <c>Library</c>, or <c>ProjectMember</c> linking <c>Users</c> and <c>Projects</c>).
+/// </summary>
+public sealed record MembershipJoinInfo(
+    Type DbContextType,
+    string JoinTableName,
+    string NormalizedJoinTableName,
+    string? JoinSchemaName,
+    string UserFkColumn,
+    string ResourceFkColumn,
+    string ResourceTableName,
+    string NormalizedResourceTableName,
+    string ResourcePrimaryKeyColumn);
+
+/// <summary>
+/// Structural metadata for a mapped table whose access scope is governed by a user-resource membership join table
+/// either directly (depth 0 = membership root, e.g. <c>Library</c>) or through a descendant FK chain
+/// (depth 1..4, e.g. <c>Series -&gt; Library</c>, <c>Volume -&gt; Series -&gt; Library</c>, <c>Chapter -&gt; Volume -&gt; Series -&gt; Library</c>).
+/// </summary>
+public sealed record MembershipTableOwnershipInfo(
+    TableUserOwnershipInfo TableInfo,
+    MembershipJoinInfo MembershipJoin,
+    int DepthFromMembershipRoot,
+    IReadOnlyList<EntityOwnershipFkHop> ChainToMembershipRoot);
+
+/// <summary>
+/// A live database row belonging to a membership-scoped resource (depth 0..4) where the victim user IS a member
+/// of the root resource in <see cref="MembershipTableOwnershipInfo.MembershipJoin"/> and the attacker user is NOT.
+/// </summary>
+public sealed record MembershipTargetRowSample(
+    MembershipTableOwnershipInfo MembershipTable,
+    string PrimaryKeyColumn,
+    string PrimaryKeyValue,
+    string MembershipRootPrimaryKeyValue,
+    string VictimUserId,
+    FlowEntityRowSnapshot Snapshot);
+
+/// <summary>
 /// Authoritative, zero-hardcoded-table-name owner resolver built from EF Core <see cref="IModel"/> foreign keys
 /// (hops 0..4), pre-attack DB snapshots, and 2-pair empirical corroboration (Aspect 2 — Step 2).
 /// Shared across OSS (<see cref="FlowDataStateOracle"/>, <see cref="CrossTenantVerdictGate"/>,
@@ -231,6 +271,12 @@ public sealed class SecurityEntityOwnershipResolver
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _userTableNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _rbacTableNames = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, MembershipJoinInfo> _membershipJoinsByNormalizedJoinTable =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, MembershipTableOwnershipInfo> _membershipTablesByNormalizedName =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, MembershipTableOwnershipInfo> _membershipTablesByEntityTypeName =
+        new(StringComparer.OrdinalIgnoreCase);
 
     private SecurityEntityOwnershipResolver()
     {
@@ -1178,6 +1224,429 @@ public sealed class SecurityEntityOwnershipResolver
                 .OrderBy(static t => t.TableName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
+    }
+
+    /// <summary>
+    /// Returns all discovered user-resource membership join tables from EF Core <see cref="IModel"/>.
+    /// </summary>
+    public IReadOnlyList<MembershipJoinInfo> GetAllMembershipJoins()
+    {
+        lock (_sync)
+        {
+            return _membershipJoinsByNormalizedJoinTable.Values
+                .OrderBy(static j => j.ResourceTableName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+    }
+
+    /// <summary>
+    /// Returns all mapped EF Core tables governed by a discovered user-resource membership join table
+    /// (depth 0 = root resource, depth 1..4 = descendant tables along FK chains).
+    /// </summary>
+    public IReadOnlyList<MembershipTableOwnershipInfo> GetAllMembershipScopedTables()
+    {
+        lock (_sync)
+        {
+            return _membershipTablesByNormalizedName.Values
+                .OrderBy(static m => m.DepthFromMembershipRoot)
+                .ThenBy(static m => m.TableInfo.TableName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+    }
+
+    /// <summary>
+    /// Looks up membership-scoped ownership metadata for <paramref name="tableOrEntityName"/>.
+    /// </summary>
+    public MembershipTableOwnershipInfo? GetMembershipTableInfo(string? tableOrEntityName)
+    {
+        if (string.IsNullOrWhiteSpace(tableOrEntityName))
+        {
+            return null;
+        }
+
+        string norm = NormalizeIdentifier(tableOrEntityName);
+        lock (_sync)
+        {
+            if (_membershipTablesByNormalizedName.TryGetValue(norm, out MembershipTableOwnershipInfo? byTable))
+            {
+                return byTable;
+            }
+
+            if (_membershipTablesByEntityTypeName.TryGetValue(norm, out MembershipTableOwnershipInfo? byEntity))
+            {
+                return byEntity;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Reads live database rows from membership-scoped tables (root + descendants) where the root resource is
+    /// linked in the membership join table to a victim user (<paramref name="victimIdentityTokens"/>) and NOT to
+    /// an attacker user (<paramref name="attackerIdentityTokens"/>). Suppressed from probe SQL attribution.
+    /// </summary>
+    public async Task<IReadOnlyList<MembershipTargetRowSample>> ReadVictimOnlyMembershipRowsAsync(
+        IServiceProvider? services,
+        IReadOnlySet<string> victimIdentityTokens,
+        IReadOnlySet<string> attackerIdentityTokens,
+        int maxRowsPerTable = 4,
+        CancellationToken cancellationToken = default)
+    {
+        if (services is null
+            || victimIdentityTokens is null
+            || victimIdentityTokens.Count == 0
+            || maxRowsPerTable <= 0)
+        {
+            return [];
+        }
+
+        IServiceScopeFactory? scopeFactory = services.GetService<IServiceScopeFactory>();
+        if (scopeFactory is null)
+        {
+            return [];
+        }
+
+        IReadOnlyList<MembershipTableOwnershipInfo> membershipTables = GetAllMembershipScopedTables();
+        if (membershipTables.Count == 0)
+        {
+            return [];
+        }
+
+        List<MembershipTargetRowSample> samples = [];
+        int scanLimit = Math.Max(maxRowsPerTable * 16, 64);
+
+        using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
+        foreach (IGrouping<Type, MembershipTableOwnershipInfo> ctxGroup in membershipTables.GroupBy(static m => m.TableInfo.DbContextType))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                using IServiceScope scope = scopeFactory.CreateScope();
+                if (scope.ServiceProvider.GetService(ctxGroup.Key) is not DbContext dbContext)
+                {
+                    continue;
+                }
+
+                DbConnection conn = dbContext.Database.GetDbConnection();
+                bool openedHere = conn.State != ConnectionState.Open;
+                if (openedHere)
+                {
+                    await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                try
+                {
+                    SqlDialect dialect = DetectDialect(conn);
+                    Dictionary<string, Dictionary<string, string>> victimOnlyRootsByJoin = new(StringComparer.OrdinalIgnoreCase);
+
+                    foreach (MembershipJoinInfo join in ctxGroup.Select(static m => m.MembershipJoin).DistinctBy(static j => j.NormalizedJoinTableName, StringComparer.OrdinalIgnoreCase))
+                    {
+                        Dictionary<string, string> victimRootToUser = new(StringComparer.OrdinalIgnoreCase);
+                        HashSet<string> attackerRoots = new(StringComparer.OrdinalIgnoreCase);
+
+                        try
+                        {
+                            List<Dictionary<string, object?>> joinRows = await ReadRowsLimitedAsync(
+                                    conn,
+                                    dialect,
+                                    join.JoinSchemaName,
+                                    join.JoinTableName,
+                                    maxRows: 512,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+
+                            foreach (Dictionary<string, object?> jRow in joinRows)
+                            {
+                                string? uVal = jRow.TryGetValue(join.UserFkColumn, out object? uObj) ? ConvertToKeyString(uObj) : null;
+                                string? rVal = jRow.TryGetValue(join.ResourceFkColumn, out object? rObj) ? ConvertToKeyString(rObj) : null;
+                                if (string.IsNullOrWhiteSpace(uVal) || string.IsNullOrWhiteSpace(rVal))
+                                {
+                                    continue;
+                                }
+
+                                if (attackerIdentityTokens is not null && attackerIdentityTokens.Contains(uVal))
+                                {
+                                    attackerRoots.Add(rVal);
+                                }
+                                else if (victimIdentityTokens.Contains(uVal))
+                                {
+                                    victimRootToUser.TryAdd(rVal, uVal);
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            NullLogger.Instance.LogDebug(
+                                ex,
+                                "[SecurityEntityOwnershipResolver] Could not read membership join table '{JoinTable}': {Message}",
+                                join.JoinTableName,
+                                ex.Message);
+                        }
+
+                        foreach (string atkRoot in attackerRoots)
+                        {
+                            victimRootToUser.Remove(atkRoot);
+                        }
+
+                        victimOnlyRootsByJoin[join.NormalizedJoinTableName] = victimRootToUser;
+                    }
+
+                    foreach (MembershipTableOwnershipInfo mTable in ctxGroup)
+                    {
+                        if (mTable.TableInfo.PrimaryKeyColumns.Count != 1)
+                        {
+                            continue;
+                        }
+
+                        if (!victimOnlyRootsByJoin.TryGetValue(mTable.MembershipJoin.NormalizedJoinTableName, out Dictionary<string, string>? victimOnlyRoots)
+                            || victimOnlyRoots.Count == 0)
+                        {
+                            continue;
+                        }
+
+                        string pkCol = mTable.TableInfo.PrimaryKeyColumns[0];
+                        List<Dictionary<string, object?>> rawRows;
+                        try
+                        {
+                            rawRows = await ReadRowsLimitedAsync(
+                                    conn,
+                                    dialect,
+                                    mTable.TableInfo.SchemaName,
+                                    mTable.TableInfo.TableName,
+                                    scanLimit,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            NullLogger.Instance.LogDebug(
+                                ex,
+                                "[SecurityEntityOwnershipResolver] Could not read membership-scoped table '{Table}': {Message}",
+                                mTable.TableInfo.TableName,
+                                ex.Message);
+                            continue;
+                        }
+
+                        int collectedForTable = 0;
+                        foreach (Dictionary<string, object?> rawRow in rawRows)
+                        {
+                            if (collectedForTable >= maxRowsPerTable)
+                            {
+                                break;
+                            }
+
+                            if (!rawRow.TryGetValue(pkCol, out object? pkObj))
+                            {
+                                continue;
+                            }
+
+                            string? pkVal = ConvertToKeyString(pkObj);
+                            if (string.IsNullOrWhiteSpace(pkVal))
+                            {
+                                continue;
+                            }
+
+                            string? resolvedRootPk = await ResolveMembershipRootKeyWithinOpenConnectionAsync(
+                                    conn,
+                                    dialect,
+                                    mTable,
+                                    pkVal,
+                                    rawRow,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+
+                            if (string.IsNullOrWhiteSpace(resolvedRootPk)
+                                || !victimOnlyRoots.TryGetValue(resolvedRootPk, out string? victimUid))
+                            {
+                                continue;
+                            }
+
+                            FlowEntityRowSnapshot snapshot = BuildRowSnapshot(mTable.TableInfo, pkVal, rawRow);
+                            samples.Add(new MembershipTargetRowSample(
+                                MembershipTable: mTable,
+                                PrimaryKeyColumn: pkCol,
+                                PrimaryKeyValue: pkVal,
+                                MembershipRootPrimaryKeyValue: resolvedRootPk,
+                                VictimUserId: victimUid,
+                                Snapshot: snapshot));
+                            collectedForTable++;
+                        }
+                    }
+                }
+                finally
+                {
+                    if (openedHere && conn.State == ConnectionState.Open)
+                    {
+                        await conn.CloseAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[SecurityEntityOwnershipResolver] Could not inspect victim-only membership rows for DbContext '{DbContext}': {Message}",
+                    ctxGroup.Key.Name,
+                    ex.Message);
+            }
+        }
+
+        return samples;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when EVERY probe-attributed <c>SELECT</c> touching the membership-scoped table
+    /// <paramref name="tableName"/> (at least one must exist) joins its membership join table or user table with a
+    /// top-level conjunctive (<c>AND</c>-only, zero top-level <c>OR</c>) caller identity predicate.
+    /// </summary>
+    public bool HasExclusiveCallerMembershipFilter(
+        string? tableName,
+        IReadOnlyList<SqlStatementEvidenceRecord>? sqlStatements,
+        string? callerUserId,
+        IReadOnlySet<string>? callerIdentityTokens = null)
+    {
+        if (string.IsNullOrWhiteSpace(tableName)
+            || sqlStatements is null
+            || sqlStatements.Count == 0
+            || string.IsNullOrWhiteSpace(callerUserId))
+        {
+            return false;
+        }
+
+        MembershipTableOwnershipInfo? mTable = GetMembershipTableInfo(tableName);
+        if (mTable is null)
+        {
+            return false;
+        }
+
+        HashSet<string> effectiveCallerTokens = new(StringComparer.OrdinalIgnoreCase)
+        {
+            callerUserId.Trim()
+        };
+        if (callerIdentityTokens is not null)
+        {
+            foreach (string token in callerIdentityTokens)
+            {
+                if (!string.IsNullOrWhiteSpace(token))
+                {
+                    effectiveCallerTokens.Add(token.Trim());
+                }
+            }
+        }
+
+        List<string> allowedFilterCols =
+        [
+            mTable.MembershipJoin.UserFkColumn,
+            "Id",
+            "UserName",
+            "NormalizedUserName",
+            "Email",
+            "NormalizedEmail"
+        ];
+
+        int matchingSelectCount = 0;
+        foreach (SqlStatementEvidenceRecord stmt in sqlStatements)
+        {
+            if (!stmt.IsProbeAttributed
+                || !string.Equals(stmt.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            bool referencesTable = string.Equals(NormalizeIdentifier(stmt.TableName), mTable.TableInfo.NormalizedTableName, StringComparison.OrdinalIgnoreCase)
+                || stmt.TablesReferenced.Any(t => string.Equals(NormalizeIdentifier(t), mTable.TableInfo.NormalizedTableName, StringComparison.OrdinalIgnoreCase));
+            if (!referencesTable)
+            {
+                continue;
+            }
+
+            matchingSelectCount++;
+
+            if (string.IsNullOrWhiteSpace(stmt.CommandText))
+            {
+                return false;
+            }
+
+            string? whereClause = ExtractTopLevelWhereClause(stmt.CommandText);
+            if (string.IsNullOrWhiteSpace(whereClause) || SplitTopLevelBooleanOperator(whereClause, "OR").Count > 1)
+            {
+                return false;
+            }
+
+            bool referencesJoinOrUser = stmt.TablesReferenced.Any(t =>
+                string.Equals(NormalizeIdentifier(t), mTable.MembershipJoin.NormalizedJoinTableName, StringComparison.OrdinalIgnoreCase)
+                || _userTableNames.Contains(NormalizeIdentifier(t)));
+            if (!referencesJoinOrUser)
+            {
+                return false;
+            }
+
+            bool hasCallerBoundPredicate = stmt.WherePredicates.Any(p =>
+                !p.IsEmptyOrNull
+                && !string.IsNullOrWhiteSpace(p.Value)
+                && effectiveCallerTokens.Contains(p.Value.Trim())
+                && allowedFilterCols.Any(c => string.Equals(NormalizeIdentifier(c), NormalizeIdentifier(p.ColumnName), StringComparison.OrdinalIgnoreCase)));
+            if (!hasCallerBoundPredicate)
+            {
+                return false;
+            }
+        }
+
+        return matchingSelectCount > 0;
+    }
+
+    private static async Task<string?> ResolveMembershipRootKeyWithinOpenConnectionAsync(
+        DbConnection conn,
+        SqlDialect dialect,
+        MembershipTableOwnershipInfo mTable,
+        string rowPkVal,
+        Dictionary<string, object?> rawRow,
+        CancellationToken cancellationToken)
+    {
+        if (mTable.DepthFromMembershipRoot == 0 || mTable.ChainToMembershipRoot.Count == 0)
+        {
+            return rowPkVal;
+        }
+
+        EntityOwnershipFkHop firstHop = mTable.ChainToMembershipRoot[0];
+        if (!rawRow.TryGetValue(firstHop.ForeignKeyColumn, out object? firstFkObj))
+        {
+            return null;
+        }
+
+        string? currentKey = ConvertToKeyString(firstFkObj);
+        if (string.IsNullOrWhiteSpace(currentKey))
+        {
+            return null;
+        }
+
+        for (int hopIdx = 1; hopIdx < mTable.ChainToMembershipRoot.Count; hopIdx++)
+        {
+            EntityOwnershipFkHop hop = mTable.ChainToMembershipRoot[hopIdx];
+            string? nextKey = await ReadSingleColumnValueAsync(
+                    conn,
+                    dialect,
+                    hop.SchemaName,
+                    hop.TableName,
+                    hop.ForeignKeyColumn,
+                    mTable.ChainToMembershipRoot[hopIdx - 1].PrincipalKeyColumn,
+                    currentKey,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(nextKey))
+            {
+                return null;
+            }
+
+            currentKey = nextKey;
+        }
+
+        return currentKey;
     }
 
     /// <summary>
@@ -3531,6 +4000,302 @@ public sealed class SecurityEntityOwnershipResolver
                     _rbacTableNames.Add(normalizedTable);
                 }
             }
+
+            // Aspect 2 — Step 4: Discover user-resource membership join tables (including EF Core implicit M:N
+            // Dictionary<string, object> join tables such as AppUserLibrary) and their descendant tables (depth 0..4).
+            if (userEntities.Count > 0)
+            {
+                IndexMembershipJoinsAndDescendants(dbContextType, mappedEntities, userEntities, rbacEntities);
+            }
+        }
+    }
+
+    private void IndexMembershipJoinsAndDescendants(
+        Type dbContextType,
+        List<IEntityType> mappedEntities,
+        HashSet<IEntityType> userEntities,
+        HashSet<IEntityType> rbacEntities)
+    {
+        List<(IEntityType RootEntity, MembershipJoinInfo JoinInfo)> discoveredRoots = [];
+
+        foreach (IEntityType joinEntity in mappedEntities)
+        {
+            if (userEntities.Contains(joinEntity) || rbacEntities.Contains(joinEntity))
+            {
+                continue;
+            }
+
+            string? joinTable = joinEntity.GetTableName();
+            if (string.IsNullOrWhiteSpace(joinTable))
+            {
+                continue;
+            }
+
+            string? joinSchema = joinEntity.GetSchema();
+            StoreObjectIdentifier joinStore = StoreObjectIdentifier.Table(joinTable, joinSchema);
+            List<IForeignKey> fks = joinEntity.GetForeignKeys()
+                .Where(static fk => fk.Properties.Count == 1 && fk.PrincipalKey.Properties.Count == 1)
+                .ToList();
+            if (fks.Count < 2)
+            {
+                continue;
+            }
+
+            IForeignKey? userFk = fks.FirstOrDefault(fk => userEntities.Contains(fk.PrincipalEntityType));
+            if (userFk is null)
+            {
+                continue;
+            }
+
+            // Structural membership join shape:
+            // (1) Composite 2-column PK covering (UserFk, ResourceFk) — covers ALL EF Core implicit M:N join tables
+            //     (e.g. AppUserLibrary) and explicit M:N join entities regardless of table naming; OR
+            // (2) Single-PK pure link table whose non-PK, non-FK, non-timestamp columns are empty (or solely a
+            //     Role/AccessLevel membership-role discriminator). Never misclassify domain entities with content
+            //     or metric columns (e.g. AppUserChapterRating.Score, AppUserBookmark.FileName, AppUserProgress.PagesRead).
+            IKey? joinPk = joinEntity.FindPrimaryKey();
+            HashSet<string> pkPropNames = joinPk is not null
+                ? new HashSet<string>(joinPk.Properties.Select(static p => p.Name), StringComparer.OrdinalIgnoreCase)
+                : [];
+            bool isCompositeJoinPk = joinPk is { Properties.Count: 2 }
+                && pkPropNames.Contains(userFk.Properties[0].Name);
+
+            foreach (IForeignKey resourceFk in fks)
+            {
+                if (ReferenceEquals(resourceFk, userFk))
+                {
+                    continue;
+                }
+
+                bool compositeCoversPair = isCompositeJoinPk && pkPropNames.Contains(resourceFk.Properties[0].Name);
+                if (!compositeCoversPair && !IsPureOrRoleLinkMembershipEntity(joinEntity, pkPropNames, userFk.Properties[0].Name, resourceFk.Properties[0].Name))
+                {
+                    continue;
+                }
+
+                IEntityType resourceEntity = resourceFk.PrincipalEntityType;
+                if (userEntities.Contains(resourceEntity)
+                    || rbacEntities.Contains(resourceEntity)
+                    || resourceEntity == joinEntity)
+                {
+                    continue;
+                }
+
+                string? resourceTable = resourceEntity.GetTableName();
+                if (string.IsNullOrWhiteSpace(resourceTable))
+                {
+                    continue;
+                }
+
+                string normResourceTable = NormalizeIdentifier(resourceTable);
+                if (!_tablesByNormalizedName.TryGetValue(normResourceTable, out TableUserOwnershipInfo? resourceInfo)
+                    || resourceInfo.PrimaryKeyColumns.Count != 1
+                    || resourceInfo.HasUserOwnershipPath)
+                {
+                    continue;
+                }
+
+                string userFkCol = userFk.Properties[0].GetColumnName(joinStore) ?? userFk.Properties[0].Name;
+                string resourceFkCol = resourceFk.Properties[0].GetColumnName(joinStore) ?? resourceFk.Properties[0].Name;
+                string normJoinTable = NormalizeIdentifier(joinTable);
+
+                MembershipJoinInfo joinInfo = new(
+                    DbContextType: dbContextType,
+                    JoinTableName: joinTable,
+                    NormalizedJoinTableName: normJoinTable,
+                    JoinSchemaName: joinSchema,
+                    UserFkColumn: userFkCol,
+                    ResourceFkColumn: resourceFkCol,
+                    ResourceTableName: resourceTable,
+                    NormalizedResourceTableName: normResourceTable,
+                    ResourcePrimaryKeyColumn: resourceInfo.PrimaryKeyColumns[0]);
+
+                _membershipJoinsByNormalizedJoinTable[normJoinTable] = joinInfo;
+                discoveredRoots.Add((resourceEntity, joinInfo));
+            }
+        }
+
+        if (discoveredRoots.Count == 0)
+        {
+            return;
+        }
+
+        // Build incoming-FK adjacency map: principalEntity -> list of (childEntity, fk) so we can BFS downward
+        // from each membership root (e.g. Library -> Series -> Volume -> Chapter) up to MaxOwnershipHops (4).
+        Dictionary<IEntityType, List<(IEntityType Child, IForeignKey Fk)>> incomingByPrincipal = [];
+        foreach (IEntityType entity in mappedEntities)
+        {
+            if (userEntities.Contains(entity) || rbacEntities.Contains(entity))
+            {
+                continue;
+            }
+
+            foreach (IForeignKey fk in entity.GetForeignKeys())
+            {
+                if (fk.Properties.Count != 1 || fk.PrincipalKey.Properties.Count != 1 || fk.PrincipalEntityType == entity)
+                {
+                    continue;
+                }
+
+                if (!incomingByPrincipal.TryGetValue(fk.PrincipalEntityType, out List<(IEntityType, IForeignKey)>? children))
+                {
+                    children = [];
+                    incomingByPrincipal[fk.PrincipalEntityType] = children;
+                }
+
+                children.Add((entity, fk));
+            }
+        }
+
+        foreach ((IEntityType rootEntity, MembershipJoinInfo joinInfo) in discoveredRoots)
+        {
+            if (!_tablesByNormalizedName.TryGetValue(joinInfo.NormalizedResourceTableName, out TableUserOwnershipInfo? rootInfo))
+            {
+                continue;
+            }
+
+            RegisterMembershipTableIfBetter(new MembershipTableOwnershipInfo(
+                TableInfo: rootInfo,
+                MembershipJoin: joinInfo,
+                DepthFromMembershipRoot: 0,
+                ChainToMembershipRoot: []));
+
+            HashSet<IEntityType> visited = [rootEntity];
+            Queue<(IEntityType Current, List<EntityOwnershipFkHop> ChainToRoot)> queue = new();
+            queue.Enqueue((rootEntity, []));
+
+            while (queue.Count > 0)
+            {
+                (IEntityType current, List<EntityOwnershipFkHop> chainToRoot) = queue.Dequeue();
+                if (chainToRoot.Count >= MaxOwnershipHops)
+                {
+                    continue;
+                }
+
+                if (!incomingByPrincipal.TryGetValue(current, out List<(IEntityType Child, IForeignKey Fk)>? children))
+                {
+                    continue;
+                }
+
+                foreach ((IEntityType child, IForeignKey fk) in children)
+                {
+                    if (!visited.Add(child))
+                    {
+                        continue;
+                    }
+
+                    string? childTable = child.GetTableName();
+                    if (string.IsNullOrWhiteSpace(childTable))
+                    {
+                        continue;
+                    }
+
+                    string normChildTable = NormalizeIdentifier(childTable);
+                    if (_membershipJoinsByNormalizedJoinTable.ContainsKey(normChildTable))
+                    {
+                        continue;
+                    }
+
+                    if (!_tablesByNormalizedName.TryGetValue(normChildTable, out TableUserOwnershipInfo? childInfo)
+                        || childInfo.IsUserTable
+                        || childInfo.IsRbacTable
+                        || childInfo.HasUserOwnershipPath
+                        || childInfo.PrimaryKeyColumns.Count != 1)
+                    {
+                        continue;
+                    }
+
+                    string? childSchema = child.GetSchema();
+                    StoreObjectIdentifier childStore = StoreObjectIdentifier.Table(childTable, childSchema);
+                    string fkCol = fk.Properties[0].GetColumnName(childStore) ?? fk.Properties[0].Name;
+
+                    string? principalTable = current.GetTableName();
+                    if (string.IsNullOrWhiteSpace(principalTable))
+                    {
+                        continue;
+                    }
+
+                    string? principalSchema = current.GetSchema();
+                    StoreObjectIdentifier principalStore = StoreObjectIdentifier.Table(principalTable, principalSchema);
+                    string principalPkCol = fk.PrincipalKey.Properties[0].GetColumnName(principalStore) ?? fk.PrincipalKey.Properties[0].Name;
+
+                    EntityOwnershipFkHop hop = new(
+                        childTable,
+                        childSchema,
+                        fkCol,
+                        principalTable,
+                        principalSchema,
+                        principalPkCol,
+                        childInfo.PrimaryKeyColumns);
+
+                    List<EntityOwnershipFkHop> childChain = [hop, .. chainToRoot];
+                    RegisterMembershipTableIfBetter(new MembershipTableOwnershipInfo(
+                        TableInfo: childInfo,
+                        MembershipJoin: joinInfo,
+                        DepthFromMembershipRoot: childChain.Count,
+                        ChainToMembershipRoot: childChain));
+
+                    queue.Enqueue((child, childChain));
+                }
+            }
+        }
+    }
+
+    private static bool IsPureOrRoleLinkMembershipEntity(
+        IEntityType joinEntity,
+        HashSet<string> pkPropNames,
+        string userFkPropName,
+        string resourceFkPropName)
+    {
+        int roleLikePayloadProps = 0;
+        foreach (IProperty prop in joinEntity.GetProperties())
+        {
+            if (pkPropNames.Contains(prop.Name)
+                || string.Equals(prop.Name, userFkPropName, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(prop.Name, resourceFkPropName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            Type underlying = Nullable.GetUnderlyingType(prop.ClrType) ?? prop.ClrType;
+            if (underlying == typeof(DateTime) || underlying == typeof(DateTimeOffset))
+            {
+                continue;
+            }
+
+            if (string.Equals(prop.Name, "IsDeleted", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(prop.Name, "TenantId", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (prop.Name.Contains("Role", StringComparison.OrdinalIgnoreCase)
+                || prop.Name.Contains("Access", StringComparison.OrdinalIgnoreCase)
+                || prop.Name.Contains("Permission", StringComparison.OrdinalIgnoreCase))
+            {
+                roleLikePayloadProps++;
+                if (roleLikePayloadProps <= 1)
+                {
+                    continue;
+                }
+            }
+
+            // Any other domain content/metric column (Score, Rating, FileName, PagesRead, Comment, etc.)
+            // indicates a direct user-owned entity, NOT a user-resource membership join table.
+            return false;
+        }
+
+        return true;
+    }
+
+    private void RegisterMembershipTableIfBetter(MembershipTableOwnershipInfo candidate)
+    {
+        string normTable = candidate.TableInfo.NormalizedTableName;
+        if (!_membershipTablesByNormalizedName.TryGetValue(normTable, out MembershipTableOwnershipInfo? existing)
+            || candidate.DepthFromMembershipRoot < existing.DepthFromMembershipRoot)
+        {
+            _membershipTablesByNormalizedName[normTable] = candidate;
+            _membershipTablesByEntityTypeName[NormalizeIdentifier(candidate.TableInfo.EntityClrTypeName)] = candidate;
         }
     }
 
@@ -3759,6 +4524,10 @@ public sealed class SecurityEntityOwnershipResolver
                 .ToList();
         }
 
+        using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
+        Dictionary<string, int> rbacReferenceCounts = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, int> userReferenceCounts = new(StringComparer.OrdinalIgnoreCase);
+
         foreach (IGrouping<Type, TableUserOwnershipInfo> group in targetTables.GroupBy(static t => t.DbContextType))
         {
             try
@@ -3869,6 +4638,30 @@ public sealed class SecurityEntityOwnershipResolver
                                 {
                                     rbacEntityIds.Add(preferredId);
                                 }
+
+                                // Track FK references in RBAC join tables (e.g. MRolePermissions, MUserRoles, AspNetUserRoles)
+                                // so roles/users that actually have child assignments are prioritized first when probing.
+                                foreach (KeyValuePair<string, object?> kvp in row)
+                                {
+                                    string? val = ConvertToKeyString(kvp.Value);
+                                    if (string.IsNullOrWhiteSpace(val))
+                                    {
+                                        continue;
+                                    }
+
+                                    if (kvp.Key.Contains("Role", StringComparison.OrdinalIgnoreCase)
+                                        && (kvp.Key.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                                            || kvp.Key.EndsWith("Guid", StringComparison.OrdinalIgnoreCase)))
+                                    {
+                                        rbacReferenceCounts[val] = rbacReferenceCounts.TryGetValue(val, out int c) ? c + 1 : 1;
+                                    }
+                                    else if (kvp.Key.Contains("User", StringComparison.OrdinalIgnoreCase)
+                                             && (kvp.Key.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                                                 || kvp.Key.EndsWith("Guid", StringComparison.OrdinalIgnoreCase)))
+                                    {
+                                        userReferenceCounts[val] = userReferenceCounts.TryGetValue(val, out int c) ? c + 1 : 1;
+                                    }
+                                }
                             }
                         }
                     }
@@ -3889,6 +4682,20 @@ public sealed class SecurityEntityOwnershipResolver
                     group.Key.Name,
                     ex.Message);
             }
+        }
+
+        if (rbacReferenceCounts.Count > 0 && rbacEntityIds.Count > 1)
+        {
+            rbacEntityIds = rbacEntityIds
+                .OrderByDescending(id => rbacReferenceCounts.TryGetValue(id, out int count) ? count : 0)
+                .ToList();
+        }
+
+        if (userReferenceCounts.Count > 0 && foreignUserIds.Count > 1)
+        {
+            foreignUserIds = foreignUserIds
+                .OrderByDescending(id => userReferenceCounts.TryGetValue(id, out int count) ? count : 0)
+                .ToList();
         }
 
         return (foreignUserIds, foreignUserTokens, rbacEntityIds);
