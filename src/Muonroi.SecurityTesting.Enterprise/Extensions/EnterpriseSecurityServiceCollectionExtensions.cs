@@ -69,7 +69,9 @@ public static class EnterpriseSecurityServiceCollectionExtensions
                 sp.GetService<IMLog<SecurityEnterpriseLicenseGate>>()));
         services.TryAddSingleton<ISecurityEnterpriseLicenseGate>(static sp => sp.GetRequiredService<SecurityEnterpriseLicenseGate>());
         services.TryAddSingleton<PersonaTokenMinter>();
-        services.TryAddSingleton<ISecurityAuthAdapter>(static sp => sp.GetRequiredService<PersonaTokenMinter>());
+        services.TryAddSingleton<ISecurityAuthAdapter>(static sp =>
+            sp.GetService<IOptions<EnterpriseSecurityAuditOptions>>()?.Value?.AuthAdapter
+            ?? (ISecurityAuthAdapter)sp.GetRequiredService<PersonaTokenMinter>());
 
         // 2. Ambient probe capture & SQL taint interceptor.
         // Wave 15: merge passive log/audit table patterns from Enterprise + OSS options so the

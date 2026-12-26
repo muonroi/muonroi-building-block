@@ -109,6 +109,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         }
 
         _ = SecurityEndpointTimeoutGuard.GetOrCreateRegistry(hostContext);
+        hostContext.Properties["Muonroi.SecurityTesting.AuthAdapter"] = _attackRunner.ResolveActiveAuthAdapter(hostContext);
         PublishSimulationConfigurationProperties(hostContext, cfg);
 
         StatefulCrudAttackRunSummary summary = await _attackRunner.RunAsync(

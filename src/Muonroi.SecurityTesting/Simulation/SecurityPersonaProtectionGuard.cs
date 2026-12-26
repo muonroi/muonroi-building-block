@@ -224,6 +224,9 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
 
         ILogger effectiveLogger = logger ?? NullLogger.Instance;
         ISecurityAuthAdapter? authAdapter = options.AuthAdapter
+            ?? (hostContext.Properties.TryGetValue("Muonroi.SecurityTesting.AuthAdapter", out object? propAdapter)
+                ? propAdapter as ISecurityAuthAdapter
+                : null)
             ?? hostContext.Services?.GetService<ISecurityAuthAdapter>();
 
         using HttpClient client = hostContext.CreateClient();

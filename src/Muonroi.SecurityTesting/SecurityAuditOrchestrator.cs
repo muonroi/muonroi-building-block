@@ -285,21 +285,6 @@ public sealed class SecurityAuditOrchestrator
         personaGuard.MarkGoodCheckpoint(oracleVerifications.Count, allFindings.Count);
         using HttpClient personaCanaryClient = hostContext.CreateClient();
 
-        // 3a. Aspect 2 Step 2b: Behaviorally verify static GET MSEC202 candidates with an unprivileged persona.
-        // Promote Medium -> High ONLY when runtime evidence proves foreign account/row or RBAC directory disclosure.
-        if (effectiveOptions.EnableBehavioralAuthVerification && effectiveOptions.AuthAdapter is not null)
-        {
-            await VerifyStaticPrivilegeReadFindingsBehaviorallyAsync(
-                    hostContext,
-                    personaCanaryClient,
-                    graph,
-                    effectiveOptions,
-                    allFindings,
-                    personaGuard,
-                    cancellationToken)
-                .ConfigureAwait(false);
-        }
-
         // 4. Run 1-at-a-time boundary mutation validation coverage runner
         int boundaryMutationsExecuted = 0;
         int boundaryMutationsPassedAuth = 0;
@@ -406,6 +391,23 @@ public sealed class SecurityAuditOrchestrator
                         cancellationToken)
                     .ConfigureAwait(false);
             }
+        }
+
+        // 5a. Aspect 2 Step 2c: Behaviorally verify static GET MSEC202 candidates AFTER Enterprise has run
+        // (so zero-setup PersonaTokenMinter, EnterpriseSecurityAuditOptions.AuthAdapter, and auto-seeded rows
+        // are all active). Resolves active adapter identically to other checks; never returns silently.
+        if (effectiveOptions.EnableBehavioralAuthVerification)
+        {
+            await VerifyStaticPrivilegeReadFindingsBehaviorallyAsync(
+                    hostContext,
+                    personaCanaryClient,
+                    graph,
+                    effectiveOptions,
+                    allFindings,
+                    oracleVerifications,
+                    personaGuard,
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
 
         // 6. Business-Logic Attack Scenarios (custom DSL scenarios, DI-registered scenarios, and built-in OSS packs)
@@ -622,8 +624,7 @@ public sealed class SecurityAuditOrchestrator
         int simulationUnhandled5xx = CountSimulationUnhandledServerErrors(allFindings);
         unhandledServerErrors += simulationUnhandled5xx;
 
-        ISecurityAuthAdapter? resolvedAuthAdapter = effectiveOptions.AuthAdapter
-            ?? hostContext.Services.GetService<ISecurityAuthAdapter>();
+        ISecurityAuthAdapter? resolvedAuthAdapter = ResolveActiveAuthAdapter(hostContext, effectiveOptions);
         if (resolvedAuthAdapter is not null)
         {
             foreach (SecurityPersonaDescriptor persona in Enum.GetValues<SecurityPersonaDescriptor>())
@@ -832,8 +833,7 @@ public sealed class SecurityAuditOrchestrator
                 ? typedSeeded
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        ISecurityAuthAdapter? activeAuthAdapter = effectiveOptions.AuthAdapter
-            ?? hostContext.Services.GetService<ISecurityAuthAdapter>();
+        ISecurityAuthAdapter? activeAuthAdapter = ResolveActiveAuthAdapter(hostContext, effectiveOptions);
 
         using HttpClient scenarioClient = hostContext.CreateClient();
         SecurityScenarioContext scenarioContext = new()
@@ -933,8 +933,7 @@ public sealed class SecurityAuditOrchestrator
                 ? typedSeeded
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        ISecurityAuthAdapter? activeAuthAdapter = effectiveOptions.AuthAdapter
-            ?? hostContext.Services.GetService<ISecurityAuthAdapter>();
+        ISecurityAuthAdapter? activeAuthAdapter = ResolveActiveAuthAdapter(hostContext, effectiveOptions);
 
         using HttpClient probeClient = hostContext.CreateClient();
         SecurityScenarioContext probeContext = new()
@@ -1115,8 +1114,7 @@ public sealed class SecurityAuditOrchestrator
                 ? typedSeeded
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        ISecurityAuthAdapter? activeAuthAdapter = effectiveOptions.AuthAdapter
-            ?? hostContext.Services.GetService<ISecurityAuthAdapter>();
+        ISecurityAuthAdapter? activeAuthAdapter = ResolveActiveAuthAdapter(hostContext, effectiveOptions);
 
         (string resolvedTenantAId, string resolvedUserAId, string resolvedTenantBId, string resolvedUserBId) =
             await ResolvePersonaIdentitiesFromAdapterAsync(activeAuthAdapter, hostContext, graph, cancellationToken).ConfigureAwait(false);
@@ -1255,8 +1253,7 @@ public sealed class SecurityAuditOrchestrator
                 ? typedSeeded
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        ISecurityAuthAdapter? activeAuthAdapter = effectiveOptions.AuthAdapter
-            ?? hostContext.Services.GetService<ISecurityAuthAdapter>();
+        ISecurityAuthAdapter? activeAuthAdapter = ResolveActiveAuthAdapter(hostContext, effectiveOptions);
 
         (string simTenantAId, string simUserAId, string simTenantBId, string simUserBId) =
             await ResolvePersonaIdentitiesFromAdapterAsync(activeAuthAdapter, hostContext, graph, cancellationToken).ConfigureAwait(false);
@@ -2110,21 +2107,64 @@ public sealed class SecurityAuditOrchestrator
         return fetched;
     }
 
+    internal static ISecurityAuthAdapter? ResolveActiveAuthAdapter(
+        ISecurityTestHostContext hostContext,
+        MuonroiSecurityTestOptions? options)
+    {
+        if (options?.AuthAdapter is not null)
+        {
+            return options.AuthAdapter;
+        }
+
+        if (hostContext.Properties.TryGetValue("Muonroi.SecurityTesting.AuthAdapter", out object? propAdapter)
+            && propAdapter is ISecurityAuthAdapter contextAdapter)
+        {
+            return contextAdapter;
+        }
+
+        return hostContext.Services?.GetService<ISecurityAuthAdapter>();
+    }
+
+    private static void MarkStaticPrivilegeReadNotVerified(
+        MSecurityFinding finding,
+        string personaName,
+        int statusCode,
+        string reason,
+        string details,
+        List<SecurityOracleVerificationRecord> oracleVerifications,
+        bool appendNotVerifiedToMessage = true)
+    {
+        if (appendNotVerifiedToMessage
+            && !finding.Message.Contains("not verified at runtime", StringComparison.OrdinalIgnoreCase))
+        {
+            finding.Message = $"{finding.Message} (not verified at runtime: {reason})";
+        }
+
+        string tag = $"BehavioralVerification=NotVerifiedAtRuntime({reason}); {details}";
+        finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+            ? tag
+            : $"{finding.Evidence}; {tag}";
+
+        oracleVerifications.Add(new SecurityOracleVerificationRecord(
+            RuleId: MSecurityRuleIds.MSEC202,
+            Persona: personaName,
+            EndpointId: finding.EndpointId,
+            Outcome: "NotEvaluated",
+            StatusCode: statusCode,
+            Reason: reason,
+            Details: details));
+    }
+
     private async Task VerifyStaticPrivilegeReadFindingsBehaviorallyAsync(
         ISecurityTestHostContext hostContext,
         HttpClient client,
         MApiSecurityGraph graph,
         MuonroiSecurityTestOptions effectiveOptions,
         List<MSecurityFinding> allFindings,
+        List<SecurityOracleVerificationRecord> oracleVerifications,
         SecurityPersonaProtectionGuard personaGuard,
         CancellationToken cancellationToken)
     {
-        ISecurityAuthAdapter? authAdapter = effectiveOptions.AuthAdapter;
-        if (authAdapter is null)
-        {
-            return;
-        }
-
         Dictionary<string, MApiSecurityEndpointNode> endpointsById = graph.Endpoints
             .GroupBy(static e => e.EndpointId, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(static g => g.Key, static g => g.First(), StringComparer.OrdinalIgnoreCase);
@@ -2150,6 +2190,23 @@ public sealed class SecurityAuditOrchestrator
             return;
         }
 
+        ISecurityAuthAdapter? authAdapter = ResolveActiveAuthAdapter(hostContext, effectiveOptions);
+        if (authAdapter is null)
+        {
+            foreach ((MSecurityFinding finding, _) in candidates)
+            {
+                MarkStaticPrivilegeReadNotVerified(
+                    finding,
+                    personaName: nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole),
+                    statusCode: 0,
+                    reason: "NoActiveAuthAdapter",
+                    details: "No ISecurityAuthAdapter configured in options, host properties, or DI",
+                    oracleVerifications);
+            }
+
+            return;
+        }
+
         SecurityPersonaDescriptor? lowPrivPersona = null;
         if (authAdapter.SupportsPersona(SecurityPersonaDescriptor.InsufficientPermissionOrRole))
         {
@@ -2162,6 +2219,17 @@ public sealed class SecurityAuditOrchestrator
 
         if (!lowPrivPersona.HasValue)
         {
+            foreach ((MSecurityFinding finding, _) in candidates)
+            {
+                MarkStaticPrivilegeReadNotVerified(
+                    finding,
+                    personaName: nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole),
+                    statusCode: 0,
+                    reason: "NoUnprivilegedPersonaSupported",
+                    details: $"AuthAdapter={authAdapter.SchemeName} supports neither InsufficientPermissionOrRole nor IntraTenantNonOwner",
+                    oracleVerifications);
+            }
+
             return;
         }
 
@@ -2171,6 +2239,7 @@ public sealed class SecurityAuditOrchestrator
             _logger);
 
         SecurityAuthEnvelope? lowPrivEnvelope = null;
+        string? authFailureDetail = null;
         try
         {
             lowPrivEnvelope = await authAdapter.AuthenticateAsync(
@@ -2193,16 +2262,30 @@ public sealed class SecurityAuditOrchestrator
         }
         catch (Exception ex)
         {
+            authFailureDetail = $"{ex.GetType().Name}: {ex.Message}";
             _logger.LogDebug(
                 ex,
                 "[SecurityAuditOrchestrator] Could not authenticate {Persona} for static GET MSEC202 verification: {Message}",
                 lowPrivPersona.Value,
                 ex.Message);
-            return;
         }
 
         if (lowPrivEnvelope is null || !lowPrivEnvelope.IsSupported)
         {
+            string reasonDetail = authFailureDetail
+                ?? lowPrivEnvelope?.UnsupportedReason
+                ?? "AuthenticateAsync returned null or unsupported envelope";
+            foreach ((MSecurityFinding finding, _) in candidates)
+            {
+                MarkStaticPrivilegeReadNotVerified(
+                    finding,
+                    personaName: lowPrivPersona.Value.ToString(),
+                    statusCode: 0,
+                    reason: "UnprivilegedPersonaAuthFailed",
+                    details: $"AuthAdapter={authAdapter.SchemeName}; Error={reasonDetail}",
+                    oracleVerifications);
+            }
+
             return;
         }
 
@@ -2215,6 +2298,10 @@ public sealed class SecurityAuditOrchestrator
         (List<string> foreignUserIds, HashSet<string> foreignUserTokens, List<string> rbacEntityIds) = await ownershipResolver
             .ReadForeignUserAndRbacSamplesAsync(hostContext.Services, callerTokens, cancellationToken)
             .ConfigureAwait(false);
+
+        HashSet<string> rbacGuidTokens = new(
+            rbacEntityIds.Where(static id => Guid.TryParse(id, out _)),
+            StringComparer.OrdinalIgnoreCase);
 
         // Also include owner persona tokens (if supported) as known foreign user tokens when distinct from caller.
         if (authAdapter.SupportsPersona(SecurityPersonaDescriptor.AuthorizedOwner))
@@ -2274,6 +2361,13 @@ public sealed class SecurityAuditOrchestrator
             cancellationToken.ThrowIfCancellationRequested();
             if (SecurityEndpointTimeoutGuard.IsTimedOut(hostContext, endpoint.EndpointId))
             {
+                MarkStaticPrivilegeReadNotVerified(
+                    finding,
+                    personaName: lowPrivPersona.Value.ToString(),
+                    statusCode: StatusCodes.Status408RequestTimeout,
+                    reason: SecurityEndpointTimeoutGuard.RequestTimedOutReason,
+                    details: $"Endpoint previously timed out; AuthAdapter={authAdapter.SchemeName}",
+                    oracleVerifications);
                 continue;
             }
 
@@ -2304,6 +2398,13 @@ public sealed class SecurityAuditOrchestrator
 
                 if (timedOut || response is null)
                 {
+                    MarkStaticPrivilegeReadNotVerified(
+                        finding,
+                        personaName: lowPrivPersona.Value.ToString(),
+                        statusCode: StatusCodes.Status408RequestTimeout,
+                        reason: SecurityEndpointTimeoutGuard.RequestTimedOutReason,
+                        details: $"ProbeUrl={probeUrl}; AuthAdapter={authAdapter.SchemeName}",
+                        oracleVerifications);
                     continue;
                 }
 
@@ -2315,19 +2416,42 @@ public sealed class SecurityAuditOrchestrator
                         finding.Severity = MSecuritySeverity.Info;
                         finding.IsBehavioralVerified = true;
                         finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
-                            ? $"BehavioralVerification=EnforcedAuthAtRuntime(HTTP {statusCode}); Persona={lowPrivPersona.Value}; ProbeUrl={probeUrl}"
-                            : $"{finding.Evidence}; BehavioralVerification=EnforcedAuthAtRuntime(HTTP {statusCode}); Persona={lowPrivPersona.Value}; ProbeUrl={probeUrl}";
+                            ? $"BehavioralVerification=EnforcedAuthAtRuntime(HTTP {statusCode}); Persona={lowPrivPersona.Value}; AuthAdapter={authAdapter.SchemeName}; ProbeUrl={probeUrl}"
+                            : $"{finding.Evidence}; BehavioralVerification=EnforcedAuthAtRuntime(HTTP {statusCode}); Persona={lowPrivPersona.Value}; AuthAdapter={authAdapter.SchemeName}; ProbeUrl={probeUrl}";
+                        oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC202,
+                            Persona: lowPrivPersona.Value.ToString(),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "Pass",
+                            StatusCode: statusCode,
+                            Reason: "EnforcedAuthAtRuntime",
+                            Details: $"ProbeUrl={probeUrl}; AuthAdapter={authAdapter.SchemeName}"));
                         continue;
                     }
 
                     if (statusCode is < 200 or >= 300)
                     {
+                        MarkStaticPrivilegeReadNotVerified(
+                            finding,
+                            personaName: lowPrivPersona.Value.ToString(),
+                            statusCode: statusCode,
+                            reason: $"ProbeHttp{statusCode}",
+                            details: $"ProbeUrl={probeUrl}; Status={statusCode}; AuthAdapter={authAdapter.SchemeName}",
+                            oracleVerifications);
                         continue;
                     }
 
                     string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                     if (string.IsNullOrWhiteSpace(body) || IsLogicalErrorEnvelopeJson(body))
                     {
+                        MarkStaticPrivilegeReadNotVerified(
+                            finding,
+                            personaName: lowPrivPersona.Value.ToString(),
+                            statusCode: statusCode,
+                            reason: string.IsNullOrWhiteSpace(body) ? "EmptyResponseBody" : "LogicalErrorEnvelope",
+                            details: $"ProbeUrl={probeUrl}; Status={statusCode}; AuthAdapter={authAdapter.SchemeName}",
+                            oracleVerifications,
+                            appendNotVerifiedToMessage: false);
                         continue;
                     }
 
@@ -2335,6 +2459,14 @@ public sealed class SecurityAuditOrchestrator
                     {
                         // Bare boolean (e.g., has-profile-shared -> true/false), number, string, or empty []/{}
                         // is NOT proof of foreign account/row or RBAC directory disclosure.
+                        MarkStaticPrivilegeReadNotVerified(
+                            finding,
+                            personaName: lowPrivPersona.Value.ToString(),
+                            statusCode: statusCode,
+                            reason: "PrimitiveOrEmptyResponse",
+                            details: $"ProbeUrl={probeUrl}; Status={statusCode}; AuthAdapter={authAdapter.SchemeName}",
+                            oracleVerifications,
+                            appendNotVerifiedToMessage: false);
                         continue;
                     }
 
@@ -2371,8 +2503,9 @@ public sealed class SecurityAuditOrchestrator
                     }
 
                     string? matchedForeignToken = FindForeignTokenInPayload(unwrappedText, foreignUserTokens);
+                    string? matchedRbacGuid = FindForeignTokenInPayload(unwrappedText, rbacGuidTokens);
                     bool provenForeignAccount = !string.IsNullOrWhiteSpace(matchedForeignToken);
-                    bool provenRbacDirectory = rbacTablesRead.Count > 0 && itemCount > 0;
+                    bool provenRbacDirectory = (rbacTablesRead.Count > 0 || !string.IsNullOrWhiteSpace(matchedRbacGuid)) && itemCount > 0;
                     bool provenForeignUserScopedRead = targetedForeignUserId
                         && (userTablesRead.Count > 0 || rbacTablesRead.Count > 0)
                         && itemCount > 0;
@@ -2380,9 +2513,11 @@ public sealed class SecurityAuditOrchestrator
                     if (provenForeignAccount || provenRbacDirectory || provenForeignUserScopedRead)
                     {
                         string proofReason = provenForeignAccount
-                            ? $"ForeignAccountInResponse(TokenMatch)"
+                            ? "ForeignAccountInResponse(TokenMatch)"
                             : provenRbacDirectory
-                                ? $"RbacDirectoryRead([{string.Join(",", rbacTablesRead)}],Items={itemCount})"
+                                ? rbacTablesRead.Count > 0
+                                    ? $"RbacDirectoryRead([{string.Join(",", rbacTablesRead)}],Items={itemCount})"
+                                    : $"RbacDirectoryRead(GuidMatch,Items={itemCount})"
                                 : $"ForeignUserScopedRead(Tables=[{string.Join(",", userTablesRead.Concat(rbacTablesRead))}],Items={itemCount})";
 
                         finding.Severity = MSecuritySeverity.High;
@@ -2391,8 +2526,27 @@ public sealed class SecurityAuditOrchestrator
                         finding.Message =
                             $"{endpoint.EndpointId} returned sensitive identity/RBAC data to unprivileged persona '{lowPrivPersona.Value}' ({proofReason}).";
                         finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
-                            ? $"BehavioralVerification=RuntimeProvenPrivilegeRead; Proof={proofReason}; Persona={lowPrivPersona.Value}; Status={statusCode}; ProbeUrl={probeUrl}"
-                            : $"{finding.Evidence}; BehavioralVerification=RuntimeProvenPrivilegeRead; Proof={proofReason}; Persona={lowPrivPersona.Value}; Status={statusCode}; ProbeUrl={probeUrl}";
+                            ? $"BehavioralVerification=RuntimeProvenPrivilegeRead; Proof={proofReason}; Persona={lowPrivPersona.Value}; AuthAdapter={authAdapter.SchemeName}; Status={statusCode}; ProbeUrl={probeUrl}"
+                            : $"{finding.Evidence}; BehavioralVerification=RuntimeProvenPrivilegeRead; Proof={proofReason}; Persona={lowPrivPersona.Value}; AuthAdapter={authAdapter.SchemeName}; Status={statusCode}; ProbeUrl={probeUrl}";
+                        oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC202,
+                            Persona: lowPrivPersona.Value.ToString(),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "Fail",
+                            StatusCode: statusCode,
+                            Reason: "RuntimeProvenPrivilegeRead",
+                            Details: $"Proof={proofReason}; ProbeUrl={probeUrl}; AuthAdapter={authAdapter.SchemeName}"));
+                    }
+                    else
+                    {
+                        MarkStaticPrivilegeReadNotVerified(
+                            finding,
+                            personaName: lowPrivPersona.Value.ToString(),
+                            statusCode: statusCode,
+                            reason: "NoForeignAccountOrRbacProof",
+                            details: $"ProbeUrl={probeUrl}; Status={statusCode}; ItemCount={itemCount}; AuthAdapter={authAdapter.SchemeName}",
+                            oracleVerifications,
+                            appendNotVerifiedToMessage: false);
                     }
                 }
             }
@@ -2407,6 +2561,13 @@ public sealed class SecurityAuditOrchestrator
                     "[SecurityAuditOrchestrator] Static GET MSEC202 behavioral verification failed for '{EndpointId}': {Message}",
                     endpoint.EndpointId,
                     ex.Message);
+                MarkStaticPrivilegeReadNotVerified(
+                    finding,
+                    personaName: lowPrivPersona.Value.ToString(),
+                    statusCode: 0,
+                    reason: "ProbeExecutionException",
+                    details: $"ProbeUrl={probeUrl}; Exception={ex.GetType().Name}: {ex.Message}; AuthAdapter={authAdapter.SchemeName}",
+                    oracleVerifications);
             }
         }
     }
@@ -2416,6 +2577,11 @@ public sealed class SecurityAuditOrchestrator
         if (!string.IsNullOrWhiteSpace(envelope.SubjectUserId))
         {
             tokens.Add(envelope.SubjectUserId.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(envelope.BearerToken))
+        {
+            ExtractJwtClaimsIntoTokens(envelope.BearerToken.Trim(), tokens);
         }
 
         if (envelope.Headers is not null)

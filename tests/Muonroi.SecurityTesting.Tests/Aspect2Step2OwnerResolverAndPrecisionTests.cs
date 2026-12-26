@@ -612,6 +612,92 @@ public sealed class Aspect2Step2OwnerResolverAndPrecisionTests
             "own-row reads, boolean flags, non-RBAC domain roles, 403-protected endpoints, and non-privileged register must never emit MSEC202 High");
     }
 
+    [Fact]
+    public async Task StaticMsec202ReadVerification_WithoutOptionsAuthAdapter_ResolvesDiAuthAdapter_AndRecordsNotEvaluatedWhenNoAdapterAvailable()
+    {
+        // Case A: options.AuthAdapter is null, ISecurityAuthAdapter is registered ONLY in DI (matching zero-setup / Enterprise PersonaTokenMinter).
+        MuonroiSecurityTestOptions diOnlyOptions = new()
+        {
+            Profile = SecurityAuditProfile.SingleTenant,
+            DatabaseProvider = SecurityDatabaseProvider.SqliteInMemory,
+            AuthAdapter = null,
+            EnableBehavioralAuthVerification = true,
+            EnableBoundaryValidationRunner = false,
+            EnableEnterprisePluginIfRegistered = false,
+            EnableDeepRuntimeSimulation = false
+        };
+
+        await using (MuonroiSecurityWebAppFactory<Step2StaticReadVerificationStartup> diFactory = new(
+            diOnlyOptions,
+            configureAdditionalTestServices: services =>
+            {
+                services.AddSingleton<ISecurityAuthAdapter, Step2StaticReadAuthAdapter>();
+            }))
+        {
+            using (IServiceScope seedScope = diFactory.Services.CreateScope())
+            {
+                Step2OwnerDbContext db = seedScope.ServiceProvider.GetRequiredService<Step2OwnerDbContext>();
+                await db.Database.EnsureCreatedAsync();
+                if (!await db.Users.AnyAsync())
+                {
+                    db.Users.AddRange(
+                        new Step2AppUser { Id = 1, UserName = "victim-owner", NormalizedUserName = "VICTIM-OWNER", Email = "victim@local" },
+                        new Step2AppUser { Id = 2, UserName = "lowpriv-caller", NormalizedUserName = "LOWPRIV-CALLER", Email = "caller@local" });
+                    db.Roles.Add(new Step2AppRole { Id = 10, Name = "SuperAdmin", NormalizedName = "SUPERADMIN" });
+                    await db.SaveChangesAsync();
+                }
+            }
+
+            SecurityAuditOrchestrator orchestrator = new();
+            MSecurityAuditReport diReport = await orchestrator.RunAuditAsync(diFactory, diOnlyOptions);
+
+            diReport.Findings.Should().Contain(
+                f => f.RuleId == MSecurityRuleIds.MSEC202
+                     && f.EndpointId == "GET /api/v1/auth/users"
+                     && f.Severity == MSecuritySeverity.High
+                     && f.Evidence != null
+                     && f.Evidence.Contains("BehavioralVerification=RuntimeProvenPrivilegeRead", StringComparison.Ordinal),
+                "DI-registered ISecurityAuthAdapter must be resolved even when options.AuthAdapter is null");
+
+            diReport.Findings.Should().Contain(
+                f => f.RuleId == MSecurityRuleIds.MSEC202
+                     && f.EndpointId == "GET /api/v1/auth/roles"
+                     && f.Severity == MSecuritySeverity.High,
+                "RBAC roles read must be promoted to High using DI-registered auth adapter");
+        }
+
+        // Case B: options.AuthAdapter is null AND no ISecurityAuthAdapter is registered anywhere ->
+        // must NOT return silently: records NotEvaluated (NoActiveAuthAdapter) and marks finding "not verified at runtime".
+        MuonroiSecurityTestOptions noAdapterOptions = new()
+        {
+            Profile = SecurityAuditProfile.SingleTenant,
+            DatabaseProvider = SecurityDatabaseProvider.SqliteInMemory,
+            AuthAdapter = null,
+            EnableBehavioralAuthVerification = true,
+            EnableBoundaryValidationRunner = false,
+            EnableEnterprisePluginIfRegistered = false,
+            EnableDeepRuntimeSimulation = false
+        };
+
+        await using (MuonroiSecurityWebAppFactory<Step2StaticReadVerificationStartup> noAdapterFactory = new(noAdapterOptions))
+        {
+            SecurityAuditOrchestrator orchestrator = new();
+            MSecurityAuditReport noAdapterReport = await orchestrator.RunAuditAsync(noAdapterFactory, noAdapterOptions);
+
+            MSecurityFinding unverifiedUsers = noAdapterReport.Findings.Single(
+                f => f.RuleId == MSecurityRuleIds.MSEC202 && f.EndpointId == "GET /api/v1/auth/users");
+            unverifiedUsers.Severity.Should().Be(MSecuritySeverity.Medium);
+            unverifiedUsers.Message.Should().Contain("not verified at runtime");
+            unverifiedUsers.Evidence.Should().Contain("BehavioralVerification=NotVerifiedAtRuntime(NoActiveAuthAdapter)");
+
+            noAdapterReport.OracleVerifications.Should().Contain(
+                v => v.RuleId == MSecurityRuleIds.MSEC202
+                     && v.EndpointId == "GET /api/v1/auth/users"
+                     && v.Outcome == "NotEvaluated"
+                     && v.Reason == "NoActiveAuthAdapter");
+        }
+    }
+
     private static async Task SeedStep2DbAsync(MuonroiSecurityWebAppFactory<Step2OwnerModelAppStartup> factory)
     {
         using IServiceScope scope = factory.Services.CreateScope();
