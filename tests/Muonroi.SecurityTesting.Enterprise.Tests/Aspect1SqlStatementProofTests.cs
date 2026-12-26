@@ -1805,6 +1805,230 @@ public sealed class Aspect1SqlStatementProofTests
             .Should().Be("None");
     }
 
+    [Theory]
+    [InlineData("COMMON_CODE_SAFE", false)]
+    [InlineData("COMMON_STATUS_SAFE", false)]
+    [InlineData("CALLER_NAME_SAFE", false)]
+    [InlineData("COMMON_CODE_404_SAFE", false)]
+    [InlineData("FULL_ROW_404_LEAK", true)]
+    [InlineData("AMOUNT_LEAK", true)]
+    [InlineData("DATE_LEAK", true)]
+    [InlineData("RENAMED_FIELD_LEAK", true)]
+    [InlineData("NESTED_LEAK", true)]
+    public async Task Aspect1_Defect8_SharedRowValuesRejectedByRandomIdControlAndFullOwnerRowMatch(
+        string mode,
+        bool expectHighMsec103)
+    {
+        const string victimId = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+        await using SqliteConnection conn = new("Data Source=:memory:;Pooling=False");
+        await conn.OpenAsync();
+        DbContextOptions<RichInvoiceRowDb> plain = new DbContextOptionsBuilder<RichInvoiceRowDb>().UseSqlite(conn).Options;
+        await using (RichInvoiceRowDb init = new(plain))
+        {
+            await init.Database.EnsureCreatedAsync();
+            init.Invoices.Add(new RichInvoiceRow
+            {
+                Id = Guid.Parse(victimId),
+                TenantId = "CTL",
+                Customer = "Alice Nguyen",
+                Currency = "VND",
+                Status = "Active",
+                Amount = 1250750.5m,
+                DueDate = new DateTime(2031, 4, 17)
+            });
+            await init.SaveChangesAsync();
+        }
+
+        IConfiguration cfg = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Mailer:BaseUrl"] = "http://127.0.0.1:18000" })
+            .Build();
+        (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor db, SsrfHttpSpyStore store) = CreateRunner(CreateDefaultOptions(), cfg);
+        using HttpClient mailer = new(new SsrfHttpSpyHandler(store)) { BaseAddress = new Uri("http://127.0.0.1:18000") };
+        DbContextOptions<RichInvoiceRowDb> watched = new DbContextOptionsBuilder<RichInvoiceRowDb>().UseSqlite(conn).AddInterceptors(db).Options;
+
+        await using ServiceProvider sp = new ServiceCollection()
+            .AddSingleton<ISecurityDataSeeder>(new StaticEntitySeeder("/api/v1/invoices", victimId))
+            .AddScoped(_ => new RichInvoiceRowDb(plain))
+            .BuildServiceProvider();
+
+        StubHostContext host = new(sp, () => new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            if (!req.Headers.TryGetValues("X-Dev-Tenant-Id", out IEnumerable<string>? ownVals))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            string own = ownVals.First();
+            string seg = (req.RequestUri?.AbsolutePath ?? string.Empty).Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? string.Empty;
+            Guid id = Guid.TryParse(seg, out Guid parsed) ? parsed : Guid.Empty;
+            await using RichInvoiceRowDb ctx = new(watched);
+            RichInvoiceRow? row = await ctx.Invoices.FirstOrDefaultAsync(x => x.Id == id, ct);
+            if (row is null && mode.Contains("_404_", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+
+            bool allowed = mode.EndsWith("_LEAK", StringComparison.Ordinal) || row?.TenantId == own;
+            using HttpResponseMessage m = await mailer.PostAsync("/notify/send", new StringContent("{\"x\":1}", Encoding.UTF8, "application/json"), ct);
+            _ = await m.Content.ReadAsStringAsync(ct);
+
+            string body = mode switch
+            {
+                "FULL_ROW_404_LEAK" => $"{{\"customer\":\"{row?.Customer}\",\"currency\":\"VND\"}}",
+                "COMMON_CODE_SAFE" or "COMMON_CODE_404_SAFE" => $"{{\"customer\":{(allowed ? "\"Alice Nguyen\"" : "null")},\"currency\":\"VND\"}}",
+                "COMMON_STATUS_SAFE" => $"{{\"customer\":{(allowed ? "\"Alice Nguyen\"" : "null")},\"serviceStatus\":\"Active\"}}",
+                "CALLER_NAME_SAFE" => $"{{\"customer\":{(allowed ? "\"Alice Nguyen\"" : "null")},\"requestedBy\":\"{(own == "CTL" ? "u-ctl" : "u-tctt")}\"}}",
+                "AMOUNT_LEAK" => "{\"amount\":1250750.5}",
+                "DATE_LEAK" => "{\"due\":\"2031-04-17T00:00:00\"}",
+                "RENAMED_FIELD_LEAK" => $"{{\"buyer\":\"{row?.Customer}\"}}",
+                _ => $"{{\"result\":{{\"items\":[{{\"who\":\"{row?.Customer}\"}}]}}}}"
+            };
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            };
+        }))
+        { BaseAddress = new Uri("http://localhost") });
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Aspect1Defect8SharedValuesApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/invoices/{id}",
+                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/api/v1/invoices/{id}" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                }
+            ]
+        };
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph);
+        bool high = summary.Findings.Any(f => f.RuleId == MSecurityRuleIds.MSEC103 && f.Severity >= MSecuritySeverity.High);
+        high.Should().Be(expectHighMsec103, $"mode={mode}");
+    }
+
+    [Fact]
+    public async Task Aspect1_Defect8_MutatingControlProbeThatCreatesRow_DiscardsAnswerAndUndoesCreatedRow()
+    {
+        const string victimId = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+        await using SqliteConnection conn = new("Data Source=:memory:;Pooling=False");
+        await conn.OpenAsync();
+        DbContextOptions<RichInvoiceRowDb> plain = new DbContextOptionsBuilder<RichInvoiceRowDb>().UseSqlite(conn).Options;
+        await using (RichInvoiceRowDb init = new(plain))
+        {
+            await init.Database.EnsureCreatedAsync();
+            init.Invoices.Add(new RichInvoiceRow
+            {
+                Id = Guid.Parse(victimId),
+                TenantId = "CTL",
+                Customer = "Alice Nguyen",
+                Currency = "VND",
+                Status = "Active",
+                Amount = 100m,
+                DueDate = new DateTime(2031, 4, 17)
+            });
+            await init.SaveChangesAsync();
+        }
+
+        IConfiguration cfg = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Mailer:BaseUrl"] = "http://127.0.0.1:18000" })
+            .Build();
+        (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor db, SsrfHttpSpyStore store) = CreateRunner(CreateDefaultOptions(), cfg);
+        using HttpClient mailer = new(new SsrfHttpSpyHandler(store)) { BaseAddress = new Uri("http://127.0.0.1:18000") };
+        DbContextOptions<RichInvoiceRowDb> watched = new DbContextOptionsBuilder<RichInvoiceRowDb>().UseSqlite(conn).AddInterceptors(db).Options;
+
+        await using ServiceProvider sp = new ServiceCollection()
+            .AddSingleton<ISecurityDataSeeder>(new StaticEntitySeeder("/api/v1/invoices", victimId))
+            .AddScoped(_ => new RichInvoiceRowDb(plain))
+            .BuildServiceProvider();
+
+        StubHostContext host = new(sp, () => new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            if (!req.Headers.TryGetValues("X-Dev-Tenant-Id", out IEnumerable<string>? ownVals))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            string own = ownVals.First();
+            string seg = (req.RequestUri?.AbsolutePath ?? string.Empty).Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? string.Empty;
+            Guid id = Guid.TryParse(seg, out Guid parsed) ? parsed : Guid.Empty;
+            await using RichInvoiceRowDb ctx = new(watched);
+            RichInvoiceRow? row = await ctx.Invoices.FirstOrDefaultAsync(x => x.Id == id, ct);
+            if (row is null && id != Guid.Empty)
+            {
+                // Upsert-style PUT creates a row for an unknown random ID -> control probe MUST undo this row!
+                ctx.Invoices.Add(new RichInvoiceRow
+                {
+                    Id = id,
+                    TenantId = own,
+                    Customer = "UpsertGuest",
+                    Currency = "VND",
+                    Status = "Active",
+                    Amount = 0m,
+                    DueDate = new DateTime(2031, 4, 17)
+                });
+                await ctx.SaveChangesAsync(ct);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"customer\":\"UpsertGuest\",\"currency\":\"VND\"}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            bool allowed = row?.TenantId == own;
+            using HttpResponseMessage m = await mailer.PostAsync("/notify/send", new StringContent("{\"x\":1}", Encoding.UTF8, "application/json"), ct);
+            _ = await m.Content.ReadAsStringAsync(ct);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    $"{{\"customer\":{(allowed ? "\"Alice Nguyen\"" : "null")},\"currency\":\"VND\"}}",
+                    Encoding.UTF8,
+                    "application/json")
+            };
+        }))
+        { BaseAddress = new Uri("http://localhost") });
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Aspect1Defect8MutatingControlUndoApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PUT /api/v1/invoices/{id}",
+                    Transport = new MApiTransportMetadata { HttpMethod = "PUT", RouteTemplate = "/api/v1/invoices/{id}" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                }
+            ]
+        };
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph);
+        summary.Findings.Should().NotContain(
+            f => f.RuleId == MSecurityRuleIds.MSEC103 && f.Severity >= MSecuritySeverity.High,
+            "refusal echoing only shared currency code VND must never emit High/Critical MSEC103");
+
+        await using RichInvoiceRowDb verify = new(plain);
+        List<RichInvoiceRow> remaining = await verify.Invoices.ToListAsync();
+        remaining.Should().ContainSingle(r => r.Id == Guid.Parse(victimId), "control probe upsert row must be undone cleanly");
+    }
+
+    private sealed class RichInvoiceRowDb(DbContextOptions<RichInvoiceRowDb> options) : DbContext(options)
+    {
+        public DbSet<RichInvoiceRow> Invoices => Set<RichInvoiceRow>();
+    }
+
+    private sealed class RichInvoiceRow
+    {
+        public Guid Id { get; set; }
+        public string TenantId { get; set; } = string.Empty;
+        public string Customer { get; set; } = string.Empty;
+        public string Currency { get; set; } = string.Empty;
+        public string Status { get; set; } = string.Empty;
+        public decimal Amount { get; set; }
+        public DateTime DueDate { get; set; }
+    }
+
     private sealed class InvoiceRowDb(DbContextOptions<InvoiceRowDb> options) : DbContext(options)
     {
         public DbSet<InvoiceRow> Invoices => Set<InvoiceRow>();
